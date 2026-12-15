@@ -1110,7 +1110,7 @@
     },
     "dispatch.placement": {
       "maxAgeDays": 365,
-      "statement": "Rex dispatch fills a matching window, tries to reuse a finished pane, then opens another window in that bucket. The default cap is four.",
+      "statement": "The dispatch command fills a matching Rex window, tries to reuse a finished pane, then opens another window in that bucket. The default cap is four.",
       "sources": [
         {"path": "crates/vapor-core/src/dispatch.rs", "line": "pub const DEFAULT_MAX_PANES_PER_WINDOW: usize = 4;"},
         {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "fn compute_route_plan(", "end": "pub fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {"}},
@@ -1119,7 +1119,7 @@
         {"path": "crates/vapor-core/src/dispatch.rs", "line": "cap = overrides.max_panes_per_window.unwrap_or(cap).max(1);"},
         {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "let cap = override_fields", "end": "override_route_intent(base, override_fields).into_plan(rex_sessions, cap)"}},
         {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "let window_target = override_fields", "end": ".unwrap_or(base.window_label);"}},
-        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "pub fn classify_window_bucket(prompt: &str) -> &'static str {", "end": "classify_window_bucket(prompt).to_string()"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "pub fn classify_window_bucket(prompt: &str) -> &'static str {", "end": "pub fn make_pane_slug(prompt: &str) -> String {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "pub fn matches(", "end": "pub fn to_route_override(&self) -> RouteOverride {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": ".find(|rule| rule.matches(project, cwd, prompt, provider))"},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "window_label: self.set_window.clone(),"},
@@ -1136,8 +1136,7 @@
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "max_panes_per_window: self.max_panes_per_window,"},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "async fn mark_reusable_slots(", "end": "!ended.is_empty()"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "let mut resolved = resolve_dispatch_with_config(", "end": "let source = resolved.intent.pane_label_input(prompt_body).to_owned();"}},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "let base_intent = resolved.intent.clone();", "end": "if let RoutePlacement::NewWindow { ref session_id } = plan.placement.clone()"}},
-        {"path": "crates/vapord/src/state.rs", "line": ".mark_reusable_slots(&mut rex_sessions, session_id, &target_bucket)"}
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "let base_intent = resolved.intent.clone();", "end": "&target_bucket,"}}
       ],
       "targets": [
         {"path": "README.md", "quote": "Vapor fills free slots", "context": "line"},
@@ -1158,6 +1157,28 @@
       ],
       "terms": ["`max_panes_per_window`", "2×2 grid", "reusable pane"],
       "review": "Run the seeded dispatch tests and grid, window, and pane reuse cases. Check the configured limit, Rex exit confirmation, and bucket name against the examples."
+    },
+    "dispatch.panel": {
+      "maxAgeDays": 365,
+      "statement": "The local terminal session list can open a live pane and start sessions in its Rex tab. The default grid includes the list and respects placement rules. Reuse requires a finished dispatch, a confirmed replacement, and a second Rex exit check.",
+      "sources": [
+        {"path": "crates/vapor-core/src/dispatch/panel.rs", "range": {"start": "const COLUMNS: usize = 6;", "end": "Some((session.id.clone(), window.id.clone()))"}},
+        {"path": "crates/vapor-core/src/dispatch.rs", "line": "let mut placement_pinned = config.max_panes_per_window.is_some() || custom.is_some();"},
+        {"path": "crates/vapor-core/src/dispatch.rs", "range": {"start": "pub fn pins_placement(&self) -> bool {", "end": "|| self.max_panes_per_window.is_some()"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn can_focus(task: &TaskRecord) -> bool {", "end": "fn same_menu_target(shown: &TaskRecord, current: &TaskRecord) -> bool {"}},
+        {"path": "crates/vapor-tui/src/app.rs", "line": "return self.open_in_rex();"},
+        {"path": "crates/vapor/src/rex_panel.rs", "range": {"start": "let panel = crate::rex::RexEnv::detect().block;", "end": ".dispatch_from_panel(&req, panel.as_deref())"}},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {", "end": "Ok(focus.needs_app_activate)"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "if resp.pins_placement() {", "end": "let base_intent = resolved.intent.clone();"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "&& let Some((session, window)) = panel::place(", "end": "let _ = panel::place(&mut plan, &rex_sessions, block, None);"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "if owners.next().is_some()", "end": "candidates.push((si, wi, bi, session.id.clone(), slot.block_id.clone()));"}},
+        {"path": "crates/vapord/src/rex_client.rs", "range": {"start": "fn close_finished(rex: &(impl RexClient + ?Sized), session: &str, block: &str) {", "end": "let _ = rex.close_block(session, block);"}},
+        {"path": "crates/vapord/src/rex_client.rs", "line": "if *replaces_anchor && launched.as_ref().is_ok_and(|pane| pane.confirms(plan)) {"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "In a local Rex pane, the person can run", "context": "line"}
+      ],
+      "review": "Start a session beside a local list, focus it, and fill a mixed layout. Compare a running program with a finished one. Check failed replacements, stale targets, and explicit routing rules."
     },
     "cli.doctor": {
       "maxAgeDays": 365,

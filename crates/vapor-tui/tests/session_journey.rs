@@ -3132,3 +3132,426 @@ fn legacy_recheck_after_local_collapse_honors_withdrawal_without_reopening_turns
         }
     }
 }
+
+// spec[verify session.grid.activity] spec[verify ui.action.gesture]
+#[test]
+fn side_panel_shows_activity_and_projects_before_a_prompt() {
+    use vapor_proto::ProviderKind;
+    let mut request = task("a", "Review the delivery plan", "waiting");
+    request.provider = ProviderKind::Claude;
+    request.project = "Website".into();
+    request.attention = Some(TaskAttention {
+        kind: AttentionKind::Permission,
+        message: "Review the pending operation".into(),
+        since_secs: 1,
+    });
+    request.rex_block = Some("block-a".into());
+    let mut work = task("b", "Check the keyboard shortcuts", "working");
+    work.headline = "Editing files".into();
+    work.project = "Desktop".into();
+    bind_summary(&mut work);
+    work.host_id = Some(vapor_proto::HostId("studio".into()));
+    work.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    let mut ready = task("c", "Compare the compact layouts", "idle");
+    ready.provider = ProviderKind::Antigravity;
+    let mut state = compact_sessions(vec![
+        request,
+        work,
+        ready,
+        task("d", "Publish the guide", "exited"),
+    ]);
+    let read = state.summary_query("studio", &["b".into()]).unwrap();
+    let batch = serde_json::from_value(serde_json::json!({
+        "host_id":"studio", "sessions":[{
+            "task_id":"b","session_id":"wrapper","source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "chapter":{"first_turn":1,"last_turn":1,"summary":"Tested the keyboard path."},
+            "latest_turn":{"turn":1,"exchange_id":"b","summary":"The shortcuts work at 30 columns."}
+        }]
+    }))
+    .unwrap();
+    assert!(state.apply_session_summaries(&read, Some(batch)));
+    let pane = support::sized_surface(54, 30, "side-panel.svg", |f| ui::draw_frame(f, &state));
+    for text in [
+        "n New prompt",
+        "o Open in Rex",
+        "Enter detail",
+        "5 Missions",
+        "q Quit",
+        "Claude Code",
+        "Approval",
+        "Editing files",
+        "The shortcuts work at 30 columns.",
+        "Codex",
+        "Antigravity",
+        "Ended",
+        "desktop",
+    ] {
+        assert!(pane.contains(text), "Missing {text} in {pane}");
+    }
+    click_label(&mut state, &pane, "n New prompt");
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+    assert!(state.handle_key(KeyCode::Char('o')).is_none());
+    assert_eq!(state.draft, "o");
+    state.handle_key(KeyCode::Esc);
+    let prompt = state.handle_key(KeyCode::Char('n'));
+    assert!(prompt.is_none());
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+}
+
+// spec[verify session.grid.activity] spec[verify summary.pending.original]
+#[test]
+fn side_panel_reads_only_bound_local_replies_and_withdraws_them() {
+    let mut work = host_session("studio");
+    bind_summary(&mut work);
+    work.title = "Check viewport sizes".into();
+    work.headline = "Reading files".into();
+    let mut state = compact_sessions(vec![work.clone()]);
+    let ids = vec![work.id.clone()];
+    let read = state.summary_query("studio", &ids).unwrap();
+    assert!(read.query.tasks[0].reply_excerpt);
+    let rows: vapor_proto::chapters::SessionSummaries = serde_json::from_value(serde_json::json!({
+        "host_id":"studio", "sessions":[{
+            "task_id":"shared","session_id":"wrapper","source":"indexed_activity",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "chapter":{"first_turn":1,"last_turn":2,"summary":"Indexed counts."},
+            "latest_turn":{"turn":2,"exchange_id":"b","summary":"Counted two turns."},
+            "reply_excerpt":{"turn":2,"exchange_id":"b","summary":"Both screen sizes fit."}
+        }]
+    }))
+    .unwrap();
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+    assert!(state.has_pending_turns());
+    let pane = checkpoint(&state, 54, "side-reply.svg");
+    for expected in ["Reading files", "Reply", "Both screen sizes fit."] {
+        assert!(pane.contains(expected), "{pane}");
+    }
+    assert!(!pane.contains("Counted two turns."));
+    state.set_terminal_width(30);
+    state.handle_key(KeyCode::Enter);
+    let detail = checkpoint(&state, 30, "side-detail.svg");
+    assert!(
+        detail.contains("Reply") && detail.contains("Both screen sizes fit."),
+        "{detail}"
+    );
+    assert!(!detail.contains("Latest turn") && !detail.contains("Summarizing"));
+    state.clear_pending_turns();
+    assert!(!session_frame(&state).contains("Both screen sizes fit."));
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+    let mut invalid = rows.clone();
+    invalid.sessions[0].reply_excerpt.as_mut().unwrap().turn = 4;
+    assert!(!state.apply_session_summaries(&read, Some(invalid)));
+    assert!(!session_frame(&state).contains("Both screen sizes fit."));
+    let read = state.summary_query("studio", &ids).unwrap();
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+    work.facets.clear();
+    state.update_tasks(vec![work.clone()]);
+    assert!(!state.apply_session_summaries(&read, Some(rows)));
+    assert!(state.summary_query("studio", &ids).is_none());
+    assert!(!session_frame(&state).contains("Both screen sizes fit."));
+    bind_summary(&mut work);
+    work.session_id = None;
+    state.update_tasks(vec![work]);
+    let unbound = state.summary_query("studio", &ids).unwrap();
+    assert!(!unbound.query.tasks[0].reply_excerpt);
+}
+
+// spec[verify ui.action.gesture] spec[verify ui.navigation.compact-detail]
+#[test]
+fn side_panel_opens_only_the_pane_that_offered_the_action() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use vapor_app_core::InputMode;
+    let mut task = host_session("studio");
+    task.rex_block = Some("block-1".into());
+    let mut state = compact_sessions(vec![task.clone()]);
+    let expected = Some(TuiAction::OpenInRex(Box::new(task.clone())));
+    assert_eq!(state.handle_key(KeyCode::Char('o')), expected);
+    assert_eq!(
+        state.handle_modified_key(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        None
+    );
+    let click = |screen: &str, label: &str| {
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(label))
+            .unwrap();
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            row: row as u16,
+            column: unicode_width::UnicodeWidthStr::width(line.split_once(label).unwrap().0) as u16,
+            modifiers: KeyModifiers::NONE,
+        }
+    };
+    state.set_terminal_width(30);
+    let first = checkpoint(&state, 30, "side-focus.svg");
+    assert!(
+        first.contains("n New prompt")
+            && first.contains("Enter detail")
+            && first.contains("q Quit"),
+        "{first}"
+    );
+    let button = click(&first, "o Open in Rex");
+    assert_eq!(state.handle_mouse(button), expected);
+    state.handle_key(KeyCode::Char('.'));
+    let menu = checkpoint(&state, 30, "side-menu.svg");
+    assert_eq!(state.handle_mouse(click(&menu, "Open in Rex")), expected);
+    assert_eq!(state.editor, InputMode::Normal);
+    state.handle_key(KeyCode::Enter);
+    assert!(state.detail_open);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('.'));
+    state.handle_key(KeyCode::Down);
+    task.rex_block = Some("block-2".into());
+    state.update_tasks(vec![task.clone()]);
+    assert_eq!(state.editor, InputMode::Normal);
+    assert_eq!(state.handle_mouse(button), None);
+    // Reopening the menu and a click can arrive together before the next paint.
+    state.handle_key(KeyCode::Char('.'));
+    assert_eq!(state.handle_mouse(click(&menu, "Open in Rex")), None);
+    if state.editor == InputMode::ContextMenu {
+        state.handle_key(KeyCode::Esc);
+    }
+    let offered = checkpoint(&state, 30, "side-focus-rebound.svg");
+    task.session_id = Some(vapor_proto::SessionId("changed".into()));
+    state.update_tasks(vec![task.clone()]);
+    assert_eq!(state.handle_mouse(click(&offered, "o Open in Rex")), None);
+    for (block, life) in [
+        (None, vapor_proto::TaskState::Working),
+        (Some(" "), vapor_proto::TaskState::Idle),
+        (Some("old"), vapor_proto::TaskState::Failed),
+        (Some("old"), vapor_proto::TaskState::Exited),
+    ] {
+        task.rex_block = block.map(str::to_owned);
+        task.state = life;
+        state.update_tasks(vec![task.clone()]);
+        assert!(!session_frame(&state).contains("Open in Rex"));
+        assert_eq!(state.handle_key(KeyCode::Char('o')), None);
+    }
+}
+
+// spec[verify session.summary.generated+2] spec[verify session.grid.activity]
+#[test]
+fn side_panel_never_labels_an_older_turn_as_the_latest_reply() {
+    let mut row = host_session("studio");
+    bind_summary(&mut row);
+    row.facets.insert(
+        "vapor.mission".into(),
+        serde_json::json!({"mission_id":"desk","run_id":"run"}),
+    );
+    let mut state = compact_sessions(vec![row]);
+    let read = state.summary_query("studio", &["shared".into()]).unwrap();
+    let batch = serde_json::from_value(serde_json::json!({
+        "host_id":"studio", "sessions":[{
+            "task_id":"shared","session_id":"wrapper","source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "chapter":{"first_turn":1,"last_turn":1,"summary":"Compared the panes."},
+            "latest_turn":{"turn":1,"exchange_id":"a","summary":"First layout only."},
+            "pending_from":2,
+            "reply_excerpt":{"turn":2,"exchange_id":"b","summary":"Both layouts fit."}
+        }]
+    }))
+    .unwrap();
+    assert!(state.apply_session_summaries(&read, Some(batch)));
+    let pane = session_frame(&state);
+    assert!(
+        pane.contains("Both layouts fit.") && pane.contains(" · Mission"),
+        "{pane}"
+    );
+    assert!(!pane.contains("First layout only."), "{pane}");
+    state.handle_key(KeyCode::Enter);
+    let detail = session_frame(&state);
+    for text in [
+        "Chapter",
+        "Compared the panes.",
+        "Reply excerpt",
+        "Both layouts fit.",
+    ] {
+        assert!(detail.contains(text), "{detail}");
+    }
+    assert!(!detail.contains("Latest turn"), "{detail}");
+    state.clear_pending_turns();
+    let after = session_frame(&state);
+    assert!(
+        !after.contains("Both layouts fit.")
+            && after.contains("Previous turn")
+            && after.contains("First layout only."),
+        "{after}"
+    );
+}
+
+// spec[verify ui.action.gesture]
+fn send_from_side_panel() -> TuiState {
+    let mut state = compact_sessions(vec![task("old", "Review comments", "working")]);
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_draft("Check the release");
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::Dispatch("Check the release".into()))
+    );
+    state.start_dispatch();
+    state
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn side_panel_does_not_repeat_a_send_in_flight() {
+    let mut state = send_from_side_panel();
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    let sending = checkpoint(&state, 54, "side-sending.svg");
+    assert!(
+        sending.contains("Sending")
+            && sending.contains("Esc close")
+            && !sending.contains("Enter send"),
+        "{sending}"
+    );
+    let mut current = task("new", "Check the release", "working");
+    current.updated_at_secs += 1;
+    state.update_tasks(vec![
+        task("old", "Review comments", "working"),
+        current.clone(),
+    ]);
+    state.finish_dispatch(
+        "Check the release",
+        Ok(task("new", "Starting", "launching")),
+    );
+    assert!(state.draft.is_empty());
+    assert_eq!(state.editor, vapor_app_core::InputMode::Normal);
+    assert_eq!(state.selected_task(), Some(&current));
+    assert!(session_frame(&state).contains("Session dispatched"));
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn side_panel_preserves_edits_and_navigation_when_the_launch_finishes() {
+    use vapor_app_core::{InputMode, WorkspaceTab};
+    for change in ["type", "restore", "reopen", "switch"] {
+        let mut state = send_from_side_panel();
+        match change {
+            "type" => state.paste_draft(" on Linux"),
+            "restore" => {
+                state.handle_key(KeyCode::Char('x'));
+                state.handle_key(KeyCode::Backspace);
+            }
+            other => {
+                state.handle_key(KeyCode::Esc);
+                if other == "reopen" {
+                    state.handle_key(KeyCode::Char('n'));
+                    state.paste_draft("Check the release");
+                } else {
+                    state.handle_key(KeyCode::Char('2'));
+                    assert_ne!(state.workspace, WorkspaceTab::Sessions);
+                }
+            }
+        }
+        let before = (state.workspace, state.editor, state.draft.clone());
+        state.finish_dispatch(
+            "Check the release",
+            Ok(task("new", "Starting", "launching")),
+        );
+        assert_eq!(state.selected_task().unwrap().id, "old", "{change}");
+        assert_eq!(
+            (state.workspace, state.editor, state.draft.clone()),
+            before,
+            "{change}"
+        );
+        assert!(
+            session_frame(&state).contains("Session dispatched"),
+            "{change}"
+        );
+        if state.editor == InputMode::Composer {
+            assert_eq!(
+                state.handle_key(KeyCode::Enter),
+                Some(TuiAction::Dispatch(before.2))
+            );
+        }
+    }
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn side_panel_failed_launch_keeps_the_draft_and_can_retry() {
+    let mut state = send_from_side_panel();
+    state.finish_dispatch("Check the release", Err("Rex is unavailable".into()));
+    assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
+    assert_eq!(state.draft, "Check the release");
+    assert_eq!(state.selected_task().unwrap().id, "old");
+    let error = checkpoint(&state, 54, "side-retry.svg");
+    assert!(
+        error.contains("Rex is unavailable")
+            && error.contains("Enter send")
+            && error.contains("Esc close"),
+        "{error}"
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::Dispatch(state.draft.clone()))
+    );
+    state.start_dispatch();
+    state.finish_dispatch(
+        "Check the release",
+        Ok(task("new", "Starting", "launching")),
+    );
+    assert_eq!(state.selected_task().unwrap().id, "new");
+    state.finish_dispatch("Check the release", Err("Old error".into()));
+    assert!(!session_frame(&state).contains("Old error"));
+}
+
+// spec[verify summary.pending.original]
+#[test]
+fn side_panel_hidden_titles_cannot_renew_an_old_reply_request() {
+    let mut row = host_session("studio");
+    bind_summary(&mut row);
+    let mut state = compact_sessions(vec![row]);
+    let visible = state.summary_query("studio", &["shared".into()]).unwrap();
+    assert!(visible.query.tasks[0].reply_excerpt);
+    state.handle_key(KeyCode::Char('/'));
+    state.handle_key(KeyCode::Char('z'));
+    assert_eq!(state.sessions.total_matching, 0);
+    let hidden = state.summary_query("studio", &[]).unwrap();
+    assert!(!hidden.query.tasks[0].reply_excerpt);
+    assert!(!visible.is_current(&state));
+    assert!(hidden.is_current(&state));
+}
+
+// spec[verify summary.pending.original]
+#[test]
+fn side_panel_ambiguous_rows_cannot_request_or_keep_a_private_reply() {
+    let mut row = host_session("studio");
+    bind_summary(&mut row);
+    let mut state = compact_sessions(vec![row.clone()]);
+    let original = state.summary_query("studio", &["shared".into()]).unwrap();
+    let mut other = row.clone();
+    other.facets.insert(
+        vapor_proto::NATIVE_SESSION_FACET.into(),
+        serde_json::json!({"provider":"codex","id":"22222222-2222-2222-2222-222222222222"}),
+    );
+    state.update_tasks(vec![row.clone(), other]);
+    assert!(!original.is_current(&state));
+    assert!(state.summary_query("studio", &["shared".into()]).is_none());
+    state.update_tasks(vec![row]);
+    assert!(!original.is_current(&state));
+    let refreshed = state.summary_query("studio", &["shared".into()]).unwrap();
+    assert!(refreshed.query.tasks[0].reply_excerpt);
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn side_panel_opens_only_the_action_advertised_before_a_reader_change() {
+    use vapor_app_core::InputMode;
+    let mut row = host_session("studio");
+    bind_summary(&mut row);
+    row.rex_block = Some("pane".into());
+    let mut state = compact_sessions(vec![row]);
+    state.handle_key(KeyCode::Char('.'));
+    state.handle_key(KeyCode::Down);
+    assert!(!session_frame(&state).contains("Read chapters"));
+    let read = state.summary_query("studio", &["shared".into()]).unwrap();
+    assert_eq!(state.editor, InputMode::Normal);
+    state.handle_key(KeyCode::Char('.'));
+    state.handle_key(KeyCode::Down);
+    assert!(session_frame(&state).contains("Read chapters"));
+    assert!(!state.apply_session_summaries(&read, None));
+    assert_eq!(state.editor, InputMode::Normal);
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+}

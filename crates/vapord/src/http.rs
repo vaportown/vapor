@@ -934,6 +934,7 @@ async fn emit_event(
 
 async fn dispatch_task(
     State(state): State<DaemonState>,
+    RawQuery(query): RawQuery,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
     if req.prompt.len() > vapor_core::dispatch::MAX_WRITING_BYTES {
@@ -948,19 +949,28 @@ async fn dispatch_task(
     // where it stands when a client stops waiting part way (the apps give a dispatch 60
     // seconds): after the session record was written and before its pane opened, or the
     // other way round.
-    crate::spawn_background(async move { state.dispatch_task(req).await })
-        .await
-        .map_err(|err| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("the dispatch stopped before it finished: {err}"),
-            )
-        })?
-        .map(Json)
-        .map_err(|err| match err {
-            DispatchError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
-        })
+    crate::spawn_background(async move {
+        if let Some(panel) = query.as_deref().and_then(|q| q.strip_prefix("beside=")) {
+            if !vapor_core::dispatch::panel::valid_block(panel) {
+                return Err(DispatchError::BadRequest("Invalid Rex pane ID.".into()));
+            }
+            state.dispatch_beside(req, panel).await
+        } else {
+            state.dispatch_task(req).await
+        }
+    })
+    .await
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the dispatch stopped before it finished: {err}"),
+        )
+    })?
+    .map(Json)
+    .map_err(|err| match err {
+        DispatchError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+        DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
+    })
 }
 
 async fn list_tasks(State(state): State<DaemonState>) -> Json<Vec<TaskRecord>> {
@@ -1039,15 +1049,28 @@ async fn adopt_session(
         .map_err(registration_error)
 }
 
+#[derive(Deserialize)]
+struct FocusTarget {
+    block: Option<String>,
+    wrapper: Option<String>,
+}
+
 async fn focus_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
+    axum::extract::Query(target): axum::extract::Query<FocusTarget>,
 ) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    match state.focus_task(&id).await {
+    let expected = target
+        .block
+        .as_deref()
+        .map(|id| (id, target.wrapper.as_deref()));
+    match state.focus_selected(&id, expected).await {
         Ok(Some(resp)) => Ok(Json(resp)),
         Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
         // Nothing failed: Rex shows the session a later request asked for.
-        Err(err @ FocusError::Superseded) => Err((StatusCode::CONFLICT, err.to_string())),
+        Err(err @ (FocusError::Superseded | FocusError::Changed)) => {
+            Err((StatusCode::CONFLICT, err.to_string()))
+        }
         Err(FocusError::Failed(msg)) => Err((StatusCode::BAD_GATEWAY, msg)),
     }
 }
@@ -1847,7 +1870,11 @@ mod tests {
             provider: Some(ProviderKind::Claude),
             host_id: None,
         };
-        let mut waiting = Box::pin(dispatch_task(State(state.clone()), Json(request)));
+        let mut waiting = Box::pin(dispatch_task(
+            State(state.clone()),
+            RawQuery(None),
+            Json(request),
+        ));
         let listing_started = tokio::task::spawn_blocking(move || {
             listing_started.recv_timeout(Duration::from_secs(10))
         });
@@ -2054,7 +2081,7 @@ mod tests {
             provider: Some(ProviderKind::Claude),
             host_id: None,
         };
-        let (status, why) = dispatch_task(State(state.clone()), Json(request))
+        let (status, why) = dispatch_task(State(state.clone()), RawQuery(None), Json(request))
             .await
             .expect_err("the dispatch fails");
         assert_eq!(status, StatusCode::BAD_GATEWAY);

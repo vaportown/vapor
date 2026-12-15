@@ -41,6 +41,7 @@ const PILL_AGY: Color = color(surface::ANTIGRAVITY);
 
 const KITTY_HEADER_GAUGE_ID: u32 = 1;
 const KITTY_GAUGE_COLS: u16 = 20;
+const MIN_GAUGE_WIDTH: u16 = 58;
 
 const PAGE_LINK_LABEL: &str = "Open in Vapor";
 
@@ -157,8 +158,7 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     draw_footer(frame, root[2], state, can_reset);
 }
 
-/// Emits a positioned Kitty Graphics Protocol overlay (an anti-aliased `tiny-skia` pooled
-/// capacity gauge in the header) when `state.graphics_mode == GraphicsMode::KittyGraphics`.
+/// Return the icons and readiness gauge for the frame the terminal just drew.
 pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
     if state.reviewing_mission()
         || state.workflows.is_some()
@@ -167,11 +167,14 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
     {
         return None;
     }
-    if state.graphics_mode != GraphicsMode::KittyGraphics || area.width < 48 || area.height < 6 {
+    if state.graphics_mode != GraphicsMode::KittyGraphics || area.height < 6 {
         return None;
     }
 
     if state.workspace != WorkspaceTab::Pool {
+        if area.width < 48 {
+            return None;
+        }
         let mut out = state.canvas.borrow().overlay().unwrap_or_default();
         for (col, row, sha) in crate::workspace::visible_icons(state, area) {
             if let Some(encoded) = state.icons.get(sha) {
@@ -181,8 +184,21 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
         }
         return (!out.is_empty()).then_some(out);
     }
-    let pooled_used_bps = compute_pooled_usage_bps(&state.snapshot.accounts);
-    let pixmap = render_capacity_gauge_pixmap(220, 22, pooled_used_bps, [0xe8, 0x5d, 0x2a])?;
+    let mut out = String::new();
+    if area.width >= MIN_GAUGE_WIDTH
+        && let Some(gauge) = pool_gauge(state, area)
+    {
+        out.push_str(&gauge);
+    }
+    crate::provider_marks::append(&mut out, &state.frame.borrow().provider_marks);
+    (!out.is_empty()).then_some(out)
+}
+
+fn pool_gauge(state: &TuiState, area: Rect) -> Option<String> {
+    let (_, Some(available)) = readiness(&state.snapshot.accounts) else {
+        return None;
+    };
+    let pixmap = render_capacity_gauge_pixmap(220, 22, available, surface::ACCENT.rgb)?;
     let encoded = encode_kitty_png(KITTY_HEADER_GAUGE_ID, &pixmap, KITTY_GAUGE_COLS, 1).ok()?;
 
     // Place inside the right side of the 3-row header border (1-based ANSI cursor coordinates).
@@ -193,6 +209,29 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
         .saturating_sub(KITTY_GAUGE_COLS + 1);
 
     Some(format!("\x1b[s\x1b[{row};{col}H{encoded}\x1b[u"))
+}
+
+// spec[impl ui.action.gesture]
+fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState) {
+    use crate::pointer::WidgetId;
+    if state.editor != InputMode::Normal || state.sessions.total_matching == 0 || area.height < 3 {
+        return;
+    }
+    let row = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
+    let actions = if state.rex_target().is_some() {
+        &["n New prompt", "o Open in Rex", "/ search"][..]
+    } else {
+        &["n New prompt", "/ search"][..]
+    };
+    let lines = shortcut_rows_with_targets(row.width, 1, actions, |index, hit| {
+        let target = match actions[index] {
+            "n New prompt" => WidgetId::NewPrompt,
+            "o Open in Rex" => WidgetId::RexPane,
+            _ => WidgetId::Search,
+        };
+        state.record(Rect::new(row.x + hit.x, row.y, hit.width, 1), target);
+    });
+    frame.render_widget(Paragraph::new(lines), row);
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -227,17 +266,19 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
                 ),
             area,
         );
+        if state.workspace == WorkspaceTab::Sessions {
+            session_shortcuts(frame, area, state);
+        }
         return;
     }
     let total_accounts = state.snapshot.accounts.len();
-    let ready_accounts = state
-        .snapshot
-        .accounts
-        .iter()
-        .filter(|a| a.readiness == AccountReadiness::Ready)
-        .count();
+    let (ready_accounts, ready_bps) = readiness(&state.snapshot.accounts);
     let active_sessions = state.snapshot.leases.len();
-    let pooled_bps = compute_pooled_usage_bps(&state.snapshot.accounts);
+    let session_label = match (active_sessions, area.width) {
+        (_, 0..=32) => format!("{active_sessions} live"),
+        (1, _) => "1 session".into(),
+        _ => format!("{active_sessions} sessions"),
+    };
 
     let gfx_style = match state.graphics_mode {
         GraphicsMode::KittyGraphics => Style::default()
@@ -264,15 +305,15 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(if ready_accounts > 0 { READY } else { WARN }),
         ),
         Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
-        Span::styled(
-            format!("{active_sessions} sess"),
-            Style::default().fg(ACCENT),
-        ),
+        Span::styled(session_label, Style::default().fg(ACCENT)),
     ];
 
     // Reserve space for the Kitty image. Ancillary diagnostics must fit as a group.
     let limit = usize::from(area.width.saturating_sub(2));
-    let available = if state.graphics_mode == GraphicsMode::KittyGraphics && area.width >= 48 {
+    let available = if state.graphics_mode == GraphicsMode::KittyGraphics
+        && area.width >= MIN_GAUGE_WIDTH
+        && ready_bps.is_some()
+    {
         limit.saturating_sub(usize::from(KITTY_GAUGE_COLS) + 1)
     } else {
         limit
@@ -289,18 +330,19 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         Span::styled(format!(" {} ", state.graphics_mode.badge()), gfx_style),
     ];
     let occupied = |items: &[Span<'_>]| items.iter().map(Span::width).sum::<usize>();
-    if occupied(&spans) + occupied(&context) <= available {
-        spans.extend(context);
-    }
-    if state.graphics_mode == GraphicsMode::UnicodeTruecolor {
-        let pct = pooled_bps / 100;
+    if state.graphics_mode == GraphicsMode::UnicodeTruecolor
+        && let Some(available_bps) = ready_bps
+    {
         let gauge = Span::styled(
-            format!(" · pool {} {pct:>3}%", unicode_bar(pooled_bps, 8)),
-            Style::default().fg(bps_color(pooled_bps)),
+            format!("  {}", unicode_bar(available_bps, 8)),
+            Style::default().fg(bps_color(10_000 - available_bps)),
         );
         if occupied(&spans) + gauge.width() <= available {
-            spans.push(gauge);
+            spans.insert(3, gauge);
         }
+    }
+    if area.width >= 76 && occupied(&spans) + occupied(&context) <= available {
+        spans.extend(context);
     }
 
     let block = Block::default()
@@ -322,7 +364,14 @@ fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     } else {
         Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .constraints([
+                Constraint::Length(
+                    (ranked.len().min(usize::from(u16::MAX - 3)) as u16 + 3)
+                        .max(6)
+                        .min(area.height.saturating_sub(4).max(area.height / 2)),
+                ),
+                Constraint::Fill(1),
+            ])
             .split(area)
     };
 
@@ -330,13 +379,12 @@ fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     draw_sessions_table(frame, chunks[1], state);
 }
 
-fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&AccountRecord]) {
-    let is_active = state.active_pane == ActivePane::Pool;
+fn pool_block(title: &'static str, is_active: bool) -> Block<'static> {
     let border_color = if is_active { ACCENT } else { BORDER_DIM };
 
-    let block = Block::default()
+    Block::default()
         .title(Span::styled(
-            " Harnesses and quota ",
+            title,
             Style::default()
                 .fg(if is_active { ACCENT } else { TEXT_PRIMARY })
                 .add_modifier(Modifier::BOLD),
@@ -344,7 +392,12 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(BG_PANEL));
+        .style(Style::default().bg(BG_PANEL))
+}
+
+fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&AccountRecord]) {
+    let is_active = state.active_pane == ActivePane::Pool;
+    let block = pool_block(" Harnesses · quota left ", is_active);
 
     if ranked.is_empty() {
         let empty = Paragraph::new(vec![
@@ -359,28 +412,61 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     }
 
     let selected = ranked[state.selected_account.min(ranked.len() - 1)];
-    let block = block.title_bottom(format!(" Trail · {} ", account_runway(selected)));
-
-    // Give the harness name and state space before adding meters and diagnostics.
-    let full = area.width >= 83;
-    let meters = area.width >= 43;
-    let reset = area.width >= 31;
-    let mut fields = Vec::with_capacity(8);
-    if full {
-        fields.extend([
-            ("#", Constraint::Length(3)),
-            ("Provider", Constraint::Length(9)),
-        ]);
+    // Keep a two-cell icon even where the provider name moves to the selected row.
+    let named = area.width >= 39;
+    let full = area.width >= 88;
+    let meters = area.width >= 52;
+    let reset = area.width >= 58;
+    let mut note = String::new();
+    if !named {
+        note.push_str(provider(selected.provider).1);
     }
+    if !meters {
+        let [short, week] = meter_values(selected, state.snapshot.generated_at_secs);
+        if !note.is_empty() {
+            note.push(' ');
+        }
+        note.push_str(&format!(
+            "5h {} 7d {}",
+            remaining_text(short),
+            remaining_text(week)
+        ));
+    }
+    if !reset
+        && meters
+        && is_active
+        && selected
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.earned_reset_available)
+    {
+        if !note.is_empty() {
+            note.push_str(" · ");
+        }
+        note.push_str("RESET");
+    }
+    if note.is_empty() && selected.facets.contains_key("vapor-trail-runway") {
+        note = format!("Trail · {}", account_runway(selected));
+    }
+    let block = if note.is_empty() {
+        block
+    } else {
+        block.title_bottom(format!(" {note} "))
+    };
+    let mut fields = Vec::with_capacity(8);
     fields.extend([
-        ("Harness", Constraint::Min(12)),
+        (
+            if named { "Provider" } else { "" },
+            Constraint::Length(if named { 14 } else { 2 }),
+        ),
+        ("Harness", Constraint::Min(10)),
         ("Readiness", Constraint::Length(10)),
     ]);
     if meters {
-        let size = Constraint::Length(if full { 14 } else { 5 });
+        let size = Constraint::Length(if full { 14 } else { 4 });
         fields.extend([
-            (if full { "5h usage" } else { "5h" }, size),
-            (if full { "7d usage" } else { "7d" }, size),
+            (if full { "5h left" } else { "5h" }, size),
+            (if full { "7d left" } else { "7d" }, size),
         ]);
     }
     if full {
@@ -391,21 +477,17 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     }
     let header = table_header(fields.iter().map(|(name, _)| *name));
     let widths = fields.iter().map(|(_, width)| *width);
-    let rows = ranked.iter().enumerate().map(|(idx, acc)| {
+    let rows = ranked.iter().map(|acc| {
         let mut row = Vec::with_capacity(fields.len());
-        if full {
-            row.push(Cell::from(format!("{:>2}", idx + 1)).style(Style::new().fg(TEXT_MUTED)));
-            row.push(provider_pill_cell(acc.provider));
-        }
-        row.push(Cell::from(acc.label.as_str()).style(Style::new().fg(TEXT_PRIMARY)));
+        row.push(provider_cell(acc.provider, named));
+        row.push(
+            Cell::from(crate::forum_panel::clean(&acc.label, false))
+                .style(Style::new().fg(TEXT_PRIMARY)),
+        );
         row.push(readiness_badge_cell(&acc.readiness));
         if meters {
-            let usage = acc.usage.as_ref();
-            for window in [
-                usage.and_then(|u| u.five_hour.as_ref()),
-                usage.and_then(|u| u.weekly.as_ref()),
-            ] {
-                row.push(quota_cell(window.map(|w| w.used), full));
+            for used in meter_values(acc, state.snapshot.generated_at_secs) {
+                row.push(quota_cell(used, full));
             }
         }
         if full {
@@ -439,22 +521,15 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
         Row::new(row)
     });
 
-    let highlight_style = if is_active {
-        Style::default()
-            .bg(BG_SELECTED)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().bg(BG_SELECTED)
-    };
-
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .row_highlight_style(highlight_style);
-
-    let mut table_state = TableState::default();
-    table_state.select(Some(state.selected_account.min(ranked.len() - 1)));
-    frame.render_stateful_widget(table, area, &mut table_state);
+    pool_table(
+        frame,
+        area,
+        state,
+        ActivePane::Pool,
+        ranked.len(),
+        |i| ranked[i].provider,
+        Table::new(rows, widths).header(header).block(block),
+    );
 }
 
 /// A wall-clock estimate at the last observation, scoped to a single measured meter.
@@ -482,19 +557,7 @@ fn table_header(labels: impl IntoIterator<Item = &'static str>) -> Row<'static> 
 
 fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     let is_active = state.active_pane == ActivePane::Sessions;
-    let border_color = if is_active { ACCENT } else { BORDER_DIM };
-
-    let block = Block::default()
-        .title(Span::styled(
-            " Active sessions ",
-            Style::default()
-                .fg(if is_active { ACCENT } else { TEXT_PRIMARY })
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(BG_PANEL));
+    let block = pool_block(" Active sessions ", is_active);
 
     if state.snapshot.leases.is_empty() {
         let empty = Paragraph::new(Line::from(Span::styled(
@@ -507,12 +570,16 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let compact = area.width < 57;
-    let header = if compact {
-        table_header(["Session", "Harness", "TTL"])
+    let compact = area.width < 63;
+    let named = area.width >= 45;
+    let columns: &[&str] = if !compact {
+        &["Provider", "Session", "Host", "Harness", "Tier", "TTL"]
+    } else if named {
+        &["Provider", "Session", "Harness", "TTL"]
     } else {
-        table_header(["Session", "Host", "Provider", "Harness", "Tier", "TTL"])
+        &["", "Session", "Harness", "TTL"]
     };
+    let header = table_header(columns.iter().copied());
 
     let now = state.snapshot.generated_at_secs;
     let rows: Vec<Row> = state
@@ -530,65 +597,111 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
                 READY
             };
 
-            let session =
-                Cell::from(lease.session_id.0.as_str()).style(Style::new().fg(TEXT_PRIMARY));
-            let harness =
-                Cell::from(lease.account_id.0.as_str()).style(Style::new().fg(TEXT_PRIMARY));
-            let ttl = Cell::from(ttl_text).style(Style::new().fg(ttl_color));
-            if compact {
-                return Row::new([session, harness, ttl]);
-            }
-            let tier_label = match lease.tier {
-                ModelTier::Frontier => "Frontier",
-                ModelTier::Standard => "Standard",
-                ModelTier::Hydrogen => "Hydrogen",
+            let label = |id: &str, tone| {
+                Cell::from(crate::forum_panel::clean(id, false)).style(Style::new().fg(tone))
             };
-            Row::new([
-                session,
-                Cell::from(lease.host_id.0.as_str()).style(Style::new().fg(TEXT_MUTED)),
-                provider_pill_cell(lease.provider),
-                harness,
-                Cell::from(tier_label).style(Style::new().fg(ACCENT)),
-                ttl,
-            ])
+            let mut fields = Vec::with_capacity(columns.len());
+            fields.push(provider_cell(lease.provider, named));
+            fields.push(label(&lease.session_id.0, TEXT_PRIMARY));
+            if !compact {
+                fields.push(label(&lease.host_id.0, TEXT_MUTED));
+            }
+            fields.push(label(&lease.account_id.0, TEXT_PRIMARY));
+            if !compact {
+                let tier = match lease.tier {
+                    ModelTier::Frontier => "Frontier",
+                    ModelTier::Standard => "Standard",
+                    ModelTier::Hydrogen => "Hydrogen",
+                };
+                fields.push(Cell::from(tier).style(Style::new().fg(ACCENT)));
+            }
+            fields.push(Cell::from(ttl_text).style(Style::new().fg(ttl_color)));
+            Row::new(fields)
         })
         .collect();
 
-    let widths: &[Constraint] = if compact {
+    let widths: &[Constraint] = if !named {
         &[
+            Constraint::Length(2),
             Constraint::Length(8),
-            Constraint::Min(12),
+            Constraint::Min(9),
+            Constraint::Length(6),
+        ]
+    } else if compact {
+        &[
+            Constraint::Length(14),
+            Constraint::Min(8),
+            Constraint::Length(12),
             Constraint::Length(6),
         ]
     } else {
         &[
+            Constraint::Length(14),
             Constraint::Min(8),
             Constraint::Length(8),
-            Constraint::Length(8),
             Constraint::Min(12),
             Constraint::Length(8),
             Constraint::Length(6),
         ]
     };
 
-    let highlight_style = if is_active {
-        Style::default()
-            .bg(BG_SELECTED)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().bg(BG_SELECTED)
+    pool_table(
+        frame,
+        area,
+        state,
+        ActivePane::Sessions,
+        state.snapshot.leases.len(),
+        |i| state.snapshot.leases[i].provider,
+        Table::new(rows, widths).header(header).block(block),
+    );
+}
+
+// spec[impl ui.action.gesture]
+fn pool_table(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    pane: ActivePane,
+    count: usize,
+    provider_at: impl Fn(usize) -> ProviderKind,
+    table: Table,
+) {
+    let selected = match pane {
+        ActivePane::Pool => state.selected_account,
+        ActivePane::Sessions => state.selected_session,
     };
-
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .row_highlight_style(highlight_style);
-
-    let mut table_state = TableState::default();
-    table_state.select(Some(
-        state.selected_session.min(state.snapshot.leases.len() - 1),
-    ));
-    frame.render_stateful_widget(table, area, &mut table_state);
+    let mut style = Style::new().bg(BG_SELECTED);
+    if state.active_pane == pane {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    let mut cursor = TableState::default().with_selected(selected.min(count - 1));
+    frame.render_stateful_widget(table.row_highlight_style(style), area, &mut cursor);
+    for (i, index) in (cursor.offset()..count)
+        .take(usize::from(area.height.saturating_sub(3)))
+        .enumerate()
+    {
+        let row = Rect::new(
+            area.x + 1,
+            area.y + 2 + i as u16,
+            area.width.saturating_sub(2),
+            1,
+        );
+        state.record(row, crate::pointer::WidgetId::PoolRow(pane, index));
+        // Both tables lead with the provider. Use the actual scroll offset,
+        // including selection changes, when positioning its image.
+        if state.graphics_mode == GraphicsMode::KittyGraphics && row.width >= 2 {
+            state
+                .frame
+                .borrow_mut()
+                .provider_marks
+                .push(crate::provider_marks::Mark {
+                    x: row.x,
+                    y: row.y,
+                    provider: provider_at(index),
+                    selected: cursor.selected() == Some(index),
+                });
+        }
+    }
 }
 
 const MANUAL_MISSION: &str = "Ctrl+N Mission";
@@ -634,7 +747,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             InputMode::Composer => match state.voice.phase {
                 crate::voice::VoicePhase::Finishing => &[],
                 crate::voice::VoicePhase::Arming => &["F2 cancel"],
+                crate::voice::VoicePhase::Listening if state.sending.is_some() => &["Esc pause"],
                 crate::voice::VoicePhase::Listening => &["Esc pause", "Enter send"],
+                _ if state.sending.is_some() => &["Esc close", "Ctrl+G edit"],
                 _ if state.draft.trim().is_empty() && state.voice.host.is_ok() => {
                     &["F2 dictate", "Esc close", "Ctrl+G edit"]
                 }
@@ -806,14 +921,16 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                     keys.push("Enter detail");
                 }
             }
-            if !state.tasks.is_empty() {
-                keys.push("/ search");
-            }
             if state.sessions.selected_task_id.is_some() {
                 keys.push(". actions");
-            }
-            if !state.tasks.is_empty() {
-                keys.push("n New prompt");
+                if state.rex_target().is_some() && width < 41 {
+                    keys.push(if width < 35 { "/" } else { "/ search" });
+                }
+                if state.sessions.total_matching > 1 {
+                    keys.push("j/k select");
+                }
+            } else if !state.tasks.is_empty() {
+                keys.push("/ search");
             }
         }
         WorkspaceTab::Missions => {
@@ -974,18 +1091,26 @@ fn draw_tabs(frame: &mut Frame, area: Rect, state: &TuiState) {
     );
 }
 
-fn provider_pill_cell(provider: ProviderKind) -> Cell<'static> {
-    let (label, color) = match provider {
-        ProviderKind::Claude => (" CLAUDE ", PILL_CLAUDE),
-        ProviderKind::Codex => (" CODEX  ", PILL_CODEX),
-        ProviderKind::Antigravity => ("  AGY   ", PILL_AGY),
-    };
-    Cell::from(label).style(
-        Style::default()
-            .fg(BG_SURFACE)
-            .bg(color)
-            .add_modifier(Modifier::BOLD),
-    )
+/// Keep the same two cells in Rex, plain terminals, and screen readers.
+/// No private-use glyphs, emoji selectors, or font detection.
+pub(crate) fn provider(kind: ProviderKind) -> (&'static str, &'static str, Color) {
+    match kind {
+        ProviderKind::Claude => ("* ", "Claude Code", PILL_CLAUDE),
+        ProviderKind::Codex => (">_", "Codex", PILL_CODEX),
+        ProviderKind::Antigravity => ("/\\", "Antigravity", PILL_AGY),
+    }
+}
+
+fn provider_cell(kind: ProviderKind, named: bool) -> Cell<'static> {
+    let (symbol, name, color) = provider(kind);
+    let mut line = Line::styled(symbol, Style::new().fg(color).add_modifier(Modifier::BOLD));
+    if named {
+        line.push_span(Span::styled(
+            format!(" {name}"),
+            Style::new().fg(TEXT_PRIMARY),
+        ));
+    }
+    Cell::from(line)
 }
 
 fn readiness_badge_cell(readiness: &AccountReadiness) -> Cell<'static> {
@@ -1005,22 +1130,45 @@ fn readiness_badge_cell(readiness: &AccountReadiness) -> Cell<'static> {
     }
 }
 
-fn quota_cell(used: Option<BasisPoints>, full: bool) -> Cell<'static> {
-    let Some(bps) = used else {
-        return Cell::from("  n/a").style(Style::default().fg(TEXT_MUTED));
+// Follow AccountReading on Mac. A reset invalidates that meter alone.
+fn meter_values(account: &AccountRecord, now: u64) -> [Option<BasisPoints>; 2] {
+    let Some(usage) = account.usage.as_ref().filter(|usage| {
+        usage.observed_at_secs > 0
+            && usage.observed_at_secs <= now
+            && !matches!(account.readiness, AccountReadiness::SignedOut)
+    }) else {
+        return [None, None];
     };
-    let val = bps.0.min(10_000);
-    let pct = val / 100;
-    let text = if full {
-        format!("{} {pct:>3}%", unicode_bar(val, 8))
-    } else {
-        format!("{pct:>3}%")
-    };
-    Cell::from(text).style(Style::default().fg(bps_color(val)))
+    [usage.five_hour.as_ref(), usage.weekly.as_ref()].map(|window| {
+        let row = window?;
+        (row.used.0 <= 10_000 && row.resets_at_secs.is_none_or(|reset| reset > now))
+            .then_some(row.used)
+    })
 }
 
-fn unicode_bar(used_bps: u16, width: usize) -> String {
-    let clamped = usize::from(used_bps.min(10_000));
+fn remaining_text(used: Option<BasisPoints>) -> String {
+    match used.map(|n| 10_000u16.saturating_sub(n.0)) {
+        None => "n/a".into(),
+        Some(1..=99) => "<1%".into(),
+        Some(left) => format!("{}%", left / 100),
+    }
+}
+
+fn quota_cell(used: Option<BasisPoints>, full: bool) -> Cell<'static> {
+    let Some(bps) = used else {
+        return Cell::from(" n/a").style(Style::default().fg(TEXT_MUTED));
+    };
+    let left = remaining_text(used);
+    let text = if full {
+        format!("{} {left:>4}", unicode_bar(10_000 - bps.0, 8))
+    } else {
+        format!("{left:>4}")
+    };
+    Cell::from(text).style(Style::default().fg(bps_color(bps.0)))
+}
+
+fn unicode_bar(available_bps: u16, width: usize) -> String {
+    let clamped = usize::from(available_bps.min(10_000));
     let filled = (clamped * width + 5_000) / 10_000;
     let filled = filled.min(width);
     let mut s = String::with_capacity(width * 3);
@@ -1038,20 +1186,17 @@ fn bps_color(used_bps: u16) -> Color {
     Color::Rgb(r, g, b)
 }
 
-fn compute_pooled_usage_bps(accounts: &[AccountRecord]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut count: u32 = 0;
-    for acc in accounts {
-        if let Some(window) = acc
-            .usage
-            .as_ref()
-            .and_then(|u| u.five_hour.as_ref().or(u.weekly.as_ref()))
-        {
-            sum += u32::from(window.used.0.min(10_000));
-            count += 1;
-        }
-    }
-    sum.checked_div(count).unwrap_or(0) as u16
+// Keep the header tied to the ready count. Providers and time windows
+// have different limits, so averaging their percentages can mislead.
+fn readiness(accounts: &[AccountRecord]) -> (usize, Option<u16>) {
+    let count = accounts
+        .iter()
+        .filter(|a| a.readiness == AccountReadiness::Ready)
+        .count();
+    let share = (count * 10_000)
+        .checked_div(accounts.len())
+        .map(|n| n as u16);
+    (count, share)
 }
 
 fn format_ttl(secs: u64) -> String {

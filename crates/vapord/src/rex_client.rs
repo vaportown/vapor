@@ -190,6 +190,17 @@ pub trait RexClient: Send + Sync {
     }
 }
 
+// The finished command could have been restarted while the new pane was opening.
+// spec[impl session.archive.close-owned-pane]
+fn close_finished(rex: &(impl RexClient + ?Sized), session: &str, block: &str) {
+    if matches!(
+        rex.block_process(session, block),
+        Ok(Some(BlockProcess::Exited))
+    ) {
+        let _ = rex.close_block(session, block);
+    }
+}
+
 pub(crate) fn spawn_task(
     rex: &(impl RexClient + ?Sized),
     plan: &RoutePlan,
@@ -231,7 +242,7 @@ pub(crate) fn spawn_task(
                 provider,
             );
             if *replaces_anchor && launched.as_ref().is_ok_and(|pane| pane.confirms(plan)) {
-                let _ = rex.close_block(session_id, anchor_block_id);
+                close_finished(rex, session_id, anchor_block_id);
             }
             launched
         }
@@ -504,8 +515,10 @@ impl CliRexClient {
             } => (
                 "session.new_split",
                 json!({"session_id": session_id, "anchor_id": anchor_block_id,
-                       "direction": match direction { SplitDirection::Right => "horizontal", SplitDirection::Below => "vertical" },
-                       "side": "after", "layout": layout}),
+                       "direction": if direction.as_rex_arg()=="right" { "horizontal" } else { "vertical" },
+                       // The API wants the anchor's share, the CLI the new pane's.
+                       "ratio": f64::from(100-direction.added_percent()) / 100.0,
+                       "side": "after", "focus": false, "layout": layout}),
                 session_id.as_str(),
                 window_id.as_str(),
             ),
@@ -568,9 +581,9 @@ impl CliRexClient {
             replaces_anchor: true,
             ..
         } = &plan.placement
-            && spawned.block_id.as_ref() != Some(anchor_block_id)
+            && spawned.confirms(plan)
         {
-            let _ = self.close_block(session, anchor_block_id);
+            close_finished(self, session, anchor_block_id);
         }
         Ok(spawned)
     }
@@ -1353,6 +1366,9 @@ pub fn build_split_block_args(
         "--keep-open".to_string(),
         "--focus=false".to_string(),
     ];
+    if direction.added_percent() != 50 {
+        args.push(format!("--ratio={}", direction.added_percent()));
+    }
     args.extend(pane_command(task_id, provider, vapor_bin, daemon_url));
     args
 }

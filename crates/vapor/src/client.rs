@@ -841,12 +841,11 @@ impl VaporClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, String> {
-        let io_timeout =
-            if method == "POST" && path.split('?').next() == Some("/v1/routing/preview") {
-                ROUTING_PREVIEW_TIMEOUT
-            } else {
-                IO_TIMEOUT
-            };
+        let io_timeout = match (method, path.split('?').next()) {
+            ("POST", Some("/v1/routing/preview")) => ROUTING_PREVIEW_TIMEOUT,
+            ("POST", Some("/v1/dispatch")) if path.contains("?beside=") => Duration::from_secs(60),
+            _ => IO_TIMEOUT,
+        };
         http_request_async_with_auth(
             ep,
             method,
@@ -1530,6 +1529,14 @@ impl VaporClient {
 
     /// Dispatches a prompt to Rex via `vapord` (`POST /v1/dispatch`).
     pub async fn dispatch_task(&self, req: &DispatchRequest) -> Result<DispatchResponse, String> {
+        self.dispatch_from_panel(req, None).await
+    }
+
+    pub(crate) async fn dispatch_from_panel(
+        &self,
+        req: &DispatchRequest,
+        panel: Option<&str>,
+    ) -> Result<DispatchResponse, String> {
         let ep = self
             .endpoint
             .as_ref()
@@ -1541,9 +1548,16 @@ impl VaporClient {
         };
         let body = serde_json::to_vec(req)
             .map_err(|e| format!("failed to serialize dispatch request: {e}"))?;
-        let resp = self
-            .req_async(ep, "POST", "/v1/dispatch", Some(&body))
-            .await?;
+        let path;
+        let target = if let Some(block) =
+            panel.filter(|b| ep.is_local() && vapor_core::dispatch::panel::valid_block(b))
+        {
+            path = format!("/v1/dispatch?beside={block}");
+            path.as_str()
+        } else {
+            "/v1/dispatch"
+        };
+        let resp = self.req_async(ep, "POST", target, Some(&body)).await?;
         if !(200..300).contains(&resp.status) {
             let detail = String::from_utf8_lossy(&resp.body);
             let detail = detail.trim();
@@ -2214,6 +2228,38 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid session JSON from vapord: {e}"))
+    }
+
+    /// Ask the local host to select the pane that is still bound to the visible row.
+    pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {
+        let ep = self.endpoint().filter(|ep| ep.is_local()).ok_or(())?;
+        let fresh = self.get_task(&target.id).await.map_err(|_| ())?;
+        if !vapor_tui::app::same_rex_target(target, &fresh) {
+            return Err(());
+        }
+        let block = target.rex_block.as_deref().ok_or(())?;
+        let mut path = format!(
+            "/v1/tasks/{}/focus?block={}",
+            encode_path_segment(&target.id),
+            encode_path_segment(block)
+        );
+        if let Some(session) = &target.session_id {
+            path.push_str("&wrapper=");
+            path.push_str(&encode_path_segment(&session.0));
+        }
+        let resp = self
+            .req_async(ep, "POST", &path, None)
+            .await
+            .map_err(|_| ())?;
+        if resp.status != 200 {
+            return Err(());
+        }
+        let focus: vapor_proto::FocusTaskResponse =
+            serde_json::from_slice(&resp.body).map_err(|_| ())?;
+        if !focus.focused_block || focus.rex_block != target.rex_block {
+            return Err(());
+        }
+        Ok(focus.needs_app_activate)
     }
 
     /// An older daemon has no versioned routing endpoint and only supports file orders.

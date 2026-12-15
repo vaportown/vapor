@@ -48,35 +48,58 @@ fn caption(node: &ViewNode, default: &str) -> String {
         .join(" ")
         .trim()
         .to_owned(),
-        ViewNode::KeyValueCard { title, rows } => std::iter::once(title.clone())
-            .chain(rows.iter().map(|(k, v)| format!("{k} {v}")))
-            .collect::<Vec<_>>()
-            .join(" · "),
-        ViewNode::Stack { axis, children, .. } => children
-            .iter()
-            .map(|n| caption(n, default))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(if *axis == vapor_proto::StackAxis::Horizontal {
+        ViewNode::KeyValueCard { title, rows } => {
+            let mut text = title.clone();
+            for (k, v) in rows {
+                text.push_str(" · ");
+                text.push_str(k);
+                text.push(' ');
+                text.push_str(v);
+            }
+            text
+        }
+        ViewNode::Stack { axis, children, .. } => {
+            let gap = if *axis == vapor_proto::StackAxis::Horizontal {
                 "  "
             } else {
-                "
-"
-            }),
-        ViewNode::ThreadView { title, posts, .. } => std::iter::once(title.clone())
-            .chain(posts.iter().map(|p| format!("{}  {}", p.author, p.body)))
-            .collect::<Vec<_>>()
-            .join(
-                "
-",
-            ),
-        ViewNode::SectionList { sections } => sections
-            .iter()
-            .flat_map(|s| {
-                std::iter::once(s.title.as_str()).chain(s.items.iter().map(|r| r.title.as_str()))
-            })
-            .collect::<Vec<_>>()
-            .join(" · "),
+                "\n"
+            };
+            let mut text = String::new();
+            for child in children {
+                let part = caption(child, default);
+                if !part.is_empty() {
+                    if !text.is_empty() {
+                        text.push_str(gap);
+                    }
+                    text.push_str(&part);
+                }
+            }
+            text
+        }
+        ViewNode::ThreadView { title, posts, .. } => {
+            let mut text = title.clone();
+            for post in posts {
+                text.push('\n');
+                text.push_str(&post.author);
+                text.push_str("  ");
+                text.push_str(&post.body);
+            }
+            text
+        }
+        ViewNode::SectionList { sections } => {
+            let mut text = String::new();
+            for (i, section) in sections.iter().enumerate() {
+                if i != 0 {
+                    text.push_str(" · ");
+                }
+                text.push_str(&section.title);
+                for row in &section.items {
+                    text.push_str(" · ");
+                    text.push_str(&row.title);
+                }
+            }
+            text
+        }
         ViewNode::IsolatedWebSurface { title, .. } => {
             format!("{title} · Open this page in Vapor on Mac or iOS")
         }
@@ -153,6 +176,10 @@ pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
     }
     if state.may_read_chapters() {
         out.push(("session.chapters".into(), "Read chapters".into()));
+    }
+    // Opening another pane is a built-in command. A lens cannot supply its target.
+    if state.rex_target().is_some() {
+        out.push(("session.rex".into(), "Open in Rex".into()));
     }
     out
 }
@@ -324,24 +351,11 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                 room.min(10)
             };
             let mut caret = None;
+            // A menu item occupies one row. Use the same list for geometry,
+            // rendering, and hit testing even when a label exceeds the width.
+            let menu = (mode == InputMode::ContextMenu).then(|| menu_items(state));
             let text: Text<'static> = match mode {
-                InputMode::ContextMenu => Text::from(
-                    menu_items(state)
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (_, label))| {
-                            format!(
-                                "{} {label}",
-                                if i == state.menu_selection {
-                                    "›"
-                                } else {
-                                    " "
-                                }
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                ),
+                InputMode::ContextMenu => Text::default(),
                 InputMode::Composer => {
                     state.composer_width.set(inner_width);
                     let (text, at) = composer_text(state, inner_width, limit);
@@ -351,7 +365,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                 _ => Text::from(state.draft.clone()),
             };
             let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
-            let rows = paragraph.line_count(inner_width).min(usize::from(limit)) as u16;
+            let rows = menu
+                .as_ref()
+                .map_or_else(|| paragraph.line_count(inner_width), Vec::len)
+                .min(usize::from(limit)) as u16;
             let height = area.height.min(rows.saturating_add(2).max(5));
             let rect = Rect::new(
                 area.x + (area.width - width) / 2,
@@ -367,16 +384,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
             };
             state.record(rect, WidgetId::Overlay);
             frame.render_widget(Clear, rect);
-            if mode == InputMode::ContextMenu {
-                let items = menu_items(state);
+            if let Some(items) = menu {
                 let rows: Vec<_> = items
                     .iter()
                     .enumerate()
                     .map(|(i, (_, label))| {
-                        let text: String = label
-                            .chars()
-                            .map(|c| if c.is_control() { ' ' } else { c })
-                            .collect();
+                        let text = crate::forum_panel::clean(label, false);
                         ListItem::new(text).style(if state.hovered(&WidgetId::MenuItem(i)) {
                             Style::default().add_modifier(Modifier::UNDERLINED)
                         } else {
@@ -680,7 +693,7 @@ fn row_visual<'a>(
                 if row.task.facets.contains_key("session-art") {
                     &row.fallback_glyph
                 } else {
-                    "◆"
+                    crate::ui::provider(row.task.provider).0
                 },
                 row.icon_sha256.as_deref(),
             )
@@ -694,14 +707,17 @@ enum SessionLine<'a> {
     Section(&'a str),
     Title(&'a PresentedSessionRow),
     Turn(&'a PresentedSessionRow, &'a str, bool),
-    Activity(&'a PresentedSessionRow, &'static str),
+    Activity(&'a PresentedSessionRow),
+    Reply(&'a PresentedSessionRow, &'a str),
 }
 
 impl<'a> SessionLine<'a> {
     fn row(&self) -> Option<&'a PresentedSessionRow> {
         match self {
             Self::Section(_) => None,
-            Self::Title(row) | Self::Turn(row, ..) | Self::Activity(row, _) => Some(row),
+            Self::Title(row) | Self::Turn(row, ..) | Self::Activity(row) | Self::Reply(row, _) => {
+                Some(row)
+            }
         }
     }
 
@@ -713,29 +729,63 @@ impl<'a> SessionLine<'a> {
             ),
             Self::Title(row) => {
                 let task = Some(&row.task);
-                let parts = [
-                    row_visual(state, row).0.to_owned(),
-                    session_title(state, &row.task, S::SESSION_ROW_TITLE),
-                    projected(state, task, S::SESSION_ROW_BADGES, ""),
-                    projected(state, task, S::SESSION_ROW_META, &row.project_label),
-                    projected(state, task, S::SESSION_ROW_TRAILING_ACTIONS, ""),
-                ];
-                Line::from(
-                    parts
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("  ")
-                        .replace(['\n', '\r'], " "),
-                )
+                let (_, _, color) = crate::ui::provider(row.task.provider);
+                let symbol = crate::forum_panel::clean(row_visual(state, row).0, false);
+                let title = session_title(state, &row.task, S::SESSION_ROW_TITLE);
+                let mut line = Line::from(vec![
+                    Span::styled(symbol, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::raw(" "),
+                    Span::styled(
+                        crate::forum_panel::clean(&title, false),
+                        Style::new().fg(INK).add_modifier(Modifier::BOLD),
+                    ),
+                ]);
+                for slot in [S::SESSION_ROW_BADGES, S::SESSION_ROW_TRAILING_ACTIONS] {
+                    let badge = projected(state, task, slot, "");
+                    if !badge.is_empty() {
+                        line.push_span(Span::raw("  "));
+                        line.push_span(Span::raw(crate::forum_panel::clean(&badge, false)));
+                    }
+                }
+                line
             }
             Self::Turn(_, text, pending) => {
                 let mut line = summary_line(state, text, pending);
                 line.spans.insert(0, Span::raw("   "));
                 line
             }
-            Self::Activity(_, text) => {
-                Line::styled(format!("   {text}"), Style::default().fg(ACCENT))
+            Self::Reply(_, text) => Line::from(vec![
+                Span::styled("   Reply · ", Style::new().fg(MUTED)),
+                Span::raw(crate::forum_panel::clean(text, false)),
+            ]),
+            Self::Activity(row) => {
+                let (status, tone) = session_status(row);
+                let (_, provider, _) = crate::ui::provider(row.task.provider);
+                let meta = projected(
+                    state,
+                    Some(&row.task),
+                    S::SESSION_ROW_META,
+                    &row.project_label,
+                );
+                let mut line = Line::from(vec![
+                    Span::styled(format!("   {status}"), Style::new().fg(tone)),
+                    Span::styled(format!(" · {provider}"), Style::new().fg(MUTED)),
+                ]);
+                if let Some(mission) = row.task.facets.get("vapor.mission")
+                    && mission["mission_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                    && mission["run_id"].as_str().is_some_and(|id| !id.is_empty())
+                {
+                    line.push_span(Span::styled(" · Mission", Style::new().fg(ACCENT)));
+                }
+                if !meta.is_empty() {
+                    line.push_span(Span::styled(
+                        format!(" · {}", crate::forum_panel::clean(&meta, false)),
+                        Style::new().fg(MUTED),
+                    ));
+                }
+                line
             }
         };
         let mut style = Style::default();
@@ -770,20 +820,92 @@ fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
         .label()
 }
 
-fn summary_text(row: &SessionSummary) -> Option<(&str, &str, bool)> {
-    if let Some(pending) = &row.pending_turn {
-        Some((&pending.request, &pending.response, true))
-    } else if row.source == "supplied_digests" {
-        Some((&row.chapter.summary, &row.latest_turn.summary, false))
-    } else {
-        None
+// spec[impl session.grid.activity]
+fn session_status(row: &PresentedSessionRow) -> (&'static str, Color) {
+    use vapor_proto::{AttentionKind, TaskState};
+    let task = &row.task;
+    if row.bucket == vapor_app_core::SessionBucket::NeedsYou
+        && let Some(attention) = &task.attention
+    {
+        let reason = match attention.kind {
+            AttentionKind::Permission => "Approval",
+            AttentionKind::Question => "Question",
+            AttentionKind::Auth => "Sign in",
+            AttentionKind::Limit => "Quota limit",
+            AttentionKind::Error => "Error",
+        };
+        return (reason, color(surface::WARN));
     }
+    match task.state {
+        TaskState::Working => (live_activity(task), ACCENT),
+        TaskState::Launching => ("Launching", ACCENT),
+        TaskState::Waiting => ("Waiting", ACCENT),
+        TaskState::Idle if row.bucket == vapor_app_core::SessionBucket::Working => {
+            ("Watching PR", ACCENT)
+        }
+        TaskState::Idle => ("Ready", color(surface::OK)),
+        TaskState::Failed => ("Failed", ALERT),
+        TaskState::Exited => ("Ended", MUTED),
+    }
+}
+
+// spec[impl session.summary.generated+2] spec[impl summary.pending.original]
+fn session_sections(
+    state: &TuiState,
+    row: &SessionSummary,
+    prompt: &str,
+) -> Option<crate::session_detail::Sections> {
+    let generated = row.source == "supplied_digests";
+    let pending = row.pending_turn.is_some();
+    let (chapter, latest) = if let Some(preview) = &row.pending_turn {
+        let label = if state.summary_phase.is_some() {
+            "Request"
+        } else {
+            "Request · Summarizing"
+        };
+        (
+            (label, preview.request.as_str()),
+            ("Response", preview.response.as_str()),
+        )
+    } else if let Some(reply) = &row.reply_excerpt {
+        // Keep the verified chapter above the newer local reply. The indexed
+        // activity counts are not a summary of the person's conversation.
+        let first = if generated {
+            ("Chapter", row.chapter.summary.as_str())
+        } else {
+            ("Prompt", prompt)
+        };
+        (first, ("Reply excerpt", reply.summary.as_str()))
+    } else if generated {
+        let label = if row.pending_from.is_some() {
+            "Previous turn"
+        } else {
+            "Latest turn"
+        };
+        (
+            ("Chapter", row.chapter.summary.as_str()),
+            (label, row.latest_turn.summary.as_str()),
+        )
+    } else {
+        return None;
+    };
+    Some(crate::session_detail::Sections {
+        pending,
+        confirmed: (pending && generated).then(|| {
+            [
+                summary_line(state, &row.chapter.summary, false),
+                summary_line(state, &row.latest_turn.summary, false),
+            ]
+        }),
+        chapter: (chapter.0, summary_line(state, chapter.1, pending)),
+        latest: (latest.0, summary_line(state, latest.1, pending)),
+    })
 }
 
 // spec[impl summary.pending.original]
 fn summary_line(state: &TuiState, text: &str, pending: bool) -> Line<'static> {
     use unicode_segmentation::UnicodeSegmentation;
-    let text = text.replace(char::is_control, " ");
+    let text = crate::forum_panel::clean(text, false);
     let Some(phase) = state.summary_phase.filter(|_| pending) else {
         return Line::from(text);
     };
@@ -801,28 +923,26 @@ fn summary_line(state: &TuiState, text: &str, pending: bool) -> Line<'static> {
 
 /// Rendering, hit targets, and Kitty placements all count the same screen lines.
 // spec[impl session.grid.activity]
-fn session_lines(state: &TuiState, height: u16) -> (Vec<SessionLine<'_>>, Option<usize>, usize) {
+fn session_lines(state: &TuiState, height: u16) -> (Vec<SessionLine<'_>>, usize) {
     let mut lines = Vec::new();
-    let mut selected = None;
     let mut offset = 0;
     for section in &state.sessions.sections {
         lines.push(SessionLine::Section(&section.title));
         for row in &section.rows {
             let first = lines.len();
             lines.push(SessionLine::Title(row));
+            lines.push(SessionLine::Activity(row));
             if let Some(summary) = state.session_summary(&row.task) {
-                if summary.source == "supplied_digests" {
+                if summary.source == "supplied_digests" && summary.reply_excerpt.is_none() {
                     lines.push(SessionLine::Turn(row, &summary.latest_turn.summary, false));
                 }
                 if let Some(pending) = &summary.pending_turn {
                     lines.push(SessionLine::Turn(row, &pending.response, true));
+                } else if let Some(reply) = &summary.reply_excerpt {
+                    lines.push(SessionLine::Reply(row, &reply.summary));
                 }
             }
-            if row.task.state == vapor_proto::TaskState::Working {
-                lines.push(SessionLine::Activity(row, live_activity(&row.task)));
-            }
             if row.selected {
-                selected = Some(first);
                 offset = lines
                     .len()
                     .saturating_sub(usize::from(height.saturating_sub(2)))
@@ -832,7 +952,7 @@ fn session_lines(state: &TuiState, height: u16) -> (Vec<SessionLine<'_>>, Option
                 while offset < first
                     && matches!(
                         lines[offset],
-                        SessionLine::Turn(..) | SessionLine::Activity(..)
+                        SessionLine::Turn(..) | SessionLine::Activity(..) | SessionLine::Reply(..)
                     )
                 {
                     offset += 1;
@@ -840,7 +960,7 @@ fn session_lines(state: &TuiState, height: u16) -> (Vec<SessionLine<'_>>, Option
             }
         }
     }
-    (lines, selected, offset)
+    (lines, offset)
 }
 
 pub(crate) fn visible_rows(
@@ -859,7 +979,7 @@ pub(crate) fn visible_rows(
     if rect.width < 4 || rect.height < 3 {
         return vec![];
     }
-    let (lines, _, offset) = session_lines(state, rect.height);
+    let (lines, offset) = session_lines(state, rect.height);
     lines
         .into_iter()
         .skip(offset)
@@ -921,26 +1041,18 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let list_area = session_list_area(area, state.detail_open);
     if let Some(rect) = list_area {
-        let (cells, selected, offset) = session_lines(state, rect.height);
-        let lines = cells
-            .iter()
-            .map(|line| line.render(state))
-            .collect::<Vec<_>>();
-        let list = List::new(lines)
-            .block(block(title.as_str()))
-            .highlight_style(Style::default().bg(color(surface::SELECTION)).fg(INK));
-        let mut cursor = ListState::default()
-            .with_selected(selected)
-            .with_offset(offset);
-        frame.render_stateful_widget(list, rect, &mut cursor);
-        let inner = block("").inner(rect);
+        let (cells, offset) = session_lines(state, rect.height);
+        let border = block(if state.sessions.query.is_empty() {
+            ""
+        } else {
+            title.as_str()
+        });
+        let inner = border.inner(rect);
+        let visible = &cells[offset..cells.len().min(offset + usize::from(inner.height))];
+        let list = List::new(visible.iter().map(|line| line.render(state))).block(border);
+        frame.render_widget(list, rect);
         state.record(inner, WidgetId::Sessions);
-        for (i, line) in cells
-            .iter()
-            .skip(cursor.offset())
-            .take(usize::from(inner.height))
-            .enumerate()
-        {
+        for (i, line) in visible.iter().enumerate() {
             if let Some(row) = line.row() {
                 state.record(
                     Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
@@ -964,7 +1076,11 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut body = Text::from(vec![
         Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
         Line::styled(
-            format!("{} · {}", t.project, t.provider.as_str()),
+            format!(
+                "{} · {}",
+                crate::forum_panel::clean(&t.project, false),
+                crate::ui::provider(t.provider).1
+            ),
             Style::default().fg(MUTED),
         ),
         Line::default(),
@@ -979,10 +1095,11 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             &t.headline,
         )));
     }
-    let row = state.session_summary(t);
-    let summary = row.and_then(summary_text);
-    if summary.is_none() || state.slot(Some(t), S::SESSION_DETAIL_BODY_CARDS).is_some() {
-        let fallback = if summary.is_none() { &t.prompt } else { "" };
+    let sections = state
+        .session_summary(t)
+        .and_then(|row| session_sections(state, row, &t.prompt));
+    if sections.is_none() || state.slot(Some(t), S::SESSION_DETAIL_BODY_CARDS).is_some() {
+        let fallback = if sections.is_none() { &t.prompt } else { "" };
         let content = projected(state, Some(t), S::SESSION_DETAIL_BODY_CARDS, fallback);
         if !content.is_empty() {
             body.push_line("");
@@ -1012,28 +1129,6 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         height: inner.height.saturating_sub(graphic_height),
         ..inner
     };
-    // spec[impl session.summary.generated+2]
-    // spec[impl summary.pending.original]
-    let sections = summary.map(|(chapter, turn, pending)| {
-        let labels = match (pending, state.summary_phase) {
-            (true, None) => ["Request · Summarizing", "Response"],
-            (true, Some(_)) => ["Request", "Response"],
-            (false, _) => ["Chapter", "Latest turn"],
-        };
-        crate::session_detail::Sections {
-            pending,
-            confirmed: row
-                .filter(|s| pending && s.source == "supplied_digests")
-                .map(|s| {
-                    [
-                        summary_line(state, &s.chapter.summary, false),
-                        summary_line(state, &s.latest_turn.summary, false),
-                    ]
-                }),
-            chapter: (labels[0], summary_line(state, chapter, pending)),
-            latest: (labels[1], summary_line(state, turn, pending)),
-        }
-    });
     let body = crate::wrapped::Wrapped::new(body, text.width);
     crate::session_detail::draw(frame, state, text, inner.bottom(), body, sections);
     if state.editor == InputMode::Normal

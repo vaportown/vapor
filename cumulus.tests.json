@@ -3696,6 +3696,39 @@
       "after": "",
       "expect": ["dispatch.provider"]
     },
+    "panel.width": {
+      "path": "crates/vapor-core/src/dispatch/panel.rs",
+      "before": "const COLUMNS: usize = 6;",
+      "after": "const COLUMNS: usize = 7;",
+      "expect": ["dispatch.panel"],
+      "expectBroken": ["dispatch.panel"]
+    },
+    "panel.height": {
+      "path": "crates/vapor-core/src/dispatch/panel.rs",
+      "before": "const ROWS: usize = 3;",
+      "after": "const ROWS: usize = 4;",
+      "expect": ["dispatch.panel"]
+    },
+    "panel.outside": {
+      "path": "crates/vapor-core/src/dispatch/panel.rs",
+      "before": "fn mixed_tab_keeps_both_axis_limits_at_every_launch()",
+      "after": "fn mixed_tab_keeps_its_limits()",
+      "expect": []
+    },
+    "panel.placement": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "up to six columns and three rows",
+      "after": "up to eight columns and four rows",
+      "expect": ["dispatch.panel"]
+    },
+    "panel.focus": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "on a live session to open its pane",
+      "after": "on a live session to close its pane",
+      "expect": ["dispatch.panel"]
+    },
     "placement.bucket-table": {
       "path": "crates/vapor-core/src/routing_config.rs",
       "before": "if name == \"buckets\" {",

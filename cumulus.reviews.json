@@ -23,17 +23,23 @@
     "evidence": "Compared both README SVG files byte for byte with the render from vapor-diagrams 3c1dcfa. The light and dark versions contain the doctor and sessions commands, the three plugin actions in state.rs, and the same card IDs. Changing a visible label to a retired term failed the language check. The revised caption describes the same lease, harness selection, and plugin paths in both diagrams.",
     "fingerprint": "8b2d371d1607e10e5a75d991d31ec4a21ab5474b7bb4760ed52ae924b63924b3"
   },
+  "dispatch.panel": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "The local CLI and daemon built against 062de4a2 ran in an isolated Rex session. Sending from an 80 by 24 list kept focus, then o selected the exact new pane. Seventeen workers filled six columns and three rows with the list. Two more shared another tab. An ended wrapper kept its running program until Rex confirmed exit. Tests also covered a refused split, restart, stale focus, and an explicit pane limit.",
+    "fingerprint": "85fbcdfea287afc7745ef72364ed917f7108d4d9c03956dbe40807b0d517a7bf"
+  },
   "dispatch.placement": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket. Compared both tables at 0528ec5 with the Rex dispatch fixtures. The custom release bucket takes precedence, the migration rule caps each window at one, and the hook moves the request to release. Replayed the guide TOML and JSON, 28 dispatch and parser tests, and the 200-seed placement simulation. Edits to the bucket header, keyword binding, window key, and both cap assignments reach the guide. The release example carries its section header in the same retrieval passage.",
-    "fingerprint": "872fd69b461c5518b59f01de88a5ef4f596978e3d9e143e464b59aadcc9aeadd"
+    "date": "2026-12-15",
+    "evidence": "On 062de4a2 plus the panel changes, 27 dispatch tests passed, including the seeded grid and custom bucket cases. The daemon fixture filled a two-by-two group before opening the next, used an open slot first, and left a restarted command alone. Four routing plugin tests covered redirects, invalid paths, and failed hooks.",
+    "fingerprint": "95082c67e9498f2559a35738eb2ccedb4abf2a1e19a903964cbad83f7e57a7f6"
   },
   "dispatch.provider": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On fae22944 with the dispatch fix, the guide fixture and daemon tests confirm the configured default, matching and unmatched rules, and the routing hook with and without --provider. The flag wins while the hook places the pane. Paired dispatch refused a conflicting model before opening Rex. With only a simulated Antigravity harness, the 0.7.34 CLI refused a Codex rule and default, and started Antigravity on Auto. PTY tests confirmed the initial choice and rotation after a limit.",
-    "fingerprint": "eb549ce8b8b3355c90a19f53349d1573027e95523efe1445b21b5a5214eeef34"
+    "evidence": "At base 062de4a2 with the terminal layout change, resolve_route_intent tracks provider and window choices separately. The daemon API tests ran the routing hook with and without a pinned client, kept the requested provider at launch, and accepted the tab override. Failure and invalid route fixtures kept the default or configured limit.",
+    "fingerprint": "1b43eb16ab962777af937f7083719c004d025d99e71a9513d1f6db81d38b3ddf"
   },
   "event.content": {
     "assessment": "supported",

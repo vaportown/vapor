@@ -8,6 +8,8 @@ use vapor_proto::{ProjectInfo, ProviderKind};
 
 use crate::routing_config::{RouteOverride, RoutingConfig};
 
+pub mod panel;
+
 /// Default maximum number of panes (blocks) allowed in a single Rex window before
 /// spilling into a new window (`<bucket>-2`, `<bucket>-3`, ...). Four panes tile as a 2×2
 /// grid, the most that stays readable side by side.
@@ -79,6 +81,10 @@ pub enum SplitDirection {
     #[default]
     Right,
     Below,
+    /// The anchor keeps one third so the next split can form equal columns.
+    RightTwoThirds,
+    /// The anchor keeps one third so the next split can form equal rows.
+    BelowTwoThirds,
 }
 
 impl SplitDirection {
@@ -86,8 +92,16 @@ impl SplitDirection {
     #[must_use]
     pub const fn as_rex_arg(self) -> &'static str {
         match self {
-            Self::Right => "right",
-            Self::Below => "below",
+            Self::Right | Self::RightTwoThirds => "right",
+            Self::Below | Self::BelowTwoThirds => "below",
+        }
+    }
+
+    /// Percentage of the split given to the new pane.
+    pub const fn added_percent(self) -> u16 {
+        match self {
+            Self::Right | Self::Below => 50,
+            Self::RightTwoThirds | Self::BelowTwoThirds => 67,
         }
     }
 }
@@ -188,6 +202,7 @@ impl RouteIntent {
 /// Declarative result retaining the logical target for safe plugin composition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDispatch {
+    pub placement_pinned: bool,
     pub provider_pinned: bool,
     pub intent: RouteIntent,
     pub provider: ProviderKind,
@@ -246,7 +261,7 @@ pub fn route_dispatch_with_config(
     max_panes_per_window: usize,
     config: &RoutingConfig,
 ) -> RoutePlan {
-    let (intent, _, cap, _) = resolve_route_intent(
+    let (intent, _, cap, _, _) = resolve_route_intent(
         prompt,
         explicit_project,
         explicit_cwd,
@@ -274,7 +289,7 @@ pub fn resolve_dispatch_with_config(
     max_panes_per_window: usize,
     config: &RoutingConfig,
 ) -> ResolvedDispatch {
-    let (intent, provider, cap, provider_pinned) = resolve_route_intent(
+    let (intent, provider, cap, provider_pinned, placement_pinned) = resolve_route_intent(
         prompt,
         explicit_project,
         explicit_cwd,
@@ -287,6 +302,7 @@ pub fn resolve_dispatch_with_config(
     );
     ResolvedDispatch {
         plan: intent.clone().into_plan(rex_sessions, cap),
+        placement_pinned,
         intent,
         provider,
         provider_pinned,
@@ -305,7 +321,7 @@ fn resolve_route_intent(
     default_cwd: &str,
     max_panes_per_window: usize,
     config: &RoutingConfig,
-) -> (RouteIntent, ProviderKind, usize, bool) {
+) -> (RouteIntent, ProviderKind, usize, bool, bool) {
     let mut cap = config
         .max_panes_per_window
         .unwrap_or(max_panes_per_window)
@@ -322,7 +338,9 @@ fn resolve_route_intent(
         default_cwd,
     );
 
-    let base_window = classify_window_bucket_with_config(prompt_body, config);
+    let custom = custom_window_bucket(prompt_body, config);
+    let mut placement_pinned = config.max_panes_per_window.is_some() || custom.is_some();
+    let base_window = custom.unwrap_or_else(|| classify_window_bucket(prompt_body).to_owned());
     let pane_label = make_pane_slug(prompt_body);
     // Apply policy to the requested bucket before computing live placement; a
     // spill suffix in one session must not become the bucket in another session.
@@ -340,12 +358,22 @@ fn resolve_route_intent(
         .unwrap_or(ProviderKind::Claude);
     if let Some(rule) = config.matching_rule(&intent.project, &intent.cwd, prompt, Some(provider)) {
         let overrides = rule.to_route_override();
+        placement_pinned |= overrides.pins_placement();
         provider_pinned |= overrides.provider.is_some();
         provider = overrides.provider.unwrap_or(provider);
         cap = overrides.max_panes_per_window.unwrap_or(cap).max(1);
         intent = override_route_intent(intent, &overrides);
     }
-    (intent, provider, cap, provider_pinned)
+    (intent, provider, cap, provider_pinned, placement_pinned)
+}
+
+impl RouteOverride {
+    /// A rule or plugin which names a tab, session, or limit wins over the panel.
+    pub fn pins_placement(&self) -> bool {
+        self.session_label.is_some()
+            || self.window_label.is_some()
+            || self.max_panes_per_window.is_some()
+    }
 }
 
 /// Applies sanitized [`RouteOverride`] fields on top of `base` and recalculates
@@ -670,6 +698,11 @@ pub fn classify_window_bucket(prompt: &str) -> &'static str {
 /// Classifies the prompt into a Rex window bucket, checking custom `config.buckets`
 /// (in deterministic `BTreeMap` order) before built-in `ci`/`ui`/`auth`/`main`.
 pub fn classify_window_bucket_with_config(prompt: &str, config: &RoutingConfig) -> String {
+    custom_window_bucket(prompt, config)
+        .unwrap_or_else(|| classify_window_bucket(prompt).to_owned())
+}
+
+fn custom_window_bucket(prompt: &str, config: &RoutingConfig) -> Option<String> {
     if !config.buckets.is_empty() {
         let tokens: Vec<_> = tokenize_alnum(prompt).collect();
         let prompt_lower = prompt.to_ascii_lowercase();
@@ -690,11 +723,11 @@ pub fn classify_window_bucket_with_config(prompt: &str, config: &RoutingConfig) 
                 }
             });
             if matched {
-                return clean_bucket;
+                return Some(clean_bucket);
             }
         }
     }
-    classify_window_bucket(prompt).to_string()
+    None
 }
 
 /// Builds a concise 2-3 word lowercase hyphenated pane slug (max 28 chars, fallback `"task"`).
@@ -1743,23 +1776,29 @@ mod tests {
         )
     }
 
-    /// Splits `anchor` the way Rex does: the anchor keeps the left or top half and the new
+    /// Splits `anchor` the way Rex does: the anchor keeps the left or top share and the new
     /// block follows it in layout order.
-    fn apply_split(window: &mut RexWindowInfo, anchor: &str, direction: SplitDirection, new: &str) {
+    pub(super) fn apply_split(
+        window: &mut RexWindowInfo,
+        anchor: &str,
+        direction: SplitDirection,
+        new: &str,
+    ) {
         let at = window
             .slots
             .iter()
             .position(|s| s.block_id == anchor)
             .expect("anchor is in the window");
         let old = window.slots[at].clone();
+        let keep = |span: u16| span * (100 - direction.added_percent()) / 100;
         let (kept, added) = match direction {
-            SplitDirection::Right => (
-                slot(anchor, old.x, old.y, old.w / 2, old.h),
-                slot(new, old.x + old.w / 2, old.y, old.w / 2, old.h),
+            SplitDirection::Right | SplitDirection::RightTwoThirds => (
+                slot(anchor, old.x, old.y, keep(old.w), old.h),
+                slot(new, old.x + keep(old.w), old.y, old.w - keep(old.w), old.h),
             ),
-            SplitDirection::Below => (
-                slot(anchor, old.x, old.y, old.w, old.h / 2),
-                slot(new, old.x, old.y + old.h / 2, old.w, old.h / 2),
+            SplitDirection::Below | SplitDirection::BelowTwoThirds => (
+                slot(anchor, old.x, old.y, old.w, keep(old.h)),
+                slot(new, old.x, old.y + keep(old.h), old.w, old.h - keep(old.h)),
             ),
         };
         window.slots[at] = kept;

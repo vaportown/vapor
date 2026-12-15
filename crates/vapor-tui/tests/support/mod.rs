@@ -15,6 +15,15 @@ pub fn checkpoint(state: &TuiState, cols: u16, name: &str) -> String {
 }
 
 pub fn surface(cols: u16, name: &str, draw: impl FnOnce(&mut ratatui::Frame<'_>)) -> String {
+    sized_surface(cols, 22, name, draw)
+}
+
+pub fn sized_surface(
+    cols: u16,
+    rows: u16,
+    name: &str,
+    draw: impl FnOnce(&mut ratatui::Frame<'_>),
+) -> String {
     static MAPPED: OnceLock<BTreeSet<String>> = OnceLock::new();
     let names = MAPPED.get_or_init(|| {
         let map: serde_json::Value =
@@ -32,7 +41,7 @@ pub fn surface(cols: u16, name: &str, draw: impl FnOnce(&mut ratatui::Frame<'_>)
         names.contains(name),
         "Add {name} to a terminal step in vlint.journeys.json"
     );
-    let mut terminal = Terminal::new(TestBackend::new(cols, 22)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(cols, rows)).unwrap();
     terminal.draw(draw).unwrap();
     let buffer = terminal.backend().buffer();
     let mut text = String::new();
@@ -50,8 +59,9 @@ pub fn surface(cols: u16, name: &str, draw: impl FnOnce(&mut ratatui::Frame<'_>)
         return text;
     };
     let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="396"><rect width="100%" height="100%" fill="#101010"/><g font-family="monospace" font-size="14">"##,
-        cols * 9
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}"><rect width="100%" height="100%" fill="#101010"/><g font-family="monospace" font-size="14">"##,
+        u32::from(cols) * 9,
+        u32::from(rows) * 18
     );
     let rgb = |c: Color, default: &str| match c {
         Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
@@ -60,7 +70,7 @@ pub fn surface(cols: u16, name: &str, draw: impl FnOnce(&mut ratatui::Frame<'_>)
     };
     // Paint all backgrounds first so the second cell of a wide glyph cannot hide its ink.
     let mut ink = String::new();
-    for y in 0..22 {
+    for y in 0..rows {
         for x in 0..cols {
             let cell = &buffer[(x, y)];
             let mut fg = rgb(cell.fg, "#f2f2f0");

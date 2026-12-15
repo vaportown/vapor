@@ -1631,6 +1631,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let feed = std::cell::RefCell::new(feed.take());
                 let mut refresh_after_setup = first_run;
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
+                let rex_panel = std::cell::RefCell::new(crate::rex_panel::RexPanel::default());
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
                 let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
@@ -1675,6 +1676,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         },
                         Some(TuiAction::ReadChapters) => {
                             summary_panel.borrow_mut().read_chapters(state, &handle);
+                        }
+                        Some(TuiAction::LoadSummaries(visible)) => {
+                            summary_panel.borrow_mut().start(state, &visible, &handle);
+                        }
+                        Some(TuiAction::OpenInRex(task)) => {
+                            rex_panel.borrow_mut().focus(task, &client, &handle);
                         }
                         Some(TuiAction::LoadVisuals(visible)) => {
                             let mut panel = summary_panel.borrow_mut();
@@ -1765,23 +1772,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             }
                         }
                         Some(TuiAction::Dispatch(prompt)) => {
-                            let req = DispatchRequest {
-                                prompt,
-                                project: None,
-                                cwd: None,
-                                provider: None,
-                                host_id: None,
-                            };
-                            match handle.block_on(client.dispatch_task(&req)) {
-                                Ok(resp) => {
-                                    state.accept_task(resp.task);
-                                    if let Some(session) = &mut *feed.borrow_mut() {
-                                        session.after_mutation();
-                                    }
-                                    state.status_message = Some("Session dispatched".into());
-                                }
-                                Err(err) => state.status_message = Some(err),
-                            }
+                            rex_panel
+                                .borrow_mut()
+                                .dispatch(state, prompt, &client, &handle);
                         }
                         None if status.get() == FeedStatus::Active => {
                             // The helper may have read the pool before setup added harnesses.
@@ -1815,6 +1808,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                         if status.get() == FeedStatus::Denied {
                             state.set_session_slots(None, &[], Default::default());
+                        }
+                        if rex_panel
+                            .borrow_mut()
+                            .collect(state, status.get() != FeedStatus::Denied)
+                            && let Some(session) = &mut *feed.borrow_mut()
+                        {
+                            session.after_mutation();
                         }
                         summary_panel
                             .borrow_mut()

@@ -68,6 +68,8 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 
 Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. If the host advertises `history-reply-excerpt-v1`, a local reader can request a short, redacted final reply for a completed turn without a summary. A wrapped session cannot read that private history.
 
+In a local Rex pane, the person can run `vapor tui`, press 1 for Sessions, and press `n` to start a session beside the list. Press `o` on a live session to open its pane. Routing rules can choose a different tab.
+
 ## Resume a conversation
 
 - To continue a Codex conversation, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex. Vapor session IDs identify different records. `vapor codex` can choose a different login.

@@ -63,6 +63,9 @@ Run `vapor routing preview taste` from the project to inspect one class. Use `va
 
 ### Where the pane goes
 
+<!-- watch[dispatch.panel] -->
+For prompts you send from [Sessions in a local Rex pane](../README.md#rex-session-dispatch-and-routingtoml), Vapor tries the tab that holds the list first. Use `set_window` or `max_panes_per_window` to choose the placement yourself.
+
 <!-- claim[dispatch.placement] -->
 A bucket groups prompts into windows. Vapor checks custom buckets in order by name before trying `ci`, `ui`, `auth`, and the fallback `main`. A keyword made of ASCII letters and digits matches a whole token, so `deploy` skips `deployment`. A phrase or a keyword containing punctuation matches a substring. A rule can replace the bucket with `set_window`.
 
