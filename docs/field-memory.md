@@ -136,7 +136,9 @@ Index only approved documents. Scope the cache by repository and embedding model
 
 A marker and a matching term can return the same watch twice. Validate every row before combining citations. In one export, show identical rows once at each `key`, `line`, `startLine`, and `endLine`. Keep both a claim and a watch on the same line. If two rows for the same key and location disagree, discard the export.
 
-Run `bash scripts/test-cumulus-field.sh` with Cumulus 0.14 or later to replay changes in a temporary copy. The replay moves part of the paragraph into a second guide. Once it stages that file, Cumulus reports the words that lost their claim. Adding a selector restores coverage. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. Removing the neighboring grant review blocks a citation even after the evidence limit matches again.
+Run `bash scripts/test-cumulus-field.sh` with Cumulus 0.16 or later to replay changes in a temporary copy. A new heading repeats the limit outside the reviewed paragraph. The strict export stays the same. The comparison flags the heading in the new file and in the old one after a rewrite. Marking the heading puts it under review.
+
+The replay moves part of the paragraph into a second guide. Once it stages that file, Cumulus reports the words that lost their claim. Adding a selector restores coverage. Moving the paragraph updates its citation. Qualifying the sentence changes its embedding key and reopens the review. Raising the limit in the validator invalidates the evidence while preserving the key. Removing the neighboring grant review blocks a citation even after the evidence limit matches again.
 
 ## Replay a review with Field
 

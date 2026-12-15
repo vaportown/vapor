@@ -73,6 +73,73 @@ def check_trail(vapor, home, env, page, session):
                                     input_written=1, client_advanced=1)
 
 
+def check_input(home, frame, subject, instance, person, draw, received):
+    """Compare the child's bytes with the reviewed text, separately from host receipts."""
+    first, second = "Keep  both résumé files.", "Try the other example."
+    for name, text in (("first", first), ("second", second)):
+        (home / name).write_text(frame("CLAUDE_IDLE").replace("❯ ", "❯ " + text))
+    (home / "working").write_text(frame("CLAUDE_WORKING"))
+    (home / "approval").write_text(frame("CLAUDE_COMMAND_APPROVAL"))
+    prefix = received()
+
+    def call(op, data):
+        return person("input", op, data)
+
+    def available(idle):
+        code, state = call("read", subject)
+        if code == 200 and state["idle"] is idle:
+            target = state["target"]
+            assert target["subject"] == subject and target["instance"] == instance
+            return state
+
+    def send(offer, n, text, timing):
+        request_id = f"{n:032x}"
+        message = dict(target=offer["target"], prompt_revision=offer["prompt_revision"],
+                       request_id=request_id, text=text, timing=timing)
+        assert call("send", message) == (200, dict(request_id=request_id, phase="queued"))
+        return dict(subject=subject, request_id=request_id)
+
+    def settled(key, phase):
+        return call("status", key) == (200, dict(request_id=key["request_id"], phase=phase))
+
+    def echo(before, text, name):
+        pasted = before + text.encode()
+        wait_for(lambda: received() == pasted, "expected the reviewed line without Enter")
+        draw(name)
+        entered = pasted + b"\r"
+        wait_for(lambda: received() == entered, "expected one Enter after the echo")
+        draw("working")
+        return entered
+
+    initial = wait_for(lambda: available(True), "missing input at the idle editor")
+    target = initial["target"]
+    stale = dict(target, generation=("b" if target["generation"][0] == "a" else "a") + target["generation"][1:])
+    draft = dict(request_id="a" * 32, text=first, timing="reply",
+                 prompt_revision=initial["prompt_revision"])
+    assert call("send", dict(draft, target=stale))[0] in (None, 409)
+    sent = send(initial, 1, first, "reply")
+    one = echo(prefix, first, "first")
+    wait_for(lambda: settled(sent, "submitted"), "missing reply acknowledgment")
+    busy = wait_for(lambda: available(False), "missing busy input offer")
+    assert call("send", dict(draft, target=busy["target"]))[0] in (None, 409)
+    cancelled = send(busy, 2, first, "queue")
+    assert call("cancel", cancelled) == (200, dict(request_id=cancelled["request_id"], phase="cancelled"))
+    queued = send(busy, 3, second, "queue")
+    assert send(busy, 3, second, "queue") == queued
+    draw("approval")
+    wait_for(lambda: call("read", subject)[0] in (None, 404), "permission must suspend replies")
+    assert received() == one and settled(queued, "queued")
+    draw("idle")
+    both = echo(one, second, "second")
+    wait_for(lambda: settled(queued, "submitted"), "missing queued reply acknowledgment")
+    draw("idle")
+    ready = wait_for(lambda: available(True), "missing input after the short turn")
+    assert ready["target"] == target and ready["prompt_revision"] != initial["prompt_revision"]
+    assert call("send", dict(draft, target=target))[0] in (None, 409)
+    assert settled(cancelled, "cancelled") and received() == both
+    return both
+
+
 def exercise(binaries, home, parent_namespace, read_trail):
     if parent_namespace is not None:
         helpers["check_namespace"](parent_namespace)
@@ -127,16 +194,19 @@ def exercise(binaries, home, parent_namespace, read_trail):
         except OSError:
             return False
 
-    def approval(op, data):
-        route = "/v2/session-approval/" + op
+    def person(command, op, data):
+        route = ("/v2/session-approval/" if command == "approve" else "/v2/session-input/") + op
         if parent_namespace is None or op == "sync":
             return request(route, data, True)
-        result = subprocess.run([binaries / "vapor", "sessions", "approve", op, "--stdin"],
+        result = subprocess.run([binaries / "vapor", "sessions", command, op, "--stdin"],
                                 input=json.dumps(data).encode(), cwd=project, env=env,
                                 capture_output=True, timeout=5)
         if result.returncode == 0:
             return 200, json.loads(result.stdout)
         return None, None
+
+    def approval(op, data):
+        return person("approve", op, data)
 
     def draw(name):
         staged = home / "next"
@@ -152,6 +222,7 @@ def exercise(binaries, home, parent_namespace, read_trail):
     def check_launch_offer():
         code, meta = request("/v2/meta")
         assert code == 200
+        assert any(f["name"] == "local-session-input-v1" for f in meta["features"])
         approval, = (f for f in meta["features"] if f["name"] == "local-session-vapor-approve-v1")
         levels = approval.get("levels")
         assert isinstance(levels, list) and "launch-choice-v1" in levels
@@ -224,11 +295,12 @@ def exercise(binaries, home, parent_namespace, read_trail):
             trace, page = wait_for(launch_choice_trace, "no scoped, confirmed launch-choice receipt")
             if read_trail:
                 check_trail(binaries / "vapor", home, env, page, subject["session_id"])
+            delivered = check_input(home, frame, subject, first["instance"], person, draw, received)
             daemon.terminate()
             daemon.wait(timeout=5)
             draw("folder")
             time.sleep(1)
-            assert received() == b"\r"
+            assert received() == delivered
             with process(host, project, env):
                 wait_for(ready, "private host did not restart")
                 check_launch_offer()
@@ -237,7 +309,7 @@ def exercise(binaries, home, parent_namespace, read_trail):
                 draw("folder")
                 again = wait_for(lambda: effective(False), "private wrapper did not rebind the Off choice")
                 assert (again["subject"], again["instance"], again["revision"]) == (subject, off["instance"], off["revision"])
-                assert received() == b"\r"
+                assert received() == delivered
                 after_restart, _ = launch_choice_trace()
                 assert all(after_restart.get(key) == phases for key, phases in trace.items())
 
@@ -259,4 +331,4 @@ if __name__ == "__main__":
             (package,) = extracted.iterdir()
         # A release must include the helper. Debug-only builds can exercise the wrapper alone.
         exercise(package, home, args.person_cli, archive_input or any(package.glob("vapor-trail-*")))
-    print("Session approval, PTY, private host restart and exact wrapper acknowledgment passed.")
+    print("Session approval, personal replies, PTY, private host restart and exact wrapper acknowledgment passed.")

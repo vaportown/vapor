@@ -27,6 +27,7 @@ use vapor_proto::{
 };
 
 mod checkpoint;
+mod input;
 
 const WATCH: Duration = Duration::from_secs(10);
 const FRESH: Duration = Duration::from_secs(30);
@@ -35,6 +36,18 @@ type Error = StatusCode;
 
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>);
+
+impl Sessions {
+    /// Returns the live wrapper's reported permission limits for `session_id` if a fresh
+    /// presence record exists on this daemon.
+    pub(crate) fn permission_limits(&self, session_id: &str) -> Option<Limits> {
+        let sessions = self.0.lock().ok()?;
+        sessions
+            .get(session_id)
+            .filter(|presence| presence.seen.elapsed() < FRESH)
+            .map(|presence| presence.limits)
+    }
+}
 struct Presence {
     subject: Subject,
     instance: String,
@@ -46,10 +59,12 @@ struct Presence {
     applied: Option<u32>,
     seen: Instant,
     wake: watch::Sender<()>,
+    input: Option<input::Offer>,
 }
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
+        .merge(input::routes())
         .route("/session-approval/read", post(read))
         .route("/session-approval/set", post(set))
         .route("/session-approval/sync", post(sync))
@@ -285,6 +300,7 @@ fn synchronize(
                 applied: None,
                 seen: now,
                 wake: watch::channel(()).0,
+                input: None,
             });
             if live.subject != subject
                 || live.pid != pid

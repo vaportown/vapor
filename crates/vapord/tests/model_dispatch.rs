@@ -221,6 +221,24 @@ esac
     assert!(state.list_tasks().is_empty());
     std::fs::remove_file(home.join("unreadable")).unwrap();
     std::fs::remove_file(home.join("withdrawn")).unwrap();
+    let config = home.join(".config/vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("routing.toml"),
+        "[[rules]]\nprompt_contains = ['migration']\nset_provider = 'codex'\n\
+         [[rules]]\nprompt_contains = ['read the file']\nset_provider = 'antigravity'\n",
+    )
+    .unwrap();
+    let (status, reason) = send(&mut wire, &host.0, "hydrogen", "Review the migration").await;
+    assert_eq!(status, 422, "{reason}");
+    assert!(
+        reason["error"]
+            .as_str()
+            .unwrap()
+            .contains("assigned provider")
+    );
+    assert!(!home.join("pane-argv").exists());
+    assert!(state.list_tasks().is_empty());
     let (status, receipt) = send(&mut wire, &host.0, "hydrogen", prompt).await;
     assert_eq!(status, 200, "{receipt}");
     let task = &receipt["task"];
@@ -238,9 +256,12 @@ esac
     let routing = &task["facets"]["vapor.routing"];
     assert_eq!(routing["choice"], "hydrogen");
     assert_eq!(routing["family_order"], json!(["hydrogen"]));
+    assert!(task["facets"].get("vapor.initial_provider").is_none());
     assert_eq!(state.list_tasks().len(), 1);
     let (status, receipt) = send(&mut wire, &host.0, "hydrogen", "read the file").await;
     assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["task"]["provider"], "antigravity");
+    assert_eq!(receipt["task"]["facets"]["vapor.initial_provider"], true);
     let file_task_id = receipt["task"]["id"].as_str().unwrap().to_owned();
     let prompt = receipt["task"]["prompt"].as_str().unwrap();
     assert!(prompt.contains("vapor files cat f_"), "{prompt}");

@@ -240,6 +240,27 @@ impl VaporStore {
     #[doc(hidden)]
     pub fn enable_search_log_capped(&self, cap: u64, step: u64) -> Result<(), String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .conn
+            .query(
+                "SELECT 1 WHERE (
+                     SELECT COUNT(*) FROM sqlite_master
+                     WHERE (type = 'table' AND name = '_vapor_search_log')
+                        OR (type = 'trigger' AND name IN (
+                            'trg_search_log_ins',
+                            'trg_search_log_upd',
+                            'trg_search_log_del',
+                            'trg_search_log_decision',
+                            'trg_search_log_cap'
+                        ))
+                 ) = 6
+                 AND EXISTS(SELECT 1 FROM _vapor_meta WHERE key = ?1)",
+                &[TOKEN_KEY.into()],
+            )
+            .is_ok_and(|rows| !rows.is_empty())
+        {
+            return Ok(());
+        }
         guard.conn.with_tx(|conn| {
             conn.exec_batch(LOG_TABLE_SQL)?;
             conn.exec_batch(LOG_TRIGGERS_SQL)?;

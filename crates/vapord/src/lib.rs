@@ -42,7 +42,6 @@ mod notifications_v2;
 pub mod plugin_host;
 pub mod plugins;
 pub mod probe;
-mod qualification;
 pub mod registry;
 pub mod relay;
 mod reports_v2;

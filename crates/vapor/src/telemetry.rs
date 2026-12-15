@@ -141,7 +141,6 @@ const HARNESS: &[(&str, &str)] = &[
     ("status", "harness status"),
     ("hold", "harness hold"),
     ("unhold", "harness unhold"),
-    ("qualify", "harness qualify"),
     ("rm", "harness rm"),
     ("remove", "harness rm"),
     ("claim-reset", "harness claim-reset"),

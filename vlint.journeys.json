@@ -49,17 +49,6 @@
       "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
     },
-    "onboard-codex-work": {
-      "title": "Import and launch a managed Codex harness",
-      "start": "A temporary home contains two synthetic work harnesses. One has an expired check and the other belongs to another host.",
-      "steps": [
-        {"action":"Run vapor harness import.","expect":"The local harness offers its verification command. The other harness shows its assigned-machine restriction."},
-        {"action":"Verify the local harness, then repeat the import.","expect":"Vapor reports the enrollment it has and keeps the second harness unavailable."},
-        {"action":"Start vapor codex and let the synthetic client exit.","expect":"Codex starts in the selected work harness on a foreground terminal. The profile manager releases its session record."}
-      ],
-      "run":["python3","scripts/test-account-onboarding.py","target/debug"],
-      "sources":["scripts/test-account-onboarding.py","crates/vapor-providers/src/onboarding.rs","crates/vapord/src/qualification.rs"]
-    },
     "trail-budget": {
       "title": "Check a fuel budget against a verified provider login meter",
       "start": "A temporary local daemon has an enrolled synthetic Codex harness with one native meter.",

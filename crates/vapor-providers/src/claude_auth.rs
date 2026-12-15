@@ -191,4 +191,19 @@ mod tests {
         }
         assert_eq!(status_login(None), StatusLogin::Unknown);
     }
+
+    #[test]
+    fn local_profile_recognizes_vapor_claude_profiles_but_not_custom_dirs() {
+        let home = Path::new("/Users/example");
+        assert!(local_profile(home, &home.join(".claude")));
+        assert!(local_profile(
+            home,
+            &home.join(".config/vapor/profiles/claude/work")
+        ));
+        assert!(!local_profile(home, &home.join("custom")));
+        assert!(!local_profile(
+            home,
+            &home.join(".config/vapor/profiles/claude/work/nested")
+        ));
+    }
 }

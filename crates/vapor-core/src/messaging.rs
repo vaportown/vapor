@@ -109,6 +109,19 @@ pub fn format_courteous_message(
     out
 }
 
+/// Maximum sanitized character length of an inbox payload (before the wrapper's
+/// `Vapor: ` or `/btw Vapor: ` prefix) that fits within
+/// [`vapor_proto::selection_effects::MAX_TYPED`] without truncation.
+#[must_use]
+pub const fn max_inbox_text_chars(mode: MessageDeliveryMode) -> usize {
+    let base =
+        vapor_proto::selection_effects::MAX_TYPED - vapor_proto::selection_effects::PREFIX.len();
+    match mode {
+        MessageDeliveryMode::BtwSideChat => base - "/btw ".len(),
+        MessageDeliveryMode::MainTurn | MessageDeliveryMode::UrgentInterrupt => base,
+    }
+}
+
 /// Formats a sanitized one-line inbox payload for typing into the harness PTY.
 ///
 /// For `MessageDeliveryMode::BtwSideChat`, prefixes `/btw ` so harnesses route

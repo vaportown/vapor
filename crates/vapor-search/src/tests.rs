@@ -62,6 +62,12 @@ fn synced(db: &VaporStore) -> SearchIndex {
 
 /// Everything the index holds, in a form two indexes can be compared by.
 fn snapshot(index: &SearchIndex) -> Vec<String> {
+    // A scan without MATCH can read only the external content. Compare the
+    // index itself with the source rows as well, including after deletions.
+    index
+        .conn
+        .exec_batch("INSERT INTO legacy_fts(legacy_fts, rank) VALUES('integrity-check', 1)")
+        .unwrap();
     let mut out = Vec::new();
     for sql in [
         "SELECT rowid, doc_id, kind, project, title, body FROM legacy_fts ORDER BY rowid",
@@ -104,6 +110,114 @@ fn fts5_and_the_trigram_tokenizer_come_from_the_linked_sqlite() {
         },
         "SQLite {version}"
     );
+}
+
+// spec[verify search.index.derived+2]
+// spec[verify search.cli.old-form]
+#[test]
+fn forum_search_reuses_document_text_and_keeps_older_indexes_readable() {
+    let db = store_with_posts("text");
+    let mut compact = synced(&db);
+    let stores_a_second_copy = |index: &SearchIndex| {
+        !index
+            .conn
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE name='legacy_fts_content'",
+                &[],
+            )
+            .unwrap()
+            .is_empty()
+    };
+    assert!(!stores_a_second_copy(&compact));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    seed_old_index(&path, &db);
+    let mut old = SearchIndex::open(&path).unwrap();
+    assert!(stores_a_second_copy(&old));
+    assert_eq!(snapshot(&old), snapshot(&compact));
+    for body in ["coast and relay", "relay only"] {
+        db.index_document("memo", "post", "design", "Map", body, false)
+            .unwrap();
+        follow(&mut old, &db);
+        follow(&mut compact, &db);
+        assert_eq!(snapshot(&old), snapshot(&compact));
+        for project in [None, Some("design")] {
+            assert_eq!(
+                old.forum_search(project, "coast", None, 10).unwrap(),
+                compact.forum_search(project, "coast", None, 10).unwrap()
+            );
+        }
+    }
+}
+
+fn seed_old_index(path: &Path, db: &VaporStore) {
+    let mut old = SearchIndex::open(path).unwrap();
+    old.conn
+        .exec_batch(
+            "DROP TABLE legacy_fts;
+             DROP VIEW IF EXISTS legacy_content;
+             CREATE VIRTUAL TABLE legacy_fts USING fts5(
+               doc_id UNINDEXED, kind UNINDEXED, project, title, body);",
+        )
+        .unwrap();
+    follow(&mut old, db);
+}
+
+// spec[verify search.index.derived+2]
+#[test]
+fn opening_a_busy_old_index_keeps_ranking_updates_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    let db = store_with_posts("busy");
+    seed_old_index(&path, &db);
+    let writer = SqliteConn::open_file(&path).unwrap();
+    let reader = SqliteConn::open_file(&path).unwrap();
+    reader.set_busy_timeout(Duration::ZERO).unwrap();
+    writer.exec_batch("BEGIN IMMEDIATE").unwrap();
+    let features = create(&reader).unwrap();
+    writer.exec_batch("ROLLBACK").unwrap();
+    // A handle with legacy disabled could advance the log without replacing
+    // old postings. Reopening it later would leave those stale terms in place.
+    assert!(features.legacy);
+    assert!(
+        reader
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE name='legacy_content'",
+                &[]
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_busy_setup_cannot_disable_an_available_ranking_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    let writer = SearchIndex::open(&path).unwrap();
+    writer
+        .conn
+        .exec_batch("DROP TABLE legacy_fts; DROP VIEW legacy_content; BEGIN IMMEDIATE")
+        .unwrap();
+    let reader = SqliteConn::open_file(&path).unwrap();
+    reader.set_busy_timeout(Duration::ZERO).unwrap();
+    assert!(matches!(create(&reader), Err(SearchError::Index(_))));
+    writer.conn.exec_batch("ROLLBACK").unwrap();
+    assert!(create(&reader).unwrap().legacy);
+}
+
+#[test]
+fn adding_the_ranking_index_after_seeding_includes_earlier_posts() {
+    let db = store_with_posts("late");
+    let index = synced(&db);
+    let before = snapshot(&index);
+    index
+        .conn
+        .exec_batch("DROP TABLE legacy_fts; DROP VIEW legacy_content")
+        .unwrap();
+    assert!(create(&index.conn).unwrap().legacy);
+    assert_eq!(snapshot(&index), before);
 }
 
 // spec[verify search.index.derived+2]

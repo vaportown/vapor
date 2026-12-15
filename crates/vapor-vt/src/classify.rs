@@ -260,6 +260,74 @@ pub enum PromptEcho {
 /// start with a prompt mark, and a paragraph break need not end the draft.
 #[must_use]
 pub fn prompt_echo(provider: ProviderKind, screen: &VtScreen, prompt: &str) -> Option<PromptEcho> {
+    prompt_echo_inner(provider, screen, prompt, false)
+}
+
+/// Like [`prompt_echo`], but also reads a draft typed into the focused editor
+/// while the client is actively working (for `/btw` side-chat or urgent delivery).
+/// Dialogs, approvals, and limit notices still return `None`.
+#[must_use]
+pub fn prompt_echo_while_working(
+    provider: ProviderKind,
+    screen: &VtScreen,
+    prompt: &str,
+) -> Option<PromptEcho> {
+    prompt_echo_inner(provider, screen, prompt, true)
+}
+
+/// Whether `screen` shows an active turn in progress with an empty focused composer
+/// and no dialog, approval, or limit prompt open. Used so `/btw` side-chat and urgent
+/// messages can be polled and typed while the session is working without disturbing
+/// a human draft.
+#[must_use]
+pub fn has_empty_working_composer(provider: ProviderKind, screen: &VtScreen) -> bool {
+    if !settled(screen) {
+        return false;
+    }
+    has_empty_working_composer_lines(
+        provider,
+        &screen.visible_lines(),
+        Some(screen.cols()),
+        Some(screen.cursor()),
+    )
+}
+
+/// [`has_empty_working_composer`] for screen lines read directly.
+#[must_use]
+pub fn has_empty_working_composer_lines(
+    provider: ProviderKind,
+    lines: &[String],
+    columns: Option<usize>,
+    cursor: Option<(usize, usize)>,
+) -> bool {
+    match provider {
+        ProviderKind::ClaudeCode => {
+            claude_screen::folder_question(lines, columns).is_none()
+                && claude_screen::composer(lines).is_some_and(|c| {
+                    c.working
+                        && !c.limit_notice
+                        && (c.empty || (cursor.is_some() && c.placeholder == cursor))
+                })
+        }
+        ProviderKind::Codex => codex_screen::has_empty_working_composer(lines),
+        ProviderKind::Antigravity => {
+            antigravity_screen::folder_question(lines, columns).is_none()
+                && !antigravity_screen::command_approval(lines)
+                && antigravity_screen::subagent_approval_cue(lines).is_none()
+                && matches!(
+                    antigravity_screen::composer(lines),
+                    Some(antigravity_screen::Composer::WorkingEmpty)
+                )
+        }
+    }
+}
+
+fn prompt_echo_inner(
+    provider: ProviderKind,
+    screen: &VtScreen,
+    prompt: &str,
+    allow_working: bool,
+) -> Option<PromptEcho> {
     if !settled(screen) {
         return None;
     }
@@ -267,11 +335,22 @@ pub fn prompt_echo(provider: ProviderKind, screen: &VtScreen, prompt: &str) -> O
     let main;
     let (rows, width, marks): (&[String], usize, &[char]) = match provider {
         ProviderKind::Codex => {
-            main = codex_screen::draft_for_enter(lines, screen.cols())?;
+            main = if allow_working {
+                codex_screen::draft_for_enter_while_working(lines, screen.cols())?
+            } else {
+                codex_screen::draft_for_enter(lines, screen.cols())?
+            };
             (&main.0, main.1, &['›', '»'])
         }
         ProviderKind::ClaudeCode => {
-            if !shows_draft_lines(provider, &lines) {
+            let draft_ok = if allow_working {
+                claude_screen::folder_question(&lines, Some(screen.cols())).is_none()
+                    && claude_screen::composer(&lines)
+                        .is_some_and(|c| !c.empty && c.placeholder.is_none() && !c.limit_notice)
+            } else {
+                shows_draft_lines(provider, &lines)
+            };
+            if !draft_ok {
                 return None;
             }
             let (top, bottom, _) = claude_screen::composer_bounds(&lines)?;
@@ -282,12 +361,24 @@ pub fn prompt_echo(provider: ProviderKind, screen: &VtScreen, prompt: &str) -> O
             )
         }
         ProviderKind::Antigravity => {
-            let (antigravity_screen::Composer::Draft, rows, width) =
-                antigravity_screen::composer_rows(&lines)?
-            else {
+            if allow_working
+                && (antigravity_screen::folder_question(&lines, Some(screen.cols())).is_some()
+                    || antigravity_screen::command_approval(&lines)
+                    || antigravity_screen::subagent_approval_cue(&lines).is_some())
+            {
                 return None;
+            }
+            let composer = antigravity_screen::composer_rows(&lines)?;
+            let draft_ok = match composer.state {
+                antigravity_screen::Composer::Draft => true,
+                antigravity_screen::Composer::WorkingDraft => allow_working,
+                antigravity_screen::Composer::Empty
+                | antigravity_screen::Composer::WorkingEmpty => false,
             };
-            (rows, width, &['>'])
+            if !draft_ok {
+                return None;
+            }
+            (composer.input, composer.width, &['>'])
         }
     };
     let (line, rest) = rows.split_first()?;
@@ -491,7 +582,9 @@ fn antigravity_state(lines: &[String], columns: Option<usize>) -> AntigravitySta
     }
     match antigravity_screen::composer(lines) {
         Some(antigravity_screen::Composer::Empty) => AntigravityState::EmptyInputBox,
-        Some(antigravity_screen::Composer::Working) => AntigravityState::Working,
+        Some(
+            antigravity_screen::Composer::WorkingEmpty | antigravity_screen::Composer::WorkingDraft,
+        ) => AntigravityState::Working,
         Some(antigravity_screen::Composer::Draft) | None => AntigravityState::Unknown,
     }
 }
@@ -499,6 +592,41 @@ fn antigravity_state(lines: &[String], columns: Option<usize>) -> AntigravitySta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_composer_must_drop_the_draft_to_confirm_enter() {
+        use crate::samples::*;
+        for (provider, working, marker, drafted, question) in [
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_WORKING,
+                "❯ ",
+                "❯ Later",
+                CLAUDE_COMMAND_APPROVAL,
+            ),
+            (
+                ProviderKind::Codex,
+                CODEX_WORKING,
+                "› Ask Codex to do anything",
+                "› Later",
+                CODEX_FOLDER_QUESTION,
+            ),
+            (
+                ProviderKind::Antigravity,
+                ANTIGRAVITY_WORKING,
+                "\r\n>\r\n",
+                "\r\n> Later\r\n",
+                ANTIGRAVITY_COMMAND_APPROVAL,
+            ),
+        ] {
+            let cleared =
+                |frame: &str| has_empty_working_composer(provider, &feed_screen(24, 80, frame));
+            assert!(cleared(working), "{provider:?}");
+            assert!(!cleared(&working.replace(marker, drafted)), "{provider:?}");
+            assert!(!cleared(question), "{provider:?}");
+            assert!(!cleared(&format!("{working}\x1b[")));
+        }
+    }
 
     const RULE: &str = "────────────────────────────────────────────────────────────";
 
@@ -963,5 +1091,239 @@ mod tests {
             HINT,
         ]));
         assert!(offers_paid_usage_lines(&long));
+    }
+
+    // spec[verify approval-request.detected]
+    #[test]
+    fn antigravity_tray_stays_visible_above_the_last_readable_draft_row() {
+        let provider = ProviderKind::Antigravity;
+        const WIDTH: usize = 24;
+        let rule = "─".repeat(WIDTH);
+        for height in 43..=46 {
+            let mut draft = String::from("/btw Vapor: ");
+            let mut rows = vec![rule.clone()];
+            for i in 0..height {
+                let prefix = if i == 0 { "> /btw Vapor: " } else { "  " };
+                let count = if i + 1 == height {
+                    1
+                } else {
+                    (WIDTH - prefix.len()) / 2
+                };
+                let word = "文".repeat(count);
+                draft.push_str(&word);
+                rows.push(format!("{prefix}{word}"));
+            }
+            rows.extend([rule.clone(), "esc to cancel".to_string()]);
+            let composer = rows.join("\r\n");
+            for distance in 0..=3 {
+                let mut frame = String::new();
+                if distance > 0 {
+                    frame.push_str("needs approval · ctrl+k\r\n");
+                    frame.push_str(&"worker\r\n".repeat(distance - 1));
+                }
+                frame.push_str(&composer);
+                let screen = feed_screen(55, WIDTH, &frame);
+                let echo = prompt_echo_while_working(provider, &screen, &draft);
+                let request = crate::read_approval_request(provider, &screen);
+                if height <= 45 && (1..=2).contains(&distance) {
+                    assert_eq!(echo, None, "draft {height}, tray row {distance}");
+                    let cue = request.expect("visible approval above the composer");
+                    assert!(
+                        cue.unclear.is_some(),
+                        "a cue alone cannot confirm an action"
+                    );
+                } else {
+                    assert!(request.is_none(), "draft {height}, row {distance}");
+                    assert_eq!(
+                        echo,
+                        (height <= 45).then_some(PromptEcho::Complete),
+                        "draft {height}, row {distance}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn working_composer_reads_empty_and_btw_draft_across_all_providers() {
+        let btw = "/btw Vapor: [from vapor-1] Quick status check on #478?";
+
+        // 1. Antigravity: empty working composer vs wrapped working /btw draft.
+        let agy_working_footer = "esc to cancel                       auto · Gemini 4 Neon · high";
+        let agy_empty = shown(&["● Ran 2 commands", RULE, "> ", RULE, agy_working_footer]);
+        assert_eq!(classify_antigravity(&agy_empty), AntigravityState::Working);
+        assert!(has_empty_working_composer(
+            ProviderKind::Antigravity,
+            &agy_empty
+        ));
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Antigravity, &agy_empty, btw),
+            None
+        );
+
+        let agy_draft = shown(&[
+            "● Ran 2 commands",
+            RULE,
+            "> /btw Vapor: [from vapor-1] Quick status",
+            "  check on #478?",
+            RULE,
+            agy_working_footer,
+        ]);
+        assert_eq!(classify_antigravity(&agy_draft), AntigravityState::Working);
+        assert!(!has_empty_working_composer(
+            ProviderKind::Antigravity,
+            &agy_draft
+        ));
+        assert_eq!(
+            prompt_echo(ProviderKind::Antigravity, &agy_draft, btw),
+            None
+        );
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Antigravity, &agy_draft, btw),
+            Some(PromptEcho::Complete)
+        );
+
+        // Antigravity: narrow terminal where a ~480-char draft wraps past 20 rows.
+        let narrow_rule = "────────────────────────────────────────";
+        let mut long_words = vec!["/btw", "Vapor:"];
+        long_words.extend(std::iter::repeat_n("status", 95));
+        let long_btw = long_words.join(" ");
+        let mut narrow_rows = vec!["● Ran 2 commands".to_string(), narrow_rule.to_string()];
+        let mut current = "> ".to_string();
+        for word in long_btw.split_whitespace() {
+            if current.len() + word.len() + 1 > 38 {
+                narrow_rows.push(current);
+                current = format!("  {word}");
+            } else {
+                if current.len() > 2 {
+                    current.push(' ');
+                }
+                current.push_str(word);
+            }
+        }
+        narrow_rows.push(current);
+        narrow_rows.push(narrow_rule.to_string());
+        narrow_rows.push("esc to cancel · auto · Gemini 4".to_string());
+        assert!(narrow_rows.len() > 20, "expected >20 rows on narrow screen");
+        let narrow_screen = feed_screen(narrow_rows.len() + 2, 40, &narrow_rows.join("\r\n"));
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Antigravity, &narrow_screen, &long_btw),
+            Some(PromptEcho::Complete)
+        );
+
+        // Antigravity: subagent approval cue blocks both empty-working and working-draft echo.
+        let agy_subagent_cue = shown(&[
+            "Subagent needs approval · ctrl+k approve",
+            RULE,
+            "> /btw Vapor: [from vapor-1] Quick status check on #478?",
+            RULE,
+            agy_working_footer,
+        ]);
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Antigravity, &agy_subagent_cue, btw),
+            None
+        );
+
+        // 2. Claude Code: empty working composer vs working /btw draft.
+        let claude_empty = shown(&[
+            "● Running cargo test...",
+            RULE,
+            "❯ ",
+            RULE,
+            "  esc to interrupt",
+        ]);
+        assert_eq!(
+            classify_claude_code(&claude_empty),
+            ClaudeCodeState::Working
+        );
+        assert!(has_empty_working_composer(
+            ProviderKind::ClaudeCode,
+            &claude_empty
+        ));
+
+        let claude_draft = shown(&[
+            "● Running cargo test...",
+            RULE,
+            &format!("❯ {btw}"),
+            RULE,
+            "  esc to interrupt",
+        ]);
+        assert_eq!(
+            classify_claude_code(&claude_draft),
+            ClaudeCodeState::Working
+        );
+        assert!(!has_empty_working_composer(
+            ProviderKind::ClaudeCode,
+            &claude_draft
+        ));
+        assert_eq!(
+            prompt_echo(ProviderKind::ClaudeCode, &claude_draft, btw),
+            None
+        );
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::ClaudeCode, &claude_draft, btw),
+            Some(PromptEcho::Complete)
+        );
+
+        // 3. Codex: empty working composer vs working /btw draft.
+        let codex_empty = shown(&[
+            "• Working (12s • esc to interrupt)",
+            "",
+            "› ",
+            "",
+            "  GPT-6.2-Astra high · ~/work",
+            "  ← for agents · ? for shortcuts",
+        ]);
+        assert_eq!(classify_codex(&codex_empty), CodexState::Working);
+        assert!(has_empty_working_composer(
+            ProviderKind::Codex,
+            &codex_empty
+        ));
+
+        let codex_draft = shown(&[
+            "• Working (12s • esc to interrupt)",
+            "",
+            &format!("› {btw}"),
+            "",
+            "  GPT-6.2-Astra high · ~/work",
+            "  ← for agents · ? for shortcuts",
+        ]);
+        assert_eq!(classify_codex(&codex_draft), CodexState::Working);
+        assert!(!has_empty_working_composer(
+            ProviderKind::Codex,
+            &codex_draft
+        ));
+        assert_eq!(prompt_echo(ProviderKind::Codex, &codex_draft, btw), None);
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Codex, &codex_draft, btw),
+            Some(PromptEcho::Complete)
+        );
+
+        // Codex: usage-limit notice above a typed draft blocks prompt_echo_while_working.
+        let codex_limit_draft = shown(&[
+            "■ You've hit your usage limit. Try again in 2 hours.",
+            "",
+            &format!("› {btw}"),
+            "",
+            "  GPT-6.2-Astra high · ~/work",
+            "  ← for agents · ? for shortcuts",
+        ]);
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Codex, &codex_limit_draft, btw),
+            None
+        );
+
+        // Antigravity: live subagent tray cue above a >20-row wrapped narrow draft blocks echo.
+        let mut narrow_cue_rows = vec![
+            "Subagent needs approval · ctrl+k approve".to_string(),
+            narrow_rule.to_string(),
+        ];
+        narrow_cue_rows.extend_from_slice(&narrow_rows[2..]);
+        let narrow_cue_screen =
+            feed_screen(narrow_cue_rows.len() + 2, 40, &narrow_cue_rows.join("\r\n"));
+        assert_eq!(
+            prompt_echo_while_working(ProviderKind::Antigravity, &narrow_cue_screen, &long_btw),
+            None
+        );
     }
 }

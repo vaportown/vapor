@@ -61,7 +61,7 @@ Each stage answers a different question. A wrapper can attach before the first t
 
 For each matched function or custom tool call, Vapor measures the time from the request to the result. Within each turn, overlapping calls count once. The report adds these durations across measured turns, separating milliseconds with only calls pending, only message output, both, and neither. Pending calls can include approval waits. Gaps can include other work. Keep this breakdown separate from `work`, which uses screen labels.
 
-A launch can reach the client without a first token measurement. Managed Codex keeps its conversation files outside Vapor’s reader. When the service and client run different builds, Health reports their observations separately. It cannot combine timestamps across builds. A failure rate stays unavailable until a matching outcome enters the count.
+A launch can reach the client without a first token measurement. When the service and client run different builds, Health reports their observations separately. It cannot combine timestamps across builds. A failure rate stays unavailable until a matching outcome enters the count.
 
 Vapor reads timing data from a Codex conversation while the client holds its file open. It samples on the background timer and when the client returns to idle. A client that exits before the sample, two writers in the same profile, or a missing timing field can leave a turn out of a distribution. If storage is busy, the session continues and the sample can be lost.
 
@@ -115,6 +115,16 @@ vapor health --json | jq '.development.current.approvals | {withdrawn, withdrawn
 For a specific request, run `vapor trail approvals --session ID` on the host. When Trail recorded the request, `rationale` can explain a withdrawal or preserve the earlier handoff reason. Treat that output as private. It can include command text and paths.
 
 `causes` groups the requests that reached you. `answer_expired` counts deadlines reached before Vapor could write Enter. A withdrawal contributes no successful review. A technical failure stays in the count if the request is withdrawn or you answer it. Private Mission mailboxes skip wrapper capture.
+
+When `causes.unreadable` is high, check what the client displayed.
+
+```sh
+vapor health --json | jq '.development.current.approvals | {causes, unreadable_by_reason}'
+```
+
+A command can wrap where a space would change its meaning. Vapor asks you to decide when there are too many ways to join the lines (`wrap_limit`) or when Codex hides lines (`hidden_lines`). A wider terminal can help with wrapping. If Codex hides lines, review the full command in Codex before you answer.
+
+Each unreadable request that reaches you counts once, even if the client withdraws it later. `other` covers remaining cases, such as a menu that changed during review. `unmeasured` means the record lacks a detail Vapor can read. Health keeps these counts without the command or the reviewer's explanation.
 
 ## Compare builds
 

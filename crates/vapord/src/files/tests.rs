@@ -5,13 +5,38 @@ use super::*;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+static SEEDED_BINDING: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
+
+fn seeded_binding() -> &'static (Vec<u8>, Vec<u8>) {
+    SEEDED_BINDING.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            Default::default(),
+            Some(dir.path().join("state.json")),
+            None,
+        );
+        let opened = Service::open(&state).unwrap();
+        let key: Vec<u8> = opened
+            .db
+            .query_row(
+                "SELECT key FROM file_standalone_key WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let db_path = state.database_path().unwrap();
+        let binding = std::fs::read(db_path.with_file_name("files").join("library-id")).unwrap();
+        (key, binding)
+    })
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     app: Router,
     state: DaemonState,
 }
 impl Fixture {
-    fn new() -> Self {
+    fn unopened() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::new(
             Default::default(),
@@ -25,6 +50,63 @@ impl Fixture {
             app,
             state,
         }
+    }
+
+    fn new() -> Self {
+        let f = Self::unopened();
+        let _ = f.state.vapor_store().unwrap();
+        let db_path = f.state.database_path().unwrap();
+        let data_dir = db_path.parent().unwrap();
+        let files_dir = data_dir.join("files");
+        for sub in ["", "objects", "incoming", "unknown", "delivery"] {
+            let p = if sub.is_empty() {
+                files_dir.clone()
+            } else {
+                files_dir.join(sub)
+            };
+            vapor_os::private_file::create_dir(&p, true).unwrap();
+        }
+        let (key, binding) = seeded_binding();
+        {
+            use std::io::Write;
+            let mut lib_id = vapor_os::private_file::open(
+                &files_dir.join("library-id"),
+                vapor_os::private_file::Create::New,
+            )
+            .unwrap();
+            lib_id.write_all(binding).unwrap();
+            vapor_os::object_dir::read_only(&lib_id).unwrap();
+        }
+        {
+            let mut raw = vapor_store::sqlite_ffi::open_raw_for_tests(&db_path).unwrap();
+            raw.execute_batch("PRAGMA synchronous = OFF;").unwrap();
+            let tx = raw.transaction().unwrap();
+            tx.execute_batch(
+                "CREATE TABLE file_standalone_key (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    key BLOB NOT NULL CHECK(length(key)=32)
+                );
+                CREATE TABLE file_library_binding (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    binding BLOB NOT NULL CHECK(length(binding)=64)
+                );",
+            )
+            .unwrap();
+            manifest::initialize(&tx).unwrap();
+            tx.execute_batch(include_str!("journal.sql")).unwrap();
+            tx.execute(
+                "INSERT INTO file_standalone_key VALUES(1,?1)",
+                [key.as_slice()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO file_library_binding(singleton,binding) VALUES(1,?1)",
+                [binding.as_slice()],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        f
     }
     async fn adopt(&self, wrapper: &str) -> vapor_proto::TaskRecord {
         self.state
@@ -76,7 +158,7 @@ const JSON: (&str, &str) = ("content-type", "application/json");
 
 #[tokio::test]
 async fn every_file_route_checks_local_transport_actor_and_browser_before_opening_storage() {
-    let f = Fixture::new();
+    let f = Fixture::unopened();
     let root = f.state.database_path().unwrap().with_file_name("files");
     for path in [
         "/v2/files",
@@ -570,7 +652,7 @@ async fn mismatched_body_lengths_do_not_register_partial_or_extra_content() {
 
 #[tokio::test]
 async fn a_known_wrapper_process_cannot_spend_the_persons_allowance() {
-    let f = Fixture::new();
+    let f = Fixture::unopened();
     f.adopt("file-wrapper").await;
     for peer in [Peer::Process(std::process::id()), Peer::Unknown] {
         let req = Request::builder()
@@ -955,7 +1037,7 @@ async fn independent_daemons_have_independent_upload_slots() {
 
 #[tokio::test]
 async fn file_session_bearer_requires_a_current_local_wrapper_binding() {
-    let f = Fixture::new();
+    let f = Fixture::unopened();
     let task = f.adopt("current-wrapper").await;
     let (_, token) = f
         .state
@@ -1870,7 +1952,7 @@ async fn service_open_fast_path_matches_journal_schema_and_preserves_tamper_chec
         assert_eq!(actual, expected);
     }
 
-    let f = Fixture::new();
+    let f = Fixture::unopened();
     let (code, _, body) = fetch(
         &f.app,
         Method::POST,

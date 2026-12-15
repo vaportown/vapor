@@ -45,10 +45,12 @@ pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod fuel_field;
 pub mod fuel_views;
 pub mod plugins;
+mod schema;
 pub mod scrub;
 mod search_source;
 pub mod selection_effects;
 pub mod session_approval;
+pub mod session_input;
 pub mod session_views;
 pub use search_source::{
     SEARCH_LOG_CAP, SearchLogBounds, SearchSource, SearchSourceChange, SearchSourceChanges,
@@ -151,7 +153,7 @@ struct StoreInner {
 // Replace the trigger atomically. Keep the v2 marker so an older installation
 // reuses these triggers without installing a second, conflicting one.
 fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
-    const CLOCKS: &str = include_str!("forum_clocks.sql");
+    let [_, clocks, ..] = schema::scripts()?;
     if conn
         .query(
             "SELECT 1 FROM _vapor_meta WHERE key='forum_clock_append_v3'",
@@ -163,7 +165,7 @@ fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
             "DROP TRIGGER IF EXISTS trg_forum_change_clocks;
              DROP TRIGGER IF EXISTS trg_forum_append_clocks;",
         )?;
-        conn.exec_batch(CLOCKS)?;
+        conn.exec_batch(clocks)?;
         conn.execute(
             "INSERT OR IGNORE INTO _vapor_meta(key,value)
              VALUES('forum_clock_json_v2','1'),('forum_clock_append_v3','1')",
@@ -171,34 +173,36 @@ fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
         )?;
         return Ok(());
     }
-    conn.exec_batch(CLOCKS)
+    conn.exec_batch(clocks)
 }
 
 // Commit the tables, indexes and replacement triggers together. On a fresh
 // host this pays for one durable flush instead of one per schema statement.
 fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
-    conn.exec_batch(SCHEMA_SQL)?;
+    let [
+        initial,
+        _,
+        before_price_basis,
+        before_landings,
+        after_triggers,
+    ] = schema::scripts()?;
+    conn.exec_batch(initial)?;
     migrate_forum_clocks(conn)?;
-    conn.exec_batch(include_str!("forum_quotes.sql"))?;
-    conn.exec_batch(include_str!("forum_claims/receipts.sql"))?;
-    conn.exec_batch(include_str!("replication/queue.sql"))?;
-    conn.exec_batch(include_str!("forum_answers.sql"))?;
-    conn.exec_batch(include_str!("session_views.sql"))?;
-    conn.exec_batch(include_str!("missions.sql"))?;
+    for sql in before_price_basis.split('\0') {
+        conn.exec_batch(sql)?;
+    }
     missions::migrate_price_basis(conn)?;
-    conn.exec_batch(include_str!("fuel_views.sql"))?;
-    conn.exec_batch(include_str!("fuel_field.sql"))?;
-    conn.exec_batch(include_str!("events.sql"))?;
-    conn.exec_batch(include_str!("triggers.sql"))?;
-    conn.exec_batch(include_str!("landings.sql"))?;
+    for sql in before_landings.split('\0') {
+        conn.exec_batch(sql)?;
+    }
     landings::migrate(conn)?;
     selection_effects::migrate(conn)?;
+    session_input::migrate(conn)?;
     triggers::migrate(conn)?;
-    conn.exec_batch(include_str!("notifications.sql"))?;
-    conn.exec_batch(include_str!("missions/request_wait.sql"))?;
-    conn.exec_batch(include_str!("definitions.sql"))?;
-    conn.exec_batch(include_str!("harness_health.sql"))?;
-    conn.exec_batch(include_str!("shepherd.sql"))
+    for sql in after_triggers.split('\0') {
+        conn.exec_batch(sql)?;
+    }
+    Ok(())
 }
 
 /// Brings a database to the current schema and reports whether FTS5 search is available.
@@ -221,14 +225,32 @@ mod template {
     use super::{SqliteConn, VaporStore, migrate};
     use std::sync::{Mutex, OnceLock};
 
+    struct SeededFiles {
+        main: Vec<u8>,
+        witness: Vec<u8>,
+        fts5_enabled: bool,
+    }
+
     static TEMPLATE: OnceLock<Result<Mutex<(SqliteConn, bool)>, String>> = OnceLock::new();
+    static DAEMON_TEMPLATE: OnceLock<Result<Mutex<(SqliteConn, bool)>, String>> = OnceLock::new();
+    static FILE_TEMPLATE: OnceLock<Result<SeededFiles, String>> = OnceLock::new();
+    static DAEMON_FILE_TEMPLATE: OnceLock<Result<SeededFiles, String>> = OnceLock::new();
 
     pub(super) fn fill(
         conn: SqliteConn,
         device_id: &str,
-        durable: bool,
+        path: Option<&std::path::Path>,
+        with_search_log: bool,
     ) -> Result<VaporStore, String> {
-        let template = TEMPLATE
+        if let Some(path) = path {
+            return fill_file(path, device_id, with_search_log);
+        }
+        let slot = if with_search_log {
+            &DAEMON_TEMPLATE
+        } else {
+            &TEMPLATE
+        };
+        let template = slot
             .get_or_init(|| {
                 let empty = SqliteConn::open_in_memory()?;
                 let fts5_enabled = migrate(&empty)?;
@@ -236,6 +258,14 @@ mod template {
                 // still opens its own witness and initializes a distinct authority.
                 empty.exec_batch(super::session_views::PAIRED_SCHEMA)?;
                 empty.exec_batch(include_str!("notifications/paired/schema.sql"))?;
+                if with_search_log {
+                    let seeded =
+                        VaporStore::with_attached_conn(empty, "0000000000000000", fts5_enabled);
+                    seeded.enable_search_log()?;
+                    let guard = seeded.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let cloned = SqliteConn::open_in_memory()?.copy_from(&guard.conn)?;
+                    return Ok(Mutex::new((cloned, fts5_enabled)));
+                }
                 Ok(Mutex::new((empty, fts5_enabled)))
             })
             .as_ref()
@@ -255,15 +285,145 @@ mod template {
         if updated != 1 {
             return Err("New store template is missing its event log identity".into());
         }
-        let store = VaporStore::with_conn(conn, device_id, fts5_enabled);
-        if durable {
+        if with_search_log {
+            conn.execute(
+                "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='search_log_token'",
+                &[],
+            )?;
+        }
+        Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
+    }
+
+    pub(super) fn fill_file(
+        path: &std::path::Path,
+        device_id: &str,
+        with_search_log: bool,
+    ) -> Result<VaporStore, String> {
+        if path.to_str().is_none() {
+            return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id);
+        }
+        let slot = if with_search_log {
+            &DAEMON_FILE_TEMPLATE
+        } else {
+            &FILE_TEMPLATE
+        };
+        let seeded = slot
+            .get_or_init(|| {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "vapor-store-seed-{}-{nanos}-{seq}",
+                    std::process::id()
+                ));
+                let db_path = dir.join("vapor.db");
+                let witness_path =
+                    std::path::PathBuf::from(format!("{}.session-views", db_path.display()));
+                let result = (|| {
+                    let conn = SqliteConn::open_file(&db_path)?;
+                    conn.exec_batch("PRAGMA synchronous=OFF;")?;
+                    let store = VaporStore::from_conn(conn, "0000000000000000")?;
+                    if with_search_log {
+                        store.enable_search_log()?;
+                    }
+                    let fts5_enabled = {
+                        let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .conn
+                            .exec_batch("PRAGMA main.wal_checkpoint(TRUNCATE);")?;
+                        guard.fts5_enabled
+                    };
+                    drop(store);
+                    let main = std::fs::read(&db_path).map_err(|e| e.to_string())?;
+                    let witness = std::fs::read(&witness_path).map_err(|e| e.to_string())?;
+                    Ok(SeededFiles {
+                        main,
+                        witness,
+                        fts5_enabled,
+                    })
+                })();
+                let _ = std::fs::remove_dir_all(&dir);
+                result
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        // A competing opener may have committed data while we prepared the template.
+        // Migrate the winner in place when hard-linking loses the race.
+        if !SqliteConn::seed_bytes_to_file(path, &seeded.main)? {
+            return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id);
+        }
+        let conn = SqliteConn::open_existing_unsynced(path)?;
+        let database = conn
+            .query("PRAGMA database_list", &[])?
+            .into_iter()
+            .find(|r| r.get_string(1) == "main")
+            .ok_or_else(|| String::from("main database missing"))?
+            .get_string(2);
+        let witness_target = format!("{database}.session-views");
+        let witness_path = std::path::Path::new(&witness_target);
+        if std::fs::symlink_metadata(witness_path).is_ok()
+            || !SqliteConn::seed_bytes_to_file(witness_path, &seeded.witness)?
+        {
+            let updated = conn.execute(
+                "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id'",
+                &[],
+            )?;
+            if updated != 1 {
+                return Err("New store template is missing its event log identity".into());
+            }
+            if with_search_log {
+                conn.execute(
+                    "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='search_log_token'",
+                    &[],
+                )?;
+            }
+            let store = VaporStore::with_conn(conn, device_id, seeded.fts5_enabled);
             let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.conn.exec_batch("PRAGMA main.synchronous=FULL;")?;
             let _ = guard
                 .conn
                 .exec_batch("PRAGMA view_witness.synchronous=FULL;");
+            drop(guard);
+            return Ok(store);
         }
-        Ok(store)
+        conn.execute(
+            "ATTACH DATABASE ?1 AS view_witness",
+            &[witness_target.into()],
+        )?;
+        conn.exec_batch(if with_search_log {
+            "PRAGMA view_witness.synchronous=OFF;
+             BEGIN IMMEDIATE;
+             UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id';
+             UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='search_log_token';
+             INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
+             INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;
+             COMMIT;
+             CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
+             UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
+          END;
+             PRAGMA main.synchronous=FULL;
+             PRAGMA view_witness.synchronous=FULL;"
+        } else {
+            "PRAGMA view_witness.synchronous=OFF;
+             BEGIN IMMEDIATE;
+             UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id';
+             INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
+             INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;
+             COMMIT;
+             CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
+             UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
+          END;
+             PRAGMA main.synchronous=FULL;
+             PRAGMA view_witness.synchronous=FULL;"
+        })?;
+        Ok(VaporStore::with_attached_conn(
+            conn,
+            device_id,
+            seeded.fts5_enabled,
+        ))
     }
 
     #[test]
@@ -279,6 +439,45 @@ mod template {
         let before = version();
         super::session_views::open_authority(&copy).unwrap();
         assert_eq!(version(), before);
+    }
+
+    #[test]
+    fn a_delayed_template_fill_preserves_the_first_openers_data_and_identity() {
+        // Both callers observed a missing path. Let the first commit before the second copies.
+        let dir = std::env::temp_dir().join(format!("vapor-template-race-{}", std::process::id()));
+        let path = dir.join("winner.db");
+        let first = VaporStore::open(&path, "host").unwrap();
+        let id = first.event_log_id().unwrap();
+        first
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .exec_batch("CREATE TABLE winner(value INTEGER); INSERT INTO winner VALUES (42);")
+            .unwrap();
+        drop(first);
+
+        let second = fill(
+            SqliteConn::open_in_memory().unwrap(),
+            "host",
+            Some(&path),
+            false,
+        )
+        .unwrap();
+        assert_eq!(second.event_log_id().unwrap(), id);
+        {
+            let db = second.inner.lock().unwrap();
+            assert_eq!(
+                db.conn.query("SELECT value FROM winner", &[]).unwrap()[0].get_i64(0),
+                42
+            );
+            assert_eq!(
+                db.conn.query("PRAGMA main.synchronous", &[]).unwrap()[0].get_i64(0),
+                2
+            );
+        }
+        drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Migrates an empty database without the template, for the test that compares them.
@@ -357,339 +556,8 @@ impl std::fmt::Debug for VaporStore {
     }
 }
 
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS _vapor_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS _vapor_sync_suppress (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    suppress INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO _vapor_sync_suppress (id, suppress) VALUES (1, 0);
-
--- Last server state for extensions absent on this client, plus durable delete clocks.
-CREATE TABLE IF NOT EXISTS _vapor_sync_envelopes (
-    namespace TEXT NOT NULL,
-    table_name TEXT NOT NULL,
-    pk TEXT NOT NULL,
-    server_seq INTEGER NOT NULL,
-    hlc TEXT NOT NULL,
-    fence INTEGER NOT NULL,
-    op TEXT NOT NULL,
-    col_hlcs TEXT NOT NULL,
-    envelope_json TEXT NOT NULL,
-    PRIMARY KEY(namespace,table_name,pk)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS _vapor_outbox (
-    local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    namespace TEXT NOT NULL,
-    table_name TEXT NOT NULL,
-    pk TEXT NOT NULL,
-    op TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    fence INTEGER NOT NULL DEFAULT 0,
-    changed_cols_json TEXT NOT NULL DEFAULT '[]',
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    UNIQUE(namespace, table_name, pk)
-);
-
-CREATE TABLE IF NOT EXISTS _vapor_sync_deferred (
-    local_seq INTEGER PRIMARY KEY REFERENCES _vapor_outbox(local_seq) ON DELETE CASCADE,
-    reason TEXT NOT NULL
-);
-CREATE TRIGGER IF NOT EXISTS trg_sync_clear_deferred AFTER DELETE ON _vapor_outbox
-BEGIN
-    DELETE FROM _vapor_sync_deferred WHERE local_seq=OLD.local_seq;
-END;
-
-CREATE INDEX IF NOT EXISTS idx_legacy_record_facets_seq ON _vapor_sync_envelopes(server_seq)
-WHERE namespace='core' AND table_name='core_record_facets';
-
-CREATE TABLE IF NOT EXISTS core_record_facets (
-    kind TEXT NOT NULL, entity_id TEXT NOT NULL, namespace TEXT NOT NULL,
-    value_json TEXT, hlc TEXT NOT NULL,
-    PRIMARY KEY(kind,entity_id,namespace)
-) WITHOUT ROWID;
-
--- This host's session records whose facet bag must be rebuilt from their `session` rows.
--- `restamp`: an incoming bag differed, so the rebuilt bag is sent again with a new stamp.
-CREATE TABLE IF NOT EXISTS _vapor_session_rebuild (
-    id TEXT PRIMARY KEY, restamp INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS core_tasks (
-    id TEXT PRIMARY KEY,
-    record_json TEXT NOT NULL,
-    facets_json TEXT NOT NULL DEFAULT '{}',
-    field_hlcs_json TEXT NOT NULL DEFAULT '{}',
-    hlc TEXT NOT NULL,
-    fence INTEGER NOT NULL DEFAULT 0,
-    changed_cols_json TEXT NOT NULL DEFAULT '[]',
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    updated_at_secs INTEGER NOT NULL,
-    deleted INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_core_tasks_updated ON core_tasks(deleted, updated_at_secs DESC);
--- The wrapper session a trigger-started record attached, so the evaluator finds the
--- record from a report the session table could not map, in one lookup.
-CREATE INDEX IF NOT EXISTS idx_core_tasks_started_session
-    ON core_tasks(json_extract(record_json,'$.session_id')) WHERE substr(id,1,8)='trigger-';
--- A legacy row without host_id belongs only to the daemon that originally wrote its id.
--- The id field clock is immutable across remote merges and newer edits to the row.
-CREATE VIEW IF NOT EXISTS task_history_origins AS
-SELECT rowid AS task_rowid,id,updated_at_secs,
-       coalesce('h:' || json_extract(record_json,'$.host_id'),
-                'd:' || substr(json_extract(field_hlcs_json,'$.id'),-16)) AS origin
-FROM core_tasks WHERE deleted=0;
-CREATE INDEX IF NOT EXISTS idx_core_tasks_history_origin ON core_tasks(
-    coalesce('h:' || json_extract(record_json,'$.host_id'),
-             'd:' || substr(json_extract(field_hlcs_json,'$.id'),-16)),
-    updated_at_secs DESC,id DESC
-) WHERE deleted=0;
-
--- Trigger-deduplicated outbox on core_tasks: 50 rapid local updates to one task collapse into 1 outbox row!
-CREATE TRIGGER IF NOT EXISTS trg_core_tasks_outbox_ins
-AFTER INSERT ON core_tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'core' AND table_name = 'core_tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES (
-        'core',
-        'core_tasks',
-        NEW.id,
-        CASE WHEN NEW.deleted = 1 THEN 'delete' ELSE 'upsert' END,
-        NEW.hlc,
-        NEW.fence,
-        NEW.changed_cols_json,
-        NEW.envelope_json
-    );
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_core_tasks_outbox_upd
-AFTER UPDATE ON core_tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'core' AND table_name = 'core_tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES (
-        'core',
-        'core_tasks',
-        NEW.id,
-        CASE WHEN NEW.deleted = 1 THEN 'delete' ELSE 'upsert' END,
-        NEW.hlc,
-        NEW.fence,
-        NEW.changed_cols_json,
-        NEW.envelope_json
-    );
-END;
-
-CREATE TABLE IF NOT EXISTS _vapor_blobs (
-    sha256 TEXT PRIMARY KEY,
-    bytes INTEGER NOT NULL,
-    mime TEXT NOT NULL,
-    data BLOB NOT NULL,
-    ref_count INTEGER NOT NULL DEFAULT 1,
-    created_at_secs INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS _vapor_vec_index (
-    content_sha256 TEXT PRIMARY KEY,
-    doc_id TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL,
-    is_kept_decision INTEGER NOT NULL DEFAULT 0,
-    model_id TEXT NOT NULL,
-    vec_int8 BLOB NOT NULL,
-    vec_bits BLOB NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_vec_project ON _vapor_vec_index(project);
-CREATE INDEX IF NOT EXISTS idx_vec_provider ON _vapor_vec_index(model_id, project, doc_id);
-
-CREATE TABLE IF NOT EXISTS _vapor_staged_packages (
-    id TEXT NOT NULL, sha256 TEXT NOT NULL, publisher TEXT NOT NULL, bundle BLOB NOT NULL,
-    PRIMARY KEY(id,sha256)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS _vapor_plugin_offers (
-    id TEXT PRIMARY KEY, hlc TEXT NOT NULL, publisher TEXT NOT NULL, sha256 TEXT NOT NULL,
-    signature TEXT NOT NULL, bundle BLOB
-);
-CREATE TABLE IF NOT EXISTS _vapor_plugins (
-    plugin_id TEXT PRIMARY KEY,
-    version TEXT NOT NULL,
-    signer_pubkey_hex TEXT NOT NULL,
-    signature_hex TEXT NOT NULL,
-    permissions_json TEXT NOT NULL,
-    approved_permissions_json TEXT NOT NULL,
-    source_ts TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    installed_at_secs INTEGER NOT NULL
-);
-
--- First-party @vapor/forum schema (<= 3 secondary indexes per synced table)
-CREATE TABLE IF NOT EXISTS plugin_forum__threads (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_by TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL,
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_threads_project ON plugin_forum__threads(project, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_threads_outbox_ins
-AFTER INSERT ON plugin_forum__threads
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'threads' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'threads', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","status","created_by","updated_at_secs"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_threads_outbox_upd
-AFTER UPDATE ON plugin_forum__threads
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'threads' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'threads', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","status","created_by","updated_at_secs"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__posts (
-    id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL,
-    project TEXT NOT NULL,
-    author TEXT NOT NULL,
-    body TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_posts_thread ON plugin_forum__posts(thread_id, created_at_secs ASC);
-CREATE INDEX IF NOT EXISTS idx_forum_posts_project ON plugin_forum__posts(project, created_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_posts_outbox_ins
-AFTER INSERT ON plugin_forum__posts
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'posts' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'posts', NEW.id, 'upsert', NEW.hlc, 0, '["thread_id","project","author","body","created_at_secs"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__tasks (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    status TEXT NOT NULL,
-    assignee TEXT,
-    fence INTEGER NOT NULL DEFAULT 0,
-    advisory_paths_json TEXT NOT NULL DEFAULT '[]',
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_tasks_project ON plugin_forum__tasks(project, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_tasks_outbox_ins
-AFTER INSERT ON plugin_forum__tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'tasks', NEW.id, 'upsert', NEW.hlc, NEW.fence, '["project","title","status","assignee","advisory_paths","depends_on"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_tasks_outbox_upd
-AFTER UPDATE ON plugin_forum__tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'tasks', NEW.id, 'upsert', NEW.hlc, NEW.fence, '["project","title","status","assignee","advisory_paths","depends_on"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__task_deps (
-    task_id TEXT NOT NULL,
-    depends_on_id TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    PRIMARY KEY (task_id, depends_on_id)
-);
-
-CREATE TABLE IF NOT EXISTS plugin_forum__questions (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    audience TEXT NOT NULL,
-    author TEXT NOT NULL,
-    question TEXT NOT NULL,
-    answer TEXT,
-    answered_by TEXT,
-    promoted_decision_id TEXT,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL,
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_questions_project ON plugin_forum__questions(project, audience, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_questions_outbox_ins
-AFTER INSERT ON plugin_forum__questions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'questions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'questions', NEW.id, 'upsert', NEW.hlc, 0, '["project","audience","author","question","answer","answered_by","promoted_decision_id"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_questions_outbox_upd
-AFTER UPDATE ON plugin_forum__questions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'questions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'questions', NEW.id, 'upsert', NEW.hlc, 0, '["project","audience","author","question","answer","answered_by","promoted_decision_id"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__decisions (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    status TEXT NOT NULL,
-    author TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL,
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_decisions_project ON plugin_forum__decisions(project, status, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_decisions_outbox_ins
-AFTER INSERT ON plugin_forum__decisions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'decisions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'decisions', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","summary","status","author"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_decisions_outbox_upd
-AFTER UPDATE ON plugin_forum__decisions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'decisions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'decisions', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","summary","status","author"]', NEW.envelope_json);
-END;
-"#;
+#[cfg(test)]
+const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 const FTS5_SQL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS _vapor_search_fts USING fts5(
@@ -756,19 +624,36 @@ impl VaporStore {
     pub fn open_in_memory(device_id: &str) -> Result<Self, String> {
         let conn = SqliteConn::open_in_memory()?;
         #[cfg(any(test, feature = "test-template"))]
-        return template::fill(conn, device_id, false);
+        return template::fill(conn, device_id, None, false);
         #[allow(unreachable_code)]
         Self::from_conn(conn, device_id)
+    }
+
+    #[doc(hidden)]
+    pub fn open_in_memory_with_search_log(device_id: &str) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-template"))]
+        return template::fill(SqliteConn::open_in_memory()?, device_id, None, true);
+        #[allow(unreachable_code)]
+        Self::open_in_memory(device_id)
     }
 
     /// Opens `~/.local/share/vapor/vapor.db` (or a custom path) and runs schema + FTS5 migrations.
     pub fn open(path: &Path, device_id: &str) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-template"))]
-        if !path.exists() {
-            return template::fill(SqliteConn::open_file(path)?, device_id, true);
+        if std::fs::symlink_metadata(path).is_err() {
+            return template::fill_file(path, device_id, false);
         }
         let conn = SqliteConn::open_durable(path)?;
         Self::from_conn(conn, device_id)
+    }
+
+    #[doc(hidden)]
+    pub fn open_with_search_log(path: &Path, device_id: &str) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-template"))]
+        if std::fs::symlink_metadata(path).is_err() {
+            return template::fill_file(path, device_id, true);
+        }
+        Self::open(path, device_id)
     }
 
     /// Opens `<home>/.local/share/vapor/vapor.db` and seamlessly imports legacy
@@ -792,6 +677,10 @@ impl VaporStore {
         if session_views::open_authority(&conn).is_err() {
             let _ = conn.exec_batch("DETACH DATABASE view_witness");
         }
+        Self::with_attached_conn(conn, device_id, fts5_enabled)
+    }
+
+    fn with_attached_conn(conn: SqliteConn, device_id: &str, fts5_enabled: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
@@ -3527,7 +3416,7 @@ mod tests {
         for table in tables {
             let name = table.get_string(0);
             let filter = if name == "_vapor_meta" {
-                " WHERE key != 'events_log_id'"
+                " WHERE key NOT IN ('events_log_id', 'search_log_token')"
             } else {
                 ""
             };
@@ -3568,6 +3457,20 @@ mod tests {
         )
         .unwrap();
         let copied_file = VaporStore::open(&dir.join("copied.db"), "h").unwrap();
+        // Only changes after the initial copy belong in the new file's WAL.
+        {
+            let store = copied_file.inner.lock().unwrap();
+            let pages = store.conn.query("PRAGMA main.page_count", &[]).unwrap()[0].get_i64(0);
+            let frames = store
+                .conn
+                .query("PRAGMA main.wal_checkpoint(PASSIVE)", &[])
+                .unwrap()[0]
+                .get_i64(1);
+            assert!(
+                (0..pages).contains(&frames),
+                "{frames} WAL frames for {pages} pages"
+            );
+        }
         let on_disk = contents(&migrated_file);
         assert!(
             on_disk
@@ -3595,7 +3498,24 @@ mod tests {
         assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");
         let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
         assert_eq!(distinct.len(), ids.len(), "{ids:?}");
-        drop((migrated_file, copied_file));
+        migrated.enable_search_log().unwrap();
+        migrated_file.enable_search_log().unwrap();
+        let daemon_mem = VaporStore::open_in_memory_with_search_log("h").unwrap();
+        let daemon_file = VaporStore::open_with_search_log(&dir.join("daemon.db"), "h").unwrap();
+        assert_eq!(contents(&daemon_mem), contents(&migrated));
+        assert_eq!(contents(&daemon_file), contents(&migrated_file));
+        let tokens = [&migrated, &migrated_file, &daemon_mem, &daemon_file]
+            .map(|store| store.search_log_bounds(None).unwrap().token);
+        assert!(tokens.iter().all(|t| t.len() == 32), "{tokens:?}");
+        assert_eq!(
+            tokens
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            tokens.len(),
+            "{tokens:?}"
+        );
+        drop((migrated_file, copied_file, daemon_file));
         let _ = std::fs::remove_dir_all(&dir);
     }
     use std::time::Duration;

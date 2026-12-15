@@ -4322,9 +4322,9 @@ mod unix_e2e {
     }
 
     /// Even when a Codex release draws a screen layout `vapor-vt` does not recognize and the
-    /// harness has no `config_dir` (as on a managed seat whose launcher spawns a child client
-    /// with subagent rollouts), the structured `usage_limit_exceeded` record in the child's
-    /// open root rollout still rotates the session and stages its turns into the handoff.
+    /// harness has no `config_dir`, the structured `usage_limit_exceeded` record in the
+    /// child's open root rollout still rotates the session and stages its turns into the
+    /// handoff.
     fn real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized() {
         check_rollout_limit(false);
     }

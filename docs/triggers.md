@@ -193,9 +193,16 @@ If the sandbox is unavailable the firing fails before the program starts. The re
 
 The host runs at most four commands at once across all triggers. Other firings wait in `starting` in recorded order, subject to [overlap](#overlap).
 
-A zero exit lets the next action run. A launch failure, signal, nonzero exit, or timeout stops the firing. The default timeout is 60 seconds. At the deadline the host sends `SIGTERM` and then `SIGKILL` to the process group. Look for `trigger.action.finished` or `trigger.action.failed` for the outcome and exit status.
+A zero exit lets the next action run. A launch failure, signal, nonzero exit, or timeout stops the firing. The default timeout is 60 seconds. Look for `trigger.action.finished` or `trigger.action.failed` for the outcome and exit status.
 
-The firing also retains duration and the first 2,048 bytes of each output stream, with a count of omitted bytes. `vapor trigger firings` filters control characters. A local program that can read the daemon can read this output, including other users on a shared machine with an unauthenticated loopback listener. Keep secrets out of it. The event log omits command output.
+<!-- claim[trigger.output] -->
+When a command finishes, even with a nonzero exit, the firing keeps its duration and the first 2,048 bytes of each output stream. A message at the end of each truncated stream counts the omitted bytes.
+
+<!-- claim[trigger.output] -->
+The host reserves part of the timeout to send `SIGTERM` and then `SIGKILL` to the process group. On timeout the firing records `timed_out` and the duration. Both output fields are empty, even if the command printed text.
+
+<!-- claim[trigger.output] -->
+`vapor trigger firings` filters control characters. A local program that can read the daemon can read this output, including other users on a shared machine with an unauthenticated loopback listener. Keep secrets out of it. The event log omits command output.
 
 ### When the daemon stops
 
@@ -420,7 +427,7 @@ Unsupported keys fail validation. A stale revision gets HTTP 409. Repeating a re
 | `notify` title | 200 characters |
 | `run` arguments | 1 to 32, each at most 1,024 bytes with no control characters, 4,096 bytes in all |
 | `run` timeout | 1 to 600 seconds, 60 when not given |
-| Output kept per command | 2,048 bytes of standard output and of standard error |
+| Output kept per command | Up to 2,048 bytes of standard output and of standard error when the command finishes. None on timeout |
 | Commands running at once | 4 on a host |
 | `start` prompt | 1 to 8,192 bytes with no control characters but newlines and tabs |
 | `start` project | An absolute path of at most 1,024 bytes |
@@ -433,4 +440,5 @@ Unsupported keys fail validation. A stale revision gets HTTP 409. Repeating a re
 
 The host names the limit when it rejects a definition. Neither list is paginated. `GET /v2/triggers` returns up to 1,000 triggers. The firings route returns up to 500 recent rows.
 
+<!-- watch[trigger.output,event.content] -->
 The event log carries IDs, counts, names, and the `data` you chose for `emit`. The host leaves out the session prompt and command output. Firing results can include text printed by a command, subject to the output limit.

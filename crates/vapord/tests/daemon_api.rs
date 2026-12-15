@@ -3087,6 +3087,12 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
         ("Rename a fixture", None, None, Class("routine")),
         ("Draft release notes", Some(Codex), None, Pin(Codex)),
         (
+            "Rename a fixture",
+            None,
+            Some(provider_rule),
+            Class("routine"),
+        ),
+        (
             "Review the architecture",
             None,
             Some(provider_rule),
@@ -3112,9 +3118,13 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
             .await
             .unwrap()
             .task;
+        // spec[ref session.rotation.at-limit] The wrapper reads this flag from
+        // the task to constrain the first lease, before any limit is reached.
+        let initial = matches!(route, Pin(_)).then_some(serde_json::Value::Bool(true));
         assert_eq!(
             task.facets.get("vapor.initial_provider"),
-            provider.as_ref().map(|_| &serde_json::Value::Bool(true)),
+            initial.as_ref(),
+            "{prompt}"
         );
         assert_eq!(task.facets["vapor.native_auto_review"], true);
         if prompt == "Polish the headline" {
@@ -3136,6 +3146,7 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
             ),
             Pin(provider) => {
                 assert_eq!(task.provider, provider, "{}", task.prompt);
+                assert_eq!(task.facets["vapor.initial_provider"], true);
                 assert!(
                     !task.facets.contains_key("vapor.routing"),
                     "{}",
@@ -3330,6 +3341,12 @@ timeout_secs = 5
     };
     let pinned = dispatch(Some(Claude)).await;
     let unpinned = dispatch(None).await;
+    std::fs::write(config.join("routing.toml"), "").unwrap();
+    let (input, hook_only) = dispatch(None).await;
+    assert_eq!(input["provider"], Claude.as_str());
+    assert_eq!(hook_only.provider, Antigravity);
+    assert_eq!(hook_only.facets["vapor.initial_provider"], true);
+    assert!(!hook_only.facets.contains_key("vapor.routing"));
 
     handle.abort();
     // Dispatch starts a name helper after publishing the session. The channel
@@ -3349,6 +3366,7 @@ timeout_secs = 5
         assert_eq!(input["default_plan"]["window_label"], "database");
         assert_eq!(input["provider"], hook_input.as_str());
         assert_eq!(task.provider, launched);
+        assert_eq!(task.facets["vapor.initial_provider"], true);
         assert!(!task.facets.contains_key("vapor.routing"));
         assert_eq!(task.title, "ship");
         assert_eq!(task.cwd, alt_repo.to_string_lossy());
@@ -5882,6 +5900,7 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
             t.rex_block.clone(),
             t.title.clone(),
             t.facets.get("vapor.routing").cloned(),
+            t.facets.get("vapor.initial_provider").cloned(),
         )
     };
     let dispatch_both = |prompt: &'static str| {
@@ -5913,7 +5932,10 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
         });
         // The billing migration rule pins Codex. All other prompts in this
         // corpus use the classifier and need the version's family orders.
-        if !prompt.contains("migration") {
+        if prompt.contains("migration") {
+            assert_eq!(b.facets["vapor.initial_provider"], true);
+        } else {
+            assert!(!b.facets.contains_key("vapor.initial_provider"));
             expected["/route/class_orders"] = serde_json::json!("global");
         }
         assert_eq!(record["set_by"], expected, "{prompt}");

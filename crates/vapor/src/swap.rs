@@ -49,8 +49,8 @@ use vapor_vt::{
 };
 
 use crate::approvals::{
-    APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalSettings, Approver, LastScreen, MenuInput,
-    SessionFacts,
+    APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalNotice, ApprovalSettings, Approver, LastScreen,
+    MenuInput, SessionFacts,
 };
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
@@ -667,17 +667,6 @@ fn mark_session_lines(spec: &mut SpawnSpec, types: bool) {
 /// The session token the daemon issued for this session, once the wrapper holds one.
 pub type SessionTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Optional GPG `pinentry` and OpenSSH `SSH_ASKPASS` handoff configuration for a wrapped PTY.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CredentialHandoffOptions {
-    /// Executable path invoked by OpenSSH as `SSH_ASKPASS`.
-    pub askpass_helper: PathBuf,
-    /// Local loopback socket path bound by the owning session.
-    pub socket_path: PathBuf,
-    /// When true, sets `SSH_ASKPASS_REQUIRE=force` so OpenSSH invokes the helper inside the PTY.
-    pub force_ssh_askpass: bool,
-}
-
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -726,8 +715,6 @@ pub struct RunnerConfig {
     pub continue_policy: ContinuationPolicy,
     /// How long supervision waits at each step. Shorten only for mock clients.
     pub pace: Pace,
-    /// Optional native GPG `pinentry` and `SSH_ASKPASS` handoff plumbing for child PTYs.
-    pub credential_handoff: Option<CredentialHandoffOptions>,
 }
 
 impl RunnerConfig {
@@ -776,7 +763,6 @@ impl RunnerConfig {
             native_auto_review: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
-            credential_handoff: None,
         }
     }
 }
@@ -879,6 +865,9 @@ struct LivePty {
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
     choice_audit: crate::launch_choice::Tracker,
+    /// True when Vapor's native structured approval hook (`PreToolUse` / `PermissionRequest`)
+    /// was wired into this client launch.
+    native_hook_active: bool,
 }
 
 /// Whether a person typed while the client's copy question was on screen: since `asked`,
@@ -965,7 +954,6 @@ impl CopyWatch {
 }
 
 impl LivePty {
-    #[allow(clippy::too_many_arguments)]
     fn spawn(
         spec: &SpawnSpec,
         account: AccountRecord,
@@ -974,7 +962,6 @@ impl LivePty {
         session_id: &SessionId,
         mission_run_id: Option<&str>,
         observe_native: bool,
-        credential_handoff: Option<&CredentialHandoffOptions>,
     ) -> Result<Self, String> {
         let TermSize { rows, cols } = size;
         let pty_system = native_pty_system();
@@ -1017,21 +1004,6 @@ impl LivePty {
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         cmd.env(SESSION_ID_ENV, &session_id.0);
-        if let Some(handoff) = credential_handoff {
-            let env_pairs = vapor_os::credential_handoff::build_handoff_env(
-                &vapor_os::credential_handoff::HandoffEnvConfig {
-                    askpass_helper: &handoff.askpass_helper,
-                    socket_path: &handoff.socket_path,
-                    session_id: &session_id.0,
-                    gpg_tty: None,
-                    force_ssh_askpass: handoff.force_ssh_askpass,
-                },
-            )
-            .map_err(|e| format!("failed to configure credential handoff environment: {e}"))?;
-            for (k, v) in env_pairs {
-                cmd.env(k, v);
-            }
-        }
 
         let child = pair
             .slave
@@ -1153,6 +1125,7 @@ impl LivePty {
             forks: false,
             copy_asked_at: None,
             choice_audit: Default::default(),
+            native_hook_active: false,
         })
     }
 
@@ -1181,6 +1154,7 @@ impl LivePty {
         }
         let previous = self.approval_progress.take();
         if view.folder_question.is_some()
+            || view.model_change
             || view.account_copy.is_some()
             || is_limit_state(view.classification).is_some()
         {
@@ -1462,6 +1436,68 @@ impl LivePty {
                 screen_status(view.classification)
             }
         })
+    }
+
+    fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<&'static str> {
+        // A launch question nobody is going to answer waits on the person, whatever
+        // else the client reports.
+        if self.blocked_handoff.is_some() || answering {
+            None
+        } else if view.model_change {
+            Some("This model is unavailable. Review the change in the Codex terminal.")
+        } else if view.folder_question.is_some() {
+            Some("Asking whether to work in this folder")
+        } else if view.account_copy.is_some() {
+            Some("Asking whether to copy this conversation from another account")
+        } else if !self.native_status && view.command_prompt() && view.approval.is_none() {
+            // A clipped menu can identify the question without establishing
+            // the action. Keep its wait out of the client's cached activity.
+            Some("Waiting to approve a command")
+        } else {
+            None
+        }
+    }
+
+    // spec[impl notification.needs-you.withdrawn]
+    // spec[impl approval-request.review-not-needs-you]
+    fn sync_permission<W: Write>(
+        &self,
+        tracker: &mut StatusTracker,
+        question: Option<&'static str>,
+        approval: Option<ApprovalNotice>,
+        host_out: &mut W,
+        last: &mut Option<TerminalNotice>,
+    ) -> Result<(), String> {
+        if self.blocked_handoff.is_some() {
+            // Supervision owns this wait until the replacement shows progress.
+            // A menu cannot resolve an unsent handoff.
+            tracker.sync_permission(None, None, true);
+            return Ok(());
+        }
+        let drawn = self.screen.frame_complete() && self.screen.drawn_since_resize();
+        tracker.sync_permission(question, approval, drawn);
+        if self.native_status {
+            return Ok(());
+        }
+        if let Some(question) = question
+            && approval.is_none()
+        {
+            let notice = TerminalNotice::Question(question);
+            if *last != Some(notice) && tracker.hold_kind() == Some(AttentionKind::Permission) {
+                emit_osc_force(host_out, ProgramStatus::Blocked, question, last)?;
+                *last = Some(notice);
+            }
+        } else if matches!(
+            last,
+            Some(TerminalNotice::Approval | TerminalNotice::Question(_))
+        ) && tracker.hold_kind().is_none()
+            && (drawn || approval == Some(ApprovalNotice::Reviewing))
+        {
+            // A replacement can be under review before the client draws any
+            // activity. Close our old notice once on the terminal as well.
+            emit_osc(host_out, ProgramStatus::Working, "", last)?;
+        }
+        Ok(())
     }
 
     /// Sends keys on the person's behalf, unless the client's screen offers a choice that
@@ -2035,10 +2071,76 @@ struct CopyTakenBack {
     to_id: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct InboxWatch {
+    recipient: Mutex<InboxRecipient>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+}
+
+impl InboxWatch {
+    pub(crate) fn accept_claim(&self, seen: &InboxRecipient, id: &str) -> bool {
+        let mut current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
+        if !current.idle || *current != *seen || current.claim.is_some() {
+            return false;
+        }
+        current.claim = Some(id.to_owned());
+        true
+    }
+
+    fn take_claim(&self, id: &str) -> bool {
+        let mut current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
+        current
+            .claim
+            .take_if(|claim| claim.as_str() == id)
+            .is_some()
+    }
+
+    pub(crate) fn snapshot(&self) -> InboxRecipient {
+        self.recipient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// A claim can spend only the uninterrupted idle opportunity that requested it.
+/// A busy frame followed by the same empty prompt invalidates a late response.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct InboxRecipient {
+    pub(crate) binding: Option<vapor_proto::selection_effects::SelectionBinding>,
+    pub(crate) idle: bool,
+    pub(crate) revision: u64,
+    // The serial poller may have one reply in transit to the terminal.
+    claim: Option<String>,
+}
+
+impl InboxRecipient {
+    fn observe(&mut self, child: u32, provider: ProviderKind, payer: &str, idle: bool) -> bool {
+        let idle = idle && child != 0;
+        let changed = self.binding.as_ref().map_or(child != 0, |b| {
+            b.child_pid != child || b.provider != provider || b.payer != payer
+        });
+        if changed {
+            self.binding = (child != 0).then(|| vapor_proto::selection_effects::SelectionBinding {
+                pid: std::process::id(),
+                child_pid: child,
+                provider,
+                payer: payer.to_owned(),
+            });
+        }
+        if changed || idle != self.idle {
+            self.claim = None;
+            self.revision = self.revision.wrapping_add(1);
+            self.idle = idle;
+            return true;
+        }
+        false
+    }
+}
+
 /// Where the session gets the daemon's messages for it, and reports what became of them.
 struct InboxLink {
-    selection_recipient:
-        Option<Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>>,
+    inbox_recipient: Option<Arc<InboxWatch>>,
     messages: mpsc::Receiver<InboxMessage>,
     settle: Box<dyn Fn(String, &'static str) + Send + Sync>,
     /// Set while the session would take a message.
@@ -2049,6 +2151,27 @@ struct InboxLink {
     supports_btw: Option<Arc<AtomicBool>>,
 }
 
+impl InboxLink {
+    fn receive(&self, inbox: &mut Inbox) {
+        while let Ok(message) = self.messages.try_recv() {
+            // A busy frame can retire the prompt after the poller hands off a reply.
+            if message
+                .id
+                .starts_with(vapor_proto::session_input::INBOX_REF)
+                && (!self
+                    .inbox_recipient
+                    .as_ref()
+                    .is_some_and(|watch| watch.take_claim(&message.id))
+                    || inbox.holding())
+            {
+                (self.settle)(message.id, crate::autopilot::INBOX_REFUSED);
+                continue;
+            }
+            inbox.offer(message);
+        }
+    }
+}
+
 /// Computes the inbox observation and courteous delivery state from the wrapper's
 /// current screen and status tracker so `/btw` side-chat can poll and deliver while
 /// the agent is working at a free composer without disturbing an active human draft
@@ -2057,6 +2180,7 @@ struct InboxLink {
 fn compute_inbox_readiness(
     seen: Observed,
     view_at_empty_prompt: bool,
+    view_at_empty_working_composer: bool,
     frame_complete: bool,
     no_dialogs_or_block: bool,
     tracker_idle: bool,
@@ -2065,9 +2189,10 @@ fn compute_inbox_readiness(
     has_readiness_channel: bool,
 ) -> (Observed, SessionDeliveryState, bool) {
     let inbox_seen = Observed {
-        at_empty_prompt: view_at_empty_prompt
+        at_empty_prompt: (view_at_empty_prompt || view_at_empty_working_composer)
             && frame_complete
             && (tracker_idle || tracker_working),
+        working: seen.working || view_at_empty_working_composer,
         clear_to_submit: no_dialogs_or_block && (tracker_idle || tracker_working),
         ..seen
     };
@@ -2139,26 +2264,35 @@ impl ApproverAtExit {
         record: vapor_proto::ApprovalRecord,
         active: &LivePty,
         host_out: &mut W,
-        last_osc_status: &mut Option<ProgramStatus>,
+        last_osc_status: &mut Option<TerminalNotice>,
     ) -> Result<(), String> {
         // The daemon is told first: a host terminal that is gone must not keep the record
         // from it.
         self.emit(record.clone());
-        if !active.native_status {
-            let summary: String = record.summary.chars().take(120).collect();
+        if !active.native_status && active.blocked_handoff.is_none() {
             match record.state {
-                ApprovalState::Approved => emit_osc_force(
-                    host_out,
-                    ProgramStatus::Working,
-                    &format!("Vapor approved: {summary}"),
-                    last_osc_status,
-                )?,
-                ApprovalState::Escalated => emit_osc_force(
-                    host_out,
-                    ProgramStatus::Blocked,
-                    &format!("Needs you: approve {summary}"),
-                    last_osc_status,
-                )?,
+                ApprovalState::Approved => {
+                    let summary: String = record.summary.chars().take(120).collect();
+                    emit_osc_force(
+                        host_out,
+                        ProgramStatus::Working,
+                        &format!("Vapor approved: {summary}"),
+                        last_osc_status,
+                    )?;
+                }
+                ApprovalState::Escalated => {
+                    let notice = self
+                        .current_record()
+                        .filter(|current| current.approval_id == record.approval_id)
+                        .and_then(|_| self.waiting_message());
+                    emit_osc_force(
+                        host_out,
+                        ProgramStatus::Blocked,
+                        notice.unwrap_or("Review the request in the session."),
+                        last_osc_status,
+                    )?;
+                    *last_osc_status = Some(TerminalNotice::Approval);
+                }
                 _ => {}
             }
         }
@@ -2189,8 +2323,9 @@ impl JudgeActivation {
         policy: SessionPolicy,
         account: &AccountId,
         oversight: vapor_core::approval::OversightLevel,
+        hook_owned: bool,
     ) -> bool {
-        if !policy.enabled {
+        if !policy.enabled || hook_owned {
             return self.0.take().is_some();
         }
         if let Some((previous, session, level)) = &self.0
@@ -2622,7 +2757,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
-            selection_recipient: None,
+            inbox_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
@@ -2647,7 +2782,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
-            selection_recipient: None,
+            inbox_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
@@ -2657,12 +2792,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
-    pub(crate) fn with_selection_recipient(
-        mut self,
-        recipient: Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>,
-    ) -> Self {
+    pub(crate) fn with_inbox_recipient(mut self, recipient: Arc<InboxWatch>) -> Self {
         if let Some(link) = &mut self.inbox {
-            link.selection_recipient = Some(recipient)
+            link.inbox_recipient = Some(recipient)
         }
         self
     }
@@ -2859,7 +2991,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         let mut pending_pty: Option<LivePty> = None;
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
-        let mut last_osc_status: Option<ProgramStatus> = None;
+        let mut last_osc_status = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
         let mut parked_transcript_failure: Option<String> = None;
         let mut consumed_transcript_failures: std::collections::HashSet<String> =
@@ -2955,6 +3087,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_oversight(oversight),
         );
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
+        approver.set_hook_owned(active.native_hook_active);
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
         let mut facts = SessionFacts {
             private_mailbox: self.config.private_mailbox,
@@ -3033,12 +3166,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let cls = view.classification;
                     // A question can take several writes. Keep the input from
                     // before its first visible bytes across redraws and idle ticks.
-                    if approver.current_record().is_none()
-                        && view.folder_question.is_none()
-                        && view.account_copy.is_none()
-                        && view.approval.is_none()
-                        && (view.at_empty_prompt || at_work(cls))
-                    {
+                    if view.can_forget_menu_input(&approver) {
                         menu_input = None;
                     } else {
                         menu_input.get_or_insert(before_selection);
@@ -3108,13 +3236,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // needs nobody. Supervision reports it once it is left to the person.
                     if !active.native_status
                         && active.blocked_handoff.is_none()
-                        && let Some(status) = osc_status_for_screen(cls)
-                        && last_osc_status != Some(status)
+                        && let Some(status) = view.terminal_status(approver.handles_requests())
+                        && last_osc_status != Some(TerminalNotice::Status(status))
                         && !(limit.redeemed && status == ProgramStatus::Blocked)
-                        && !(view.folder_question.is_some() && status == ProgramStatus::Blocked)
-                        && !(view.approval.is_some()
-                            && status == ProgramStatus::Blocked
-                            && approver.handles_requests())
                     {
                         let msg = if status == ProgramStatus::Blocked {
                             limit_reason.unwrap_or("Blocked")
@@ -3369,6 +3493,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.trail_source.clone(),
                 );
                 if outcome == WalkOutcome::Withdrawn {
+                    // The last check can consume EOF. Let the normal exit path
+                    // settle the last frame before supervising another request.
+                    if active.eof_seen {
+                        continue;
+                    }
                     // Progress is different from exhaustion. Never park a
                     // recovered client at a limit that it already left.
                     park = None;
@@ -3389,6 +3518,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     approver.set_oversight(oversight);
                     let updated_judges = self.config.approvals.judges.effective_for(oversight);
                     approver.set_judge_deadline(updated_judges.review_deadline());
+                    approver.set_hook_owned(active.native_hook_active);
                     park = None;
                     limit_input = None;
                     menu_input = None;
@@ -3434,11 +3564,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if still_at_limit {
                         let wait = self.rewalk_wait(&active.account.id);
                         park = Some(Park::new(Instant::now() + wait));
-                        let notice = format!(
-                            "\r\n[vapor] No harness has capacity. Waiting for a limit to \
-                             reset; Vapor tries the other harnesses again in {}.\r\n",
-                            wait_words(wait)
-                        );
+                        let notice = rotation_wait_notice(wait, &self.switch_misses.borrow());
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -3484,11 +3610,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_policy = policy;
             }
             if may_prewarm
-                && approver
-                    .activation
-                    .changed(policy, &active.account.id, oversight)
+                && approver.activation.changed(
+                    policy,
+                    &active.account.id,
+                    oversight,
+                    active.native_hook_active,
+                )
             {
-                if policy.enabled {
+                if policy.enabled && !active.native_hook_active {
                     let transport = Arc::clone(&self.transport);
                     let control = self.approval_control.clone();
                     approver.standby.activate(
@@ -3779,56 +3908,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 tracker.set_base(status);
             }
-            // A launch question nobody is going to answer waits on the person, whatever
-            // else the client reports.
-            let question_waits = if active.blocked_handoff.is_some() || answering {
-                None
-            } else if view.folder_question.is_some() {
-                Some("Asking whether to work in this folder")
-            } else if view.account_copy.is_some() {
-                Some("Asking whether to copy this conversation from another account")
-            } else {
-                None
-            };
-            let approval_waits = approver.waiting_on_person();
-            if let Some(question) = question_waits
-                && !active.native_status
-                && last_osc_status != Some(ProgramStatus::Blocked)
+            active.sync_permission(
+                &mut tracker,
+                active.pending_question(&view, answering),
+                approver.notice(),
+                &mut host_out,
+                &mut last_osc_status,
+            )?;
+            // A person who is typing, or a turn that is running, has taken it from here.
+            if tracker.hold_kind() == Some(AttentionKind::Error)
+                && (tracker.is_working()
+                    || typed_ago.is_some_and(|ago| ago < Duration::from_secs(2)))
             {
-                emit_osc(
-                    &mut host_out,
-                    ProgramStatus::Blocked,
-                    question,
-                    &mut last_osc_status,
-                )?;
-            }
-            match tracker.hold_kind() {
-                None if let Some(question) = question_waits => {
-                    tracker.set_hold(Some(Status::needs_you(AttentionKind::Permission, question)))
-                }
-                None if approval_waits.is_some() => {
-                    tracker.set_hold_immediate(Some(Status::needs_you(
-                        AttentionKind::Permission,
-                        approval_waits.clone().unwrap_or_default(),
-                    )))
-                }
-                // Not while the screen is waiting to be redrawn at a new width: the
-                // question is unreadable then, not gone.
-                Some(AttentionKind::Permission)
-                    if question_waits.is_none()
-                        && approval_waits.is_none()
-                        && active.screen.drawn_since_resize() =>
-                {
-                    tracker.set_hold(None);
-                }
-                // A person who is typing, or a turn that is running, has taken it from here.
-                Some(AttentionKind::Error)
-                    if tracker.is_working()
-                        || typed_ago.is_some_and(|ago| ago < Duration::from_secs(2)) =>
-                {
-                    tracker.set_hold(None);
-                }
-                _ => {}
+                tracker.set_hold(None);
             }
 
             let at_empty_prompt = view.at_empty_prompt
@@ -3869,16 +3961,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // Both automatic paths need the complete sentence in the focused
             // editor. A different draft, a dialog or a clipped echo cannot submit.
-            let mut draft_shown = |text: &str| {
+            let draft_shown = |text: &str| {
                 view.approval.is_none()
                     && vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
                         == Some(vapor_vt::PromptEcho::Complete)
             };
             // A message accepted for this wrapper always takes priority over a checkpoint reminder.
             if let Some(link) = inbox_link {
-                while let Ok(message) = link.messages.try_recv() {
-                    inbox.offer(message);
-                }
+                link.receive(&mut inbox);
             }
             let mut reminder_owns_frame = false;
             if let Some(reminder) = self.checkpoint_reminder.as_mut() {
@@ -3992,9 +4082,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && !continuation.typing()
                     && !reminder_owns_frame
                     && !exit_requested;
-                let (inbox_seen, _, _) = compute_inbox_readiness(
+                let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
+                    view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
                     tracker.is_idle(),
@@ -4003,23 +4094,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     link.readiness.is_some(),
                 );
                 let child = active.child.process_id().unwrap_or(0);
-                if let Some(slot) = &link.selection_recipient {
-                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.as_ref().is_none_or(|b| {
-                        b.child_pid != child
-                            || b.provider != active.provider
-                            || b.payer != active.account.id.0
-                    }) {
-                        *slot = Some(vapor_proto::selection_effects::SelectionBinding {
-                            pid: std::process::id(),
-                            child_pid: child,
-                            provider: active.provider,
-                            payer: active.account.id.0.clone(),
-                        });
-                    }
-                }
+                let child = if rotation.active_lease().is_some_and(|lease| {
+                    lease.session_id == self.config.session_id
+                        && lease.provider == active.provider
+                        && lease.account_id == active.account.id
+                }) {
+                    child
+                } else {
+                    0
+                };
                 inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
-                match inbox.tick(inbox_seen, &active.modes, &mut draft_shown) {
+                if inbox.confirming_reply() {
+                    inbox_seen.at_empty_prompt &= active.output_current();
+                }
+                let allow_working_draft = inbox.typing_allows_working();
+                let mut inbox_draft_shown = |text: &str| {
+                    let echo = if allow_working_draft {
+                        vapor_vt::prompt_echo_while_working(
+                            to_vt_provider(active.provider),
+                            &active.screen,
+                            text,
+                        )
+                    } else {
+                        vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
+                    };
+                    view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
+                };
+                match inbox.tick(inbox_seen, &active.modes, &mut inbox_draft_shown) {
                     InboxAction::Type(bytes) => {
                         match active.send_turn(&bytes, &router, input_at_detection) {
                             Ok(true) => {}
@@ -4033,6 +4134,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let (_, delivery_state, poll_ready) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
+                    view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
                     tracker.is_idle(),
@@ -4046,12 +4148,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         readiness.store(encoded, Ordering::Relaxed);
                     }
                 }
+                // A busy wrapper can advertise queueing. Only an idle one can claim a reply.
+                let poll_ready = poll_ready || (link.inbox_recipient.is_some() && !inbox.holding());
                 if link.idle.load(Ordering::Relaxed) != poll_ready {
                     link.idle.store(poll_ready, Ordering::Relaxed);
                 }
+                if let Some(slot) = &link.inbox_recipient {
+                    let idle = delivery_state == SessionDeliveryState::IdlePrompt
+                        && tracker.is_idle()
+                        && !router.has_draft()
+                        && router.input_current(input_at_detection)
+                        && active.output_current();
+                    let changed = slot
+                        .recipient
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(child, active.provider, &active.account.id.0, idle);
+                    if changed && poll_ready && child != 0 {
+                        slot.wake.notify_one();
+                    }
+                }
             }
 
-            if let Some(event) = tracker.poll(now, now_secs(), answering) {
+            if let Some(event) = tracker.poll(
+                now,
+                now_secs(),
+                answering && active.blocked_handoff.is_none(),
+            ) {
                 refresh_work = false;
                 if self.health.enabled()
                     && active.provider == ProviderKind::Codex
@@ -4163,7 +4286,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         active: &mut LivePty,
         pending_pty: &mut Option<LivePty>,
         host_out: &mut W,
-        last_osc_status: &mut Option<ProgramStatus>,
+        last_osc_status: &mut Option<TerminalNotice>,
         handoff_receipts: &mut Vec<HandoffReceipt>,
         router: &InputRouter,
         evidence: WalkEvidence<'_>,
@@ -4176,6 +4299,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         while let Some(effect) = queue.pop_front() {
             match effect {
+                // A canceled switch can reflect a terminal that closed during
+                // admission. Keep the cleanup effects and leave its status to
+                // the exit path. A closed client cannot resume work.
+                // spec[impl session.rotation.at-limit]
+                RotationEffect::EmitOsc7501 { .. } | RotationEffect::ShowInlineNotice { .. }
+                    if outcome == WalkOutcome::Withdrawn && active.eof_seen => {}
                 RotationEffect::EmitOsc7501 { status, message } => {
                     emit_osc_force(
                         host_out,
@@ -4350,6 +4479,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         AdmissionResult::Admitted => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
+                        AdmissionResult::ModelChange => Some(SwitchMiss::ModelChange),
                     };
                     if let Some(miss) = miss {
                         self.switch_misses
@@ -4366,9 +4496,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             now_secs: now_secs(),
                             reason,
                         },
-                        AdmissionResult::TimedOut => RotationInput::ReplacementTimedOut {
-                            now_secs: now_secs(),
-                        },
+                        AdmissionResult::TimedOut | AdmissionResult::ModelChange => {
+                            RotationInput::ReplacementTimedOut {
+                                now_secs: now_secs(),
+                            }
+                        }
                     };
                     let (next, _) = rotation.step(input);
                     queue.extend(next);
@@ -4499,8 +4631,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } => {
                     let from_account = active.account.id.clone();
 
-                    // Stop Child A and swap in Child B.
+                    // Stop Child A and reset any private/keyboard modes it could not tear
+                    // down after SIGKILL, print the swap banner on the primary screen so it
+                    // lands in host scrollback, then restore the exact modes Child B enabled
+                    // before painting Child B's screen.
                     active.kill_and_reap();
+                    host_out
+                        .write_all(&active.modes.reset_bytes())
+                        .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
                     let replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
@@ -4509,12 +4647,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let attached_at = retargeted_at.unwrap_or_else(Instant::now);
                     self.record_native_copy(active, attached_at);
 
-                    // The banner goes under the old client's rows; the repaint scrolls both
-                    // into the host's scrollback.
+                    // The banner goes onto the primary screen so it lands in host scrollback;
+                    // restoring Child B's modes afterward re-enters alternate screen (if Child
+                    // B uses it) before painting Child B's frame.
                     let banner_line =
                         format!("\r\n── Continued on {} ──\r\n", active.account.label);
                     host_out
                         .write_all(banner_line.as_bytes())
+                        .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write swap banner: {e}"))?;
                     active
@@ -4613,7 +4753,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .switch_misses
             .borrow()
             .iter()
-            .any(|(_, miss)| *miss == SwitchMiss::DidNotStart)
+            .any(|(_, miss)| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::ModelChange))
         {
             timing.failed();
         }
@@ -4809,7 +4949,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         account: AccountRecord,
         initial: bool,
     ) -> Result<LivePty, String> {
-        let mut spec = self.build_spawn_spec(&account, initial)?;
+        let (mut spec, native_hook_active) = self.build_spawn_spec_with_hook(&account, initial)?;
         give_session_token(
             &mut spec,
             self.session_token.as_ref().and_then(|token| token()),
@@ -4852,7 +4992,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
             self.health.enabled(),
-            self.config.credential_handoff.as_ref(),
         )?;
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
@@ -4865,6 +5004,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.known_conversations = known;
         pty.resumed = resumed;
         pty.forks = forks;
+        pty.native_hook_active = native_hook_active;
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -5061,11 +5201,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
     }
 
+    #[cfg(test)]
     fn build_spawn_spec(
         &self,
         account: &AccountRecord,
         include_initial_prompt: bool,
     ) -> Result<SpawnSpec, String> {
+        Ok(self
+            .build_spawn_spec_with_hook(account, include_initial_prompt)?
+            .0)
+    }
+
+    fn build_spawn_spec_with_hook(
+        &self,
+        account: &AccountRecord,
+        include_initial_prompt: bool,
+    ) -> Result<(SpawnSpec, bool), String> {
         let adapter = adapter_for(account.provider);
         let route = self.mission_route.borrow();
         if self.config.mission_class.is_some()
@@ -5079,14 +5230,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut extra = match route.as_ref() {
             Some(route) => route.extra_args(),
             None if foreign => Vec::new(),
+            None if !include_initial_prompt => {
+                replacement_cli_args(account.provider, &self.config.extra_args).ok_or(
+                    "Cannot separate Codex options from the prompt. Use -- before the prompt.",
+                )?
+            }
             None => self.config.extra_args.clone(),
         };
-        if !self.config.private_mailbox
+        let owned_auto_review = !self.config.private_mailbox
             && self.config.native_auto_review
             && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
-        {
-            crate::approvals::default_native_permissions(account.provider, &mut extra);
-        }
+            && crate::approvals::default_native_permissions(account.provider, &mut extra);
         if include_initial_prompt
             && let Some(prompt) = self
                 .config
@@ -5181,33 +5335,158 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             r.bind_spawn(&mut spec)?;
         }
         // Every client of the session gets it, the first and each one after a switch.
+        let home = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| std::ffi::OsString::from(v))
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|h| !h.is_empty());
         if self.config.primer {
-            // The client's own home: a launch can set HOME for an isolated profile.
-            let home = spec
-                .env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == "HOME")
-                .map(|(_, v)| std::ffi::OsString::from(v))
-                .or_else(|| std::env::var_os("HOME"))
-                .filter(|h| !h.is_empty());
             vapor_providers::primer::apply(
                 account.provider,
                 &mut spec,
                 home.as_deref().map(Path::new),
             );
         }
-        Ok(match &self.spawn_customizer {
+        // Wire native structured approval hooks (`PreToolUse` on Antigravity,
+        // `PermissionRequest` on Claude Code) whenever Vapor owns native auto-review
+        // on a real direct client launch (skipping mock test harnesses).
+        let native_hook_active = if owned_auto_review
+            && self.judge.is_none()
+            && self.spawn_customizer.is_none()
+            && let Ok(vapor_exe) = std::env::current_exe()
+        {
+            matches!(
+                vapor_providers::approval_hook::apply(
+                    account.provider,
+                    &mut spec,
+                    &vapor_exe,
+                    home.as_deref().map(Path::new),
+                ),
+                vapor_providers::approval_hook::Applied::Added
+                    | vapor_providers::approval_hook::Applied::Merged
+            )
+        } else {
+            false
+        };
+        let spec = match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
             None => spec,
-        })
+        };
+        Ok((spec, native_hook_active))
     }
 }
 
 enum AdmissionResult {
     Admitted,
+    ModelChange,
     Limited(String),
     TimedOut,
+}
+
+/// Drops one-shot CLI initial prompts from `extra_args` on replacement launches so a
+/// rotated client opens at an empty prompt and takes Vapor's staged handoff instead of
+/// replaying the first turn's prompt.
+fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<String>> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let delimited_prompt = end + 1 < args.len();
+    let args = &args[..end];
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    let mut removed_prompt = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if provider == ProviderKind::Antigravity {
+            if arg == "--prompt-interactive" || arg == "-i" {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--prompt-interactive=") || (arg.starts_with("-i") && arg.len() > 2)
+            {
+                i += 1;
+                continue;
+            }
+        }
+        if provider == ProviderKind::Codex {
+            if matches!(
+                arg.as_str(),
+                "-m" | "--model"
+                    | "-c"
+                    | "--config"
+                    | "-s"
+                    | "--sandbox"
+                    | "-a"
+                    | "--ask-for-approval"
+                    | "-p"
+                    | "--profile"
+                    | "-C"
+                    | "--cd"
+                    | "-i"
+                    | "--image"
+                    | "--add-dir"
+                    | "--enable"
+                    | "--disable"
+                    | "--local-provider"
+                    | "--remote"
+                    | "--remote-auth-token-env"
+                    | "--env"
+                    | "--color"
+            ) {
+                out.extend_from_slice(args.get(i..i + 2)?);
+                i += 2;
+                continue;
+            }
+            if (arg.starts_with("--") && arg.contains('='))
+                || (arg.len() > 2
+                    && matches!(
+                        &arg.as_bytes()[..2],
+                        b"-m" | b"-c" | b"-s" | b"-a" | b"-p" | b"-C" | b"-i"
+                    ))
+                || matches!(
+                    arg.as_str(),
+                    "--no-alt-screen"
+                        | "--full-auto"
+                        | "--dangerously-bypass-approvals-and-sandbox"
+                        | "--dangerously-bypass-hook-trust"
+                        | "--approve-for-me"
+                        | "--not-so-yolo"
+                        | "--search"
+                        | "--oss"
+                        | "--cloud"
+                        | "--strict-config"
+                        | "--no-daemon"
+                        | "--worktree"
+                )
+            {
+                out.push(arg.clone());
+                i += 1;
+                continue;
+            }
+            // Codex accepts a single positional prompt before or after options.
+            if !arg.starts_with('-') {
+                if removed_prompt {
+                    return None;
+                }
+                removed_prompt = true;
+                i += 1;
+                continue;
+            }
+            // A word after an unfamiliar switch may be its value or the prompt.
+            // Copy the remaining options only when we know where the prompt went.
+            if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                if !removed_prompt && !delimited_prompt {
+                    return None;
+                }
+                out.extend_from_slice(&args[i..]);
+                break;
+            }
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    Some(out)
 }
 
 /// Waits for a replacement client to reach an empty prompt. It is not attached to the host
@@ -5264,6 +5543,11 @@ fn wait_for_replacement_admission(
         if permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()) {
             return AdmissionResult::TimedOut;
         }
+        // This client has no attached terminal for the person to decide in.
+        // Decline the handoff without approving a switch or charging a limit.
+        if view.model_change && rep.output_current() {
+            return AdmissionResult::ModelChange;
+        }
         if view.account_copy.is_some() {
             // Nobody else will answer it: a replacement left to wait cannot take over.
             if !rep.copier.enabled() || rep.copier.left_to_person().is_some() {
@@ -5289,11 +5573,15 @@ struct ScreenView {
     classification: ScreenClassification,
     /// The folder question the client is waiting on, read structurally.
     folder_question: Option<FolderQuestion>,
+    /// Only the person can accept the proposed model.
+    model_change: bool,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
     /// Claude Code's question about a conversation another account started.
     account_copy: Option<AccountCopyQuestion>,
     at_empty_prompt: bool,
+    /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
+    at_empty_working_composer: bool,
 }
 
 impl Default for ScreenView {
@@ -5301,14 +5589,39 @@ impl Default for ScreenView {
         Self {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
+            model_change: false,
             approval: None,
             account_copy: None,
             at_empty_prompt: false,
+            at_empty_working_composer: false,
         }
     }
 }
 
 impl ScreenView {
+    fn can_forget_menu_input(&self, approver: &Approver) -> bool {
+        !approver.tracks_menu_input()
+            && self.folder_question.is_none()
+            && self.account_copy.is_none()
+            && self.approval.is_none()
+            && (self.at_empty_prompt || at_work(self.classification))
+    }
+
+    fn command_prompt(&self) -> bool {
+        matches!(
+            self.classification,
+            ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt)
+        )
+    }
+
+    fn terminal_status(&self, handles_requests: bool) -> Option<ProgramStatus> {
+        let status = osc_status_for_screen(self.classification)?;
+        let permission = self.folder_question.is_some()
+            || self.command_prompt()
+            || (self.approval.is_some() && handles_requests);
+        (!(permission && status == ProgramStatus::Blocked)).then_some(status)
+    }
+
     fn read(pty: &LivePty) -> Self {
         let provider = to_vt_provider(pty.provider);
         let unknown = || {
@@ -5324,9 +5637,11 @@ impl ScreenView {
             Self {
                 classification,
                 folder_question: None,
+                model_change: false,
                 approval: None,
                 account_copy: None,
                 at_empty_prompt: false,
+                at_empty_working_composer: false,
             }
         };
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
@@ -5334,19 +5649,27 @@ impl ScreenView {
         }
         let lines = pty.screen.visible_lines();
         let cols = pty.screen.cols();
-        let classification =
-            classify_lines(provider, &lines, Some(cols), Some(pty.screen.cursor()));
+        let cursor = Some(pty.screen.cursor());
+        let classification = classify_lines(provider, &lines, Some(cols), cursor);
         if is_limit_state(classification).is_some() && !pty.limit_frame_current() {
             return unknown();
         }
         Self {
             classification,
             folder_question: read_folder_question_lines(provider, &lines, cols),
+            model_change: pty.provider == ProviderKind::Codex
+                && vapor_vt::codex_model_change_lines(&lines),
             approval: read_approval_request_lines(provider, &lines, cols),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
             at_empty_prompt: is_admitted_state(classification),
+            at_empty_working_composer: vapor_vt::has_empty_working_composer_lines(
+                provider,
+                &lines,
+                Some(cols),
+                cursor,
+            ),
         }
     }
 }
@@ -5362,9 +5685,6 @@ fn screen_status(cls: ScreenClassification) -> Option<Status> {
         | ScreenClassification::Antigravity(AntigravityState::EmptyInputBox) => {
             Some(Status::idle())
         }
-        ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt) => Some(
-            Status::needs_you(AttentionKind::Permission, "Waiting to approve a command"),
-        ),
         _ => None,
     }
 }
@@ -6174,6 +6494,21 @@ enum SwitchMiss {
     Limited,
     /// Its client did not start, or did not reach an empty prompt in time.
     DidNotStart,
+    /// Codex asked the person to change models.
+    ModelChange,
+}
+
+// spec[impl session.rotation.none-left]
+fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> String {
+    let why = if misses
+        .iter()
+        .any(|(_, miss)| *miss == SwitchMiss::ModelChange)
+    {
+        "Another login needs a model change in Codex. Retrying in"
+    } else {
+        "No harness has capacity. Waiting for a limit to reset; Vapor tries the other harnesses again in"
+    };
+    format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
 }
 
 // spec[impl session.rotation.none-left]
@@ -6209,6 +6544,13 @@ fn rotation_failed_headline(
         [] => {}
         [one] => outcomes.push(format!("{one} did not reach its prompt")),
         many => outcomes.push(format!("{} did not reach their prompts", series(many))),
+    }
+    let changed = named(SwitchMiss::ModelChange);
+    if !changed.is_empty() {
+        outcomes.push(format!(
+            "Codex requires a model change on {}",
+            series(&changed)
+        ));
     }
     if outcomes.is_empty() {
         text.push_str(" No other harness is available.");
@@ -6269,13 +6611,22 @@ fn osc_status_for_screen(cls: ScreenClassification) -> Option<ProgramStatus> {
     }
 }
 
+/// The terminal also uses Blocked for limits and handoffs. Only withdraw
+/// permission notices when a menu leaves the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalNotice {
+    Status(ProgramStatus),
+    Question(&'static str),
+    Approval,
+}
+
 fn emit_osc<W: Write>(
     out: &mut W,
     status: ProgramStatus,
     message: &str,
-    last: &mut Option<ProgramStatus>,
+    last: &mut Option<TerminalNotice>,
 ) -> Result<(), String> {
-    if *last == Some(status) {
+    if *last == Some(TerminalNotice::Status(status)) {
         return Ok(());
     }
     emit_osc_force(out, status, message, last)
@@ -6285,13 +6636,13 @@ fn emit_osc_force<W: Write>(
     out: &mut W,
     status: ProgramStatus,
     message: &str,
-    last: &mut Option<ProgramStatus>,
+    last: &mut Option<TerminalNotice>,
 ) -> Result<(), String> {
     let seq = encode_osc_7501(status, message);
     out.write_all(seq.as_bytes())
         .and_then(|()| out.flush())
         .map_err(|e| format!("failed to write OSC 7501 sequence: {e}"))?;
-    *last = Some(status);
+    *last = Some(TerminalNotice::Status(status));
     Ok(())
 }
 
@@ -6426,11 +6777,7 @@ fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
 
 /// The directory a client keeps its conversations under for `account`.
 fn provider_config_dir(account: &AccountRecord, provider: ProviderKind) -> Option<PathBuf> {
-    if account
-        .id
-        .0
-        .starts_with(vapor_providers::managed_codex::PREFIX)
-    {
+    if vapor_providers::onboarding::is_retired_managed_codex(account) {
         return None;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -6654,18 +7001,23 @@ mod tests {
         let control = SessionApproval::new(false);
         let first = AccountId("first".into());
         let second = AccountId("second".into());
-        assert!(!activation.changed(control.current(), &first, Fast));
+        assert!(!activation.changed(control.current(), &first, Fast, false));
         control.set_enabled(true);
-        assert!(activation.changed(control.current(), &first, Elevated));
-        assert!(!activation.changed(control.current(), &first, Elevated));
-        assert!(activation.changed(control.current(), &second, Elevated));
-        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &first, Elevated, false));
+        assert!(!activation.changed(control.current(), &first, Elevated, false));
+        assert!(activation.changed(control.current(), &second, Elevated, false));
+        assert!(activation.changed(control.current(), &second, Fast, false));
+        // Native hook ownership disables wrapper-side standby once and stays quiet.
+        assert!(activation.changed(control.current(), &second, Fast, true));
+        assert!(!activation.changed(control.current(), &second, Fast, true));
+        // Leaving a hook-owned client (e.g. rotating to Codex) re-arms standby.
+        assert!(activation.changed(control.current(), &second, Fast, false));
         control.set_enabled(false);
         control.set_enabled(true);
-        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &second, Fast, false));
         control.set_enabled(false);
-        assert!(activation.changed(control.current(), &second, Fast));
-        assert!(!activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &second, Fast, false));
+        assert!(!activation.changed(control.current(), &second, Fast, false));
     }
 
     #[test]
@@ -7730,7 +8082,6 @@ mod tests {
             &SessionId("scoped-status".into()),
             None,
             false,
-            None,
         )
         .unwrap();
         let mut wire = Vec::new();
@@ -7803,7 +8154,6 @@ mod tests {
             &SessionId("pending-menu".into()),
             None,
             false,
-            None,
         )
         .unwrap();
         let _ = pty.child.wait().unwrap();
@@ -7824,6 +8174,89 @@ mod tests {
             ..Pace::default()
         };
         (pty, tx, written, pace)
+    }
+
+    const MODEL_CHANGE: &str = "\x1b[2J\x1b[H\r\n  GPT-5.4 is no longer available\r\n\r\n  Codex now uses GPT-6 Sol in place of GPT-5.4. Switch to GPT-6 Sol to continue.\r\n  enter/esc continue · ⌃c quit";
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        reader
+            .send(PtyEvent::Output(MODEL_CHANGE.as_bytes().to_vec()))
+            .unwrap();
+        drop(reader);
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(written.text().is_empty());
+        assert!(
+            matches!(admission, AdmissionResult::ModelChange),
+            "identify the model prompt before waiting for more output"
+        );
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn codex_model_change_waits_for_the_person_and_clears_at_the_editor() {
+        let (mut pty, _reader, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+
+        pty.draw(MODEL_CHANGE.as_bytes());
+        let start = Instant::now();
+        let view = ScreenView::read(&pty);
+        assert!(matches!(
+            pty.approval_frame(&view, start),
+            ApprovalFrame::OtherDialog
+        ));
+        let mut tracker = StatusTracker::new(SessionId("fixture".into()), start, pace);
+        let mut last = None;
+        let mut out = Vec::new();
+        let mut poll = |pty: &mut LivePty, seconds| {
+            let view = ScreenView::read(pty);
+            assert!(view.approval.is_none() && view.folder_question.is_none());
+            assert!(is_limit_state(view.classification).is_none());
+            if let Some(base) = pty.supervision_status(&view) {
+                tracker.set_base(base);
+            }
+            pty.sync_permission(
+                &mut tracker,
+                pty.pending_question(&view, false),
+                None,
+                &mut out,
+                &mut last,
+            )
+            .unwrap();
+            tracker.poll(start + Duration::from_secs(seconds), seconds, false)
+        };
+        assert!(!pty.ready_for_swap().unwrap());
+        assert!(poll(&mut pty, 0).is_none());
+        let Some(PoolEvent::SessionStatus {
+            activity: SessionActivity::NeedsYou,
+            attention: Some(why),
+            ..
+        }) = poll(&mut pty, 1)
+        else {
+            panic!("Codex is waiting for a model decision");
+        };
+        assert!(why.message.contains("model") && why.message.contains("terminal"));
+        assert!(poll(&mut pty, 2).is_none());
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        assert!(matches!(
+            poll(&mut pty, 3),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::Idle,
+                attention: None,
+                ..
+            })
+        ));
+        assert!(pty.ready_for_swap().unwrap());
+        assert!(written.text().is_empty());
     }
 
     #[test]
@@ -8359,6 +8792,297 @@ mod tests {
         }
     }
 
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn approval_notice_in_the_terminal_carries_only_the_fixed_reason() {
+        use crate::approvals::ApprovalMode;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        let mut approver = Approver::new(
+            ApprovalMode::Auto,
+            SessionId("fixture".into()),
+            Pace::default(),
+        )
+        .with_judge_deadline(Duration::from_secs(5));
+        let first = sample_step(&mut approver, &pty, start);
+        assert!(first.judge.is_some());
+        let mut end = sample_step(&mut approver, &pty, start + Duration::from_secs(5));
+        assert!(end.keys.is_none());
+        let record = end.records.pop().unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        let config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let guard = runner.guard_approver(approver);
+        let mut notice = Vec::new();
+        guard
+            .report_approval(record, &pty, &mut notice, &mut None)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(notice).unwrap(),
+            encode_osc_7501(
+                ProgramStatus::Blocked,
+                "Review timed out. Decide in the session."
+            )
+        );
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify approval-request.review-not-needs-you]
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_tracks_the_terminal_across_a_replacement() {
+        approval_redraw(true);
+    }
+
+    #[test]
+    fn approval_notice_cannot_return_after_the_menu_was_erased() {
+        approval_redraw(false);
+    }
+
+    fn approval_redraw(replace: bool) {
+        use crate::approvals::ApprovalMode;
+        use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Antigravity;
+        let start = Instant::now();
+        let session = SessionId("fixture".into());
+        let mut tracker = StatusTracker::new(session.clone(), start, Pace::default());
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(pty.provider, "/work"),
+            LocalPoolStore::in_memory(),
+        );
+        let mut guard = runner.guard_approver(
+            Approver::new(ApprovalMode::Auto, session, Pace::default())
+                .with_judge_deadline(Duration::from_secs(5)),
+        );
+        let mut output = Vec::new();
+        let mut last = None;
+        let mut poll = |pty: &mut LivePty, seconds, output: &mut Vec<u8>| {
+            let now = start + Duration::from_secs(seconds);
+            let step = sample_step(&mut guard, pty, now);
+            assert!(step.keys.is_none());
+            for record in step.records {
+                guard
+                    .report_approval(record, pty, output, &mut last)
+                    .unwrap();
+            }
+            if let Some(base) = pty.supervision_status(&ScreenView::read(pty)) {
+                tracker.set_base(base);
+            }
+            pty.sync_permission(&mut tracker, None, guard.notice(), output, &mut last)
+                .unwrap();
+            tracker.poll(now, seconds, guard.engaged())
+        };
+        pty.draw(MENU.as_bytes());
+        let _ = poll(&mut pty, 0, &mut output);
+        assert!(matches!(
+            poll(&mut pty, 5, &mut output),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                ..
+            })
+        ));
+        assert!(
+            String::from_utf8(std::mem::take(&mut output))
+                .unwrap()
+                .contains(&encode_osc_7501(
+                    ProgramStatus::Blocked,
+                    "Review timed out. Decide in the session."
+                ))
+        );
+        let next = if replace {
+            MENU.replace("ls", "pwd")
+        } else {
+            "\x1b[2J\x1b[HWaiting for next turn".into()
+        };
+        pty.draw(next.as_bytes());
+        let events = [6, 7, 8].map(|at| poll(&mut pty, at, &mut output));
+        let statuses: Vec<_> = events
+            .iter()
+            .flatten()
+            .filter_map(|e| match e {
+                PoolEvent::SessionStatus { activity, .. } => Some(*activity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses, [SessionActivity::Working]);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            encode_osc_7501(ProgramStatus::Working, "")
+        );
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        let mut output = Vec::new();
+        let mut last = Some(TerminalNotice::Approval);
+        let review = Some(ApprovalNotice::Reviewing);
+
+        pty.draw(b"\x1b[?2026h\x1b[2J");
+        pty.sync_permission(&mut tracker, None, None, &mut output, &mut last)
+            .unwrap();
+        assert!(output.is_empty());
+        pty.draw(b"\x1b[?2026l");
+
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, "Limit")));
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Limit));
+        assert!(output.is_empty());
+        tracker.set_hold(None);
+        pty.sync_permission(&mut tracker, Some("Folder"), None, &mut output, &mut last)
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut output),
+            encode_osc_7501(ProgramStatus::Blocked, "Folder").as_bytes()
+        );
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut output),
+            encode_osc_7501(ProgramStatus::Working, "").as_bytes()
+        );
+
+        last = Some(TerminalNotice::Status(ProgramStatus::Blocked));
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert!(output.is_empty());
+        last = Some(TerminalNotice::Approval);
+        pty.native_status = true;
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert!(output.is_empty());
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify approval-request.review-not-needs-you]
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
+        use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Antigravity;
+        let incomplete = MENU.replace(
+            "Requesting permission for:",
+            "────────────────────────────────────────\r\nRequesting permission for:",
+        );
+        for replace in [false, true] {
+            let start = Instant::now();
+            let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+            let mut last = None;
+            let mut output = Vec::new();
+            let mut poll = |pty: &mut LivePty, seconds, output: &mut Vec<u8>| {
+                let view = ScreenView::read(pty);
+                let reviewing = view.approval.is_some();
+                if let Some(status) = view.terminal_status(true) {
+                    emit_osc(output, status, "Blocked", &mut last).unwrap();
+                }
+                if let Some(base) = pty.supervision_status(&view) {
+                    tracker.set_base(base);
+                }
+                pty.sync_permission(
+                    &mut tracker,
+                    pty.pending_question(&view, reviewing),
+                    reviewing.then_some(ApprovalNotice::Reviewing),
+                    output,
+                    &mut last,
+                )
+                .unwrap();
+                tracker
+                    .poll(start + Duration::from_secs(seconds), seconds, reviewing)
+                    .map(|event| match event {
+                        PoolEvent::SessionStatus { activity, .. } => activity,
+                        _ => panic!("expected session status"),
+                    })
+            };
+            pty.draw(incomplete.as_bytes());
+            assert!(ScreenView::read(&pty).approval.is_none());
+            assert_eq!(poll(&mut pty, 0, &mut output), None);
+            assert_eq!(
+                poll(&mut pty, 1, &mut output),
+                Some(SessionActivity::NeedsYou)
+            );
+            assert!(
+                String::from_utf8(std::mem::take(&mut output))
+                    .unwrap()
+                    .contains("state=blocked")
+            );
+            pty.draw(b"\x1b[?2026h\x1b[2J");
+            assert_eq!(poll(&mut pty, 2, &mut output), None);
+            assert!(output.is_empty());
+            if replace {
+                pty.draw(MENU.as_bytes());
+            }
+            pty.draw(b"\x1b[?2026l");
+            assert_eq!(
+                poll(&mut pty, 3, &mut output),
+                Some(SessionActivity::Working)
+            );
+            assert_eq!(
+                std::mem::take(&mut output),
+                encode_osc_7501(ProgramStatus::Working, "").as_bytes()
+            );
+            pty.draw(b"\x1b[2J\x1b[H");
+            assert_eq!(poll(&mut pty, 4, &mut output), None);
+            assert_eq!(poll(&mut pty, 5, &mut output), None);
+            assert!(output.is_empty());
+        }
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_cannot_replace_an_unresolved_handoff() {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        pty.blocked_handoff = Some(BlockedHandoff {
+            since: start,
+            kind: AttentionKind::Question,
+            message: "Review the handoff".into(),
+        });
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        let mut last = Some(TerminalNotice::Status(ProgramStatus::Blocked));
+        let mut output = Vec::new();
+        for (second, notice) in [
+            (0, None),
+            (1, None),
+            (2, Some(ApprovalNotice::Reviewing)),
+            (
+                3,
+                Some(ApprovalNotice::Waiting {
+                    sequence: 1,
+                    message: "Review this request",
+                }),
+            ),
+            (4, None),
+        ] {
+            let view = ScreenView::read(&pty);
+            tracker.set_base(pty.supervision_status(&view).unwrap());
+            pty.sync_permission(&mut tracker, None, notice, &mut output, &mut last)
+                .unwrap();
+            let update = tracker.poll(
+                start + Duration::from_secs(second),
+                second,
+                notice == Some(ApprovalNotice::Reviewing),
+            );
+            if second == 1 {
+                assert!(matches!(update,Some(PoolEvent::SessionStatus{
+                    activity:SessionActivity::NeedsYou,attention:Some(a),..
+                }) if a.kind==AttentionKind::Question&&a.message=="Review the handoff"));
+            } else {
+                assert!(update.is_none(), "{notice:?} hid the unresolved handoff");
+            }
+        }
+        assert!(output.is_empty());
+        assert!(written.text().is_empty());
+    }
+
     #[test]
     fn health_reports_an_expired_answer_without_a_write_latency() {
         // spec[verify health.review.outcomes]
@@ -8619,6 +9343,91 @@ mod tests {
         menu.replace(vapor_vt::samples::APPROVAL_COMMAND, "cargo check")
             .replace("  $ cargo test", "  $ cargo check")
             .replace("   ls\r", "   cargo check\r")
+    }
+
+    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
+    #[test]
+    fn unconfirmed_progress_keeps_input_on_a_settling_menu() {
+        use crate::approvals::ApprovalMode;
+        use vapor_vt::samples::{
+            APPROVAL_COMMAND, CLAUDE_COMMAND_APPROVAL, CLAUDE_IDLE, CLAUDE_WORKING,
+        };
+
+        let (mut pty, _reader, _, pace) = idle_handoff_client();
+        let prefix = format!("echo {}", "a".repeat(87));
+        let first = CLAUDE_COMMAND_APPROVAL.replace(APPROVAL_COMMAND, &format!("{prefix}xx"));
+        let wrapped =
+            CLAUDE_COMMAND_APPROVAL.replace(APPROVAL_COMMAND, &format!("{prefix}\r\n xx"));
+        let different = different_menu(CLAUDE_COMMAND_APPROVAL);
+        for status in [CLAUDE_IDLE, CLAUDE_WORKING] {
+            for gap in [0, 200] {
+                for (last, same) in [(&first, true), (&wrapped, false), (&different, false)] {
+                    let mut approver =
+                        Approver::new(ApprovalMode::Auto, SessionId("redraw".into()), pace);
+                    let start = Instant::now();
+                    let at = |ms| start + Duration::from_millis(ms);
+                    pty.draw(CLAUDE_COMMAND_APPROVAL.as_bytes());
+                    assert!(
+                        terminal_step(&mut approver, &mut pty, start)
+                            .judge
+                            .is_some()
+                    );
+                    approver.displaced(1_000).unwrap();
+
+                    pty.draw(first.as_bytes());
+                    let mut step = terminal_step(&mut approver, &mut pty, at(30));
+                    let input = |menu_start, generation| MenuInput {
+                        menu_start,
+                        before_display: generation,
+                        current: generation,
+                    };
+                    approver.keep_selection(at(30), 1_000, input(0, 0), &mut step);
+                    assert!(step.records.is_empty());
+
+                    // A key reaches the child, then the status flashes for one millisecond.
+                    if gap > 0 {
+                        pty.draw(b"\x1b[2J\x1b[H");
+                        for ms in [31, 31 + gap] {
+                            assert!(
+                                terminal_step(&mut approver, &mut pty, at(ms))
+                                    .records
+                                    .is_empty()
+                            );
+                        }
+                    }
+                    let at = |ms| at(ms + gap);
+                    pty.draw(status.as_bytes());
+                    let view = ScreenView::read(&pty);
+                    let menu_start = u64::from(view.can_forget_menu_input(&approver));
+                    assert!(matches!(
+                        pty.approval_frame(&view, at(32)),
+                        ApprovalFrame::Incomplete
+                    ));
+                    approver.input_before_display(at(32), 1);
+                    assert!(approver.incomplete(at(32), 1_000).is_none());
+                    pty.draw(last.as_bytes());
+                    for ms in [33, 48, 64] {
+                        approver.input_before_display(at(ms), 1);
+                        let mut step = terminal_step(&mut approver, &mut pty, at(ms));
+                        approver.keep_selection(at(ms), 1_000, input(menu_start, 1), &mut step);
+                        assert!(step.judge.is_none() && step.keys.is_none());
+                    }
+                    pty.draw(status.as_bytes());
+                    terminal_step(&mut approver, &mut pty, at(72));
+                    let done = terminal_step(&mut approver, &mut pty, at(87));
+                    assert_eq!(done.records.len(), 1);
+                    assert_eq!(
+                        done.records[0].state,
+                        if same && gap == 0 {
+                            ApprovalState::Answered
+                        } else {
+                            ApprovalState::Withdrawn
+                        }
+                    );
+                    assert!(ScreenView::read(&pty).can_forget_menu_input(&approver));
+                }
+            }
+        }
     }
 
     // spec[verify approval-request.reread]
@@ -9263,6 +10072,7 @@ mod tests {
         for progress in [
             "none",
             "before enqueue",
+            "end of output",
             "host input",
             "host input before detection",
             "screen",
@@ -9297,7 +10107,9 @@ mod tests {
                 if progress == "before enqueue" {
                     redraw.reads.fetch_add(1, Ordering::Release);
                 }
-                if progress == "native working" {
+                if progress == "end of output" {
+                    redraw.send(PtyEvent::Eof).unwrap();
+                } else if progress == "native working" {
                     redraw
                         .send(PtyEvent::Output(b"\x1b]7501;state=working\x07".to_vec()))
                         .unwrap();
@@ -9368,14 +10180,16 @@ mod tests {
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             let mut receipts = Vec::new();
             let before = active.account.id.clone();
+            let mut host = Vec::new();
+            let mut last_status = None;
             let outcome = runner
                 .drive_rotation_effects(
                     effects,
                     &mut rotation,
                     &mut active,
                     &mut Some(rep),
-                    &mut io::sink(),
-                    &mut None,
+                    &mut host,
+                    &mut last_status,
                     &mut receipts,
                     &router,
                     WalkEvidence {
@@ -9400,6 +10214,19 @@ mod tests {
                 continue;
             }
             assert!(outcome == WalkOutcome::Withdrawn, "{progress}");
+            // The caller reports the exit code. The switch must not first
+            // announce a recovery or a working terminal after output ended.
+            if progress == "end of output" {
+                assert!(active.eof_seen);
+                assert_eq!(last_status, None);
+                assert!(host.is_empty());
+            } else {
+                assert_eq!(
+                    last_status,
+                    Some(TerminalNotice::Status(ProgramStatus::Working)),
+                    "{progress}"
+                );
+            }
             if progress.starts_with("native") {
                 assert!(is_limit_state(ScreenView::read(&active).classification).is_none());
                 assert!(
@@ -9567,7 +10394,6 @@ mod tests {
             &SessionId("refused-prompt".into()),
             None,
             false,
-            None,
         )
         .expect("spawn the stand-in client");
         // Any key write from here on fails and leaves this file behind.
@@ -9879,19 +10705,24 @@ mod tests {
             "-c",
             r#"approvals_reviewer="auto_review""#,
         ];
-        let launch = |args: &[&str], mode, requested| {
+        let build = |args: &[&str], mode, requested| {
             let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture/project");
             config.approvals.mode = mode;
             config.native_auto_review = requested;
             config.primer = false;
             config.extra_args = args.iter().map(ToString::to_string).collect();
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-            let initial = runner.build_spawn_spec(&account, true).unwrap();
-            assert_eq!(
-                initial.argv,
-                runner.build_spawn_spec(&account, false).unwrap().argv
-            );
-            initial.argv
+            (
+                runner.build_spawn_spec(&account, true).unwrap().argv,
+                runner
+                    .build_spawn_spec(&account, false)
+                    .map(|spec| spec.argv),
+            )
+        };
+        let launch = |args: &[&str], mode, requested| {
+            let (initial, replacement) = build(args, mode, requested);
+            assert_eq!(initial, replacement.unwrap());
+            initial
         };
         assert_eq!(
             launch(&model_args, ApprovalMode::Auto, true),
@@ -9913,13 +10744,47 @@ mod tests {
         }
         for prompt in [
             &["--", "--not-so-yolo"][..],
+            &["--", "review", "--sandbox", "read-only"][..],
             &["--", "sandbox_mode=read-only"][..],
             &["approval_policy=untrusted"][..],
         ] {
-            assert_eq!(
-                launch(prompt, ApprovalMode::Auto, true),
-                [permissions.as_slice(), prompt].concat()
-            );
+            let (initial, replacement) = build(prompt, ApprovalMode::Auto, true);
+            assert_eq!(initial, [permissions.as_slice(), prompt].concat());
+            assert_eq!(replacement.unwrap(), permissions);
+        }
+        for (before, after) in [
+            (
+                &[][..],
+                &[
+                    "--sandbox",
+                    "read-only",
+                    "-a",
+                    "untrusted",
+                    "--model",
+                    "astra-v2",
+                ][..],
+            ),
+            (
+                &["-m", "astra-v3"],
+                &["-c", "sandbox_mode=read-only", "--search"],
+            ),
+            (&["--profile", "work"], &["--model=astra-v4", "-auntrusted"]),
+            (&["--future=value"], &["--sandbox", "read-only"]),
+            (&["-s", "read-only"], &["--future", "value", "-mastra-v5"]),
+        ] {
+            let args = [before, &["Review this"], after].concat();
+            let (initial, replacement) = build(&args, ApprovalMode::Auto, true);
+            assert_eq!(initial, args);
+            assert_eq!(replacement.unwrap(), [before, after].concat());
+        }
+        for args in [
+            ["--future", "value or prompt"],
+            ["--sandbox", "--"],
+            ["resume", "conversation-id"],
+        ] {
+            let (initial, replacement) = build(&args, ApprovalMode::Review, false);
+            assert_eq!(initial, args);
+            assert!(replacement.is_err());
         }
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
@@ -9959,13 +10824,14 @@ mod tests {
         };
 
         let claude_settings = ["--settings", r#"{"skipWorkflowUsageWarning":true}"#];
+        let claude_auto = launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true);
         assert_eq!(
-            launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true),
-            [
-                &["--permission-mode", "auto", "--model", "opus"][..],
-                &claude_settings,
-            ]
-            .concat()
+            &claude_auto[..5],
+            ["--permission-mode", "auto", "--model", "opus", "--settings"]
+        );
+        assert!(
+            vapor_providers::approval_hook::is_vapor_claude_settings(&claude_auto[5]),
+            "{claude_auto:?}"
         );
         for explicit in [
             &["--permission-mode", "plan"][..],
@@ -9983,14 +10849,20 @@ mod tests {
             [&["--model", "opus"][..], &claude_settings].concat()
         );
 
+        let agy_auto = launch(
+            &agy,
+            &["--model", "gemini-4-neon"],
+            ApprovalMode::Auto,
+            true,
+        );
+        assert_eq!(agy_auto[0], "--add-dir");
+        assert!(
+            vapor_providers::approval_hook::is_vapor_agy_hook_dir(&agy_auto[1]),
+            "{agy_auto:?}"
+        );
         assert_eq!(
-            launch(
-                &agy,
-                &["--model", "gemini-4-neon"],
-                ApprovalMode::Auto,
-                true
-            ),
-            vec!["--mode", "auto", "--model", "gemini-4-neon"]
+            &agy_auto[2..],
+            ["--mode", "auto", "--model", "gemini-4-neon"]
         );
         for explicit in [
             &["--mode", "plan"][..],
@@ -10771,6 +11643,7 @@ esac
             &format!(
                 "#!/bin/sh\n\
                  stty -echo\n\
+                 printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
@@ -10876,6 +11749,204 @@ esac
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn strip_cli_initial_prompt_keeps_flags_and_drops_one_shot_prompts() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let strip_cli_initial_prompt =
+            |provider, args: &[String]| replacement_cli_args(provider, args).unwrap();
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&[
+                    "-m",
+                    "gpt-6.3-astra",
+                    "-c",
+                    "model_reasoning_effort=persistent",
+                    "--",
+                    "Read",
+                    "/path/to/handoff.md"
+                ])
+            ),
+            s(&[
+                "-m",
+                "gpt-6.3-astra",
+                "-c",
+                "model_reasoning_effort=persistent"
+            ])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&["-m", "gpt-6.3-astra", "--search", "Read handoff.md"])
+            ),
+            s(&["-m", "gpt-6.3-astra", "--search"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&["--unknown-flag", "value", "--", "initial prompt"])
+            ),
+            s(&["--unknown-flag", "value"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Codex,
+                &s(&[
+                    "-c=sandbox_mode=read-only",
+                    "--worktree",
+                    "-mfoo",
+                    "continue"
+                ])
+            ),
+            s(&["-c=sandbox_mode=read-only", "--worktree", "-mfoo"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Claude,
+                &s(&["--model", "opus", "--resume", "1111", "--", "continue"])
+            ),
+            s(&["--model", "opus", "--resume", "1111"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Antigravity,
+                &s(&["--model", "gemini", "--prompt-interactive=do it"])
+            ),
+            s(&["--model", "gemini"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Antigravity,
+                &s(&["--model", "gemini", "-i=do it"])
+            ),
+            s(&["--model", "gemini"])
+        );
+        assert_eq!(
+            strip_cli_initial_prompt(
+                ProviderKind::Antigravity,
+                &s(&["--model", "gemini", "--", "do it"])
+            ),
+            s(&["--model", "gemini"])
+        );
+    }
+
+    #[test]
+    fn cli_positional_prompt_in_extra_args_is_omitted_on_replacement_spawn() {
+        let dir = unique_temp_dir("cli-extra-args-prompt");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let script_a = dir.join("mock_a.sh");
+        write_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '\\033[?1049h\\033[?1000h'\n\
+                 cat '{limit}'\n\
+                 while IFS= read -r line; do :; done\n",
+                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
+            ),
+        );
+        let script_b = dir.join("mock_b.sh");
+        write_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 stty -echo\n\
+                 printf '\\033[>7u\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line || exit 1\n\
+                 printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
+                 exit 0\n",
+                idle = frame_file(&dir, "idle", vapor_vt::samples::CODEX_IDLE)
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("cli-extra-prompt-sess".to_string());
+        let flags = [
+            "-m",
+            "gpt-6.3-astra",
+            "-c",
+            "model_reasoning_effort=persistent",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        config.extra_args = [
+            flags.clone(),
+            vec!["--".to_string(), "Read /tmp/old-handoff.md".to_string()],
+        ]
+        .concat();
+        config.handoff_dir = dir.join("handoffs");
+        config.pace.enter_delay = Duration::from_millis(10);
+
+        type RecordedArgvs = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+        let observed_argvs: RecordedArgvs = Arc::new(Mutex::new(Vec::new()));
+        let observed_argvs_cb = Arc::clone(&observed_argvs);
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+
+        let out = BufWriter::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |acc, mut spec| {
+                observed_argvs_cb
+                    .lock()
+                    .unwrap()
+                    .push((acc.id.0.clone(), spec.argv.clone()));
+                spec.program = if acc.id.0 == "codex:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec.argv.clear();
+                spec
+            })
+            .run_with_writer(out.clone(), None)
+            .expect("runner should complete handoff without replaying CLI prompt");
+
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
+        let output = out.text();
+        assert!(output.contains("RECEIVED_HANDOFF: "));
+        let reset_at = output
+            .find("\x1b[?1049l")
+            .expect("swap must reset Child A's private and keyboard modes");
+        let banner_at = output
+            .find("── Continued on Codex B ──")
+            .expect("swap banner must follow mode reset");
+        assert!(reset_at < banner_at);
+        // Child A did not push keyboard flags. Leave the caller's stack alone.
+        assert!(!output[..banner_at].contains("\x1b[<"));
+        let restore_at = output[banner_at..]
+            .find("\x1b[>7u\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[>7u")
+            .map(|offset| banner_at + offset)
+            .expect("swap must restore Child B's alt-screen, mouse, and Kitty modes after banner");
+        assert!(banner_at < restore_at);
+
+        let argvs = observed_argvs.lock().unwrap();
+        assert_eq!(argvs.len(), 2);
+        let mut expected_replacement =
+            vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        expected_replacement.extend(flags);
+        let mut expected_initial = expected_replacement.clone();
+        expected_initial.extend(["--".to_string(), "Read /tmp/old-handoff.md".to_string()]);
+        assert_eq!(argvs[0].1, expected_initial);
+        assert_eq!(argvs[1].1, expected_replacement);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// What a session that could not move off a limit says to the person: the limit, what
     /// became of each harness tried, and the way out a model limit leaves open.
     #[test]
@@ -10885,6 +11956,21 @@ esac
         let tried = |pairs: &[(&str, SwitchMiss)]| -> Vec<(String, SwitchMiss)> {
             pairs.iter().map(|(l, m)| ((*l).to_string(), *m)).collect()
         };
+        let mixed = tried(&[
+            ("work", SwitchMiss::Limited),
+            ("home", SwitchMiss::ModelChange),
+        ]);
+        let wait = Duration::from_secs(120);
+        assert_eq!(
+            rotation_wait_notice(wait, &mixed),
+            "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
+        );
+        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No harness has capacity"));
+        assert_eq!(
+            rotation_failed_headline("Codex usage limit reached", None, &mixed),
+            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+             and Codex requires a model change on home."
+        );
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[]),
             "Claude usage limit reached. No other harness is available."
@@ -11231,6 +12317,99 @@ esac
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn person_reply_cannot_cross_a_busy_frame_in_the_pty_channel() {
+        let watch = Arc::new(InboxWatch::default());
+        let (tx, messages) = mpsc::channel();
+        let (settle, outcomes) = mpsc::channel();
+        let link = InboxLink {
+            inbox_recipient: Some(watch.clone()),
+            messages,
+            settle: Box::new(move |id, outcome| settle.send((id, outcome)).unwrap()),
+            idle: Arc::new(AtomicBool::new(false)),
+            readiness: None,
+            supports_btw: None,
+        };
+        let observe = |idle| {
+            watch
+                .recipient
+                .lock()
+                .unwrap()
+                .observe(41, ProviderKind::Claude, "same", idle);
+        };
+        let mut inbox = Inbox::new(Pace::default());
+        observe(true);
+        let offer = |id: &str| {
+            let previous = watch.snapshot();
+            let mut item = InboxMessage::simple(id, "Check the fixtures.");
+            item.selection_binding = previous.binding.clone();
+            assert!(watch.accept_claim(&previous, id));
+            tx.send(item).unwrap();
+        };
+
+        // The poll completed after this frame's drain and before its busy observation.
+        link.receive(&mut inbox);
+        let stale = "person/0123456789abcdef0123456789abcdef";
+        offer(stale);
+        observe(false);
+        observe(true);
+        link.receive(&mut inbox);
+        assert!(
+            !inbox.holding(),
+            "the interrupted claim could reach another prompt"
+        );
+        assert_eq!(
+            outcomes.try_recv().unwrap(),
+            (stale.to_owned(), crate::autopilot::INBOX_REFUSED)
+        );
+
+        // Do not carry a reply past another message that took the same prompt.
+        let raced = "person/2123456789abcdef0123456789abcdef";
+        tx.send(InboxMessage::simple("agent/1", "Review.")).unwrap();
+        offer(raced);
+        link.receive(&mut inbox);
+        assert_eq!(
+            outcomes.try_recv().unwrap(),
+            (raced.to_owned(), crate::autopilot::INBOX_REFUSED)
+        );
+        assert_eq!(
+            inbox.session_ended(),
+            vec![("agent/1".to_owned(), crate::autopilot::INBOX_SESSION_ENDED)]
+        );
+
+        // A new claim for the same child and payer can use the fresh prompt.
+        offer("person/1123456789abcdef0123456789abcdef");
+        observe(true);
+        link.receive(&mut inbox);
+        assert!(inbox.holding());
+        assert!(outcomes.try_recv().is_err());
+    }
+
+    #[test]
+    fn person_reply_requires_an_uninterrupted_idle_child_and_payer() {
+        let mut recipient = InboxRecipient::default();
+        let provider = ProviderKind::Claude;
+        recipient.observe(42, provider, "first", true);
+        let offered = recipient.clone();
+        recipient.observe(42, provider, "first", true);
+        assert!(offered == recipient);
+        recipient.observe(42, provider, "first", false);
+        assert!(!recipient.idle);
+        recipient.observe(42, provider, "first", true);
+        assert!(
+            offered != recipient,
+            "a late claim cannot outlive a busy frame"
+        );
+        recipient.observe(42, provider, "second", false);
+        assert_eq!(recipient.binding.as_ref().unwrap().payer, "second");
+        assert!(!recipient.idle);
+        recipient.observe(43, provider, "second", true);
+        assert_eq!(recipient.binding.as_ref().unwrap().child_pid, 43);
+        recipient.observe(0, provider, "second", true);
+        assert!(recipient.binding.is_none() && !recipient.idle);
+    }
+
     #[test]
     fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
         let start = Instant::now();
@@ -11252,7 +12431,7 @@ esac
                 last_typed_ms: None,
                 clear_to_submit: false,
             };
-            compute_inbox_readiness(base_seen, true, true, true, false, true, false, true)
+            compute_inbox_readiness(base_seen, false, true, true, true, false, true, false, true)
         };
 
         let (seen0, state0, poll0) = make_working(Duration::ZERO);
@@ -11279,10 +12458,158 @@ esac
             last_typed_ms: None,
             clear_to_submit: false,
         };
-        let (_, blocked_state, blocked_poll) =
-            compute_inbox_readiness(base_blocked, true, true, false, false, true, false, true);
+        let (_, blocked_state, blocked_poll) = compute_inbox_readiness(
+            base_blocked,
+            false,
+            true,
+            true,
+            false,
+            false,
+            true,
+            false,
+            true,
+        );
         assert_eq!(blocked_state, SessionDeliveryState::HumanActive);
         assert!(!blocked_poll);
+    }
+
+    #[test]
+    fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
+        let start = Instant::now();
+        let pace = Pace::default();
+        let mut inbox = Inbox::new(pace);
+        let mut btw = InboxMessage::simple("msg/btw-agy", "Quick status check on #478?");
+        btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        inbox.offer(btw);
+
+        let rule = "────────────────────────────────────────────────────────────────";
+        let working_footer = "esc to cancel                     auto · Gemini 4 Neon · high";
+        let screen_for = |composer_lines: &[&str]| {
+            let mut rows = vec!["● Ran 2 commands", rule];
+            rows.extend_from_slice(composer_lines);
+            rows.push(rule);
+            rows.push(working_footer);
+            let mut screen = VtScreen::new(rows.len() + 2, 80, 16);
+            screen.feed(rows.join("\r\n").as_bytes());
+            screen
+        };
+
+        // 1. Working with empty composer -> ActivelyWorking, types /btw.
+        let empty_screen = screen_for(&["> "]);
+        assert!(vapor_vt::has_empty_working_composer(
+            vapor_vt::ProviderKind::Antigravity,
+            &empty_screen
+        ));
+        let make_seen = |after: Duration, empty_working: bool, holding: bool| {
+            let base = Observed {
+                now: start + after,
+                now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+                at_empty_prompt: false,
+                working: true,
+                last_typed_ms: None,
+                clear_to_submit: false,
+            };
+            compute_inbox_readiness(
+                base,
+                false,
+                empty_working,
+                true,
+                true,
+                false,
+                true,
+                holding,
+                true,
+            )
+        };
+
+        let (seen0, _, _) = make_seen(Duration::ZERO, true, inbox.holding());
+        assert_eq!(
+            inbox.tick(seen0, &TermModes::default(), &mut |_| false),
+            InboxAction::Nothing
+        );
+        let (seen1, _, _) = make_seen(pace.idle_settle, true, inbox.holding());
+        let expected = "/btw Vapor: Quick status check on #478?";
+        assert_eq!(
+            inbox.tick(seen1, &TermModes::default(), &mut |_| false),
+            InboxAction::Type(expected.as_bytes().to_vec())
+        );
+        assert!(inbox.typing_allows_working());
+
+        // 2. Client draws the /btw draft while still working -> prompt_echo_while_working
+        // confirms it and Inbox presses Enter (previously stuck in LEFT_IN_EDITOR).
+        let draft_screen = screen_for(&["> /btw Vapor: Quick status check on #478?"]);
+        assert!(!vapor_vt::has_empty_working_composer(
+            vapor_vt::ProviderKind::Antigravity,
+            &draft_screen
+        ));
+        let (seen2, _, _) = make_seen(pace.idle_settle + pace.enter_delay, false, inbox.holding());
+        let mut draft_shown = |text: &str| {
+            matches!(
+                vapor_vt::prompt_echo_while_working(
+                    vapor_vt::ProviderKind::Antigravity,
+                    &draft_screen,
+                    text,
+                ),
+                Some(vapor_vt::PromptEcho::Complete)
+            )
+        };
+        assert_eq!(
+            inbox.tick(seen2, &TermModes::default(), &mut draft_shown),
+            InboxAction::Type(b"\r".to_vec())
+        );
+
+        // 3. After Enter, client clears composer while still working -> settles SENT.
+        let (seen3, _, _) = make_seen(
+            pace.idle_settle + pace.enter_delay + pace.answer_grace,
+            true,
+            inbox.holding(),
+        );
+        let mut cleared = |text: &str| {
+            matches!(
+                vapor_vt::prompt_echo_while_working(
+                    vapor_vt::ProviderKind::Antigravity,
+                    &empty_screen,
+                    text,
+                ),
+                Some(vapor_vt::PromptEcho::Complete)
+            )
+        };
+        assert_eq!(
+            inbox.tick(seen3, &TermModes::default(), &mut cleared),
+            InboxAction::Settled {
+                id: "msg/btw-agy".to_string(),
+                outcome: vapor_proto::InboxSettle::SENT,
+            }
+        );
+
+        // MainTurn must never slip into a working composer even if seen.working lags false.
+        let mut main_inbox = Inbox::new(pace);
+        main_inbox.offer(InboxMessage::simple("msg/main-wait", "Wait for idle."));
+        let lagging_base = Observed {
+            now: start + pace.idle_settle,
+            now_ms: 20_000,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        let (lagging_seen, lagging_state, _) = compute_inbox_readiness(
+            lagging_base,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(lagging_state, SessionDeliveryState::ActivelyWorking);
+        assert!(lagging_seen.working);
+        assert_eq!(
+            main_inbox.tick(lagging_seen, &TermModes::default(), &mut |_| false),
+            InboxAction::Nothing
+        );
     }
 
     #[test]
@@ -11393,17 +12720,16 @@ esac
     }
 
     #[test]
-    fn managed_codex_never_falls_back_to_default_codex_home_and_router_tracks_live_drafts() {
-        let dir = unique_temp_dir("managed-no-fallback");
-        let mut managed = codex_account(
+    fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
+        let dir = unique_temp_dir("router-drafts-and-stale-limit");
+        let mut retired = codex_account(
             &format!("codex:managed:{}", "a".repeat(64)),
-            "Managed Seat",
+            "Retired",
             &dir,
             true,
         );
-        managed.config_dir = None;
-        assert_eq!(provider_config_dir(&managed, ProviderKind::Codex), None);
-
+        retired.config_dir = None;
+        assert_eq!(provider_config_dir(&retired, ProviderKind::Codex), None);
         let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
         let router = InputRouter::new(sink);
         assert!(!router.has_draft());
@@ -11512,65 +12838,5 @@ esac
             "a profile directory does not prove that this client owns the recording"
         );
         let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn live_pty_spawn_injects_credential_handoff_env_when_configured() {
-        if !Path::new("/usr/bin/env").exists() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let account = codex_account("codex:fixture", "codex:fixture", dir.path(), false);
-        let spec = SpawnSpec {
-            program: "/usr/bin/env".into(),
-            argv: Vec::new(),
-            env: Vec::new(),
-            cwd: dir.path().to_string_lossy().into_owned(),
-            initial_prompt_via_queue: false,
-        };
-        let handoff = CredentialHandoffOptions {
-            askpass_helper: dir.path().join("vapor-askpass"),
-            socket_path: dir.path().join("handoff.sock"),
-            force_ssh_askpass: true,
-        };
-        let mut pty = LivePty::spawn(
-            &spec,
-            account,
-            ProviderKind::Codex,
-            TermSize { rows: 24, cols: 80 },
-            &SessionId("sess-handoff-401".into()),
-            None,
-            false,
-            Some(&handoff),
-        )
-        .unwrap();
-        let mut wire = Vec::new();
-        while let PtyEvent::Output(chunk) = pty.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            wire.extend(chunk);
-        }
-        pty.kill_and_reap();
-        let output = String::from_utf8_lossy(&wire);
-        assert!(output.contains(&format!(
-            "{}={}",
-            vapor_os::credential_handoff::SSH_ASKPASS_ENV,
-            handoff.askpass_helper.display()
-        )));
-        assert!(output.contains(&format!(
-            "{}=force",
-            vapor_os::credential_handoff::SSH_ASKPASS_REQUIRE_ENV
-        )));
-        assert!(output.contains(&format!(
-            "{}={}",
-            vapor_os::credential_handoff::HANDOFF_SOCKET_ENV,
-            handoff.socket_path.display()
-        )));
-        assert!(output.contains(&format!(
-            "{}=sess-handoff-401",
-            vapor_os::credential_handoff::HANDOFF_SESSION_ENV
-        )));
-        assert!(output.contains(&format!(
-            "{}=vapor-handoff:sess-handoff-401",
-            vapor_os::credential_handoff::PINENTRY_USER_DATA_ENV
-        )));
     }
 }

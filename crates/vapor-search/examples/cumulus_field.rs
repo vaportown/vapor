@@ -510,6 +510,80 @@ fn field(guide: &Guide, revoke: bool) {
 }
 
 // spec[ref field.memory.record]
+// Vary both sides of the guide's claim. Use distinct saved observations so
+// an invalid reference or a duplicate cannot stand in for the count limit.
+fn check_evidence_limit(observation: &MemoryWrite, claim: &MemoryWrite) {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let save = |request: &MemoryWrite| {
+        db.write_field_memory(HOST, None, request, || 100, &|_| Ok(true))
+            .unwrap()
+    };
+    let observations: Vec<_> = (0..9)
+        .map(|i| {
+            let row = MemoryWrite {
+                reference: format!("observation/build-{i}"),
+                operation_id: format!("build-{i}"),
+                ..observation.clone()
+            };
+            let MemoryWriteResult::Saved { receipt } = save(&row) else {
+                panic!("Expected a saved observation");
+            };
+            receipt.reference
+        })
+        .collect();
+
+    for total in 0..=observations.len() {
+        for support in 0..=total {
+            let mut request = claim.clone();
+            request.operation_id = format!("review-{total}-{support}");
+            request.reference = format!("claim/{}", request.operation_id);
+            let MemoryBody::Claim { evidence, .. } = &mut request.body else {
+                panic!("Expected a claim from the guide");
+            };
+            *evidence = observations[..total]
+                .iter()
+                .enumerate()
+                .map(|(i, observation)| MemoryEdge {
+                    observation: observation.clone(),
+                    relation: if i < support {
+                        Relation::Supports
+                    } else {
+                        Relation::Challenges
+                    },
+                })
+                .collect();
+            assert_eq!(
+                evidence
+                    .iter()
+                    .filter(|edge| edge.relation == Relation::Supports)
+                    .count(),
+                support
+            );
+            let result = save(&request);
+            if (1..=8).contains(&total) {
+                let MemoryWriteResult::Saved { receipt } = result else {
+                    panic!("{total} observations, {support} supporting: {result:?}");
+                };
+                let query = MemoryRead {
+                    reference: receipt.reference,
+                    project: request.project.clone(),
+                    purpose: None,
+                    known_through: None,
+                    effective_at: None,
+                };
+                let stored = db
+                    .read_field_memory(HOST, None, &query, || 100, &|_| Ok(true))
+                    .unwrap()
+                    .expect("Expected the saved claim");
+                assert_eq!(stored.body, request.body);
+            } else {
+                assert_eq!(result, MemoryWriteResult::Unavailable);
+            }
+        }
+    }
+}
+
+// spec[ref field.memory.record]
 // Decode the two published requests as data. Never run a guide command or
 // send a write to the person's host.
 fn guide_writes() {
@@ -532,6 +606,7 @@ fn guide_writes() {
         .collect::<Vec<_>>()
         .try_into()
         .expect("Expected an observation and a claim");
+    check_evidence_limit(&observation, &claim);
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let write = |request: &MemoryWrite, at| {
         db.write_field_memory(HOST, None, request, || at, &|_| Ok(true))

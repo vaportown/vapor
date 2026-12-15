@@ -4484,7 +4484,6 @@ name = "vapor-providers"
 version = "0.7.35"
 dependencies = [
  "libc",
- "miniz_oxide 0.9.1",
  "proptest",
  "rand 0.9.5",
  "serde",
@@ -4549,6 +4548,7 @@ dependencies = [
  "fips204",
  "http",
  "libmimalloc-sys",
+ "miniz_oxide 0.9.1",
  "proptest",
  "ring",
  "serde",

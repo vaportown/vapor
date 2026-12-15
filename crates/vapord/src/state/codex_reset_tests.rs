@@ -117,6 +117,44 @@ async fn local_enrollment_aliases_accept_a_reset_on_their_own_host() {
 }
 
 #[tokio::test]
+async fn unattended_claims_require_a_ready_login_under_the_session_limit() {
+    let (state, account, _) = fixture(None).await;
+    let id = &account.id;
+    let mut ledger = state.ledger().write().await;
+    ledger.note_account_limit(id, 7_200, 10).unwrap();
+    let revision = ledger.account_revision(id).unwrap();
+    drop(ledger);
+    assert!(
+        state
+            .codex_claim_current(id, revision, ClaimRequester::Unattended)
+            .await
+    );
+
+    let mut ledger = state.ledger().write().await;
+    ledger
+        .observe_account_readiness(
+            id,
+            AccountReadiness::Limited {
+                reason: "Local seat identity unavailable".into(),
+                resets_at_secs: None,
+            },
+        )
+        .unwrap();
+    let revision = ledger.account_revision(id).unwrap();
+    drop(ledger);
+    assert!(
+        !state
+            .codex_claim_current(id, revision, ClaimRequester::Unattended)
+            .await
+    );
+    assert!(
+        state
+            .codex_claim_current(id, revision, ClaimRequester::Person)
+            .await
+    );
+}
+
+#[tokio::test]
 async fn a_stale_probe_cannot_spend_a_credit_or_start_a_cooldown() {
     let (state, mut account, revision) = fixture(None).await;
     account.config_dir = Some("/fixture/other".into());
@@ -178,6 +216,39 @@ async fn a_repeated_operator_hold_wins_over_a_late_reset() {
         .await
         .unwrap();
     assert_eq!(state.account(&account.id).await, Some(held));
+}
+
+#[tokio::test]
+async fn a_confirmed_reset_clears_only_the_quota() {
+    for limit in [false, true] {
+        let (state, account, _) = fixture(None).await;
+        let id = &account.id;
+        let mut ledger = state.ledger().write().await;
+        let expected = if limit {
+            ledger.note_account_limit(id, 7_200, 10).unwrap();
+            AccountReadiness::Limited {
+                reason: "Local seat identity unavailable".into(),
+                resets_at_secs: None,
+            }
+        } else {
+            AccountReadiness::Held {
+                reason: "Maintenance".into(),
+            }
+        };
+        let row = ledger
+            .observe_account_readiness(id, expected.clone())
+            .unwrap();
+        let revision = ledger.account_revision(id).unwrap();
+        drop(ledger);
+        let response = state
+            .finish_codex_reset(row, revision, Ok(confirmed()))
+            .await
+            .unwrap();
+        assert_eq!(response.status, ClaimResetStatus::Restored);
+        let updated = state.account(id).await.unwrap();
+        assert_eq!(updated.usage, confirmed().updated_usage);
+        assert_eq!(updated.readiness, expected);
+    }
 }
 
 #[tokio::test]

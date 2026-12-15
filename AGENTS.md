@@ -152,13 +152,13 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 
 ## Review documentation with Cumulus
 
-Use [Cumulus](https://github.com/vaportown/cumulus) 0.15 or later to compare the spec pin and find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
+Use [Cumulus](https://github.com/vaportown/cumulus) 0.16 or later to compare the spec pin and find passages that need review in the README, manuals, and agent guide. Install the native CLI with `brew install vaportown/tap/cumulus`. Run these commands from this directory, replacing `origin/main` with the pull request base if it differs.
 
 <!-- watch[review.passages] -->
 ```sh
 cumulus affected --since origin/main --selectors
 cumulus test
-cumulus coverage --since origin/main --fail-on-loss --fail-on-exclusion
+cumulus coverage --since origin/main --fail-on-loss --fail-on-exclusion --candidates
 cumulus candidates --uncovered
 cumulus check --require-reviews --since origin/main --summary
 ```
@@ -168,6 +168,9 @@ Start with `affected` to include edited passages and reviews that have come due.
 
 <!-- watch[review.passages] -->
 Stage new Markdown files before comparing coverage. The `*.md` pattern includes tracked files in nested directories. When a guide moves, inspect both ends of each gap and any path listed in `unregistered`. On pull requests the coverage step fails when surviving words lose their last claim. It also flags a file that leaves the registry at the same path or through an unambiguous staged move with identical contents. Register the destination, move the selector, and update paths in the edit cases. Review the diff for deletions, edited moves, and repeated text. They can appear in `unregistered` without failing the check.
+
+<!-- watch[review.passages] -->
+Read `added` candidates in the new file and `removed` candidates in the old one. A heading can make a promise outside a marked paragraph, even when the strict export stays the same. Compare both sides of the diff, check the product, and mark the heading if it needs review. A candidate alone leaves the exit code unchanged.
 
 Try narrowing the rollback warning in memory.
 
@@ -208,6 +211,5 @@ The session replay uses the shipping key handler and renderer. It saves SVG cell
 - Run the signed ejection regression with `cargo test -p vapord --bin vapor-plugin-host ejected::tests`, which edits a synthetic built-in plugin source, syncs the signed bytes to a second store, approves its scopes there, and verifies the rendered slot. Linked daemons publish edits to `bonsai-namer/plugin.ts` or `forum/plugin.ts` on the next sync while keeping signing keys in private local state.
 - Replay `vlint walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal. Use `edit-draft-with-lens` and `view-plugin-canvas` for the composer and the plugin preview.
 - Replay `vlint walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
-- Replay `vlint walk onboard-codex-work` after `cargo build -p vapor -p vapord`. The journey needs Python 3, Node, a local Unix socket, and a PTY. It uses disposable provider fixtures.
 - Replay `vlint walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
-- After meeting the three CLI prerequisites above, run the pinned command with `walk --all` to check every mapped goal. Distinct captures and steps without images appear separately in `map --summary`.
+- After meeting the two CLI prerequisites above, run the pinned command with `walk --all` to check every mapped goal. Distinct captures and steps without images appear separately in `map --summary`.

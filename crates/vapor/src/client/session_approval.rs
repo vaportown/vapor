@@ -37,6 +37,7 @@ impl VaporClient {
         session: String,
         task_id: Option<String>,
         limits: Limits,
+        wake: Arc<tokio::sync::Notify>,
     ) -> (SessionApproval, Option<tokio::task::JoinHandle<()>>) {
         let Some(endpoint) = self
             .endpoint
@@ -78,7 +79,7 @@ impl VaporClient {
             observed: None,
             applied_revision: None,
         };
-        let task = tokio::spawn(watch(self.clone(), endpoint, gate.clone(), sub));
+        let task = tokio::spawn(watch(self.clone(), endpoint, gate.clone(), sub, wake));
         (gate, Some(task))
     }
 }
@@ -88,6 +89,7 @@ async fn watch(
     endpoint: DaemonEndpoint,
     gate: SessionApproval,
     mut sub: Subscription,
+    wake: Arc<tokio::sync::Notify>,
 ) {
     loop {
         let generation = client.reports.wrapper_generation();
@@ -137,6 +139,11 @@ async fn watch(
                 sub.subject = Some(status.subject);
                 sub.observed = Some((status.revision, status.enabled));
                 sub.applied_revision = Some(status.revision);
+                // The host also ends its long poll when a person sends a turn.
+                // This is a hint only. The enrolled wrapper must claim it separately.
+                if role == Role::Wrapper && generation == client.reports.wrapper_generation() {
+                    wake.notify_one();
+                }
             }
             None => {
                 gate.set_enabled(false);
