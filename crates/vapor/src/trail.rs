@@ -372,7 +372,7 @@ impl NativeSource {
     }
 }
 
-fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
+pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
     use std::io::{BufRead, BufReader, Read};
     let Ok(file) = std::fs::File::open(path) else {
         return false;

@@ -5,7 +5,7 @@
 //! only after the write lock has excluded every previously admitted PTY write.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::watch;
 
 /// Permission prompts have one owner for the lifetime of each client.
@@ -26,6 +26,8 @@ pub(crate) struct Policy {
 #[derive(Clone)]
 pub struct SessionApproval {
     policy: Arc<RwLock<Policy>>,
+    /// The registration confirmed by a service predating Rex recovery.
+    pub(crate) earlier_terminal: Arc<OnceLock<vapor_proto::session_approval::Subject>>,
     pub(crate) audit: Option<crate::launch_choice::Audit>,
     // Hook support belongs to one connection. The person's setting is separate.
     generation: Arc<AtomicU64>,
@@ -50,6 +52,7 @@ impl SessionApproval {
                 enabled,
                 revision: 0,
             })),
+            earlier_terminal: Arc::default(),
             audit: None,
             hook: watch::Sender::new((0, route)),
             generation,

@@ -70,6 +70,9 @@ Vapor names each session automatically. The title follows the latest chapter. Th
 
 ## Resume a conversation
 
+- From outside a session, the person can run `vapor rex recovery on`, add the printed rule to Rex's `init.lua`, and run `rex config reload`. Check the setting with `vapor rex status`. New local sessions in Rex can reopen a saved Claude Code, Codex, or Antigravity conversation in its original folder and harness. Rex runs `vapor rex restore <id>` in the restored pane. Treat the ID as single use.
+- With `vapor rex recovery on --continue`, Vapor asks a client that was working to “Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.” Idle sessions reopen without a prompt. The same applies when a session needs your approval, Vapor Approve is off, or the service cannot confirm the interrupted turn. If an earlier service lost the session record, Vapor leaves automatic answers off. Check background work before restarting it.
+- If the wrapper dies while Rex stays open, the local Vapor service opens a background tab and leaves the old pane's input alone. A closed pane stays closed. Run `vapor rex recovery off` outside a session to revoke saved recoveries.
 - To continue a Codex conversation, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex. Vapor session IDs identify different records. `vapor codex` can choose a different login.
 - If a running client lacks access to Forum or Files, keep the conversation open. Save the work locally and use a new Vapor session on the same host for delivery. Resuming a lost session cannot change access inside a running client.
 - `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.

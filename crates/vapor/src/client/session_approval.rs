@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::{DaemonEndpoint, VaporClient, http_request_async_with_auth, report};
-use crate::session_approval::{ReviewRoute, SessionApproval};
+use crate::session_approval::{Policy, ReviewRoute, SessionApproval};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -27,6 +27,7 @@ struct Subscription {
     // None until this connection confirms whether it records launch choices.
     launch_events: Option<bool>,
     managed: bool,
+    enrolled: bool,
     offered_on: Arc<AtomicU64>,
     subject: Option<Subject>,
     observed: Option<(u32, bool)>,
@@ -41,6 +42,7 @@ impl VaporClient {
         limits: Limits,
         wake: Arc<tokio::sync::Notify>,
         wants_hook: bool,
+        initial: Option<std::sync::mpsc::SyncSender<Policy>>,
     ) -> (SessionApproval, Option<tokio::task::JoinHandle<()>>) {
         let Some(endpoint) = self
             .endpoint
@@ -77,6 +79,7 @@ impl VaporClient {
             host: None,
             launch_events: None,
             managed: false,
+            enrolled: false,
             offered_on,
             subject: None,
             observed: None,
@@ -84,7 +87,14 @@ impl VaporClient {
         };
         // Subscribe before spawning so a fast reply cannot be missed.
         let offer = wants_hook.then(|| gate.hook_offers());
-        let task = tokio::spawn(watch(self.clone(), endpoint, gate.clone(), sub, wake));
+        let task = tokio::spawn(watch(
+            self.clone(),
+            endpoint,
+            gate.clone(),
+            sub,
+            wake,
+            initial,
+        ));
         wait_for_hook_offer(offer).await;
         (gate, Some(task))
     }
@@ -102,7 +112,9 @@ async fn watch(
     gate: SessionApproval,
     mut sub: Subscription,
     wake: Arc<tokio::sync::Notify>,
+    mut initial: Option<std::sync::mpsc::SyncSender<Policy>>,
 ) {
+    let mut earlier_host = false;
     loop {
         let generation = client.reports.wrapper_generation();
         if sub.needs_offer(&gate, generation) {
@@ -115,6 +127,9 @@ async fn watch(
             if generation != client.reports.wrapper_generation() {
                 continue;
             }
+            earlier_host = meta.as_ref().is_some_and(|m| {
+                m.has_feature(FEATURE) && !m.has_feature(vapor_providers::rex_recovery::FEATURE)
+            });
             match sub.apply_offer(&gate, meta) {
                 Offer::Legacy => {
                     // A positively identified older host cannot offer a live switch.
@@ -136,7 +151,13 @@ async fn watch(
             return;
         };
         sub.sequence = sequence;
-        match synchronize(&client, &endpoint, &sub).await {
+        // An attached terminal can already answer a managed poll before
+        // the first report. That poll can outlast the continuation window.
+        let reply = synchronize(&client, &endpoint, &sub, initial.is_some()).await;
+        if initial.is_some() && generation != client.reports.wrapper_generation() {
+            continue;
+        }
+        match reply {
             Some((status, role)) => {
                 // An intervening Off→On can have the same final bit. Retire older work before
                 // acknowledging the newer revision, including when a connection was lost.
@@ -146,10 +167,13 @@ async fn watch(
                 {
                     gate.set_enabled(false);
                 }
-                sub.confirm_audit(
-                    &gate,
-                    (generation == client.reports.wrapper_generation()).then_some(role),
-                );
+                let current = (generation == client.reports.wrapper_generation()).then_some(role);
+                sub.confirm_audit(&gate, current);
+                // Only the first confirmed wrapper binding can attest to a
+                // terminal registration on a host predating Rex recovery.
+                if sub.first_terminal(current, &status.subject) && earlier_host {
+                    let _ = gate.earlier_terminal.set(status.subject.clone());
+                }
                 gate.set_enabled(status.enabled);
                 sub.subject = Some(status.subject);
                 sub.observed = Some((status.revision, status.enabled));
@@ -157,6 +181,9 @@ async fn watch(
                 // The host also ends its long poll when a person sends a turn.
                 // This is a hint only. The enrolled wrapper must claim it separately.
                 if role == Role::Wrapper && generation == client.reports.wrapper_generation() {
+                    if let Some(ready) = initial.take() {
+                        let _ = ready.try_send(gate.current());
+                    }
                     wake.notify_one();
                 }
             }
@@ -183,13 +210,14 @@ async fn synchronize(
     client: &VaporClient,
     endpoint: &DaemonEndpoint,
     sub: &Subscription,
+    require_wrapper: bool,
 ) -> Option<(Status, Role)> {
     // Prefer the credential reserved for this wrapper, including for custom local sockets.
     // Only the fixed managed origin can use its own person's credential after a daemon
     // restart. A remote, forwarded or caller-selected origin never receives that fallback.
     let token = client.reports.session_approval_token(&sub.session).await;
     let fallback = || {
-        if endpoint != &DaemonEndpoint::parse(super::DEFAULT_DAEMON_URL).ok()? {
+        if require_wrapper || endpoint != &DaemonEndpoint::parse(super::DEFAULT_DAEMON_URL).ok()? {
             return None;
         }
         let home = super::local_person_home("Session approval").ok()?;
@@ -304,6 +332,23 @@ impl VaporClient {
 }
 
 impl Subscription {
+    fn first_terminal(&mut self, role: Option<Role>, subject: &Subject) -> bool {
+        // A managed or stale reply can pin the subject before enrollment.
+        // Require a current wrapper and an offer from the same connection.
+        if role != Some(Role::Wrapper) || self.launch_events.is_none() || self.enrolled {
+            return false;
+        }
+        self.enrolled = true;
+        self.task_id.is_none()
+            && self.host.as_ref() == Some(&subject.host_id)
+            && self.subject.as_ref().is_none_or(|prior| prior == subject)
+            && subject.session_id == self.session
+            && subject
+                .task_id
+                .strip_prefix("session-")
+                .is_some_and(vapor_proto::dispatch::usable_launch_id)
+    }
+
     fn needs_offer(&mut self, gate: &SessionApproval, generation: u64) -> bool {
         if self.offered_on.load(Ordering::Acquire) != generation {
             self.confirm_audit(gate, None);
@@ -475,6 +520,7 @@ mod tests {
             host: Some(subject.host_id.clone()),
             launch_events: None,
             managed: false,
+            enrolled: false,
             offered_on: Arc::default(),
             subject: Some(subject.clone()),
             observed: Some((5, false)),
@@ -525,6 +571,7 @@ mod tests {
             host: None,
             launch_events: None,
             managed: false,
+            enrolled: false,
             offered_on: Arc::default(),
             subject: None,
             observed: None,
@@ -548,6 +595,7 @@ mod tests {
                         subscription().limits,
                         Arc::default(),
                         true,
+                        None,
                     )
                     .await;
                 assert!(task.is_none());
@@ -555,6 +603,78 @@ mod tests {
                 assert_eq!(gate.hook_route(), ReviewRoute::Person);
             }
         }
+    }
+
+    #[test]
+    fn a_managed_or_stale_reply_cannot_spend_the_first_wrapper_enrollment() {
+        for early in [Some(Role::Managed), None] {
+            let gate = SessionApproval::new(false);
+            let mut sub = subscription();
+            assert!(sub.needs_offer(&gate, 1));
+            assert_eq!(sub.offer(metadata("local", true)), Offer::Bound);
+            let status = Status {
+                subject: Subject {
+                    host_id: "local".into(),
+                    task_id: "session-original".into(),
+                    session_id: sub.session.clone(),
+                    created_at_secs: 10,
+                },
+                instance: sub.instance.clone(),
+                revision: 1,
+                applied: false,
+                enabled: true,
+                limits: sub.limits,
+            };
+            assert!(sub.accepts(&status));
+            sub.confirm_audit(&gate, early);
+            assert!(!sub.first_terminal(early, &status.subject));
+            sub.subject = Some(status.subject.clone());
+            sub.observed = Some((1, true));
+            assert!(sub.needs_offer(&gate, 2));
+            assert_eq!(sub.offer(metadata("local", true)), Offer::Bound);
+            assert!(sub.accepts(&status));
+            sub.confirm_audit(&gate, Some(Role::Wrapper));
+            assert!(sub.first_terminal(Some(Role::Wrapper), &status.subject));
+            assert!(!sub.first_terminal(Some(Role::Wrapper), &status.subject));
+        }
+    }
+
+    #[test]
+    fn only_a_first_enrolled_terminal_can_outlive_an_older_service() {
+        let offered = || {
+            let mut sub = subscription();
+            assert_eq!(sub.offer(metadata("here", true)), Offer::Bound);
+            sub
+        };
+        let mut sub = offered();
+        let mut subject = Subject {
+            host_id: "here".into(),
+            task_id: "session-wrapper".into(),
+            session_id: sub.session.clone(),
+            created_at_secs: 10,
+        };
+        let wrapper = Some(Role::Wrapper);
+        assert!(!subscription().first_terminal(wrapper, &subject));
+        assert!(!sub.first_terminal(None, &subject));
+        assert!(!sub.first_terminal(Some(Role::Managed), &subject));
+        assert!(sub.first_terminal(wrapper, &subject));
+        assert!(!sub.first_terminal(wrapper, &subject));
+        let mut sub = offered();
+        sub.task_id = Some(subject.task_id.clone());
+        assert!(!sub.first_terminal(wrapper, &subject));
+        let mut sub = offered();
+        sub.subject = Some(subject.clone());
+        subject.task_id = "session-other".into();
+        assert!(!sub.first_terminal(wrapper, &subject));
+        assert!(offered().first_terminal(wrapper, &subject));
+        subject.task_id = "dispatch-other".into();
+        assert!(!offered().first_terminal(wrapper, &subject));
+        subject.task_id = "session-wrapper".into();
+        subject.host_id = "other".into();
+        assert!(!offered().first_terminal(wrapper, &subject));
+        subject.host_id = "here".into();
+        subject.session_id = "other".into();
+        assert!(!offered().first_terminal(wrapper, &subject));
     }
 
     fn native_offer() -> Option<vapor_events::Meta> {

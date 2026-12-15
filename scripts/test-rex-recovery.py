@@ -1,0 +1,378 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""Run python3 scripts/test-rex-recovery.py target/debug with Rex installed.
+
+Use a private Rex socket, a temporary home, and three synthetic clients. The
+test never sends input to, interrupts, or restarts the person's Rex server.
+Pass a second bin directory with the 0.7.35 service to test an upgrade
+while Rex is closed.
+"""
+
+import ast
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+BIN = Path(sys.argv[1]).resolve()
+PREVIOUS = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None
+REX = shutil.which("rex")
+SAMPLES = (Path(__file__).resolve().parents[1] / "crates/vapor-vt/src/samples.rs").read_text()
+CLIENTS = ("codex", "agy", "claude")
+FAKE = r'''
+import json, os, sys, time, uuid
+from pathlib import Path
+
+root = Path.home()
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+assert root == Path(sys.argv[0]).parents[1]
+if not os.isatty(1) or "VAPOR_SESSION_ID" not in os.environ or any(
+    a in args for a in ("auth", "--print", "-p", "exec", "app-server")
+):
+    sys.exit(1)
+assert "OSC7577_TOKEN" not in os.environ
+option = {"agy": "--conversation", "claude": "--resume", "codex": "resume"}[name]
+resume = option in args
+if resume:
+    conversation = args[args.index(option) + 1]
+elif "--session-id" in args:
+    conversation = args[args.index("--session-id") + 1]
+else:
+    conversation = str(uuid.uuid4())
+if name == "codex":
+    file = Path(os.environ["CODEX_HOME"]) / "sessions/2026" / ("rollout-test-" + conversation + ".jsonl")
+    assert args[args.index("--model" if resume else "-m") + 1] == "fixture"
+    assert "model_reasoning_effort=persistent" in args
+elif name == "claude":
+    slug = "".join(c if c.isalnum() else "-" for c in os.getcwd())
+    file = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / slug / (conversation + ".jsonl")
+else:
+    profile = root / ".gemini/antigravity-cli"
+    file = profile / "presence" / (conversation + ".lock")
+    (profile / "conversations").mkdir(parents=True, exist_ok=True)
+    (profile / "conversations" / (conversation + ".db")).write_text("fixture")
+file.parent.mkdir(parents=True, exist_ok=True)
+handle = file.open("a")
+data = dict(model_provider="openai", cwd=os.getcwd(), id=conversation, source="cli", thread_source="user")
+print(json.dumps(dict(type="session_meta", payload=data)), file=handle, flush=True)
+visit = dict(name=name, id=conversation, pid=os.getpid(), wrapper=os.getppid(), resume=resume,
+             block=os.environ["REX_BLOCK"], session=os.environ["VAPOR_SESSION_ID"],
+             prompts=sum("Continue the interrupted turn" in a for a in args),
+             replayed=any("Original prompt" in a for a in args))
+with (root / "visits").open("a") as log:
+    print(json.dumps(visit), file=log)
+last = ""
+while True:
+    view = (root / (name + ".state")).read_text()
+    if view == "exit":
+        sys.exit(0)
+    if view and view != last:
+        sys.stdout.buffer.write((root / (name + "-" + view)).read_bytes())
+        sys.stdout.buffer.flush()
+        last = view
+    time.sleep(.05)
+'''
+
+
+def wait_for(predicate, description):
+    end = time.monotonic() + 30
+    while time.monotonic() < end:
+        if predicate():
+            return
+        time.sleep(.1)
+    raise AssertionError(description)
+
+
+def stop(process, crash=False):
+    if process and process.poll() is None:
+        if crash:
+            process.kill()
+        else:
+            process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+
+
+def exercise(root):
+    home = root / ".config/vapor"
+    home.mkdir(mode=0o700, parents=True)
+    (home / "host-id").write_text("fixture-host\n")
+    (home / "host-id").chmod(0o600)
+    work, tools = root / "project", root / "bin"
+    work.mkdir()
+    tools.mkdir()
+    sock = root / "v.sock"
+    server = "unix://" + str(root / "rex.sock")
+    init = root / "init.lua"
+    env = dict(HOME=str(root), USER="fixture", SHELL="/bin/sh", TMPDIR=str(root) + "/",
+               PATH=f"{tools}:{BIN}:/usr/bin:/bin:/usr/sbin:/sbin", TERM="xterm",
+               VAPOR_DAEMON_URL="unix://" + str(sock), REX_CONFIG=str(init), REX_SERVER=server,
+               VAPOR_AGY_BIN=str(tools / "agy"), VAPOR_CLAUDE_BIN=str(tools / "claude"),
+               DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1")
+    (root / ".zshenv").write_text("export PATH=" + shlex.quote(env["PATH"]) + "\n")
+    # Stop one reserved launch at the boundary between Vapor and Rex.
+    guard = """#!/bin/sh
+if [ -f "$HOME/withhold" ]; then
+    case "$*" in
+        *idempotency_key*) touch "$HOME/withheld"; exit 1 ;;
+    esac
+fi
+exec """
+    (tools / "rex").write_text(guard + shlex.join([REX, "-S", server, "--autostart=false"]) + ' "$@"\n')
+    (tools / "rex").chmod(0o700)
+    profiles = dict(agy=".gemini/antigravity-cli", codex=".codex", claude=".claude")
+
+    def cli(*args):
+        return subprocess.check_output([BIN / "vapor", *args], env=env, cwd=work, timeout=15, text=True)
+
+    def rex(*args, optional=False):
+        result = subprocess.run([tools / "rex", "--timeout=3s", *args], cwd=root,
+                                env=env, text=True, capture_output=True, timeout=8)
+        if optional and result.returncode:
+            return None
+        result.check_returncode()
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            return result.stdout
+
+    def start_rex():
+        nonlocal terminal
+        terminal = subprocess.Popen([REX, "server", "run", "--listen", server, "--state-dir", root / "state",
+                                     "--config", init, "--no-fs"],
+                                    env=env, cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(lambda: (rex("server", "status", "--json", optional=True) or {}).get("pid") == terminal.pid,
+                 "private Rex server did not start")
+
+    def start_host(directory=BIN):
+        nonlocal host
+        host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
+                                 "--plugins-dir", root / "plugins", "--probe-interval-secs", "0"],
+                                env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for(lambda: sock.exists() and host.poll() is None, "private Vapor service did not start")
+
+    def visits():
+        log = root / "visits"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def rows():
+        return sorted(line.split()[0] for line in cli("sessions").splitlines() if line.startswith("session-"))
+
+    def records():
+        files = (root / ".local/state/vapor/rex-recovery").glob("????????-????-????-????-????????????")
+        try:
+            return [json.loads(p.read_text()) for p in files]
+        except FileNotFoundError:
+            return []  # A wrapper consumed a reference during the scan.
+
+    working = {"codex", "agy"}
+    earlier_service = PREVIOUS is not None
+    def recorded(batch):
+        saved = {(r["session"], r["working"], bool(r.get("earlier_terminal")))
+                 for r in records() if r.get("server")}
+        return saved == {(v["session"], v["name"] in working, earlier_service) for v in batch}
+
+    def trusted(visit):
+        reports = rex("block", "call", "-b", visit["block"], "program_resume_records")
+        return any(r["chosen"] and r["trusted"] and r["command"][:3] == ["vapor", "rex", "restore"]
+                   and len(r["command"]) == 4 and uuid.UUID(r["command"][3]) for r in reports["records"])
+
+    def ready(count):
+        wait_for(lambda: len(visits()) >= count, "missing client launch")
+        batch = visits()[-3:]
+        wait_for(lambda: recorded(batch), "missing checkpoint or wrong working state")
+        assert len(visits()) == count, "duplicate launch"
+        return {v["name"]: v for v in batch}
+
+    def verify(count, same):
+        current = ready(count)
+        for name, visit in current.items():
+            assert visit["resume"] and visit["id"] == first[name]["id"]
+            assert (visit["block"] == first[name]["block"]) == same
+            assert visit["prompts"] == int(name in working) and not visit["replayed"]
+        assert rows() == original
+        return current
+
+    def process(block):
+        return rex("block", "call", "-b", block, "process")
+
+    def interrupt(visit):
+        pid = visit["wrapper"]
+        assert process(visit["block"])["foreground"]["pid"] == pid
+        assert any(r["wrapper"] == pid and r["child"] == visit["pid"] for r in records())
+        os.kill(pid, signal.SIGKILL)
+
+    host = terminal = None
+    try:
+        start_host(PREVIOUS or BIN)
+        setup = cli("rex", "recovery", "on", "--continue")
+        rule, = [line for line in setup.splitlines() if line.startswith("rex.set(")]
+        init.write_text(rule + "\n")
+        start_rex()
+        for name in CLIENTS:
+            profile = root / profiles[name]
+            profile.mkdir(parents=True)
+            client = tools / name
+            client.write_text("#!" + sys.executable + "\n" + FAKE)
+            client.chmod(0o700)
+            views = ["IDLE", "WORKING"]
+            if name == "agy":
+                views.append("COMMAND_APPROVAL")
+            for view in views:
+                key = ("ANTIGRAVITY" if name == "agy" else name.upper()) + "_" + view
+                literal = re.search(r'pub const ' + key + r': &str = (".*?");', SAMPLES, re.S)[1]
+                (root / (name + "-" + view)).write_text(ast.literal_eval(literal))
+            (root / (name + ".state")).write_text("IDLE" if name == "claude" else "WORKING")
+            cli("harness", "add", "--id", name + ":fixture", "--provider", name,
+                "--label", name, "--config-dir", profile)
+            args = ["-m", "fixture", "-c", "model_reasoning_effort=persistent", "--", "Original prompt"]
+            rex("new", name, "--json", "--cwd", str(work), "--shell=none", "--keep-open",
+                "--", "/usr/bin/env", "PATH=" + env["PATH"], BIN / "vapor", name,
+                "--approvals", "auto" if PREVIOUS else "off",
+                *(args if name == "codex" else []))
+
+        first = ready(3)
+        original = rows()
+        assert len(original) == 3
+        wait_for(lambda: all(map(trusted, first.values())), "Rex did not choose the fixed restore command")
+        stop(terminal)
+        if PREVIOUS:
+            # A quick reopen can keep the registration while the wrapper ID changes.
+            start_rex()
+            quick = ready(6)
+            wait_for(lambda: all(map(trusted, quick.values())), "missing second restore command")
+            original = rows()
+            assert len(original) == 3 and set(original) == {r["earlier_terminal"] for r in records()}
+            for name, visit in quick.items():
+                assert visit["resume"] and visit["id"] == first[name]["id"]
+                assert visit["block"] == first[name]["block"] and not visit["replayed"]
+                assert visit["prompts"] <= int(name in working)
+            for record in records():
+                assert record["options"]["permissions"] == "auto" and record["options"]["retries"]
+            stop(terminal)
+            # The earlier reaper removes terminal sessions except for a
+            # resumable Claude conversation. Let it finish before upgrading.
+            wait_for(lambda: len(rows()) == 1 and "working" not in cli("sessions"),
+                     "the earlier host did not discard the two registrations")
+            retained = set(rows())
+            assert len(records()) == 3
+            stop(host)
+            earlier_service = False
+            start_host()
+            start_rex()
+            # A new registration must not turn automatic answers back on.
+            # The last checkpoint could predate a request to turn them off.
+            working = set()
+            resumed = ready(9)
+            fresh = {resumed[n]["session"] for n in ("agy", "codex")}
+            database = root / ".local/share/vapor/vapor.db"
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                disabled = {row[0] for row in db.execute("SELECT task FROM _vapor_session_approve WHERE enabled = 0")}
+            assert disabled == {"session-" + session for session in fresh}
+            for record in records():
+                if record["session"] in fresh:
+                    options = record["options"]
+                    assert options["permissions"] == "off"
+                    assert not any(options[k] for k in ("native_review", "launch_questions", "retries", "followup"))
+            for name, visit in resumed.items():
+                assert visit["resume"] and visit["id"] == first[name]["id"]
+                assert visit["block"] == first[name]["block"]
+                assert not visit["prompts"] and not visit["replayed"]
+            assert len(set(rows())) == 3 and set(rows()).intersection(original) == retained
+            print("Upgrade while Rex was closed reopened all three conversations without a prompt.")
+            return
+        start_rex()
+        current = verify(6, same=True)
+        # Change who is working. An approval belongs to the person.
+        (root / "agy.state").write_text("COMMAND_APPROVAL")
+        (root / "claude.state").write_text("WORKING")
+        working = {"codex", "claude"}
+        wait_for(lambda: recorded(current.values()) and "waiting" in cli("sessions"),
+                 "missing activity or pending approval")
+        stop(host, True)
+        stop(terminal, True)
+        start_rex()
+        def restoring():
+            return all((rex("block", "call", "-b", v["block"], "process", optional=True) or {})
+                       .get("foreground", {}).get("name") == "vapor" for v in current.values())
+        wait_for(restoring, "Rex did not start the three wrappers before the service")
+        assert len(visits()) == 6, "reopened a client without the service"
+        start_host()
+        current = verify(9, same=True)
+        print("Restart with a late service kept all conversations and prompted only working clients.")
+
+        old = current["codex"]
+        block = old["block"]
+        meta = rex("block", "inspect", block, "--json")
+        session = meta["session_id"]
+        shell = process(block)["child"]["pid"]
+        assert shell != old["wrapper"]
+        interrupt(old)
+        wait_for(lambda: process(block).get("foreground", {}).get("pid") == shell, "shell not ready")
+        rex("send", "-b", block, "DRAFT TEXT TO KEEP")
+        wait_for(lambda: len(visits()) >= 10, "missing recovery tab")
+        new = visits()[-1]
+        assert new["id"] == old["id"] and new["block"] != block and new["resume"]
+        assert new["prompts"] == 1 and not new["replayed"]
+        wait_for(lambda: rex("block", "inspect", block, "--json")["block"]["label"].startswith("Moved to"),
+                 "original pane did not show the move")
+        assert "DRAFT TEXT TO KEEP" in rex("capture", "-b", block, "--trim")
+        assert rex("block", "inspect", new["block"], "--json")["session_id"] == session
+        assert rex("session", "inspect", session, "--json")["active_window_id"] == meta["block"]["window_id"]
+        assert len(visits()) == 10 and rows() == original
+        print("Wrapper crash preserved the old shell, draft, focus, and record.")
+
+        (root / "withhold").touch()
+        interrupt(current["agy"])
+        wait_for(lambda: (root / "withheld").exists(), "service did not reserve a replacement")
+        assert len(visits()) == 10
+        stop(host, True)
+        stop(terminal, True)
+        (root / "withhold").unlink()
+        # Withhold the disposable server's layout, keeping its machine identity
+        # and normal resume support. --restore=false would disable reporting.
+        (root / "state/servers").rename(root / "lost-layout")
+        start_rex()
+        start_host()
+        current = verify(13, same=False)
+        print("A fresh layout recovered each conversation once, including an interrupted tab launch.")
+
+        rex("block", "close", current["codex"]["block"])
+        (root / "agy.state").write_text("exit")
+        wait_for(lambda: "Closed in Rex" in cli("sessions") and len(records()) == 1,
+                 "deliberate close or normal exit did not retire its checkpoint")
+        cli("rex", "recovery", "off")
+        interrupt(current["claude"])
+        wait_for(lambda: "working" not in cli("sessions") and "idle " not in cli("sessions"),
+                 "service did not observe the last wrapper exit")
+        assert len(visits()) == 13
+        print("Normal exit, pane close, and opt-out stayed closed.")
+    finally:
+        try:
+            stop(terminal)
+        finally:
+            stop(host)
+
+
+if __name__ == "__main__":
+    if not REX:
+        raise SystemExit("Install Rex to run the recovery test.")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="vapor-rex-", dir="/tmp") as temp:
+        exercise(Path(temp).resolve())
