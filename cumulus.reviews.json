@@ -397,9 +397,9 @@
   },
   "routing.threshold": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "crates/vapor-core/src/ranking.rs, crates/vapor/src/swap.rs, verified by cargo test -p vapor-core and cargo test -p vapor --lib swap; credential handoff env plumbing does not change routing threshold behavior",
-    "fingerprint": "026ec1ace6ce3ade1c7bb7ed3bf93389d823a74aa4720736b12d9326ccbee65e"
+    "date": "2026-12-15",
+    "evidence": "Verified RunnerConfig::new in crates/vapor/src/swap.rs after removing unused credential_handoff field, along with crates/vapor-core/src/ranking.rs, lease.rs, and fuel_governor.rs against README.md lines 50-61. Ran cargo test -p vapor --lib readme_claude_launch (1/1 passed) and cargo test -p vapor-core (325/325 unit, PBT, and Lean oracle tests passed).",
+    "fingerprint": "cf53cc265421c84922f0ba45b96cb8aa009998ae36eeb6121cf35c385e647efe"
   },
   "session.continuation": {
     "assessment": "supported",
