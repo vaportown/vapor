@@ -119,6 +119,7 @@ def requiredTheorems : List Name :=
   , ``VaporProofs.QuotaBand.spare_rank_lt
   , ``VaporProofs.projectWindow_no_reset
   , ``VaporProofs.projectWindow_zero_window
+  , ``VaporProofs.projectWindow_expired
   , ``VaporProofs.projectWindow_spare_iff
   , ``VaporProofs.compareRankKey_lt_iff
   , ``VaporProofs.compareRankKey_eq_iff

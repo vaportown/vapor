@@ -391,15 +391,15 @@
   },
   "pool.local": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "LocalPoolStore::open skips retired codex:managed:* enrollments with config_dir=None so legacy Diocles rows never fall back to ~/.codex; offline ranking, saved quota readings, and in-process session counting are unchanged. All 508 vapor unit tests (including vapor_client_falls_back_to_local_pool_when_daemon_unreachable and tcp_http_client_talks_to_mock_vapord) passed.",
-    "fingerprint": "d1a6c8cb1386df347b1bc2f46459807d2abdeee2cd143909620483081be80dd7"
+    "date": "2026-12-15",
+    "evidence": "crates/vapor-core/src/ranking.rs, crates/vapor/src/swap.rs; cargo test -p vapor --lib vapor_client_falls_back_to_local_pool (passed) and claude_launch_ (6 passed): standalone local pool fallback still ranks saved usage and counts sessions in process while skipping signed-out Claude profiles.",
+    "fingerprint": "551a60ae5cadad6fd4f9042f18a0b43405ba2e6a2bb70545825e474e3cdaaae7"
   },
   "pool.ranking": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On 56ec6ece, 40,000 ranking and lease comparisons across both enrollment orders and strategies preferred a healthy used harness below 90% by default and the untouched peer from 90%. Spread favored the untouched peer. Reset, active work, missing readings, and provider tests passed. The daemon hook accepted an eligible suggestion and fell back after exclusion.",
-    "fingerprint": "6bd1dc1134af5c265dce76559a11f90c926eee6b1251ae12320217ada76e7195"
+    "date": "2026-12-15",
+    "evidence": "crates/vapor-core/src/ranking.rs, proofs/VaporProofs/Ranking.lean; cargo test -p vapor-core (326 passed), proofs/check.sh (axiom audit and differential oracle passed), cargo test -p vapor --lib readme_claude_launch (passed): expired quota windows rank as Unknown instead of Spare while active pacing, 90% 5-hour demotion, drain vs spread, and missing-usage eligibility stay unchanged.",
+    "fingerprint": "3cff3c187bd88e1c7ee40730aa49aee2a3513531bfeeb1033dbb1be2d3632535"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 8dd596c. In the README launch test on both strategies, A ranked first at 89 percent and B at 90. With 10 fuel reserved, B got Frontier at 79 percent weekly use and A got it at 80. The default reserve selected Standard on B at 80. Replaying 79053b3 and f3b610b left all five passages alone. Changing the initial tier, fallback, default work class, or choice of launch path reopened review. Changing the handoff directory, lease duration, or pin_initial_provider default left the passages alone. The command sets the pin at launch.",
-    "fingerprint": "b1983f6677f9083f41b28f1fe1074d0831a29194a74b8b9848642689d6698cb9"
+    "evidence": "crates/vapor-core/src/ranking.rs, proofs/VaporProofs/Ranking.lean; cargo test -p vapor --lib readme_claude_launch (passed), cargo test -p vapor-core (326 passed), proofs/check.sh (passed): 90% 5-hour demotion and 80% weekly Frontier thresholds are unchanged.",
+    "fingerprint": "5e0d01dd135455d9b2412b5cf55eecf122700dd4c557917c7f1d6faadbbf84ce"
   },
   "session.continuation": {
     "assessment": "supported",

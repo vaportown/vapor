@@ -115,6 +115,8 @@ def projectWindow (w : QuotaWindow) (nowSecs activeSessions : Nat) : WindowProje
   | some resetsAt =>
     if w.windowSecs == 0 then
       { band := .Unknown, spareScore := 0, remainingBps := remainingBps }
+    else if resetsAt ≤ nowSecs then
+      { band := .Unknown, spareScore := 0, remainingBps := 0 }
     else
       let windowSecs := w.windowSecs
       let secsLeft := Nat.min (resetsAt - nowSecs) windowSecs
@@ -149,12 +151,22 @@ theorem projectWindow_zero_window (w : QuotaWindow) (nowSecs activeSessions : Na
     (projectWindow w nowSecs activeSessions).spareScore = 0 := by
   cases hReset : w.resetsAtSecs <;> simp [projectWindow, hReset, h]
 
+theorem projectWindow_expired (w : QuotaWindow) (resetsAt nowSecs activeSessions : Nat)
+    (hReset : w.resetsAtSecs = some resetsAt) (hWin : w.windowSecs ≠ 0)
+    (hExp : resetsAt ≤ nowSecs) :
+    projectWindow w nowSecs activeSessions =
+      { band := .Unknown, spareScore := 0, remainingBps := 0 } := by
+  have hWinFalse : (w.windowSecs == 0) = false := beq_false_of_ne hWin
+  simp [projectWindow, hReset, hWinFalse, hExp]
+
 theorem projectWindow_spare_iff (w : QuotaWindow) (resetsAt nowSecs activeSessions : Nat)
-    (hReset : w.resetsAtSecs = some resetsAt) (hWin : w.windowSecs ≠ 0) :
+    (hReset : w.resetsAtSecs = some resetsAt) (hWin : w.windowSecs ≠ 0)
+    (hActive : nowSecs < resetsAt) :
     (projectWindow w nowSecs activeSessions).band = .Spare ↔
       bpFull * Nat.min (resetsAt - nowSecs) w.windowSecs < w.used.remaining * w.windowSecs := by
   have hWinFalse : (w.windowSecs == 0) = false := beq_false_of_ne hWin
-  simp only [projectWindow, hReset, hWinFalse, Bool.false_eq_true, ↓reduceIte, gt_iff_lt]
+  have hNotExp : ¬ (resetsAt ≤ nowSecs) := Nat.not_le_of_gt hActive
+  simp only [projectWindow, hReset, hWinFalse, Bool.false_eq_true, ↓reduceIte, hNotExp, gt_iff_lt]
   by_cases hLt : bpFull * Nat.min (resetsAt - nowSecs) w.windowSecs < w.used.remaining * w.windowSecs
   · simp [hLt]
   · simp only [hLt, ↓reduceIte, iff_false]

@@ -84,6 +84,9 @@ fn project_window(
     if window.window_secs == 0 {
         return (QuotaBucket::Unknown, 0, remaining_bps);
     }
+    if resets_at <= now_secs {
+        return (QuotaBucket::Unknown, 0, 0);
+    }
 
     let window_secs = window.window_secs;
     let secs_left = resets_at.saturating_sub(now_secs).min(window_secs);
@@ -686,6 +689,60 @@ mod tests {
         let ranked = rank_accounts(&accounts, now);
         assert_eq!(ranked[0].id, AccountId("b".into()));
         assert_eq!(ranked[1].id, AccountId("a".into()));
+    }
+
+    #[test]
+    fn expired_window_ranks_as_unknown_behind_fresh_spare_harness() {
+        let now = 1_797_347_765;
+        let mut stale = make_account("claude:stale", ProviderKind::Claude);
+        stale.usage = Some(UsageSnapshot {
+            observed_at_secs: 1_797_009_041,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(5_100),
+                resets_at_secs: Some(1_797_267_600), // expired 22h ago
+                window_secs: WEEK_SECS,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        });
+        let mut fresh = make_account("claude:fresh", ProviderKind::Claude);
+        fresh.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(0),
+                resets_at_secs: Some(now + 546_235),
+                window_secs: WEEK_SECS,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        });
+
+        let stale_key = rank_key(&stale, now);
+        assert_eq!(stale_key.bucket, QuotaBucket::Unknown);
+        assert_eq!(stale_key.spare_score, Reverse(0));
+        assert_eq!(stale_key.remaining_bps, Reverse(0));
+
+        // Exact equality boundary (`resets_at == now`) also projects as Unknown.
+        let mut at_boundary = stale.clone();
+        at_boundary
+            .usage
+            .as_mut()
+            .unwrap()
+            .weekly
+            .as_mut()
+            .unwrap()
+            .resets_at_secs = Some(now);
+        let boundary_key = rank_key(&at_boundary, now);
+        assert_eq!(boundary_key.bucket, QuotaBucket::Unknown);
+        assert_eq!(boundary_key.spare_score, Reverse(0));
+        assert_eq!(boundary_key.remaining_bps, Reverse(0));
+
+        let accounts = [stale, fresh];
+        let ranked = rank_accounts(&accounts, now);
+        assert_eq!(ranked[0].id, AccountId("claude:fresh".into()));
+        assert_eq!(ranked[1].id, AccountId("claude:stale".into()));
     }
 
     #[test]
