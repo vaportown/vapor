@@ -78,6 +78,23 @@ Use `vapor health --session ID --json` to inspect `development.current.approvals
 
 For a terminal menu, `review_ms` starts when Vapor recognizes a request. It ends when Vapor hands the choice to you or sees the client accept its answer. An immediate handoff can take less than 1 ms. `untimed` counts requests without both observations. Each stage reports its own sample count, median (`p50`), and 95th percentile (`p95`). Some intervals overlap.
 
+<!-- claim[health.approval-evidence] -->
+If the client seems to have missed an answer, check `terminal_answers` before repeating the command. `accepted` counts confirmed answers, `left_standing` counts menus that stayed on screen, and `unconfirmed` counts other writes without confirmation. A complete work screen, empty prompt, or different command seen by the deadline can finish its short reread. Vapor sends the answer once, whether the key is Enter or a shortcut such as Ctrl+K.
+
+<!-- watch[health.approval-evidence] -->
+```sh
+vapor health --session ID --json | jq '.development.current.approvals | {terminal_answers, sources, codex_review_turns, reviewer_starts, technical_handoffs}'
+```
+
+<!-- claim[health.approval-evidence] -->
+`sources` counts the requests Vapor saw in the terminal or approved through a native hook. Older rows can have an unmeasured source. `codex_review_turns` counts completed turns with at least one response attributed to the Codex reviewer. A turn can have several reviews. Vapor cannot infer their decisions from this signal. A null value means it saw no matching response.
+
+<!-- claim[health.approval-evidence] -->
+Use `reviewer_starts` to separate process launch (`spawn_ms`) from the wait between launch and the first output on stdout (`first_output_ms`). Only the first attempt contributes. A process on standby has no launch time for this request. A process can start and produce no output.
+
+<!-- claim[health.approval-evidence] -->
+`technical_handoffs.per_thousand` reports technical interruptions per 1,000 eligible Auto requests. It counts requests that reached you because the judge timed out or was unavailable, delivery failed, or the client ignored the answer. The denominator includes those handoffs, explicit requests from the judge for your decision, and automatic approvals. Fixed rules, unreadable requests, and voluntary takeovers stay out. A null rate means no eligible requests.
+
 <!-- claim[health.approval-route] -->
 In Auto, when Vapor chooses the permission mode for Claude Code or Antigravity, it checks the local host for native review support before launch. If the local host lacks that support, Vapor reads the terminal menu. If Vapor cannot start a local approval connection, you decide in the terminal. A replacement client uses the current connection. If a native hook hands a request to you, Vapor leaves that menu for you to answer.
 
@@ -94,9 +111,9 @@ The judges share the time left after lookup and local review. Setting a longer t
 | `lookup_ms` | Time spent looking up harnesses |
 | `judge_ms` | From the end of lookup until the judge returns, including fallback attempts |
 | `verdict_delivery_ms` | From the judge returning until the wrapper receives the result |
-| `verdict_to_write_ms` | From receipt of the result until Vapor finishes writing Enter |
-| `request_to_write_ms` | From recognition until Vapor finishes writing Enter, including answers that require no judge |
-| `acceptance_ms` | From Enter until the client shows progress, an empty prompt, or a different request |
+| `verdict_to_write_ms` | From receipt of the result until Vapor finishes sending the answer |
+| `request_to_write_ms` | From recognition until Vapor finishes sending the answer, including answers that require no judge |
+| `acceptance_ms` | From the completed write until the client shows progress, an empty prompt, or a different request |
 | `person_ms` | From handoff until the wrapper observes your answer |
 | `withdrawn_ms` | From recognition until withdrawal, including any wait after handoff |
 
@@ -106,8 +123,8 @@ Look at `withdrawn_at` when a request disappears. Each withdrawal counts once, a
 | --- | --- |
 | `before_lookup` | The request ended before Vapor recorded a lookup. Some local checks skip lookup. |
 | `in_review` | Lookup started. Vapor recorded no result. |
-| `after_verdict` | The judge returned a result. Vapor recorded no Enter. |
-| `after_write` | Vapor wrote Enter and could not confirm that the client accepted it. Check the terminal before trying again. |
+| `after_verdict` | The judge returned a result. Vapor recorded no answer key. |
+| `after_write` | Vapor sent an answer and could not confirm that the client accepted it. Check the terminal before trying again. |
 | `after_handoff` | The request reached you before it closed. Check `causes` for the reason Vapor asked you. |
 | `unmeasured` | The observation lacks stage information. |
 
@@ -130,7 +147,7 @@ vapor health --json | jq '.development.current.approvals | {withdrawn, withdrawn
 
 For a specific request, run `vapor trail approvals --session ID` on the host. When Trail recorded the request, `rationale` can explain a withdrawal or preserve the earlier handoff reason. Treat that output as private. It can include command text and paths.
 
-`causes` groups the requests that reached you. `answer_expired` counts deadlines reached before Vapor could write Enter. A withdrawal contributes no successful review. A technical failure stays in the count if the request is withdrawn or you answer it. Private Mission mailboxes skip wrapper capture.
+`causes` groups the requests that reached you. `answer_expired` counts deadlines reached before Vapor could send the answer. A withdrawal contributes no successful review. A technical failure stays in the count if the request is withdrawn or you answer it. Private Mission mailboxes skip wrapper capture.
 
 When `causes.unreadable` is high, check what the client displayed.
 
@@ -158,6 +175,9 @@ Run `vapor health` to compare Auto across builds. In `vapor health --json`, look
 With fewer than 20 matched observations per build, Vapor reports too few samples. With more data, it compares approximate intervals for median latency, handoff rate, withdrawal rate, or failure rate. Inspect the sample counts and the individual stages before acting on a regression. Repeated calls on the same machine can share a bottleneck. A signal never changes a route, approval setting, or installed build.
 
 ## Control local capture
+
+<!-- claim[health.approval-retention] -->
+Vapor protects up to 1,024 of the most recent approval observations within the 8,192 slots. When there are no approvals, work timings can use all 8,192 slots. Older wrappers sharing the database can evict approval rows when they write.
 
 Development capture starts off. Vapor stores at most 8,192 observations in a private database under the local state directory. The report covers seven days. Reads and writes expire older observations. Session, Mission, harness, model, and client filters use identifiers hashed with a value specific to this capture period. The observation payload contains counts, times, and fixed outcomes. It excludes prompt text, commands, paths, and replies. Observations stay out of sync and product analytics.
 
