@@ -5520,6 +5520,35 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     }
     assert_eq!(retried.id, format!("{}-resume-{suffix}", lost.id));
 
+    // The next wrapper claims its resume, then fails before spawning Claude.
+    // The pane survives. The original session ID must follow this lost claim
+    // once and both callers must see the same new attempt.
+    state
+        .attach_task(
+            &retried.id,
+            AttachTaskRequest {
+                native_session_id: Some(conversation.into()),
+                pid: dead_pid(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("sess-resume-before-spawn".into()),
+                account_id: AccountId("claude:work".into()),
+                rex_block: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    state.task_launch_failed(retried.id.clone()).await.unwrap();
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+    let claimed = state.get_task(&retried.id).unwrap();
+    assert_eq!(claimed.resumable_conversation(), Some(conversation));
+    let (one, two) = tokio::join!(state.resume_task(&lost.id), state.resume_task(&retried.id));
+    let next = one.unwrap().unwrap();
+    assert_ne!(next.id, retried.id);
+    assert_eq!(next.id, two.unwrap().unwrap().id);
+    assert_eq!(next.state, TaskState::Launching);
+    assert_eq!(next.facets[vapor_proto::RESUME_FACET]["from"], retried.id);
+
     // A session that ended on its own with an error was not lost.
     let ended = state
         .dispatch_task(dispatch_req("exits with an error"))

@@ -17,13 +17,13 @@ use ratatui::{
 };
 use std::{
     io::{self, Stdout},
-    sync::mpsc::{Receiver, TryRecvError},
+    thread::JoinHandle,
     time::Duration,
 };
 use vapor_core::mission_routing::MissionRoutingPreferences;
 use vapor_proto::{ProviderKind, surface};
 
-pub type Request = fn(Action) -> Receiver<Step>;
+pub type Request = fn(Action) -> io::Result<JoinHandle<Step>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -342,18 +342,17 @@ pub(super) fn run(
     let mut pending = Some(request(Action::Check));
     let mut redraw = true;
     while signals.received().is_none() {
-        if let Some(rx) = &pending {
-            match rx.try_recv() {
-                Ok(step) => panel.update(step),
-                Err(TryRecvError::Disconnected) => panel.update(Step::Retry(
-                    "Setup stopped. Retry to check the local service.",
-                )),
-                Err(TryRecvError::Empty) => {}
-            }
-            if !matches!(panel.step, Step::Waiting(_)) {
-                pending = None;
-                redraw = true;
-            }
+        // Each worker produces exactly one step. Quit and Skip can detach a
+        // pending check, so only join a worker once it has finished.
+        if let Some(job) = pending.take_if(|result| match result {
+            Ok(worker) => worker.is_finished(),
+            Err(_) => true,
+        }) {
+            let step = job.ok().and_then(|worker| worker.join().ok());
+            panel.update(step.unwrap_or(Step::Retry(
+                "Setup stopped. Retry to check the local service.",
+            )));
+            redraw = true;
         }
         match panel.step {
             Step::Workspace => return Ok(true),

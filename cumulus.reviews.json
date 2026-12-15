@@ -169,9 +169,9 @@
   },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Removed legacy ~/.local/state/diocles directory scan from scripts/backfill-prompt-history.py while preserving native Codex, Claude, and Antigravity discovery, Trail checksum verification, default dry-run vs --apply, 64-exchange/5 MiB paging, and refresh-changed-sources retry. python3 scripts/test-prompt-history-limits.py passed.",
-    "fingerprint": "de8d7b08cbf9f3c8f60b8c249328cc96aa189c42e6917de0a6324616b370b984"
+    "date": "2026-12-15",
+    "evidence": "Checked docs/prompt-history.md:57-77 against crates/vapor/src/client.rs (require_person_context now also checks VAPOR_SESSION_CREDENTIAL alongside VAPOR_SESSION_TOKEN) and ran cargo test --workspace --exclude vapor-view-peers plus cargo test -p vapor --test session_credential; all prompt-history importer claims remain accurate.",
+    "fingerprint": "7103a85c7e84a653f250c72db216a0b021ac6cb426345204399c023714bf3b5a"
   },
   "install.directory": {
     "assessment": "supported",
@@ -182,8 +182,8 @@
   "install.first-run": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "scripts/install.sh (20a78991) opens the installed path on success. Isolated shell and PTY fixtures covered a failed download, a different Vapor on PATH, custom paths, and noninteractive use. The live installer matched the parent revision before publication. The CLI tests in onboarding.rs (6f3a9f38) kept configured hosts in the workspace, recovered a lost import reply, and waited for a local Antigravity observation. A tmux replay against vapor-tui (b7f43ab3) exercised service consent, a second discovery attempt at a limit, routing details, and quitting while the service request was pending.",
-    "fingerprint": "40234034339e0b9acc2756aa00fd49ca22067cb3bc2e2b93dadc5bd38fde72d5"
+    "evidence": "In installer 20a78991, --open waits for a verified installation before launching its path. The terminal matrix exercised failed and empty transfers, an older copy on PATH, and interactive shells. At onboarding.rs cbdd7e9b and the panel at 8ccea180, the narrow and wide tmux replay covered quit during a stalled installation, service retry, explicit discovery, a missing sign-in, rescan, and routing details. The workspace tests recovered a lost import reply and kept a configured host in its workspace. The first-run journey passed all seven steps. The public installer predates --open until this change lands.",
+    "fingerprint": "6a27fee78b60c5746812f28e94fa34fd134d3ba54d0baad941fcc7150dcc0d65"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -421,9 +421,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Used CI 49351058395 and scripts/sync-budgets-from-run.py --sync-all for all eight ceilings across #468 and #469. The release_limits test matched docs/mission-delivery.md to the configured values (18/24.25, 19.25/26.75, 15.5/22.25, and 14/19.25 MiB). Traced both archive modes to runtime-sizes.py and verified the separate 6 MiB Trail limit.",
-    "fingerprint": "e2f3864a5359bf195a4e8f370e9f99bea6fdbf87b75ded00ca899ca1538e44de"
+    "date": "2026-12-15",
+    "evidence": "CI 49571733907 measured 25,453,800 native bytes for Linux GNU, 16,285,656 runtime bytes for ARM64 musl, and 20,199,248 native bytes for Mac. scripts/sync-budgets-from-run.py applied the next size step only to exceeded limits. Both modes in test-release-archive.py call runtime-sizes.py. For all four targets, linked commands and a separate helper passed exactly at the runtime, combined, and 6 MiB Trail limits. Each one-byte excess failed. The release_limits test detected the old table and passed with the new values.",
+    "fingerprint": "277c3d7027274ee9402f3d605da8801d37c8dcac490771db25828164c0554cf1"
   },
   "release.shares": {
     "assessment": "supported",

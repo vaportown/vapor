@@ -32,7 +32,7 @@ process = helpers["process"]
 wait_for = helpers["wait_for"]
 
 CHILD = """
-import os, select, sys, tty
+import os, select, subprocess, sys, tty
 from pathlib import Path
 home = Path(os.environ["HOME"])
 if not os.isatty(0) or any(a in ["-p", "--print", "--version", "auth"] for a in sys.argv[1:]):
@@ -41,6 +41,23 @@ tty.setraw(0)
 state = None
 (home / "child-started").touch()
 while True:
+    if (home / "check-files").is_file():
+        (home / "check-files").unlink()
+        # spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
+        def cli(*args):
+            return subprocess.check_output([os.environ["FIXTURE_CLI"], *args], stdin=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, timeout=5)
+        try:
+            post = (home / "post").read_text()
+            assert b"Fixture delivery" in cli("forum", "show", "post/" + post, "--json")
+            file = home / "result.md"
+            file.write_text("Fixture result")
+            stored = cli("files", "add", file).decode().strip()
+            assert cli("files", "cat", stored) == file.read_bytes()
+        except (AssertionError, subprocess.SubprocessError, OSError):
+            (home / "files-failed").touch()
+        else:
+            (home / "files-ok").touch()
     wanted = (home / "show").read_text()
     if wanted != state:
         state = wanted
@@ -350,6 +367,7 @@ def exercise(binaries, home, parent_namespace, read_trail):
     endpoint = home / "host.sock"
     env = {
         "HOME": str(home), "TMPDIR": str(home), "PATH": str(shim) + ":/usr/bin:/bin",
+        "FIXTURE_CLI": str(binaries / "vapor"),
         "VAPOR_CLAUDE_BIN": str(harness), "TERM": "xterm",
         "VAPOR_TELEMETRY_DISABLED": "1", "DO_NOT_TRACK": "1",
         "VAPOR_HANDOFF_DIR": str(home / "handoffs"),
@@ -434,6 +452,19 @@ def exercise(binaries, home, parent_namespace, read_trail):
                 return status if code == 200 and status["applied"] and status["enabled"] == on else None
 
             first = wait_for(lambda: effective(True), "no initial acknowledgment")
+            code, page = request("/v2/events?after=0&limit=500")
+            assert code == 200
+            starts = [e["subject"] for e in page["events"] if e["type"] == "session.started"
+                      and e["data"].get("wrapper_session") == subject["session_id"]]
+            assert starts == ["session/" + task["id"]], "session start was not filed under the attached session"
+            code, post = request("/v1/forum/posts?project=fixture", {
+                "title": "Session handoff", "body_md": "Fixture delivery", "author_label": "Fixture"
+            }, owner=True)
+            assert code == 200
+            (home / "post").write_text(post["id"])
+            (home / "check-files").touch()
+            wait_for(lambda: any(home.glob("files-*")), "first client did not check its files")
+            assert (home / "files-ok").exists(), "the first attached client could not read Forum and keep its result"
             # Even the fixture person credential cannot impersonate the wrapper's PTY observation.
             forged = dict(session_id=subject["session_id"], instance=first["instance"], ordinal=1,
                           kind="folder_trust", phase="client_advanced")

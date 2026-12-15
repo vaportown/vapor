@@ -72,6 +72,18 @@ fn transport_failure(message: &'static str) -> SurfaceError {
     }
 }
 
+/// Whether `error` came from the OS or sandbox denying a connect attempt.
+pub fn is_connection_denied(error: &SurfaceError) -> bool {
+    matches!(
+        error,
+        SurfaceError::Invalid { message }
+            if matches!(
+                message.as_str(),
+                transport::LOCAL_CONNECTION_DENIED | transport::HOST_CONNECTION_DENIED
+            )
+    )
+}
+
 fn runtime() -> Result<&'static Runtime, SurfaceError> {
     static RUNTIME: OnceLock<Result<Runtime, std::io::Error>> = OnceLock::new();
     RUNTIME

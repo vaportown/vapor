@@ -6,7 +6,7 @@
 use crate::{VaporClient, client, daemon, systemd};
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, channel},
+    thread::JoinHandle,
     time::Duration,
 };
 use vapor_os::{
@@ -49,10 +49,9 @@ fn begin_import(pool: &Path) -> Result<(), &'static str> {
 
 /// A service manager may block. Keep its process waits off both the terminal
 /// and the async executor, even when the person closes the terminal.
-pub(crate) fn request(action: Action) -> Receiver<Step> {
-    let (send, receive) = channel();
+pub(crate) fn request(action: Action) -> std::io::Result<JoinHandle<Step>> {
     let runtime = tokio::runtime::Handle::current();
-    let _ = std::thread::Builder::new().spawn(move || {
+    std::thread::Builder::new().spawn(move || {
         let result = runtime.block_on(async {
             let home = client::local_history_home("Setup")
                 .ok()
@@ -62,9 +61,8 @@ pub(crate) fn request(action: Action) -> Receiver<Step> {
                 .map_err(|_| "Open Vapor on the host that runs your coding client.")?;
             run(&local, &home, action).await
         });
-        let _ = send.send(result.unwrap_or_else(Step::Retry));
-    });
-    receive
+        result.unwrap_or_else(Step::Retry)
+    })
 }
 
 fn service_step(home: &Path) -> Step {
