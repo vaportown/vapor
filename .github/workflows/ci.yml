@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths-ignore:
       - "docs/**"
-  # Pull requests always report Required; a docs-only change skips the builds.
+  # Pull requests always report Required, including those that skip the builds.
   pull_request:
   # By hand: every job, and the heavy model configurations.
   workflow_dispatch:
@@ -62,7 +62,9 @@ jobs:
       - name: Check which claims each source edit affects
         run: cumulus test
       - name: Check passages affected by the integration commit
-        run: cumulus check --require-reviews --summary
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: cumulus check --require-reviews --selectors --since "${BASE:-HEAD}"
       - name: Replay a documentation move and a Field evidence limit change
         run: bash scripts/test-cumulus-field.sh
       - name: Check PR paths against the integration commit
@@ -90,9 +92,16 @@ jobs:
           # topic head alone also sees independent changes already on the base.
           # Disable rename detection so moving a file out of a governed path
           # still selects the checks for its old name.
+          read -r MERGE_BASE MERGE_HEAD EXTRA <<< "$(git show -s --format=%P HEAD 2>/dev/null || true)"
           if ! checkout=$(git rev-parse HEAD) || [ "$checkout" != "$GITHUB_SHA" ] ||
-             ! parents=$(git show -s --format=%P HEAD) || [ "$parents" != "$PR_BASE $PR_HEAD" ] ||
-             ! DIFF=$(git -c core.quotePath=false diff --no-renames --name-only "$PR_BASE" HEAD) ||
+             [[ ! "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] ||
+             [[ ! "$MERGE_HEAD" =~ ^[0-9a-f]{40}$ ]] ||
+             [ "$MERGE_HEAD" != "$PR_HEAD" ] || [ -n "$EXTRA" ] ||
+             ! git cat-file -e "$PR_BASE^{commit}" 2>/dev/null ||
+             ! git cat-file -e "$MERGE_BASE^{commit}" 2>/dev/null ||
+             ! git cat-file -e "$MERGE_HEAD^{commit}" 2>/dev/null ||
+             ! git merge-base --is-ancestor "$PR_BASE" "$MERGE_BASE" ||
+             ! DIFF=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" HEAD) ||
              grep -q '^"' <<< "$DIFF"; then
             # Missing parents, an unexpected integration, or a quoted filename:
             # there is no dependable line-oriented path list.
@@ -106,8 +115,9 @@ jobs:
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(files|device|relay-verifier)/|crates/vapor-(store|app-core)/(Cargo\.toml$|src/sealed(_files)?(/|\.rs$))|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|scripts/(check-sealed(-flight)?|build-sealed-verifier)\.sh$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
-          # The Unix dispatch test runs the routing guide's hook and rules.
-          if grep -Evq '^docs/|^$' <<< "$DIFF" || grep -Fxq 'docs/programmable-routing.md' <<< "$DIFF"; then
+          # The Rust targets compile these guides. The steps above check Cumulus metadata.
+          if grep -Evq '^(docs/|cumulus(\.(reviews|tests))?\.json$|$)' <<< "$DIFF" ||
+             grep -Eq '^docs/(events|field-memory|mission-delivery|programmable-routing|programs)\.md$' <<< "$DIFF"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -132,6 +142,12 @@ jobs:
           RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|turn-system-mission|selection-disclosure|session-approval)\.py$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
           grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check tracked files and the Field schema when the Rust jobs are skipped
+        if: steps.filter.outputs.code == 'false'
+        run: |
+          python3 -I scripts/check-tracked-files.py
+          python3 -I -B scripts/test-field-retrieval-eval.py Grades.test_portable_grade_schema_matches_the_envelope_vocabulary
 
   windows:
     needs: changes
@@ -178,16 +194,27 @@ jobs:
           command: check advisories licenses bans sources
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
+      - name: Run workspace tests & enforce workspace time budget
+        run: bash scripts/check-budgets.sh --dev
       - name: Install the verified Cumulus release for the Field replay
         uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
       - name: Exercise passage retrieval and Field permissions in memory
-        run: cargo run --locked -p vapor-search --example cumulus_field
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Run the guide command on main and when its inputs change. Other
+          # pull requests can reuse the libraries from the workspace tests.
+          if [[ -n "$BASE" ]] &&
+             git diff --quiet "$BASE" HEAD -- Cargo.lock Cargo.toml 'crates/*/Cargo.toml' crates/vapor-search/examples docs/field-memory.md; then
+            cargo build --locked --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --example cumulus_field
+            target/debug/examples/cumulus_field
+          else
+            cargo run --locked -p vapor-search --example cumulus_field
+          fi
       - name: Observe logind idle inhibition and process-death cleanup
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake
           python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
-      - name: Run workspace tests & enforce workspace time budget
-        run: bash scripts/check-budgets.sh --dev
 
   fast-release:
     name: Fast (Linux release budgets & host qualification)
@@ -209,8 +236,8 @@ jobs:
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
           fi
-      - name: Run release performance, wide DST, and binary size budgets
-        run: bash scripts/check-budgets.sh --release
+      - name: Run release performance and binary size budgets
+        run: bash scripts/check-budgets.sh --release-budgets
       - name: Verify Mission recovery, spare-capacity admission, and packaged file commands
         run: |
           sh scripts/stage-runtime.sh target/release "$RUNNER_TEMP/mission-release"
@@ -488,6 +515,24 @@ jobs:
             ~/.cargo/bin/kani
           key: ${{ runner.os }}-kani-v1
 
+  wide-dst:
+    name: Fast (Linux release wide DST)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: wide-dst
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run release wide mission kernel DST and trace validation
+        run: cargo test -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
+
   macos-smoke:
     name: macOS Smoke Test
     needs: changes
@@ -498,6 +543,23 @@ jobs:
       # Keep line-table backtraces while skipping per-binary dsymutil .dSYM packing.
       CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
       CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: unpacked
+      MACOS_SMOKE_PACKAGES: >-
+        -p vapor-os
+        -p vapor-test-support
+        -p vapor-telemetry
+        -p vapor-program
+        -p vapor-update
+        -p vapor-files
+        -p vapor-library
+        -p vapor-store
+        -p vapor-search
+        -p vapor-providers
+        -p vapor-app-core
+        -p vapor-tui
+        -p vapor-view
+        -p vapord
+        -p vapor
+        -p vapor-runtime
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -506,8 +568,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --workspace
+      # Pure zero-I/O crates without host calls and doc-tests run on Linux; exercise every
+      # macOS-coupled crate, vapor-os consumer, binary, and integration suite with one feature graph.
+      - run: cargo test $MACOS_SMOKE_PACKAGES --lib --bins --tests
       - name: Tests left out of the timed run (PTY, daemon API, daemon unit tests)
+        env:
+          VAPOR_LONG_TEST_PACKAGES: ${{ env.MACOS_SMOKE_PACKAGES }}
         run: bash scripts/long-tests.sh pty daemon_api vapord_lib
       - name: Black-box installer upgrade over a running daemon
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
@@ -607,7 +673,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, fast-release, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-macos, view-peers, vocab, client, release]
+    needs: [changes, fast, fast-release, wide-dst, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-macos, view-peers, vocab, client, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -617,16 +683,17 @@ jobs:
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
           FAST_RELEASE: ${{ needs.fast-release.result }}
+          WIDE_DST: ${{ needs.wide-dst.result }}
           WINDOWS_SCOPE: ${{ needs.changes.outputs.windows }}
           WINDOWS: ${{ needs.windows.result }}
           SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-macos.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES code=$CODE fast=$FAST fast_release=$FAST_RELEASE scoped=$SCOPED"
+          echo "changes=$CHANGES code=$CODE fast=$FAST fast_release=$FAST_RELEASE wide_dst=$WIDE_DST scoped=$SCOPED"
           [[ "$CHANGES" == success ]] || exit 1
-          case "$CODE/$FAST/$FAST_RELEASE" in
-            true/success/success|false/skipped/skipped) ;;
-            *) echo "Unexpected Fast result: $CODE/$FAST/$FAST_RELEASE"; exit 1 ;;
+          case "$CODE/$FAST/$FAST_RELEASE/$WIDE_DST" in
+            true/success/success/success|false/skipped/skipped/skipped) ;;
+            *) echo "Unexpected Fast result: $CODE/$FAST/$FAST_RELEASE/$WIDE_DST"; exit 1 ;;
           esac
           case "$WINDOWS_SCOPE/$WINDOWS" in
             true/success|false/skipped) ;;

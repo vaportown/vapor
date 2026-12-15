@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
 use vapor_store::local_health::{
     Observer, ReviewCause, ReviewMode, ReviewOutcome, ReviewTiming, Sample, Scope, SwitchOutcome,
-    WithdrawalEvent,
+    UnreadableReason, WithdrawalEvent,
 };
 
 fn ms(duration: Duration) -> u64 {
@@ -95,7 +95,12 @@ impl Health {
             }
             ApprovalState::Escalated => {
                 if let Some(cause) = approver.review_cause(id) {
-                    self.intervention(id, cause, approver.answer_expired(id));
+                    self.intervention(
+                        id,
+                        cause,
+                        approver.answer_expired(id),
+                        approver.unreadable_reason(id),
+                    );
                 }
             }
             _ => {}
@@ -129,10 +134,17 @@ impl Health {
         });
     }
 
-    fn intervention(&self, request: &str, reason: ReviewCause, expired: bool) {
+    fn intervention(
+        &self,
+        request: &str,
+        reason: ReviewCause,
+        expired: bool,
+        unreadable_reason: Option<UnreadableReason>,
+    ) {
         self.with(|state| {
             if let Some(review) = state.review_for(request) {
                 review.cause = Some(reason);
+                review.unreadable_reason = unreadable_reason;
                 review.answer_expired |= expired && review.written.is_none();
             }
         });
@@ -258,6 +270,7 @@ struct Review {
     written: Option<Instant>,
     answer_expired: bool,
     cause: Option<ReviewCause>,
+    unreadable_reason: Option<UnreadableReason>,
     started: Option<Instant>,
     escalated: Option<Instant>,
 }
@@ -299,6 +312,7 @@ impl Review {
                 (state == ApprovalState::Withdrawn).then_some(now),
             ),
             answer_expired: self.answer_expired,
+            unreadable_reason: self.unreadable_reason,
             withdrawn_on: if state == ApprovalState::Withdrawn {
                 withdrawn_on
             } else {
@@ -433,7 +447,9 @@ impl Session {
             PoolEvent::SessionStatus {
                 activity, detail, ..
             } => {
-                let working = *activity == SessionActivity::Working && self.review.is_none();
+                let working = *activity == SessionActivity::Working
+                    && self.review.is_none()
+                    && detail.as_deref() != Some(crate::autopilot::AWAITING_CLIENT);
                 // A wait or an idle editor ends the confirmation window. A later
                 // turn must never convert that unresolved switch into a success.
                 if let Some(Continuation {
@@ -669,6 +685,7 @@ mod tests {
     fn observe_delivery(
         input: u64,
         events: &[SessionActivity],
+        first_detail: Option<&str>,
     ) -> vapor_store::local_health::Switches {
         use vapor_store::local_health::Development;
         let directory = tempfile::tempdir().unwrap();
@@ -699,12 +716,12 @@ mod tests {
         switching.delivery(PromptDelivery::Sent { enters: 1 });
         switching.finish(&WalkOutcome::Committed);
         health.before_status(input);
-        for &activity in events {
+        for (i, &activity) in events.iter().enumerate() {
             health.event(&PoolEvent::SessionStatus {
                 session_id: vapor_proto::SessionId("synthetic".into()),
                 activity,
                 attention: None,
-                detail: None,
+                detail: first_detail.filter(|_| i == 0).map(str::to_owned),
             });
         }
         drop(health);
@@ -727,12 +744,12 @@ mod tests {
     #[test]
     fn a_later_turn_cannot_confirm_an_interrupted_switch() {
         use SessionActivity::*;
-        let changed = observe_delivery(8, &[Working]);
+        let changed = observe_delivery(8, &[Working], None);
         assert_eq!((changed.continued, changed.unconfirmed), (0, 1));
-        let direct = observe_delivery(7, &[Working, Idle, Working]);
+        let direct = observe_delivery(7, &[Working, Idle, Working], None);
         assert_eq!((direct.continued, direct.unconfirmed), (1, 0));
         for ended in [Idle, NeedsYou] {
-            let interrupted = observe_delivery(7, &[ended, Working]);
+            let interrupted = observe_delivery(7, &[ended, Working], None);
             assert_eq!((interrupted.continued, interrupted.unconfirmed), (0, 1));
         }
     }
@@ -830,6 +847,41 @@ mod tests {
 
     // spec[verify health.session.work]
     #[test]
+    fn approval_notice_closing_without_activity_cannot_confirm_a_switch_or_count_work() {
+        use vapor_store::local_health::Development;
+        let label = crate::autopilot::AWAITING_CLIENT;
+        let result = observe_delivery(
+            7,
+            &[SessionActivity::Working, SessionActivity::Working],
+            Some(label),
+        );
+        assert_eq!((result.continued, result.unconfirmed), (0, 1));
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let mut session = observed_session(&store);
+        let start = Instant::now();
+        for (seconds, activity, detail) in [
+            (0, SessionActivity::Working, Some(label.into())),
+            (5, SessionActivity::Idle, None),
+        ] {
+            session.observe(
+                &PoolEvent::SessionStatus {
+                    session_id: vapor_proto::SessionId("s".into()),
+                    activity,
+                    attention: None,
+                    detail,
+                },
+                start + Duration::from_secs(seconds),
+            );
+        }
+        drop(session);
+        let work = store.report(Scope::default()).unwrap().current.work;
+        assert_eq!((work.tool_ms, work.model_ms, work.unknown_ms), (0, 0, 0));
+    }
+
+    // spec[verify health.session.work]
+    #[test]
     fn a_reset_gap_is_not_work_even_if_the_next_frame_repeats_the_last_one() {
         use crate::autopilot::{Pace, Status, StatusTracker};
         use vapor_proto::{ProviderKind, SessionId};
@@ -879,6 +931,62 @@ mod tests {
             requested_at_secs: 1,
             decided_at_secs: None,
         }
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn clipped_request_keeps_its_display_reason_after_handoff() {
+        use crate::approvals::SessionFacts;
+        use crate::autopilot::{Pace, TermModes};
+        use vapor_proto::{AccountId, ProviderKind, SessionId};
+        use vapor_store::local_health::Development;
+
+        let rows = [
+            "  Would you like to run the following command?",
+            "",
+            "  $ cargo test -- private-input",
+            "  [… 21 lines] ⌃g view all",
+            "",
+            "› 1. Yes, proceed (y)",
+            "  2. No, and tell Codex what to do differently (esc)",
+            "",
+            "  Press enter to confirm or esc to cancel",
+        ]
+        .map(str::to_owned);
+        let menu = vapor_vt::read_approval_request_lines(vapor_vt::ProviderKind::Codex, &rows, 96)
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let health = Health(Some(Arc::new(Mutex::new(observed_session(&store)))));
+        let mut approver =
+            Approver::new(ApprovalMode::Auto, SessionId("s".into()), Pace::default());
+        let start = Instant::now();
+        for (elapsed, reading) in [(0, Some(&menu)), (1, None)] {
+            let step = approver.observe(
+                start + Duration::from_secs(elapsed),
+                elapsed + 1,
+                reading,
+                reading.is_none(),
+                Duration::from_secs(1),
+                None,
+                ProviderKind::Codex,
+                &AccountId("c".into()),
+                &SessionFacts::default(),
+                String::new,
+                &TermModes::default(),
+            );
+            assert!(step.judge.is_none() && step.keys.is_none());
+            for record in step.records {
+                health.approval_context(&record, &approver);
+                health.event(&PoolEvent::ApprovalUpdated(record));
+            }
+        }
+        drop(health);
+        let a = store.report(Scope::default()).unwrap().current.approvals;
+        assert_eq!((a.withdrawn, a.waiting, a.failed), (1, 0, 0));
+        assert_eq!(a.causes[&ReviewCause::Unreadable], 1);
+        assert_eq!(a.unreadable_by_reason[&UnreadableReason::HiddenLines], 1);
     }
 
     // spec[verify health.review.outcomes]
@@ -1005,7 +1113,7 @@ mod tests {
         );
         health.approval_context(&approval("b", Reviewing), &enabled);
         event("b", Reviewing, 7);
-        health.intervention("b", ReviewCause::Disabled, false);
+        health.intervention("b", ReviewCause::Disabled, false, None);
         event("b", Escalated, 9);
         event("b", Answered, 11);
 
@@ -1029,7 +1137,7 @@ mod tests {
         event("c", Approved, 57);
         health.review_started("d", ApprovalMode::Auto, at(60));
         event("d", Reviewing, 60);
-        health.intervention("d", ReviewCause::DeliveryFailed, true);
+        health.intervention("d", ReviewCause::DeliveryFailed, true, None);
         event("d", Escalated, 70);
         health.review_stage("d", AnswerWritten, at(80));
         event("d", Withdrawn, 84);

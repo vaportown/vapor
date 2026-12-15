@@ -5,6 +5,7 @@
 
 pub mod agy_login;
 pub mod antigravity;
+pub mod approval_hook;
 pub mod browser;
 pub mod claude;
 pub mod claude_auth;
@@ -20,7 +21,6 @@ pub mod host_identity;
 pub mod import;
 pub mod interrupted;
 pub mod judge;
-pub mod managed_codex;
 pub mod mission_receipts;
 pub mod mission_routing;
 pub mod native_codex_display;

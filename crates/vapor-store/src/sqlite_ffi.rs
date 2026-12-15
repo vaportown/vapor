@@ -439,7 +439,48 @@ impl SqliteConn {
 
     /// Derived stores can use WAL without syncing each regenerable change.
     pub fn open_file(path: &Path) -> Result<Self, String> {
+        Self::configure(Self::file_connection(path)?)
+    }
+    /// Seed a fresh test file from pre-migrated WAL or witness bytes, linking a
+    /// completed private sibling into place so racing openers preserve the winner.
+    #[cfg(any(test, feature = "test-template"))]
+    pub(crate) fn seed_bytes_to_file(path: &Path, bytes: &[u8]) -> Result<bool, String> {
+        use std::io::Write;
+        use vapor_os::private_file::{Create, open};
+
         sqlite_init();
+        Self::prepare_parent(path)?;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staged = path.with_file_name(format!(".vapor-{}-{nanos}-{seq}.db", std::process::id()));
+        let mut file = open(&staged, Create::New).map_err(|e| e.to_string())?;
+        let result = (|| {
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            drop(file);
+            match std::fs::hard_link(&staged, path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
+        })();
+        let _ = std::fs::remove_file(staged);
+        result
+    }
+    #[cfg(any(test, feature = "test-template"))]
+    pub(crate) fn open_existing_unsynced(path: &Path) -> Result<Self, String> {
+        sqlite_init();
+        let conn = Self::existing_file(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(text)?;
+        conn.execute_batch("PRAGMA synchronous=OFF; PRAGMA foreign_keys=ON;")
+            .map_err(text)?;
+        Ok(Self(conn))
+    }
+    fn prepare_parent(path: &Path) -> Result<(), String> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {
             let mut dirs = std::fs::DirBuilder::new();
@@ -451,6 +492,11 @@ impl SqliteConn {
             }
             dirs.create(parent).map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+    fn file_connection(path: &Path) -> Result<Connection, String> {
+        sqlite_init();
+        Self::prepare_parent(path)?;
         let file = Self::database_file(path)?;
         #[cfg(unix)]
         {
@@ -459,13 +505,14 @@ impl SqliteConn {
                 .map_err(|e| e.to_string())?;
         }
         drop(file);
-        Self::configure(
-            Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(text)?,
+        Self::existing_file(path)
+    }
+    fn existing_file(path: &Path) -> Result<Connection, String> {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
+        .map_err(text)
     }
     pub(crate) fn database_file(path: &Path) -> Result<std::fs::File, String> {
         let mut opts = std::fs::OpenOptions::new();
@@ -499,7 +546,7 @@ impl SqliteConn {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(text)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+            "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
         )
         .map_err(text)?;
         Ok(Self(conn))

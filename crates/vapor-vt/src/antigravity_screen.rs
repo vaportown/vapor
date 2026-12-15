@@ -16,6 +16,8 @@ use crate::rows::{
 
 /// Rows of the screen's tail a control is read from.
 const TAIL_ROWS: usize = 20;
+/// Rows of the screen's tail the composer can occupy when a long draft wraps on a narrow terminal.
+const COMPOSER_TAIL_ROWS: usize = 48;
 
 const ACCEPT: &str = "Yes, I trust this folder";
 const DECLINE: &str = "No, exit";
@@ -28,11 +30,11 @@ const EFFORTS: [&str; 8] = [
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 
-/// The last rows with text, trimmed, top to bottom, and where they start in the array: a
+/// The last `N` rows with text, trimmed, top to bottom, and where they start in the array: a
 /// screen with fewer rows leaves the front unused.
-fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
-    let mut rows = [""; TAIL_ROWS];
-    let mut at = TAIL_ROWS;
+fn tail_n<const N: usize>(lines: &[String]) -> ([&str; N], usize) {
+    let mut rows = [""; N];
+    let mut at = N;
     for line in lines.iter().rev() {
         let row = line.trim();
         if row.is_empty() {
@@ -45,6 +47,10 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
         }
     }
     (rows, at)
+}
+
+fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
+    tail_n::<TAIL_ROWS>(lines)
 }
 
 /// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
@@ -201,12 +207,10 @@ pub(crate) fn command_approval(lines: &[String]) -> bool {
 /// composer or in the active tray row immediately above the composer, paired with its
 /// `ctrl+k` shortcut). Never matches typed drafts inside the composer or prose in
 /// scrollback.
+// spec[impl approval-request.detected]
 pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
-    let (rows, from) = tail(lines);
-    let rows = &rows[from..];
-    if rows.is_empty() {
-        return None;
-    }
+    let (tail, from) = tail_n::<COMPOSER_TAIL_ROWS>(lines);
+    let rows = &tail[from..];
     let footer = *rows.last()?;
     let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
     let has_client_footer = strip_prefix_norm_words(footer, "? for shortcuts").is_some()
@@ -228,24 +232,16 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     {
         return Some(cue);
     }
-    // 2. Check the dedicated tray immediately above a verified composer box (`> ...`),
-    // only while Antigravity is actively running (`esc to cancel`) and only when the cue
-    // row itself pairs `ctrl+k` with an approval cue (never matching prose in scrollback).
-    if working
-        && let Some(top) = rows[..bottom_rule].iter().rposition(|row| rule(row))
-        && rows.get(top + 1).is_some_and(|row| row.starts_with('>'))
-    {
-        let tray_start = top.saturating_sub(2);
-        let tray = &rows[tray_start..top];
-        if let Some(cue) = tray
-            .iter()
-            .copied()
-            .find(|row| has_inline_ctrl_k_cue(row) && is_subagent_approval_text(row))
-        {
-            return Some(cue);
-        }
+    // The tray occupies two physical rows above the composer. Searching
+    // nonempty lines here can promote old output across a blank separator.
+    if !working {
+        return None;
     }
-    None
+    composer_rows(lines)?
+        .tray
+        .iter()
+        .map(|row| row.trim())
+        .find(|row| has_inline_ctrl_k_cue(row) && is_subagent_approval_text(row))
 }
 
 fn contains_ctrl_k(row: &str) -> bool {
@@ -277,19 +273,28 @@ fn is_subagent_approval_text(row: &str) -> bool {
 pub(crate) enum Composer {
     Empty,
     Draft,
-    Working,
+    WorkingEmpty,
+    WorkingDraft,
 }
 
 fn rule(row: &str) -> bool {
     row.chars().take(12).count() == 12 && row.chars().all(|c| c == '─')
 }
 
+pub(crate) struct ComposerRows<'a> {
+    pub state: Composer,
+    pub input: &'a [String],
+    pub width: usize,
+    tray: &'a [String],
+}
+
 /// The composer at the bottom of the screen. Requires both rules around the active input
 /// and, for an empty one, the client's footer. Messages rendered in the scrollback cannot
 /// be the last composer on the current screen.
-pub(crate) fn composer_rows(lines: &[String]) -> Option<(Composer, &[String], usize)> {
+pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
-    let rows = &lines[end.saturating_sub(TAIL_ROWS)..end];
+    let start = end.saturating_sub(COMPOSER_TAIL_ROWS);
+    let rows = &lines[start..end];
     let footer = rows.last()?.trim();
     let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
     let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
@@ -302,13 +307,16 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<(Composer, &[String], us
     }
     let top = body.iter().rposition(|row| rule(row.trim()))?;
     let input = &body[top + 1..];
-    let with_rows = |state| (state, input, end.trim_end().chars().count());
+    let top = start + top;
+    let with_rows = |state| ComposerRows {
+        state,
+        input,
+        width: end.trim_end().chars().count(),
+        tray: &lines[top.saturating_sub(2)..top],
+    };
     let line = input.first()?.trim().strip_prefix('>')?.trim();
-    if working {
-        return Some(with_rows(Composer::Working));
-    }
     // The client's own hint for an empty editor, which can wrap onto further rows.
-    let placeholder = shortcuts && {
+    let placeholder = (shortcuts || working) && {
         let words = std::iter::once(line)
             .chain(input.iter().skip(1).map(|row| row.trim()))
             .flat_map(str::split_whitespace);
@@ -320,7 +328,15 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<(Composer, &[String], us
         .iter()
         .any(|hint| eq_norm_words_iter(words.clone(), hint))
     };
-    if (input.len() == 1 && line.is_empty()) || placeholder {
+    let is_empty = (input.len() == 1 && line.is_empty()) || placeholder;
+    if working {
+        return Some(with_rows(if is_empty {
+            Composer::WorkingEmpty
+        } else {
+            Composer::WorkingDraft
+        }));
+    }
+    if is_empty {
         shown_footer.then(|| with_rows(Composer::Empty))
     } else {
         Some(with_rows(Composer::Draft))
@@ -328,7 +344,7 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<(Composer, &[String], us
 }
 
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
-    composer_rows(lines).map(|(state, _, _)| state)
+    composer_rows(lines).map(|rows| rows.state)
 }
 
 #[cfg(test)]
@@ -603,7 +619,11 @@ mod tests {
         );
         assert_eq!(
             read(&["⣷  Generating...", RULE, ">", RULE, WORKING]),
-            Some(Composer::Working)
+            Some(Composer::WorkingEmpty)
+        );
+        assert_eq!(
+            read(&["⣷  Generating...", RULE, "> /btw Vapor: hi", RULE, WORKING]),
+            Some(Composer::WorkingDraft)
         );
         for draft in [
             &[RULE, "> fix the build", RULE, FOOTER][..],

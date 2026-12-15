@@ -31,11 +31,7 @@ pub(super) fn icon_digest<'a>(
     } else {
         value.pointer("/facets/session-art/icon_sha256")
     };
-    icon?.as_str().filter(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    icon?.as_str().filter(|s| crate::scrub::is_icon_digest(s))
 }
 
 pub(super) fn verify_bytes(sha: &str, len: Option<usize>, bytes: &[u8]) -> Result<(), String> {

@@ -65,8 +65,10 @@ fn private_value(value: &Value) -> bool {
     }
 }
 
+pub(super) const MAX_VALUE_BYTES: usize = 64 * 1024;
+
 pub fn validate_value(value: &Value) -> Result<(), String> {
-    if value.to_string().len() > 64 * 1024
+    if value.to_string().len() > MAX_VALUE_BYTES
         || private_value(value)
         || scrub_secrets(&mut value.clone()) != 0
     {

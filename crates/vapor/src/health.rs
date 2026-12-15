@@ -12,7 +12,7 @@ use std::fmt::Write;
 use vapor_os::host_health::HostHealth;
 use vapor_store::local_health::{
     Comparison, Development, Distribution, Fraction, Metric, Report, ReviewCause, Scope, Signal,
-    WithdrawalEvent, WithdrawalStage,
+    UnreadableReason, WithdrawalEvent, WithdrawalStage,
 };
 
 const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
@@ -316,10 +316,12 @@ impl Snapshot {
                 older.build, older.observations
             );
         }
+        // spec[impl health.review.outcomes]
+        const NO_APPROVALS: &str = "No matching approval measurements. Vapor measures approvals in sessions you start after turning on measurements.";
         if current.observations == 0 {
             let _ = writeln!(
                 text,
-                "No matching observations for this build in the last seven days."
+                "No matching observations for this build in the last seven days.\n{NO_APPROVALS}"
             );
             return text;
         }
@@ -343,13 +345,39 @@ impl Snapshot {
                 "  {} failed, {} wrong {unit}, {} refused, {} unconfirmed",
                 changes.failed, changes.wrong_account, changes.refused, changes.unconfirmed
             );
+            // spec[impl health.lifecycle.stages]
+            if let Some(stages) = &changes.last_stage_on_failure {
+                let _ = writeln!(
+                    text,
+                    "  Failures by last measured stage  check {}, authentication {}, verification {}, unmeasured {}",
+                    stages.check, stages.authentication, stages.verification, stages.unmeasured
+                );
+            }
+            for (name, stage) in [
+                ("Verified sign-in change", &changes.verified_ms),
+                ("Failed or incorrect sign-in", &changes.failed_ms),
+                ("Initial sign-in check", &changes.check_ms),
+                ("Authentication", &changes.authentication_ms),
+                ("Sign-in verification", &changes.verification_ms),
+            ] {
+                if stage.count > 0 {
+                    let _ = writeln!(text, "  {name}  {}", latency(stage));
+                }
+            }
         }
         let _ = writeln!(text, "Autonomy  {}", percent(&approvals.autonomy));
-        let _ = writeln!(
-            text,
-            "Approvals  {} reached a person, {} answered, {} withdrawn",
-            approvals.reached_person, approvals.answered, approvals.withdrawn
-        );
+        if approvals.auto == 0 && approvals.review == 0 && approvals.off == 0 {
+            let _ = writeln!(text, "{NO_APPROVALS}");
+        } else {
+            let _ = writeln!(
+                text,
+                "Approvals  {} approved automatically, {} reached a person, {} answered, {} withdrawn",
+                approvals.approved,
+                approvals.reached_person,
+                approvals.answered,
+                approvals.withdrawn
+            );
+        }
         let _ = writeln!(
             text,
             "Intervention in Auto  {}",
@@ -388,6 +416,17 @@ impl Snapshot {
                 ReviewCause::PersonTookOver => "You took over",
             };
             let _ = writeln!(text, "  {reason}  {count}");
+            if *cause == ReviewCause::Unreadable {
+                for (limit, requests) in &approvals.unreadable_by_reason {
+                    let detail = match limit {
+                        UnreadableReason::WrapLimit => "Ambiguous line breaks",
+                        UnreadableReason::HiddenLines => "Hidden lines",
+                        UnreadableReason::Other => "Other reasons",
+                        UnreadableReason::Unmeasured => "No detail recorded",
+                    };
+                    let _ = writeln!(text, "    {detail}  {requests}");
+                }
+            }
         }
         for (stage, count) in &approvals.withdrawn_at {
             let when = match stage {
@@ -525,12 +564,35 @@ impl Snapshot {
                 );
             }
         }
-        let _ = writeln!(
-            text,
-            "System share of classified fuel  {}, {} microfuel unclassified",
-            percent(&current.fuel.system_share_of_classified),
-            current.fuel.unknown_microfuel
-        );
+        // spec[impl health.fuel.purpose]
+        let fuel = &current.fuel;
+        match fuel.ratios_unavailable {
+            Some(ref gap) => {
+                use vapor_store::local_health::FuelGap;
+                let reason = match gap {
+                    FuelGap::DifferentSessionIds => {
+                        "Mission work uses the run ID. Summaries use the conversation ID."
+                    }
+                    FuelGap::MissionWorkUntagged => {
+                        "Mission fuel has no breakdown by harness, model, or client version."
+                    }
+                };
+                let _ = writeln!(text, "System share unavailable. {reason}");
+                let _ = writeln!(
+                    text,
+                    "  Matching microfuel  Mission work {}, summaries {}, unclassified {}",
+                    fuel.user_microfuel, fuel.system_microfuel, fuel.unknown_microfuel
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    text,
+                    "System share of classified fuel  {}, {} microfuel unclassified",
+                    percent(&fuel.system_share_of_classified),
+                    fuel.unknown_microfuel
+                );
+            }
+        }
         text
     }
 }
@@ -584,6 +646,26 @@ mod tests {
         }
     }
 
+    // spec[verify health.fuel.purpose]
+    #[test]
+    fn show_filtered_fuel_without_claiming_a_share_of_mission_work() {
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 1;
+        current.fuel.system_microfuel = 100;
+        current.fuel.ratios_unavailable =
+            Some(vapor_store::local_health::FuelGap::MissionWorkUntagged);
+        let text = report.text();
+        assert!(text.contains("summaries 100"), "{text}");
+        assert!(text.contains("Mission fuel has no breakdown"));
+        assert!(!text.contains("100.0%"));
+        report.development.current.fuel.ratios_unavailable =
+            Some(vapor_store::local_health::FuelGap::DifferentSessionIds);
+        let text = report.text();
+        assert!(text.contains("run ID. Summaries use the conversation ID."));
+        assert!(!text.contains("100.0%"));
+    }
+
     #[test]
     fn unknown_screen_time_does_not_turn_into_inference() {
         let mut report = snapshot();
@@ -611,6 +693,17 @@ mod tests {
         changes.wrong_account = 3;
         changes.refused = 4;
         changes.unconfirmed = 2;
+        changes.last_stage_on_failure = Some(vapor_store::local_health::AccountFailureStages {
+            authentication: 1,
+            verification: 3,
+            ..Default::default()
+        });
+        changes.authentication_ms = Distribution {
+            count: 12,
+            p50: Some(8),
+            p95: Some(55),
+            ..Default::default()
+        };
         changes.failure = Fraction {
             numerator: 4,
             denominator: 10,
@@ -621,6 +714,11 @@ mod tests {
         assert!(text.contains("40.0% (4 of 10)"));
         assert!(text.contains("1 failed") && text.contains("3 wrong sign-ins"));
         assert!(text.contains("4 refused") && text.contains("2 unconfirmed"));
+        assert!(
+            text.contains("Authentication  8 ms median, 55 ms p95 (12 samples)"),
+            "{text}"
+        );
+        assert!(text.contains("check 0, authentication 1, verification 3, unmeasured 0"));
     }
 
     #[test]
@@ -638,6 +736,8 @@ mod tests {
         let text = report.text();
         assert!(text.contains("Sign-in failure rate  unavailable"));
         assert!(text.contains("0 refused, 1 unconfirmed"));
+        assert!(!text.contains("last measured stage"));
+        assert!(!text.contains("Sign-in verification"));
     }
 
     // spec[verify health.sample.evidence]
@@ -703,11 +803,33 @@ mod tests {
 
     // spec[verify health.review.outcomes]
     #[test]
+    fn unreadable_choices_show_the_reason_for_handoff() {
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 5;
+        let approvals = &mut current.approvals;
+        approvals.auto = 5;
+        approvals.answered = 5;
+        approvals.reached_person = 5;
+        approvals.causes.insert(ReviewCause::Unreadable, 5);
+        approvals.unreadable_by_reason.extend([
+            (UnreadableReason::WrapLimit, 2),
+            (UnreadableReason::HiddenLines, 1),
+            (UnreadableReason::Other, 1),
+            (UnreadableReason::Unmeasured, 1),
+        ]);
+        let text = report.text();
+        assert!(text.contains("  Unreadable choice  5\n    Ambiguous line breaks  2\n    Hidden lines  1\n    Other reasons  1\n    No detail recorded  1"));
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
     fn withdrawals_show_the_last_stage_even_without_a_measured_answer() {
         let mut current = vapor_store::local_health::Window {
             observations: 4,
             ..Default::default()
         };
+        current.approvals.auto = 4;
         current.approvals.withdrawn = 4;
         current.approvals.withdrawn_at.extend([
             (WithdrawalStage::AfterWrite, 2),
@@ -743,6 +865,30 @@ mod tests {
         };
         assert_eq!(latency(&d).matches("0 ms").count(), 2);
         assert!(latency(&d).ends_with("(1 sample)"));
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn empty_approval_history_explains_which_sessions_contribute() {
+        let mut report = snapshot();
+        for observations in [0, 1] {
+            report.development.current.observations = observations;
+            let text = report.text();
+            assert!(text.contains("No matching approval measurements."));
+            assert!(text.contains("sessions you start after turning on measurements"));
+            assert!(!text.contains("0 reached a person"));
+        }
+
+        let window = &mut report.development.current;
+        window.approvals.auto = 1;
+        window.approvals.approved = 1;
+        let text = report.text();
+        assert!(!text.contains("No matching approval measurements."));
+        assert!(text.contains("1 approved automatically"));
+        assert!(text.contains("0 reached a person"));
+        report.development.enabled = false;
+        report.development.current = Default::default();
+        assert!(!report.text().contains("No matching approval measurements."));
     }
 
     #[test]

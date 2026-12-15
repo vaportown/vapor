@@ -59,14 +59,11 @@ impl NativeCodexDisplay {
             observed,
         })
     }
-    /// Asks the profile's own Codex app-server who is signed in. Vapor-created and
-    /// Diocles-owned profiles keep their labels.
+    /// Asks the profile's own Codex app-server who is signed in. Vapor-created profiles
+    /// keep their labels.
     pub fn observe(row: &AccountRecord, home: &Path, bin: &str, now: u64) -> Option<Self> {
         let profile = Path::new(row.config_dir.as_deref()?);
-        if !Self::presentable(row)
-            || profile.starts_with(home.join(".config/vapor/profiles"))
-            || crate::managed_codex::owns_profile(home, profile)
-        {
+        if !Self::presentable(row) || profile.starts_with(home.join(".config/vapor/profiles")) {
             return None;
         }
         let stamp = ProfileStamp::read(profile)?;
@@ -107,50 +104,6 @@ impl NativeCodexDisplay {
         }
         row.label = format!("{} (local)", self.email);
         row.facets.insert("vapor-native-login".into(), serde_json::json!({"email":self.email,"plan":self.plan,"observed_at_secs":self.observed}));
-    }
-}
-
-/// A directory manager declares this label independently of provider authentication.
-pub struct ManagedCodexDisplay {
-    id: AccountId,
-    label: String,
-    observed: u64,
-}
-impl ManagedCodexDisplay {
-    pub fn placeholder(key: &str) -> Option<String> {
-        crate::managed_codex::valid_key(key).then(|| format!("Codex work {}", &key[..8]))
-    }
-    pub fn new(key: &str, label: String, observed: u64) -> Option<Self> {
-        Self::placeholder(key)?;
-        if label.trim().is_empty() || label.len() > 254 || label.chars().any(char::is_control) {
-            return None;
-        }
-        Some(Self {
-            id: AccountId(format!("{}{key}", crate::managed_codex::PREFIX)),
-            label,
-            observed,
-        })
-    }
-    pub fn present(&self, row: &mut AccountRecord, now: u64) {
-        if row.id != self.id
-            || row.provider != ProviderKind::Codex
-            || row.config_dir.is_some()
-            || row.host_id.is_some()
-            || row.pinned_host.is_some()
-            || now < self.observed
-            || now - self.observed >= 900
-        {
-            return;
-        }
-        let key = &self.id.0[crate::managed_codex::PREFIX.len()..];
-        if Self::placeholder(key).as_deref() != Some(row.label.as_str()) {
-            return;
-        }
-        row.label = self.label.clone();
-        row.facets.insert(
-            "vapor-managed-display".into(),
-            serde_json::json!({"label":self.label,"observed_at_secs":self.observed}),
-        );
     }
 }
 

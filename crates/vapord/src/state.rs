@@ -436,10 +436,6 @@ struct RuntimeNotes {
     limit_persist_pending: std::sync::atomic::AtomicBool,
     applying_reports: tokio::sync::Mutex<()>,
     native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
-    managed_codex_displays: RwLock<(
-        u64,
-        Vec<vapor_providers::native_codex_display::ManagedCodexDisplay>,
-    )>,
     native_login: RwLock<crate::agy_login::LoginCache>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
@@ -480,6 +476,8 @@ struct RuntimeNotes {
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
     approval_controls: crate::session_approval::Sessions,
+    /// Persistent warm mid-tier standby judge shared by native PreToolUse / PermissionRequest hooks.
+    hook_judge_standby: StdMutex<vapor_providers::judge::JudgeStandby>,
     /// The forge landings read and the supervisor's wake.
     landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
@@ -520,7 +518,6 @@ impl Default for RuntimeNotes {
             claude_logins: crate::claude_login::LoginNotes::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
             native_codex_displays: RwLock::default(),
-            managed_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
             conversation_resume_lock: Mutex::default(),
             file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
@@ -559,6 +556,7 @@ impl Default for RuntimeNotes {
             approval_order: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
             approval_controls: crate::session_approval::Sessions::default(),
+            hook_judge_standby: StdMutex::new(vapor_providers::judge::JudgeStandby::default()),
             landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
@@ -823,15 +821,19 @@ impl DaemonState {
             return Ok(db.clone());
         }
         let db = match &self.inner.tasks_path {
-            None => VaporStore::open_in_memory(&self.inner.host_id.0),
+            None => VaporStore::open_in_memory_with_search_log(&self.inner.host_id.0),
             Some(legacy) => {
                 let path = self
                     .database_path()
                     .ok_or_else(|| io::Error::other("missing database path"))?;
-                VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
-                    db.import_legacy_tasks_json_once(legacy)?;
-                    Ok(db)
-                })
+                if std::fs::symlink_metadata(legacy).is_ok() {
+                    VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
+                        db.import_legacy_tasks_json_once(legacy)?;
+                        Ok(db)
+                    })
+                } else {
+                    VaporStore::open_with_search_log(&path, &self.inner.host_id.0)
+                }
             }
         }
         .map_err(io::Error::other)?;
@@ -912,6 +914,18 @@ impl DaemonState {
                         ledger.sync_meter_readiness(&account_id, now);
                     }
                     ledger.restore_leases(snapshot.leases, now);
+                    let retired_ids: Vec<_> = ledger
+                        .accounts()
+                        .filter(|account| {
+                            vapor_providers::onboarding::is_retired_managed_codex(account)
+                        })
+                        .map(|account| account.id.clone())
+                        .collect();
+                    for id in retired_ids {
+                        if ledger.remove_account(&id, false).is_err() {
+                            ledger.set_account_readiness(&id, AccountReadiness::SignedOut);
+                        }
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -2771,7 +2785,7 @@ impl DaemonState {
                 serde_json::Value::Bool(true),
             );
         }
-        if req.provider.is_some() && mission.is_none() {
+        if provider_pinned && mission.is_none() {
             facets.insert(
                 "vapor.initial_provider".into(),
                 serde_json::Value::Bool(true),
@@ -4194,7 +4208,6 @@ impl DaemonState {
         let mut snapshot = self.snapshot_with_facets(snapshot).await;
         for account in &mut snapshot.accounts {
             account.facets.remove("vapor-native-login");
-            account.facets.remove("vapor-managed-display");
             self.claude_logins().present(account);
         }
         if let Some(idx) = crate::agy_login::native_index(&snapshot.accounts, self.host_id())
@@ -4210,12 +4223,8 @@ impl DaemonState {
             cached.present(&mut snapshot.accounts[idx]);
         }
         {
-            let managed = self.inner.runtime.managed_codex_displays.read().await;
             let displays = self.inner.runtime.native_codex_displays.read().await;
             for row in &mut snapshot.accounts {
-                for display in &managed.1 {
-                    display.present(row, snapshot.generated_at_secs);
-                }
                 for display in displays.iter() {
                     display.present(row, snapshot.generated_at_secs);
                 }
@@ -4328,8 +4337,8 @@ impl DaemonState {
     }
 
     /// Discovers local accounts, preserves existing enrollment metadata and owner holds,
-    /// and refreshes availability for provider-managed seats. Local display information is
-    /// confined to memory. Durable changes are persisted and broadcast before returning.
+    /// and updates native harness readiness. Local display information is confined to
+    /// memory. Durable changes are persisted and broadcast before returning.
     pub async fn import_local_accounts(&self) -> io::Result<ImportAccountsResponse> {
         let home = self.effective_home_dir();
         self.import_local_accounts_from_home(&home).await
@@ -4364,7 +4373,7 @@ impl DaemonState {
     pub(crate) async fn reconcile_local_accounts(
         &self,
         home_dir: &Path,
-        scope: vapor_providers::onboarding::Reconcile<'_>,
+        scope: vapor_providers::onboarding::Reconcile,
     ) -> io::Result<(ImportAccountsResponse, bool)> {
         let _import = self.inner.runtime.account_import_lock.lock().await;
         let home = home_dir.to_path_buf();
@@ -4377,11 +4386,11 @@ impl DaemonState {
             .map_err(io::Error::other)?;
         let applied = {
             let mut ledger = self.inner.ledger.write().await;
-            crate::qualification::apply_inventory(discovered, &mut ledger, self, scope)?
+            discovered.reconcile(&mut ledger, scope, Self::now_secs(), |row| {
+                crate::trail::local_enrollment(row, self.host_id())
+            })
         };
         *self.inner.runtime.native_codex_displays.write().await = applied.native_displays;
-        *self.inner.runtime.managed_codex_displays.write().await =
-            (Self::now_secs(), applied.managed_displays);
         if !applied.changed.is_empty() {
             self.persist().await?;
             self.mission_accounts_changed();
@@ -4599,37 +4608,6 @@ impl DaemonState {
         }
     }
 
-    async fn refresh_managed_display(&self, rows: &[AccountRecord], home: &Path, now: u64) {
-        use vapor_providers::{managed_codex, native_codex_display::ManagedCodexDisplay};
-        if !rows.iter().any(|r| {
-            r.provider == ProviderKind::Codex
-                && r.config_dir.is_none()
-                && r.id.0.starts_with(managed_codex::PREFIX)
-        }) {
-            return;
-        }
-        // An explicit sync owns both the ledger and the declarations. Coalesce polls
-        // and skip this read if a sync is about to supply the same current roster.
-        let Ok(_import) = self.inner.runtime.account_import_lock.try_lock() else {
-            return;
-        };
-        let stamp = self.inner.runtime.managed_codex_displays.read().await.0;
-        if stamp != 0 && stamp <= now && now - stamp < 600 {
-            return;
-        }
-        let home = home.to_owned();
-        let displays = crate::blocking::run(move || {
-            managed_codex::inventory(&home)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|s| ManagedCodexDisplay::new(&s.profile_key, s.label, now))
-                .collect()
-        })
-        .await
-        .unwrap_or_default();
-        *self.inner.runtime.managed_codex_displays.write().await = (now, displays);
-    }
-
     pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
         &self.inner.runtime.scoped
     }
@@ -4647,6 +4625,10 @@ impl DaemonState {
 
     pub(crate) fn approval_controls(&self) -> &crate::session_approval::Sessions {
         &self.inner.runtime.approval_controls
+    }
+
+    pub(crate) fn hook_judge_standby(&self) -> &StdMutex<vapor_providers::judge::JudgeStandby> {
+        &self.inner.runtime.hook_judge_standby
     }
 
     pub(crate) fn mission_checkpoint_reminders(&self) -> bool {
@@ -4881,12 +4863,7 @@ impl DaemonState {
                 trail.is_some(),
             ),
             self.refresh_native_login(&accounts, agy_bin, home_dir),
-            async {
-                // Sequential: both take the import lock without waiting.
-                self.refresh_managed_display(&accounts, home_dir, now).await;
-                self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now)
-                    .await;
-            }
+            self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now),
         );
         let mut native_codex = Vec::new();
         let mut bindings = BTreeMap::new();
@@ -4903,77 +4880,6 @@ impl DaemonState {
                     let Some(current) = ledger.get_account(&account.id) else {
                         continue;
                     };
-                    if account.provider == ProviderKind::Codex
-                        && account
-                            .id
-                            .0
-                            .starts_with(vapor_providers::managed_codex::PREFIX)
-                    {
-                        let fresh = account.usage.is_some();
-                        let previous_limit =
-                            vapor_core::lease::account_quota_deadline(current, now);
-                        let mut account = account;
-                        if vapor_providers::onboarding::managed_folder_limited(
-                            current,
-                            &account.readiness,
-                            now,
-                        ) {
-                            account.readiness = vapor_providers::onboarding::managed_readiness(
-                                false,
-                                "quota_limited",
-                            );
-                        }
-                        // A missing sample is not a reset. Retain only a full,
-                        // unexpired window until a new reading or its deadline.
-                        let keep_limit = vapor_core::ranking::account_limit(current, now);
-                        let readiness = vapor_core::lease::provider_readiness(current);
-                        if vapor_providers::onboarding::duplicate_readiness(&readiness)
-                            && vapor_providers::onboarding::managed_blocks_alias(&account.readiness)
-                        {
-                            // A native alias may have taken over while this folder was blocked.
-                            ledger.observe_account_readiness(&account.id, account.readiness);
-                            needs_seat_comparison = true;
-                        } else if *readiness != account.readiness
-                            && vapor_providers::onboarding::managed_readiness_owned(&readiness)
-                        {
-                            if account.readiness == AccountReadiness::Ready {
-                                // Check native and work aliases together before making a seat available.
-                                needs_seat_comparison = true;
-                            } else {
-                                // A policy can block a native login and a folder problem can
-                                // release one. Compare once on either transition.
-                                needs_seat_comparison |=
-                                    vapor_providers::onboarding::managed_blocks_alias(
-                                        &account.readiness,
-                                    ) || vapor_providers::onboarding::managed_folder_blocked_readiness(
-                                        &account.readiness,
-                                    );
-                                ledger.observe_account_readiness(&account.id, account.readiness);
-                            }
-                        }
-                        let mut stored_row = match account.usage {
-                            Some(usage) => ledger.update_account_usage(&account.id, usage),
-                            None if keep_limit => ledger.get_account(&account.id).cloned(),
-                            None => ledger.clear_account_usage(&account.id),
-                        };
-                        let synced = ledger.sync_meter_readiness(&account.id, now);
-                        let recheck = vapor_providers::onboarding::defer_early_recovery(
-                            &mut ledger,
-                            &account.id,
-                            previous_limit,
-                            now,
-                        );
-                        needs_seat_comparison |= recheck;
-                        if synced || recheck {
-                            stored_row = ledger.get_account(&account.id).cloned();
-                        }
-                        if let (Some(row), Some(version)) =
-                            (stored_row, ledger.account_revision(&account.id))
-                        {
-                            stored.push((row, identity, fresh, version));
-                        }
-                        continue;
-                    }
                     let before = accounts
                         .iter()
                         .find(|r| r.id == account.id)
@@ -5255,27 +5161,18 @@ impl DaemonState {
                 source: "pool".into(),
             });
         }
-        let owner_home = default_home_dir();
-        let profile = account
-            .config_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-            .unwrap_or_else(|| owner_home.join(".codex"));
-        if account
-            .id
-            .0
-            .starts_with(vapor_providers::managed_codex::PREFIX)
-            || vapor_providers::managed_codex::owns_profile(&owner_home, &profile)
-        {
+        if vapor_providers::onboarding::is_retired_managed_codex(&account) {
             return Ok(ClaimResetResponse {
                 account_id: account.id.clone(),
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
-                reason: Some("This account's reset is managed by Diocles".into()),
+                reason: Some(
+                    "Remove this retired harness with `vapor harness rm` and enroll a local Codex profile."
+                        .into(),
+                ),
                 reason_code: None,
                 claim_url: None,
-                source: "diocles".into(),
+                source: "pool".into(),
             });
         }
         let codex_bin = codex_bin.to_owned();
@@ -6385,91 +6282,6 @@ mod tests {
         assert_eq!(replacement.take_retry(&current), Some("created"));
     }
 
-    #[tokio::test]
-    async fn managed_directory_label_is_private_across_import_snapshot_probe_and_events() {
-        use axum::{
-            body::{Body, to_bytes},
-            http::Request,
-        };
-        use tower::ServiceExt;
-        use vapor_providers::onboarding::{LocalAccountInventory, ManagedCandidate};
-        let fixture = tempfile::tempdir().unwrap();
-        let home = fixture.path().to_path_buf();
-        let path = home.join("pool.json");
-        let state = DaemonState::new(Default::default(), Some(path.clone()), None)
-            .with_home_dir(home.clone());
-        let mut events = state.subscribe();
-        let label = "synthetic-owner@example.test";
-        let mut inventory = LocalAccountInventory::default();
-        inventory.add_managed(ManagedCandidate {
-            profile_key: "a".repeat(64),
-            label: label.into(),
-            ready: true,
-            reason: "ready".into(),
-            identity: None,
-        });
-        let applied = inventory.apply(&mut PoolLedger::new(), DaemonState::now_secs());
-        assert!(
-            !serde_json::to_string(&applied.response)
-                .unwrap()
-                .contains(label)
-        );
-        state
-            .upsert_account(applied.changed[0].clone())
-            .await
-            .unwrap();
-        *state.inner.runtime.managed_codex_displays.write().await =
-            (DaemonState::now_secs(), applied.managed_displays);
-        assert!(
-            !serde_json::to_string(&events.recv().await.unwrap())
-                .unwrap()
-                .contains(label)
-        );
-        assert!(!std::fs::read_to_string(&path).unwrap().contains(label));
-        for (router, local) in [
-            (crate::http::router(state.clone()), true),
-            (crate::http::relay_router(state.clone()), false),
-        ] {
-            for (verb, path) in [("GET", "/v1/snapshot"), ("POST", "/v1/probe")] {
-                let res = router
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .method(verb)
-                            .uri(path)
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(res.status(), 200);
-                let snap: PoolSnapshot =
-                    serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap())
-                        .unwrap();
-                assert_eq!(
-                    snap.accounts[0].label,
-                    if local { label } else { "Codex work aaaaaaaa" }
-                );
-                assert_eq!(
-                    snap.accounts[0]
-                        .facets
-                        .contains_key("vapor-managed-display"),
-                    local
-                );
-            }
-        }
-        let mut custom = applied.changed[0].clone();
-        custom.label = "Operator nickname".into();
-        state.upsert_account(custom).await.unwrap();
-        let direct = state.local_snapshot().await;
-        assert_eq!(direct.accounts[0].label, "Operator nickname");
-        assert!(
-            !direct.accounts[0]
-                .facets
-                .contains_key("vapor-managed-display")
-        );
-    }
-
     async fn metered_mission_account(state: &DaemonState, id: &str, now: u64) -> AccountRecord {
         let account: AccountRecord = serde_json::from_value(serde_json::json!({
             "id":id, "provider":"codex", "label":"Fixture", "readiness":"ready",
@@ -7330,5 +7142,111 @@ mod tests {
         assert_eq!(agy_restored.readiness, AccountReadiness::Ready);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_retires_legacy_managed_codex_rows_without_falling_back_to_default_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool_path = dir.path().join("pool.json");
+        let now = DaemonState::now_secs();
+        let unleased_ready = AccountId(format!("codex:managed:{}", "1".repeat(64)));
+        let unleased_limited = AccountId(format!("codex:managed:{}", "2".repeat(64)));
+        let leased_id = AccountId(format!("codex:managed:{}", "3".repeat(64)));
+        let native_id = AccountId("codex:default".into());
+        let native_dir = dir.path().join(".codex");
+        std::fs::create_dir_all(&native_dir).unwrap();
+
+        let make_codex = |id: &AccountId, config_dir: Option<String>, readiness| AccountRecord {
+            id: id.clone(),
+            label: id.0.clone(),
+            provider: ProviderKind::Codex,
+            host_id: None,
+            pinned_host: None,
+            config_dir,
+            readiness,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+            facets: Default::default(),
+        };
+
+        let mut seed = PoolLedger::new();
+        seed.upsert_account(make_codex(&unleased_ready, None, AccountReadiness::Ready));
+        seed.upsert_account(make_codex(
+            &unleased_limited,
+            None,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: "Managed profile: unavailable".into(),
+            },
+        ));
+        seed.upsert_account(make_codex(&leased_id, None, AccountReadiness::Ready));
+        seed.upsert_account(make_codex(
+            &native_id,
+            Some(native_dir.to_string_lossy().into_owned()),
+            AccountReadiness::Ready,
+        ));
+        let mut snap = seed.snapshot(now);
+        snap.leases.push(vapor_proto::Lease {
+            token: LeaseToken(1),
+            session_id: vapor_proto::SessionId("sess-old".into()),
+            host_id: vapor_proto::HostId("test-host".into()),
+            account_id: leased_id.clone(),
+            provider: ProviderKind::Codex,
+            tier: vapor_proto::ModelTier::Standard,
+            acquired_at_secs: now,
+            expires_at_secs: now + 3_600,
+        });
+        std::fs::write(&pool_path, serde_json::to_string(&snap).unwrap()).unwrap();
+
+        let state = DaemonState::load_for_host(
+            Default::default(),
+            Some(pool_path),
+            None,
+            vapor_proto::HostId("test-host".into()),
+        )
+        .unwrap()
+        .with_home_dir(dir.path().to_path_buf());
+
+        assert!(state.account(&unleased_ready).await.is_none());
+        assert!(state.account(&unleased_limited).await.is_none());
+        assert_eq!(
+            state.account(&leased_id).await.unwrap().readiness,
+            AccountReadiness::SignedOut
+        );
+        assert_eq!(
+            state.account(&native_id).await.unwrap().readiness,
+            AccountReadiness::Ready
+        );
+
+        // Also exercise the defense-in-depth guard directly on a live Ready retired row
+        // using its actual revision (without relying on load-time SignedOut retirement).
+        let live_retired_id = AccountId(format!("codex:managed:{}", "4".repeat(64)));
+        let live_retired = make_codex(&live_retired_id, None, AccountReadiness::Ready);
+        state.upsert_account(live_retired.clone()).await.unwrap();
+        let live_rev = state
+            .inner
+            .ledger
+            .read()
+            .await
+            .account_revision(&live_retired_id)
+            .unwrap();
+        let claim = state
+            .claim_codex_reset(
+                live_retired,
+                live_rev,
+                "/nonexistent/codex",
+                vapor_providers::codex_rpc::ClaimRequester::Person,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claim.status, ClaimResetStatus::Unavailable);
+        assert!(
+            claim
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("retired"))
+        );
     }
 }

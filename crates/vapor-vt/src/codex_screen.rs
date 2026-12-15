@@ -15,10 +15,10 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    contains_ci, display_width, eq_norm_str, eq_norm_words, hint_eq_clauses, is_blank,
-    is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char, split_once_hint_sep,
-    split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci, strip_prefix_norm,
-    strip_prefix_norm_words, strip_suffix_ci, strip_suffix_norm,
+    contains_ci, display_width, ends_with_ci, eq_norm_str, eq_norm_words, hint_eq_clauses,
+    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char,
+    split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci,
+    strip_prefix_norm, strip_prefix_norm_words, strip_suffix_ci, strip_suffix_norm,
 };
 
 const HEADING: &str = "Folder access";
@@ -303,6 +303,14 @@ fn empty_prompt(prompt: &str) -> bool {
         || eq_norm_words(text, "ask a follow-up question")
 }
 
+/// Whether the first row of a proposed reply would read as a choice or an
+/// empty editor. Refuse it before typing rather than pressing Enter on a menu.
+#[must_use]
+pub fn codex_reply_ambiguous(text: &str) -> bool {
+    let row = format!("› {text}");
+    menu_option(&row).is_some() || empty_prompt(&row)
+}
+
 /// The editor: the lowest row that opens with the prompt mark in the first column, a draft's
 /// further rows indented under it, then status rows and nothing else. A numbered or
 /// yes-or-no row under the mark is a menu's choice, and no editor.
@@ -356,13 +364,57 @@ fn shows_draft_pane(lines: &[String]) -> bool {
         })
 }
 
+/// The editor holds a draft while a turn may be in progress, with no dialog or limit notice open.
+fn shows_draft_pane_allowing_working(lines: &[String]) -> bool {
+    folder_question(lines).is_none()
+        && editor(lines).is_some_and(|editor| {
+            !editor.empty
+                && !dialog_above(lines, editor.row)
+                && !limit_notice_above(lines, editor.row)
+        })
+}
+
+/// The editor is empty while a turn is in progress, with no dialog or limit notice open.
+/// Checks `editor` and `working_above` first so idle frames short-circuit without allocating.
+fn empty_working_pane(lines: &[String]) -> bool {
+    editor(lines).is_some_and(|editor| {
+        editor.empty
+            && working_above(lines, editor.row)
+            && !dialog_above(lines, editor.row)
+            && !limit_notice_above(lines, editor.row)
+    }) && folder_question(lines).is_none()
+        && !pane_has_dialog(lines)
+}
+
 /// A draft in either pane protects the session from rotation. Only Main's
 /// focused editor can be the destination of a prompt we typed.
 pub(crate) fn draft_for_enter(lines: Vec<String>, width: usize) -> Option<(Vec<String>, usize)> {
+    draft_for_enter_inner(lines, width, false)
+}
+
+/// Like [`draft_for_enter`], but also reads a draft typed into Main's focused
+/// editor while a turn is in progress (for `/btw` side-chat or urgent delivery).
+pub(crate) fn draft_for_enter_while_working(
+    lines: Vec<String>,
+    width: usize,
+) -> Option<(Vec<String>, usize)> {
+    draft_for_enter_inner(lines, width, true)
+}
+
+fn draft_for_enter_inner(
+    lines: Vec<String>,
+    width: usize,
+    allow_working: bool,
+) -> Option<(Vec<String>, usize)> {
     let (main, width) = if let Some((left, right, column)) = split_side_panes(&lines) {
+        let right_blocked = if allow_working {
+            matches!(read_pane(&right), Reading::UsageLimit)
+        } else {
+            matches!(read_pane(&right), Reading::Working | Reading::UsageLimit)
+        };
         if !main_holds_focus(&left, &right)
             || !editor(&right).is_some_and(|editor| editor.empty)
-            || matches!(read_pane(&right), Reading::Working | Reading::UsageLimit)
+            || right_blocked
             || pane_has_dialog(&right)
         {
             return None;
@@ -371,7 +423,12 @@ pub(crate) fn draft_for_enter(lines: Vec<String>, width: usize) -> Option<(Vec<S
     } else {
         (lines, width)
     };
-    if !shows_draft_pane(&main) || pane_has_dialog(&main) {
+    let draft_ok = if allow_working {
+        shows_draft_pane_allowing_working(&main)
+    } else {
+        shows_draft_pane(&main)
+    };
+    if !draft_ok || pane_has_dialog(&main) {
         return None;
     }
     let input = editor(&main)?;
@@ -381,6 +438,18 @@ pub(crate) fn draft_for_enter(lines: Vec<String>, width: usize) -> Option<(Vec<S
         .skip(input.row)
         .collect();
     Some((body, width))
+}
+
+/// Whether Main's focused editor is empty while a turn is in progress and no dialog is open.
+pub(crate) fn has_empty_working_composer(lines: &[String]) -> bool {
+    if let Some((left, right, _)) = split_side_panes(lines) {
+        return main_holds_focus(&left, &right)
+            && editor(&right).is_some_and(|editor| editor.empty)
+            && !matches!(read_pane(&right), Reading::UsageLimit)
+            && !pane_has_dialog(&right)
+            && empty_working_pane(&left);
+    }
+    empty_working_pane(lines)
 }
 
 /// The editor holds a draft and no turn is in progress, across single-pane and side-pane layouts.
@@ -566,10 +635,45 @@ fn dialog_above(lines: &[String], editor: usize) -> bool {
     })
 }
 
+/// Read the entire Codex notice. The heading, explanation, and keys can
+/// each wrap. A quoted notice has history above or an editor below it.
+#[must_use]
+pub fn codex_model_change_lines(lines: &[String]) -> bool {
+    let rows = lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
+    if !rows
+        .clone()
+        .next_back()
+        .is_some_and(|last| ends_with_ci(last, "quit"))
+    {
+        return false;
+    }
+    // Allow the usual notice rows plus a heading and the key hints.
+    let rows = rows.take(NOTICE_ROWS + 3).collect::<Vec<_>>();
+    if !(3..=NOTICE_ROWS + 2).contains(&rows.len()) {
+        return false;
+    }
+    let text = rows.join(" ");
+    let Some((old, change)) = text.split_once(" is no longer available Codex now uses ") else {
+        return false;
+    };
+    let Some((new, rest)) = change.split_once(" in place of ") else {
+        return false;
+    };
+    !old.is_empty()
+        && !new.is_empty()
+        && rest
+            .strip_prefix(old)
+            .and_then(|s| s.strip_prefix(". Switch to "))
+            .and_then(|s| s.strip_prefix(new))
+            .and_then(|s| s.strip_prefix(" to continue. "))
+            .is_some_and(|keys| hint_eq_clauses(keys, &["enter/esc continue", "⌃c quit"]))
+}
+
 /// An approval can keep an unchanged editor visible underneath it. It can also
 /// sit in the other pane, where the combined lines no longer match the form.
 fn pane_has_dialog(lines: &[String]) -> bool {
-    folder_question(lines).is_some()
+    codex_model_change_lines(lines)
+        || folder_question(lines).is_some()
         || dialog_above(lines, editor(lines).map_or(lines.len(), |e| e.row))
         || crate::read_approval_request_lines(
             crate::ProviderKind::Codex,
@@ -906,6 +1010,59 @@ pub(crate) fn read(lines: &[String]) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_model_change_only_owns_the_keyboard_as_a_complete_dialog() {
+        let heading = "GPT-7 Mini is no longer available";
+        let body = "Codex now uses GPT-8 in place of GPT-7 Mini. Switch to GPT-8 to continue.";
+        let keys = "enter/esc continue · ⌃c quit";
+        let notice = format!("  {heading}\r\n\r\n  {body}\r\n  {keys}");
+        let dialog = |text: &str| {
+            let mut screen = crate::VtScreen::new(16, 100, 0);
+            screen.feed(text.as_bytes());
+            codex_dialog_visible(&screen)
+        };
+        assert!(dialog(&notice));
+        let narrow = "  GPT-7 Mini is no longer\r\n  available\r\n\r\n  Codex now uses GPT-8 in\r\n  place of GPT-7 Mini. Switch\r\n  to GPT-8 to continue.\r\n  enter/esc continue · ⌃c\r\n  quit";
+        let mut screen = crate::VtScreen::new(16, 30, 0);
+        screen.feed(narrow.as_bytes());
+        assert!(codex_dialog_visible(&screen));
+        assert!(!dialog(&narrow.replace("available", "")));
+        assert!(!dialog(&narrow.replace("quit", "")));
+        assert!(dialog(&notice.replace("Switch to", "\r\n  Switch to")));
+        for other in [
+            format!("{heading}\r\n{body}"),
+            format!("• The client says\r\n{notice}"),
+            format!("{notice}\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-8 high · ~"),
+            notice.replace("Switch to GPT-8", "Switch to GPT-9"),
+            notice.replace("GPT-7 Mini.", "GPT-8."),
+            notice.replace(keys, "enter to send"),
+        ] {
+            assert!(!dialog(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn codex_reply_avoids_choice_rows_and_the_clients_own_placeholders() {
+        for text in [
+            "Yes, keep  both résumé files.",
+            "No",
+            "deny",
+            "1. One",
+            "[2] Two",
+            "Ask Codex to do anything",
+        ] {
+            assert!(codex_reply_ambiguous(text), "{text}");
+        }
+        for text in [
+            "Keep  both résumé files.",
+            "Yesterday",
+            "Now",
+            "Please allow time.",
+        ] {
+            assert!(!codex_reply_ambiguous(text), "{text}");
+        }
+    }
 
     const BACK: &str = "  2. Back to Agent Command Center";
     const NOTE: [&str; 2] = [

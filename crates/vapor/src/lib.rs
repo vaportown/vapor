@@ -10,6 +10,7 @@ mod summary_panel;
 pub use command::run_from_env;
 
 pub mod approvals;
+pub mod approve_hook;
 pub mod autopilot;
 mod backup_cli;
 mod checkpoint_reminder;
@@ -56,7 +57,4 @@ mod workflow_cli;
 pub use client::{DaemonEndpoint, LocalPoolStore, VaporClient};
 pub use doctor::{DoctorReport, collect_doctor_report, format_doctor_report};
 pub use rex::{RexEnv, find_rex_binary, is_inside_rex, open_url_via_rex, rex_status_summary};
-pub use swap::{CredentialHandoffOptions, PtySessionRunner, RunnerConfig, SessionOutcome};
-
-#[cfg(unix)]
-pub mod managed_foreground;
+pub use swap::{PtySessionRunner, RunnerConfig, SessionOutcome};

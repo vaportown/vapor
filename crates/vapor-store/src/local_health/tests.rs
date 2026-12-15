@@ -405,6 +405,97 @@ fn percentiles_and_rates_use_only_matching_evidence_and_merge_counts() {
     assert_eq!(report.approvals.autonomy.percent, None);
 }
 
+// spec[verify health.fuel.purpose]
+// spec[verify health.development.revisions]
+#[test]
+fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let mission = Scope {
+        mission: Some("example"),
+        ..Scope::default()
+    };
+    // Settlement records the run. Digests record the provider conversation.
+    let run = Scope {
+        session: Some("mission-0123456789abcdef0123456789abcdef"),
+        ..mission
+    };
+    let digest = Scope {
+        session: Some("codex:0123456789abcdef01234567"),
+        harness: Some("helper"),
+        model: Some("summary"),
+        ..mission
+    };
+    for build in ["old", "new"] {
+        for (scope, purpose, microfuel) in
+            [(run, Purpose::User, 9900), (digest, Purpose::System, 100)]
+        {
+            writer
+                .append(scope, &Sample::Fuel { purpose, microfuel }, None, build, 10)
+                .unwrap();
+        }
+    }
+    for scope in [Scope::default(), mission] {
+        let report = host.read(scope, "new", 11).unwrap();
+        for window in [report.previous.unwrap(), report.current] {
+            let fuel = window.fuel;
+            assert_eq!(fuel.system_share_of_classified.percent, Some(1.0));
+            assert_eq!(fuel.coverage.percent, Some(100.0));
+            assert!(
+                serde_json::to_value(fuel)
+                    .unwrap()
+                    .get("ratios_unavailable")
+                    .is_none()
+            );
+        }
+    }
+    let all = Scope::default();
+    let run_only = Scope {
+        session: run.session,
+        ..all
+    };
+    let conversation = Scope {
+        session: digest.session,
+        ..all
+    };
+    let harness = Scope {
+        harness: digest.harness,
+        ..all
+    };
+    let model = Scope {
+        model: digest.model,
+        ..all
+    };
+    for (scope, amounts) in [
+        (run_only, (9900, 0)),
+        (conversation, (0, 100)),
+        (harness, (0, 100)),
+        (model, (0, 100)),
+        (digest, (0, 100)),
+    ] {
+        let report = host.read(scope, "new", 11).unwrap();
+        for window in [report.previous.unwrap(), report.current] {
+            let fuel = window.fuel;
+            assert_eq!((fuel.user_microfuel, fuel.system_microfuel), amounts);
+            for share in [&fuel.system_share_of_classified, &fuel.coverage] {
+                assert_eq!(share.percent, None, "filtered amounts {amounts:?}");
+                // Mac also derives the percentage from the two integers.
+                assert_eq!((share.numerator, share.denominator), (0, 0));
+            }
+            assert_eq!(
+                serde_json::to_value(fuel).unwrap()["ratios_unavailable"],
+                if scope.session.is_some() {
+                    "different_session_ids"
+                } else {
+                    "mission_work_untagged"
+                }
+            );
+        }
+    }
+}
+
 // spec[verify health.sample.evidence]
 #[test]
 fn concurrent_starts_share_one_opt_in_without_losing_a_permit_on_last_close() {
@@ -724,6 +815,58 @@ fn account_verification_and_provider_latency_use_separate_outcomes_and_endpoints
         Some(75.0)
     );
     assert_eq!(window.output.tokens_per_second.count, 0);
+}
+
+// spec[verify health.lifecycle.stages]
+// spec[verify health.development.revisions]
+#[test]
+fn each_failed_sign_in_has_one_last_measured_stage_in_its_own_build() {
+    use AccountOutcome::*;
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let writer = health.writer().unwrap().unwrap();
+    let target = Scope {
+        harness: Some("target"),
+        ..Scope::default()
+    };
+    for (build, outcome, check_ms, authentication_ms, verification_ms) in [
+        ("old", Verified, Some(1), Some(2), Some(3)),
+        ("new", Failed, Some(0), None, None),
+        ("new", Failed, Some(1), Some(0), None),
+        ("new", WrongAccount, Some(1), Some(2), Some(0)),
+        ("new", Failed, Some(1), Some(2), Some(3)),
+        ("new", Failed, None, None, None),
+        ("new", Verified, Some(1), Some(2), Some(3)),
+        ("new", Refused, Some(1), None, None),
+        ("new", Unconfirmed, Some(1), Some(2), Some(3)),
+    ] {
+        let sample = Sample::AccountChange {
+            outcome,
+            elapsed_ms: 6,
+            check_ms,
+            authentication_ms,
+            verification_ms,
+        };
+        writer.append(target, &sample, None, build, 10).unwrap();
+    }
+    let report = health.read(target, "new", 11).unwrap();
+    let changes = &report.current.account_changes;
+    assert_eq!(
+        (changes.failure.numerator, changes.failure.denominator),
+        (5, 6)
+    );
+    let data = serde_json::to_value(report).unwrap();
+    assert_eq!(
+        data["current"]["account_changes"]["last_stage_on_failure"],
+        serde_json::json!({"check":1,"authentication":1,"verification":2,"unmeasured":1}),
+    );
+    assert_eq!(data["previous"]["account_changes"]["verified"], 1);
+    assert!(
+        data["previous"]["account_changes"]
+            .get("last_stage_on_failure")
+            .is_none()
+    );
 }
 
 #[test]
@@ -1357,6 +1500,140 @@ fn a_withdrawal_records_the_last_observed_stage_once_without_inventing_a_decisio
             "after_verdict": 2, "after_write": 1, "after_handoff": 1,
         })
     );
+}
+
+// spec[verify health.review.outcomes]
+#[test]
+fn unreadable_requests_without_a_display_reason_are_unmeasured() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let sample = Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome: ReviewOutcome::Escalated,
+        reached_person: true,
+        cause: Some(ReviewCause::Unreadable),
+        review_ms: Some(1),
+        person_ms: None,
+        timing: None,
+    };
+    let writer = host.writer().unwrap().unwrap();
+    writer
+        .append(context(), &sample, Some("prior"), "v", 1)
+        .unwrap();
+    let report = host.read(context(), "v", 10).unwrap().current.approvals;
+    let json = serde_json::to_value(report).unwrap();
+    assert_eq!(json["causes"]["unreadable"], 1);
+    assert_eq!(
+        json["unreadable_by_reason"],
+        serde_json::json!({"unmeasured": 1})
+    );
+}
+
+// spec[verify health.sample.evidence]
+// spec[verify health.development.local]
+// spec[verify health.review.outcomes]
+#[test]
+fn unreadable_requests_keep_one_reason_across_upgrade_and_withdrawal() {
+    use UnreadableReason::{HiddenLines, Other, Unmeasured, WrapLimit};
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let sample = |cause, outcome, unreadable_reason| Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome,
+        reached_person: true,
+        cause: Some(cause),
+        review_ms: Some(0),
+        person_ms: None,
+        timing: Some(ReviewTiming {
+            unreadable_reason,
+            ..ReviewTiming::default()
+        }),
+    };
+    let writer = host.writer().unwrap().unwrap();
+    let prior = sample(ReviewCause::Unreadable, ReviewOutcome::Escalated, None);
+    writer
+        .append(context(), &prior, Some("prior"), "v", 1)
+        .unwrap();
+    writer
+        .db
+        .exec_batch("ALTER TABLE samples DROP COLUMN review_display;")
+        .unwrap();
+    drop(writer);
+
+    let writer = host.writer().unwrap().unwrap();
+    let append = |id, cause, outcome, reason| {
+        writer
+            .append(
+                context(),
+                &sample(cause, outcome, Some(reason)),
+                Some(id),
+                "v",
+                2,
+            )
+            .unwrap()
+    };
+    for (key, reason) in [("a", WrapLimit), ("b", HiddenLines), ("c", Other)] {
+        assert!(append(
+            key,
+            ReviewCause::Unreadable,
+            ReviewOutcome::Escalated,
+            reason
+        ));
+    }
+    let rows = writer
+        .db
+        .query("SELECT data, review_timing FROM samples ORDER BY seq", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in &rows[1..] {
+        for column in 0..2 {
+            assert_eq!(rows[0].get_string(column), row.get_string(column));
+        }
+        assert!(row.json::<Sample>(0).is_ok());
+        assert_eq!(row.json::<ReviewTiming>(1).unwrap().unreadable_reason, None);
+    }
+    assert!(append(
+        "a",
+        ReviewCause::Unreadable,
+        ReviewOutcome::Withdrawn,
+        WrapLimit
+    ));
+    assert!(!append(
+        "a",
+        ReviewCause::Unreadable,
+        ReviewOutcome::Escalated,
+        HiddenLines
+    ));
+    assert!(append(
+        "b",
+        ReviewCause::Unreadable,
+        ReviewOutcome::Answered,
+        HiddenLines
+    ));
+    assert!(append(
+        "d",
+        ReviewCause::JudgeAsked,
+        ReviewOutcome::Answered,
+        HiddenLines
+    ));
+    let report = || host.read(context(), "v", 10).unwrap().current.approvals;
+    let a = report();
+    assert_eq!(a.causes[&ReviewCause::Unreadable], 4);
+    assert_eq!(a.unreadable_by_reason.values().sum::<u64>(), 4);
+    for reason in [WrapLimit, HiddenLines, Other, Unmeasured] {
+        assert_eq!(a.unreadable_by_reason[&reason], 1);
+    }
+    assert_eq!((a.withdrawn, a.answered, a.waiting), (1, 2, 2));
+    assert_eq!(a.failed, 0);
+    writer
+        .db
+        .exec_batch(r#"UPDATE samples SET review_display='"future"'"#)
+        .unwrap();
+    assert_eq!(report().unreadable_by_reason[&Unmeasured], 4);
+    host.configure(false).unwrap();
+    assert!(report().unreadable_by_reason.is_empty());
 }
 
 // spec[verify health.sample.evidence]

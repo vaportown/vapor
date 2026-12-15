@@ -13,9 +13,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On 56ec6ece, Cumulus 0.16.0 found field.evidence on guide line 118 and the accepted trail rule at behaviour/trail.md line 9. Both trusted checks accepted bafa013e. Substituting 96dcc8ce passed a local checksum and failed both trusted checks. Both agent guides and the justfile pin vlint 0.9.4. Its map listed 21 journeys. The search replay showed the split view, compact detail, empty result, and recovery.",
-    "fingerprint": "148fd8f23d0cfb317f785b7a2f094d8b47cc059d4c1ed7e822a005ee7168a349"
+    "date": "2026-12-15",
+    "evidence": "On 5be2617, Cumulus 0.16.0 located field.evidence at docs/field-memory.md line 118 and the accepted trail rule at behaviour/trail.md line 9. A local checksum passed with a mismatched spec revision. Both trusted checks rejected 96dcc8ce and accepted bafa013e. The agent instructions and justfile select vlint 0.9.4. Its 21 journeys include find-session. The 110-column capture placed Needs you above Working. At 54 columns the search showed the selected session, no matches, and recovery.",
+    "fingerprint": "bad75ea36d84d3974cdfd75164237af7d7a328a3e2bf32fa864da2cce959441c"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -31,15 +31,21 @@
   },
   "dispatch.provider": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims. Replayed the daemon hook with and without a pinned client. Matched the rules table, project, working directory prefix, and prompt keyword parser to the examples. Edits to those shared matchers reopen both routing claims. A change to the bucket header affects only placement.",
-    "fingerprint": "881b52b2e023f8d834ab44b3aec451433df84ef1fcef445d937cae07a5ac342e"
+    "date": "2026-12-15",
+    "evidence": "On fae22944 with the dispatch fix, the guide fixture and daemon tests confirm the configured default, matching and unmatched rules, and the routing hook with and without --provider. The flag wins while the hook places the pane. Paired dispatch refused a conflicting model before opening Rex. With only a simulated Antigravity harness, the 0.7.34 CLI refused a Codex rule and default, and started Antigravity on Auto. PTY tests confirmed the initial choice and rotation after a limit.",
+    "fingerprint": "eb549ce8b8b3355c90a19f53349d1573027e95523efe1445b21b5a5214eeef34"
   },
   "event.content": {
     "assessment": "supported",
     "date": "2026-12-14",
     "evidence": "At 3dfbaa23 the mapping tests searched the data, references, and subjects for marked session text. None reached the built-in events. The daemon test for an emit action returned the supplied kind field on user.session-finished. The command result test kept output separate from the event.",
     "fingerprint": "27ac93fecfb1a1c091b8d2a3784403d763ccbe6ab7fdd49aaa54caa76904469b"
+  },
+  "event.forum": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, state.rs, forum_events.rs, and the Mission supervisor. The daemon connects the store switch before processing changes. A synced answer records the transition after applying the change. The replay produced zero events with the switch off and one with it on, without author or message text. Two restarts kept the count. Enabling the switch recovered the missing event for an active Mission waiting for fuel and none for a paused Mission. Both spec statements are proposals.",
+    "fingerprint": "4ace5bef963b5843fa4f037ee3de0ec3434973600f1b04cfca06dc773ad01cfe"
   },
   "event.log": {
     "assessment": "supported",
@@ -97,9 +103,9 @@
   },
   "field.replay": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Cumulus 0.16.0 matched the README lookup to docs/field-memory.md line 118. The shell replay compared both sides of a heading edit, reported a split passage without a selector, and withheld citations for a changed watch or evidence. The Rust example reused text keys across moves, kept distinct citations, rejected conflicting duplicates, and found stale text for repair. Missing and expired reviews, failed refreshes, and a review restored between reads could not authorize an earlier export.",
-    "fingerprint": "8fdd921a201949fa2d3ea97b1890029905e94fec3ccefa9bd0eecd55b13a6b3f"
+    "date": "2026-12-15",
+    "evidence": "On Vapor 5be2617 with Cumulus 0.16.0, the README lookup found the eight-observation limit in docs/field-memory.md at line 118. The shell replay detected moved text, a changed heading, and stale evidence. In 15 routing tests, edits to the guide, example, manifests, or lockfile selected the package build. Unrelated edits reused workspace libraries. Both builds printed identical results for search, changed evidence, and access decisions. Both stopped on interrupted, malformed, empty, or stale exports and a refused review, then passed again on valid input.",
+    "fingerprint": "4da9ab71a39b9bac7f27be3bee94a1f2fe8118f6471f998db1740d8edd46047e"
   },
   "field.search": {
     "assessment": "supported",
@@ -113,17 +119,35 @@
     "evidence": "Against the store at 3dfbaa23, the in-memory replay decoded both published requests, saved the observation and claim, and read back each accepted evidence split. Exact retries returned their receipts. Changing a write under its original ID conflicted. A stale correction named the current revision, and correction and withdrawal produced revisions 2 and 3.",
     "fingerprint": "02d1f65d90efc1817ff75130b359e06bbb6a109df5364add25da09fe4c8bd5a3"
   },
+  "forum.claim": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Ran both examples with a generated work item ID on the temporary host during a Mission pass. After renewal, replay returned the original receipt at fence 1 and a fresh lookup returned fence 2. The placeholder, another host or project, a stale fence, a changed request, and a personal write on a separate daemon address failed. Dropping the holder in the response reopened review.",
+    "fingerprint": "a4c83ac0248444352d103e7845de92b1ef10e5b25e1e7fc4dcc6bf6857f92782"
+  },
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "At 09db94e the vlint 0.9.1 read-forum replay passed 65 terminal tests, including the shared project selection. Compared 3, Enter, bracket paging, Esc, and Tab with the actions and screens. MainWindowView.swift and IOSForumPage.swift both call answerForumQuestion at the Mac and iOS release source 7b31ad6.",
     "fingerprint": "aab6e5653216bb1895b8cb9b625f4fde030b0c04291d6d0be505aa7d09415d39"
   },
+  "forum.overlap": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. A synthetic Mission claimed a directory and a child. The overlap included the directory and omitted a sibling with a similar prefix. With 35 conflicts the receipt returned 32 IDs and the overflow flag. The store tests covered the project boundary and expiry. Omitting the advisory paths or the returned IDs reopened review.",
+    "fingerprint": "7cf2827d9010736574af5280f4f6569aee8f1f77f603e06c1464ecf1d9565278"
+  },
+  "forum.renew": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry. Changing the applied duration, stored deadline, or returned holder reopened review.",
+    "fingerprint": "28ffcf43acf44f797d663462071333e2e6b458474611244c3fa95e64e5d76b79"
+  },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "With the verified 0.6.7 reader from Vapor 0.7.29, the importer refused a different version, mismatched digest, and denied caller. A plan left the mock host empty, source counts made no host call, and interrupting the second batch left 64 prompts. Retry added one, then zero. Refresh retried the same 65 IDs after a same-length rewrite and updated one prompt without changing the ledger. A new ID waited for sync. Escaping took one page over 5 MiB and yielded requests of 32, 32, and one. No assistant replies reached the host. Earlier checks of the same importer and bundled reader also cover the host limits and help text. Wrong versions, checksums, and session clients failed. Apple Python 3.9.6 diagnosed the missing read-only WAL support on a fresh ledger, and Homebrew Python 3.15.2 read it. With Connections on, a 65,536-byte prompt and a string with 42,000 quotes each returned 503 in plan and apply. Neither request opened the protected store or created an index. Both plans passed with the switch off. The CLI decoded all 15,960 helper bytes exactly and rejected truncated, invalid UTF-8, overlong, and short test resources. Changing the build input or asset name broke the review, and changing compression level left it current. Compared the revised consent passage with the preview and apply flags. The import and encoding paths match the tested reader and host.",
-    "fingerprint": "c5a989d7c15e7d354022377912ee033a3e838904384c02c35156c18de68ce0c6"
+    "evidence": "Removed legacy ~/.local/state/diocles directory scan from scripts/backfill-prompt-history.py while preserving native Codex, Claude, and Antigravity discovery, Trail checksum verification, default dry-run vs --apply, 64-exchange/5 MiB paging, and refresh-changed-sources retry. python3 scripts/test-prompt-history-limits.py passed.",
+    "fingerprint": "de8d7b08cbf9f3c8f60b8c249328cc96aa189c42e6917de0a6324616b370b984"
   },
   "install.directory": {
     "assessment": "supported",
@@ -197,11 +221,41 @@
     "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
     "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
   },
+  "mission.admission": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Six runs of examples/mission-receipt.py agreed. Admission and replay returned queued. The receipt reported done and fx=1:2.0 ok across restart. Changing the arguments returned HTTP 409 and left the receipt intact. The daemon and store tests confirmed issuer isolation. A delayed read retried. A failed write ran once. Changing the command version, issuer mapping, or example input reopened review.",
+    "fingerprint": "44c61937a669e2da029ba18db5d3f413a0422c806c6a7601a980bd641ec9584f"
+  },
+  "mission.answers": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, notification_cli.rs, mission_checkpoint.rs, missions.rs, schema_inputs.rs, and the lifecycle replay. The guide command and two retries through ask and ask-question returned the same ID. Adding --no-wait to --forum failed. An unrelated project could neither read nor answer the question. The next pass received the answer once after resume with the switch off and on. A grant after recovery delivered it once. Store tests cover stale answers, cursor replay, and concurrent answers.",
+    "fingerprint": "918b59c8400e51dc5ffe922050b27d827854b30773778bb29243955d91a25d0d"
+  },
   "mission.checkpoint": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On 56ec6ece, the daemon requires the value 1 and the wrapper checks approval and continuation. The guide matched 0.7.33. Tests covered the ten-second deadline, stale responses, changed drafts, revoked approval, and unconfirmed and submitted receipts. Ten synthetic pass scenarios covered retries and cancellation. A nine-frame replay kept the retry out of pending reminder frames and caught both guard mutations.",
-    "fingerprint": "dc800ea5f217c9aa18903d80147078c1ff95967bad5f548ec50ae5c5d65aceb5"
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. The guide and daemon require VAPOR_MISSION_CHECKPOINT_REMINDERS=1. Tests for the wrapper, host, and receipts covered the ten-second limit, a changed draft, a withdrawn approval, and a second attempt on the same pass. A claim showed delivery_unconfirmed until submission. In swap.rs a pending reminder blocks continuation. On two priced passes the history distinguished the agent checkpoint from the host’s exit record.",
+    "fingerprint": "01e0ba832a2b0926cfc5ac6628d72bf356990a751bbaf21030321f15e8e2f3e1"
+  },
+  "mission.commands": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, command.rs, mission.rs, http.rs, and the disposable host replay. The CLI passed create and list through to the host. Listing returned the saved Mission. A zero interval and a mismatched directory both failed. The local host exposed the pass routes.",
+    "fingerprint": "ce63f7bbdae666cb01c2c955f9628346a5b962cbd85b7280a9639352b323bd58"
+  },
+  "mission.controls": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. The guide pipeline changed the instructions and kept the project, budget, and wake. A malformed brief, another project, and a wrong flag failed. Pausing before launch returned 30 fuel and restored the balance to 90. A pass paused after launch saved its checkpoint. Ending refunded the next reservation and blocked resume, pause, and wake. Renaming the instructions field reopened the example.",
+    "fingerprint": "5e6f83e55c5c7cc256664bc5823f68323b94158b8a30053b2b0297f2094b5b55"
+  },
+  "mission.draft": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294 and Vapor for Mac v0.14.42 (974ea71). The 27 MissionRecoveryTests passed on matching Swift sources, including blank and copied briefs, attachment refusal, project selection, and lost replies. The submitted prompt has a separate brief action. Terminal tests exercise Ctrl+N, cancellation, and retry. In a disposable host a manual save started no pass and --from-session kept the source project and directory across checkouts.",
+    "fingerprint": "77e69fcfd321210bf4966c29a994f2ff95bc1d783f694b68268ad9f9b2ab9674"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -211,21 +265,87 @@
   },
   "mission.families": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 6f1b63e, the eight vapor-core mission_routing tests and 16 vapor-providers routing tests passed. All three guide rows match the complete default orders, including Carbon after Fable for complex work. The simulated CLIs returned Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 outranked 12.9. Returning the sorted routes in reverse reopened both routing reviews.",
-    "fingerprint": "97936b85e81e721a8920bec3ad9f2a42f52c5e158fa6ac8d8efd22e07160015b"
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. All three guide rows match the default orders. The simulated catalogs put Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 beat 12.9. Changing the goal’s work class, dropping minor releases, or ignoring the family limit reopened this review. Reversing the returned routes also reopened effort.",
+    "fingerprint": "d61b71d4d7b5e67745f63dba0931c892361840b39c95843857fc412fd7176ff7"
+  },
+  "mission.fuel": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294 and the v0.7.3 to v0.7.4 host projection change. The example starts at 90 and reserves 30. From a balance of 30 a cost of 42 leaves -12. At 60 per day the next 30 becomes available after 60480 seconds. With zero refill the local CLI showed waiting for fuel in list and show. Retrying the grant funded one pass. Store tests cover late receipts, caps, and grants.",
+    "fingerprint": "dae104ecb9de57f70990359af2c3632966c2c6e540c4a06eafe471f83c110e36"
+  },
+  "mission.history": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Compared show with show --json on a waiting, paused, and reserved Mission. Each JSON reply included brief.wake. The paused and reserved summaries showed status instead. The host returned the latest pass first. Passing its ID after --after returned the older entry. The store orders equal start times by descending row ID. The client checks the host and Mission ID. Renaming brief or wake and reversing the returned passes reopened the guide.",
+    "fingerprint": "f2ee9b3f1761117ec6661cdfadaf47d613076a71eda5bc32e0a921dccde9fd54"
+  },
+  "mission.private": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor 8dd596c. Both private approval tests passed. The rule removes the reason and leaves the decision to the person. Across 720 redraw cases on the same approval code, the private rule took precedence in every mode. The guide command accepted text and rejected a single choice. Its wake survived a paused restart. All six mailbox tests passed. Replaying 48e84c2 left six passages alone. Removing the decision, retaining the reason, and reversing the escalation test each reopened review.",
+    "fingerprint": "4fef4ca051fa0c1639678a0007ecf50370bf5cb75dd9aa0da90e5a173d4e35be"
+  },
+  "mission.refresh": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. With a temporary managed CLI and a counted updater, a successful stamp suppressed a second call at 21,540 seconds and allowed it at 21,600. A retry marker blocked the call at 15 seconds and allowed it at 60. A held lock prevented another update. The external path ran no updater. The code records the start before invoking the CLI. Saving zero reopened the review. Changing only the work class left it closed.",
+    "fingerprint": "3a04305064e9ecde188679de8f8f70b5ed76755556f933e576580105f89492b0"
   },
   "mission.replay": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The pinned vlint 0.9.0 walk ran scripts/test-mission-lifecycle.py target/debug with an isolated daemon, synthetic provider, and staged Trail. It verified restart, pause, a Forum answer, measured settlement, and recovery after an overrun.",
-    "fingerprint": "7a869e9c01f8929cc7828dfd6d47bc2cccb6e36cf5399ac29c123711d7c2f6f8"
+    "date": "2026-12-14",
+    "evidence": "Removed only onboard-codex-work from vlint.journeys.json and AGENTS.md; mission-lifecycle command and prerequisites are unchanged. Built target/debug vapor and vapord, staged Trail, and ran python3 scripts/test-mission-lifecycle.py target/debug (passed).",
+    "fingerprint": "815db59ecd23c11ce6cfca26955e6a6be170cf62c51a852fe15dc4ddef5a3ece"
+  },
+  "mission.result": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Ran the same synthetic session with and without an agent checkpoint. Both passes showed measured. Only the early exit produced the host’s message and a manual wake. Pausing and editing the brief during each pass preserved the owner’s event in both runs. Renaming result or dropping the measured fuel at settlement reopened review.",
+    "fingerprint": "e9cf264d22c1a5a36ffd53e28eb1b0b3249393c8cb3d33405d27953fb264d049"
+  },
+  "mission.retry": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Replayed the pause after resuming and restarting the temporary host. It returned the first paused reply and left the Mission active. A different body under that ID, a stale revision with another ID, an extra field, and a different host all failed.",
+    "fingerprint": "64853b0f5a9c8abe412020845eb63c03f9e8af7e769a8d53a3fdd98309183a0d"
+  },
+  "mission.sessions": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Pinned glossary and trail.identity.one-per-session, plus the 64a66dc Mission replay. The session definition allows a harness switch. Separate passes shared the saved brief and checkpoint goals and ran in separate sessions. One trail per session is accepted. Stable trail identifiers across switches are proposed. A native client identifier alone does not establish that property.",
+    "fingerprint": "0de1180ada5c89c0343e261bb6217fa4a00915204495843874b4f2a66b0ef800"
+  },
+  "mission.shares": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, missions.rs, fuel_pool.rs, and relay.rs. In a temporary host, share and pool returned both members and revision 1. Weights 2 and 1 split 90 into 60 and 30. The host rejected zero and stale revision 0. All 32 seeded allocations conserved the daily total and the last revision survived restart. Comparing v0.7.1 with v0.7.2 locates the complete relay response in 8060360. Relay evidence comes from source and tests.",
+    "fingerprint": "c991a4e02d3c421cd0d91f7a0d43dc0ad6ab7abdc70778cdbdc3c558d7af03d5"
+  },
+  "mission.spare": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, missions.rs, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
+    "fingerprint": "563a904cdc63c846284efec31e0e920622263f4c5078d605d80204743bbea268"
+  },
+  "mission.start": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor v0.7.0 (b66e00d), mission.rs, and the fae2294 host replay. The setup prompt asks about scope, daily fuel, cap, estimate, and the first wake before requesting approval. The list request returned the saved Mission. A mismatched project directory returned 400. A reservation survived restart and waited for a harness. The Rex 1.0.0 arm64 appcast names macOS 15. The replay used synthetic Rex and provider commands.",
+    "fingerprint": "e1daa2ee593490bc3e5c36271ff6794cfc90d162c78c9dcc942244bdc7e27e98"
   },
   "mission.table": {
     "assessment": "supported",
     "date": "2026-12-14",
     "evidence": "At 3dfbaa23 the WebKit invoice fixture returned 700, 360, and 0 cents. The page loop in WebKitBrowserRead.swift at 1d9cbcb checked each tab and its next link. A stale tab, wrong profile or origin, and missing page failed. Dropping the reply and restarting both daemons recovered 700 cents with one execution. Store tests rejected changed arguments and inconsistent results.",
     "fingerprint": "a5d4998af1af15b3cf13d808c751d86ecb99b1bff2010fa7dc20782bd8072c37"
+  },
+  "mission.wakes": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, mission.rs and missions.rs. In a temporary host a manual save did not launch, a zero interval failed, and 14400 scheduled the first visit four hours out. A wrong event key failed. Four signals across two release IDs while paused kept the latest distinct ID through restart. Store tests cover interval jumps and phase. The lifecycle replay forwarded the event to one later pass.",
+    "fingerprint": "74c7e2b566070ce9a069f85cd3b08545e6f892d2a23d2f9c3ba1ef1d4a379d06"
   },
   "plugin.output": {
     "assessment": "supported",
@@ -235,9 +355,9 @@
   },
   "pool.local": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At f8a262e the in-memory local pool enrolled z before a. With no usage readings it selected a, then z with a in use. The wrapper can reach the local pool after a transport error. A 204 or 404 reply returns no lease. The local pool restores the saved harnesses and policy, then counts sessions from its own leases.",
-    "fingerprint": "6225064195bf3a1033f5c864b9e67120e38d91f7b68f5bf6f550f19a6568f41a"
+    "date": "2026-12-14",
+    "evidence": "LocalPoolStore::open skips retired codex:managed:* enrollments with config_dir=None so legacy Diocles rows never fall back to ~/.codex; offline ranking, saved quota readings, and in-process session counting are unchanged. All 508 vapor unit tests (including vapor_client_falls_back_to_local_pool_when_daemon_unreachable and tcp_http_client_talks_to_mock_vapord) passed.",
+    "fingerprint": "d1a6c8cb1386df347b1bc2f46459807d2abdeee2cd143909620483081be80dd7"
   },
   "pool.ranking": {
     "assessment": "supported",
@@ -277,15 +397,15 @@
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases.",
-    "fingerprint": "b85d033f3fd3c1daa394abe392044bc7c921a1afc59c5c7b0b948bc6adc2d2ff"
+    "date": "2026-12-15",
+    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases. Verified after splitting kernel_sim::kernel_wide_run into wide-dst and running check-budgets.sh --release-budgets in fast-release; standalone CLI and daemon share measurements and limits remain unchanged.",
+    "fingerprint": "f330c181c6066535d295dc8b1e458544c4b5a7a2a82d66dbde9bbdaa2a60f7f2"
   },
   "reset.background": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "On 5b190932 with the Codex harness changes in tree a4f96b12, traced fresh local samples through the credit, window, hold, enrollment, and six-hour checks. The simulated daemon suite exercised an exhausted harness, opt-out, missing credit, short wait, managed harnesses, holds, and uncertain results. Both automatic paths refused unverified logins beneath a quota. A confirmed reset preserved the hold.",
-    "fingerprint": "5e2d72da273b7112dc22ae546498296b306f8cd6199f813e6f7ab22dc03e92fd"
+    "evidence": "On rebased refactor/remove-diocles-compatibility (477833e6), traced auto_claim::exhausted and unattended_allowed: retired codex:managed:* rows without config_dir, operator holds, unverified/duplicate/unavailable logins beneath a quota, short waits (<1h), missing credits, and VAPOR_AUTO_CLAIM_RESET=0 opt-out are skipped. All auto_claim unit tests and ignored mock app-server probe tests passed via cargo test --workspace and scripts/long-tests.sh.",
+    "fingerprint": "9b1afb989635cf6cd06c1bff22f2dfe8d7164b597cd584f5bda554bacbd7aea7"
   },
   "reset.claude": {
     "assessment": "supported",
@@ -301,21 +421,21 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Cumulus 0.16.0 reported unmarked headings on both sides of an edit. A staged Markdown move retained coverage. A unique unchanged move outside the registry failed, while a staged rewrite surfaced in unregistered. The rollback wording reopened update.rollback only, left the source filter empty, and passed the independent edit cases. A nearby heading stayed quiet. Missing and expired pro.monthly reviews each stopped a strict export. The CI cases covered the trigger, checkout, installation, failure handling, and base revision.",
-    "fingerprint": "834535ed12c2f5ff9bad8fbb54ab6890c2f2ad247b7341832225c84050322e9e"
+    "date": "2026-12-15",
+    "evidence": "Cumulus 0.16.0 on 5be2617. Eight edits gave the same verdicts with the summary and the comparison against the base. The latter identified the source of each code edit. The rollback qualifier reopened only update.rollback with no source finding. A heading edit stayed quiet. Missing and expired pricing reviews blocked the check. The Field replay caught a split passage and both sides of an unmarked edit. An unchanged move out of Markdown failed. A rewritten move appeared in unregistered. The scope tests kept the checks on the integration commit.",
+    "fingerprint": "23ea5e31da58becf457bf1e5c86f0b38022363d03ac5f2cb7125f819c6c7133c"
   },
   "rotation.handoff": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Claude Code and Codex retain up to 20 user and assistant messages combined. The window of 80 screen lines and the original path in the watermark are separate from any staged transcript. The build_handoff and oversized-record tests passed, including the Codex to Claude Code case without a copied log. Checked the README caption, table, and 2 MiB record limit against the staged Codex path and the direct Claude copy.",
-    "fingerprint": "92ee4f2c39514bccf969b6a1fe1cf81a411a33d88736ecaaf4bd189873c3b9f0"
+    "date": "2026-12-14",
+    "evidence": "Removed legacy Diocles managed-seat check from codex.rs so build_handoff_with_rollout always captures the watermark for native rollouts while keeping the 20-message limit, 2 MiB line skip, 80-line tail, and Codex-to-Codex-only staged copy unchanged. All 6 vapor-providers codex::tests passed.",
+    "fingerprint": "8ec21a95d26bda8f594bd90ff84731113b8999d77f8f7e82b1fb79495e4104b7"
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On f18adae7 plus the paired Codex changes d8f4588d371d, traced replacement admission and the final terminal, input, and transcript checks before the original stops. A silent quota reset supplies no progress signal. The original-progress PTY retained the active session without a handoff. All seven rotation tests passed, including arbitrary event sequences.",
-    "fingerprint": "eea6db6b38c05ef55c29264fb7bafa45c99bcecfcfb21b71004a01df8f9d5bf8"
+    "date": "2026-12-15",
+    "evidence": "At c24d9b72 with the Codex notice fix, traced admission and the terminal, input, and transcript checks before the original stops. A model question on the replacement preserved the original in a two-login PTY replay. The original-progress PTY test and all seven rotation tests passed, including arbitrary event sequences.",
+    "fingerprint": "25eec765425dc473fa624e8df5ffedf25818eb55e3a5addaa287f900039e8130"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -331,15 +451,15 @@
   },
   "routing.threshold": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "crates/vapor-core/src/ranking.rs, crates/vapor/src/swap.rs, verified by cargo test -p vapor-core and cargo test -p vapor --lib swap; credential handoff env plumbing does not change routing threshold behavior",
-    "fingerprint": "026ec1ace6ce3ade1c7bb7ed3bf93389d823a74aa4720736b12d9326ccbee65e"
+    "date": "2026-12-15",
+    "evidence": "Vapor 8dd596c. In the README launch test on both strategies, A ranked first at 89 percent and B at 90. With 10 fuel reserved, B got Frontier at 79 percent weekly use and A got it at 80. The default reserve selected Standard on B at 80. Replaying 79053b3 and f3b610b left all five passages alone. Changing the initial tier, fallback, default work class, or choice of launch path reopened review. Changing the handoff directory, lease duration, or pin_initial_provider default left the passages alone. The command sets the pin at launch.",
+    "fingerprint": "b1983f6677f9083f41b28f1fe1074d0831a29194a74b8b9848642689d6698cb9"
   },
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "At 56ec6ece, 34 interruption and 40 autopilot tests covered the initial 15-second wait, 30-minute cap, six-hour window, thirteenth failure, provider limits, intervening input, and changed drafts. The command test confirmed opt-out by flag and environment. Compared the trigger guide and continuation prompt with the client settings.",
-    "fingerprint": "467a1720abae6f7c12600ac8477ef0a614f6492154bcf3eb7be740c8a418e496"
+    "evidence": "Compared swap.rs, command.rs, interrupted.rs and autopilot.rs on d62dced5 and staged tree 311dca648f59 with README, docs/triggers and guide. The inbox drain refuses a stale person reply before offering it. The continuation requires an idle empty prompt, matching draft and no intervening keystroke. Workspace tests on d62dced5 cover 15 s through 30 min, the thirteenth failure, usage limits, flags and draft echo. The 36 focused tests on the updated tree cover the changed intake and busy prompt.",
+    "fingerprint": "ec51a08b2ec1d622f755dddc2e8bc6387ee496927745ce7c0faba626430794a6"
   },
   "spaces.terminal": {
     "assessment": "supported",
@@ -349,9 +469,9 @@
   },
   "sync.session-row": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "The sent_text_tests passed for a pinned title, queued legacy rows, origin records, and wire capture. Compared scrub.rs, sync_blobs.rs, and the relay session-fields filter. The row carries the neutral unpinned title. A large prompt was absent from uploads. Separate uploads and live traffic have distinct lifetimes.",
-    "fingerprint": "e7a1cd93e1128ef6ecad067470d0541ea29997b74bc7ae11ef7e54e932f31647"
+    "date": "2026-12-15",
+    "evidence": "Vapor 059435b5 with the icon repair change passed 38 store tests, including sent_text_tests, the shared facet fixture, and blob tests. The relay session filters at vaportown 84a9af4a passed 40 tests. Compared scrub.rs, sync_blobs.rs, session-fields.ts, and the Cloud Relay guide on December 15, 2026. The local pinned title stays local. The stored row uses the neutral title with the pin off and omits free text. Session art admits a typed digest, glyph, and accent. Live traffic and separate uploads can carry data absent from the row.",
+    "fingerprint": "db361cfd65d29041248d2c510a4489e4232960fe500ad468b93e128a67bf6332"
   },
   "telemetry.consent": {
     "assessment": "supported",
@@ -436,5 +556,17 @@
     "date": "2026-12-13",
     "evidence": "A fresh background check lost its seed when the result overwrote the newer state. The regression failed before the repair. Two later checks retained the same 64 hex digits. The ordinary rollout test checked all 100 buckets at 101 rollout percentages. The decision matrix covered 323,200 results including withdrawals, unsupported installs, and critical updates. The fixture accepted no seed in the request URL. OpenSSL SHA-256 agreed for 4,353 synthetic seeds across 100 buckets. Using the next digest byte moved 4,287 assignments and passed the old suite. Four independent vectors and the body selector catch it. All ten on-disk edits matched, including three controls.",
     "fingerprint": "87fb52b67edc2cbb5d3eed22b90f05cc8a116001d370e415ea56d991d41a869d"
+  },
+  "workflow.example": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, command.rs, workflow_cli.rs, and the catalog from vapor-spec 75e8a9ab. The bundle check passed and rejected a changed reader. With an unavailable daemon, list and show selected Release arrives and the Check the guide branch. Redirected open matched show byte for byte. Replacing either the revision or the step returned status 1 and reported the link unavailable.",
+    "fingerprint": "321208bb8849289ba260c16cfafa86ccd225ec2f4f103a5282ad11b274e3dbb3"
+  },
+  "workflow.keys": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor 64a66dc, app.rs, workflow_view.rs, and vlint 0.9.4. The inspect-workflow and steer-mission replays passed 22 steps with distinct captures, including a withdrawn link and the viewer at 64 and 30 columns. The key handlers distinguish W from the Mission wake key w and provide step navigation, examples, scrolling, return, and close.",
+    "fingerprint": "069a3046608418da6a27c16a0b4886eda16bb274480d55902d8b1547d45cc7ca"
   }
 }

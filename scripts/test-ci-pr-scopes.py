@@ -4,6 +4,7 @@
 
 """Run the CI path filter against divergent base/head and an actual integration commit."""
 from pathlib import Path
+import json
 import os
 import subprocess
 import tempfile
@@ -14,8 +15,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk", "windows"}
 
 
-def filter_step():
-    step = WORKFLOW.read_text().split("      - id: filter\n", 1)[1]
+def run_block(marker):
+    step = WORKFLOW.read_text().split(marker + "\n", 1)[1]
     lines = step.split("        run: |\n", 1)[1].splitlines()
     end = next(i for i, line in enumerate(lines) if line.strip() and not line.startswith("          "))
     return textwrap.dedent("\n".join(lines[:end]))
@@ -65,7 +66,7 @@ class IntegrationScopes(unittest.TestCase):
         self.output.write_text("")
         env = {**os.environ, "EVENT": event, "PR_BASE": base, "PR_HEAD": head,
                "GITHUB_SHA": integration or self.git("rev-parse", "HEAD"), "GITHUB_OUTPUT": str(self.output)}
-        subprocess.run(["bash", "-eo", "pipefail", "-c", filter_step()], cwd=self.root, env=env, check=True)
+        subprocess.run(["bash", "-eo", "pipefail", "-c", run_block("      - id: filter")], cwd=self.root, env=env, check=True)
         values = dict(s.split("=", 1) for s in self.output.read_text().splitlines())
         self.assertEqual(values.keys(), ALL)
         self.assertTrue(all(v in ("true", "false") for v in values.values()))
@@ -74,6 +75,52 @@ class IntegrationScopes(unittest.TestCase):
     def test_base_only_model_and_crate_changes_do_not_expand_a_documentation_pr(self):
         self.add("docs/note.md", "changed on PR")
         self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_reviews_alone_keep_the_document_checks(self):
+        self.add("cumulus.reviews.json", "renew one review")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_guide_and_cumulus_metadata_skip_rust_builds(self):
+        self.add("docs/note.md", "revised command")
+        self.add("cumulus.json", "selector")
+        self.add("cumulus.tests.json", "edit and control")
+        self.add("cumulus.reviews.json", "evidence")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_schema_and_review_change_checks_the_schema_without_rust(self):
+        repo = WORKFLOW.parents[2]
+        path = "docs/field-retrieval-feedback.schema.json"
+        schema = json.loads((repo / path).read_text())
+        self.add("cumulus.reviews.json", "renew one review")
+        self.add(path, json.dumps({**schema, "additionalProperties": True}))
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+        for name in ("check-tracked-files.py", "test-field-retrieval-eval.py", "eval-field-retrieval.py"):
+            self.add(f"scripts/{name}", (repo / "scripts" / name).read_text())
+        run = run_block("        if: steps.filter.outputs.code == 'false'")
+        command = ["bash", "-eo", "pipefail", "-c", run]
+        result = subprocess.run(command, cwd=self.root, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        (self.root / path).write_text(json.dumps(schema))
+        subprocess.run(command, cwd=self.root, capture_output=True, check=True)
+
+    def test_other_paths_alongside_metadata_keep_their_checks(self):
+        self.add("cumulus.reviews.json", "renew one review")
+        self.add("crates/vapor-vt/src/fixture.rs", "terminal change")
+        self.assertTrue({"code", "kani", "windows"} <= self.scopes(*self.integrate()))
+
+    def test_similarly_named_file_is_not_review_metadata(self):
+        self.add("cumulus.reviews.json.bak", "other file")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
+    def test_field_example_runs_when_its_guide_changes(self):
+        self.add("docs/field-memory.md", "revised writes")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
+    def test_guide_compiled_into_a_linux_test_keeps_the_build(self):
+        self.add("docs/programs.md", "changed task")
+        self.add("cumulus.tests.json", "document edit")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
 
     def test_deletions_and_both_sides_of_renames_retain_their_gates(self):
         self.git("mv", "specs/RemovalFixture.cfg", "docs/model.md")
@@ -180,15 +227,31 @@ class IntegrationScopes(unittest.TestCase):
         self.add("docs/two\nlines.md", "valid Git pathname")
         self.assertEqual(self.scopes(*self.integrate()), ALL)
 
+    def test_fast_forwarded_base_branch_uses_first_merge_parent_without_expanding_scopes(self):
+        self.add("docs/note.md", "topic")
+        base, head = self.integrate()
+        self.assertNotEqual(self.original, base)
+        self.assertEqual(self.scopes(self.original, head), set())
+
     def test_unverified_integration_runs_every_pr_gate(self):
         self.add("docs/note.md", "topic")
         base, head = self.integrate()
-        for wrong_base, wrong_head, wrong_tree in [(self.original, head, None), (base, self.original, None),
-                                                   (base, head, self.original)]:
-            self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
         merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "divergent", self.original)
+        self.add("docs/divergent.md", "divergent")
+        divergent = self.commit("divergent base")
+        self.git("switch", "-q", "--detach", merge)
+        for wrong_base, wrong_head, wrong_tree in [
+            (divergent, head, None),
+            (head, head, None),
+            ("--not-a-sha", head, None),
+            (base, self.original, None),
+            (base, head, self.original),
+        ]:
+            self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
         self.git("switch", "-q", "--detach", head)
         self.assertEqual(self.scopes(base, head), ALL)
+        self.assertEqual(self.scopes(self.original, ""), ALL)
         # Like a depth-one Actions checkout, Git cannot traverse either merge parent.
         self.git("switch", "-q", "--detach", merge)
         (self.root / ".git/shallow").write_text(merge + "\n")
@@ -205,7 +268,7 @@ class RequiredWindows(unittest.TestCase):
         ]:
             with self.subTest(scope=scope, result=result):
                 env = {**os.environ, "CHANGES": "success", "CODE": "true", "FAST": "success",
-                       "FAST_RELEASE": "success", "SCOPED": "success skipped",
+                       "FAST_RELEASE": "success", "WIDE_DST": "success", "SCOPED": "success skipped",
                        "WINDOWS_SCOPE": scope, "WINDOWS": result}
                 code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
                 self.assertEqual(code == 0, passes)
@@ -213,18 +276,21 @@ class RequiredWindows(unittest.TestCase):
     def test_both_fast_legs_track_code_scope(self):
         step = WORKFLOW.read_text().split("      - name: Check every result\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        for code_scope, fast, fast_release, passes in [
-            ("true", "success", "success", True),
-            ("false", "skipped", "skipped", True),
-            ("true", "success", "skipped", False),
-            ("true", "skipped", "success", False),
-            ("true", "success", "failure", False),
-            ("false", "success", "skipped", False),
-            ("false", "skipped", "success", False),
+        for code_scope, fast, fast_release, wide_dst, passes in [
+            ("true", "success", "success", "success", True),
+            ("false", "skipped", "skipped", "skipped", True),
+            ("true", "success", "skipped", "success", False),
+            ("true", "skipped", "success", "success", False),
+            ("true", "success", "failure", "success", False),
+            ("true", "success", "success", "failure", False),
+            ("true", "success", "success", "skipped", False),
+            ("false", "success", "skipped", "skipped", False),
+            ("false", "skipped", "success", "skipped", False),
+            ("false", "skipped", "skipped", "success", False),
         ]:
-            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release):
+            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release, wide_dst=wide_dst):
                 env = {**os.environ, "CHANGES": "success", "CODE": code_scope, "FAST": fast,
-                       "FAST_RELEASE": fast_release, "SCOPED": "success skipped",
+                       "FAST_RELEASE": fast_release, "WIDE_DST": wide_dst, "SCOPED": "success skipped",
                        "WINDOWS_SCOPE": "false", "WINDOWS": "skipped"}
                 code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
                 self.assertEqual(code == 0, passes)

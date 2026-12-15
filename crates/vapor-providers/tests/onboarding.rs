@@ -3,17 +3,7 @@
 
 use vapor_core::PoolLedger;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
-use vapor_providers::onboarding::{LocalAccountInventory, ManagedCandidate};
-
-fn seat(digit: char, identity: char, ready: bool) -> ManagedCandidate {
-    ManagedCandidate {
-        profile_key: digit.to_string().repeat(64),
-        label: format!("{digit}@example.test"),
-        identity: Some(identity.to_string().repeat(64)),
-        ready,
-        reason: if ready { "ready" } else { "other_machine" }.into(),
-    }
-}
+use vapor_providers::onboarding::LocalAccountInventory;
 
 fn local() -> AccountRecord {
     AccountRecord {
@@ -32,6 +22,15 @@ fn local() -> AccountRecord {
     }
 }
 
+fn profile(name: &str) -> AccountRecord {
+    AccountRecord {
+        id: AccountId(format!("codex:{name}")),
+        label: name.into(),
+        config_dir: Some(format!("/home/owner/.config/vapor/profiles/codex/{name}")),
+        ..local()
+    }
+}
+
 #[test]
 fn verified_aliases_do_not_create_capacity_and_repeat_import_preserves_owner_hold() {
     let mut ledger = PoolLedger::new();
@@ -43,8 +42,8 @@ fn verified_aliases_do_not_create_capacity_and_repeat_import_preserves_owner_hol
     let discover = || {
         let mut inventory = LocalAccountInventory::default();
         inventory.add_native(local(), Some("a".repeat(64)), false);
-        inventory.add_managed(seat('1', 'a', true));
-        inventory.add_managed(seat('2', 'b', false));
+        inventory.add_native(profile("dup"), Some("a".repeat(64)), true);
+        inventory.add_native(profile("other"), Some("b".repeat(64)), true);
         inventory
     };
     let result = discover().apply(&mut ledger, 0);
@@ -69,52 +68,28 @@ fn verified_aliases_do_not_create_capacity_and_repeat_import_preserves_owner_hol
 }
 
 #[test]
-fn managed_eligibility_recovers_without_overwriting_manual_holds() {
-    let mut ledger = PoolLedger::new();
-    let sync = |ledger: &mut PoolLedger, ready| {
-        let mut inv = LocalAccountInventory::default();
-        inv.add_managed(seat('c', 'd', ready));
-        inv.apply(ledger, 0)
-    };
-    let first = sync(&mut ledger, false);
-    let id = first.response.imported[0].id.clone();
-    assert!(first.response.imported[0].config_dir.is_none());
-    assert!(matches!(
-        first.response.imported[0].readiness,
-        AccountReadiness::Limited { .. }
-    ));
-    assert_eq!(sync(&mut ledger, true).changed.len(), 1);
-    assert_eq!(
-        ledger.get_account(&id).unwrap().readiness,
-        AccountReadiness::Ready
-    );
-    let held = AccountReadiness::Held {
-        reason: "owner paused".into(),
-    };
-    ledger.set_account_readiness(&id, held.clone());
-    assert!(sync(&mut ledger, false).changed.is_empty());
-    assert_eq!(ledger.get_account(&id).unwrap().readiness, held);
-}
-
-#[test]
-fn a_shared_email_is_not_a_seat_identity_and_opaque_keys_are_validated() {
+fn a_shared_email_is_not_a_seat_identity() {
     let mut inventory = LocalAccountInventory::default();
-    let mut same_label = local();
-    same_label.label = "a@example.test".into();
-    inventory.add_native(same_label, Some("1".repeat(64)), false);
-    let mut managed = seat('a', '2', true);
-    managed.label = "a@example.test".into();
-    inventory.add_managed(managed);
-    let mut invalid = seat('c', 'd', true);
-    invalid.profile_key = "../../bad".into();
-    inventory.add_managed(invalid);
+    let mut first = local();
+    first.label = "a@example.test".into();
+    inventory.add_native_with_login(
+        first,
+        Some("1".repeat(64)),
+        false,
+        Some("a@example.test".into()),
+    );
+    let mut second = profile("work");
+    second.label = "a@example.test".into();
+    inventory.add_native_with_login(
+        second,
+        Some("2".repeat(64)),
+        true,
+        Some("a@example.test".into()),
+    );
     let mut ledger = PoolLedger::new();
     let result = inventory.apply(&mut ledger, 0);
     assert_eq!(ledger.accounts().count(), 2);
     assert_eq!(result.response.imported.len(), 2);
-    assert!(result.response.inventory.iter().any(
-        |row| row.account_id.is_none() && row.status == vapor_proto::ImportStatus::Unavailable
-    ));
 }
 
 #[test]
@@ -141,49 +116,6 @@ fn manual_enrollment_keeps_its_name_meter_and_hold() {
 }
 
 #[test]
-fn legacy_work_and_personal_aliases_keep_history_and_cannot_double_the_pool() {
-    use std::path::Path;
-    let mut ledger = PoolLedger::new();
-    let key = "a".repeat(64);
-    let mut legacy = local();
-    legacy.id = AccountId("old".into());
-    legacy.config_dir = Some(format!("/test/codex-profiles/{key}/home"));
-    let mut personal = legacy.clone();
-    personal.id = AccountId("old-personal".into());
-    personal.config_dir = Some(format!("/test/codex-personal/{key}/home"));
-    let mut held = personal.clone();
-    held.id = AccountId("old-hold".into());
-    held.readiness = AccountReadiness::Held {
-        reason: "owner paused".into(),
-    };
-    let rows = vec![legacy.clone(), personal.clone(), held.clone()];
-    for row in &rows {
-        ledger.upsert_account(row.clone());
-    }
-    let mut inv = LocalAccountInventory::default();
-    inv.collect_managed_aliases(Path::new("/test"), &rows);
-    inv.add_managed(seat('a', 'b', true));
-    let res = inv.apply(&mut ledger, 0);
-    assert_eq!(res.response.imported.len(), 1);
-    assert_eq!(
-        ledger
-            .accounts()
-            .filter(|a| a.readiness == AccountReadiness::Ready)
-            .count(),
-        1
-    );
-    assert_eq!(ledger.get_account(&held.id), Some(&held));
-    assert_eq!(
-        res.response
-            .inventory
-            .iter()
-            .filter(|r| r.status == vapor_proto::ImportStatus::Alias)
-            .count(),
-        3
-    );
-}
-
-#[test]
 fn a_foreign_provider_with_same_path_cannot_consume_a_verified_alias() {
     let mut ledger = PoolLedger::new();
     let mut other = local();
@@ -192,7 +124,7 @@ fn a_foreign_provider_with_same_path_cannot_consume_a_verified_alias() {
     ledger.upsert_account(other);
     let mut inv = LocalAccountInventory::default();
     inv.add_native(local(), Some("a".repeat(64)), false);
-    inv.add_managed(seat('b', 'a', true));
+    inv.add_native(profile("work"), Some("a".repeat(64)), true);
     let result = inv.apply(&mut ledger, 0);
     assert_eq!(result.response.imported.len(), 1);
     assert!(
@@ -244,46 +176,6 @@ fn previously_enrolled_native_alias_stays_unroutable_until_new_identity_proof() 
 }
 
 #[test]
-fn absent_declarations_are_disabled_without_touching_held_or_remote_enrollments() {
-    let home = std::env::temp_dir().join(format!("vapor-absent-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir(&home).unwrap();
-    let mut ledger = PoolLedger::new();
-    let mut inventory = LocalAccountInventory::default();
-    for c in ['a', 'b', 'c'] {
-        inventory.add_managed(seat(c, c, true));
-    }
-    inventory.apply(&mut ledger, 0);
-    let key = |digit: char| AccountId(format!("codex:managed:{}", digit.to_string().repeat(64)));
-    let a = key('a');
-    let b = key('b');
-    let c = key('c');
-    let hold = AccountReadiness::Held {
-        reason: "owner".into(),
-    };
-    ledger.set_account_readiness(&b, hold.clone());
-    let mut remote = ledger.get_account(&c).unwrap().clone();
-    remote.host_id = Some(vapor_proto::HostId("different machine".into()));
-    ledger.upsert_account(remote.clone());
-    let rows = ledger.accounts().cloned().collect::<Vec<_>>();
-    let missing = vapor_providers::onboarding::discover_local_inventory(&home, &rows);
-    let refreshed = missing.apply(&mut ledger, 0);
-    assert_eq!(refreshed.changed.len(), 1);
-    assert!(
-        matches!(&ledger.get_account(&a).unwrap().readiness,AccountReadiness::Limited{reason,..} if reason=="Managed profile: unavailable")
-    );
-    assert_eq!(ledger.get_account(&b).unwrap().readiness, hold);
-    assert_eq!(ledger.get_account(&c), Some(&remote));
-    assert!(
-        refreshed
-            .response
-            .inventory
-            .iter()
-            .all(|r| r.account_id.as_ref() != Some(&c))
-    );
-    std::fs::remove_dir(home).unwrap();
-}
-
-#[test]
 fn missing_native_payer_id_holds_only_the_ambiguous_login() {
     let mut inv = LocalAccountInventory::default();
     let first = local();
@@ -293,11 +185,15 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
         false,
         Some("independent@example.test".into()),
     );
-    let mut second = first.clone();
-    second.id = AccountId("codex:second".into());
-    second.config_dir = Some("/fixture/second".into());
+    let second = profile("second");
     inv.add_native_with_login(second.clone(), None, true, Some("a@example.test".into()));
-    inv.add_managed(seat('a', 'a', true));
+    let verified = profile("verified");
+    inv.add_native_with_login(
+        verified.clone(),
+        Some("a".repeat(64)),
+        true,
+        Some("a@example.test".into()),
+    );
     let mut ledger = PoolLedger::new();
     let result = inv.apply(&mut ledger, 0);
     assert_eq!(
@@ -326,11 +222,10 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
 
     // An eligible native login can lack a payer ID. After a reset it needs
     // the same complete, distinct login evidence that admitted it.
-    let managed_id = AccountId(format!("codex:managed:{}", "a".repeat(64)));
     let held = AccountReadiness::Held {
         reason: "pause".into(),
     };
-    ledger.set_account_readiness(&managed_id, held.clone());
+    ledger.set_account_readiness(&verified.id, held.clone());
     ledger.note_account_limit(&first.id, 7_200, 2).unwrap();
     ledger.confirm_account_quota_reset(&first.id).unwrap();
     assert!(vapor_providers::onboarding::defer_early_recovery(
@@ -348,7 +243,12 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
         let mut checked = ledger.clone();
         let mut inv = LocalAccountInventory::default();
         if known {
-            inv.add_managed(seat('a', 'a', true));
+            inv.add_native_with_login(
+                verified.clone(),
+                Some("a".repeat(64)),
+                true,
+                Some("a@example.test".into()),
+            );
         }
         inv.add_native_with_login(first.clone(), None, false, email.map(str::to_owned));
         inv.add_native_with_login(second.clone(), None, true, Some("a@example.test".into()));
@@ -358,7 +258,7 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
             available,
             "{known} {email:?}"
         );
-        assert_eq!(checked.get_account(&managed_id).unwrap().readiness, held);
+        assert_eq!(checked.get_account(&verified.id).unwrap().readiness, held);
         assert_ne!(
             checked.get_account(&second.id).unwrap().readiness,
             AccountReadiness::Ready
@@ -513,56 +413,26 @@ esac
 }
 
 #[test]
-fn healthy_native_alias_recovers_when_managed_seat_needs_reconciliation() {
+fn early_native_recovery_preserves_hold_on_shared_seat_and_releases_distinct_seat() {
     let mut ledger = PoolLedger::new();
-    let native = local();
-    let managed_id = AccountId(format!("codex:managed:{}", "1".repeat(64)));
+    let first = local();
+    let second = profile("work");
+    ledger.upsert_account(first.clone());
+    ledger.upsert_account(second.clone());
 
-    // Initially, the managed seat is enrolled and ready; native is also enrolled
-    // and marked as a duplicate alias for the same OpenAI login.
-    let mut seed_managed = LocalAccountInventory::default();
-    seed_managed.add_managed(seat('1', 'a', true));
-    seed_managed.apply(&mut ledger, 0);
-    ledger.upsert_account(native.clone());
-
-    let mut initial = LocalAccountInventory::default();
-    initial.add_managed(seat('1', 'a', true));
-    initial.add_native(native.clone(), Some("a".repeat(64)), false);
-    initial.apply(&mut ledger, 0);
-    assert_eq!(
-        ledger.get_account(&managed_id).unwrap().readiness,
-        AccountReadiness::Ready
-    );
-    assert!(vapor_providers::onboarding::duplicate_readiness(
-        &ledger.get_account(&native.id).unwrap().readiness
+    let hold = vapor_core::ranking::hold_readiness("pause".into(), Some(600));
+    ledger.set_account_readiness(&second.id, hold);
+    ledger.note_account_limit(&first.id, 7_200, 10).unwrap();
+    let previous =
+        vapor_core::lease::account_quota_deadline(ledger.get_account(&first.id).unwrap(), 14);
+    ledger.confirm_account_quota_reset(&first.id).unwrap();
+    assert!(vapor_providers::onboarding::defer_early_recovery(
+        &mut ledger,
+        &first.id,
+        previous,
+        14
     ));
 
-    let before_failure = ledger.clone();
-    // When the managed seat needs reconciliation while native is healthy, native recovers
-    // to Ready and the pool still has only one routable harness for that login.
-    let mut broken = seat('1', 'a', false);
-    broken.reason = "needs_reconciliation".into();
-    let mut failover = LocalAccountInventory::default();
-    failover.add_managed(broken);
-    failover.add_native(native.clone(), Some("a".repeat(64)), false);
-    failover.apply(&mut ledger, 0);
-    assert_eq!(
-        ledger.get_account(&native.id).unwrap().readiness,
-        AccountReadiness::Ready
-    );
-    assert_ne!(
-        ledger.get_account(&managed_id).unwrap().readiness,
-        AccountReadiness::Ready
-    );
-    assert_eq!(
-        ledger
-            .accounts()
-            .filter(|a| a.readiness == AccountReadiness::Ready)
-            .count(),
-        1
-    );
-
-    // A later managed restriction must stop new launches, even if a native session is live.
     let request = |id: &str| vapor_proto::AcquireLeaseRequest {
         session_id: vapor_proto::SessionId(id.into()),
         host_id: vapor_proto::HostId("host".into()),
@@ -575,383 +445,37 @@ fn healthy_native_alias_recovers_when_managed_seat_needs_reconciliation() {
         ttl_secs: 60,
     };
     let policy = vapor_core::contracts::RoutingPolicy::default();
-    // A folder failure is local. A measured or reported limit belongs to
-    // the login even if another profile can open it.
-    for metered in [false, true] {
-        let mut limited = before_failure.clone();
-        if metered {
-            limited
-                .update_account_usage(
-                    &managed_id,
-                    vapor_proto::UsageSnapshot {
-                        observed_at_secs: 10,
-                        earned_reset_available: true,
-                        five_hour: Some(vapor_proto::QuotaWindow {
-                            used: vapor_proto::BasisPoints(10_000),
-                            resets_at_secs: Some(7_200),
-                            window_secs: 18_000,
-                        }),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            assert!(limited.sync_meter_readiness(&managed_id, 10));
-        } else {
-            limited.note_account_limit(&managed_id, 7_200, 10).unwrap();
-        }
-        let scan = |ledger: &mut PoolLedger, reason: &str, login: char, now| {
-            let mut managed = seat('1', 'a', reason == "ready");
-            managed.reason = reason.into();
-            let mut inventory = LocalAccountInventory::default();
-            inventory.add_managed(managed);
-            inventory.add_native(native.clone(), Some(login.to_string().repeat(64)), false);
-            inventory.apply(ledger, now)
-        };
-        let broken = "needs_reconciliation";
-        for pause in [false, true] {
-            let mut paused = limited.clone();
-            if pause {
-                for (id, end) in [(&managed_id, 500), (&native.id, 600)] {
-                    paused.set_account_readiness(
-                        id,
-                        vapor_core::ranking::hold_readiness("pause".into(), Some(end)),
-                    );
-                }
-            }
-            let changes = scan(&mut paused, broken, 'a', 11);
-            assert!(
-                changes
-                    .changed
-                    .iter()
-                    .all(|row| row.readiness != AccountReadiness::Ready)
-            );
-            assert!(scan(&mut paused, broken, 'a', 11).changed.is_empty());
-            assert!(paused.get_account(&native.id).unwrap().usage.is_none());
-            paused.expire_limits(600);
-            assert!(paused.acquire(&request("early"), 601, &policy).is_none());
-            let mut repaired = paused.clone();
-            scan(&mut repaired, "busy", 'a', 601);
-            scan(&mut repaired, "ready", 'a', 602);
-            assert!(
-                repaired
-                    .acquire(&request("repaired"), 7_199, &policy)
-                    .is_none()
-            );
-            assert!(
-                repaired
-                    .acquire(&request("repaired"), 7_200, &policy)
-                    .is_some()
-            );
-            paused.expire_limits(7_200);
-            scan(&mut paused, broken, 'a', 7_200);
-            assert_eq!(
-                paused
-                    .acquire(&request("after"), 7_200, &policy)
-                    .unwrap()
-                    .account_id,
-                native.id
-            );
-        }
+    assert!(ledger.acquire(&request("pending"), 15, &policy).is_none());
 
-        // Recovery can arrive before an operator hold on the other profile expires.
-        for end in [600, 9_500] {
-            let mut resumed = limited.clone();
-            resumed.set_account_readiness(
-                &native.id,
-                vapor_core::ranking::hold_readiness("pause".into(), Some(end)),
-            );
-            scan(&mut resumed, broken, 'a', 11);
-            scan(&mut resumed, "ready", 'a', 12);
-            if end == 600 {
-                let mut reopened = resumed.clone();
-                let previous = vapor_core::lease::account_quota_deadline(
-                    reopened.get_account(&managed_id).unwrap(),
-                    14,
-                );
-                reopened.clear_account_usage(&managed_id);
-                reopened.confirm_account_quota_reset(&managed_id);
-                assert!(vapor_providers::onboarding::defer_early_recovery(
-                    &mut reopened,
-                    &managed_id,
-                    previous,
-                    14
-                ));
-                assert!(reopened.acquire(&request("pending"), 15, &policy).is_none());
-                let mut distinct = reopened.clone();
-                scan(&mut distinct, "ready", 'b', 16);
-                assert_eq!(
-                    distinct
-                        .acquire(&request("separate"), 17, &policy)
-                        .unwrap()
-                        .account_id,
-                    managed_id
-                );
-                scan(&mut reopened, "ready", 'a', 16);
-                assert!(reopened.acquire(&request("held"), 17, &policy).is_none());
-                assert!(
-                    reopened
-                        .acquire(&request("resumed"), 600, &policy)
-                        .is_some()
-                );
-            }
-            assert!(
-                resumed
-                    .acquire(&request("early"), end.min(7_200) + 1, &policy)
-                    .is_none()
-            );
-            assert!(
-                resumed
-                    .acquire(&request("after"), end.max(7_200), &policy)
-                    .is_some()
-            );
-        }
+    // Sharing the held profile's seat keeps both out of rotation until the hold lifts.
+    let mut shared = ledger.clone();
+    let mut inv_shared = LocalAccountInventory::default();
+    inv_shared.add_native(first.clone(), Some("a".repeat(64)), false);
+    inv_shared.add_native(second.clone(), Some("a".repeat(64)), true);
+    inv_shared.reconcile(
+        &mut shared,
+        vapor_providers::onboarding::Reconcile::Enrolled,
+        16,
+        |_| true,
+    );
+    assert!(shared.acquire(&request("held"), 17, &policy).is_none());
 
-        let mut both = limited.clone();
-        both.update_account_usage(
-            &native.id,
-            vapor_proto::UsageSnapshot {
-                observed_at_secs: 9,
-                weekly: Some(vapor_proto::QuotaWindow {
-                    used: vapor_proto::BasisPoints(10_000),
-                    resets_at_secs: Some(9_500),
-                    window_secs: 604_800,
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        scan(&mut both, broken, 'a', 11);
-        scan(&mut both, "ready", 'a', 601);
-        assert!(both.acquire(&request("longer"), 7_200, &policy).is_none());
-        assert!(both.acquire(&request("restored"), 9_500, &policy).is_some());
-
-        let mut interrupted = limited.clone();
-        let mut absent = local();
-        absent.id = AccountId("codex:absent".into());
-        absent.config_dir = Some("/home/owner/.codex-absent".into());
-        interrupted.upsert_account(absent.clone());
-        scan(&mut interrupted, broken, 'a', 11);
-        interrupted.remove_account(&absent.id, false).unwrap();
-        scan(&mut interrupted, broken, 'a', 11);
-        assert!(
-            interrupted
-                .acquire(&request("interrupted"), 11, &policy)
-                .is_none()
-        );
-
-        // If the alternate profile changes login or disappears, the original
-        // seat keeps its own deadline. Neither its credits nor its limit move.
-        let mut separate = interrupted.clone();
-        scan(&mut separate, "ready", 'b', 12);
-        assert_eq!(
-            separate
-                .acquire(&request("other"), 12, &policy)
-                .unwrap()
-                .account_id,
-            native.id
-        );
-        interrupted.remove_account(&native.id, false).unwrap();
-        let mut repaired = LocalAccountInventory::default();
-        repaired.add_managed(seat('1', 'a', true));
-        repaired.apply(&mut interrupted, 12);
-        assert!(
-            interrupted
-                .acquire(&request("removed"), 12, &policy)
-                .is_none()
-        );
-
-        let mut reset = limited;
-        scan(&mut reset, broken, 'a', 12);
-        reset.clear_account_usage(&managed_id);
-        reset.confirm_account_quota_reset(&managed_id).unwrap();
-        scan(&mut reset, "reserve_held", 'a', 12);
-        scan(&mut reset, broken, 'a', 12);
-        assert_eq!(
-            reset
-                .acquire(&request("reset"), 12, &policy)
-                .unwrap()
-                .account_id,
-            native.id
-        );
-    }
-
-    for reason in ["reserve_held", "quota_limited", "busy"] {
-        for active in [false, true] {
-            let mut ledger = ledger.clone();
-            let lease = active.then(|| ledger.acquire(&request("active"), 1, &policy).unwrap());
-            let mut blocked = seat('1', 'a', false);
-            blocked.reason = reason.into();
-            let mut scan = LocalAccountInventory::default();
-            scan.add_managed(blocked);
-            scan.add_native(native.clone(), Some("a".repeat(64)), false);
-            scan.reconcile(
-                &mut ledger,
-                vapor_providers::onboarding::Reconcile::Enrolled,
-                1,
-                |_| true,
-            );
-            assert!(
-                ledger.acquire(&request("new"), 2, &policy).is_none(),
-                "{reason}, active={active}"
-            );
-            if let Some(lease) = lease {
-                assert_eq!(ledger.get_lease(lease.token), Some(&lease));
-            }
-        }
-    }
-}
-
-#[test]
-fn policy_or_quota_managed_blocks_do_not_promote_duplicate_native_alias() {
-    for reason in [
-        "reserve_held",
-        "quota_limited",
-        "busy",
-        "other_machine",
-        "unavailable",
-    ] {
-        let mut ledger = PoolLedger::new();
-        let native = local();
-        let managed_id = AccountId(format!("codex:managed:{}", "1".repeat(64)));
-
-        let mut seed_managed = LocalAccountInventory::default();
-        seed_managed.add_managed(seat('1', 'a', true));
-        seed_managed.apply(&mut ledger, 0);
-        ledger.upsert_account(native.clone());
-
-        let mut initial = LocalAccountInventory::default();
-        initial.add_managed(seat('1', 'a', true));
-        initial.add_native(native.clone(), Some("a".repeat(64)), false);
-        initial.apply(&mut ledger, 0);
-        assert_eq!(
-            ledger.get_account(&managed_id).unwrap().readiness,
-            AccountReadiness::Ready
-        );
-        assert!(vapor_providers::onboarding::duplicate_readiness(
-            &ledger.get_account(&native.id).unwrap().readiness
-        ));
-
-        let mut blocked = seat('1', 'a', false);
-        blocked.reason = reason.into();
-        if reason == "other_machine" {
-            blocked.identity = None;
-        }
-        let mut next = LocalAccountInventory::default();
-        next.add_managed(blocked);
-        next.add_native(native.clone(), Some("a".repeat(64)), false);
-        next.apply(&mut ledger, 0);
-
-        assert_eq!(
-            ledger.get_account(&managed_id).unwrap().readiness,
-            vapor_providers::onboarding::managed_readiness(false, reason),
-            "managed seat must keep {reason}"
-        );
-        assert!(
-            vapor_providers::onboarding::duplicate_readiness(
-                &ledger.get_account(&native.id).unwrap().readiness
-            ),
-            "duplicate native alias must not bypass {reason}"
-        );
-    }
-}
-
-#[test]
-fn repeated_managed_blocks_preserve_the_hold_and_record_each_policy_once() {
-    let mut seed = PoolLedger::new();
-    for digit in ['1', '2'] {
-        let mut inventory = LocalAccountInventory::default();
-        inventory.add_managed(seat(digit, 'a', true));
-        inventory.apply(&mut seed, 0);
-    }
-    let native = local();
-    seed.upsert_account(native.clone());
-    let scan = |ledger: &mut PoolLedger| {
-        let mut inventory = LocalAccountInventory::default();
-        for digit in ['1', '2'] {
-            let mut blocked = seat(digit, 'a', false);
-            blocked.reason = "reserve_held".into();
-            inventory.add_managed(blocked);
-        }
-        inventory.add_native(native.clone(), Some("a".repeat(64)), false);
-        inventory.apply(ledger, 0)
-    };
-    for until in [None, Some(10)] {
-        let mut ledger = seed.clone();
-        let hold = vapor_core::ranking::hold_readiness("paused".into(), until);
-        ledger.set_account_readiness(&native.id, hold.clone());
-        scan(&mut ledger);
-        assert_eq!(ledger.get_account(&native.id).unwrap().readiness, hold);
-        for digit in ['1', '2'] {
-            let managed = AccountId(format!("codex:managed:{}", digit.to_string().repeat(64)));
-            assert_eq!(
-                ledger.get_account(&managed).unwrap().readiness,
-                vapor_providers::onboarding::managed_readiness(false, "reserve_held")
-            );
-        }
-        assert!(scan(&mut ledger).changed.is_empty());
-        ledger.expire_limits(10);
-        assert!(
-            ledger
-                .accounts()
-                .all(|a| a.readiness != AccountReadiness::Ready)
-        );
-    }
-}
-
-#[test]
-fn keyless_managed_restrictions_require_a_distinct_native_login() {
-    let native = local();
-    let mut seed = PoolLedger::new();
-    let mut managed = LocalAccountInventory::default();
-    managed.add_managed(seat('1', 'a', true));
-    managed.apply(&mut seed, 0);
-    seed.upsert_account(native.clone());
-    let scan = |ledger: &mut PoolLedger, reason: &str, key: char, email: &str| {
-        let mut inv = LocalAccountInventory::default();
-        let mut managed = seat('1', 'a', reason == "ready");
-        managed.reason = reason.into();
-        if !matches!(reason, "ready" | "needs_reconciliation") {
-            managed.identity = None;
-        }
-        inv.add_managed(managed);
-        inv.add_native_with_login(
-            native.clone(),
-            Some(key.to_string().repeat(64)),
-            false,
-            Some(email.into()),
-        );
-        inv.reconcile(
-            ledger,
-            vapor_providers::onboarding::Reconcile::Enrolled,
-            1,
-            |_| true,
-        );
-        ledger.get_account(&native.id).unwrap().readiness == AccountReadiness::Ready
-    };
-    let same = "1@example.test";
-    assert!(!scan(&mut seed, "ready", 'a', same));
-    let mut fallback = seed.clone();
-    assert!(scan(&mut fallback, "needs_reconciliation", 'a', same));
-    for reason in ["other_machine", "busy", "reserve_held", "quota_limited"] {
-        for initial in [&seed, &fallback] {
-            let mut ledger = initial.clone();
-            for _ in 0..2 {
-                assert!(
-                    !scan(&mut ledger, reason, 'a', same),
-                    "a native alias bypassed {reason}"
-                );
-            }
-            let profile = ledger.accounts().find(|row| row.id != native.id).unwrap();
-            assert!(
-                vapor_providers::onboarding::managed_blocks_alias(&profile.readiness),
-                "lost {reason} during import: {:?}",
-                profile.readiness
-            );
-            let mut unknown = ledger.clone();
-            assert!(!scan(&mut unknown, "unavailable", 'a', same));
-            let mut recovered = ledger.clone();
-            assert!(scan(&mut recovered, "needs_reconciliation", 'a', same));
-            assert!(scan(&mut ledger, reason, 'b', "other@example.test"));
-        }
-    }
+    // A distinct seat recovers immediately while the other profile remains held.
+    let mut distinct = ledger;
+    let mut inv_distinct = LocalAccountInventory::default();
+    inv_distinct.add_native(first.clone(), Some("b".repeat(64)), false);
+    inv_distinct.add_native(second.clone(), Some("a".repeat(64)), true);
+    inv_distinct.reconcile(
+        &mut distinct,
+        vapor_providers::onboarding::Reconcile::Enrolled,
+        16,
+        |_| true,
+    );
+    assert_eq!(
+        distinct
+            .acquire(&request("separate"), 17, &policy)
+            .unwrap()
+            .account_id,
+        first.id
+    );
 }

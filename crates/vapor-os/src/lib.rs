@@ -7,8 +7,6 @@
 //! interface per module. `scripts/check-platform-cfg.py` counts the conditionals left in
 //! other crates, and `platform-ledger.json` lets that count only fall.
 //!
-//! - [`credential_handoff`]: native GPG pinentry and `SSH_ASKPASS` prompt types,
-//!   protocol parsers, loopback IPC framing, and session environment setup.
 //! - [`host`]: the operating system's version and the administrator's managed settings.
 //! - [`paths`]: the folders Vapor keeps its configuration, data, state, and caches in.
 //! - [`peer`]: which local process is on the other end of a connection, and whose
@@ -52,7 +50,6 @@ pub fn sqlite_files_current(
 }
 
 pub mod command_output;
-pub mod credential_handoff;
 pub mod embedding_power;
 pub mod host;
 #[cfg(feature = "host-health")]

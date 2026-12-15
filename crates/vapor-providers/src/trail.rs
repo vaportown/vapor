@@ -43,6 +43,10 @@ pub fn account_key(kind: ProviderKind, subject: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
+pub fn valid_account_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn uuid(text: &str) -> bool {
     text.len() == 36
         && text.bytes().enumerate().all(|(i, b)| {

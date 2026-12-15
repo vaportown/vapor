@@ -15,14 +15,31 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::post,
+};
 use futures_util::future::BoxFuture;
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use vapor_core::approval::{
+    ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, Verdict,
+    fast_allow_for_oversight, hard_floor_with, has_hidden_text, judge_prompt, oversight_for_model,
+    redact_secrets,
+};
 use vapor_events::Trust;
-use vapor_proto::{ApprovalRecord, ApprovalState, WithdrawalEvent};
+use vapor_proto::{
+    AccountId, ApprovalActionKind, ApprovalRecord, ApprovalState, ApproveHookRequest,
+    ApproveHookResponse, ModelTier, PoolEvent, SessionId, WithdrawalEvent,
+    session_approval::PermissionMode,
+};
+use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 
 /// Requests kept per session.
 const PER_SESSION: usize = 200;
@@ -330,6 +347,480 @@ pub(crate) async fn append_to_trail(record: ApprovalRecord) {
     }
 }
 
+static HOOK_APPROVAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Guarded local-only route for native harness approval hooks.
+pub(crate) fn hook_routes() -> Router<crate::state::DaemonState> {
+    Router::new().route("/v1/sessions/{id}/approve-hook", post(evaluate_hook))
+}
+
+fn parse_action_kind(raw: &str) -> ApprovalActionKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "command" | "bash" | "run_command" => ApprovalActionKind::Command,
+        "edit" | "write" => ApprovalActionKind::Edit,
+        "fetch" | "web_fetch" => ApprovalActionKind::Fetch,
+        _ => ApprovalActionKind::Tool,
+    }
+}
+
+fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn shell_quote_cwd(path: &str) -> String {
+    if !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return path.to_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 2);
+    out.push('\'');
+    for ch in path.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn resolve_hook_cwd(task_cwd: &str, req_cwd: Option<&str>, home: Option<&str>) -> (String, bool) {
+    let base = normalize_lexical(std::path::Path::new(task_cwd));
+    let Some(raw) = req_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (task_cwd.to_owned(), true);
+    };
+    if raw.contains(['$', '`']) {
+        return (raw.to_owned(), false);
+    }
+    let expanded = if raw == "~" {
+        let Some(home) = home.filter(|h| !h.is_empty()) else {
+            return (raw.to_owned(), false);
+        };
+        std::path::PathBuf::from(home)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        let Some(home) = home.filter(|h| !h.is_empty()) else {
+            return (raw.to_owned(), false);
+        };
+        std::path::Path::new(home).join(rest)
+    } else if raw.starts_with('~') {
+        return (raw.to_owned(), false);
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+    let joined = if expanded.is_absolute() {
+        normalize_lexical(&expanded)
+    } else {
+        normalize_lexical(&base.join(&expanded))
+    };
+    let mut within = joined.starts_with(&base);
+    if within
+        && let Ok(canon_base) = std::fs::canonicalize(&base)
+        && let Some(canon_target) = joined
+            .ancestors()
+            .find_map(|ancestor| std::fs::canonicalize(ancestor).ok())
+    {
+        within = canon_target.starts_with(&canon_base);
+    }
+    (joined.to_string_lossy().into_owned(), within)
+}
+
+fn format_effective_request(
+    kind: ApprovalActionKind,
+    summary: &str,
+    effective_cwd: &str,
+    within_task_workspace: bool,
+) -> String {
+    if within_task_workspace {
+        return summary.to_owned();
+    }
+    match kind {
+        ApprovalActionKind::Command => {
+            format!("cd -- {} && {summary}", shell_quote_cwd(effective_cwd))
+        }
+        ApprovalActionKind::Edit
+            if !std::path::Path::new(summary).is_absolute() && !summary.starts_with('~') =>
+        {
+            normalize_lexical(&std::path::Path::new(effective_cwd).join(summary))
+                .to_string_lossy()
+                .into_owned()
+        }
+        ApprovalActionKind::Edit => summary.to_owned(),
+        ApprovalActionKind::Fetch | ApprovalActionKind::Tool => {
+            format!("[cwd: {effective_cwd}] {summary}")
+        }
+    }
+}
+
+fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
+    let dot_git = folder
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|p| p.symlink_metadata().is_ok())?;
+    if !dot_git.exists() {
+        return None;
+    }
+    let git_dir = if dot_git.is_file() {
+        let pointer = std::fs::read_to_string(&dot_git).ok()?;
+        let target = std::path::PathBuf::from(pointer.strip_prefix("gitdir:")?.trim());
+        if target.is_absolute() {
+            target
+        } else {
+            dot_git.parent()?.join(target)
+        }
+    } else {
+        dot_git
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    (!branch.is_empty()).then(|| branch.to_owned())
+}
+
+fn ask_response(
+    rationale: impl Into<String>,
+    judge: Option<vapor_proto::ApprovalJudge>,
+) -> Json<ApproveHookResponse> {
+    Json(ApproveHookResponse {
+        decision: "ask".into(),
+        rationale: rationale.into(),
+        judge,
+    })
+}
+
+/// Local-only guarded HTTP handler for native harness approval hooks
+/// (`POST /v1/sessions/{id}/approve-hook`).
+///
+/// Evaluates the exact, untruncated tool call from Antigravity (`PreToolUse`) or Claude Code
+/// (`PermissionRequest`) against:
+/// 1. Caller authorization (`Writer::Person` or matching `Writer::Session`/`Writer::Wrapper`);
+/// 2. Live session policy (per-session Vapor Approve toggle, launch `PermissionMode`,
+///    private-mailbox confinement, and `~/.config/vapor/approvals.json`);
+/// 3. Input size and hidden-character guards (`MAX_REQUEST_CHARS`, `has_hidden_text`);
+/// 4. Deterministic safety floor (`hard_floor_with`) and workspace-bounded fast-allow
+///    (`fast_allow_for_oversight`);
+/// 5. The daemon's persistent warm mid-tier judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`).
+///
+/// Always fails closed to `"ask"` if the session is unknown, store/policy reads fail,
+/// Vapor Approve is off or in review mode, the safety floor blocks, or no judge can decide.
+/// Only final `"allow"` decisions emit `ApprovalState::Approved`; `"ask"` defers to the
+/// client's interactive prompt where the wrapper's PTY observer owns the `Escalated` ->
+/// `Answered`/`Withdrawn` lifecycle.
+pub(crate) async fn evaluate_hook(
+    State(state): State<crate::state::DaemonState>,
+    Extension(writer): Extension<crate::tokens::Writer>,
+    Path(session_id): Path<String>,
+    Json(req): Json<ApproveHookRequest>,
+) -> Result<Json<ApproveHookResponse>, (StatusCode, String)> {
+    let summary = req.summary.trim().to_owned();
+    if summary.is_empty() {
+        return Ok(ask_response(
+            "Empty tool request; deferring to interactive prompt.",
+            None,
+        ));
+    }
+    if summary.chars().count() > MAX_REQUEST_CHARS {
+        return Ok(ask_response(
+            "The request is longer than a judge reads.",
+            None,
+        ));
+    }
+    if has_hidden_text(&summary)
+        || req.reason.as_deref().is_some_and(has_hidden_text)
+        || req
+            .cwd
+            .as_deref()
+            .is_some_and(|c| has_hidden_text(c) || c.chars().any(char::is_control))
+    {
+        return Ok(ask_response(
+            "The request contains hidden or bidirectional control characters.",
+            None,
+        ));
+    }
+
+    let Some((task_id, wrapper_session)) = state.resolve_live_session(&session_id) else {
+        return Ok(ask_response(
+            "Session is not active on this daemon; deferring to interactive prompt.",
+            None,
+        ));
+    };
+    match &writer {
+        crate::tokens::Writer::Person => {}
+        crate::tokens::Writer::Session { session } | crate::tokens::Writer::Wrapper { session }
+            if session == &wrapper_session => {}
+        _ => {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "token is not authorized for this session".to_owned(),
+            ));
+        }
+    }
+
+    let Some(task) = state.get_task(&task_id) else {
+        return Ok(ask_response(
+            "Task record is unavailable; deferring to interactive prompt.",
+            None,
+        ));
+    };
+    let task_cwd = task.cwd.trim();
+    if task_cwd.is_empty() {
+        return Ok(ask_response(
+            "Session working directory is unknown; deferring to interactive prompt.",
+            None,
+        ));
+    }
+    if task.facets.get("vapor.native_auto_review") == Some(&serde_json::Value::Bool(false)) {
+        return Ok(ask_response(
+            "Automatic permission review is turned off for this task.",
+            None,
+        ));
+    }
+    if let Some(limits) = state
+        .approval_controls()
+        .permission_limits(&wrapper_session)
+        && limits.permissions != PermissionMode::Auto
+    {
+        return Ok(ask_response(
+            "Session launch policy does not permit automatic approvals.",
+            None,
+        ));
+    }
+
+    let home_dir = state.effective_home_dir();
+    let (settings, problems) = ApprovalSettings::load_from(Some(&home_dir));
+    if !problems.is_empty() || settings.mode != ApprovalMode::Auto {
+        return Ok(ask_response(
+            "Auto-approval is not active in local approval settings.",
+            None,
+        ));
+    }
+
+    // Fail closed on store errors, disabled per-session approval, or private-mailbox runs.
+    let Ok(db) = state.vapor_store() else {
+        return Ok(ask_response(
+            "Approval policy store is unavailable; deferring to interactive prompt.",
+            None,
+        ));
+    };
+    let subject = vapor_proto::session_approval::Subject {
+        host_id: state.host_id().0.clone(),
+        task_id: task.id.clone(),
+        created_at_secs: task.created_at_secs,
+        session_id: wrapper_session.clone(),
+    };
+    match db.session_approval(&subject) {
+        Ok((_, true)) => {}
+        Ok((_, false)) => {
+            return Ok(ask_response(
+                "Vapor Approve is turned off for this session.",
+                None,
+            ));
+        }
+        Err(_) => {
+            return Ok(ask_response(
+                "Could not verify session approval policy; deferring to interactive prompt.",
+                None,
+            ));
+        }
+    }
+    let host_id = state.host_id().0.clone();
+    for candidate_run in [wrapper_session.as_str(), task.id.as_str()] {
+        match db.mission_run(&host_id, candidate_run) {
+            Ok(Some(run)) if run.waits_for_mailbox() => {
+                return Ok(ask_response(
+                    "This pass received a private answer. You decide in the terminal.",
+                    None,
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Ok(ask_response(
+                    "Could not verify Mission mailbox confinement; deferring to interactive prompt.",
+                    None,
+                ));
+            }
+        }
+    }
+
+    let session_account = task
+        .account_id
+        .clone()
+        .unwrap_or_else(|| AccountId(format!("{}:local", req.provider.as_str())));
+    let home_str = home_dir.to_str();
+    let (effective_cwd, within_task_workspace) =
+        resolve_hook_cwd(task_cwd, req.cwd.as_deref(), home_str);
+    let oversight = match (task.model.as_deref(), task.tier) {
+        (Some(model), _) => oversight_for_model(Some(model)),
+        (None, Some(ModelTier::Hydrogen)) => OversightLevel::Elevated,
+        (None, _) => OversightLevel::Fast,
+    };
+
+    let kind = parse_action_kind(&req.kind);
+    let effective_request =
+        format_effective_request(kind, &summary, &effective_cwd, within_task_workspace);
+    if effective_request.chars().count() > MAX_REQUEST_CHARS {
+        return Ok(ask_response(
+            "The request is longer than a judge reads.",
+            None,
+        ));
+    }
+    let requested_at = crate::state::DaemonState::now_secs();
+    let seq = requested_at
+        .saturating_mul(1_000_000)
+        .saturating_add(HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000);
+    let approval_id = format!("{wrapper_session}/{seq}");
+    let effective_branch = checked_out_branch(std::path::Path::new(&effective_cwd));
+    let effective_facts = FloorFacts {
+        cwd: &effective_cwd,
+        home: home_str,
+        branch: effective_branch.as_deref(),
+    };
+    let task_branch = if effective_cwd == task_cwd {
+        effective_branch.clone()
+    } else {
+        checked_out_branch(std::path::Path::new(task_cwd))
+    };
+    let task_facts = FloorFacts {
+        cwd: task_cwd,
+        home: home_str,
+        branch: task_branch.as_deref(),
+    };
+
+    let record_approved = |state_ref: &crate::state::DaemonState,
+                           judge: Option<vapor_proto::ApprovalJudge>,
+                           rationale: &str| {
+        let now = crate::state::DaemonState::now_secs();
+        state_ref.emit_event(PoolEvent::ApprovalUpdated(ApprovalRecord {
+            approval_id: approval_id.clone(),
+            session_id: SessionId(wrapper_session.clone()),
+            provider: req.provider,
+            account_id: session_account.clone(),
+            kind,
+            summary: redact_secrets(&effective_request),
+            client_reason: req.reason.as_deref().map(redact_secrets),
+            cwd: task_cwd.to_owned(),
+            state: ApprovalState::Approved,
+            judge,
+            rationale: Some(rationale.to_owned()),
+            withdrawn_on: None,
+            requested_at_secs: requested_at,
+            decided_at_secs: Some(now),
+        }));
+    };
+
+    // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,
+    //    with external `Cwd` folded into `effective_request`) and `effective_cwd` itself.
+    if let Some(reason) = hard_floor_with(kind, &effective_request, &task_facts) {
+        return Ok(ask_response(reason, None));
+    }
+    if effective_cwd != task_cwd
+        && let Some(reason) = hard_floor_with(kind, &summary, &effective_facts)
+    {
+        return Ok(ask_response(reason, None));
+    }
+
+    // 2. Deterministic fast-allow only within the authorized session workspace.
+    if settings.fast_allow
+        && within_task_workspace
+        && let Some(reason) = fast_allow_for_oversight(kind, &summary, &effective_facts, oversight)
+    {
+        record_approved(&state, None, reason);
+        return Ok(Json(ApproveHookResponse {
+            decision: "allow".into(),
+            rationale: reason.into(),
+            judge: None,
+        }));
+    }
+
+    // 3. Mid-tier remote judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`) via warm standby.
+    //    Always present the true authorized workspace (`task_cwd`) alongside `effective_request`
+    //    so an external `Cwd` cannot mislead the judge into treating it as the session workspace.
+    let task_desc = match (
+        Some(task.title.trim()).filter(|s| !s.is_empty()),
+        req.user_input
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(title), Some(input)) if title != input => Some(format!("{title}: {input}")),
+        (Some(title), _) => Some(title.to_owned()),
+        (None, Some(input)) => Some(input.to_owned()),
+        (None, None) => None,
+    };
+    let prompt = judge_prompt(&ApprovalContext {
+        client: req.provider.as_str(),
+        kind,
+        request: &effective_request,
+        client_reason: req.reason.as_deref(),
+        cwd: task_cwd,
+        task: task_desc.as_deref(),
+        screen_tail: "",
+    });
+    let accounts = state.accounts().await;
+    let config = settings.judges.effective_for(oversight);
+    let ticket = {
+        let mut standby = state
+            .hook_judge_standby()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let accounts_for_prewarm = accounts.clone();
+        standby.ensure_activated(
+            config.clone(),
+            session_account.clone(),
+            || true,
+            move || Some(accounts_for_prewarm),
+        );
+        standby.ticket()
+    };
+    let session_for_judge = session_account.clone();
+    let review_outcome = tokio::task::spawn_blocking(move || {
+        ticket.review_while(
+            &config,
+            &accounts,
+            Some(&session_for_judge),
+            &prompt,
+            || true,
+        )
+    })
+    .await;
+
+    match review_outcome {
+        Ok(Ok((Verdict::Approve { rationale }, judge))) => {
+            record_approved(&state, Some(judge.clone()), &rationale);
+            Ok(Json(ApproveHookResponse {
+                decision: "allow".into(),
+                rationale,
+                judge: Some(judge),
+            }))
+        }
+        Ok(Ok((Verdict::Escalate { rationale }, judge))) => {
+            Ok(ask_response(rationale, Some(judge)))
+        }
+        Ok(Err(err)) => Ok(ask_response(
+            format!("No judge could decide: {}", err.into_message()),
+            None,
+        )),
+        Err(_) => Ok(ask_response("Approval judge task failed.", None)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +1121,312 @@ mod tests {
         // `s` was changed longest ago and is gone.
         assert!(history.for_session("s").is_empty());
         assert_eq!(history.for_session(&format!("x{SESSIONS}")).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn approve_hook_endpoint_enforces_guard_floor_cwd_settings_and_session_toggle() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+        use vapor_proto::AdoptSessionRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::DaemonState::new(
+            vapor_core::RoutingPolicy::default(),
+            Some(dir.path().join("state.json")),
+            None,
+        )
+        .with_home_dir(dir.path().to_path_buf());
+        let task = state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("wrapper-hook-1".into()),
+                account_id: AccountId("antigravity:local".into()),
+                provider: ProviderKind::Antigravity,
+                cwd: "/work/app".into(),
+                rex_session: None,
+                rex_block: None,
+            })
+            .await
+            .unwrap();
+        let token = "test-hook-token";
+        let router = crate::http::router_with_auth(state.clone(), Some(token.to_owned()));
+
+        // 0. Unauthenticated or cross-origin requests are refused by the page guard.
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/sessions/wrapper-hook-1/approve-hook")
+                    .header("host", "127.0.0.1:7845")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&ApproveHookRequest {
+                            provider: ProviderKind::Antigravity,
+                            tool_name: "run_command".into(),
+                            kind: "command".into(),
+                            summary: "cargo test".into(),
+                            cwd: Some("/work/app".into()),
+                            reason: None,
+                            user_input: None,
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let post_hook = |session: &str, req: ApproveHookRequest| {
+            let router = router.clone();
+            let session = session.to_owned();
+            async move {
+                let body = serde_json::to_vec(&req).unwrap();
+                let resp = router
+                    .oneshot(
+                        Request::post(format!("/v1/sessions/{session}/approve-hook"))
+                            .header("host", "127.0.0.1:7845")
+                            .header("content-type", "application/json")
+                            .header("authorization", format!("Bearer {token}"))
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<ApproveHookResponse>(&bytes).unwrap()
+            }
+        };
+
+        // 1. Safe workspace command -> fast-allowed without waiting on remote judge.
+        let allowed = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test --workspace".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: Some("Run the tests".into()),
+            },
+        )
+        .await;
+        assert_eq!(allowed.decision, "allow", "{allowed:?}");
+
+        // 2. Hard-floor destructive command -> `ask` (and does NOT leave an orphaned Escalated record).
+        let blocked = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "rm -rf ~".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(blocked.decision, "ask", "{blocked:?}");
+
+        // 3. External `Cwd` pointing outside workspace disables fast-allow, blocks relative
+        //    deletes via the OUTSIDE hard floor (never consulting a judge), rejects control
+        //    characters, and treats `~`-prefixed `Cwd` as outside the workspace.
+        let ext_cwd = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test --workspace".into(),
+                cwd: Some("/other/repo".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(ext_cwd.decision, "ask", "{ext_cwd:?}");
+
+        let ext_delete = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "rm -rf important_files".into(),
+                cwd: Some("/Users/dev/Documents".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(ext_delete.decision, "ask", "{ext_delete:?}");
+        assert!(
+            !ext_delete.rationale.starts_with("No judge could decide"),
+            "external relative delete must hit hard floor before reaching any judge: {ext_delete:?}"
+        );
+
+        let tilde_cwd = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test --workspace".into(),
+                cwd: Some("~/Documents".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(tilde_cwd.decision, "ask", "{tilde_cwd:?}");
+
+        let ctrl_cwd = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test".into(),
+                cwd: Some("/work/app\n/etc".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(ctrl_cwd.decision, "ask", "{ctrl_cwd:?}");
+        assert!(ctrl_cwd.rationale.contains("control"), "{ctrl_cwd:?}");
+
+        let ext_edit = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "write_to_file".into(),
+                kind: "edit".into(),
+                summary: ".zshrc".into(),
+                cwd: Some("~".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(ext_edit.decision, "ask", "{ext_edit:?}");
+        assert!(
+            !ext_edit.rationale.starts_with("No judge could decide"),
+            "relative persistence edit from ~ must hit hard floor before judge: {ext_edit:?}"
+        );
+
+        // 4. Hidden bidirectional text and oversized requests fail safe to `ask`.
+        let hidden = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test\u{202E}evil".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(hidden.decision, "ask", "{hidden:?}");
+
+        let oversized = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "a".repeat(MAX_REQUEST_CHARS + 1),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(oversized.decision, "ask", "{oversized:?}");
+
+        // 5. Unknown session -> fails safe to `ask`.
+        let unknown = post_hook(
+            "wrapper-missing",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(unknown.decision, "ask", "{unknown:?}");
+
+        // 6. Toggling Vapor Approve off for the session immediately blocks fast-allow.
+        let subject = vapor_proto::session_approval::Subject {
+            host_id: state.host_id().0.clone(),
+            task_id: task.id.clone(),
+            created_at_secs: task.created_at_secs,
+            session_id: "wrapper-hook-1".into(),
+        };
+        let db = state.vapor_store().unwrap();
+        let (rev, enabled) = db.session_approval(&subject).unwrap();
+        assert!(enabled);
+        assert!(
+            db.change_session_approval(&subject, rev, false)
+                .unwrap()
+                .is_some()
+        );
+        let disabled = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test --workspace".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(disabled.decision, "ask", "{disabled:?}");
+        assert!(disabled.rationale.contains("turned off"), "{disabled:?}");
+
+        // Re-enable session approval, then disable via machine approvals.json -> fails safe to `ask`.
+        let (rev2, _) = db.session_approval(&subject).unwrap();
+        assert!(
+            db.change_session_approval(&subject, rev2, true)
+                .unwrap()
+                .is_some()
+        );
+        let cfg_dir = dir.path().join(".config/vapor");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("approvals.json"), r#"{"mode":"review"}"#).unwrap();
+        let review_mode = post_hook(
+            "wrapper-hook-1",
+            ApproveHookRequest {
+                provider: ProviderKind::Antigravity,
+                tool_name: "run_command".into(),
+                kind: "command".into(),
+                summary: "cargo test --workspace".into(),
+                cwd: Some("/work/app".into()),
+                reason: None,
+                user_input: None,
+            },
+        )
+        .await;
+        assert_eq!(review_mode.decision, "ask", "{review_mode:?}");
+
+        // 7. Only the final Approved decision was recorded (no orphaned non-final Escalated records).
+        let history = state.session_approvals(&task.id).unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert_eq!(history[0].state, ApprovalState::Approved);
     }
 }

@@ -457,43 +457,6 @@ fn malformed_visibility_or_native_id_cannot_promote_an_unusable_codex_row() {
 }
 
 #[test]
-fn registered_work_seat_binds_the_verified_identity_to_the_manager_launch_only() {
-    let env = Installation::new();
-    let mut seat = env.account(ProviderKind::Codex);
-    seat.id = AccountId(format!("{}{}", managed_codex::PREFIX, "a".repeat(64)));
-    seat.config_dir = None;
-    let node = env.script("node", "#!/bin/sh\nexit 0\n");
-    let route = ModelRoute {
-        account_id: seat.id.clone(),
-        provider: ProviderKind::Codex,
-        family: ModelFamily::Astra,
-        model: "gpt-9-astra".into(),
-        effort: "ultra".into(),
-        program: node.clone(),
-        discovered_program: Some(catalog::Program::inspect(&node).unwrap()),
-        profile_key: binding_key(&seat).unwrap(),
-        managed_identity: Some("b".repeat(64)),
-    };
-    assert!(route.matches_account(&seat));
-    seat.config_dir = Some(env.0.to_string_lossy().into_owned());
-    assert!(!route.matches_account(&seat));
-    let mut spec = vapor_core::contracts::SpawnSpec {
-        program: node.to_string_lossy().into_owned(),
-        argv: vec![],
-        env: vec![],
-        cwd: ".".into(),
-        initial_prompt_via_queue: true,
-    };
-    assert!(route.bind_spawn(&mut spec).is_err());
-    spec.env
-        .push(("VAPOR_MANAGED_CODEX_MODEL_BINDING".into(), String::new()));
-    route.bind_spawn(&mut spec).unwrap();
-    assert_eq!(spec.env[0].1, "b".repeat(64));
-    spec.program = "/usr/bin/codex".into();
-    assert!(route.bind_spawn(&mut spec).is_err());
-}
-
-#[test]
 fn forecast_ids_preserve_exact_versions_and_strip_only_native_google_effort() {
     use ProviderKind::*;
     for effort in ["low", "medium", "high", "xhigh", "max"] {

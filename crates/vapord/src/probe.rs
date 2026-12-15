@@ -35,9 +35,6 @@ use vapor_providers::claude_reset::{
 use vapor_providers::claude_usage::{is_weekly_reset_candidate, probe_claude_usage_sync};
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
-// The daemon already serializes probe passes. A permit owned by the blocking
-// job also survives a disconnected request until its authority finishes cleanup.
-static MANAGED_OBSERVER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -176,52 +173,8 @@ pub(crate) async fn probe_observations(
         .filter(|a| a.provider == ProviderKind::Antigravity)
         .count();
     for (idx, account) in accounts.iter().cloned().enumerate() {
-        if account.provider == ProviderKind::Codex {
-            if let Some(key) = account
-                .id
-                .0
-                .strip_prefix(vapor_providers::managed_codex::PREFIX)
-            {
-                let key = key.to_owned();
-                let home = home_dir.to_owned();
-                jobs.spawn(async move {
-                    let observed = if account.config_dir.is_none() {
-                        let permit = MANAGED_OBSERVER.acquire().await.ok()?;
-                        crate::blocking::run(move || {
-                            let _permit = permit;
-                            vapor_providers::managed_codex::observe(&home, &key)
-                        })
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                    } else {
-                        None
-                    };
-                    let mut account = account;
-                    let reason = observed
-                        .as_ref()
-                        .map_or("unavailable", |o| o.reason.as_str());
-                    account.readiness =
-                        vapor_providers::onboarding::managed_readiness(reason == "ready", reason);
-                    let identity = observed.as_ref().and_then(|o| {
-                        o.payer_key
-                            .clone()
-                            .and_then(|key| Identity::from_key(key, o.plan.as_deref()))
-                    });
-                    account.usage = observed.and_then(|o| o.usage);
-                    Some((idx, account, identity, false))
-                });
-                continue;
-            }
-            let effective = account
-                .config_dir
-                .as_ref()
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .unwrap_or_else(|| home_dir.join(".codex"));
-            if vapor_providers::managed_codex::owns_profile(home_dir, &effective) {
-                continue;
-            }
+        if vapor_providers::onboarding::is_retired_managed_codex(&account) {
+            continue;
         }
         let fallback = Arc::clone(&capacity);
         let bin = match account.provider {
@@ -1153,7 +1106,7 @@ mod tests {
         }
     }
 
-    // An inherited managed CODEX_HOME would cause the daemon to skip these probes.
+    // Pin the test fixture's CODEX_HOME to the temporary home directory.
     fn codex_account(home: &Path, name: &str) -> AccountRecord {
         AccountRecord {
             config_dir: Some(home.join(".codex").to_string_lossy().into_owned()),

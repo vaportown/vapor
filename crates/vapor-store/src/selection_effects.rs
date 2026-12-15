@@ -332,7 +332,7 @@ pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
 impl VaporStore {
     // A refusal may itself write a terminal receipt, so commit successful SQL on a logical
     // refusal. A storage error must roll back partial effects (including the general inbox ref).
-    fn selection_tx<T>(
+    pub(super) fn selection_tx<T>(
         &self,
         host: &str,
         work: impl FnOnce(&SqliteConn, &str) -> Result<T>,

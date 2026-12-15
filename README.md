@@ -188,12 +188,11 @@ vapor harness status
 vapor doctor
 ```
 
-Vapor checks the provider CLIs and supported local profile managers. Repeat the import after signing in or switching logins. A sample import with one new harness, one familiar login, and one work login that needs verification looks like this.
+Vapor checks the provider CLIs and local harness profiles. Repeat the import after signing in or switching logins. A sample import with one new harness and one familiar login looks like this.
 
 ```text
 Claude (default) · claude · Added to the pool
 Studio · codex · Already in the pool
-Work · codex · Verify with `vapor harness qualify codex:work`
 ```
 
 Read the service status and harness counts in `vapor doctor`. The command can exit successfully with the service offline. Confirm your sign-in in the client itself.
@@ -208,7 +207,7 @@ vapor claude --no-auto-approve --approvals off --permission-mode default
 
 A bare `vapor claude` can approve the launch folder and enable automatic permission review. See [session supervision](#session-supervision) before choosing defaults. For another client, start with `vapor codex` or `vapor agy`. [Compare launch settings](https://vapor.town/docs/getting-started#quickstart).
 
-A managed Codex harness uses its assigned host and session lock. Two profiles signed in to the same subscription share its limits. Antigravity uses one active login per host. [Set up separate sign-ins](docs/harness-sign-in.md).
+Two profiles signed in to the same subscription share its limits. Antigravity uses one active login per host. [Set up separate sign-ins](docs/harness-sign-in.md).
 
 On supported Antigravity versions, Vapor reads the Google email and plan from the local status line. The daemon checks again on the first usage probe after 11 minutes. The identity expires after 15 minutes or a failed verification. Syncing harnesses clears it and requests a fresh check.
 
@@ -290,8 +289,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor prs track` · `list` · `sweep` · `revivals` · `ack` · `forges` | Follow a change across restarts, inspect review activity, and save a follow-up for after the merge. [Review tracking](docs/session-messaging-and-pr-shepherd.md) |
 | `vapor msg send <id> "<text>" [--mode btw\|main\|urgent] [--expect-reply]` · `reply <correlation-id> "<text>"` | Ask a running session a question or answer one. [Choose a delivery mode](docs/session-messaging-and-pr-shepherd.md#delivery-modes). |
 | `vapor routing show` · `vapor routing preview <class>` · `vapor routing setup` | Read, preview, or discuss the model preferences on this host. |
-| `vapor harness import` | Discover local sign-ins, harness configuration folders, and work harnesses declared by a supported profile manager. |
-| `vapor harness qualify <harness-id>` | Verify an expired Codex work login on its assigned machine. |
+| `vapor harness import` | Discover local sign-ins and harness configuration folders. |
 | `vapor harness add --id claude:work --provider claude --label work --config-dir <dir>` | Add a harness from another sign-in directory. |
 | `vapor harness ls` · `vapor harness status` | List harnesses, readiness, active session counts, and config directories. |
 | `vapor harness hold <harness-id> [--until <time>]` · `unhold <harness-id>` | Hold routing of new sessions to a harness, or resume routing to it. With `--until`, routing resumes by itself at that time. A harness whose session reaches a usage limit is held this way until the reset its meters name. |
@@ -360,7 +358,7 @@ At a Codex limit, Vapor can try a banked reset before switching harnesses. If Co
 If a claim may have spent a credit, Vapor blocks another automatic claim on that harness until the recorded window ends. Without a usable reset time, this guard lasts six hours. To request another reset, run `vapor harness claim-reset <harness-id>` in your terminal outside a Vapor session.
 
 <!-- claim[reset.background] -->
-Even without a session, `vapord` can try a banked Codex reset. A fresh local reading must show a five-hour or weekly window at 100% with more than an hour left. The daemon skips held and managed harnesses and waits at least six hours between background attempts per harness. Starting `vapord` with `VAPOR_AUTO_CLAIM_RESET=0` disables only background claims.
+Even without a session, `vapord` can try a banked Codex reset. A fresh local reading must show a five-hour or weekly window at 100% with more than an hour left. The daemon skips held harnesses and waits at least six hours between background attempts per harness. Starting `vapord` with `VAPOR_AUTO_CLAIM_RESET=0` disables only background claims.
 
 <!-- claim[reset.claude] -->
 To inspect a Claude offer without using it, open [Claude usage settings](https://claude.ai/settings/usage) yourself. To request one on Mac, run `vapor harness claim-reset claude:work` with your harness ID. The built-in flow uses Vapor Browser to match your sign-in email and find exactly one eligible **Reset for free** button. Check your usage after submission. See [which Mac actions can redeem an offer](https://vapor.town/docs/reset-claiming).

@@ -19,10 +19,12 @@
 //! A fourth, [`Inbox`], types the one-line messages the daemon holds for the session,
 //! under the same rules as [`Continuation`].
 
+use crate::approvals::ApprovalNotice;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_core::typed_input::{self, TypedTextRefused};
+use vapor_proto::session_input;
 use vapor_proto::{
     AttentionKind, InboxMessage, InboxSettle, LiveActivity, PoolEvent, SessionActivity, SessionId,
     TaskAttention,
@@ -908,6 +910,10 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
     LiveActivity::Working
 }
 
+/// A request closed without a new report from the client. The session
+/// remains active, but this does not establish work or a successful switch.
+pub(crate) const AWAITING_CLIENT: &str = "Waiting for client status";
+
 /// Decides when a change of status is worth telling the daemon.
 #[derive(Debug)]
 pub struct StatusTracker {
@@ -921,6 +927,8 @@ pub struct StatusTracker {
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
     /// and must be reported on the same tick without waiting out `needs_you_hold`.
     hold_immediate: bool,
+    /// The last request until a different status reaches the daemon.
+    last_approval: Option<ApprovalNotice>,
     desired: Option<Status>,
     desired_since: Instant,
     desired_since_secs: u64,
@@ -936,6 +944,7 @@ impl StatusTracker {
             base: None,
             hold: None,
             hold_immediate: false,
+            last_approval: None,
             desired: None,
             desired_since: now,
             desired_since_secs: 0,
@@ -962,6 +971,64 @@ impl StatusTracker {
     pub fn set_hold_immediate(&mut self, status: Option<Status>) {
         self.hold_immediate = status.is_some();
         self.hold = status;
+    }
+
+    /// One permission menu can replace another without an idle frame between
+    /// them. A confirmed handoff takes effect even during the folder delay.
+    // spec[impl approval-request.left-needs-you]
+    pub(crate) fn sync_permission(
+        &mut self,
+        question: Option<&'static str>,
+        approval: Option<ApprovalNotice>,
+        drawn: bool,
+    ) {
+        if !matches!(self.hold_kind(), None | Some(AttentionKind::Permission)) {
+            return;
+        }
+        if let Some(notice) = approval {
+            let ApprovalNotice::Waiting { sequence, message } = notice else {
+                // A review replaces the previous wait even when the client
+                // hasn't reported an activity. Keep the client's own status
+                // for when the review ends.
+                // spec[impl approval-request.review-not-needs-you]
+                self.set_hold(Some(Status::working()));
+                return;
+            };
+            if self.hold_immediate && self.last_approval == Some(notice) {
+                return;
+            }
+            // The daemon folds identical permission messages into one wait.
+            // Distinguish consecutive requests even within the same second.
+            let text = match self.last_approval {
+                Some(ApprovalNotice::Waiting {
+                    sequence: prior,
+                    message: reason,
+                }) if prior != sequence && reason == message => {
+                    format!("Request {sequence}. {message}")
+                }
+                _ => message.to_owned(),
+            };
+            self.set_hold_immediate(Some(Status::needs_you(AttentionKind::Permission, text)));
+            self.last_approval = Some(notice);
+            return;
+        }
+        let Some(message) = question else {
+            // Preserve the question until the first complete redraw after a resize.
+            if drawn && self.hold.is_some() {
+                self.set_hold(None);
+            }
+            return;
+        };
+        if !self.hold_immediate
+            && self
+                .hold
+                .as_ref()
+                .and_then(|s| s.attention.as_ref())
+                .is_some_and(|(_, held)| held == message)
+        {
+            return;
+        }
+        self.set_hold(Some(Status::needs_you(AttentionKind::Permission, message)));
     }
 
     /// The hold's kind, if one is set.
@@ -1001,35 +1068,63 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
-        let desired = self.hold.clone().or_else(|| self.base.clone());
-        if desired != self.desired {
-            self.desired = desired;
+        let desired = self.hold.as_ref().or(self.base.as_ref());
+        if desired != self.desired.as_ref() {
+            self.desired = desired.cloned();
             self.desired_since = now;
             self.desired_since_secs = now_secs;
         }
-        let desired = self.desired.clone()?;
-        if self.sent.as_ref() == Some(&desired) {
+        let Some(desired) = desired else {
+            // A withdrawal can be the last thing a quiet client shows.
+            // Clear a published permission once, without inferring that
+            // the client accepted an answer or has an empty prompt.
+            // spec[impl notification.needs-you.withdrawn]
+            // A clipped question has no approval record. Retire the wait
+            // we published even in that case.
+            if !matches!(
+                self.sent.as_ref()?.attention,
+                Some((AttentionKind::Permission, _))
+            ) {
+                return None;
+            }
+            self.last_approval = None;
+            self.sent = None;
+            return Some(PoolEvent::SessionStatus {
+                session_id: self.session_id.clone(),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(AWAITING_CLIENT.into()),
+            });
+        };
+        if self.sent.as_ref() == Some(desired) {
             return None;
         }
-        if desired.activity == SessionActivity::NeedsYou {
+        // A confirmed approval handoff must not wait on an unrelated
+        // launch answerer's grace period.
+        if desired.activity == SessionActivity::NeedsYou && !self.hold_immediate {
             if answering {
                 self.desired_since = now;
                 return None;
             }
-            let immediate = self.hold.is_some() && self.hold_immediate;
-            if !immediate && now.duration_since(self.desired_since) < self.needs_you_hold {
+            if now.duration_since(self.desired_since) < self.needs_you_hold {
                 return None;
             }
+        }
+        if !self.hold_immediate {
+            self.last_approval = None;
         }
         self.sent = Some(desired.clone());
         Some(PoolEvent::SessionStatus {
             session_id: self.session_id.clone(),
             activity: desired.activity,
-            attention: desired.attention.map(|(kind, message)| TaskAttention {
-                kind,
-                message,
-                since_secs: self.desired_since_secs,
-            }),
+            attention: desired
+                .attention
+                .clone()
+                .map(|(kind, message)| TaskAttention {
+                    kind,
+                    message,
+                    since_secs: self.desired_since_secs,
+                }),
             detail: desired.detail.map(|activity| activity.label().to_owned()),
         })
     }
@@ -1283,12 +1378,9 @@ impl Continuation {
 
 /// A message is typed only once the person's last keystroke is older than this.
 pub const INBOX_PERSON_QUIET_MS: u64 = 3_000;
-/// The longest line typed, in characters, [`INBOX_PREFIX`] included. A client shows a
-/// longer paste as a placeholder, not as text: the composer would never be seen to
-/// hold the message, and the placeholder would sit in it.
+#[cfg(test)]
 const INBOX_MAX_TYPED: usize = vapor_proto::selection_effects::MAX_TYPED;
-/// The longest message typed, in characters, before [`INBOX_PREFIX`]. The daemon
-/// allows twice as much; the rest is cut.
+#[cfg(test)]
 const INBOX_MAX_TEXT: usize = INBOX_MAX_TYPED - INBOX_PREFIX.len();
 /// Every message is typed behind this, so its first character is never one a client
 /// reads as a command: `/` for a slash command, `!` for a shell line, `#` for a note.
@@ -1306,6 +1398,8 @@ pub const INBOX_WRITE_FAILED: &str = "write_failed";
 pub const INBOX_SESSION_ENDED: &str = "session_ended";
 /// Outcome of a message the typing rules refused; nothing of it was typed.
 pub const INBOX_REFUSED: &str = "refused";
+/// Outcome of a message longer than the inline typing limit; nothing of it was typed.
+pub const INBOX_TOO_LONG: &str = "too_long";
 /// Outcome of a message whose Enter went in, after which the screen showed neither a
 /// turn, nor the message, nor an empty prompt the person had left alone.
 pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
@@ -1373,11 +1467,7 @@ pub struct Inbox {
     unconfirmed: Option<InboxWrite>,
 }
 
-/// `text` as the one line that is typed, without [`INBOX_PREFIX`]: control characters
-/// and line separators become spaces, runs of spaces collapse, and the rest is cut at
-/// [`INBOX_MAX_TEXT`] characters. Format characters are dropped, and so is every `@`,
-/// which opens a client's file picker. The daemon sends one line already; an escape
-/// sequence must never reach the client from here whatever it sent.
+#[cfg(test)]
 fn inbox_line(text: &str) -> String {
     inbox_line_with_limit(text, INBOX_MAX_TEXT)
 }
@@ -1397,6 +1487,13 @@ impl Inbox {
         }
     }
 
+    pub(crate) fn confirming_reply(&self) -> bool {
+        self.typing.as_ref().is_some_and(|t| {
+            matches!(t.step, InboxStep::Started { .. })
+                && t.message.id.starts_with(session_input::INBOX_REF)
+        })
+    }
+
     /// Takes a message the daemon handed over. One whose id was offered before is not
     /// typed again: if its outcome is known, the outcome is reported once more.
     pub fn offer(&mut self, message: InboxMessage) {
@@ -1405,14 +1502,30 @@ impl Inbox {
             Some(None) => {}
             None => {
                 self.remember(&message.id);
-                let line = if matches!(
-                    message.delivery_mode,
-                    vapor_proto::MessageDeliveryMode::BtwSideChat
-                ) {
-                    inbox_line_with_limit(&message.text, INBOX_MAX_TEXT.saturating_sub(5))
-                } else {
-                    inbox_line(&message.text)
-                };
+                // A person's reviewed line must arrive unchanged or be refused whole.
+                if let Some(id) = message.id.strip_prefix(session_input::INBOX_REF) {
+                    if message.selection_binding.as_ref().is_some_and(|b| {
+                        b.provider != vapor_proto::ProviderKind::Codex
+                            || !vapor_vt::codex_reply_ambiguous(&message.text)
+                    }) && message.delivery_mode == vapor_proto::MessageDeliveryMode::MainTurn
+                        && vapor_proto::selection_effects::request_id(id)
+                        && session_input::valid_text(&message.text)
+                    {
+                        self.waiting.push_back(message);
+                    } else {
+                        self.settle(message.id, INBOX_REFUSED);
+                    }
+                    return;
+                }
+                let limit = vapor_core::messaging::max_inbox_text_chars(message.delivery_mode);
+                let line =
+                    match vapor_proto::selection_effects::inbox_line_exact(&message.text, limit) {
+                        Ok(line) => line,
+                        Err(_) => {
+                            self.settle(message.id, INBOX_TOO_LONG);
+                            return;
+                        }
+                    };
                 if line.is_empty() {
                     self.settle(message.id, INBOX_EMPTY);
                 } else {
@@ -1465,6 +1578,19 @@ impl Inbox {
         self.typing.is_some()
     }
 
+    /// Whether the message currently in the composer may be submitted while the
+    /// client is actively working (`/btw` side-chat or urgent interrupt).
+    #[must_use]
+    pub fn typing_allows_working(&self) -> bool {
+        self.typing.as_ref().is_some_and(|t| {
+            matches!(
+                t.message.delivery_mode,
+                vapor_proto::MessageDeliveryMode::BtwSideChat
+                    | vapor_proto::MessageDeliveryMode::UrgentInterrupt
+            )
+        })
+    }
+
     /// The bytes [`InboxAction::Type`] asked for were refused and none were written: a
     /// frame was part-way drawn, or the screen offered paid usage. Text that never went
     /// in is typed later, from the start. A first Enter that never went in is tried
@@ -1473,10 +1599,18 @@ impl Inbox {
     pub fn withheld(&mut self) {
         match (self.unconfirmed.take(), self.typing.take()) {
             (Some(InboxWrite::Text), Some(typing)) => {
+                if typing.message.id.starts_with(session_input::INBOX_REF) {
+                    self.settle(typing.message.id, INBOX_REFUSED);
+                    return;
+                }
                 self.waiting.push_front(typing.message);
                 self.idle_since = None;
             }
             (Some(InboxWrite::Enter), Some(mut typing)) => {
+                if typing.message.id.starts_with(session_input::INBOX_REF) {
+                    self.settle(typing.message.id, InboxSettle::LEFT_IN_EDITOR);
+                    return;
+                }
                 if typing.enters == 1 {
                     typing.enters = 0;
                     typing.step = InboxStep::Enter;
@@ -1615,7 +1749,20 @@ impl Inbox {
                     self.unconfirmed = Some(InboxWrite::Enter);
                     return InboxAction::Type(b"\r".to_vec());
                 }
-                InboxStep::Started { .. } if working && !allows_while_working => InboxSettle::SENT,
+                InboxStep::Started { .. }
+                    if person_typed_since
+                        && typing.message.id.starts_with(session_input::INBOX_REF) =>
+                {
+                    INBOX_UNCONFIRMED
+                }
+                InboxStep::Started { .. }
+                    if working
+                        && !allows_while_working
+                        && (!typing.message.id.starts_with(session_input::INBOX_REF)
+                            || (at_empty_prompt && clear_to_submit)) =>
+                {
+                    InboxSettle::SENT
+                }
                 InboxStep::Started { until } if now < until => return InboxAction::Nothing,
                 InboxStep::Started { .. } => {
                     if draft_shown(&typing.message.text) {
@@ -1633,12 +1780,9 @@ impl Inbox {
                             return InboxAction::Type(b"\r".to_vec());
                         }
                         InboxSettle::LEFT_IN_EDITOR
-                    } else if (at_empty_prompt || allows_while_working)
-                        && clear_to_submit
-                        && !person_typed_since
-                    {
-                        // The client took the message and its turn was over before it
-                        // was seen, or handled a /btw side-chat while working.
+                    } else if at_empty_prompt && clear_to_submit && !person_typed_since {
+                        // A turn already running before the paste proves nothing
+                        // about delivery. Confirm an empty composer after Enter.
                         InboxSettle::SENT
                     } else {
                         INBOX_UNCONFIRMED
@@ -1652,6 +1796,21 @@ impl Inbox {
                 Some((id, outcome)) => InboxAction::Settled { id, outcome },
                 None => InboxAction::Nothing,
             };
+        }
+        // A claim takes one idle opportunity. If local input, another turn or a
+        // question got there first, the host must not submit it at a later prompt.
+        let recently_typed =
+            last_typed_ms.is_some_and(|at| now_ms.saturating_sub(at) <= INBOX_PERSON_QUIET_MS);
+        if (!at_empty_prompt || !clear_to_submit || working || recently_typed)
+            && self
+                .waiting
+                .front()
+                .is_some_and(|m| m.id.starts_with(session_input::INBOX_REF))
+        {
+            let m = self.waiting.pop_front().expect("the claimed reply");
+            self.settle(m.id, INBOX_REFUSED);
+            let (id, outcome) = self.settled.pop_front().expect("refused reply");
+            return InboxAction::Settled { id, outcome };
         }
         let next_allows_working = self.waiting.front().is_some_and(|m| {
             matches!(
@@ -1668,7 +1827,7 @@ impl Inbox {
         if self.waiting.is_empty() || now.duration_since(idle_since) < self.pace.idle_settle {
             return InboxAction::Nothing;
         }
-        if last_typed_ms.is_some_and(|at| now_ms.saturating_sub(at) <= INBOX_PERSON_QUIET_MS) {
+        if recently_typed {
             return InboxAction::Nothing;
         }
         let Some(message) = self.waiting.pop_front() else {
@@ -2346,6 +2505,147 @@ mod tests {
         assert_eq!(tracker.poll(t5, 109, false), None, "still working, as sent");
     }
 
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn approval_notice_is_immediate_during_another_answerers_grace_period() {
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        tracker.sync_permission(
+            None,
+            Some(ApprovalNotice::Waiting {
+                sequence: 1,
+                message: "Review timed out",
+            }),
+            true,
+        );
+        let (_, attention) = status_event(tracker.poll(start, 1, true)).unwrap();
+        assert_eq!(attention.unwrap().message, "Review timed out");
+        assert!(tracker.poll(start, 2, false).is_none());
+        tracker.sync_permission(Some("Folder question"), None, true);
+        assert!(tracker.poll(start, 3, false).is_none());
+        let later = start + NEEDS_YOU_HOLD;
+        let (_, attention) = status_event(tracker.poll(later, 4, false)).unwrap();
+        assert_eq!(attention.unwrap().message, "Folder question");
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_clears_once_when_a_full_redraw_supplies_no_activity() {
+        let now = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
+        tracker.sync_permission(
+            None,
+            Some(ApprovalNotice::Waiting {
+                sequence: 1,
+                message: "Review timed out",
+            }),
+            true,
+        );
+        assert!(matches!(
+            tracker.poll(now, 1, false),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                ..
+            })
+        ));
+        tracker.forget_base();
+        tracker.sync_permission(None, None, false);
+        assert!(tracker.poll(now, 1, false).is_none());
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Permission));
+        tracker.sync_permission(None, None, true);
+        assert!(
+            matches!(tracker.poll(now,2,false),
+                Some(PoolEvent::SessionStatus {activity:SessionActivity::Working,attention:None,detail:Some(detail),..})
+                if detail=="Waiting for client status"
+            ),
+            "the last request left an open notification"
+        );
+        assert!(tracker.poll(now, 3, false).is_none());
+        assert!(!tracker.is_idle() && !tracker.is_working());
+        assert_eq!(tracker.working_detail(), None);
+        tracker.set_base(Status::working());
+        assert!(matches!(tracker.poll(now,4,false),
+            Some(PoolEvent::SessionStatus {activity:SessionActivity::Working,attention:None,detail:Some(detail),..})
+            if detail=="Working"
+        ));
+    }
+
+    // spec[verify approval-request.review-not-needs-you]
+    #[test]
+    fn approval_notice_during_review_preserves_unrelated_holds_and_the_client_status() {
+        let now = Instant::now();
+        for kind in [AttentionKind::Error, AttentionKind::Limit] {
+            let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
+            tracker.set_base(Status::idle());
+            tracker.set_hold(Some(Status::needs_you(kind, "Other hold")));
+            tracker.sync_permission(None, Some(ApprovalNotice::Reviewing), true);
+            assert_eq!(tracker.hold_kind(), Some(kind));
+            tracker.set_hold(None);
+            tracker.sync_permission(None, Some(ApprovalNotice::Reviewing), true);
+            assert_eq!(
+                status_event(tracker.poll(now, 1, true)),
+                Some((SessionActivity::Working, None))
+            );
+            assert!(
+                !tracker.is_idle() && !tracker.is_working(),
+                "review isn't client activity"
+            );
+            tracker.sync_permission(None, None, true);
+            assert!(tracker.is_idle());
+            assert_eq!(
+                status_event(tracker.poll(now, 2, false)),
+                Some((SessionActivity::Idle, None))
+            );
+        }
+    }
+
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn approval_notice_tracks_the_question_on_screen_without_an_idle_gap() {
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        tracker.sync_permission(Some("Folder question"), None, true);
+        assert!(tracker.poll(start, 1, false).is_none());
+
+        let mut t = start + Duration::from_millis(1);
+        for (time, message) in [(2, "Review timed out"), (3, "Command wraps")] {
+            let notice = Some(ApprovalNotice::Waiting {
+                sequence: time,
+                message,
+            });
+            tracker.sync_permission(None, notice, true);
+            let (activity, attention) = status_event(tracker.poll(t, time, false)).unwrap();
+            assert_eq!(activity, SessionActivity::NeedsYou);
+            let reported = attention.unwrap();
+            assert_eq!(reported.kind, AttentionKind::Permission);
+            assert_eq!(reported.message, message);
+            assert_eq!(reported.since_secs, time);
+            tracker.sync_permission(None, notice, true);
+            assert!(tracker.poll(t, time, false).is_none());
+            tracker.sync_permission(None, None, false);
+            assert_eq!(tracker.hold_kind(), Some(AttentionKind::Permission));
+            t += Duration::from_secs(1);
+        }
+        tracker.sync_permission(None, None, true);
+        assert_eq!(
+            status_event(tracker.poll(t, 4, false)),
+            Some((SessionActivity::Idle, None))
+        );
+
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, "Limit")));
+        tracker.sync_permission(
+            None,
+            Some(ApprovalNotice::Waiting {
+                sequence: 4,
+                message: "Command wraps",
+            }),
+            true,
+        );
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Limit));
+    }
+
     #[test]
     fn a_hold_outranks_what_the_client_reports_until_it_is_cleared() {
         let start = Instant::now();
@@ -3021,6 +3321,219 @@ mod tests {
     const INBOX_ID: &str = "landing/7/failed/abc/1";
     const INBOX_TYPED: &str = "Vapor: Check lint failed.";
 
+    const REPLY: &str = "person/0123456789abcdef0123456789abcdef";
+    const RAW: &str = "Yes, keep  both résumé files.";
+
+    fn reply() -> InboxMessage {
+        let mut msg = message(REPLY, RAW);
+        msg.selection_binding = Some(vapor_proto::selection_effects::SelectionBinding {
+            pid: std::process::id(),
+            child_pid: 41,
+            provider: vapor_proto::ProviderKind::Claude,
+            payer: "sample".into(),
+        });
+        msg
+    }
+
+    fn reply_ready() -> (Inbox, Instant) {
+        let start = Instant::now();
+        let mut inbox = Inbox::new(Pace::default());
+        assert_eq!(
+            blind(&mut inbox, quiet(start, Duration::ZERO)),
+            InboxAction::Nothing
+        );
+        inbox.offer(reply());
+        (inbox, start)
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn person_reply_keeps_the_exact_text_and_submits_at_most_once() {
+        for working in [true, false] {
+            let (mut inbox, start) = reply_ready();
+            inbox.offer(reply());
+            assert_eq!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(RAW.as_bytes().to_vec())
+            );
+            let at = IDLE_SETTLE + ENTER_DELAY;
+            let mut shown = |text: &str| {
+                assert_eq!(text, RAW);
+                true
+            };
+            assert_eq!(
+                inbox.tick(drafted(start, at), &TermModes::default(), &mut shown),
+                enter()
+            );
+            let result = if working {
+                blind(
+                    &mut inbox,
+                    Observed {
+                        working: true,
+                        ..quiet(start, at + ENTER_DELAY)
+                    },
+                )
+            } else {
+                inbox.tick(
+                    drafted(start, at + ANSWER_GRACE),
+                    &TermModes::default(),
+                    &mut shown,
+                )
+            };
+            let expected = settled(
+                REPLY,
+                if working {
+                    InboxSettle::SENT
+                } else {
+                    InboxSettle::LEFT_IN_EDITOR
+                },
+            );
+            assert_eq!(result, expected);
+            inbox.offer(reply());
+            assert_eq!(
+                blind(&mut inbox, quiet(start, Duration::from_secs(12))),
+                expected
+            );
+            assert!(!inbox.holding());
+        }
+    }
+
+    #[test]
+    fn person_reply_recognizes_codex_choice_text_before_pasting_it() {
+        for text in [
+            "Yes, keep  both résumé files.",
+            "no",
+            "1. Draft",
+            "Ask Codex to do anything",
+        ] {
+            let mut request = reply();
+            request.text = text.into();
+            request.selection_binding.as_mut().unwrap().provider = vapor_proto::ProviderKind::Codex;
+            let mut inbox = Inbox::new(Pace::default());
+            let start = Instant::now();
+            blind(&mut inbox, quiet(start, Duration::ZERO));
+            inbox.offer(request);
+            assert_eq!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                settled(REPLY, INBOX_REFUSED)
+            );
+        }
+    }
+
+    #[test]
+    fn person_reply_needs_the_editor_to_clear_after_enter() {
+        let (mut inbox, start) = reply_ready();
+        let at = IDLE_SETTLE + ENTER_DELAY;
+        assert_eq!(
+            blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+            InboxAction::Type(RAW.as_bytes().to_vec())
+        );
+        assert_eq!(
+            inbox.tick(drafted(start, at), &TermModes::default(), &mut |_| true),
+            enter()
+        );
+        let mut busy = drafted(start, at + ENTER_DELAY);
+        busy.working = true;
+        assert_eq!(blind(&mut inbox, busy), InboxAction::Nothing);
+        busy.at_empty_prompt = true;
+        assert_eq!(blind(&mut inbox, busy), settled(REPLY, InboxSettle::SENT));
+    }
+
+    // spec[verify typed-prompt.refuse-control]
+    #[test]
+    fn person_reply_refuses_a_changed_command_or_missing_recipient_whole() {
+        for invalid in [
+            "",
+            "This\nis a command",
+            "/command",
+            "@file",
+            " trailing ",
+            &"x".repeat(501),
+        ] {
+            let mut item = reply();
+            item.text = invalid.into();
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(item);
+            assert_eq!(
+                blind(&mut inbox, quiet(Instant::now(), Duration::ZERO)),
+                settled(REPLY, INBOX_REFUSED)
+            );
+            assert!(!inbox.holding());
+        }
+        for mut item in [message(REPLY, RAW), reply()] {
+            if item.selection_binding.is_some() {
+                item.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
+            }
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(item);
+            assert_eq!(
+                blind(&mut inbox, quiet(Instant::now(), Duration::ZERO)),
+                settled(REPLY, INBOX_REFUSED)
+            );
+        }
+    }
+
+    #[test]
+    fn person_reply_cannot_wait_out_a_racing_turn_question_or_local_edit() {
+        for i in 0..4 {
+            let (mut inbox, start) = reply_ready();
+            let mut frame = quiet(start, IDLE_SETTLE);
+            match i {
+                0 => frame.working = true,
+                1 => frame.clear_to_submit = false,
+                2 => frame.at_empty_prompt = false,
+                _ => frame.last_typed_ms = Some(frame.now_ms),
+            }
+            assert_eq!(blind(&mut inbox, frame), settled(REPLY, INBOX_REFUSED));
+            assert!(!inbox.holding());
+            assert_eq!(
+                blind(&mut inbox, quiet(start, Duration::from_secs(9))),
+                InboxAction::Nothing
+            );
+        }
+    }
+
+    #[test]
+    fn person_reply_does_not_submit_a_different_draft_or_after_rotation() {
+        for i in 0..5 {
+            let (mut inbox, start) = reply_ready();
+            assert!(matches!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(_)
+            ));
+            let mut frame = drafted(start, IDLE_SETTLE + ENTER_DELAY);
+            match i {
+                0 => frame.last_typed_ms = Some(frame.now_ms),
+                1 => frame.clear_to_submit = false,
+                2 => inbox.verify_selection_recipient(
+                    42,
+                    vapor_proto::ProviderKind::Claude,
+                    "sample",
+                ),
+                3 => inbox.verify_selection_recipient(
+                    41,
+                    vapor_proto::ProviderKind::Claude,
+                    "another",
+                ),
+                _ => {
+                    assert_eq!(
+                        inbox.tick(frame, &TermModes::default(), &mut |_| false),
+                        InboxAction::Nothing
+                    );
+                    frame.now += ANSWER_GRACE;
+                }
+            }
+            assert!(matches!(
+                blind(&mut inbox, frame),
+                InboxAction::Settled {
+                    outcome: InboxSettle::LEFT_IN_EDITOR | INBOX_UNCONFIRMED,
+                    ..
+                }
+            ));
+            assert!(!inbox.holding());
+        }
+    }
+
     fn message(id: &str, text: &str) -> InboxMessage {
         InboxMessage::simple(id, text)
     }
@@ -3220,18 +3733,38 @@ mod tests {
         assert_eq!(inbox_line("naïve café 日本語 🙂"), "naïve café 日本語 🙂");
 
         // The typed line, prefix included, stays short enough that a client shows it
-        // as text and not as a placeholder for a paste.
+        // as text and not as a placeholder for a paste. Oversized messages are refused
+        // whole rather than silently truncated mid-sentence.
         assert_eq!(inbox_line(&"x".repeat(2_000)).chars().count(), 493);
         let cut = inbox_line("é ".repeat(700).as_str());
         assert_eq!(cut.chars().count(), 493);
         assert!(cut.ends_with('é'));
-        for sent in ["x".repeat(2_000), "é ".repeat(700), "ab ".repeat(700)] {
+        for sent in ["x".repeat(493), "é".repeat(493)] {
             let mut inbox = Inbox::new(Pace::default());
-            inbox.offer(message("long", &sent));
+            inbox.offer(message("exact", &sent));
             let typed = &inbox.waiting[0].text;
             assert!(typed.starts_with(INBOX_PREFIX) && !typed.ends_with(' '));
-            assert!((498..=500).contains(&typed.chars().count()), "{typed}");
+            assert_eq!(typed.chars().count(), 500, "{typed}");
         }
+        for sent in ["x".repeat(494), "é ".repeat(700), "ab ".repeat(700)] {
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(message("long", &sent));
+            assert!(inbox.waiting.is_empty());
+            assert_eq!(
+                inbox.tick(quiet(start, Duration::from_secs(10)), &modes, &mut no_read),
+                settled("long", INBOX_TOO_LONG)
+            );
+        }
+        // A /btw message over its 488-character budget is also refused whole rather than cut.
+        let mut over_btw = message("long-btw", &"x".repeat(489));
+        over_btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(over_btw);
+        assert!(inbox.waiting.is_empty());
+        assert_eq!(
+            inbox.tick(quiet(start, Duration::from_secs(10)), &modes, &mut no_read),
+            settled("long-btw", INBOX_TOO_LONG)
+        );
 
         // Nothing to type: reported, and never typed.
         let mut inbox = Inbox::new(Pace::default());
@@ -3739,6 +4272,59 @@ mod tests {
             blind(&mut inbox, quiet(start, entered + Duration::from_secs(60))),
             InboxAction::Nothing
         );
+    }
+
+    #[test]
+    fn working_delivery_needs_an_empty_composer_to_confirm_the_message() {
+        use vapor_proto::MessageDeliveryMode::{BtwSideChat, UrgentInterrupt};
+        for mode in [BtwSideChat, UrgentInterrupt] {
+            for bracketed_paste in [false, true] {
+                for empty in [false, true] {
+                    let start = Instant::now();
+                    let mut inbox = Inbox::new(Pace::default());
+                    let mut msg = message(INBOX_ID, "Progress?");
+                    msg.delivery_mode = mode;
+                    inbox.offer(msg);
+                    let modes = TermModes {
+                        bracketed_paste,
+                        ..TermModes::default()
+                    };
+                    let working = |after, at_empty_prompt| Observed {
+                        working: true,
+                        at_empty_prompt,
+                        ..quiet(start, after)
+                    };
+                    assert_eq!(
+                        blind(&mut inbox, working(Duration::ZERO, true)),
+                        InboxAction::Nothing
+                    );
+                    assert!(matches!(
+                        inbox.tick(working(IDLE_SETTLE, true), &modes, &mut |_| unreachable!()),
+                        InboxAction::Type(_)
+                    ));
+                    let entered = IDLE_SETTLE + ENTER_DELAY;
+
+                    assert_eq!(
+                        inbox.tick(working(entered, false), &modes, &mut |_| true),
+                        enter()
+                    );
+                    // An incomplete frame can show neither the draft nor an empty composer.
+                    let after = working(entered + ANSWER_GRACE, empty);
+                    assert_eq!(
+                        inbox.tick(after, &modes, &mut |_| false),
+                        settled(
+                            INBOX_ID,
+                            if empty {
+                                InboxSettle::SENT
+                            } else {
+                                INBOX_UNCONFIRMED
+                            }
+                        ),
+                        "{mode:?}, paste={bracketed_paste}, empty={empty}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

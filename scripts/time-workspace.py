@@ -16,13 +16,15 @@ from pathlib import Path
 
 CRATES = Path(__file__).resolve().parents[1] / "crates"
 PTY = "e2e_pty_rotation"
-# Start the longest suites first. Each free worker takes the next target.
+# Start the longest suites first, pairing CPU-bound suites with the two large
+# SQLite unit suites before starting daemon_api so three fsync-heavy binaries
+# do not contend simultaneously on four-vCPU hosted runners.
 EARLY = (
     ("vapor-store", "lib"), ("vapord", "lib"), ("vapor", "lib"),
-    ("vapord", "daemon_api"), ("vapor-sim", "dst_suite"),
-    ("vapor-app-core", "lib"), ("vapor-core", "lib"), ("vapor-device", "lib"),
-    ("vapor-search", "lib"), ("vapor-providers", "lib"), ("vapor-tui", "lib"),
-    ("vapor-program", "engine"), ("vapor-sim", "dst_tui_chaos"),
+    ("vapor-sim", "dst_suite"), ("vapor-app-core", "lib"), ("vapor-core", "lib"),
+    ("vapor-providers", "lib"), ("vapord", "daemon_api"), ("vapor-device", "lib"),
+    ("vapor-search", "lib"), ("vapor-tui", "lib"), ("vapor-program", "engine"),
+    ("vapor-sim", "dst_tui_chaos"),
 )
 
 

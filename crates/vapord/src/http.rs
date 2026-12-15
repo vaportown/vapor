@@ -223,10 +223,6 @@ fn scoped_router(
                 get(crate::routing_preview::launch_orders),
             )
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
-            .route(
-                "/v1/accounts/{id}/qualify",
-                post(crate::qualification::qualify),
-            )
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
             .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))
@@ -236,9 +232,14 @@ fn scoped_router(
                 "/v1/sessions/{id}/inbox/{message}",
                 post(crate::inbox::settle),
             )
-            // Courteous session messaging, PR shepherding, and landings either
-            // inject prompts into live sessions or run `gh` with the person's
-            // forge sign-in, so their routes sit behind the local page guard.
+            // Native approval hooks, courteous session messaging, PR shepherding,
+            // and landings sit behind the local page guard.
+            .merge(crate::events_v2::guarded(
+                crate::approvals::hook_routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
             .merge(crate::events_v2::guarded(
                 crate::inbox::messaging_routes(),
                 state.clone(),
