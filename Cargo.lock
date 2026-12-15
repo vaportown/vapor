@@ -4549,6 +4549,7 @@ dependencies = [
  "fips204",
  "http",
  "libmimalloc-sys",
+ "miniz_oxide 0.9.1",
  "proptest",
  "ring",
  "serde",

@@ -45,6 +45,7 @@ pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod fuel_field;
 pub mod fuel_views;
 pub mod plugins;
+mod schema;
 pub mod scrub;
 mod search_source;
 pub mod selection_effects;
@@ -152,7 +153,7 @@ struct StoreInner {
 // Replace the trigger atomically. Keep the v2 marker so an older installation
 // reuses these triggers without installing a second, conflicting one.
 fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
-    const CLOCKS: &str = include_str!("forum_clocks.sql");
+    let [_, clocks, ..] = schema::scripts()?;
     if conn
         .query(
             "SELECT 1 FROM _vapor_meta WHERE key='forum_clock_append_v3'",
@@ -164,7 +165,7 @@ fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
             "DROP TRIGGER IF EXISTS trg_forum_change_clocks;
              DROP TRIGGER IF EXISTS trg_forum_append_clocks;",
         )?;
-        conn.exec_batch(CLOCKS)?;
+        conn.exec_batch(clocks)?;
         conn.execute(
             "INSERT OR IGNORE INTO _vapor_meta(key,value)
              VALUES('forum_clock_json_v2','1'),('forum_clock_append_v3','1')",
@@ -172,35 +173,36 @@ fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
         )?;
         return Ok(());
     }
-    conn.exec_batch(CLOCKS)
+    conn.exec_batch(clocks)
 }
 
 // Commit the tables, indexes and replacement triggers together. On a fresh
 // host this pays for one durable flush instead of one per schema statement.
 fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
-    conn.exec_batch(SCHEMA_SQL)?;
+    let [
+        initial,
+        _,
+        before_price_basis,
+        before_landings,
+        after_triggers,
+    ] = schema::scripts()?;
+    conn.exec_batch(initial)?;
     migrate_forum_clocks(conn)?;
-    conn.exec_batch(include_str!("forum_quotes.sql"))?;
-    conn.exec_batch(include_str!("forum_claims/receipts.sql"))?;
-    conn.exec_batch(include_str!("replication/queue.sql"))?;
-    conn.exec_batch(include_str!("forum_answers.sql"))?;
-    conn.exec_batch(include_str!("session_views.sql"))?;
-    conn.exec_batch(include_str!("missions.sql"))?;
+    for sql in before_price_basis.split('\0') {
+        conn.exec_batch(sql)?;
+    }
     missions::migrate_price_basis(conn)?;
-    conn.exec_batch(include_str!("fuel_views.sql"))?;
-    conn.exec_batch(include_str!("fuel_field.sql"))?;
-    conn.exec_batch(include_str!("events.sql"))?;
-    conn.exec_batch(include_str!("triggers.sql"))?;
-    conn.exec_batch(include_str!("landings.sql"))?;
+    for sql in before_landings.split('\0') {
+        conn.exec_batch(sql)?;
+    }
     landings::migrate(conn)?;
     selection_effects::migrate(conn)?;
     session_input::migrate(conn)?;
     triggers::migrate(conn)?;
-    conn.exec_batch(include_str!("notifications.sql"))?;
-    conn.exec_batch(include_str!("missions/request_wait.sql"))?;
-    conn.exec_batch(include_str!("definitions.sql"))?;
-    conn.exec_batch(include_str!("harness_health.sql"))?;
-    conn.exec_batch(include_str!("shepherd.sql"))
+    for sql in after_triggers.split('\0') {
+        conn.exec_batch(sql)?;
+    }
+    Ok(())
 }
 
 /// Brings a database to the current schema and reports whether FTS5 search is available.
@@ -228,7 +230,7 @@ mod template {
     pub(super) fn fill(
         conn: SqliteConn,
         device_id: &str,
-        durable: bool,
+        path: Option<&std::path::Path>,
     ) -> Result<VaporStore, String> {
         let template = TEMPLATE
             .get_or_init(|| {
@@ -257,8 +259,15 @@ mod template {
         if updated != 1 {
             return Err("New store template is missing its event log identity".into());
         }
+        // A competing opener may have committed data while we copied the template.
+        // Publish only after the new identity is in place. Migrate the winner in place.
+        let conn = match path {
+            Some(path) if SqliteConn::copy_to_file(path, &conn)? => SqliteConn::open_file(path)?,
+            Some(path) => return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id),
+            None => conn,
+        };
         let store = VaporStore::with_conn(conn, device_id, fts5_enabled);
-        if durable {
+        if path.is_some() {
             let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.conn.exec_batch("PRAGMA main.synchronous=FULL;")?;
             let _ = guard
@@ -281,6 +290,39 @@ mod template {
         let before = version();
         super::session_views::open_authority(&copy).unwrap();
         assert_eq!(version(), before);
+    }
+
+    #[test]
+    fn a_delayed_template_fill_preserves_the_first_openers_data_and_identity() {
+        // Both callers observed a missing path. Let the first commit before the second copies.
+        let dir = std::env::temp_dir().join(format!("vapor-template-race-{}", std::process::id()));
+        let path = dir.join("winner.db");
+        let first = VaporStore::open(&path, "host").unwrap();
+        let id = first.event_log_id().unwrap();
+        first
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .exec_batch("CREATE TABLE winner(value INTEGER); INSERT INTO winner VALUES (42);")
+            .unwrap();
+        drop(first);
+
+        let second = fill(SqliteConn::open_in_memory().unwrap(), "host", Some(&path)).unwrap();
+        assert_eq!(second.event_log_id().unwrap(), id);
+        {
+            let db = second.inner.lock().unwrap();
+            assert_eq!(
+                db.conn.query("SELECT value FROM winner", &[]).unwrap()[0].get_i64(0),
+                42
+            );
+            assert_eq!(
+                db.conn.query("PRAGMA main.synchronous", &[]).unwrap()[0].get_i64(0),
+                2
+            );
+        }
+        drop(second);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Migrates an empty database without the template, for the test that compares them.
@@ -359,339 +401,8 @@ impl std::fmt::Debug for VaporStore {
     }
 }
 
-const SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS _vapor_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS _vapor_sync_suppress (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    suppress INTEGER NOT NULL DEFAULT 0
-);
-INSERT OR IGNORE INTO _vapor_sync_suppress (id, suppress) VALUES (1, 0);
-
--- Last server state for extensions absent on this client, plus durable delete clocks.
-CREATE TABLE IF NOT EXISTS _vapor_sync_envelopes (
-    namespace TEXT NOT NULL,
-    table_name TEXT NOT NULL,
-    pk TEXT NOT NULL,
-    server_seq INTEGER NOT NULL,
-    hlc TEXT NOT NULL,
-    fence INTEGER NOT NULL,
-    op TEXT NOT NULL,
-    col_hlcs TEXT NOT NULL,
-    envelope_json TEXT NOT NULL,
-    PRIMARY KEY(namespace,table_name,pk)
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS _vapor_outbox (
-    local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    namespace TEXT NOT NULL,
-    table_name TEXT NOT NULL,
-    pk TEXT NOT NULL,
-    op TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    fence INTEGER NOT NULL DEFAULT 0,
-    changed_cols_json TEXT NOT NULL DEFAULT '[]',
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    UNIQUE(namespace, table_name, pk)
-);
-
-CREATE TABLE IF NOT EXISTS _vapor_sync_deferred (
-    local_seq INTEGER PRIMARY KEY REFERENCES _vapor_outbox(local_seq) ON DELETE CASCADE,
-    reason TEXT NOT NULL
-);
-CREATE TRIGGER IF NOT EXISTS trg_sync_clear_deferred AFTER DELETE ON _vapor_outbox
-BEGIN
-    DELETE FROM _vapor_sync_deferred WHERE local_seq=OLD.local_seq;
-END;
-
-CREATE INDEX IF NOT EXISTS idx_legacy_record_facets_seq ON _vapor_sync_envelopes(server_seq)
-WHERE namespace='core' AND table_name='core_record_facets';
-
-CREATE TABLE IF NOT EXISTS core_record_facets (
-    kind TEXT NOT NULL, entity_id TEXT NOT NULL, namespace TEXT NOT NULL,
-    value_json TEXT, hlc TEXT NOT NULL,
-    PRIMARY KEY(kind,entity_id,namespace)
-) WITHOUT ROWID;
-
--- This host's session records whose facet bag must be rebuilt from their `session` rows.
--- `restamp`: an incoming bag differed, so the rebuilt bag is sent again with a new stamp.
-CREATE TABLE IF NOT EXISTS _vapor_session_rebuild (
-    id TEXT PRIMARY KEY, restamp INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
-
-CREATE TABLE IF NOT EXISTS core_tasks (
-    id TEXT PRIMARY KEY,
-    record_json TEXT NOT NULL,
-    facets_json TEXT NOT NULL DEFAULT '{}',
-    field_hlcs_json TEXT NOT NULL DEFAULT '{}',
-    hlc TEXT NOT NULL,
-    fence INTEGER NOT NULL DEFAULT 0,
-    changed_cols_json TEXT NOT NULL DEFAULT '[]',
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    updated_at_secs INTEGER NOT NULL,
-    deleted INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_core_tasks_updated ON core_tasks(deleted, updated_at_secs DESC);
--- The wrapper session a trigger-started record attached, so the evaluator finds the
--- record from a report the session table could not map, in one lookup.
-CREATE INDEX IF NOT EXISTS idx_core_tasks_started_session
-    ON core_tasks(json_extract(record_json,'$.session_id')) WHERE substr(id,1,8)='trigger-';
--- A legacy row without host_id belongs only to the daemon that originally wrote its id.
--- The id field clock is immutable across remote merges and newer edits to the row.
-CREATE VIEW IF NOT EXISTS task_history_origins AS
-SELECT rowid AS task_rowid,id,updated_at_secs,
-       coalesce('h:' || json_extract(record_json,'$.host_id'),
-                'd:' || substr(json_extract(field_hlcs_json,'$.id'),-16)) AS origin
-FROM core_tasks WHERE deleted=0;
-CREATE INDEX IF NOT EXISTS idx_core_tasks_history_origin ON core_tasks(
-    coalesce('h:' || json_extract(record_json,'$.host_id'),
-             'd:' || substr(json_extract(field_hlcs_json,'$.id'),-16)),
-    updated_at_secs DESC,id DESC
-) WHERE deleted=0;
-
--- Trigger-deduplicated outbox on core_tasks: 50 rapid local updates to one task collapse into 1 outbox row!
-CREATE TRIGGER IF NOT EXISTS trg_core_tasks_outbox_ins
-AFTER INSERT ON core_tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'core' AND table_name = 'core_tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES (
-        'core',
-        'core_tasks',
-        NEW.id,
-        CASE WHEN NEW.deleted = 1 THEN 'delete' ELSE 'upsert' END,
-        NEW.hlc,
-        NEW.fence,
-        NEW.changed_cols_json,
-        NEW.envelope_json
-    );
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_core_tasks_outbox_upd
-AFTER UPDATE ON core_tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'core' AND table_name = 'core_tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES (
-        'core',
-        'core_tasks',
-        NEW.id,
-        CASE WHEN NEW.deleted = 1 THEN 'delete' ELSE 'upsert' END,
-        NEW.hlc,
-        NEW.fence,
-        NEW.changed_cols_json,
-        NEW.envelope_json
-    );
-END;
-
-CREATE TABLE IF NOT EXISTS _vapor_blobs (
-    sha256 TEXT PRIMARY KEY,
-    bytes INTEGER NOT NULL,
-    mime TEXT NOT NULL,
-    data BLOB NOT NULL,
-    ref_count INTEGER NOT NULL DEFAULT 1,
-    created_at_secs INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS _vapor_vec_index (
-    content_sha256 TEXT PRIMARY KEY,
-    doc_id TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    body TEXT NOT NULL,
-    is_kept_decision INTEGER NOT NULL DEFAULT 0,
-    model_id TEXT NOT NULL,
-    vec_int8 BLOB NOT NULL,
-    vec_bits BLOB NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_vec_project ON _vapor_vec_index(project);
-CREATE INDEX IF NOT EXISTS idx_vec_provider ON _vapor_vec_index(model_id, project, doc_id);
-
-CREATE TABLE IF NOT EXISTS _vapor_staged_packages (
-    id TEXT NOT NULL, sha256 TEXT NOT NULL, publisher TEXT NOT NULL, bundle BLOB NOT NULL,
-    PRIMARY KEY(id,sha256)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS _vapor_plugin_offers (
-    id TEXT PRIMARY KEY, hlc TEXT NOT NULL, publisher TEXT NOT NULL, sha256 TEXT NOT NULL,
-    signature TEXT NOT NULL, bundle BLOB
-);
-CREATE TABLE IF NOT EXISTS _vapor_plugins (
-    plugin_id TEXT PRIMARY KEY,
-    version TEXT NOT NULL,
-    signer_pubkey_hex TEXT NOT NULL,
-    signature_hex TEXT NOT NULL,
-    permissions_json TEXT NOT NULL,
-    approved_permissions_json TEXT NOT NULL,
-    source_ts TEXT,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    installed_at_secs INTEGER NOT NULL
-);
-
--- First-party @vapor/forum schema (<= 3 secondary indexes per synced table)
-CREATE TABLE IF NOT EXISTS plugin_forum__threads (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    status TEXT NOT NULL,
-    created_by TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL,
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_threads_project ON plugin_forum__threads(project, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_threads_outbox_ins
-AFTER INSERT ON plugin_forum__threads
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'threads' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'threads', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","status","created_by","updated_at_secs"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_threads_outbox_upd
-AFTER UPDATE ON plugin_forum__threads
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'threads' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'threads', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","status","created_by","updated_at_secs"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__posts (
-    id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL,
-    project TEXT NOT NULL,
-    author TEXT NOT NULL,
-    body TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_posts_thread ON plugin_forum__posts(thread_id, created_at_secs ASC);
-CREATE INDEX IF NOT EXISTS idx_forum_posts_project ON plugin_forum__posts(project, created_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_posts_outbox_ins
-AFTER INSERT ON plugin_forum__posts
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'posts' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'posts', NEW.id, 'upsert', NEW.hlc, 0, '["thread_id","project","author","body","created_at_secs"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__tasks (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    status TEXT NOT NULL,
-    assignee TEXT,
-    fence INTEGER NOT NULL DEFAULT 0,
-    advisory_paths_json TEXT NOT NULL DEFAULT '[]',
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_tasks_project ON plugin_forum__tasks(project, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_tasks_outbox_ins
-AFTER INSERT ON plugin_forum__tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'tasks', NEW.id, 'upsert', NEW.hlc, NEW.fence, '["project","title","status","assignee","advisory_paths","depends_on"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_tasks_outbox_upd
-AFTER UPDATE ON plugin_forum__tasks
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'tasks' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'tasks', NEW.id, 'upsert', NEW.hlc, NEW.fence, '["project","title","status","assignee","advisory_paths","depends_on"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__task_deps (
-    task_id TEXT NOT NULL,
-    depends_on_id TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    PRIMARY KEY (task_id, depends_on_id)
-);
-
-CREATE TABLE IF NOT EXISTS plugin_forum__questions (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    audience TEXT NOT NULL,
-    author TEXT NOT NULL,
-    question TEXT NOT NULL,
-    answer TEXT,
-    answered_by TEXT,
-    promoted_decision_id TEXT,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL,
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_questions_project ON plugin_forum__questions(project, audience, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_questions_outbox_ins
-AFTER INSERT ON plugin_forum__questions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'questions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'questions', NEW.id, 'upsert', NEW.hlc, 0, '["project","audience","author","question","answer","answered_by","promoted_decision_id"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_questions_outbox_upd
-AFTER UPDATE ON plugin_forum__questions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'questions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'questions', NEW.id, 'upsert', NEW.hlc, 0, '["project","audience","author","question","answer","answered_by","promoted_decision_id"]', NEW.envelope_json);
-END;
-
-CREATE TABLE IF NOT EXISTS plugin_forum__decisions (
-    id TEXT PRIMARY KEY,
-    project TEXT NOT NULL,
-    title TEXT NOT NULL,
-    summary TEXT NOT NULL,
-    status TEXT NOT NULL,
-    author TEXT NOT NULL,
-    hlc TEXT NOT NULL,
-    envelope_json TEXT NOT NULL DEFAULT '{}',
-    created_at_secs INTEGER NOT NULL,
-    updated_at_secs INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_forum_decisions_project ON plugin_forum__decisions(project, status, updated_at_secs DESC);
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_decisions_outbox_ins
-AFTER INSERT ON plugin_forum__decisions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'decisions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'decisions', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","summary","status","author"]', NEW.envelope_json);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_forum_decisions_outbox_upd
-AFTER UPDATE ON plugin_forum__decisions
-WHEN (SELECT suppress FROM _vapor_sync_suppress WHERE id = 1) = 0
-BEGIN
-    DELETE FROM _vapor_outbox WHERE namespace = 'plugin:forum' AND table_name = 'decisions' AND pk = NEW.id;
-    INSERT INTO _vapor_outbox (namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json)
-    VALUES ('plugin:forum', 'decisions', NEW.id, 'upsert', NEW.hlc, 0, '["project","title","summary","status","author"]', NEW.envelope_json);
-END;
-"#;
+#[cfg(test)]
+const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 const FTS5_SQL: &str = r#"
 CREATE VIRTUAL TABLE IF NOT EXISTS _vapor_search_fts USING fts5(
@@ -758,7 +469,7 @@ impl VaporStore {
     pub fn open_in_memory(device_id: &str) -> Result<Self, String> {
         let conn = SqliteConn::open_in_memory()?;
         #[cfg(any(test, feature = "test-template"))]
-        return template::fill(conn, device_id, false);
+        return template::fill(conn, device_id, None);
         #[allow(unreachable_code)]
         Self::from_conn(conn, device_id)
     }
@@ -767,7 +478,7 @@ impl VaporStore {
     pub fn open(path: &Path, device_id: &str) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-template"))]
         if !path.exists() {
-            return template::fill(SqliteConn::open_file(path)?, device_id, true);
+            return template::fill(SqliteConn::open_in_memory()?, device_id, Some(path));
         }
         let conn = SqliteConn::open_durable(path)?;
         Self::from_conn(conn, device_id)
@@ -3570,6 +3281,20 @@ mod tests {
         )
         .unwrap();
         let copied_file = VaporStore::open(&dir.join("copied.db"), "h").unwrap();
+        // Only changes after the initial copy belong in the new file's WAL.
+        {
+            let store = copied_file.inner.lock().unwrap();
+            let pages = store.conn.query("PRAGMA main.page_count", &[]).unwrap()[0].get_i64(0);
+            let frames = store
+                .conn
+                .query("PRAGMA main.wal_checkpoint(PASSIVE)", &[])
+                .unwrap()[0]
+                .get_i64(1);
+            assert!(
+                (0..pages).contains(&frames),
+                "{frames} WAL frames for {pages} pages"
+            );
+        }
         let on_disk = contents(&migrated_file);
         assert!(
             on_disk

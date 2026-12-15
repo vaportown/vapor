@@ -439,7 +439,32 @@ impl SqliteConn {
 
     /// Derived stores can use WAL without syncing each regenerable change.
     pub fn open_file(path: &Path) -> Result<Self, String> {
-        sqlite_init();
+        Self::configure(Self::file_connection(path)?)
+    }
+    /// Seed a fresh test file before enabling WAL. Otherwise SQLite writes every
+    /// template page to the WAL and writes those pages again at checkpoint.
+    #[cfg(any(test, feature = "test-template"))]
+    pub(crate) fn copy_to_file(path: &Path, source: &Self) -> Result<bool, String> {
+        use vapor_os::private_file::{Create, open};
+
+        // SQLite backup replaces its destination. Close the completed sibling before
+        // linking it into place so no other opener can see an empty or partial store.
+        Self::prepare_parent(path)?;
+        let id = source.query("SELECT lower(hex(randomblob(16)))", &[])?[0].get_string(0);
+        let staged = path.with_file_name(format!(".vapor-{id}.db"));
+        drop(open(&staged, Create::New).map_err(|e| e.to_string())?);
+        let result = (|| {
+            drop(Self(Self::existing_file(&staged)?).copy_from(source)?);
+            match std::fs::hard_link(&staged, path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
+        })();
+        let _ = std::fs::remove_file(staged);
+        result
+    }
+    fn prepare_parent(path: &Path) -> Result<(), String> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {
             let mut dirs = std::fs::DirBuilder::new();
@@ -451,6 +476,11 @@ impl SqliteConn {
             }
             dirs.create(parent).map_err(|e| e.to_string())?;
         }
+        Ok(())
+    }
+    fn file_connection(path: &Path) -> Result<Connection, String> {
+        sqlite_init();
+        Self::prepare_parent(path)?;
         let file = Self::database_file(path)?;
         #[cfg(unix)]
         {
@@ -459,13 +489,14 @@ impl SqliteConn {
                 .map_err(|e| e.to_string())?;
         }
         drop(file);
-        Self::configure(
-            Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(text)?,
+        Self::existing_file(path)
+    }
+    fn existing_file(path: &Path) -> Result<Connection, String> {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
+        .map_err(text)
     }
     pub(crate) fn database_file(path: &Path) -> Result<std::fs::File, String> {
         let mut opts = std::fs::OpenOptions::new();
