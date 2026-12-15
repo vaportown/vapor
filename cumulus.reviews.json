@@ -44,8 +44,8 @@
   "event.forum": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, forum_events.rs, map.rs, and the Forum replay. A local answer produced zero change events with the switch off and one with it on. Two restarts preserved the count and exact post, states, and Mission without author or message text. On enabling the switch, an active Mission waiting for fuel recovered one missing event. A paused Mission recovered none. Store tests cover sync and rollback. Both cited spec statements are proposals.",
-    "fingerprint": "1d5e6f197678cba2c3dcb319500f09ddb37117198c0b75ab3b59d9a29a96de54"
+    "evidence": "Vapor fae2294, state.rs, forum_events.rs, and the Mission supervisor. The daemon connects the store switch before processing changes. A synced answer records the transition after applying the change. The replay produced zero events with the switch off and one with it on, without author or message text. Two restarts kept the count. Enabling the switch recovered the missing event for an active Mission waiting for fuel and none for a paused Mission. Both spec statements are proposals.",
+    "fingerprint": "4ace5bef963b5843fa4f037ee3de0ec3434973600f1b04cfca06dc773ad01cfe"
   },
   "event.log": {
     "assessment": "supported",
@@ -206,8 +206,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, missions.sql, forum_answers.sql, and scripts/test-mission-lifecycle.py. An unrelated project could neither read nor answer the question. After resume the next pass received the fixture answer once with the switch off and on. Recovery after a grant also delivered it once. Store tests cover stale answers, repeated cursor reads, and concurrent answers.",
-    "fingerprint": "67412988d8f70047a1133786d1b79651cdab5d81209bde85d498e01b824894e6"
+    "evidence": "Vapor fae2294, notification_cli.rs, mission_checkpoint.rs, missions.rs, schema_inputs.rs, and the lifecycle replay. The guide command and two retries through ask and ask-question returned the same ID. Adding --no-wait to --forum failed. An unrelated project could neither read nor answer the question. The next pass received the answer once after resume with the switch off and on. A grant after recovery delivered it once. Store tests cover stale answers, cursor replay, and concurrent answers.",
+    "fingerprint": "918b59c8400e51dc5ffe922050b27d827854b30773778bb29243955d91a25d0d"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -215,11 +215,17 @@
     "evidence": "On 56ec6ece, the daemon requires the value 1 and the wrapper checks approval and continuation. The guide matched 0.7.33. Tests covered the ten-second deadline, stale responses, changed drafts, revoked approval, and unconfirmed and submitted receipts. Ten synthetic pass scenarios covered retries and cancellation. A nine-frame replay kept the retry out of pending reminder frames and caught both guard mutations.",
     "fingerprint": "dc800ea5f217c9aa18903d80147078c1ff95967bad5f548ec50ae5c5d65aceb5"
   },
+  "mission.commands": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, command.rs, mission.rs, http.rs, and the disposable host replay. The CLI passed create and list through to the host. Listing returned the saved Mission. A zero interval and a mismatched directory both failed. The local host exposed the pass routes.",
+    "fingerprint": "ce63f7bbdae666cb01c2c955f9628346a5b962cbd85b7280a9639352b323bd58"
+  },
   "mission.draft": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc and Vapor for Mac v0.14.42 (974ea71). The 27 MissionRecoveryTests passed on matching Swift sources, including blank and copied briefs, attachment refusal, project selection, and lost replies. The submitted prompt has a separate brief action. Terminal tests exercise Ctrl+N, cancellation, and retry. In a disposable host a manual save started no pass and --from-session kept the source project and directory across checkouts.",
-    "fingerprint": "20e19f54d08a270a425f17ffb4f6187c405ec0983709314c54177a8d94a021e0"
+    "evidence": "Vapor fae2294 and Vapor for Mac v0.14.42 (974ea71). The 27 MissionRecoveryTests passed on matching Swift sources, including blank and copied briefs, attachment refusal, project selection, and lost replies. The submitted prompt has a separate brief action. Terminal tests exercise Ctrl+N, cancellation, and retry. In a disposable host a manual save started no pass and --from-session kept the source project and directory across checkouts.",
+    "fingerprint": "77e69fcfd321210bf4966c29a994f2ff95bc1d783f694b68268ad9f9b2ab9674"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -236,14 +242,14 @@
   "mission.fuel": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc and the v0.7.3 to v0.7.4 host projection change. The example starts at 90 and reserves 30. From a balance of 30 a cost of 42 leaves -12. At 60 per day the next 30 becomes available after 60480 seconds. With zero refill the local CLI showed waiting for fuel in list and show. Retrying the grant funded one pass. Store tests cover late receipts, caps, and grants.",
-    "fingerprint": "884e2367f36d78c19cf0df0ce8816a577ccbd6f63458efc4be00b27d883e144a"
+    "evidence": "Vapor fae2294 and the v0.7.3 to v0.7.4 host projection change. The example starts at 90 and reserves 30. From a balance of 30 a cost of 42 leaves -12. At 60 per day the next 30 becomes available after 60480 seconds. With zero refill the local CLI showed waiting for fuel in list and show. Retrying the grant funded one pass. Store tests cover late receipts, caps, and grants.",
+    "fingerprint": "dae104ecb9de57f70990359af2c3632966c2c6e540c4a06eafe471f83c110e36"
   },
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, notification_cli.rs, request_wait.rs, and private approval tests. The revised guide command accepted free text. A single option failed. A pause before saving returned 409. A checkpoint saved while active kept the question through exit, pause, and restart. Only the resumed pass received the reply. Neither the Mission view nor pass history contained it. Store and wrapper tests cover expiry, changed briefs, retention, unsupported wrappers, and approval redaction.",
-    "fingerprint": "3fadb89ce5c432b1f0606a0664a04c6a191a788828986448c1336eff621ccb36"
+    "evidence": "Vapor fae2294, notification_cli.rs, notifications_v2.rs, request_wait.rs, and the private approval tests. The guide command sent no choices. The host supplied a text request with mailbox delivery. One choice and an invalid date failed. A pause before saving returned 409. Saving while active kept the question through exit, pause, and restart. Only the resumed pass received the reply. History omitted it. The private branch removes the client reason, replaces the summary, and leaves the decision to the person.",
+    "fingerprint": "9f982382c69560d3ecb63c3b7d9a1a63732ce88afd73b62a138278bd292f73e5"
   },
   "mission.replay": {
     "assessment": "supported",
@@ -260,20 +266,20 @@
   "mission.shares": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, fuel_pool.rs, and relay.rs. In a temporary host, share and pool returned both members and revision 1. Weights 2 and 1 split 90 into 60 and 30. The host rejected zero and stale revision 0. All 32 seeded allocations conserved the daily total and the last revision survived restart. Comparing v0.7.1 with v0.7.2 locates the complete relay response in 8060360. Relay evidence comes from source and tests.",
-    "fingerprint": "ac0e6d1d9c889b643e817acef52d9128a641855d2d8db0059028c8a94a9c88bd"
+    "evidence": "Vapor fae2294, missions.rs, fuel_pool.rs, and relay.rs. In a temporary host, share and pool returned both members and revision 1. Weights 2 and 1 split 90 into 60 and 30. The host rejected zero and stale revision 0. All 32 seeded allocations conserved the daily total and the last revision survived restart. Comparing v0.7.1 with v0.7.2 locates the complete relay response in 8060360. Relay evidence comes from source and tests.",
+    "fingerprint": "c991a4e02d3c421cd0d91f7a0d43dc0ad6ab7abdc70778cdbdc3c558d7af03d5"
   },
   "mission.spare": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
-    "fingerprint": "f264b48c5e0460f900419c82d31a3d79d7adaa984ab6ed70e07b4f9b0552984e"
+    "evidence": "Vapor fae2294, missions.rs, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
+    "fingerprint": "563a904cdc63c846284efec31e0e920622263f4c5078d605d80204743bbea268"
   },
   "mission.start": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor v0.7.0 (b66e00d), mission.rs, and the 64a66dc host replay. The setup prompt asks about scope, daily fuel, cap, estimate, and the first wake before requesting approval. A mismatched project directory returned 400. A reservation survived restart and waited for a harness. The Rex 1.0.0 arm64 appcast names macOS 15. The replay used synthetic Rex and provider commands.",
-    "fingerprint": "572f309d76d88a7eebf584c3ff0dbed7b283361098ef460b1501ac96bcb8ce4e"
+    "evidence": "Vapor v0.7.0 (b66e00d), mission.rs, and the fae2294 host replay. The setup prompt asks about scope, daily fuel, cap, estimate, and the first wake before requesting approval. The list request returned the saved Mission. A mismatched project directory returned 400. A reservation survived restart and waited for a harness. The Rex 1.0.0 arm64 appcast names macOS 15. The replay used synthetic Rex and provider commands.",
+    "fingerprint": "e1daa2ee593490bc3e5c36271ff6794cfc90d162c78c9dcc942244bdc7e27e98"
   },
   "mission.table": {
     "assessment": "supported",
@@ -284,8 +290,8 @@
   "mission.wakes": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, mission.rs and missions.rs. In a temporary host a manual save did not launch, a zero interval failed, and 14400 scheduled the first visit four hours out. A wrong event key failed. Four signals across two release IDs while paused kept the latest distinct ID through restart. Store tests cover interval jumps and phase. The lifecycle replay forwarded the event to one later pass.",
-    "fingerprint": "97c7400254940b282ba91f243a46f93855cc33c9641033b5600799b7f0a4116b"
+    "evidence": "Vapor fae2294, mission.rs and missions.rs. In a temporary host a manual save did not launch, a zero interval failed, and 14400 scheduled the first visit four hours out. A wrong event key failed. Four signals across two release IDs while paused kept the latest distinct ID through restart. Store tests cover interval jumps and phase. The lifecycle replay forwarded the event to one later pass.",
+    "fingerprint": "74c7e2b566070ce9a069f85cd3b08545e6f892d2a23d2f9c3ba1ef1d4a379d06"
   },
   "plugin.output": {
     "assessment": "supported",
@@ -500,8 +506,8 @@
   "workflow.example": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, workflow_cli.rs and the catalog from vapor-spec 75e8a9ab. The bundle check passed and rejected a changed reader. With an unavailable daemon, list and show selected Release arrives and the Check the guide branch. Redirected open matched show byte for byte. Replacing either the revision or the step returned status 1 and reported the link unavailable.",
-    "fingerprint": "fe1508b6b1d81ff9b56a9887a065d56a8a1a9d0bbaca6e7b488d2249f22c8e8e"
+    "evidence": "Vapor fae2294, command.rs, workflow_cli.rs, and the catalog from vapor-spec 75e8a9ab. The bundle check passed and rejected a changed reader. With an unavailable daemon, list and show selected Release arrives and the Check the guide branch. Redirected open matched show byte for byte. Replacing either the revision or the step returned status 1 and reported the link unavailable.",
+    "fingerprint": "321208bb8849289ba260c16cfafa86ccd225ec2f4f103a5282ad11b274e3dbb3"
   },
   "workflow.keys": {
     "assessment": "supported",

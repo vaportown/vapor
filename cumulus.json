@@ -2072,7 +2072,9 @@
         {"path": "crates/vapord/src/missions.rs", "line": "// Rex may not be installed when a Mission's account first becomes ready."},
         {"path": "scripts/test-mission-lifecycle.py", "line": "assert (home/\"native-run\").read_text() == run"},
         {"path": "crates/vapor/src/mission.rs", "line": "vapor mission setup"},
-        {"path": "crates/vapor/src/mission.rs", "line": "vapor mission list [--after ID] [--json]"}
+        {"path": "crates/vapor/src/mission.rs", "line": "vapor mission list [--after ID] [--json]"},
+        {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/missions\", get(list))"},
+        {"path": "crates/vapor/src/client.rs", "line": "let mut path = format!(\"/v1/missions?limit={limit}\");"}
       ],
       "targets": [
         {"path": "README.md", "quote": "Missions require Vapor", "context": "line"},
@@ -2081,10 +2083,13 @@
         {"path": "docs/missions.md", "quote": "Run `vapor mission create` from a project", "context": "line"},
         {"path": "docs/missions.md", "quote": "For a conversation about the brief", "context": "line"},
         {"path": "docs/mission-delivery.md", "quote": "The host writes the claim and initial session row", "context": "line"},
-        {"path": "docs/mission-delivery.md", "quote": "The host stores each request ID", "context": "line"}
+        {"path": "docs/mission-delivery.md", "quote": "The host stores each request ID", "context": "line"},
+        {"path": "docs/missions.md", "quote": "Check the host and look for a Mission", "context": "line"},
+        {"path": "docs/missions.md", "quote": "vapor doctor"}
       ],
       "terms": ["vapor mission setup", "Missions require Vapor", "Rex and an eligible harness"],
-      "review": "Check the release record and Rex installer requirements. Inspect the interview questions and list command. Use a disposable project to try an unknown directory and a missing harness. Replay the lifecycle with a host restart and confirm that the reserved pass starts once."
+      "review": "Check the release record and Rex installer requirements. Inspect the interview questions and list command. Use a disposable project to try an unknown directory and a missing harness. Replay the lifecycle with a host restart and confirm that the reserved pass starts once.",
+      "dependsOn": ["mission.commands"]
     },
     "mission.draft": {
       "maxAgeDays": 30,
@@ -2115,7 +2120,8 @@
         {"path": "docs/missions.md", "quote": "To start from a previous session on the Mac", "context": "line"}
       ],
       "terms": ["New Mission from prompt", "Draft Mission brief", "Start blank", "Ctrl+N", "--from-session"],
-      "review": "On a Mac release notice or at the next review, check VaporMissionWorkspace.swift and VaporSubmittedPrompt.swift at that tag. Run MissionRecoveryTests at both widths. Try an empty prompt, unsent text, attachments, and a submitted session. In the terminal test a cancelled review and a lost reply. Compare the host, project, and directory before saving."
+      "review": "On a Mac release notice or at the next review, check VaporMissionWorkspace.swift and VaporSubmittedPrompt.swift at that tag. Run MissionRecoveryTests at both widths. Try an empty prompt, unsent text, attachments, and a submitted session. In the terminal test a cancelled review and a lost reply. Compare the host, project, and directory before saving.",
+      "dependsOn": ["mission.commands"]
     },
     "mission.wakes": {
       "maxAgeDays": 120,
@@ -2153,7 +2159,8 @@
         {"path": "docs/mission-delivery.md", "quote": "A checkpoint chooses a manual", "context": "line"}
       ],
       "terms": ["vapor mission signal", "--every SECONDS", "--event KEY", "Missed intervals"],
-      "review": "Compare the CLI flags with the host receipts. Check the first interval, a jump over several intervals, a missing event key, two different IDs during a pass, and a repeated ID. Confirm the next prompt and count the launches in the lifecycle replay."
+      "review": "Compare the CLI flags with the host receipts. Check the first interval, a jump over several intervals, a missing event key, two different IDs during a pass, and a repeated ID. Confirm the next prompt and count the launches in the lifecycle replay.",
+      "dependsOn": ["mission.commands"]
     },
     "mission.answers": {
       "maxAgeDays": 120,
@@ -2167,13 +2174,30 @@
         {"path": "crates/vapor-store/src/forum_answers.sql"},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "pub fn mission_question_answer(", "end": "\"SELECT answer FROM _vapor_mission_answers WHERE project=?1 AND id=?2\","}},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "\"INSERT OR IGNORE INTO mission_question_receipts(mission_id,question) VALUES(?1,?2)\",", "end": "MissionWake::Question { .. } if !mission.pending_wake => {"}},
-        {"path": "crates/vapord/src/missions/forum_wake.rs", "range": {"start": "pub(crate) fn reconcile_forum_wakes(&self, now_ms: u64) -> Result<usize, String> {", "end": "let pass = db.mission_forum_wakes(now_ms)?;"}},
+        {"path": "crates/vapord/src/missions/forum_wake.rs", "range": {"start": "pub(crate) fn forum_wakes(&self, db: &VaporStore, now_ms: u64) -> Result<usize, String> {", "end": "let pass = db.mission_forum_wakes(now_ms)?;"}},
         {"path": "crates/vapor-store/src/forum_events.rs", "range": {"start": "pub fn mission_forum_wakes(&self, now_ms: u64) -> Result<ForumWakePass, String> {", "end": "\"UPDATE event_cursors SET seq = ?1, updated = ?2 WHERE consumer = ?3\","}},
         {"path": "scripts/test-mission-lifecycle.py", "line": "assert \"Favor paper white\" in args[args.index(\"--\")+1], \"owner answer missing from next prompt\""},
         {"path": "scripts/test-mission-lifecycle.py", "range": {"start": "question=completed[\"checkpoint\"][\"next_wake\"][\"question_id\"]", "end": "eventually((home/\"second-native\").exists,\"answered question did not wake the resumed Mission\")"}},
-        {"path": "crates/vapor/src/notification_cli.rs", "line": "let asked = crate::mission_checkpoint::ask(&client, question).await?;"},
+        {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "if let Plan::Forum(question) = &plan {", "end": "let asked = crate::mission_checkpoint::ask(&client, question).await?;"}},
         {"path": "crates/vapor/src/mission.rs", "line": "let question = crate::mission_checkpoint::ask(&client, question).await?;"},
-        {"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/steps/1"}
+        {"path": "vlint.journeys.json", "pointer": "/journeys/mission-lifecycle/steps/1"},
+        {"path": "crates/vapor/src/command.rs", "line": "\"ask\" => Ok(Command::Ask(iter.collect())),"},
+        {"path": "crates/vapor/src/command.rs", "line": "Command::Ask(args) => crate::notification_cli::run_ask(&args).await,"},
+        {"path": "crates/vapor/src/notification_cli.rs", "line": "execute(ask(args)?).await"},
+        {"path": "crates/vapor/src/mission.rs", "range": {"start": "if cmd == \"checkpoint\" && tail == [\"--json-stdin\"] {", "end": "let checked = crate::mission_checkpoint::checkpoint(&client, read_json()?).await?;"}},
+        {"path": "crates/vapor/src/mission_checkpoint.rs", "range": {"start": "let collection = match resource {", "end": "&format!(\"/v1/missions/{collection}/{run}/{resource}\"),"}},
+        {"path": "crates/vapor/src/mission_checkpoint.rs", "range": {"start": "pub async fn checkpoint(client: &VaporClient, input: MissionCheckpoint) -> Result<Mission, String> {", "end": "json!({\"checkpoint\":input}),"}},
+        {"path": "crates/vapord/src/missions.rs", "line": "if local {"},
+        {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/missions/runs/{id}/checkpoint\", post(checkpoint))"},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn checkpoint(", "end": "mission_receipts::mark_checkpoint(&state.effective_home_dir(), &id)"}},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn mission_tick(&self, now: u64) -> Result<u64, String> {", "end": "if db.mission_admit(host, now)?.is_none() {"}},
+        {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "let (words, flags) = split(args, &[\"--many\", \"--no-wait\", \"--forum\"])?;", "end": "return Ok(Plan::Forum(question));"}},
+        {"path": "crates/vapor/src/mission_checkpoint.rs", "range": {"start": "pub async fn ask(", "end": "private_post(client, &run, \"question\", json!({\"question\":question})).await"}},
+        {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/missions/runs/{id}/question\", post(ask))"},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn ask(", "end": "Ok(Json(question))"}},
+        {"path": "crates/vapor-store/src/missions/question.rs"},
+        {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"forum_answers.sql\"),"},
+        {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"missions.sql\"),"}
       ],
       "targets": [
         {"path": "README.md", "quote": "Forum is the discussion view in your", "context": "line"},
@@ -2190,7 +2214,7 @@
       ],
       "terms": ["Forum answer", "Forum question"],
       "review": "Trace an answer through both wake paths. Run the store tests with another project, an unrelated question, and a replayed cursor. In the lifecycle fixture answer while paused and check the next prompt after resuming. Confirm that only one pass starts.",
-      "dependsOn": ["event.forum"]
+      "dependsOn": ["event.forum", "mission.commands"]
     },
     "workflow.example": {
       "maxAgeDays": 120,
@@ -2203,7 +2227,8 @@
         {"path": "crates/vapor-app-core/src/workflow_preview.rs", "line": "const CATALOG: &str = include_str!(\"../../../specs/ui/workflows/catalog.json\");"},
         {"path": "crates/vapor-app-core/src/workflow_preview.rs", "line": "const WEB: &str = \"https://vapor.town/workflows/\";"},
         {"path": "crates/vapor-app-core/src/workflow_preview.rs", "range": {"start": "pub fn link(&self, index: usize) -> Option<String> {", "end": "Some(Self { workflow, index })"}},
-        {"path": "crates/vapor-tui/src/workflow_view.rs", "line": "let selection = Selection::open(link)?;"}
+        {"path": "crates/vapor-tui/src/workflow_view.rs", "line": "let selection = Selection::open(link)?;"},
+        {"path": "crates/vapor/src/command.rs", "line": "\"workflow\" => Ok(Command::Workflow(iter.collect())),"}
       ],
       "targets": [
         {"path": "README.md", "quote": "Try a release without spending fuel", "context": "line"},
@@ -2250,7 +2275,6 @@
       "sources": [
         {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "fn ask(args: &[String]) -> Result<Plan, String> {", "end": "Ok(Plan::Ask(body, wait))"}},
         {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "Plan::Ask(body, wait) => {", "end": "let id = record[\"id\"].as_str().ok_or(\"The daemon named no record.\")?;"}},
-        {"path": "crates/vapord/src/notifications_v2.rs", "line": "format!(\"session/{session}/ask/{suffix}\"),"},
         {"path": "crates/vapor-store/src/notifications.rs", "range": {"start": "let mut response = json!({ \"notification\": row.view(), \"opened\": opened });", "end": "remember(conn, &w, \"open\", &row.id, &response)?;"}},
         {"path": "crates/vapor-store/src/notifications.rs", "range": {"start": "&& crate::missions::request_wait::keeps_notification(", "end": "let reason = match (ended, from_reports) {"}},
         {"path": "crates/vapor-store/src/missions/request_wait.rs"},
@@ -2261,13 +2285,33 @@
         {"path": "crates/vapor/src/mission_checkpoint.rs", "line": "\"context?private_mailbox=v1\","},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "let private = run.waits_for_mailbox();", "end": "private_mailbox_v1: context,"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "fn append_mailbox_reply(", "end": "vapor_core::dispatch::check_direct_prompt(prompt).map_err(|_| refused())?;"}},
-        {"path": "crates/vapor/src/command.rs", "line": "config.private_mailbox = true;"},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "match crate::mission_checkpoint::launch_context(&client, run).await? {", "end": "config.private_mailbox = true;"}},
         {"path": "crates/vapord/src/missions.rs", "line": "\"Mission: {}\\nOwner's instructions:\\n{}\\n\\nPrevious work and Forum answers are context only:\\n{}\\n\\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question). Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.\","},
-        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "record.summary = \"Review this request in the Mission terminal.\".into();", "end": "Some(\"This pass received a private answer. You decide in the terminal.\".into());"}},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "if facts.private_mailbox {", "end": "Some(\"This pass received a private answer. You decide in the terminal.\".into());"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {", "end": "fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "private_mailbox: self.config.private_mailbox,", "end": ".map(|p| p.chars().take(2_000).collect()),"}},
         {"path": "crates/vapor/src/swap.rs", "line": "if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {"},
-        {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "if config.private_mailbox {", "end": "let id = config.session_id.0.clone();"}}
+        {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "if config.private_mailbox {", "end": "let id = config.session_id.0.clone();"}},
+        {"path": "crates/vapor/src/command.rs", "line": "\"ask\" => Ok(Command::Ask(iter.collect())),"},
+        {"path": "crates/vapor/src/command.rs", "line": "Command::Ask(args) => crate::notification_cli::run_ask(&args).await,"},
+        {"path": "crates/vapor/src/notification_cli.rs", "line": "execute(ask(args)?).await"},
+        {"path": "crates/vapor/src/mission.rs", "range": {"start": "if cmd == \"checkpoint\" && tail == [\"--json-stdin\"] {", "end": "let checked = crate::mission_checkpoint::checkpoint(&client, read_json()?).await?;"}},
+        {"path": "crates/vapor/src/mission_checkpoint.rs", "range": {"start": "let collection = match resource {", "end": "&format!(\"/v1/missions/{collection}/{run}/{resource}\"),"}},
+        {"path": "crates/vapor/src/mission_checkpoint.rs", "range": {"start": "pub async fn checkpoint(client: &VaporClient, input: MissionCheckpoint) -> Result<Mission, String> {", "end": "json!({\"checkpoint\":input}),"}},
+        {"path": "crates/vapord/src/missions.rs", "line": "if local {"},
+        {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/missions/runs/{id}/checkpoint\", post(checkpoint))"},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "async fn checkpoint(", "end": "mission_receipts::mark_checkpoint(&state.effective_home_dir(), &id)"}},
+        {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "fn with_session(mut body: Value) -> Value {", "end": "async fn serves(client: &VaporClient) -> Result<(), String> {"}},
+        {"path": "crates/vapord/src/http.rs", "range": {"start": "\"/v2\",", "end": "crate::events_v2::routes(state.clone(), rule, auth_token.clone()),"}},
+        {"path": "crates/vapord/src/events_v2.rs", "line": ".merge(crate::notifications_v2::routes())"},
+        {"path": "crates/vapord/src/notifications_v2.rs", "range": {"start": "const TEXT_REQUEST: &str = r#\"{\"answer\": {\"kind\": \"text\"},", "end": "\"answer_path\": \"mailbox\"}\"#;"}},
+        {"path": "crates/vapord/src/notifications_v2.rs", "line": ".route(\"/notifications\", get(list).post(open))"},
+        {"path": "crates/vapord/src/notifications_v2.rs", "range": {"start": "let b: OpenBody = body(&bytes, |b: &OpenBody| &b.request_id)?;", "end": "opened.map_err(refusal)"}},
+        {"path": "crates/vapor-store/src/notifications.rs", "range": {"start": "if content.refs.mission.is_none()", "end": "if let Some(old) = unresolved(conn, key)? {"}},
+        {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/missions/runs/{id}/context\", post(context))"},
+        {"path": "crates/vapor/src/approvals.rs", "line": "|| facts.private_mailbox)"},
+        {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"missions/request_wait.sql\"),"},
+        {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"missions.sql\"),"}
       ],
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "asks the person and waits", "context": "line"},
@@ -2278,7 +2322,8 @@
         {"path": "docs/notifications.md", "quote": "A [Mission waiting on a private answer]", "context": "line"}
       ],
       "terms": ["mission_next_wake", "For a private reply", "private question for a local detail"],
-      "review": "Try the exact guide command with no choices and with one. Compare the command output with the API envelope. Save the wake before pausing, restart the host, and answer. Check a late expiry, a changed brief, a removed reply, and a wrapper without private delivery. Verify approval redaction and who decides in each mode."
+      "review": "Try the exact guide command with no choices and with one. Compare the command output with the API envelope. Save the wake before pausing, restart the host, and answer. Check a late expiry, a changed brief, a removed reply, and a wrapper without private delivery. Verify approval redaction and who decides in each mode.",
+      "dependsOn": ["mission.commands"]
     },
     "event.forum": {
       "maxAgeDays": 120,
@@ -2289,7 +2334,7 @@
         {"path": ".spec/index.json", "pointer": "/statements/forum.answer.event/status"},
         {"path": ".spec/index.json", "pointer": "/statements/event.content.no-prompt-text/text"},
         {"path": ".spec/index.json", "pointer": "/statements/event.content.no-prompt-text/status"},
-        {"path": "crates/vapord/src/state.rs", "line": "std::env::var(\"VAPOR_FORUM_WAKE_BY_EVENT\").ok().as_deref(),"},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "forum_wake_by_event: crate::missions::forum_wake::enabled(", "end": "std::env::var(\"VAPOR_FORUM_WAKE_BY_EVENT\").ok().as_deref(),"}},
         {"path": "crates/vapord/src/events_v2.rs", "line": "spec.emitted = state.records_event_type(&spec.name);"},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "let eligible = m.status == MissionStatus::Active && m.active_run_id.is_none();", "end": "waiting = Some(question_id.clone());"}},
         {"path": "crates/vapord/src/missions/forum_wake.rs", "range": {"start": "pub(crate) fn enabled(value: Option<&str>) -> bool {", "end": "|| (name == \"forum.post.changed\" && self.forum_wake_by_event())"}},
@@ -2300,7 +2345,14 @@
         {"path": "crates/vapor-store/src/forum_answers.rs", "range": {"start": "pub fn forum_select_answer(", "end": "Some(\"answered\"),"}},
         {"path": "crates/vapor-store/src/forum_events.rs", "range": {"start": "fn mission_of(conn: &SqliteConn, q: &ForumQuestion) -> Result<Option<String>, String> {", "end": "Ok(insert(conn, &append, &data)?.map(|event| event.seq))"}},
         {"path": "crates/vapor-store/src/forum_events.rs", "range": {"start": "pub(crate) fn record_if_answered(", "end": "record_change(conn, host, &after, from, false, now_ms)?;"}},
-        {"path": "crates/vapor-store/src/forum_events.rs", "range": {"start": "pub fn mission_forum_reconcile(&self, host: &str, now_ms: u64) -> Result<usize, String> {", "end": "if record_change(conn, host, &q, None, true, now_ms)?.is_some() {"}}
+        {"path": "crates/vapor-store/src/forum_events.rs", "range": {"start": "pub fn mission_forum_reconcile(&self, host: &str, now_ms: u64) -> Result<usize, String> {", "end": "if record_change(conn, host, &q, None, true, now_ms)?.is_some() {"}},
+        {"path": "crates/vapord/src/state.rs", "line": "self.follow_forum_switch(&db);"},
+        {"path": "crates/vapor-store/src/lib.rs", "range": {"start": "let question = match &guard.forum_events {", "end": "before.record_if_answered(conn, host, &ch.pk, now_ms)?;"}},
+        {"path": "crates/vapord/src/command.rs", "line": "let mission_supervisor = state.spawn_mission_supervisor();"},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {", "end": "let delay = match state.mission_tick(now).await {"}},
+        {"path": "crates/vapord/src/missions/forum_wake.rs", "range": {"start": "pub(crate) fn reconcile_forum_wakes(&self, now_ms: u64) -> Result<usize, String> {", "end": "db.mission_forum_reconcile(&self.host_id().0, now_ms)"}},
+        {"path": "crates/vapor-store/src/forum_events.rs", "range": {"start": "pub fn record_forum_events(&self, host: Option<&str>, now_ms: u64) -> Result<(), String> {", "end": "guard.forum_events = host.map(str::to_owned);"}},
+        {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"events.sql\"),"}
       ],
       "targets": [
         {"path": "docs/events.md", "quote": "| `forum.post.changed` |", "context": "line"},
@@ -2350,7 +2402,8 @@
         {"path": "docs/mission-delivery.md", "quote": "The host accrues allowance", "context": "line"}
       ],
       "terms": ["waiting for fuel", "daily fuel allowance", "one-time allocation", "vapor mission grant"],
-      "review": "Compare the example with the create command. Subtract the measured amount from the starting balance and compute when the next estimate fits. Check list and show after a wake with zero daily fuel. Run the grant retry and late receipt tests with a refill and a cap."
+      "review": "Compare the example with the create command. Subtract the measured amount from the starting balance and compute when the next estimate fits. Check list and show after a wake with zero daily fuel. Run the grant retry and late receipt tests with a refill and a cap.",
+      "dependsOn": ["mission.commands"]
     },
     "mission.shares": {
       "maxAgeDays": 120,
@@ -2362,7 +2415,9 @@
         {"path": "crates/vapord/src/relay.rs", "range": {"start": "if status == 200 && path.starts_with(\"/v1/fuel-pools/\") {", "end": "resp.body = serde_json::json!({\"error\":\"Invalid fuel pool response\"});"}},
         {"path": "crates/vapor/src/client.rs", "line": "\"Update the selected host to Vapor 0.7.2 or later, or run the fuel pool command directly on it.\""},
         {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/fuel-pools/{id}\", get(pool))"},
-        {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/fuel-pools/commands\", post(set_pool))"}
+        {"path": "crates/vapord/src/missions.rs", "line": ".route(\"/v1/fuel-pools/commands\", post(set_pool))"},
+        {"path": "crates/vapord/src/missions.rs", "line": "crate::blocking::run(move || db.mission_fuel_pool(&host, &id))"},
+        {"path": "crates/vapord/src/missions.rs", "line": "db.mission_set_fuel_pool(&host, &cmd, DaemonState::now_secs())"}
       ],
       "targets": [
         {"path": "README.md", "quote": "To share an allowance across Missions", "context": "line"},
@@ -2372,7 +2427,8 @@
         {"path": "docs/mission-delivery.md", "quote": "Shares divide a daily rate", "context": "line"}
       ],
       "terms": ["vapor mission share", "vapor mission pool", "fuel pool weights"],
-      "review": "Create two Missions and run the weighted example. Compare the returned members, daily rates, and revision with pool. Check a stale revision, a zero weight, and rounding. Compare both relay responses with the tagged host and its predecessor."
+      "review": "Create two Missions and run the weighted example. Compare the returned members, daily rates, and revision with pool. Check a stale revision, a zero weight, and rounding. Compare both relay responses with the tagged host and its predecessor.",
+      "dependsOn": ["mission.commands"]
     },
     "mission.spare": {
       "maxAgeDays": 90,
@@ -2387,7 +2443,8 @@
         {"path": "crates/vapor-store/src/missions/fuel_pool.rs", "range": {"start": "pub fn mission_hold_capacity(", "end": "ON CONFLICT(host,account) DO UPDATE SET run_id=excluded.run_id,finished_at=NULL\",&[host.into(),account.into(),run.into()])?;"}},
         {"path": "crates/vapor-store/src/missions.rs", "line": "MissionAction::DisableSpareCapacity => mission.brief.spare_capacity.is_some(),"},
         {"path": "crates/vapor-store/src/missions.rs", "line": "MissionAction::DisableSpareCapacity => mission.brief.spare_capacity = None,"},
-        {"path": "scripts/test-mission-lifecycle.py", "range": {"start": "wait_for_refusal(\"stale\")", "end": "assert receipt[\"actual_microfuel\"] > 0, receipt"}}
+        {"path": "scripts/test-mission-lifecycle.py", "range": {"start": "wait_for_refusal(\"stale\")", "end": "assert receipt[\"actual_microfuel\"] > 0, receipt"}},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "if record.admission.brief.spare_capacity.is_none()", "end": "return Ok((route.provider, scoped));"}}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "| Capacity that would expire soon |", "context": "line"},
@@ -2396,7 +2453,19 @@
         {"path": "docs/mission-delivery.md", "quote": "Spare capacity additionally requires", "context": "line"}
       ],
       "terms": ["vapor mission spare", "--spare-reserve", "--within-reset"],
-      "review": "Run the spare case in scripts/test-mission-lifecycle.py. Compare a stale meter, distant reset, missing price, and insufficient reserve with a calibrated launch. Try a new enrollment and remove the gate. Check that a second pass cannot reuse the same observation."
+      "review": "Run the spare case in scripts/test-mission-lifecycle.py. Compare a stale meter, distant reset, missing price, and insufficient reserve with a calibrated launch. Try a new enrollment and remove the gate. Check that a second pass cannot reuse the same observation.",
+      "dependsOn": ["mission.commands"]
+    },
+    "mission.commands": {
+      "maxAgeDays": 120,
+      "statement": "The CLI passes `vapor mission` arguments to the Mission command handler. The host mounts the Mission routes.",
+      "scope": "These entry points serve the setup, draft, wake, answer, and fuel examples. Each example tracks its own arguments and response.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "line": "\"mission\" | \"missions\" => Ok(Command::Mission(iter.collect())),"},
+        {"path": "crates/vapor/src/command.rs", "line": "Command::Mission(args) => crate::mission::run(&args).await,"},
+        {"path": "crates/vapord/src/http.rs", "line": ".merge(crate::missions::routes(local))"}
+      ],
+      "review": "Run vapor mission list on a disposable host. Follow the arguments through the command handler and check which pass endpoints the host exposes locally. Try a malformed command before running the lifecycle replay."
     }
   }
 }

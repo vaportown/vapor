@@ -3546,14 +3546,14 @@
       "path": "docs/missions.md",
       "before": "vapor doctor\nvapor mission list",
       "after": "vapor doctor --total\nvapor mission list",
-      "expect": ["cli.doctor"]
+      "expect": ["cli.doctor", "mission.start"]
     },
     "doctor.mission-control": {
       "kind": "document",
       "path": "docs/missions.md",
       "before": "vapor doctor\nvapor mission list",
       "after": "vapor doctor\nvapor mission show",
-      "expect": []
+      "expect": ["mission.start"]
     },
     "doctor.shadow": {
       "kind": "document",
@@ -9241,7 +9241,7 @@
       "before": "record.summary = \"Review this request in the Mission terminal.\".into();",
       "after": "record.summary.clear();",
       "expect": ["mission.private", "trail.approvals"],
-      "expectBroken": ["mission.private"]
+      "expectBroken": []
     },
     "mission.private-title": {
       "path": "crates/vapor/src/swap.rs",
@@ -9697,6 +9697,391 @@
       "before": "survives beyond the recent-question display limit",
       "after": "expires at the recent-question display limit",
       "expect": ["mission.answers"]
+    },
+    "mission.private-default": {
+      "path": "crates/vapord/src/notifications_v2.rs",
+      "before": "None if kind == Kind::NeedsYou => serde_json::from_str(TEXT_REQUEST).ok(),",
+      "after": "None if kind == Kind::NeedsYou => Some(Request::open_only()),",
+      "expect": ["mission.private"],
+      "expectBroken": []
+    },
+    "mission.private-default-mailbox": {
+      "path": "crates/vapord/src/notifications_v2.rs",
+      "before": "\"answer_path\": \"mailbox\"}\"#;",
+      "after": "\"answer_path\": \"none\"}\"#;",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.private-ask-dispatch": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "Command::Ask(args) => crate::notification_cli::run_ask(&args).await,",
+      "after": "Command::Ask(_) => Ok(0),",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.private-ask-plan": {
+      "path": "crates/vapor/src/notification_cli.rs",
+      "before": "execute(ask(args)?).await",
+      "after": "execute(report(args)?).await",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.private-ask-route": {
+      "path": "crates/vapord/src/notifications_v2.rs",
+      "before": ".route(\"/notifications\", get(list).post(open))",
+      "after": ".route(\"/notifications\", get(list))",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.private-ask-origin": {
+      "path": "crates/vapor-store/src/notifications.rs",
+      "before": "SELECT mission_id FROM mission_runs WHERE id = ?1",
+      "after": "SELECT NULL FROM mission_runs WHERE id = ?1",
+      "expect": ["mission.private"],
+      "expectBroken": []
+    },
+    "mission.private-ask-body": {
+      "path": "crates/vapor/src/notification_cli.rs",
+      "before": "body[\"session\"] = json!(session);",
+      "after": "body[\"session\"] = Value::Null;",
+      "expect": ["mission.private"],
+      "expectBroken": []
+    },
+    "mission.private-open-notice": {
+      "path": "crates/vapord/src/notifications_v2.rs",
+      "before": "state.admit_question(named_question, || db.open_notification",
+      "after": "state.admit_question(None, || db.open_notification",
+      "expect": ["mission.private"],
+      "expectBroken": []
+    },
+    "mission.event-connect": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "self.follow_forum_switch(&db);",
+      "after": "return Ok(db);",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": ["event.forum"]
+    },
+    "mission.event-import": {
+      "path": "crates/vapor-store/src/lib.rs",
+      "before": "before.record_if_answered(conn, host, &ch.pk, now_ms)?;",
+      "after": "continue;",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": ["event.forum"]
+    },
+    "mission.event-start": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "match state.reconcile_forum_wakes(DaemonState::now_secs().saturating_mul(1000))",
+      "after": "match Ok(0)",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": []
+    },
+    "mission.event-order": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "if let Err(error) = self.forum_wakes(&db, now.saturating_mul(1000))",
+      "after": "if let Err(error) = Ok(())",
+      "expect": ["mission.answers"],
+      "expectBroken": []
+    },
+    "mission.event-supervisor": {
+      "path": "crates/vapord/src/command.rs",
+      "before": "let mission_supervisor = state.spawn_mission_supervisor();",
+      "after": "let mission_supervisor = None;",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": ["event.forum"]
+    },
+    "mission.event-report-control": {
+      "path": "crates/vapor/src/notification_cli.rs",
+      "before": "execute(report(args)?).await",
+      "after": "Ok(0)",
+      "expect": [],
+      "expectBroken": []
+    },
+    "workflow.cli-entry": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "\"workflow\" => Ok(Command::Workflow(iter.collect()))",
+      "after": "\"workflow\" => Ok(Command::Help)",
+      "expect": ["workflow.example"],
+      "expectBroken": ["workflow.example"]
+    },
+    "mission.parse-entry": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "\"mission\" | \"missions\" => Ok(Command::Mission(iter.collect())),",
+      "after": "\"missions\" => Ok(Command::Mission(iter.collect())),",
+      "expect": ["mission.answers", "mission.commands", "mission.draft", "mission.fuel", "mission.private", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
+      "expectBroken": ["mission.commands"]
+    },
+    "mission.run-entry": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "Command::Mission(args) => crate::mission::run(&args).await,",
+      "after": "Command::Mission(_) => Ok(0),",
+      "expect": ["mission.answers", "mission.commands", "mission.draft", "mission.fuel", "mission.private", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
+      "expectBroken": ["mission.commands"]
+    },
+    "mission.ask-entry": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "\"ask\" => Ok(Command::Ask(iter.collect())),",
+      "after": "\"ask\" => Ok(Command::Report(iter.collect())),",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.ask-forum-parse": {
+      "path": "crates/vapor/src/notification_cli.rs",
+      "before": "return Ok(Plan::Forum(question));",
+      "after": "return Ok(Plan::Help(ASK_HELP));",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers"]
+    },
+    "mission.ask-forum-dispatch": {
+      "path": "crates/vapor/src/notification_cli.rs",
+      "before": "if let Plan::Forum(question) = &plan {",
+      "after": "if let Plan::Read(question) = &plan {",
+      "expect": ["mission.answers"],
+      "expectBroken": ["mission.answers"]
+    },
+    "mission.ask-forum-post": {
+      "path": "crates/vapor/src/mission_checkpoint.rs",
+      "before": "private_post(client, &run, \"question\", json!({\"question\":question})).await",
+      "after": "private_post(client, &run, \"reply\", json!({\"question\":question})).await",
+      "expect": ["mission.answers"],
+      "expectBroken": ["mission.answers"]
+    },
+    "mission.ask-forum-route": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": ".route(\"/v1/missions/runs/{id}/question\", post(ask))",
+      "after": ".route(\"/v1/missions/runs/{id}/reply\", post(ask))",
+      "expect": ["mission.answers"],
+      "expectBroken": ["mission.answers"]
+    },
+    "mission.ask-forum-create": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": ".mission_ask_question(",
+      "after": ".ask_another_question(",
+      "expect": ["mission.answers"],
+      "expectBroken": []
+    },
+    "mission.ask-forum-write": {
+      "path": "crates/vapor-store/src/missions/question.rs",
+      "before": "insert_forum_question_locked(conn, guard.fts5_enabled, &hlc, &rec)?;",
+      "after": "return Ok(rec);",
+      "expect": ["mission.answers"],
+      "expectBroken": []
+    },
+    "mission.private-redaction": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "if facts.private_mailbox {",
+      "after": "if false {",
+      "expect": ["mission.private", "trail.approvals"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.private-approval-change": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "|| facts.private_mailbox)",
+      "after": "|| false)",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.spare-guard": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "|| capacity::permitted(self, record, &route.account_id, &route.model, None).await?",
+      "after": "|| true",
+      "expect": ["mission.spare", "mission.start"],
+      "expectBroken": []
+    },
+    "mission.private-checkpoint-entry": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "if cmd == \"checkpoint\" && tail == [\"--json-stdin\"]",
+      "after": "if cmd == \"checkpoint\" && tail.is_empty()",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.pass-route": {
+      "path": "crates/vapor/src/mission_checkpoint.rs",
+      "before": "/v1/missions/{collection}/{run}/{resource}",
+      "after": "/v1/passes/{collection}/{run}/{resource}",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.private-context": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": ".route(\"/v1/missions/runs/{id}/context\", post(context))",
+      "after": ".route(\"/v1/missions/runs/{id}/other\", post(context))",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.private-notification-routes": {
+      "path": "crates/vapord/src/events_v2.rs",
+      "before": ".merge(crate::notifications_v2::routes())",
+      "after": ".merge(Router::new())",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.private-host-routes": {
+      "path": "crates/vapord/src/http.rs",
+      "before": "crate::events_v2::routes(state.clone(), rule, auth_token.clone()),",
+      "after": "Router::new(),",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.private-request-writer": {
+      "path": "crates/vapord/src/notifications_v2.rs",
+      "before": "Writer::Person => b.session.as_deref(),",
+      "after": "Writer::Person => None,",
+      "expect": ["mission.private"],
+      "expectBroken": []
+    },
+    "mission.host-routes": {
+      "path": "crates/vapord/src/http.rs",
+      "before": ".merge(crate::missions::routes(local))",
+      "after": ".merge(Router::new())",
+      "expect": ["mission.answers", "mission.commands", "mission.draft", "mission.fuel", "mission.private", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
+      "expectBroken": ["mission.commands"]
+    },
+    "mission.control-command": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "Command::Report(args) => crate::notification_cli::run_report(&args).await,",
+      "after": "Command::Report(_) => Ok(0),",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.control-unrelated-api": {
+      "path": "crates/vapord/src/http.rs",
+      "before": ".route(\"/v1/tasks/{id}/archive\", post(archive_selected))",
+      "after": ".route(\"/v1/tasks/{id}/archive-old\", post(archive_selected))",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.control-claim": {
+      "path": "crates/vapor/src/mission_checkpoint.rs",
+      "before": "return private_post(client, &run, \"forum-claim\",",
+      "after": "return private_post(client, &run, \"new-claim\",",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.event-reconcile-call": {
+      "path": "crates/vapord/src/missions/forum_wake.rs",
+      "before": "db.mission_forum_reconcile(&self.host_id().0, now_ms)",
+      "after": "Ok(0)",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": ["event.forum"]
+    },
+    "mission.event-before-pass": {
+      "path": "crates/vapord/src/missions/forum_wake.rs",
+      "before": "let pass = db.mission_forum_wakes(now_ms)?;",
+      "after": "return Ok(0);",
+      "expect": ["mission.answers"],
+      "expectBroken": ["mission.answers"]
+    },
+    "mission.private-prompt-wrapper": {
+      "path": "crates/vapor/src/command.rs",
+      "before": "MissionLaunchContext::Private { private_mailbox_v1 } => {",
+      "after": "MissionLaunchContext::Public { private_mailbox_v1 } => {",
+      "expect": ["mission.private"],
+      "expectBroken": []
+    },
+    "mission.private-checkpoint": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": ".route(\"/v1/missions/runs/{id}/checkpoint\", post(checkpoint))",
+      "after": ".route(\"/v1/missions/runs/{id}/checkpoint\", post(ask))",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.shares-write": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "db.mission_set_fuel_pool(&host, &cmd, DaemonState::now_secs())",
+      "after": "db.mission_fuel_pool(&host, &cmd.id)",
+      "expect": ["mission.shares"],
+      "expectBroken": ["mission.shares"]
+    },
+    "mission.shares-read": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "db.mission_fuel_pool(&host, &id)",
+      "after": "db.mission_fuel_pool(&host, \"\")",
+      "expect": ["mission.shares"],
+      "expectBroken": ["mission.shares"]
+    },
+    "mission.setup-list-route": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": ".route(\"/v1/missions\", get(list))",
+      "after": ".route(\"/v1/missions\", get(read))",
+      "expect": ["mission.start"],
+      "expectBroken": ["mission.start"]
+    },
+    "mission.setup-list": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "vapor doctor\nvapor mission list",
+      "after": "vapor doctor\nvapor missions list",
+      "expect": ["mission.start"]
+    },
+    "mission.setup-list-client": {
+      "path": "crates/vapor/src/client.rs",
+      "before": "/v1/missions?limit={limit}",
+      "after": "/v1/passes?limit={limit}",
+      "expect": ["mission.start"],
+      "expectBroken": ["mission.start"]
+    },
+    "mission.control-v2": {
+      "path": "crates/vapord/src/notifications_v2.rs",
+      "before": "async fn wait(",
+      "after": "async fn wait_more(",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.event-enable": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "forum_wake_by_event: crate::missions::forum_wake::enabled(",
+      "after": "forum_wake_by_event: disabled(",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": ["event.forum"]
+    },
+    "mission.event-store": {
+      "path": "crates/vapor-store/src/forum_events.rs",
+      "before": "guard.forum_events = host.map(str::to_owned);",
+      "after": "guard.forum_events = None;",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": ["event.forum"]
+    },
+    "mission.ask-local-only": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "if local {",
+      "after": "if true {",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.event-schema": {
+      "path": "crates/vapor-store/src/schema_inputs.rs",
+      "before": "include_str!(\"events.sql\")",
+      "after": "include_str!(\"other.sql\")",
+      "expect": ["event.forum", "mission.answers"],
+      "expectBroken": ["event.forum"]
+    },
+    "mission.question-schema": {
+      "path": "crates/vapor-store/src/schema_inputs.rs",
+      "before": "include_str!(\"forum_answers.sql\")",
+      "after": "include_str!(\"other.sql\")",
+      "expect": ["mission.answers"],
+      "expectBroken": ["mission.answers"]
+    },
+    "mission.answer-triggers": {
+      "path": "crates/vapor-store/src/schema_inputs.rs",
+      "before": "include_str!(\"missions.sql\")",
+      "after": "include_str!(\"other.sql\")",
+      "expect": ["mission.answers", "mission.private"],
+      "expectBroken": ["mission.answers", "mission.private"]
+    },
+    "mission.private-schema": {
+      "path": "crates/vapor-store/src/schema_inputs.rs",
+      "before": "include_str!(\"missions/request_wait.sql\")",
+      "after": "include_str!(\"other.sql\")",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "mission.control-queue": {
+      "path": "crates/vapor-store/src/schema_inputs.rs",
+      "before": "include_str!(\"replication/queue.sql\")",
+      "after": "include_str!(\"other.sql\")",
+      "expect": [],
+      "expectBroken": []
     }
   }
 }
