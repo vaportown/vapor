@@ -75,6 +75,35 @@ class IntegrationScopes(unittest.TestCase):
         self.add("docs/note.md", "changed on PR")
         self.assertEqual(self.scopes(*self.integrate()), set())
 
+    def test_reviews_alone_keep_the_document_checks(self):
+        self.add("cumulus.reviews.json", "renew one review")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_guide_and_cumulus_metadata_skip_rust_builds(self):
+        self.add("docs/note.md", "revised command")
+        self.add("cumulus.json", "selector")
+        self.add("cumulus.tests.json", "edit and control")
+        self.add("cumulus.reviews.json", "evidence")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_other_paths_alongside_metadata_keep_their_checks(self):
+        self.add("cumulus.reviews.json", "renew one review")
+        self.add("crates/vapor-vt/src/fixture.rs", "terminal change")
+        self.assertTrue({"code", "kani", "windows"} <= self.scopes(*self.integrate()))
+
+    def test_similarly_named_file_is_not_review_metadata(self):
+        self.add("cumulus.reviews.json.bak", "other file")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
+    def test_field_example_runs_when_its_guide_changes(self):
+        self.add("docs/field-memory.md", "revised writes")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
+    def test_guide_compiled_into_a_linux_test_keeps_the_build(self):
+        self.add("docs/programs.md", "changed task")
+        self.add("cumulus.tests.json", "document edit")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
     def test_deletions_and_both_sides_of_renames_retain_their_gates(self):
         self.git("mv", "specs/RemovalFixture.cfg", "docs/model.md")
         self.git("rm", "-q", "proofs/fixture.lean")

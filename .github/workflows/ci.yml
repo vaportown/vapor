@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths-ignore:
       - "docs/**"
-  # Pull requests always report Required; a docs-only change skips the builds.
+  # Pull requests always report Required, including those that skip the builds.
   pull_request:
   # By hand: every job, and the heavy model configurations.
   workflow_dispatch:
@@ -62,7 +62,9 @@ jobs:
       - name: Check which claims each source edit affects
         run: cumulus test
       - name: Check passages affected by the integration commit
-        run: cumulus check --require-reviews --summary
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: cumulus check --require-reviews --selectors --since "${BASE:-HEAD}"
       - name: Replay a documentation move and a Field evidence limit change
         run: bash scripts/test-cumulus-field.sh
       - name: Check PR paths against the integration commit
@@ -113,8 +115,9 @@ jobs:
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-files/|crates/vapor-os/(src/(object_dir|import_file)\.rs|Cargo.toml)$|\.github/workflows/ci\.yml$)' <<< "$DIFF" && echo "local_files=true" >> "$GITHUB_OUTPUT" || echo "local_files=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^(Cargo\.(toml|lock)$|crates/vapor-(app-core/|(store|os)/Cargo\.toml$)|scripts/(check-apple-sqlite-abi\.py|package-app-core-xcframework\.sh)$|\.github/workflows/release-build\.yml$)' <<< "$DIFF" && echo "apple_sdk=true" >> "$GITHUB_OUTPUT" || echo "apple_sdk=false" >> "$GITHUB_OUTPUT"
           grep -Eq '^specs/((GroupChain|GroupRecovery|Removal|ClockSkew)[^/]*|check\.sh|tla2tools\.py)$' <<< "$DIFF" && echo "tlaheavy=true" >> "$GITHUB_OUTPUT" || echo "tlaheavy=false" >> "$GITHUB_OUTPUT"
-          # The Unix dispatch test runs the routing guide's hook and rules.
-          if grep -Evq '^docs/|^$' <<< "$DIFF" || grep -Fxq 'docs/programmable-routing.md' <<< "$DIFF"; then
+          # The Rust targets compile these guides. The steps above check Cumulus metadata.
+          if grep -Evq '^(docs/|cumulus(\.(reviews|tests))?\.json$|$)' <<< "$DIFF" ||
+             grep -Eq '^docs/(events|field-memory|mission-delivery|programmable-routing|programs)\.md$' <<< "$DIFF"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -139,6 +142,10 @@ jobs:
           RELEASE="$RELEASE"'|scripts/test-(daemon-restart-guard|prompt-history-package|chapter-reader|mission-lifecycle|turn-system-mission|selection-disclosure|session-approval)\.py$'
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
           grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check tracked files when the Rust jobs are skipped
+        if: steps.filter.outputs.code == 'false'
+        run: python3 -I scripts/check-tracked-files.py
 
   windows:
     needs: changes
@@ -185,16 +192,24 @@ jobs:
           command: check advisories licenses bans sources
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
+      - name: Run workspace tests & enforce workspace time budget
+        run: bash scripts/check-budgets.sh --dev
       - name: Install the verified Cumulus release for the Field replay
         uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
       - name: Exercise passage retrieval and Field permissions in memory
-        run: cargo run --locked -p vapor-search --example cumulus_field
+        run: |
+          # Reuse the workspace test build on pull requests. On main, exercise
+          # the guide command with the package's own dependencies and features.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            cargo build --locked --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --example cumulus_field
+            target/debug/examples/cumulus_field
+          else
+            cargo run --locked -p vapor-search --example cumulus_field
+          fi
       - name: Observe logind idle inhibition and process-death cleanup
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake
           python3 scripts/test-keep-awake.py target/debug/examples/qualify_keep_awake
-      - name: Run workspace tests & enforce workspace time budget
-        run: bash scripts/check-budgets.sh --dev
 
   fast-release:
     name: Fast (Linux release budgets & host qualification)
