@@ -122,8 +122,8 @@
   "forum.claim": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. Ran both examples with a generated work item ID on the temporary host during a Mission pass. After renewal, replay returned the original receipt at fence 1 and a fresh lookup returned fence 2. The placeholder, another host or project, a stale fence, a changed request, and a personal write on a separate daemon address failed.",
-    "fingerprint": "e6be887305058d27d0fcbf652928583fa8bd582c37003d2088ee4ac452659925"
+    "evidence": "Vapor d453545. Ran both examples with a generated work item ID on the temporary host during a Mission pass. After renewal, replay returned the original receipt at fence 1 and a fresh lookup returned fence 2. The placeholder, another host or project, a stale fence, a changed request, and a personal write on a separate daemon address failed. Dropping the holder in the response reopened review.",
+    "fingerprint": "a4c83ac0248444352d103e7845de92b1ef10e5b25e1e7fc4dcc6bf6857f92782"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -134,14 +134,14 @@
   "forum.overlap": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. A synthetic Mission claimed a directory and a child. The overlap included the directory and omitted a sibling with a similar prefix. With 35 conflicts the receipt returned 32 IDs and the overflow flag. The store tests covered the project boundary and expiry.",
-    "fingerprint": "9867effa21b5caf4d9da41f07504ba72b775fb1ea037d7f02d83e71a2aae9bfd"
+    "evidence": "Vapor d453545. A synthetic Mission claimed a directory and a child. The overlap included the directory and omitted a sibling with a similar prefix. With 35 conflicts the receipt returned 32 IDs and the overflow flag. The store tests covered the project boundary and expiry. Omitting the advisory paths or the returned IDs reopened review.",
+    "fingerprint": "7cf2827d9010736574af5280f4f6569aee8f1f77f603e06c1464ecf1d9565278"
   },
   "forum.renew": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry.",
-    "fingerprint": "9634c63ae3bcdcbdeaec7b9a350cb180136df0dcf06b97b4082b5f676a8b3d58"
+    "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry. Changing the applied duration, stored deadline, or returned holder reopened review.",
+    "fingerprint": "28ffcf43acf44f797d663462071333e2e6b458474611244c3fa95e64e5d76b79"
   },
   "history.import": {
     "assessment": "supported",
@@ -224,8 +224,8 @@
   "mission.admission": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. Six runs of examples/mission-receipt.py agreed. Admission and replay returned queued. The receipt reported done and fx=1:2.0 ok across restart. Changing the arguments returned HTTP 409 and left the receipt intact. The daemon and store tests confirmed issuer isolation. A delayed read retried. A failed write ran once.",
-    "fingerprint": "5676fcb579966377dc283d081001926d3c46bb046cbf316a0eee0f5fc8afd288"
+    "evidence": "Vapor d453545. Six runs of examples/mission-receipt.py agreed. Admission and replay returned queued. The receipt reported done and fx=1:2.0 ok across restart. Changing the arguments returned HTTP 409 and left the receipt intact. The daemon and store tests confirmed issuer isolation. A delayed read retried. A failed write ran once. Changing the command version, issuer mapping, or example input reopened review.",
+    "fingerprint": "44c61937a669e2da029ba18db5d3f413a0422c806c6a7601a980bd641ec9584f"
   },
   "mission.answers": {
     "assessment": "supported",
@@ -248,8 +248,8 @@
   "mission.controls": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. The guide pipeline changed the instructions and kept the project, budget, and wake. A malformed brief, another project, and a wrong flag failed. Pausing before launch returned 30 fuel and restored the balance to 90. A pass paused after launch saved its checkpoint. Ending refunded the next reservation and blocked resume, pause, and wake.",
-    "fingerprint": "4185408bee6452997d549e96e0d079893e4a6a36e4ee7e7dd38f69123c17e7e7"
+    "evidence": "Vapor d453545. The guide pipeline changed the instructions and kept the project, budget, and wake. A malformed brief, another project, and a wrong flag failed. Pausing before launch returned 30 fuel and restored the balance to 90. A pass paused after launch saved its checkpoint. Ending refunded the next reservation and blocked resume, pause, and wake. Renaming the instructions field reopened the example.",
+    "fingerprint": "5e6f83e55c5c7cc256664bc5823f68323b94158b8a30053b2b0297f2094b5b55"
   },
   "mission.draft": {
     "assessment": "supported",
@@ -266,8 +266,8 @@
   "mission.families": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. All three guide rows match the default orders. The simulated catalogs put Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 beat 12.9. Reversing the returned routes reopened both family and effort reviews. Ignoring the advertised offers, the family limit, or the order at launch reopened only the family review.",
-    "fingerprint": "9cb40965b4511b904a272d3a96f5300d7b51069ab6f75f3173409f407c1cd1f0"
+    "evidence": "Vapor d453545. All three guide rows match the default orders. The simulated catalogs put Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 beat 12.9. Changing the goal’s work class, dropping minor releases, or ignoring the family limit reopened this review. Reversing the returned routes also reopened effort.",
+    "fingerprint": "d61b71d4d7b5e67745f63dba0931c892361840b39c95843857fc412fd7176ff7"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -278,8 +278,8 @@
   "mission.history": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. Compared show with show --json on a waiting, paused, and reserved Mission. Each JSON reply included brief.wake. The paused and reserved summaries showed status instead. The host returned the latest pass first. Passing its ID after --after returned the older entry. The store orders equal start times by descending row ID. The client checks the host and Mission ID.",
-    "fingerprint": "8c14a74c966d8df0c00331cb0205c8cd7ddc4c054505570a73fe458032347d60"
+    "evidence": "Vapor d453545. Compared show with show --json on a waiting, paused, and reserved Mission. Each JSON reply included brief.wake. The paused and reserved summaries showed status instead. The host returned the latest pass first. Passing its ID after --after returned the older entry. The store orders equal start times by descending row ID. The client checks the host and Mission ID. Renaming brief or wake and reversing the returned passes reopened the guide.",
+    "fingerprint": "f2ee9b3f1761117ec6661cdfadaf47d613076a71eda5bc32e0a921dccde9fd54"
   },
   "mission.private": {
     "assessment": "supported",
@@ -290,8 +290,8 @@
   "mission.refresh": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. With a temporary managed CLI and a counted updater, a successful stamp suppressed a second call at 21,540 seconds and allowed it at 21,600. A retry marker blocked the call at 15 seconds and allowed it at 60. A held lock prevented another update. The external path ran no updater. The code records the start before invoking the CLI.",
-    "fingerprint": "acdae8b3cd32c470a2b510c9a2cca11121e4162ed1e726438f50fffe5cac7f1a"
+    "evidence": "Vapor d453545. With a temporary managed CLI and a counted updater, a successful stamp suppressed a second call at 21,540 seconds and allowed it at 21,600. A retry marker blocked the call at 15 seconds and allowed it at 60. A held lock prevented another update. The external path ran no updater. The code records the start before invoking the CLI. Saving zero reopened the review. Changing only the work class left it closed.",
+    "fingerprint": "3a04305064e9ecde188679de8f8f70b5ed76755556f933e576580105f89492b0"
   },
   "mission.replay": {
     "assessment": "supported",
@@ -302,8 +302,8 @@
   "mission.result": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. Ran the same synthetic session with and without an agent checkpoint. Both passes showed measured. Only the early exit produced the host’s message and a manual wake. Pausing and editing the brief during each pass preserved the owner’s event in both runs.",
-    "fingerprint": "cde82cbb919d19b6a4d58c6baf0c912f27bf56c67d5878ebeab72fc63275e20d"
+    "evidence": "Vapor d453545. Ran the same synthetic session with and without an agent checkpoint. Both passes showed measured. Only the early exit produced the host’s message and a manual wake. Pausing and editing the brief during each pass preserved the owner’s event in both runs. Renaming result or dropping the measured fuel at settlement reopened review.",
+    "fingerprint": "e9cf264d22c1a5a36ffd53e28eb1b0b3249393c8cb3d33405d27953fb264d049"
   },
   "mission.retry": {
     "assessment": "supported",

@@ -10564,7 +10564,7 @@
       "before": "\"/missions/{mission}/commands\", post(command)",
       "after": "\"/missions/{mission}/commands\", post(receipt)",
       "expect": ["mission.admission"],
-      "expectBroken": ["mission.admission"]
+      "expectBroken": []
     },
     "mission.actor-issuer": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
@@ -10717,8 +10717,8 @@
       "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
       "before": "fence: row.get_i64(0),",
       "after": "fence: row.get_i64(1),",
-      "expect": ["forum.claim"],
-      "expectBroken": ["forum.claim"]
+      "expect": ["forum.claim", "forum.renew"],
+      "expectBroken": []
     },
     "mission.forum-reject-short": {
       "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
@@ -10866,6 +10866,265 @@
       "after": "for (bin, a, result) in fallback {",
       "expect": ["mission.families"],
       "expectBroken": ["mission.families"]
+    },
+    "mission.forum-first-deadline": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "\"claimed\",\n                Some(actor.to_owned()),\n                Some(deadline(now, *lease_secs)?),",
+      "after": "\"claimed\",\n                Some(actor.to_owned()),\n                Some(deadline(now, 10)?),",
+      "expect": ["forum.renew"],
+      "expectBroken": []
+    },
+    "mission.forum-save-deadline": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "task.expires_at_secs = until;",
+      "after": "task.expires_at_secs = None;",
+      "expect": ["forum.claim", "forum.renew"],
+      "expectBroken": ["forum.claim", "forum.renew"]
+    },
+    "mission.forum-read-holder": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "holder: row.get_opt_string(1),",
+      "after": "holder: None,",
+      "expect": ["forum.claim", "forum.renew"],
+      "expectBroken": []
+    },
+    "mission.forum-save-holder": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "task.assignee = holder;",
+      "after": "task.assignee = None;",
+      "expect": ["forum.claim", "forum.renew"],
+      "expectBroken": []
+    },
+    "mission.forum-save-paths": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "advisory_paths: advisory_paths.clone(),",
+      "after": "advisory_paths: Vec::new(),",
+      "expect": ["forum.overlap"],
+      "expectBroken": ["forum.overlap"]
+    },
+    "mission.forum-report-paths": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "\n                overlapping_tasks,",
+      "after": "\n                overlapping_tasks: Vec::new(),",
+      "expect": ["forum.overlap"],
+      "expectBroken": ["forum.overlap"]
+    },
+    "mission.forum-read-expiry": {
+      "path": "crates/vapor-store/src/forum_claims.rs",
+      "before": "expires_at_secs: row.0[9].as_i64()",
+      "after": "expires_at_secs: row.0[7].as_i64()",
+      "expect": ["forum.renew"],
+      "expectBroken": ["forum.renew"]
+    },
+    "mission.forum-persist-paths": {
+      "path": "crates/vapor-store/src/forum_claims.rs",
+      "before": "advisory_paths_json=excluded.advisory_paths_json",
+      "after": "advisory_paths_json=NULL",
+      "expect": ["forum.claim", "forum.overlap", "forum.renew"],
+      "expectBroken": []
+    },
+    "mission.forum-save-claim": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "write_claim(db, &stamp, &task, true)?;",
+      "after": "write_claim(db, &stamp, &task, false)?;",
+      "expect": ["forum.claim", "forum.overlap", "forum.renew"],
+      "expectBroken": ["forum.claim", "forum.overlap", "forum.renew"]
+    },
+    "mission.forum-event-control": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "Origin::INTERNAL,",
+      "after": "vapor_events::Origin::INTERNAL,",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.forum-epoch-control": {
+      "path": "crates/vapor-store/src/forum_claims/deadlines.rs",
+      "before": "now.saturating_mul(1000).max(now_ms_system())",
+      "after": "now_ms_system().max(now.saturating_mul(1000))",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.actor-kernel": {
+      "path": "examples/mission-receipt.py",
+      "before": "\"VAPOR_KERNEL\": \"on\"",
+      "after": "\"VAPOR_KERNEL\": \"off\"",
+      "expect": ["mission.admission"],
+      "expectBroken": []
+    },
+    "mission.actor-payload": {
+      "path": "examples/mission-receipt.py",
+      "before": "input=json.dumps(body) if body is not None else \"\"",
+      "after": "input=\"\"",
+      "expect": ["mission.admission"],
+      "expectBroken": []
+    },
+    "mission.actor-detect-conflict": {
+      "path": "examples/mission-receipt.py",
+      "before": "\"HTTP 409\" not in result.stderr",
+      "after": "\"HTTP 410\" not in result.stderr",
+      "expect": ["mission.admission"],
+      "expectBroken": []
+    },
+    "mission.actor-start-command": {
+      "path": "crates/vapor/src/mission.rs",
+      "before": "(\"start\", [flag]) if flag == \"--json-stdin\"",
+      "after": "(\"new\", [flag]) if flag == \"--json-stdin\"",
+      "expect": ["mission.admission"],
+      "expectBroken": ["mission.admission"]
+    },
+    "mission.actor-start-route": {
+      "path": "crates/vapord/src/mission_commands.rs",
+      "before": ".route(\"/missions\", post(create))",
+      "after": ".route(\"/goals\", post(create))",
+      "expect": ["mission.admission"],
+      "expectBroken": ["mission.admission"]
+    },
+    "mission.actor-session": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": "Self::Person => \"person\".into(),",
+      "after": "Self::Person => \"session/0\".into(),",
+      "expect": ["mission.admission"],
+      "expectBroken": []
+    },
+    "mission.actor-writer": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": "Self::Session(id) => format!(\"session/{id}\")",
+      "after": "Self::Session(_) => \"person\".into()",
+      "expect": ["mission.admission"],
+      "expectBroken": ["mission.admission"]
+    },
+    "mission.actor-preset": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": "| \"state.set\"",
+      "after": "| \"state.put\"",
+      "expect": ["mission.admission"],
+      "expectBroken": ["mission.admission"]
+    },
+    "mission.actor-version": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": ".strip_suffix(\"@1\")",
+      "after": ".strip_suffix(\"@2\")",
+      "expect": ["mission.admission"],
+      "expectBroken": []
+    },
+    "mission.actor-create-replay": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": "first_answer(conn, \"root\",",
+      "after": "first_answer(conn, \"new\",",
+      "expect": ["mission.admission"],
+      "expectBroken": ["mission.admission"]
+    },
+    "mission.actor-command-control": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": "| \"timer.cancel\"",
+      "after": "| \"timer.remove\"",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.json-key-wake": {
+      "path": "crates/vapor-proto/src/missions.rs",
+      "before": "pub wake: MissionWake,",
+      "after": "#[serde(rename = \"trigger\")]\n    pub wake: MissionWake,",
+      "expect": ["mission.history"],
+      "expectBroken": []
+    },
+    "mission.json-key-brief": {
+      "path": "crates/vapor-proto/src/missions.rs",
+      "before": "pub brief: MissionBrief,",
+      "after": "#[serde(rename = \"plan\")]\n    pub brief: MissionBrief,",
+      "expect": ["mission.controls", "mission.history"],
+      "expectBroken": []
+    },
+    "mission.json-key-instructions": {
+      "path": "crates/vapor-proto/src/missions.rs",
+      "before": "pub instructions: String,",
+      "after": "#[serde(rename = \"prompt\")]\n    pub instructions: String,",
+      "expect": ["mission.controls"],
+      "expectBroken": []
+    },
+    "mission.json-key-result": {
+      "path": "crates/vapor-proto/src/missions.rs",
+      "before": "pub result: String,",
+      "after": "#[serde(rename = \"summary\")]\n    pub result: String,",
+      "expect": ["mission.result"],
+      "expectBroken": []
+    },
+    "mission.json-event-control": {
+      "path": "crates/vapor-proto/src/missions.rs",
+      "before": "pub pending_event: Option<MissionEvent>,",
+      "after": "#[serde(rename = \"event\")]\n    pub pending_event: Option<MissionEvent>,",
+      "expect": [],
+      "expectBroken": []
+    },
+    "mission.history-order": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "for entry in runs {",
+      "after": "for entry in runs.into_iter().rev() {",
+      "expect": ["mission.history"],
+      "expectBroken": ["mission.history"]
+    },
+    "mission.pass-measure": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "db.mission_settle_receipt(&host, &run.run.id, actual, now)?;",
+      "after": "db.mission_settle_receipt(&host, &run.run.id, None, now)?;",
+      "expect": ["mission.result"],
+      "expectBroken": ["mission.result"]
+    },
+    "mission.family-goal": {
+      "path": "crates/vapor-proto/src/missions.rs",
+      "before": "self.next_work_class.unwrap_or(self.brief.work_class)",
+      "after": "self.brief.work_class",
+      "expect": ["mission.families"],
+      "expectBroken": ["mission.families"]
+    },
+    "mission.family-apply": {
+      "path": "crates/vapord/src/missions.rs",
+      "before": "Some((&record.run, record.admission.pass_work_class(), scoped))",
+      "after": "Some((&record.run, record.admission.brief.work_class, scoped))",
+      "expect": ["mission.families", "mission.start"],
+      "expectBroken": ["mission.families", "mission.start"]
+    },
+    "mission.family-release": {
+      "path": "crates/vapor-core/src/mission_routing.rs",
+      "before": "parts.resize(3, 0);",
+      "after": "parts.resize(1, 0);",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.family-version": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "o.version,",
+      "after": "Vec::<u32>::new(),",
+      "expect": ["mission.families"],
+      "expectBroken": ["mission.families"]
+    },
+    "mission.family-fable": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "claude_usage::model_limit(a, Some(\"fable\"), now)",
+      "after": "false",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.family-release-input": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "family,\n        version,\n        model: offered_id.to_owned(),",
+      "after": "family,\n        version: vec![],\n        model: offered_id.to_owned(),",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.family-class": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "class,\n            &eligible,",
+      "after": "WorkClass::Routine,\n            &eligible,",
+      "expect": ["mission.families"],
+      "expectBroken": []
+    },
+    "mission.refresh-store-time": {
+      "path": "crates/vapor-providers/src/mission_routing.rs",
+      "before": "writeln!(stamp, \"{value}\")",
+      "after": "writeln!(stamp, \"0\")",
+      "expect": ["mission.refresh"],
+      "expectBroken": []
     }
   }
 }

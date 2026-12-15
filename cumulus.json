@@ -337,10 +337,16 @@
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "routes.sort_by(|(av, a), (bv, b)| {", "end": ".then_with(|| bv.cmp(av))"}},
         {"path": "crates/vapor-providers/src/mission_routing/tests.rs", "range": {"start": "let chosen = routes(WorkClass::Taste);", "end": "assert_eq!(chosen[2].model, \"gpt-12.11-astra\");"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "for (bin, a, result) in catalog::probe_all(home, cwd, jobs, discovery)? {"},
-        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "for o in offers {"},
-        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "if order.contains(&o.family) && !limited && seen.insert(o.family) {"},
-        {"path": "crates/vapor-providers/src/mission_routing.rs", "line": "model: o.model,"},
-        {"path": "crates/vapor/src/swap.rs", "line": "for route in routes {"}
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "for o in offers {", "end": "if order.contains(&o.family) && !limited && seen.insert(o.family) {"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "o.version,", "end": "model: o.model,"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "for route in routes {"},
+        {"path": "crates/vapor-proto/src/missions.rs", "line": "self.next_work_class.unwrap_or(self.brief.work_class)"},
+        {"path": "crates/vapord/src/missions.rs", "line": "let class = record.admission.pass_work_class();"},
+        {"path": "crates/vapord/src/missions.rs", "line": "Some((&record.run, record.admission.pass_work_class(), scoped)),"},
+        {"path": "crates/vapor-core/src/mission_routing.rs", "range": {"start": "let mut parts = version", "end": "Some((family, parts))"}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "let (family, version) = ModelFamily::release(id)?;", "end": "model: offered_id.to_owned(),"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let routes = mission_routing::resolve_ordered(", "end": "&eligible,"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "self.config.launch_orders.as_ref(),"}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "| Work class | Default family order |"},
@@ -2489,7 +2495,9 @@
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "if run.checkpoint.is_none() {", "end": "db.mission_checkpoint(&host,&checkpoint,now)?;"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "if entry.actual_microfuel.is_some() {", "end": "return \"measured\";"}},
         {"path": "crates/vapord/src/missions.rs", "line": "\"checkpoint\": entry.checkpoint,"},
-        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "s.mission.last_result = Some(checkpoint.result.clone());", "end": "s.mission.brief.wake = checkpoint.next_wake.clone();"}}
+        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "s.mission.last_result = Some(checkpoint.result.clone());", "end": "s.mission.brief.wake = checkpoint.next_wake.clone();"}},
+        {"path": "crates/vapor-proto/src/missions.rs", "range": {"start": "pub struct MissionCheckpoint {", "end": "pub result: String,"}},
+        {"path": "crates/vapord/src/missions.rs", "range": {"start": "if !run.estimated_settlement || actual.is_some() {", "end": "db.mission_settle_receipt(&host, &run.run.id, actual, now)?;"}}
       ],
       "terms": ["before recording its checkpoint", "checkpoint.result"],
       "review": "Let the same priced fixture exit with and without an agent checkpoint. Inspect the state, result, and next wake in pass history. Edit the brief after launch and check which wake survives.",
@@ -2509,7 +2517,10 @@
         {"path": "crates/vapord/src/missions.rs", "line": "let runs = db.mission_passes(&host, &id, cursor, limit)?;"},
         {"path": "crates/vapord/src/missions.rs", "line": "\"state\": pass_state(&entry,&home,rex_available),"},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "fn pass_state(entry: &StoredMissionRun, home: &FsPath, rex_available: bool) -> &'static str {", "end": "\"awaiting_launch_confirmation\""}},
-        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "pub fn mission_passes(", "end": "ORDER BY started DESC,rowid DESC LIMIT ?3\""}}
+        {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "pub fn mission_passes(", "end": "ORDER BY started DESC,rowid DESC LIMIT ?3\""}},
+        {"path": "crates/vapor-proto/src/missions.rs", "range": {"start": "pub status: MissionStatus,", "end": "pub brief: MissionBrief,"}},
+        {"path": "crates/vapor-proto/src/missions.rs", "range": {"start": "pub estimate_microfuel: i64,", "end": "pub wake: MissionWake,"}},
+        {"path": "crates/vapord/src/missions.rs", "line": "for entry in runs {"}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "**Why is the Mission quiet?**", "context": "line"},
@@ -2562,7 +2573,9 @@
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "MissionAction::Pause | MissionAction::End => {", "end": "MissionAction::Resume => mission.status = MissionStatus::Active,"}},
         {"path": "crates/vapor-store/src/missions.rs", "range": {"start": "fn release_unclaimed(db: &SqliteConn, host: &str, ledger: &mut Ledger) -> Result<(), String> {", "end": "db.execute(\"UPDATE mission_runs SET actual=0,settled=1,retry_at=0,retry_count=0 WHERE id=?1 AND host=?2 AND launch_claimed=0 AND settled=0\", &[id.into(),host.into()])?;"}},
         {"path": "crates/vapor-store/src/missions.rs", "line": "if !run.launch_claimed || s.mission.active_run_id.as_deref() != Some(&checkpoint.run_id)"},
-        {"path": "crates/vapor-store/src/missions.rs", "line": "if mission.revision != cmd.expected_revision || mission.status == MissionStatus::Ended {"}
+        {"path": "crates/vapor-store/src/missions.rs", "line": "if mission.revision != cmd.expected_revision || mission.status == MissionStatus::Ended {"},
+        {"path": "crates/vapor-proto/src/missions.rs", "range": {"start": "pub status: MissionStatus,", "end": "pub brief: MissionBrief,"}},
+        {"path": "crates/vapor-proto/src/missions.rs", "range": {"start": "pub cwd: String,", "end": "pub instructions: String,"}}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "**What happens if I pause", "context": "line"},
@@ -2581,19 +2594,24 @@
       "maxAgeDays": 120,
       "statement": "With a Mission ID before --json-stdin, a retry on the same host by the same issuer returns the first admission. The request lookup reports progress. New arguments under that ID conflict.",
       "sources": [
-        {"path": "crates/vapor/src/mission.rs", "range": {"start": "(\"command\", [id, flag]) if flag == \"--json-stdin\" => {", "end": "return Err(\"Run this command on the mission's host.\".into());"}},
-        {"path": "crates/vapor/src/mission.rs", "range": {"start": "let body = if cmd == \"request\" {", "end": "if body.is_some() { \"POST\" } else { \"GET\" },"}},
+        {"path": "crates/vapor/src/mission.rs", "range": {"start": "(\"start\", [flag]) if flag == \"--json-stdin\" => Some(\"/v2/missions\".to_owned()),", "end": "return Err(\"Run this command on the mission's host.\".into());"}},
+        {"path": "crates/vapor/src/mission.rs", "range": {"start": "let body = if cmd == \"request\" {", "end": "body.as_deref(),"}},
         {"path": "crates/vapord/src/http.rs", "range": {"start": "\"/v2\",", "end": "crate::events_v2::routes(state.clone(), rule, auth_token.clone()),"}},
         {"path": "crates/vapord/src/events_v2.rs", "line": ".merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))"},
-        {"path": "crates/vapord/src/mission_commands.rs", "range": {"start": ".route(\"/missions/{mission}/commands\", post(command))", "end": ".route(\"/missions/{mission}/requests/{request}\", get(receipt))"}},
-        {"path": "crates/vapord/src/mission_commands.rs", "range": {"start": "db.admit_mission_command(&mission, issuer, &body, DaemonState::now_secs())", "end": "Self::Receipt { mission, request } => db.mission_request(&mission, issuer, &request),"}},
+        {"path": "crates/vapord/src/mission_commands.rs", "range": {"start": ".route(\"/missions\", post(create))", "end": ".route(\"/missions/{mission}/requests/{request}\", get(receipt))"}},
+        {"path": "crates/vapord/src/mission_commands.rs", "range": {"start": "Self::Create(body) => db.create_actor_mission(issuer, &body, DaemonState::now_secs()),", "end": "Self::Receipt { mission, request } => db.mission_request(&mission, issuer, &request),"}},
+        {"path": "crates/vapord/src/mission_commands.rs", "range": {"start": "let issuer = session", "end": "operation.apply(&db, issuer)"}},
         {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "pub(super) fn request_digest(command: &str, args: &serde_json::Value) -> Result<String, String> {", "end": "body: row.json(2).map_err(|_| \"invalid stored answer\")?,"}},
-        {"path": "crates/vapor-store/src/mission_effects/admission.rs", "line": "let digest = request_digest(command, &request.args)?;"},
+        {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "fn stored(self) -> String {", "end": "Self::Session(id) => format!(\"session/{id}\"),"}},
+        {"path": "crates/vapor-store/src/mission_effects/admission.rs", "line": "| \"state.set\""},
+        {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "let command = request", "end": "let digest = request_digest(command, &request.args)?;"}},
+        {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "let digest = request_digest(\"mission.start\", &args)?;", "end": "if let Some(answer) = first_answer(conn, \"root\", &issuer, &request.request_id, &digest)? {"}},
+        {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "first_status,first_answer,entry,at) VALUES('root',?1,?2,'mission.start',?3,201,?4,?5,?6)\",", "end": "body: answer,"}},
         {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "if let Some(first) = first_answer(conn, mission, &issuer, &request.request_id, &digest)? {", "end": "return Ok(first);"}},
         {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "let accepted = AdmissionAnswer {", "end": "Ok(accepted)"}},
         {"path": "crates/vapor-store/src/mission_effects/admission.rs", "range": {"start": "\"SELECT first_answer,entry FROM mission_requests", "end": "Ok(AdmissionAnswer { status: 200, body })"}},
-        {"path": "examples/mission-receipt.py", "range": {"start": "while process.poll() is None and time.monotonic() < deadline:", "end": "yield mission"}},
-        {"path": "examples/mission-receipt.py", "range": {"start": "def exercise(binaries, home):", "end": "print(\"Original receipt unchanged\")"}}
+        {"path": "examples/mission-receipt.py", "range": {"start": "def host(binaries, home, name):", "end": "yield mission"}},
+        {"path": "examples/mission-receipt.py", "range": {"start": "def exercise(binaries, home):", "end": "exercise(binaries, home)"}}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "If the command you sent included a Mission ID", "context": "line"},
@@ -2632,12 +2650,15 @@
         {"path": "crates/vapord/src/forum_claims.rs", "range": {"start": ".route(\"/v1/forum/claims\", post(person))", "end": ".route(\"/v1/forum/claims/read\", post(person_read))"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "\"/v1/missions/runs/{id}/forum-claim\",", "end": "post(forum_claim_show).layer(axum::extract::DefaultBodyLimit::max(4096)),"}},
         {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "fn require_host(device: &str, host: &str, id: &str) -> Result<(), String> {", "end": "return Err(\"The current Mission pass cannot access this project's Forum claims\".into());"}},
-        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "FROM _vapor_forum_tasks WHERE id=?1 AND project=?2 AND status!='unconfirmed'", "end": "fence: row.get_i64(0),"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "require_host(guard.clock.device_hex16(), host, &lookup.work_item_id)?;", "end": "as_of_secs,"}},
         {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "if current.as_ref().map_or(0, |t| t.fence) != command.expected_fence {", "end": "return Err(\"Reload the current Forum claim fence\".into());"}},
-        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "task.fence = task", "end": ".ok_or(\"Forum claim fence exhausted\")?;"}},
-        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "check_actor(db)?;", "end": "return row.json(1).map_err(|e| e.to_string());"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "task.fence = task", "end": "task.expires_at_secs = until;"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "require_host(guard.clock.device_hex16(), host, &command.work_item_id)?;", "end": "return row.json(1).map_err(|e| e.to_string());"}},
         {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "let event_seq = record_transition(db, host, &task, before.as_deref(), now)?;", "end": "committed_at_secs: now,"}},
-        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "\"INSERT INTO _vapor_forum_claim_receipts(actor,request_id,request_hash,task,fence,receipt)", "end": "Ok(receipt)"}}
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "\"INSERT INTO _vapor_forum_claim_receipts(actor,request_id,request_hash,task,fence,receipt)", "end": "Ok(receipt)"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "line": "require_pass(db, host, run, &command.project)"},
+        {"path": "crates/vapor-store/src/forum_claims.rs", "range": {"start": "let mut envelope = serde_json::to_value(task).map_err(|e| e.to_string())?;", "end": "project_dependencies(db, task, stamp)"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "line": "write_claim(db, &stamp, &task, true)?;"}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "Keep the receipt's fence", "context": "line"},
@@ -2656,14 +2677,17 @@
       "statement": "The issuing host sets a deadline one second to one day after applying a claim or renewal. Only a later deadline renews it. The host retains the last holder and fence at expiry. A replica reports an unconfirmed claim.",
       "sources": [
         {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "fn deadline(now: u64, seconds: u32) -> Result<u64, String> {", "end": ".ok_or_else(|| \"Invalid claim deadline\".into())"}},
-        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "let expired = held && task.expires_at_secs.is_some_and(|end| now >= end);", "end": "let (status, holder, until) = match &operation {"}},
-        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "Renew { lease_secs } if owns => {", "end": "Complete {} if owns => (\"done\", None, None),"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "let held = active(&task);", "end": "Complete {} if owns => (\"done\", None, None),"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "task.fence = task", "end": "task.expires_at_secs = until;"}},
         {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "let now = clock();", "end": "let task = transition(command, actor, previous, now)?;"}},
-        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "line": "status: display_status(&row.get_string(2), expires_at_secs, as_of_secs).into(),"},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "\"SELECT fence, assignee, status, json_extract(envelope_json,'$.expires_at_secs')", "end": "as_of_secs,"}},
         {"path": "crates/vapor-store/src/forum_claims.rs", "range": {"start": "pub(super) const ACTIVE_AT: &str = \"status IN ('claimed','in_progress','running')", "end": "\"expired\""}},
         {"path": "crates/vapor-store/src/forum_prime.rs", "range": {"start": "\"Active Fenced Claims\",", "end": "ACTIVE_AT,"}},
         {"path": "crates/vapord/src/missions.rs", "line": "let forum = db.forum_prime(&m.brief.project, 800)?.markdown;"},
-        {"path": "crates/vapor-store/src/lib.rs", "line": "SqlVal::from(if timed { \"unconfirmed\" } else { t.status.as_str() }),"}
+        {"path": "crates/vapor-store/src/lib.rs", "line": "SqlVal::from(if timed { \"unconfirmed\" } else { t.status.as_str() }),"},
+        {"path": "crates/vapor-store/src/forum_claims.rs", "range": {"start": "assignee: row.get_opt_string(4),", "end": "expires_at_secs: row.0[9].as_i64().and_then(|n| n.try_into().ok()),"}},
+        {"path": "crates/vapor-store/src/forum_claims.rs", "range": {"start": "let mut envelope = serde_json::to_value(task).map_err(|e| e.to_string())?;", "end": "project_dependencies(db, task, stamp)"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "line": "write_claim(db, &stamp, &task, true)?;"}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "A renewal or takeover accepts", "context": "line"}
@@ -2676,9 +2700,13 @@
       "statement": "A receipt can list up to 32 other active claims in the same project whose advisory paths overlap at a directory boundary. The notice grants no authority over the files.",
       "sources": [
         {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "fn advisory_conflicts(", "end": "rows.iter().take(32).map(|r| r.get_string(0)).collect(),"}},
-        {"path": "crates/vapor-store/src/forum_claims.rs", "line": "AND coalesce(json_extract(envelope_json,'$.expires_at_secs') > ?1, 1)\";"},
+        {"path": "crates/vapor-store/src/forum_claims.rs", "range": {"start": "pub(super) const ACTIVE_AT: &str = \"status IN ('claimed','in_progress','running')", "end": "AND coalesce(json_extract(envelope_json,'$.expires_at_secs') > ?1, 1)\";"}},
         {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "line": "let (overlapping_tasks, more_overlapping_tasks) = advisory_conflicts(db, &task, now)?;"},
-        {"path": "crates/vapord/src/forum_claims.rs", "range": {"start": "for id in receipt.overlapping_tasks {", "end": "receipt.overlapping_tasks = visible;"}}
+        {"path": "crates/vapord/src/forum_claims.rs", "range": {"start": "for id in receipt.overlapping_tasks {", "end": "receipt.overlapping_tasks = visible;"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "line": "advisory_paths: advisory_paths.clone(),"},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "range": {"start": "overlapping_tasks,", "end": "more_overlapping_tasks,"}},
+        {"path": "crates/vapor-store/src/forum_claims.rs", "range": {"start": "let mut envelope = serde_json::to_value(task).map_err(|e| e.to_string())?;", "end": "project_dependencies(db, task, stamp)"}},
+        {"path": "crates/vapor-store/src/forum_claims/deadlines.rs", "line": "write_claim(db, &stamp, &task, true)?;"}
       ],
       "targets": [
         {"path": "docs/missions.md", "quote": "Either session can edit the file.", "context": "line"}
@@ -2690,12 +2718,12 @@
       "maxAgeDays": 180,
       "statement": "Mission launches can run the updater for a managed CLI. The minimum interval between attempts is six hours on success and one minute on failure, measured from the start of the previous attempt.",
       "sources": [
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let routes = mission_routing::resolve_ordered(", "end": "self.config.launch_orders.as_ref(),"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "&eligible,", "end": "self.config.launch_orders.as_ref(),"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "let discovery = if refresh_clients {", "end": "resolve_using(home, cwd, class, accounts, discovery, prefs, executable)"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "if discovery == Discovery::Launch", "end": "&& let Err(e) = refresh(home, &bin, a.provider)"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn managed(home: &Path, bin: &Path, kind: ProviderKind) -> bool {", "end": "ProviderKind::Antigravity => target == home.join(\".local/bin/agy\") && !bin.is_symlink(),"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "if !managed(home, bin, kind) {", "end": "let result = refresh_locked(home, bin, &mut stamp);"}},
-        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn refresh_locked(home: &Path, bin: &Path, stamp: &mut File) -> Result<(), String> {", "end": "write_refresh_stamp(stamp, &now.to_string())"}}
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn refresh_locked(home: &Path, bin: &Path, stamp: &mut File) -> Result<(), String> {", "end": ".and_then(|_| stamp.sync_all())"}}
       ],
       "terms": ["managed CLIs", "update channel"],
       "review": "Use a temporary installation and a command that counts updates. Test an external path and a managed path. Move the recorded start across each interval. Check the retry marker after failure and exclude a concurrent update."
