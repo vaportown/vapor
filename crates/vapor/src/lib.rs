@@ -25,6 +25,7 @@ pub mod event_cli;
 mod field_cli;
 mod field_fuel_cli;
 mod file_cli;
+mod followup;
 mod fuel_view;
 mod health;
 mod history_cli;

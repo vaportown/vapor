@@ -28,6 +28,10 @@ pub struct TodayApprovals {
     pub fast_allow: Option<bool>,
     #[serde(default)]
     pub local_ml: Option<bool>,
+    #[serde(default)]
+    pub auto_followup: Option<bool>,
+    #[serde(default)]
+    pub max_auto_followups: Option<u8>,
 }
 
 /// One judge in today's approvals settings file. Unknown fields are refused, as
@@ -262,6 +266,20 @@ pub fn from_today(today: &TodayConfig<'_>) -> Seeded {
                     "approvals",
                     "local_ml",
                     "local_ml is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
+            }
+            if file.auto_followup.is_some() {
+                note(
+                    "approvals",
+                    "auto_followup",
+                    "auto_followup is read directly from approvals.json and is not seeded into the global settings layer".into(),
+                );
+            }
+            if file.max_auto_followups.is_some() {
+                note(
+                    "approvals",
+                    "max_auto_followups",
+                    "max_auto_followups is read directly from approvals.json and is not seeded into the global settings layer".into(),
                 );
             }
         }

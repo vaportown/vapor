@@ -5531,12 +5531,16 @@ mod tests {
             "mode": "auto",
             "fast_allow": false,
             "local_ml": false,
+            "auto_followup": false,
+            "max_auto_followups": 3,
             "elevated_judges": [{"provider": "claude", "model": "opus"}]
         }"#;
         let (settings, problems) = ApprovalSettings::resolve(Some(Ok(json)), None);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(!settings.fast_allow);
         assert!(!settings.judges.local_ml);
+        assert!(!settings.auto_followup);
+        assert_eq!(settings.max_auto_followups, 3);
         assert_eq!(settings.judges.elevated_judges.len(), 1);
         assert_eq!(settings.judges.elevated_judges[0].model, "opus");
 
@@ -5548,6 +5552,8 @@ mod tests {
         let fields: Vec<&str> = seeded.notes.iter().map(|n| n.field.as_str()).collect();
         assert!(fields.contains(&"fast_allow"), "{fields:?}");
         assert!(fields.contains(&"local_ml"), "{fields:?}");
+        assert!(fields.contains(&"auto_followup"), "{fields:?}");
+        assert!(fields.contains(&"max_auto_followups"), "{fields:?}");
         assert!(fields.contains(&"elevated_judges"), "{fields:?}");
     }
 

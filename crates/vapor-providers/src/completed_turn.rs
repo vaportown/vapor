@@ -1,0 +1,723 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Reading the latest completed assistant turn from a wrapped client's transcript.
+//!
+//! Pure parsers over the tail of Claude Code JSONL, Codex rollout JSONL, and Antigravity
+//! `transcript.jsonl` files. Each parser fails closed (`None`) whenever the conversation
+//! ended on an error, a usage limit, an aborted turn, an unfinished JSON line, a pending
+//! tool call, or a user message with no assistant reply yet.
+
+use std::fs;
+use std::path::Path;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use vapor_proto::{ProviderKind, PublicTurn};
+
+use crate::interrupted::{
+    DEFAULT_TAIL_BYTES, antigravity_turn_failure, claude_turn_failure, codex_turn_failure,
+    read_tail, record_ms,
+};
+
+/// Maximum tail read when retrying a Claude transcript whose latest `user_prompt` was pushed
+/// past [`DEFAULT_TAIL_BYTES`] by large tool outputs.
+const EXPANDED_CLAUDE_TAIL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum prior public turns returned for conversation-arc context.
+const MAX_PRIOR_TURNS: usize = 4;
+
+/// The latest completed assistant turn at the end of a conversation transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedTurn {
+    /// Stable identity of this completed response across re-reads.
+    pub id: String,
+    /// When the response was recorded, in Unix milliseconds (`0` when absent).
+    pub at_ms: u64,
+    /// The user prompt that started this turn, when visible in the tail.
+    pub user_prompt: Option<String>,
+    /// The assistant's final text response.
+    pub assistant_response: String,
+    /// Prior public turns before this exchange, oldest first.
+    pub recent_turns: Vec<PublicTurn>,
+    /// Whether the transcript records active background subagents or shells still running.
+    pub has_active_background: bool,
+}
+
+fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(provider.as_bytes());
+    digest.update(b"\0completed\0");
+    if !key.is_empty() {
+        digest.update(key.as_bytes());
+    } else {
+        digest.update(fallback_text.as_bytes());
+    }
+    let mut out = String::with_capacity(64);
+    for byte in digest.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn extract_claude_text(content: &Value) -> Option<String> {
+    if let Some(s) = content.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    let arr = content.as_array()?;
+    let mut parts = Vec::new();
+    for block in arr {
+        if matches!(
+            block["type"].as_str(),
+            Some("text" | "input_text" | "output_text")
+        ) && let Some(text) = block["text"].as_str()
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn claude_has_tool_use(content: &Value) -> bool {
+    content
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("tool_use")))
+}
+
+fn is_claude_synthetic_user_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("<local-command-stdout>")
+        || trimmed.starts_with("<local-command-caveat>")
+        || trimmed.starts_with("<command-name>")
+        || trimmed.starts_with("<task-notification>")
+}
+
+/// Extracts the latest completed assistant turn from the tail of a Claude JSONL transcript.
+///
+/// Fails closed if the last line is incomplete, a transient or quota failure is unresolved,
+/// a non-assistant row trails the response, or the final assistant message contains a
+/// pending `tool_use` block.
+#[must_use]
+pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
+    if claude_turn_failure(transcript_tail).is_some() {
+        return None;
+    }
+    let body = transcript_tail.strip_suffix('\n')?;
+    let mut rows: Vec<(&str, Value)> = Vec::new();
+    for line in body.rsplit('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            break;
+        };
+        if row["isSidechain"] == true || !row["agentId"].is_null() {
+            continue;
+        }
+        rows.push((line, row));
+    }
+    // `rows` is newest-first. Locate the final completed assistant message.
+    let mut idx = 0;
+    while idx < rows.len() {
+        let (_, row) = &rows[idx];
+        match row["type"].as_str() {
+            Some("system")
+                if matches!(
+                    row["subtype"].as_str(),
+                    Some("turn_duration" | "stop_hook_summary" | "away_summary")
+                ) =>
+            {
+                idx += 1;
+            }
+            Some("assistant") => break,
+            Some("user" | "attachment" | "system" | "queue-operation") => return None,
+            _ => idx += 1,
+        }
+    }
+    let (final_line, final_row) = rows.get(idx)?;
+    if final_row["type"] != "assistant"
+        || final_row["isApiErrorMessage"] == true
+        || final_row["message"]["model"] == "<synthetic>"
+        || final_row["message"]["stop_reason"].as_str() == Some("tool_use")
+    {
+        return None;
+    }
+    let final_msg_id = final_row["message"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let at_ms = record_ms(&final_row["timestamp"]).unwrap_or(0);
+    let key = final_msg_id
+        .as_deref()
+        .or_else(|| final_row["uuid"].as_str())
+        .or_else(|| final_row["timestamp"].as_str())
+        .unwrap_or_default();
+    let id = turn_id("claude", key, final_line);
+
+    // Coalesce multi-row assistant messages sharing the same `message.id`.
+    let mut group_texts = Vec::new();
+    let mut end_group = idx;
+    while end_group < rows.len() {
+        let (_, row) = &rows[end_group];
+        if row["type"] != "assistant" {
+            break;
+        }
+        let row_msg_id = row["message"]["id"].as_str().filter(|s| !s.is_empty());
+        if end_group > idx {
+            match (final_msg_id.as_deref(), row_msg_id) {
+                (Some(expected), Some(actual)) if expected == actual => {}
+                _ => break,
+            }
+        }
+        if row["isApiErrorMessage"] == true
+            || row["message"]["model"] == "<synthetic>"
+            || claude_has_tool_use(&row["message"]["content"])
+        {
+            return None;
+        }
+        if let Some(text) = extract_claude_text(&row["message"]["content"]) {
+            group_texts.push(text);
+        }
+        end_group += 1;
+    }
+    group_texts.reverse();
+    let assistant_response = group_texts.join("\n");
+    if assistant_response.trim().is_empty() {
+        return None;
+    }
+
+    // Walk backward from `end_group` to find this turn's `user_prompt` and prior turns.
+    let mut user_prompt: Option<String> = None;
+    let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    for (_, row) in &rows[end_group..] {
+        match row["type"].as_str() {
+            Some("user") => {
+                if row["isMeta"] == true || row["isCompactSummary"] == true {
+                    continue;
+                }
+                let Some(text) = extract_claude_text(&row["message"]["content"]) else {
+                    continue;
+                };
+                if is_claude_synthetic_user_text(&text) {
+                    continue;
+                }
+                if user_prompt.is_none() {
+                    user_prompt = Some(text);
+                } else if prior_rev.len() < MAX_PRIOR_TURNS {
+                    prior_rev.push(PublicTurn {
+                        role: "user".into(),
+                        text,
+                    });
+                }
+            }
+            Some("assistant") => {
+                if user_prompt.is_none()
+                    || row["isApiErrorMessage"] == true
+                    || row["message"]["model"] == "<synthetic>"
+                {
+                    continue;
+                }
+                if prior_rev.len() < MAX_PRIOR_TURNS
+                    && let Some(text) = extract_claude_text(&row["message"]["content"])
+                {
+                    if let Some(last) = prior_rev.last_mut()
+                        && last.role == "assistant"
+                    {
+                        last.text = format!("{text}\n{}", last.text);
+                    } else {
+                        prior_rev.push(PublicTurn {
+                            role: "assistant".into(),
+                            text,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
+            break;
+        }
+    }
+    prior_rev.reverse();
+
+    Some(CompletedTurn {
+        id,
+        at_ms,
+        user_prompt,
+        assistant_response,
+        recent_turns: prior_rev,
+        has_active_background: !crate::claude::interrupted_background(transcript_tail).is_empty(),
+    })
+}
+
+/// Extracts the latest completed assistant turn from the tail of a Codex rollout JSONL.
+///
+/// Fails closed if the last line is incomplete, a failure is unresolved, a new turn or
+/// abort follows the completion, or the completion carries an error or no assistant reply.
+#[must_use]
+pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
+    if codex_turn_failure(rollout_tail).is_some() {
+        return None;
+    }
+    let body = rollout_tail.strip_suffix('\n')?;
+    let mut events: Vec<(&str, Value)> = Vec::new();
+    for line in body.rsplit('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            break;
+        };
+        if row["type"] == "event_msg" {
+            events.push((line, row));
+        }
+    }
+    let mut idx = 0;
+    let (complete_line, complete_row) = loop {
+        let (line, row) = events.get(idx)?;
+        let kind = row["payload"]["type"].as_str();
+        match kind {
+            Some("task_complete" | "turn_complete") => break (*line, row),
+            Some(
+                "task_started" | "turn_started" | "turn_aborted" | "task_aborted" | "user_message"
+                | "error",
+            ) => return None,
+            _ => idx += 1,
+        }
+    };
+    let payload = &complete_row["payload"];
+    if !payload["error"].is_null() {
+        return None;
+    }
+    let at_ms = record_ms(&complete_row["timestamp"]).unwrap_or(0);
+    let mut assistant_response = payload["last_agent_message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // Walk earlier `event_msg` rows to recover `assistant_response` if omitted from
+    // `task_complete`, then find `user_prompt` and prior turns.
+    let mut user_prompt: Option<String> = None;
+    let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    for (_, row) in &events[idx + 1..] {
+        let ev = &row["payload"];
+        match ev["type"].as_str() {
+            Some("agent_message") => {
+                let Some(text) = ev["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if assistant_response.is_none() {
+                    assistant_response = Some(text.to_owned());
+                } else if user_prompt.is_some()
+                    && prior_rev.len() < MAX_PRIOR_TURNS
+                    && prior_rev.last().is_none_or(|t| t.text != text)
+                {
+                    prior_rev.push(PublicTurn {
+                        role: "assistant".into(),
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            Some("user_message") => {
+                assistant_response.as_ref()?;
+                let Some(text) = ev["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if user_prompt.is_none() {
+                    user_prompt = Some(text.to_owned());
+                } else if prior_rev.len() < MAX_PRIOR_TURNS {
+                    prior_rev.push(PublicTurn {
+                        role: "user".into(),
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            Some("task_started" | "turn_started") if assistant_response.is_none() => {
+                return None;
+            }
+            _ => {}
+        }
+        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
+            break;
+        }
+    }
+    let assistant_response = assistant_response?;
+    prior_rev.reverse();
+
+    let key = match (
+        payload["turn_id"].as_str().filter(|s| !s.is_empty()),
+        complete_row["timestamp"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        (Some(tid), Some(ts)) => format!("{tid}:{ts}"),
+        (Some(tid), None) => tid.to_owned(),
+        (None, Some(ts)) => ts.to_owned(),
+        (None, None) => String::new(),
+    };
+    let id = turn_id("codex", &key, complete_line);
+
+    Some(CompletedTurn {
+        id,
+        at_ms,
+        user_prompt,
+        assistant_response,
+        recent_turns: prior_rev,
+        has_active_background: false,
+    })
+}
+
+fn agy_is_checkpoint(step: &Value) -> bool {
+    step["type"] == "CHECKPOINT" && step["source"] == "SYSTEM" && step["status"] == "DONE"
+}
+
+fn agy_has_tool_calls(step: &Value) -> bool {
+    for key in ["tool_calls", "function_calls"] {
+        if step[key].as_array().is_some_and(|arr| !arr.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn agy_content_truncated(step: &Value) -> bool {
+    step["truncated_fields"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")))
+}
+
+fn agy_step_text(step: &Value) -> Option<&str> {
+    step["content"]
+        .as_str()
+        .or_else(|| step["text"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn agy_full_content_for_step(full_steps_text: &str, target_index: u64) -> Option<String> {
+    for line in full_steps_text
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+    {
+        let Ok(step) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if step["step_index"].as_u64() == Some(target_index)
+            && step["type"] == "PLANNER_RESPONSE"
+            && let Some(text) = agy_step_text(&step)
+        {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+/// Extracts the latest completed assistant turn from an Antigravity `transcript.jsonl` tail.
+///
+/// When the final `PLANNER_RESPONSE` marks `"content"` in `truncated_fields` and
+/// `full_steps_text` (from sibling `transcript_full.jsonl`) is supplied, recovers the
+/// complete content for that exact `step_index`.
+#[must_use]
+pub fn antigravity_completed_turn(
+    steps_text: &str,
+    full_steps_text: Option<&str>,
+) -> Option<CompletedTurn> {
+    if antigravity_turn_failure(steps_text).is_some() {
+        return None;
+    }
+    let mut lines = steps_text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty());
+    let (final_line, final_step) = loop {
+        let line = lines.next()?;
+        let step: Value = serde_json::from_str(line).ok()?;
+        if !step.is_object() {
+            return None;
+        }
+        if agy_is_checkpoint(&step) {
+            continue;
+        }
+        break (line, step);
+    };
+    if final_step["type"] != "PLANNER_RESPONSE"
+        || final_step["source"] != "MODEL"
+        || final_step["status"] != "DONE"
+        || !final_step["error"].is_null()
+        || agy_has_tool_calls(&final_step)
+    {
+        return None;
+    }
+    let step_index = final_step["step_index"].as_u64();
+    let assistant_response = if agy_content_truncated(&final_step)
+        && let (Some(full), Some(index)) = (full_steps_text, step_index)
+        && let Some(untruncated) = agy_full_content_for_step(full, index)
+    {
+        untruncated
+    } else {
+        agy_step_text(&final_step)?.to_owned()
+    };
+
+    let at_ms = record_ms(&final_step["created_at"]).unwrap_or(0);
+    let key = match (
+        final_step["created_at"].as_str().filter(|s| !s.is_empty()),
+        step_index,
+    ) {
+        (Some(ts), Some(idx)) => format!("{ts}:{idx}"),
+        (Some(ts), None) => ts.to_owned(),
+        (None, Some(idx)) => format!("step:{idx}"),
+        (None, None) => String::new(),
+    };
+    let id = turn_id("antigravity", &key, final_line);
+
+    let mut user_prompt: Option<String> = None;
+    let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    for line in lines {
+        let Ok(step) = serde_json::from_str::<Value>(line) else {
+            break;
+        };
+        let is_user = step["type"] == "USER_INPUT"
+            && matches!(step["source"].as_str(), Some("USER_EXPLICIT" | "USER"))
+            && step["status"].as_str().is_none_or(|s| s == "DONE");
+        if is_user {
+            let Some(text) = agy_step_text(&step) else {
+                continue;
+            };
+            if user_prompt.is_none() {
+                user_prompt = Some(text.to_owned());
+            } else if prior_rev.len() < MAX_PRIOR_TURNS {
+                prior_rev.push(PublicTurn {
+                    role: "user".into(),
+                    text: text.to_owned(),
+                });
+            }
+        } else if user_prompt.is_some()
+            && step["type"] == "PLANNER_RESPONSE"
+            && step["source"] == "MODEL"
+            && step["status"] == "DONE"
+            && !agy_has_tool_calls(&step)
+            && prior_rev.len() < MAX_PRIOR_TURNS
+            && let Some(text) = agy_step_text(&step)
+        {
+            prior_rev.push(PublicTurn {
+                role: "assistant".into(),
+                text: text.to_owned(),
+            });
+        }
+        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
+            break;
+        }
+    }
+    prior_rev.reverse();
+
+    Some(CompletedTurn {
+        id,
+        at_ms,
+        user_prompt,
+        assistant_response,
+        recent_turns: prior_rev,
+        has_active_background: false,
+    })
+}
+
+/// Reads the latest completed turn from a verified conversation file `path` on disk.
+#[must_use]
+pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
+    let tail = read_tail(path, DEFAULT_TAIL_BYTES).ok()?;
+    match provider {
+        ProviderKind::Claude => {
+            let turn = claude_completed_turn(&tail)?;
+            if turn.user_prompt.is_none()
+                && fs::symlink_metadata(path)
+                    .ok()
+                    .is_some_and(|m| m.len() as usize > DEFAULT_TAIL_BYTES)
+                && let Ok(wider) = read_tail(path, EXPANDED_CLAUDE_TAIL_BYTES)
+                && let Some(enriched) = claude_completed_turn(&wider)
+            {
+                return Some(enriched);
+            }
+            Some(turn)
+        }
+        ProviderKind::Codex => codex_completed_turn(&tail),
+        ProviderKind::Antigravity => {
+            let needs_full = tail
+                .lines()
+                .rev()
+                .filter(|l| !l.trim().is_empty())
+                .find_map(|line| {
+                    let step = serde_json::from_str::<Value>(line).ok()?;
+                    if agy_is_checkpoint(&step) {
+                        None
+                    } else {
+                        Some(agy_content_truncated(&step))
+                    }
+                })
+                .unwrap_or(false);
+            let full_tail = if needs_full {
+                let sibling = path.with_file_name("transcript_full.jsonl");
+                fs::symlink_metadata(&sibling)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+                    .and_then(|_| read_tail(&sibling, DEFAULT_TAIL_BYTES).ok())
+            } else {
+                None
+            };
+            antigravity_completed_turn(&tail, full_tail.as_deref())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    fn lines(rows: &[Value]) -> String {
+        let mut out = String::new();
+        for row in rows {
+            out.push_str(&row.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn claude_completed_turn_coalesces_message_and_skips_synthetic_user_rows() {
+        let rows = [
+            json!({"type":"user","timestamp":"2026-12-15T10:00:00.000Z","message":{"role":"user","content":"Implement parser and tests."}}),
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:05.000Z","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"Parser done."}]}}),
+            json!({"type":"user","timestamp":"2026-12-15T10:00:10.000Z","message":{"role":"user","content":"Wire it into swap.rs and run clippy."}}),
+            json!({"type":"user","timestamp":"2026-12-15T10:00:11.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+            json!({"type":"user","timestamp":"2026-12-15T10:00:12.000Z","isMeta":true,"message":{"role":"user","content":"meta note"}}),
+            json!({"type":"user","timestamp":"2026-12-15T10:00:13.000Z","message":{"role":"user","content":"<local-command-stdout>ok</local-command-stdout>"}}),
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:20.000Z","message":{"id":"msg_2","role":"assistant","content":[{"type":"thinking","thinking":"..."},{"type":"text","text":"Wired swap.rs."}]}}),
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:21.000Z","message":{"id":"msg_2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Remaining: run clippy. Proceed?"}]}}),
+            json!({"type":"system","subtype":"turn_duration","timestamp":"2026-12-15T10:00:22.000Z"}),
+        ];
+        let turn = claude_completed_turn(&lines(&rows)).unwrap();
+        assert_eq!(
+            turn.user_prompt.as_deref(),
+            Some("Wire it into swap.rs and run clippy.")
+        );
+        assert_eq!(
+            turn.assistant_response,
+            "Wired swap.rs.\nRemaining: run clippy. Proceed?"
+        );
+        assert_eq!(turn.recent_turns.len(), 2);
+        assert_eq!(turn.recent_turns[0].role, "user");
+        assert_eq!(turn.recent_turns[1].role, "assistant");
+        assert!(!turn.has_active_background);
+    }
+
+    #[test]
+    fn claude_completed_turn_fails_closed_on_tool_use_errors_and_interrupted_turns() {
+        // Pending tool_use inside coalesced assistant message -> None.
+        let tool_pending = lines(&[
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:20.000Z","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"Running tests"},{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cargo test"}}]}}),
+        ]);
+        assert_eq!(claude_completed_turn(&tool_pending), None);
+
+        // User interruption trailing an assistant reply -> None.
+        let interrupted = lines(&[
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:20.000Z","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"Working..."}]}}),
+            json!({"type":"user","timestamp":"2026-12-15T10:00:21.000Z","message":{"role":"user","content":"[Request interrupted by user]"}}),
+        ]);
+        assert_eq!(claude_completed_turn(&interrupted), None);
+
+        // Synthetic usage limit notice -> None.
+        let synthetic = lines(&[
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:20.000Z","message":{"model":"<synthetic>","role":"assistant","content":"You've hit your limit · resets 5pm"}}),
+        ]);
+        assert_eq!(claude_completed_turn(&synthetic), None);
+
+        // Active background agent -> flags has_active_background = true.
+        let bg = lines(&[
+            json!({"type":"user","timestamp":"2026-12-15T10:00:00.000Z","message":{"role":"user","content":"Run review and fix."}}),
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:01.000Z","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"Agent","input":{"prompt":"review"}}]}}),
+            json!({"type":"user","timestamp":"2026-12-15T10:00:02.000Z","toolUseResult":{"status":"async_launched","agentId":"agent-42"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"launched"}]}}),
+            json!({"type":"assistant","timestamp":"2026-12-15T10:00:03.000Z","message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Launched reviewer in the background; I will apply fixes when it finishes."}]}}),
+        ]);
+        assert!(claude_completed_turn(&bg).unwrap().has_active_background);
+    }
+
+    #[test]
+    fn codex_completed_turn_reads_event_msg_and_rejects_trailing_starts_or_errors() {
+        let ok = lines(&[
+            json!({"timestamp":"2026-12-15T10:00:00.000Z","type":"event_msg","payload":{"type":"user_message","message":"Fix the failing parser tests."}}),
+            json!({"timestamp":"2026-12-15T10:00:05.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Fixed 2 of 3 tests. Want me to fix test_c next?"}}),
+            json!({"timestamp":"2026-12-15T10:00:05.100Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-9","last_agent_message":"Fixed 2 of 3 tests. Want me to fix test_c next?","error":null}}),
+        ]);
+        let turn = codex_completed_turn(&ok).unwrap();
+        assert_eq!(
+            turn.user_prompt.as_deref(),
+            Some("Fix the failing parser tests.")
+        );
+        assert_eq!(
+            turn.assistant_response,
+            "Fixed 2 of 3 tests. Want me to fix test_c next?"
+        );
+
+        let restarted = format!(
+            "{ok}{}\n",
+            json!({"timestamp":"2026-12-15T10:00:06.000Z","type":"event_msg","payload":{"type":"task_started"}})
+        );
+        assert_eq!(codex_completed_turn(&restarted), None);
+
+        let errored = lines(&[
+            json!({"timestamp":"2026-12-15T10:00:05.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-9","last_agent_message":null,"error":{"codex_error_info":"server_overloaded"}}}),
+        ]);
+        assert_eq!(codex_completed_turn(&errored), None);
+    }
+
+    #[test]
+    fn antigravity_completed_turn_recovers_truncated_content_and_skips_checkpoints() {
+        let compact = lines(&[
+            json!({"step_index":1,"created_at":"2026-12-15T10:00:00Z","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Finish steps 1 through 3."}),
+            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done...[truncated]","truncated_fields":["content"]}),
+            json!({"step_index":3,"created_at":"2026-12-15T10:00:11Z","type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}),
+        ]);
+        let full = lines(&[
+            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"}),
+        ]);
+        let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
+        assert_eq!(
+            turn.user_prompt.as_deref(),
+            Some("Finish steps 1 through 3.")
+        );
+        assert_eq!(
+            turn.assistant_response,
+            "Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"
+        );
+
+        // Final step with tool_calls is still running a tool -> None.
+        let with_tools = lines(&[
+            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Running cargo test","tool_calls":[{"name":"run_command"}]}),
+        ]);
+        assert_eq!(antigravity_completed_turn(&with_tools, None), None);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn completed_turn_parsers_never_panic_on_arbitrary_tails(tail in ".*") {
+            let _ = claude_completed_turn(&tail);
+            let _ = codex_completed_turn(&tail);
+            let _ = antigravity_completed_turn(&tail, None);
+        }
+    }
+}

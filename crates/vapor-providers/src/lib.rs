@@ -15,6 +15,7 @@ pub mod claude_usage;
 pub mod codex;
 pub mod codex_rpc;
 pub mod codex_timing;
+pub mod completed_turn;
 pub mod conversation;
 pub mod digest;
 pub mod host_identity;

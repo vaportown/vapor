@@ -31,12 +31,13 @@ use vapor_proto::{
     SessionActivity, SessionDeliveryState, SessionId, SwapEpoch,
 };
 use vapor_providers::claude_auth::StatusLogin;
+use vapor_providers::completed_turn::{CompletedTurn, read_completed_turn};
 use vapor_providers::conversation::{is_root_codex_rollout_for_cwd, session_conversation};
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure, antigravity_turn_failure,
     claude_turn_failure, codex_turn_failure, read_tail,
 };
-use vapor_providers::judge::{ReviewFailure, ReviewResult};
+use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
 use vapor_providers::mission_routing::{self, ModelRoute};
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::screen::TerminalStatusEvent;
@@ -50,12 +51,13 @@ use vapor_vt::{
 
 use crate::approvals::{
     APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalNotice, ApprovalSettings, Approver, LastScreen,
-    MenuInput, SessionFacts,
+    MenuInput, SessionFacts, checked_out_branch,
 };
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
     InboxAction, Observed, Pace, Status, StatusTracker, TermModes,
 };
+use crate::followup::{AutoFollowup, FollowupAction, FollowupFrame, TurnSnapshot};
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::session_approval::{Policy as SessionPolicy, ReviewRoute, SessionApproval};
 use crate::title::TitleWatch;
@@ -64,6 +66,16 @@ use crate::title::TitleWatch;
 /// What a judge decided about an approval request, and who decided it.
 pub type JudgeResult = Result<(vapor_core::approval::Verdict, vapor_proto::ApprovalJudge), String>;
 type JudgeFn = Arc<dyn Fn(&str) -> JudgeResult + Send + Sync>;
+
+/// What a judge decided about following up after a completed turn, and who decided it.
+pub type FollowupJudgeResult = Result<
+    (
+        vapor_core::followup::FollowupVerdict,
+        vapor_proto::ApprovalJudge,
+    ),
+    String,
+>;
+type FollowupJudgeFn = Arc<dyn Fn(&str) -> FollowupJudgeResult + Send + Sync>;
 
 const SCREEN_SCROLLBACK: usize = 256;
 /// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
@@ -713,6 +725,9 @@ pub struct RunnerConfig {
     pub auto_approve_folder: bool,
     /// Retype a turn that ended in a transient failure (an overloaded or unreachable API).
     pub auto_continue: bool,
+    /// Inspect finished turns under `--approvals auto` and follow up when reasonable
+    /// requested work remains.
+    pub auto_followup: bool,
     /// Give each client the primer, the short note on working in a Vapor session.
     pub primer: bool,
     /// How the client's requests for permission are handled, and who judges them.
@@ -777,6 +792,7 @@ impl RunnerConfig {
             answer_status_query: false,
             auto_approve_folder: true,
             auto_continue: true,
+            auto_followup: true,
             primer: true,
             approvals: ApprovalSettings::default(),
             native_auto_review: false,
@@ -2587,6 +2603,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_event: Option<EventCallback>,
     /// Decides approval requests in place of the configured judges. For tests.
     judge: Option<JudgeFn>,
+    /// Decides post-turn follow-ups in place of the configured judges. For tests.
+    followup_judge: Option<FollowupJudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
@@ -2623,6 +2641,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_handoff: None,
             on_event: None,
             judge: None,
+            followup_judge: None,
             on_claim_reset: None,
             inbox: None,
             on_spawn: None,
@@ -2730,6 +2749,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&str) -> JudgeResult + Send + Sync + 'static,
     {
         self.judge = Some(Arc::new(f));
+        self
+    }
+
+    /// Decides post-turn follow-ups with `f`, given the follow-up judge's prompt, instead
+    /// of running the configured judges on pooled harnesses.
+    pub fn with_followup_judge<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&str) -> FollowupJudgeResult + Send + Sync + 'static,
+    {
+        self.followup_judge = Some(Arc::new(f));
         self
     }
 
@@ -3068,6 +3097,39 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut continuation =
             Continuation::new(self.config.auto_continue, unix_ms(active.started_at))
                 .with_timing(self.config.continue_policy, self.config.pace);
+        let allow_live_followup = self.followup_judge.is_some() || self.spawn_customizer.is_none();
+        let followup_enabled = self.config.mission_run_id.is_none()
+            && !self.config.private_mailbox
+            && self.config.auto_continue
+            && self.config.auto_followup
+            && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
+            && self.config.approvals.auto_followup
+            && self.config.approvals.max_auto_followups > 0
+            && allow_live_followup;
+        let mut followup = AutoFollowup::new(
+            followup_enabled,
+            self.config.approvals.max_auto_followups,
+            unix_ms(active.started_at),
+            self.config.pace,
+        );
+        struct CancelOnDrop(Option<Arc<AtomicBool>>);
+        impl CancelOnDrop {
+            fn cancel(&mut self) {
+                if let Some(flag) = self.0.take() {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            fn replace(&mut self, flag: Arc<AtomicBool>) {
+                self.cancel();
+                self.0 = Some(flag);
+            }
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.cancel();
+            }
+        }
+        let mut followup_cancel = CancelOnDrop(None);
         let mut failures = FailureReader::new(&active, &self.config.cwd);
         let inbox_link = self
             .inbox
@@ -3565,6 +3627,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // A new client is on screen; it was admitted before the swap.
                     answerer = FolderAnswerer::finished(Instant::now());
                     continuation.client_replaced(unix_ms(active.started_at));
+                    followup.client_replaced(unix_ms(active.started_at));
+                    followup_cancel.cancel();
                     inbox.client_replaced();
                     failures = FailureReader::new(&active, &self.config.cwd);
                     tracker = StatusTracker::new(
@@ -3630,6 +3694,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     last_policy.enabled || policy.revision > last_policy.revision.saturating_add(1);
                 if interrupted {
                     continuation.client_replaced(unix_ms(SystemTime::now()));
+                    followup.policy_changed();
+                    followup_cancel.cancel();
                     answerer.yield_current();
                     active.copier.yield_current();
                 }
@@ -3735,16 +3801,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 false
             };
-            if (copied || discovered)
-                && let Some(cb) = &self.on_spawn
-            {
-                cb(
-                    std::process::id(),
-                    &self.config.session_id,
-                    &active.account.id,
-                    active.account.provider,
-                    active.native_id.as_deref(),
-                );
+            if copied || discovered {
+                failures.set_native_id(active.native_id.as_deref());
+                if let Some(cb) = &self.on_spawn {
+                    cb(
+                        std::process::id(),
+                        &self.config.session_id,
+                        &active.account.id,
+                        active.account.provider,
+                        active.native_id.as_deref(),
+                    );
+                }
             }
             // Verdicts that came back, then the request on screen. A frame part-way drawn
             // is not read: a request does not leave the screen while it is redrawn.
@@ -4018,6 +4085,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || view.folder_question.is_some()
                     || inbox.holding()
                     || continuation.typing()
+                    || followup.typing()
                     || active.blocked_handoff.is_some()
                     || offers_paid_usage(&active.screen);
                 let complete = active.screen.drawn_since_resize() && active.screen.frame_complete();
@@ -4069,12 +4137,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     at_empty_prompt: seen.at_empty_prompt && !inbox.typing(),
                     ..seen
                 };
-                continuation.tick_in_editor(
-                    seen,
-                    &active.modes,
-                    &mut || failures.read(active.last_output),
-                    draft_shown,
-                )
+                if followup.typing() {
+                    ContinueAction::Nothing
+                } else {
+                    continuation.tick_in_editor(
+                        seen,
+                        &active.modes,
+                        &mut || failures.read(active.last_output),
+                        draft_shown,
+                    )
+                }
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
@@ -4116,6 +4188,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running
                     && !continuation.typing()
+                    && !followup.typing()
                     && !reminder_owns_frame
                     && !exit_requested;
                 let (mut inbox_seen, _, _) = compute_inbox_readiness(
@@ -4202,6 +4275,180 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .observe(child, active.provider, &active.account.id.0, idle);
                     if changed && poll_ready && child != 0 {
                         slot.wake.notify_one();
+                    }
+                }
+            }
+
+            // Automatic follow-up on finished turns with reasonable remaining work.
+            {
+                let followup_blocked = exit_requested
+                    || tracker.hold_kind().is_some()
+                    || rotation.phase() != RotationPhase::Running
+                    || view.approval.is_some()
+                    || view.account_copy.is_some()
+                    || view.folder_question.is_some()
+                    || view.model_change
+                    || active.codex_dialog()
+                    || active.blocked_handoff.is_some()
+                    || offers_paid_usage(&active.screen)
+                    || router.has_draft()
+                    || approver.engaged()
+                    || answerer.answering(now)
+                    || active.copier.answering(now)
+                    || reminder_owns_frame
+                    || continuation.typing()
+                    || inbox.holding();
+                let idle_non_modal = view.approval.is_none()
+                    && view.folder_question.is_none()
+                    && view.account_copy.is_none()
+                    && !view.model_change
+                    && !active.codex_dialog()
+                    && is_limit_state(view.classification).is_none()
+                    && !offers_paid_usage(&active.screen);
+                let screen_settled = active.screen.drawn_since_resize()
+                    && active.screen.frame_complete()
+                    && active.output_current();
+                let followup_selection = router.selection();
+                let branch = checked_out_branch(Path::new(&facts.cwd));
+                let floor_facts = vapor_core::approval::FloorFacts {
+                    cwd: &facts.cwd,
+                    home: facts.home.as_deref(),
+                    branch: branch.as_deref(),
+                };
+                let mut read_turn = || match failures.read_completed_turn(active.last_output) {
+                    CompletedTurnRead::Found(turn) => Some(TurnSnapshot {
+                        id: turn.id,
+                        at_ms: turn.at_ms,
+                        user_prompt: turn.user_prompt,
+                        assistant_response: turn.assistant_response,
+                        recent_turns: turn.recent_turns,
+                        from_screen_tail: false,
+                        has_active_background: turn.has_active_background,
+                    }),
+                    CompletedTurnRead::NotCompleted => None,
+                    CompletedTurnRead::NoTranscript => {
+                        let raw_tail = active.screen.tail_text(100);
+                        let clean = vapor_core::approval::redact_secrets(
+                            &vapor_providers::antigravity::sanitize_public_screen_tail(&raw_tail),
+                        );
+                        let trimmed = clean.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        Some(TurnSnapshot {
+                            id: screen_turn_id(trimmed),
+                            at_ms: 0,
+                            user_prompt: None,
+                            assistant_response: trimmed.to_owned(),
+                            recent_turns: Vec::new(),
+                            from_screen_tail: true,
+                            has_active_background: false,
+                        })
+                    }
+                };
+                let mut followup_draft_shown = |text: &str| draft_shown(text);
+                let action = followup.tick(
+                    FollowupFrame {
+                        seen,
+                        policy,
+                        selection_generation: followup_selection.generation,
+                        blocked: followup_blocked,
+                        idle_non_modal,
+                        screen_settled,
+                        screen_epoch: active.screen.screen_epoch(),
+                    },
+                    active.provider,
+                    &facts.cwd,
+                    facts.task.as_deref(),
+                    &floor_facts,
+                    &active.modes,
+                    &mut read_turn,
+                    &mut followup_draft_shown,
+                );
+                if !followup.judging() {
+                    followup_cancel.cancel();
+                }
+                match action {
+                    FollowupAction::Nothing => {}
+                    FollowupAction::StartJudge {
+                        turn_id,
+                        prompt,
+                        selection_generation,
+                        policy: judged_policy,
+                    } => {
+                        let (tx, rx) = mpsc::channel::<FollowupReviewResult>();
+                        followup.set_pending_judge(
+                            turn_id,
+                            selection_generation,
+                            judged_policy,
+                            rx,
+                        );
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        followup_cancel.replace(Arc::clone(&cancel));
+                        let transport = Arc::clone(&self.transport);
+                        let judges = self.config.approvals.judges.effective_for(oversight);
+                        let custom_judge = self.followup_judge.clone();
+                        let session_account = active.account.id.clone();
+                        let gate = self.approval_control.clone();
+                        let wake = active.wake_tx.clone();
+                        let current = followup_selection.while_current(move || {
+                            !cancel.load(Ordering::Acquire) && gate.current() == judged_policy
+                        });
+                        std::thread::spawn(move || {
+                            let result = if !current() {
+                                Err(ReviewFailure::Unavailable(
+                                    "The follow-up check was cancelled.".into(),
+                                ))
+                            } else if let Some(judge) = custom_judge {
+                                judge(&prompt).map_err(ReviewFailure::Unavailable)
+                            } else {
+                                match transport.list_accounts() {
+                                    Ok(accounts) if current() => {
+                                        let deadline = Instant::now() + judges.review_deadline();
+                                        vapor_providers::judge::run_followup_judge_while(
+                                            &judges,
+                                            &accounts,
+                                            Some(&session_account),
+                                            &prompt,
+                                            Some(deadline),
+                                            current,
+                                        )
+                                    }
+                                    Ok(_) => Err(ReviewFailure::Unavailable(
+                                        "The follow-up check was cancelled.".into(),
+                                    )),
+                                    Err(err) => Err(ReviewFailure::Unavailable(err)),
+                                }
+                            };
+                            let _ = tx.send(result);
+                            let _ = wake.send(PtyEvent::Wake);
+                        });
+                    }
+                    FollowupAction::Paste { bytes, .. } => {
+                        if !matches!(
+                            self.approval_control
+                                .if_current(policy, || active.send_turn(
+                                    &bytes,
+                                    &router,
+                                    input_at_detection
+                                )),
+                            Some(Ok(true))
+                        ) {
+                            followup.withheld();
+                        }
+                    }
+                    FollowupAction::Enter => {
+                        if !matches!(
+                            self.approval_control
+                                .if_current(policy, || active.send_turn(
+                                    b"\r",
+                                    &router,
+                                    input_at_detection
+                                )),
+                            Some(Ok(true))
+                        ) {
+                            followup.withheld();
+                        }
                     }
                 }
             }
@@ -5946,17 +6193,106 @@ struct ConversationProbe {
     result: mpsc::Receiver<Option<PathBuf>>,
 }
 
-/// Reads the latest failed turn from the conversation the active client is writing.
+enum CompletedTurnRead {
+    Found(CompletedTurn),
+    NotCompleted,
+    NoTranscript,
+}
+
+fn screen_turn_id(screen_tail: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"screen\0");
+    digest.update(screen_tail.as_bytes());
+    let mut id = String::from("screen:");
+    for byte in digest.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    id
+}
+
+fn agy_brain_dir(account: &AccountRecord) -> Option<PathBuf> {
+    if let Some(raw) = account
+        .config_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = Path::new(raw);
+        if path.ends_with(".gemini/antigravity-cli") {
+            return Some(path.join("brain"));
+        }
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gemini/antigravity-cli/brain"))
+}
+
+fn safe_no_symlink_file(root: &Path, components: &[&str]) -> Option<PathBuf> {
+    let mut path = root.canonicalize().ok()?;
+    for component in components {
+        path.push(component);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.is_symlink() {
+            return None;
+        }
+    }
+    std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|_| path)
+}
+
+fn unique_recent_agy_transcript(brain_dir: &Path, started_at: SystemTime) -> Option<PathBuf> {
+    let since = started_at
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(started_at);
+    let entries = std::fs::read_dir(brain_dir).ok()?;
+    let mut selected = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !vapor_providers::trail::uuid(name) {
+            continue;
+        }
+        let Some(transcript) =
+            safe_no_symlink_file(&dir, &[".system_generated", "logs", "transcript.jsonl"])
+        else {
+            continue;
+        };
+        if let Ok(t_meta) = std::fs::symlink_metadata(&transcript)
+            && let Ok(modified) = t_meta.modified()
+            && modified >= since
+            && selected.replace(transcript).is_some()
+        {
+            return None;
+        }
+    }
+    selected
+}
+
+/// Reads the latest failed or completed turn from the conversation the active client is writing.
 struct FailureReader {
     provider: ProviderKind,
     child_pid: Option<u32>,
     config_dir: Option<PathBuf>,
+    agy_brain: Option<PathBuf>,
+    native_id: Option<String>,
+    wake_tx: mpsc::Sender<PtyEvent>,
     cwd: String,
     started_at: SystemTime,
     probed_output: Option<Instant>,
     probe: Option<ConversationProbe>,
     probe_finished: Option<Instant>,
     tree_path: Option<PathBuf>,
+    last_verified_codex: Option<PathBuf>,
     /// The file last parsed, its size and time, and what it held.
     last: Option<(PathBuf, u64, SystemTime, Option<TurnFailure>)>,
 }
@@ -5964,18 +6300,29 @@ struct FailureReader {
 impl FailureReader {
     fn new(pty: &LivePty, cwd: &str) -> Self {
         let config_dir = provider_config_dir(&pty.account, pty.provider);
+        let agy_brain = (pty.provider == ProviderKind::Antigravity)
+            .then(|| agy_brain_dir(&pty.account))
+            .flatten();
         Self {
             provider: pty.provider,
             child_pid: pty.child.process_id(),
             config_dir,
+            agy_brain,
+            native_id: pty.native_id.clone(),
+            wake_tx: pty.wake_tx.clone(),
             cwd: cwd.to_string(),
             started_at: pty.started_at,
             probed_output: None,
             probe: None,
             probe_finished: None,
             tree_path: None,
+            last_verified_codex: None,
             last: None,
         }
+    }
+
+    fn set_native_id(&mut self, native_id: Option<&str>) {
+        self.native_id = native_id.map(str::to_owned);
     }
 
     fn active_path(&self) -> Option<PathBuf> {
@@ -6021,6 +6368,9 @@ impl FailureReader {
                         self.probed_output = Some(output);
                         self.probe_finished = Some(Instant::now());
                         self.tree_path = result.ok().flatten();
+                        if let Some(path) = &self.tree_path {
+                            self.last_verified_codex = Some(path.clone());
+                        }
                         self.last = None;
                     }
                     self.probe = None;
@@ -6047,6 +6397,7 @@ impl FailureReader {
         let (tx, result) = mpsc::sync_channel(1);
         let cwd = self.cwd.clone();
         let profile = self.config_dir.clone();
+        let wake = self.wake_tx.clone();
         std::thread::Builder::new()
             .name("vapor-rollout".into())
             .spawn(move || {
@@ -6056,6 +6407,7 @@ impl FailureReader {
                     &cwd,
                     profile.as_deref(),
                 ));
+                let _ = wake.send(PtyEvent::Wake);
             })
             .ok()?;
         self.probe = Some(ConversationProbe { output, result });
@@ -6104,6 +6456,69 @@ impl FailureReader {
 
     fn read(&mut self, last_output: Instant) -> Option<TurnFailure> {
         self.read_with_len(last_output).map(|(failure, _)| failure)
+    }
+
+    fn conversation_for_completed_turn(&mut self, last_output: Instant) -> Option<PathBuf> {
+        match self.provider {
+            ProviderKind::Claude => {
+                if let (Some(config_dir), Some(id)) =
+                    (self.config_dir.as_deref(), self.native_id.as_deref())
+                    && vapor_providers::trail::uuid(id)
+                {
+                    let slug = claude::slug_for_cwd(&self.cwd);
+                    let file = format!("{id}.jsonl");
+                    if let Some(path) =
+                        safe_no_symlink_file(config_dir, &["projects", &slug, &file])
+                    {
+                        return Some(path);
+                    }
+                }
+                self.resolve_path(last_output)
+            }
+            ProviderKind::Codex => {
+                if let Some(path) = self.resolve_path(last_output) {
+                    self.last_verified_codex = Some(path.clone());
+                    return Some(path);
+                }
+                self.last_verified_codex.as_ref().and_then(|path| {
+                    std::fs::symlink_metadata(path)
+                        .ok()
+                        .filter(|m| m.file_type().is_file())
+                        .map(|_| path.clone())
+                })
+            }
+            ProviderKind::Antigravity => {
+                if let (Some(brain_dir), Some(id)) =
+                    (self.agy_brain.as_deref(), self.native_id.as_deref())
+                    && vapor_providers::trail::uuid(id)
+                    && let Some(path) = safe_no_symlink_file(
+                        brain_dir,
+                        &[id, ".system_generated", "logs", "transcript.jsonl"],
+                    )
+                {
+                    return Some(path);
+                }
+                if let Some(path) = self.resolve_path(last_output) {
+                    return Some(path);
+                }
+                self.agy_brain
+                    .as_deref()
+                    .and_then(|brain| unique_recent_agy_transcript(brain, self.started_at))
+            }
+        }
+    }
+
+    fn read_completed_turn(&mut self, last_output: Instant) -> CompletedTurnRead {
+        if self.read(last_output).is_some() {
+            return CompletedTurnRead::NotCompleted;
+        }
+        let Some(path) = self.conversation_for_completed_turn(last_output) else {
+            return CompletedTurnRead::NoTranscript;
+        };
+        match read_completed_turn(self.provider, &path) {
+            Some(turn) => CompletedTurnRead::Found(turn),
+            None => CompletedTurnRead::NotCompleted,
+        }
     }
 
     /// Reads an unresolved [`FailureKind::UsageLimit`] produced during this launch, excluding
@@ -13292,16 +13707,21 @@ esac
         let initial_tail = read_tail(&rollout, DEFAULT_TAIL_BYTES).unwrap();
         let initial_failure = parse_provider_failure(ProviderKind::Codex, &initial_tail).unwrap();
         let started_after = UNIX_EPOCH + Duration::from_millis(initial_failure.at_ms + 1_000);
+        let (wake_tx, _wake_rx) = mpsc::channel();
         let mut reader = FailureReader {
             provider: ProviderKind::Codex,
             child_pid: None,
             config_dir: Some(dir.clone()),
+            agy_brain: None,
+            native_id: None,
+            wake_tx,
             cwd: cwd_str.clone(),
             started_at: started_after,
             probed_output: None,
             probe: None,
             probe_finished: None,
             tree_path: None,
+            last_verified_codex: None,
             last: None,
         };
         // Only Codex has the writer check needed to start a walk from a log.
