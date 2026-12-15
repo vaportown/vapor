@@ -31,9 +31,9 @@
   },
   "dispatch.provider": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The routing fixture reads the guide’s TOML and JSON. With Claude pinned the hook saw Claude and the launch kept Claude. Without the flag it saw the Codex rule and launched Antigravity. Both launches applied the window override. Deleting either precedence guard broke the test. Parser, provider receipt, first lease, enrollment, and later switch tests passed at 1795959. Checked the six table rows against the guide TOML, hook reply, caller override, and rule fallback. Mutating the first client in either table invalidated both affected claims. Replayed the daemon hook with and without a pinned client. Matched the rules table, project, working directory prefix, and prompt keyword parser to the examples. Edits to those shared matchers reopen both routing claims. A change to the bucket header affects only placement.",
-    "fingerprint": "881b52b2e023f8d834ab44b3aec451433df84ef1fcef445d937cae07a5ac342e"
+    "date": "2026-12-15",
+    "evidence": "On fae22944 with the dispatch fix, the guide fixture and daemon tests confirm the configured default, matching and unmatched rules, and the routing hook with and without --provider. The flag wins while the hook places the pane. Paired dispatch refused a conflicting model before opening Rex. With only a simulated Antigravity harness, the 0.7.34 CLI refused a Codex rule and default, and started Antigravity on Auto. PTY tests confirmed the initial choice and rotation after a limit.",
+    "fingerprint": "eb549ce8b8b3355c90a19f53349d1573027e95523efe1445b21b5a5214eeef34"
   },
   "event.content": {
     "assessment": "supported",
@@ -248,7 +248,7 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On 950b5cf8, checked the six guide and manual passages against notification_cli.rs, request_wait.rs, notifications_v2.rs, swap.rs, and approvals.rs. No-wait returns the record immediately. A checkpoint retains the exact mailbox request. Pickup requires an active run and the same ready wake. The approval changes in #496 preserve the private branch before other approval modes, clear the client reason, replace the summary, and leave the decision to the person. The wrapper does not prewarm a reviewer or copy a title for this pass.",
+    "evidence": "Vapor 2414793, approvals.rs and swap.rs. The redraw check borrows the request. The private rule replaces its summary, drops its reason, and leaves the decision to the person in all three modes. Both private approval tests and six mailbox wait tests passed. The guide command accepted text, rejected a single choice and an invalid date, and returned a private wake. Pausing before saving it returned HTTP 409. A saved question survived a paused restart. Only the resumed pass received the answer. Mission history omitted it.",
     "fingerprint": "7248db17c3cc39648507d6befe6e8126e91930d2d659c329ca7f95db2dc8c3ae"
   },
   "mission.replay": {
