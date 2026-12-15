@@ -1505,6 +1505,14 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
         "\n  7 days  Measured Fuel {fuel} · resets observed {} · earned {}",
         row.resets_observed_7d, row.earned_resets_7d
     );
+    if let Some(failures) = row.probe_consecutive_failures.filter(|&n| n > 0) {
+        let detail = row
+            .last_probe_error
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("probe failed");
+        let _ = write!(text, "\n  Probe   Failed {failures} consecutive · {detail}");
+    }
     text
 }
 
@@ -4277,6 +4285,15 @@ mod tests {
         assert!(
             zero.contains("0 ms") && !zero.contains("No observations"),
             "{zero}"
+        );
+        let mut failing = summarize_harness_health(&account, &[], 1000);
+        failing.last_probe_attempt_secs = Some(1000);
+        failing.probe_consecutive_failures = Some(3);
+        failing.last_probe_error = Some("timed out after 15s".into());
+        let rendered_failure = harness_health_row(&failing);
+        assert!(
+            rendered_failure.contains("Probe   Failed 3 consecutive · timed out after 15s"),
+            "{rendered_failure}"
         );
     }
 

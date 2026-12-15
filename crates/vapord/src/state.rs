@@ -482,6 +482,12 @@ struct RuntimeNotes {
     landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
     usage_pass: crate::shared_pass::SharedPass,
+    /// Wakes the background prober early when limits lift or sessions hit a limit.
+    probe_wake: tokio::sync::Notify,
+    /// Last wall-clock timestamp a usage probe completed, for debounce and sleep/wake detection.
+    last_probe_wall_secs: AtomicU64,
+    /// Per-harness probe diagnostics for health reporting and rate-limited warnings.
+    probe_diagnostics: StdMutex<BTreeMap<AccountId, ProbeDiagnostic>>,
     /// Rex's sessions as last listed, for reads that can be a moment old.
     rex_sessions: Mutex<Option<RecentRexSessions>>,
     /// Counts the panes vapord opened. A listing taken before the latest one is old.
@@ -494,6 +500,30 @@ struct RuntimeNotes {
     scoped: crate::scoped_settings::ScopedNotes,
     /// The `connections` switch and the secret store once it is opened.
     connections: crate::connections::ConnectionNotes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeDiagnostic {
+    pub last_attempt_secs: u64,
+    pub last_success_secs: Option<u64>,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+}
+
+fn sanitize_probe_error(raw: &str) -> String {
+    let collapsed = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 160;
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -559,6 +589,9 @@ impl Default for RuntimeNotes {
             hook_judge_standby: StdMutex::new(vapor_providers::judge::JudgeStandby::default()),
             landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
+            probe_wake: tokio::sync::Notify::new(),
+            last_probe_wall_secs: AtomicU64::new(0),
+            probe_diagnostics: StdMutex::default(),
             rex_sessions: Mutex::default(),
             rex_launches: AtomicU64::new(0),
             focus_turn: Mutex::default(),
@@ -4474,6 +4507,7 @@ impl DaemonState {
                 .store(true, Ordering::Release);
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored));
+            self.request_background_probe();
         }
         Ok(())
     }
@@ -4510,6 +4544,7 @@ impl DaemonState {
             for stored in lifted {
                 self.emit_event(PoolEvent::AccountUpdated(stored));
             }
+            self.request_background_probe();
         }
         Ok(())
     }
@@ -4576,6 +4611,9 @@ impl DaemonState {
 
         crate::probe::invalidate_claude_reset_cache(&account_id.0);
         self.forget_claude_login(account_id);
+        if let Ok(mut guard) = self.inner.runtime.probe_diagnostics.lock() {
+            guard.remove(account_id);
+        }
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
         crate::events_v2::record_harness_removed(self, account_id);
         let snapshot = self.snapshot().await;
@@ -4680,6 +4718,94 @@ impl DaemonState {
         }
         claims.insert(id.clone(), now);
         true
+    }
+
+    pub(crate) fn probe_diagnostic(&self, id: &AccountId) -> Option<ProbeDiagnostic> {
+        self.inner
+            .runtime
+            .probe_diagnostics
+            .lock()
+            .ok()?
+            .get(id)
+            .cloned()
+    }
+
+    pub(crate) fn request_background_probe(&self) {
+        self.inner.runtime.probe_wake.notify_one();
+    }
+
+    fn record_probe_outcomes(&self, outcomes: Vec<crate::probe::ProbeOutcome>) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let now = Self::now_secs();
+        self.inner
+            .runtime
+            .last_probe_wall_secs
+            .store(now, Ordering::Relaxed);
+        let Ok(mut guard) = self.inner.runtime.probe_diagnostics.lock() else {
+            return;
+        };
+        for outcome in outcomes {
+            match outcome.error {
+                None => {
+                    let prev_failures = guard
+                        .get(&outcome.account_id)
+                        .map_or(0, |d| d.consecutive_failures);
+                    if prev_failures > 0 {
+                        eprintln!(
+                            "vapord: usage probe recovered for {} after {prev_failures} consecutive failure(s)",
+                            outcome.account_id.0
+                        );
+                    }
+                    guard.insert(
+                        outcome.account_id,
+                        ProbeDiagnostic {
+                            last_attempt_secs: outcome.observed_at_secs,
+                            last_success_secs: Some(outcome.observed_at_secs),
+                            consecutive_failures: 0,
+                            last_error: None,
+                        },
+                    );
+                }
+                Some(raw_err) => {
+                    let error = sanitize_probe_error(&raw_err);
+                    let entry =
+                        guard
+                            .entry(outcome.account_id.clone())
+                            .or_insert(ProbeDiagnostic {
+                                last_attempt_secs: outcome.observed_at_secs,
+                                last_success_secs: None,
+                                consecutive_failures: 0,
+                                last_error: None,
+                            });
+                    entry.last_attempt_secs = outcome.observed_at_secs;
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    entry.last_error = Some(error.clone());
+                    let count = entry.consecutive_failures;
+                    if count == 1 || count == 3 || count.is_multiple_of(10) {
+                        eprintln!(
+                            "vapord: usage probe failed for {} ({count} consecutive): {error}",
+                            outcome.account_id.0
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    async fn merge_native_codex_displays(
+        &self,
+        displays: Vec<vapor_providers::native_codex_display::NativeCodexDisplay>,
+    ) {
+        if displays.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.runtime.native_codex_displays.write().await;
+        for display in displays {
+            guard.retain(|old| old.id() != display.id());
+            guard.push(display);
+        }
     }
 
     /// Keeps the local login shown for native Codex profiles ahead of its 15-minute expiry.
@@ -4856,7 +4982,7 @@ impl DaemonState {
             .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
             .collect();
         let trail = crate::trail::executable();
-        let ((updated, logins), (), ()) = tokio::join!(
+        let (pass, ()) = tokio::join!(
             crate::probe::probe_observations(
                 &accounts,
                 home_dir,
@@ -4867,8 +4993,24 @@ impl DaemonState {
                 trail.is_some(),
             ),
             self.refresh_native_login(&accounts, agy_bin, home_dir),
-            self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now),
         );
+        self.merge_native_codex_displays(pass.codex_displays).await;
+        let failed_ids: std::collections::HashSet<&AccountId> = pass
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.error.is_some())
+            .map(|outcome| &outcome.account_id)
+            .collect();
+        let fallback_codex: Vec<AccountRecord> = accounts
+            .iter()
+            .filter(|row| row.provider == ProviderKind::Codex && !failed_ids.contains(&row.id))
+            .cloned()
+            .collect();
+        self.refresh_native_codex_display(&fallback_codex, codex_bin, home_dir, now)
+            .await;
+        self.record_probe_outcomes(pass.outcomes);
+        let updated = pass.updated;
+        let logins = pass.logins;
         let mut native_codex = Vec::new();
         let mut bindings = BTreeMap::new();
         let mut needs_seat_comparison = false;
@@ -5959,18 +6101,69 @@ impl DaemonState {
         })
     }
 
-    /// Spawns the background usage prober task that periodically probes local accounts.
+    /// Spawns the background usage prober task that probes on startup, on schedule,
+    /// on wall-clock wake jumps, and early when limits expire or a session hits a limit.
     pub fn spawn_prober(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
         spawn_background(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip immediate first tick at t=0.
-            ticker.tick().await;
+            let startup_delay = interval.min(Duration::from_secs(2));
+            let debounce_secs = interval.min(Duration::from_secs(10)).as_secs();
+            let poll_step = interval.min(Duration::from_secs(15));
+            let pass_wait = interval.max(Duration::from_secs(60));
+
+            // Initial startup pass so fresh readings appear within seconds of daemon launch.
+            tokio::select! {
+                _ = tokio::time::sleep(startup_delay) => {}
+                _ = state.inner.runtime.probe_wake.notified() => {}
+            }
+            if let Err(err) = state.probe_local_usage_shared(pass_wait).await {
+                eprintln!("vapord: startup usage probe failed: {err}");
+            }
+
+            let mut last_mono = tokio::time::Instant::now();
+            let mut last_wall = Self::now_secs();
+            let mut pending_wake = false;
             loop {
-                ticker.tick().await;
-                if let Err(err) = state.probe_local_usage().await {
-                    eprintln!("vapord: background usage probe failed: {err}");
+                let wait_step = if pending_wake {
+                    let now_wall = Self::now_secs();
+                    let last_done = state
+                        .inner
+                        .runtime
+                        .last_probe_wall_secs
+                        .load(Ordering::Relaxed);
+                    let remaining = debounce_secs
+                        .saturating_sub(now_wall.saturating_sub(last_done))
+                        .max(1);
+                    Duration::from_secs(remaining).min(poll_step)
+                } else {
+                    poll_step
+                };
+                let woken = tokio::select! {
+                    _ = tokio::time::sleep(wait_step) => false,
+                    _ = state.inner.runtime.probe_wake.notified() => true,
+                };
+                if woken {
+                    pending_wake = true;
+                }
+                let now_mono = tokio::time::Instant::now();
+                let now_wall = Self::now_secs();
+                let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+                let wall_elapsed = now_wall.saturating_sub(last_wall);
+                let wake_jump = wall_elapsed > mono_elapsed.as_secs().saturating_add(30);
+                let last_done = state
+                    .inner
+                    .runtime
+                    .last_probe_wall_secs
+                    .load(Ordering::Relaxed);
+                let due_interval = mono_elapsed >= interval || wall_elapsed >= interval.as_secs();
+                let due_event = pending_wake && now_wall.saturating_sub(last_done) >= debounce_secs;
+                if due_interval || wake_jump || due_event {
+                    pending_wake = false;
+                    if let Err(err) = state.probe_local_usage_shared(pass_wait).await {
+                        eprintln!("vapord: background usage probe failed: {err}");
+                    }
+                    last_mono = tokio::time::Instant::now();
+                    last_wall = Self::now_secs();
                 }
             }
         })

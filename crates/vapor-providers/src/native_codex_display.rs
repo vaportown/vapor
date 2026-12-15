@@ -59,11 +59,30 @@ impl NativeCodexDisplay {
             observed,
         })
     }
-    /// Asks the profile's own Codex app-server who is signed in. Vapor-created profiles
-    /// keep their labels.
-    pub fn observe(row: &AccountRecord, home: &Path, bin: &str, now: u64) -> Option<Self> {
+    /// Captures a verified login directly from a native Codex usage reading for any local profile.
+    pub fn capture_from_probe(
+        row: &AccountRecord,
+        email: String,
+        plan: Option<String>,
+        observed: u64,
+    ) -> Option<Self> {
+        if !Self::local_codex(row) {
+            return None;
+        }
+        let email = email.trim().to_owned();
+        if !email.contains('@') || email.len() > 254 || email.bytes().any(|b| !b.is_ascii_graphic())
+        {
+            return None;
+        }
         let profile = Path::new(row.config_dir.as_deref()?);
-        if !Self::presentable(row) || profile.starts_with(home.join(".config/vapor/profiles")) {
+        let stamp = ProfileStamp::read(profile)?;
+        Self::capture(row, stamp, email, plan, observed)
+    }
+
+    /// Asks the profile's own Codex app-server who is signed in.
+    pub fn observe(row: &AccountRecord, _home: &Path, bin: &str, now: u64) -> Option<Self> {
+        let profile = Path::new(row.config_dir.as_deref()?);
+        if !Self::local_codex(row) {
             return None;
         }
         let stamp = ProfileStamp::read(profile)?;
@@ -85,15 +104,22 @@ impl NativeCodexDisplay {
             && ProfileStamp::read(&self.profile).as_ref() == Some(&self.stamp)
     }
 
-    fn presentable(row: &AccountRecord) -> bool {
+    fn local_codex(row: &AccountRecord) -> bool {
         row.provider == ProviderKind::Codex
             && row.host_id.is_none()
             && row.pinned_host.is_none()
-            && matches!(row.label.as_str(), "Codex (default)" | "Codex (env)")
+            && row.config_dir.is_some()
+    }
+
+    fn is_auto_slug_label(row: &AccountRecord) -> bool {
+        row.id
+            .0
+            .strip_prefix("codex:")
+            .is_some_and(|slug| slug == row.label && !slug.contains('@'))
     }
 
     pub fn present(&self, row: &mut AccountRecord, now: u64) {
-        if !Self::presentable(row)
+        if !Self::local_codex(row)
             || row.id != self.id
             || row.config_dir.as_deref().map(Path::new) != Some(&self.profile)
             || now < self.observed
@@ -102,7 +128,11 @@ impl NativeCodexDisplay {
         {
             return;
         }
-        row.label = format!("{} (local)", self.email);
+        if matches!(row.label.as_str(), "Codex (default)" | "Codex (env)") {
+            row.label = format!("{} (local)", self.email);
+        } else if Self::is_auto_slug_label(row) {
+            row.label = self.email.clone();
+        }
         row.facets.insert("vapor-native-login".into(), serde_json::json!({"email":self.email,"plan":self.plan,"observed_at_secs":self.observed}));
     }
 }
@@ -146,11 +176,34 @@ mod tests {
         let mut expired = row.clone();
         login.present(&mut expired, 910);
         assert_eq!(expired, row);
+        // Custom operator labels stay intact while still exposing verified login metadata.
         let mut custom = row.clone();
         custom.label = "operator label".into();
-        let expected = custom.clone();
         login.present(&mut custom, 15);
-        assert_eq!(custom, expected);
+        assert_eq!(custom.label, "operator label");
+        assert_eq!(
+            custom.facets["vapor-native-login"]["email"],
+            "example@example.test"
+        );
+        assert_eq!(custom.facets["vapor-native-login"]["plan"], "pro");
+        // Vapor-created slug profiles surface their verified email and plan.
+        let mut slug_row = row.clone();
+        slug_row.id = AccountId("codex:codex-5".into());
+        slug_row.label = "codex-5".into();
+        let slug_login = NativeCodexDisplay::capture_from_probe(
+            &slug_row,
+            "builder@example.test".into(),
+            Some("promax".into()),
+            10,
+        )
+        .unwrap();
+        slug_login.present(&mut slug_row, 15);
+        assert_eq!(slug_row.label, "builder@example.test");
+        assert_eq!(
+            slug_row.facets["vapor-native-login"]["email"],
+            "builder@example.test"
+        );
+        assert_eq!(slug_row.facets["vapor-native-login"]["plan"], "promax");
         std::fs::write(path.join("auth.json"), "{\"changed\":true}\n").unwrap();
         let mut switched = row.clone();
         login.present(&mut switched, 20);

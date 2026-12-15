@@ -231,6 +231,12 @@ pub struct HarnessHealthSummary {
     pub cooldown_secs_7d: u64,
     pub health_score_bps: BasisPoints,
     pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_attempt_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_consecutive_failures: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_error: Option<String>,
 }
 
 /// Payload returned by `GET /v1/accounts/health`.

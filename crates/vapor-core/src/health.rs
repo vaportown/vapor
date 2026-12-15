@@ -144,6 +144,9 @@ pub fn summarize_harness_health(
         cooldown_secs_7d,
         health_score_bps,
         degraded,
+        last_probe_attempt_secs: None,
+        probe_consecutive_failures: None,
+        last_probe_error: None,
     }
 }
 

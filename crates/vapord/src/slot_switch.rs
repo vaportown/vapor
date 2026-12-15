@@ -311,7 +311,14 @@ impl DaemonState {
             .unwrap_or_default();
         let mut map = BTreeMap::new();
         for acc in accounts {
-            let summary = summarize_harness_health(acc, &events, now_secs);
+            let mut summary = summarize_harness_health(acc, &events, now_secs);
+            if let Some(diag) = self.probe_diagnostic(&acc.id) {
+                summary.last_probe_attempt_secs = Some(diag.last_attempt_secs);
+                if diag.consecutive_failures > 0 {
+                    summary.probe_consecutive_failures = Some(diag.consecutive_failures);
+                    summary.last_probe_error = diag.last_error;
+                }
+            }
             map.insert(acc.id.clone(), summary);
         }
         map
