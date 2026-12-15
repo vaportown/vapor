@@ -1074,19 +1074,10 @@ fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use vapor_proto::{AccountId, AccountReadiness, HostId};
 
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "vapor-probe-test-{label}-{}-{seq}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    fn unique_temp_dir(label: &str) -> crate::TempDir {
+        crate::TempDir::new(&format!("vapor-probe-test-{label}"))
     }
 
     fn sample_account(id: &str, label: &str, provider: ProviderKind) -> AccountRecord {

@@ -18,6 +18,44 @@ pub mod field_memory;
 pub mod forum_answers;
 mod forum_claims;
 #[cfg(test)]
+pub(crate) struct TestDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod forum_clocks;
 pub mod forum_events;
 mod forum_merge;
@@ -3954,14 +3992,8 @@ mod tests {
 
     #[test]
     fn opaque_rows_survive_reopen_and_forum_edits_merge_by_field() {
-        let temp = std::env::temp_dir().join(format!(
-            "vapor-opaque-{}-{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = crate::TestDir::new("vapor-opaque");
+        let temp = dir.join("opaque.db");
         let foreign: HlcStamp = HlcStamp("20000000000000001-0000000000000002".into());
         let mut incoming = SyncChange {
             server_seq: 1,
@@ -4020,8 +4052,6 @@ mod tests {
         let row = &db.forum_snapshot("project").unwrap().threads[0];
         assert_eq!(row.title, "Renamed remotely");
         assert_eq!(row.status, before.envelope["status"]);
-        drop(db);
-        std::fs::remove_file(temp).unwrap();
     }
 
     #[test]
@@ -4081,11 +4111,8 @@ mod tests {
 
     #[test]
     fn independent_writers_share_clock_and_ack_cannot_remove_newer_row() {
-        let path = std::env::temp_dir().join(format!(
-            "vapor-clock-{}-{}.db",
-            std::process::id(),
-            now_ms_system()
-        ));
+        let dir = crate::TestDir::new("vapor-clock");
+        let path = dir.join("clock.db");
         let db = VaporStore::open(&path, "same-host").unwrap();
         let second = VaporStore::open(&path, "same-host").unwrap();
         let first = db.next_hlc(10_000).unwrap();
@@ -4100,9 +4127,6 @@ mod tests {
         assert!(new.hlc > old.hlc);
         // The title is sent as the neutral title, at the newer stamp.
         assert!(new.changed_cols.contains_key("title"));
-        drop(second);
-        drop(db);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -11,8 +11,6 @@
 //! These run inside the `daemon_api` test binary, as the trigger tests do.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,17 +24,8 @@ use vapord::http::serve_tcp;
 use vapord::state::DaemonState;
 
 const TOKEN: &str = "local-secret";
-static DIRS: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "vapord-reports-{label}-{}-{}",
-        std::process::id(),
-        DIRS.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(label: &str) -> crate::support::TempDir {
+    crate::support::TempDir::new(&format!("vapord-reports-{label}"))
 }
 
 async fn serve(state: DaemonState, token: &str) -> SocketAddr {

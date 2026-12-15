@@ -750,11 +750,8 @@ mod tests {
     #[test]
     fn facets_converge_after_pull_retry_tombstone_and_reopen() {
         let first = VaporStore::open_in_memory("a").unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "vapor-facet-reopen-{}-{}.db",
-            std::process::id(),
-            now_ms_system()
-        ));
+        let dir = crate::TestDir::new("vapor-facet-reopen");
+        let path = dir.join("facet.db");
         let second = VaporStore::open(&path, "b").unwrap();
         let home = Path::new("/private/users/one");
         let project = project_id(&home.join("src/vapor"), home);
@@ -835,8 +832,6 @@ mod tests {
                 .bind_sync_account("https://relay.test", "two")
                 .is_err()
         );
-        drop(reopened);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

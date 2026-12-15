@@ -159,22 +159,13 @@ pub(crate) fn locate(
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
     use vapor_proto::AccountReadiness;
 
     const ID: &str = "0f8e6c1a-1111-4222-8333-444455556666";
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "vapord-untracked-{label}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(label: &str) -> crate::TempDir {
+        crate::TempDir::new(&format!("vapord-untracked-{label}"))
     }
 
     fn harness(id: &str, provider: ProviderKind, config_dir: Option<&Path>) -> AccountRecord {

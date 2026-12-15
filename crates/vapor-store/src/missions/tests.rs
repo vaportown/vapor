@@ -776,10 +776,8 @@ fn mission_pause_refunds_only_before_claim_and_replays_once() {
 
 #[test]
 fn mission_pause_concurrent_with_claim_respects_transaction_order() {
-    let path = std::env::temp_dir().join(format!(
-        "vapor-mission-pause-race-{}.sqlite",
-        std::process::id()
-    ));
+    let dir = crate::TestDir::new("vapor-mission-pause-race");
+    let path = dir.join("pause.sqlite");
     let db = VaporStore::open(&path, HOST).unwrap();
     create(&db, MissionWake::At { at_secs: 100 });
     let run = db.mission_admit(HOST, 100).unwrap().unwrap();
@@ -799,8 +797,6 @@ fn mission_pause_concurrent_with_claim_respects_transaction_order() {
     assert_eq!(stopped.balance_microfuel, if claimed { 10 } else { 30 });
     assert_eq!(db.mission_command(HOST, &pause, 100).unwrap(), stopped);
     assert!(db.mission_admit(HOST, 101).unwrap().is_none());
-    drop(db);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1000,10 +996,8 @@ fn one_background_pass_per_verified_subscription_until_a_new_meter() {
 
 #[test]
 fn mission_last_interval_occurrence_cannot_starve_other_missions() {
-    let path = std::env::temp_dir().join(format!(
-        "vapor-final-interval-{}.sqlite",
-        std::process::id()
-    ));
+    let dir = crate::TestDir::new("vapor-final-interval");
+    let path = dir.join("final.sqlite");
     let last = MissionWake::Interval {
         every_secs: MAX_CLOCK,
         next_at_secs: 1,
@@ -1036,8 +1030,6 @@ fn mission_last_interval_occurrence_cannot_starve_other_missions() {
     assert_eq!(completed.brief.wake, MissionWake::Manual);
     db.mission_settle(HOST, &first.id, Some(1), 2).unwrap();
     assert!(db.mission_next_due(HOST).unwrap().is_none());
-    drop(db);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1105,8 +1097,8 @@ fn mission_late_receipt_matches_timely_price_after_cap_grant_and_reservation() {
 #[test]
 fn mission_multiple_late_receipts_converge_in_either_order_after_reopen() {
     fn play(name: &str, first_price: Option<i64>, second_price: Option<i64>, reverse: bool) -> i64 {
-        let path =
-            std::env::temp_dir().join(format!("vapor-prices-{name}-{}.sqlite", std::process::id()));
+        let dir = crate::TestDir::new(&format!("vapor-prices-{name}"));
+        let path = dir.join("prices.sqlite");
         let db = VaporStore::open(&path, HOST).unwrap();
         create(&db, MissionWake::At { at_secs: 100 });
         let a = db.mission_admit(HOST, 100).unwrap().unwrap();
@@ -1164,7 +1156,6 @@ fn mission_multiple_late_receipts_converge_in_either_order_after_reopen() {
                 .is_empty()
         );
         drop(db);
-        std::fs::remove_file(path).unwrap();
         m.balance_microfuel
     }
     let timely = play("timely", Some(25), Some(3), false);

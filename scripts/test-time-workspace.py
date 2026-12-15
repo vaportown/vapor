@@ -342,8 +342,39 @@ class WorkspaceTiming(unittest.TestCase):
                 patch.object(timer.subprocess, "run", return_value=self.metadata(self.targets)), \
                 patch.object(timer, "run_suites", return_value=[(1, []), (0, [])]) as run:
             self.assertEqual(timer.main(), 1)
-        run.assert_called_once_with(*self.plan(self.targets))
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args, self.plan(self.targets))
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["TMPDIR"], env["TEMP"])
+        self.assertEqual(env["TMPDIR"], env["TMP"])
+        self.assertFalse(Path(env["TMPDIR"]).exists())
         self.assertFalse(result.exists())
+
+    def test_leaked_temporary_entries_fail_the_run_and_are_cleaned_up(self):
+        report = self.root / "artifacts"
+        result = self.root / "ms"
+        report.write_text("".join(json.dumps(r) + "\n" for r in [*self.targets, FINISHED]))
+        argv = [str(SCRIPT), str(result), str(report), *CARGO[:-1]]
+        seen_tmp = []
+
+        def leak_in_temp(_groups, _pty, *, env=None):
+            tmp = Path(env["TMPDIR"])
+            seen_tmp.append(tmp)
+            (tmp / "leaked-dir").mkdir()
+            (tmp / "leaked-file.db.session-views").write_text("x")
+            return [(0, [])]
+
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout"), \
+                patch.object(sys, "stderr", io.StringIO()) as errors, \
+                patch.object(timer.subprocess, "run", return_value=self.metadata(self.targets)), \
+                patch.object(timer, "run_suites", side_effect=leak_in_temp):
+            self.assertEqual(timer.main(), 1)
+        self.assertFalse(result.exists())
+        self.assertEqual(len(seen_tmp), 1)
+        self.assertFalse(seen_tmp[0].exists())
+        self.assertIn("left 2 entries", errors.getvalue())
+        self.assertIn("leaked-dir", errors.getvalue())
+        self.assertIn("leaked-file.db.session-views", errors.getvalue())
 
     def test_only_a_complete_successful_build_can_start_the_timer(self):
         def read(records):

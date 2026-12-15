@@ -8434,7 +8434,8 @@ mod tests {
     #[test]
     fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {
         // The home folder sits one level down, so the test owns the folder above it too.
-        let top = fs::canonicalize(unique_temp_dir("allowed-folders")).unwrap();
+        let _root = unique_temp_dir("allowed-folders");
+        let top = fs::canonicalize(&_root).unwrap();
         let home = top.join("home");
         let repo = home.join("src").join("app");
         let below = repo.join("crates").join("core");
@@ -11209,14 +11210,41 @@ mod tests {
         );
     }
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::ffi::OsStr> for TempDir {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_temp_dir(label: &str) -> TempDir {
         let seq = SWAP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "vapor-swap-test-{label}-{}-{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        TempDir(dir)
     }
 
     /// Writes a whole screen frame to a file a mock CLI can `cat`, and returns its path.
@@ -12341,7 +12369,7 @@ fi
             (&rollout_dir.join("rollout-2.jsonl"), "other"),
         ] {
             let meta = serde_json::json!({"type":"session_meta","payload":{
-                "id":id, "cwd":dir, "source":"cli", "thread_source":"user"
+                "id":id, "cwd":&*dir, "source":"cli", "thread_source":"user"
             }});
             fs::write(file, format!("{meta}\n")).unwrap();
         }
@@ -13729,7 +13757,7 @@ esac
         let mut reader = FailureReader {
             provider: ProviderKind::Codex,
             child_pid: None,
-            config_dir: Some(dir.clone()),
+            config_dir: Some(dir.to_path_buf()),
             agy_brain: None,
             native_id: None,
             wake_tx,

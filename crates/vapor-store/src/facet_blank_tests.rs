@@ -465,12 +465,8 @@ fn kept(db: &VaporStore) -> Vec<String> {
 #[test]
 fn queued_bytes_an_older_build_wrote_are_rewritten_at_open() {
     for rows_on in [false, true] {
-        let path = std::env::temp_dir().join(format!(
-            "vapor-sent-form-{}-{}-{rows_on}.db",
-            std::process::id(),
-            NOW
-        ));
-        let _ = std::fs::remove_file(&path);
+        let dir = crate::TestDir::new(&format!("vapor-sent-form-{rows_on}"));
+        let path = dir.join("sent-form.db");
         let (values, ops) = {
             let db = VaporStore::open(&path, "mac-a").unwrap();
             if rows_on {
@@ -525,8 +521,6 @@ fn queued_bytes_an_older_build_wrote_are_rewritten_at_open() {
         drop(db);
         let db = VaporStore::open(&path, "mac-a").unwrap();
         assert!(queued(&db).contains(MARK), "rows on: {rows_on}");
-        drop(db);
-        let _ = std::fs::remove_file(&path);
     }
 }
 

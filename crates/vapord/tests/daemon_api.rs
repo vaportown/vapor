@@ -17,7 +17,6 @@ mod triggers;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,8 +39,6 @@ use vapord::http::{
 use vapord::plugins::PluginRegistry;
 use vapord::rex_client::{BlockProcess, RexClient, RexSpawnResult, locate_focus_target};
 use vapord::state::{DaemonState, FocusError};
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // macOS can delay a burst of freshly spawned shell fixtures beyond the production
 // routing deadline. Limit independent process fixtures, keeping each case's own
@@ -89,12 +86,8 @@ pub(crate) async fn ran_in_installed_copy() -> bool {
     true
 }
 
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("vapord-test-{label}-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+fn unique_temp_dir(label: &str) -> support::TempDir {
+    support::TempDir::new(&format!("vapord-test-{label}"))
 }
 
 fn make_account(id: &str, provider: ProviderKind) -> AccountRecord {
@@ -1253,7 +1246,7 @@ async fn hold_unhold_and_delete_account_endpoints() {
 
     let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
         .with_host_id(HostId("desk:2".into()))
-        .with_home_dir(dir.clone());
+        .with_home_dir(dir.to_path_buf());
     let mut rx = state.subscribe();
     let (addr, handle) = spawn_test_server(state.clone()).await;
 
@@ -3074,7 +3067,7 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
     let routing_path = config.join("routing.toml");
     let state_path = home.join("pool.json");
     let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
-        .with_home_dir(home.clone())
+        .with_home_dir(home.to_path_buf())
         .with_plugins(PluginRegistry::default())
         .with_rex_client(Arc::new(MockRexClient::new()));
     let mut expected = Vec::new();
@@ -3757,7 +3750,7 @@ async fn projects_and_dispatched_tasks_are_tagged_with_local_host_id() {
 
     let mock_rex = Arc::new(MockRexClient::new());
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(dir.clone())
+        .with_home_dir(dir.to_path_buf())
         .with_host_id(HostId("studio-m4".to_string()))
         .with_rex_client(mock_rex);
 
@@ -3808,7 +3801,7 @@ async fn relay_rpc_dispatches_through_real_daemon_routes_and_rejects_other_hosts
     std::fs::create_dir_all(home.join("src/relay-project/.git")).unwrap();
     let rex = Arc::new(MockRexClient::new());
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(home.clone())
+        .with_home_dir(home.to_path_buf())
         .with_host_id(HostId("linked-host".to_string()))
         .with_rex_client(rex.clone());
     let app = vapord::http::router(state.clone());
@@ -4017,7 +4010,7 @@ fn dispatch_req(prompt: &str) -> DispatchRequest {
 }
 
 /// A daemon with a mock Rex and a `~/src/vapor` project to dispatch into.
-fn state_with_project(label: &str, mock: &Arc<MockRexClient>) -> (DaemonState, PathBuf) {
+fn state_with_project(label: &str, mock: &Arc<MockRexClient>) -> (DaemonState, support::TempDir) {
     let dir = unique_temp_dir(label);
     let home = dir.join("home");
     std::fs::create_dir_all(home.join("src").join("vapor").join(".git")).unwrap();
@@ -4934,7 +4927,7 @@ async fn entity_facets_routes_project_account_and_immutable_forum_posts() {
     let home = unique_temp_dir("entity-facets");
     std::fs::create_dir_all(home.join("src/work/.git")).unwrap();
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(home.clone())
+        .with_home_dir(home.to_path_buf())
         .with_host_id(HostId("facet-host".into()))
         .with_rex_client(Arc::new(MockRexClient::new()));
     let mut account = make_account("test-account", ProviderKind::Codex);
@@ -6050,7 +6043,7 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
 async fn a_legacy_limit_is_telemetry_and_a_timed_hold_stops_leasing() {
     let dir = unique_temp_dir("limit-seen");
     let state = DaemonState::new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-        .with_home_dir(dir.clone());
+        .with_home_dir(dir.to_path_buf());
     let (addr, handle) = spawn_test_server(state.clone()).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
