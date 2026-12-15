@@ -567,11 +567,17 @@ impl Snapshot {
         // spec[impl health.fuel.purpose]
         let fuel = &current.fuel;
         match fuel.ratios_unavailable {
-            Some(vapor_store::local_health::FuelGap::MissionWorkUntagged) => {
-                let _ = writeln!(
-                    text,
-                    "System share unavailable. Mission fuel has no breakdown by harness, model, or client version."
-                );
+            Some(ref gap) => {
+                use vapor_store::local_health::FuelGap;
+                let reason = match gap {
+                    FuelGap::DifferentSessionIds => {
+                        "Mission work uses the run ID. Summaries use the conversation ID."
+                    }
+                    FuelGap::MissionWorkUntagged => {
+                        "Mission fuel has no breakdown by harness, model, or client version."
+                    }
+                };
+                let _ = writeln!(text, "System share unavailable. {reason}");
                 let _ = writeln!(
                     text,
                     "  Matching microfuel  Mission work {}, summaries {}, unclassified {}",
@@ -652,6 +658,11 @@ mod tests {
         let text = report.text();
         assert!(text.contains("summaries 100"), "{text}");
         assert!(text.contains("Mission fuel has no breakdown"));
+        assert!(!text.contains("100.0%"));
+        report.development.current.fuel.ratios_unavailable =
+            Some(vapor_store::local_health::FuelGap::DifferentSessionIds);
+        let text = report.text();
+        assert!(text.contains("run ID. Summaries use the conversation ID."));
         assert!(!text.contains("100.0%"));
     }
 

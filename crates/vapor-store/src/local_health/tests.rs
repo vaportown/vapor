@@ -413,15 +413,20 @@ fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
     let host = fixture.health();
     host.configure(true).unwrap();
     let writer = host.writer().unwrap().unwrap();
-    let run = Scope {
+    let mission = Scope {
         mission: Some("example"),
-        session: Some("pass"),
         ..Scope::default()
     };
+    // Settlement records the run. Digests record the provider conversation.
+    let run = Scope {
+        session: Some("mission-0123456789abcdef0123456789abcdef"),
+        ..mission
+    };
     let digest = Scope {
+        session: Some("codex:0123456789abcdef01234567"),
         harness: Some("helper"),
         model: Some("summary"),
-        ..run
+        ..mission
     };
     for build in ["old", "new"] {
         for (scope, purpose, microfuel) in
@@ -432,7 +437,7 @@ fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
                 .unwrap();
         }
     }
-    for scope in [Scope::default(), run] {
+    for scope in [Scope::default(), mission] {
         let report = host.read(scope, "new", 11).unwrap();
         for window in [report.previous.unwrap(), report.current] {
             let fuel = window.fuel;
@@ -446,29 +451,46 @@ fn filtering_out_mission_debits_cannot_turn_a_summary_into_all_spending() {
             );
         }
     }
-    for scope in [
-        Scope {
-            harness: digest.harness,
-            ..Scope::default()
-        },
-        Scope {
-            model: digest.model,
-            ..Scope::default()
-        },
-        digest,
+    let all = Scope::default();
+    let run_only = Scope {
+        session: run.session,
+        ..all
+    };
+    let conversation = Scope {
+        session: digest.session,
+        ..all
+    };
+    let harness = Scope {
+        harness: digest.harness,
+        ..all
+    };
+    let model = Scope {
+        model: digest.model,
+        ..all
+    };
+    for (scope, amounts) in [
+        (run_only, (9900, 0)),
+        (conversation, (0, 100)),
+        (harness, (0, 100)),
+        (model, (0, 100)),
+        (digest, (0, 100)),
     ] {
         let report = host.read(scope, "new", 11).unwrap();
         for window in [report.previous.unwrap(), report.current] {
             let fuel = window.fuel;
-            assert_eq!((fuel.user_microfuel, fuel.system_microfuel), (0, 100));
+            assert_eq!((fuel.user_microfuel, fuel.system_microfuel), amounts);
             for share in [&fuel.system_share_of_classified, &fuel.coverage] {
-                assert_eq!(share.percent, None);
+                assert_eq!(share.percent, None, "filtered amounts {amounts:?}");
                 // Mac also derives the percentage from the two integers.
                 assert_eq!((share.numerator, share.denominator), (0, 0));
             }
             assert_eq!(
                 serde_json::to_value(fuel).unwrap()["ratios_unavailable"],
-                "mission_work_untagged"
+                if scope.session.is_some() {
+                    "different_session_ids"
+                } else {
+                    "mission_work_untagged"
+                }
             );
         }
     }

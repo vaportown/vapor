@@ -260,6 +260,7 @@ pub struct Fuel {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FuelGap {
+    DifferentSessionIds,
     MissionWorkUntagged,
 }
 
@@ -653,9 +654,11 @@ impl Window {
         let classified = f.user_microfuel.saturating_add(f.system_microfuel);
         let total = classified.saturating_add(f.unknown_microfuel);
         // spec[impl health.fuel.purpose]
-        // Mission charges identify the run and Mission. Only summaries can
-        // match a harness or model. Neither writer identifies the client.
-        if total > 0 && (scope.harness.is_some() || scope.model.is_some() || scope.client.is_some())
+        // Only the Mission ID can select both settlement and summary charges.
+        if total > 0 && scope.session.is_some() {
+            f.ratios_unavailable = Some(FuelGap::DifferentSessionIds);
+        } else if total > 0
+            && (scope.harness.is_some() || scope.model.is_some() || scope.client.is_some())
         {
             f.ratios_unavailable = Some(FuelGap::MissionWorkUntagged);
         } else {
