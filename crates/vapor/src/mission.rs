@@ -322,7 +322,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         let token = crate::client::session_token_from_env();
         if session.is_none()
             && (std::env::var_os("VAPOR_ACCOUNT_ID").is_some()
-                || (std::env::var_os("VAPOR_SESSION_TOKEN").is_some() && token.is_none()))
+                || (crate::client::has_session_credential_env() && token.is_none()))
         {
             return Err(
                 "The wrapper's session id is unavailable. Resume the session to refresh it.".into(),

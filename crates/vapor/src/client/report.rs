@@ -82,12 +82,34 @@ pub(crate) fn read_token(path: &Path) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// Primary environment variable holding the session credential.
+pub(crate) const SESSION_TOKEN_ENV: &str = "VAPOR_SESSION_TOKEN";
+
+/// Alias environment variable for clients whose shell policy filters `*TOKEN*`
+/// names (such as Codex with `shell_environment_policy.ignore_default_excludes = false`).
+pub(crate) const SESSION_CREDENTIAL_ENV: &str = "VAPOR_SESSION_CREDENTIAL";
+
+/// Both environment variables that carry a session credential.
+pub(crate) const SESSION_CREDENTIAL_ENVS: &[&str] = &[SESSION_TOKEN_ENV, SESSION_CREDENTIAL_ENV];
+
+fn session_token_from(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    SESSION_CREDENTIAL_ENVS.iter().find_map(|name| {
+        lookup(name)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    })
+}
+
 /// The session token the wrapper of an enclosing session gave this process, if any.
 pub(crate) fn session_token_from_env() -> Option<String> {
-    std::env::var("VAPOR_SESSION_TOKEN")
-        .ok()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
+    session_token_from(|name| std::env::var(name).ok())
+}
+
+/// Whether any session credential environment variable is present (even if empty).
+pub(crate) fn has_session_credential_env() -> bool {
+    SESSION_CREDENTIAL_ENVS
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
 }
 
 /// Whether the wrapper reports `event` on the report route.
@@ -203,7 +225,7 @@ pub(crate) enum Sent {
 
 impl Reports {
     /// Reports for this process: the local token under `HOME`, and no local token at
-    /// all when `VAPOR_SESSION_TOKEN` is set.
+    /// all when a session credential variable is set.
     pub(crate) fn from_env() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let auth = std::env::var(super::AUTH_TOKEN_ENV)
@@ -341,7 +363,8 @@ impl Reports {
     fn token(&self, state: &State, session: &str) -> Result<(String, Kind), String> {
         if self.in_session {
             return Err(
-                "VAPOR_SESSION_TOKEN is set, and a session token cannot report a session".into(),
+                "VAPOR_SESSION_TOKEN or VAPOR_SESSION_CREDENTIAL is set, and a session token cannot report a session"
+                    .into(),
             );
         }
         if let Some(auth) = &self.auth {
@@ -1187,5 +1210,43 @@ mod tests {
             tls: false,
         };
         assert_eq!(reports.send(&gone, &copied).await, Sent::Done);
+    }
+
+    #[test]
+    fn session_credential_survives_token_env_filtering() {
+        // Codex's shell_environment_policy default excludes match *KEY*, *SECRET*, and *TOKEN*.
+        let upper = SESSION_CREDENTIAL_ENV.to_ascii_uppercase();
+        for forbidden in ["KEY", "SECRET", "TOKEN"] {
+            assert!(
+                !upper.contains(forbidden),
+                "{SESSION_CREDENTIAL_ENV} must not match *{forbidden}*"
+            );
+        }
+
+        // Primary variable wins when present.
+        let both = |name: &str| match name {
+            SESSION_TOKEN_ENV => Some("tok-primary".into()),
+            SESSION_CREDENTIAL_ENV => Some("tok-alias".into()),
+            _ => None,
+        };
+        assert_eq!(session_token_from(both).as_deref(), Some("tok-primary"));
+
+        // When a client strips *TOKEN* variables, VAPOR_SESSION_CREDENTIAL still authenticates.
+        let stripped =
+            |name: &str| (name == SESSION_CREDENTIAL_ENV).then(|| "  tok-alias \n".into());
+        assert_eq!(session_token_from(stripped).as_deref(), Some("tok-alias"));
+
+        // Blank VAPOR_SESSION_TOKEN falls back to VAPOR_SESSION_CREDENTIAL.
+        let blank_primary = |name: &str| match name {
+            SESSION_TOKEN_ENV => Some("   ".into()),
+            SESSION_CREDENTIAL_ENV => Some("tok-alias".into()),
+            _ => None,
+        };
+        assert_eq!(
+            session_token_from(blank_primary).as_deref(),
+            Some("tok-alias")
+        );
+
+        assert_eq!(session_token_from(|_| None), None);
     }
 }

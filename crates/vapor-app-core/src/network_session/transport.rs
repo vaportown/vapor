@@ -53,6 +53,23 @@ fn tls() -> Result<&'static Arc<rustls::ClientConfig>, &'static str> {
         .map_err(|e| *e)
 }
 
+#[allow(dead_code)]
+pub(super) fn unix_connect_error(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::PermissionDenied => "local daemon connection denied",
+        std::io::ErrorKind::InvalidInput => "invalid local socket path",
+        _ => "local daemon unavailable",
+    }
+}
+
+pub(super) fn tcp_connect_error(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::PermissionDenied => "configured host connection denied",
+        std::io::ErrorKind::InvalidInput => "invalid host address",
+        _ => "could not connect to configured host",
+    }
+}
+
 impl Endpoint {
     pub(super) fn new(
         raw: &str,
@@ -149,12 +166,7 @@ impl Endpoint {
             Address::Unix(path) => Ok(Box::new(
                 tokio::net::UnixStream::connect(path)
                     .await
-                    .map_err(|e| match e.kind() {
-                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput => {
-                            "local daemon connection denied"
-                        }
-                        _ => "local daemon unavailable",
-                    })?,
+                    .map_err(|e| unix_connect_error(e.kind()))?,
             )),
             Address::Internet { host, port, secure } => {
                 let stream = if !secure && host.eq_ignore_ascii_case("localhost") {
@@ -166,12 +178,7 @@ impl Endpoint {
                 } else {
                     tokio::net::TcpStream::connect((host.as_str(), *port)).await
                 }
-                .map_err(|e| match e.kind() {
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput => {
-                        "invalid host or connection denied"
-                    }
-                    _ => "could not connect to configured host",
-                })?;
+                .map_err(|e| tcp_connect_error(e.kind()))?;
                 if !secure {
                     return Ok(Box::new(stream));
                 }

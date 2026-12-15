@@ -534,6 +534,7 @@ mod unix_e2e {
         for (action, enabled) in [("on", true), ("off", false)] {
             for marker in [
                 "VAPOR_SESSION_TOKEN",
+                "VAPOR_SESSION_CREDENTIAL",
                 "VAPOR_SESSION_ID",
                 "VAPOR_TASK_ID",
                 "VAPOR_ACCOUNT_ID",

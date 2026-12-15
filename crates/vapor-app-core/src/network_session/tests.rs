@@ -245,6 +245,36 @@ async fn unix_daemon_uses_real_http_and_keeps_fallback_reads_when_upgrade_reject
 }
 
 #[test]
+fn connect_permission_denied_is_distinct_from_invalid_input() {
+    use std::io::ErrorKind;
+
+    let denied_tcp = super::transport::tcp_connect_error(ErrorKind::PermissionDenied);
+    assert!(denied_tcp.contains("connection denied"), "{denied_tcp}");
+    let invalid_tcp = super::transport::tcp_connect_error(ErrorKind::InvalidInput);
+    assert!(!invalid_tcp.contains("connection denied"), "{invalid_tcp}");
+    assert!(matches!(
+        super::transport_failure(super::transport::tcp_connect_error(
+            ErrorKind::ConnectionRefused
+        )),
+        crate::bindings::SurfaceError::Unavailable { .. }
+    ));
+
+    let denied_unix = super::transport::unix_connect_error(ErrorKind::PermissionDenied);
+    assert!(denied_unix.contains("connection denied"), "{denied_unix}");
+    let invalid_unix = super::transport::unix_connect_error(ErrorKind::InvalidInput);
+    assert!(
+        !invalid_unix.contains("connection denied"),
+        "{invalid_unix}"
+    );
+    assert!(matches!(
+        super::transport_failure(super::transport::unix_connect_error(
+            ErrorKind::ConnectionRefused
+        )),
+        crate::bindings::SurfaceError::Unavailable { .. }
+    ));
+}
+
+#[test]
 fn project_scores_match_native_unicode_and_partial_contract() {
     let scores = crate::bindings::project_fuzzy_scores_json(
         "é".into(),
