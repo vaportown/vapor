@@ -34,32 +34,32 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.37"
+version = "0.7.38"
 edition = "2024"
 license = "FSL-1.1-MIT"
 homepage = "https://vapor.town/harness"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.7.37", path = "crates/vapor-proto" }
-vapor-events = { version = "0.7.37", path = "crates/vapor-events" }
-vapor-triggers = { version = "0.7.37", path = "crates/vapor-triggers" }
-vapor-kernel = { version = "0.7.37", path = "crates/vapor-kernel" }
-vapor-notify = { version = "0.7.37", path = "crates/vapor-notify" }
-vapor-core = { version = "0.7.37", path = "crates/vapor-core" }
-vapor-vt = { version = "0.7.37", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.7.37", path = "crates/vapor-providers" }
-vapor-store = { version = "0.7.37", path = "crates/vapor-store" }
-vapor-device = { version = "0.7.37", path = "crates/vapor-device" }
-vapor-files = { version = "0.7.37", path = "crates/vapor-files" }
-vapor-search = { version = "0.7.37", path = "crates/vapor-search" }
-vapor-app-core = { version = "0.7.37", path = "crates/vapor-app-core" }
-vapor-tui = { version = "0.7.37", path = "crates/vapor-tui" }
-vapor-view = { version = "0.7.37", path = "crates/vapor-view" }
-vapor-os = { version = "0.7.37", path = "crates/vapor-os" }
-vapor-tls = { version = "0.7.37", path = "crates/vapor-tls" }
-vapor-telemetry = { version = "0.7.37", path = "crates/vapor-telemetry" }
-vapor-update = { version = "0.7.37", path = "crates/vapor-update" }
+vapor-proto = { version = "0.7.38", path = "crates/vapor-proto" }
+vapor-events = { version = "0.7.38", path = "crates/vapor-events" }
+vapor-triggers = { version = "0.7.38", path = "crates/vapor-triggers" }
+vapor-kernel = { version = "0.7.38", path = "crates/vapor-kernel" }
+vapor-notify = { version = "0.7.38", path = "crates/vapor-notify" }
+vapor-core = { version = "0.7.38", path = "crates/vapor-core" }
+vapor-vt = { version = "0.7.38", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.7.38", path = "crates/vapor-providers" }
+vapor-store = { version = "0.7.38", path = "crates/vapor-store" }
+vapor-device = { version = "0.7.38", path = "crates/vapor-device" }
+vapor-files = { version = "0.7.38", path = "crates/vapor-files" }
+vapor-search = { version = "0.7.38", path = "crates/vapor-search" }
+vapor-app-core = { version = "0.7.38", path = "crates/vapor-app-core" }
+vapor-tui = { version = "0.7.38", path = "crates/vapor-tui" }
+vapor-view = { version = "0.7.38", path = "crates/vapor-view" }
+vapor-os = { version = "0.7.38", path = "crates/vapor-os" }
+vapor-tls = { version = "0.7.38", path = "crates/vapor-tls" }
+vapor-telemetry = { version = "0.7.38", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.7.38", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
@@ -185,15 +185,16 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-# Keep the I/O code small. Routing and terminal parsing have separate
-# release settings and performance budgets.
+# Keep the I/O code small. Optimize routing and approval checks for speed.
+# Size optimization in the terminal parser keeps the shared image within
+# the package limits. The throughput check covers that tradeoff.
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.vapor-core]
-opt-level = "s"
+opt-level = 2
 
 # The same flags as dev, written out so both profiles pin them (see the dev entry).
 [profile.release.package.rquickjs-sys]
@@ -201,4 +202,4 @@ opt-level = "z"
 debug = false
 
 [profile.release.package.vapor-vt]
-opt-level = 2
+opt-level = "s"
