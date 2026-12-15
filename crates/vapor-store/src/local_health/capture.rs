@@ -379,9 +379,9 @@ impl Development {
             };
             entries.push((row.get_u64(0), sample));
         }
-        report.current = Window::at(version, current.into_iter(), time);
+        report.current = Window::at(version, current.into_iter(), time, scope);
         report.comparisons = comparison.finish(scope);
-        report.previous = prior.map(|build| Window::at(&build, previous.into_iter(), time));
+        report.previous = prior.map(|build| Window::at(&build, previous.into_iter(), time, scope));
         Ok(report)
     }
 }
