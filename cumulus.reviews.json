@@ -199,15 +199,15 @@
   },
   "install.directory": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The script uses ~/.local/bin by default. The updater reads a nonempty VAPOR_INSTALL_DIR before the receipt and the default. The temporary installer fixture exercised linked and external directories, a second install, an open descriptor, and failed rename recovery in both layouts.",
-    "fingerprint": "a087ec250159d64c3746eb146cd681c95b3a348d53ba6b48ad6de0848069def7"
+    "date": "2026-12-15",
+    "evidence": "At f30d309, inspected the default and override in scripts/install.sh. In temporary homes, 0.7.37 installed to ~/.local/bin by default and to VAPOR_INSTALL_DIR with spaces outside PATH when set. Only the selected directory received the CLI. A terminal version check with DO_NOT_TRACK=1 reported 0.7.37 without writing telemetry state.",
+    "fingerprint": "4d12258129d8f0c24d49603fba72f1b92b0fed3f136b23a39b14a0ce321f4b16"
   },
   "install.first-run": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "In installer 20a78991, --open waits for a verified installation before launching its path. The terminal matrix exercised failed and empty transfers, an older copy on PATH, and interactive shells. At onboarding.rs cbdd7e9b and the panel at 8ccea180, the narrow and wide tmux replay covered quit during a stalled installation, service retry, explicit discovery, a missing sign-in, rescan, and routing details. The workspace tests recovered a lost import reply and kept a configured host in its workspace. The first-run journey passed all seven steps. The public installer predates --open until this change lands.",
-    "fingerprint": "6a27fee78b60c5746812f28e94fa34fd134d3ba54d0baad941fcc7150dcc0d65"
+    "evidence": "At f30d309, test-install-target.py and test-install-release-choice.py passed for scripts/install.sh and the script from vapor.town. With --open, only a successful install in a terminal ran the installed CLI, even with a different vapor on PATH. An isolated 0.7.37 install without --open printed its version on request. The first-run journey and onboarding tests covered consent, a failed import, retry, and a configured host.",
+    "fingerprint": "cad95e33b9cd044b20236380a36c8aef8e98bfa3881db592fb25ef92f03291b9"
   },
   "install.glibc": {
     "assessment": "supported",
