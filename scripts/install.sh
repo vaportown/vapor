@@ -277,7 +277,7 @@ sha256_file() {
     fi
 }
 
-main() {
+install_vapor() {
     need_cmd curl
     need_cmd tar
     need_cmd awk
@@ -545,6 +545,7 @@ main() {
             ;;
     esac
 
+    [ "${1:-}" != --open ] || return 0
     log ""
     log "Next steps:"
     log "  1. Add your signed-in harnesses:  vapor harness import"
@@ -552,6 +553,21 @@ main() {
     log "  3. Start a session:               vapor claude  (or: vapor codex, vapor agy)"
     log ""
     log "Update later with: vapor update"
+}
+
+main() {
+    if [ "$#" -eq 0 ]; then
+        install_vapor
+        return
+    fi
+    [ "$#" -eq 1 ] && [ "$1" = --open ] || err "Run the installer with --open or without options."
+    # spec[impl onboarding.commands.never-delayed]
+    [ -t 0 ] && [ -t 1 ] || err "Opening Vapor requires a terminal. Omit --open to install without starting Vapor."
+
+    # Finish the installer's EXIT trap before the TUI takes over the terminal.
+    # spec[ref onboarding.first-run.cli]
+    (install_vapor --open)
+    PATH="$INSTALL_DIR:$PATH" exec "$INSTALL_DIR/vapor"
 }
 
 # The installer tests load the functions above from a copy without this last line.

@@ -76,6 +76,7 @@ enum Command {
     Version,
     Tui {
         override_graphics: Option<bool>,
+        first_run: bool,
     },
     NativeResumeWrapper {
         task_id: String,
@@ -201,6 +202,7 @@ where
     let Some(first) = iter.next() else {
         return Ok(Command::Tui {
             override_graphics: None,
+            first_run: true,
         });
     };
 
@@ -395,7 +397,10 @@ where
             }
         }
     }
-    Ok(Command::Tui { override_graphics })
+    Ok(Command::Tui {
+        override_graphics,
+        first_run: false,
+    })
 }
 
 fn parse_doctor_args<I>(iter: I) -> Result<Command, String>
@@ -1555,15 +1560,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{}", crate::completions::help_text());
             Ok(0)
         }
-        Command::Tui { override_graphics } => {
+        Command::Tui {
+            override_graphics,
+            first_run,
+        } => {
+            use std::io::IsTerminal;
             let _release = crate::update_cli::hold_release();
             let client = VaporClient::from_env()?;
-            let mut feed = client.surface_feed().await;
-            let initial_snapshot = if feed.is_some() {
-                Default::default()
-            } else {
-                client.snapshot().await?
-            };
             let daemon_label =
                 env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
             let rex_env = RexEnv::detect();
@@ -1585,7 +1588,19 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 && env::var_os("VAPOR_HOST_ID").is_none()
                 && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
                 && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none();
+            // spec[impl onboarding.commands.never-delayed]
+            let first_run = first_run
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && crate::onboarding::eligible(&client, personal, &daemon_label);
+            let mut feed = client.surface_feed().await;
+            let initial_snapshot = if feed.is_some() || first_run {
+                Default::default()
+            } else {
+                client.snapshot().await?
+            };
             let config = TuiConfig {
+                first_run: first_run.then_some(crate::onboarding::request),
                 space_transport: Some(crate::client::spaces::exchange),
                 local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),
                 initial_snapshot,
@@ -1604,6 +1619,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     FeedStatus::Unavailable
                 });
                 let feed = std::cell::RefCell::new(feed.take());
+                let mut refresh_after_setup = first_run;
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
@@ -1757,7 +1773,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 Err(err) => state.status_message = Some(err),
                             }
                         }
-                        None if status.get() == FeedStatus::Active => {}
+                        None if status.get() == FeedStatus::Active => {
+                            // The helper may have read the pool before setup added harnesses.
+                            if std::mem::take(&mut refresh_after_setup)
+                                && let Some(session) = &mut *feed.borrow_mut()
+                            {
+                                session.after_mutation();
+                            }
+                        }
                         None => {
                             match handle.block_on(client.list_tasks()) {
                                 Ok(tasks) => state.update_tasks(tasks),
@@ -3791,29 +3814,50 @@ mod tests {
     }
 
     #[test]
+    // spec[verify onboarding.first-run.cli]
+    // spec[verify onboarding.commands.never-delayed]
+    fn only_bare_vapor_requests_first_run_setup() {
+        let bare = parse_args(vec_s(&[])).unwrap();
+        for command in [
+            &["tui"][..],
+            &["tui", "--graphics"],
+            &["claude"],
+            &["codex"],
+            &["agy"],
+            &["--version"],
+        ] {
+            assert_ne!(bare, parse_args(vec_s(command)).unwrap(), "{command:?}");
+        }
+    }
+
+    #[test]
     fn parses_tui_commands() {
         assert_eq!(
             parse_args(vec_s(&[])).unwrap(),
             Command::Tui {
                 override_graphics: None,
+                first_run: true,
             }
         );
         assert_eq!(
             parse_args(vec_s(&["tui"])).unwrap(),
             Command::Tui {
                 override_graphics: None,
+                first_run: false,
             }
         );
         assert_eq!(
             parse_args(vec_s(&["tui", "--no-graphics"])).unwrap(),
             Command::Tui {
                 override_graphics: Some(false),
+                first_run: false,
             }
         );
         assert_eq!(
             parse_args(vec_s(&["tui", "--graphics"])).unwrap(),
             Command::Tui {
                 override_graphics: Some(true),
+                first_run: false,
             }
         );
         assert_eq!(

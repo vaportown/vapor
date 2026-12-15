@@ -7,7 +7,11 @@
 //! service stops when its user's last session ends unless lingering is on
 //! (`loginctl enable-linger`).
 
-use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use vapor_os::service::systemctl;
 
 /// The user unit's name.
@@ -104,9 +108,57 @@ pub fn install(unit_path: &Path, unit: &str) -> Result<(), String> {
 }
 
 pub fn start() -> Result<(), String> {
-    systemctl_ok(&["start", UNIT])?;
+    start_for_setup()?;
     println!("Started `{UNIT}`.");
     Ok(())
+}
+
+// The pending name records the original contents. Linking it to the installed
+// unit also records the file's identity. Neither an edit nor a replacement
+// can authorize enabling a service that the person previously disabled.
+fn pending_name(path: &Path, contents: &[u8]) -> PathBuf {
+    path.with_file_name(format!(".vapord-setup-{:x}", Sha256::digest(contents)))
+}
+
+pub(crate) fn pending_install(path: &Path) -> Option<PathBuf> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let marker = pending_name(path, &fs::read(path).ok()?);
+    if !marker.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let unit = fs::File::open(path).ok()?;
+    let original = fs::File::open(&marker).ok()?;
+    vapor_os::object_dir::same_file(&unit, &original)
+        .ok()?
+        .then_some(marker)
+}
+
+pub(crate) fn install_for_setup(unit_path: &Path, unit: &str) -> Result<(), String> {
+    if !unit_path.try_exists().map_err(|e| e.to_string())? {
+        let marker = pending_name(unit_path, unit.as_bytes());
+        if !marker.try_exists().map_err(|e| e.to_string())? {
+            crate::daemon::write_new_service(&marker, unit)?;
+        }
+        if !marker.symlink_metadata().is_ok_and(|m| m.is_file())
+            || !fs::read(&marker).is_ok_and(|body| body == unit.as_bytes())
+        {
+            return Err("The saved service file changed.".into());
+        }
+        fs::hard_link(marker, unit_path).map_err(|e| e.to_string())?;
+    }
+    let pending = pending_install(unit_path).ok_or("A different service is installed.")?;
+    systemctl_ok(&["daemon-reload"])?;
+    if pending_install(unit_path).as_ref() != Some(&pending) {
+        return Err("The service changed during setup.".into());
+    }
+    systemctl_ok(&["enable", "--now", UNIT])?;
+    fs::remove_file(pending).map_err(|e| e.to_string())
+}
+
+pub(crate) fn start_for_setup() -> Result<(), String> {
+    systemctl_ok(&["start", UNIT])
 }
 
 pub fn restart() -> Result<(), String> {
@@ -142,6 +194,72 @@ pub fn active_state() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_run_retries_enable_only_for_the_unit_it_installed() {
+        use std::{env, fs, process::Command};
+        const CHILD: &str = "VAPOR_SYSTEMD_SETUP_FIXTURE";
+        if env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            vapor_test_support::write_executable(
+                dir.path().join("systemctl"),
+                r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+[ "$2" != enable ] || [ -f "$HOME/retry" ]
+"#,
+                0o700,
+            );
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "systemd::tests::first_run_retries_enable_only_for_the_unit_it_installed",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, dir.path())
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join("calls")).unwrap(),
+                "--user daemon-reload\n--user enable --now vapord.service\n".repeat(2)
+            );
+            return;
+        }
+        let home = PathBuf::from(env::var_os(CHILD).unwrap());
+        assert_eq!(env::var_os("PATH").as_deref(), Some(home.as_os_str()));
+        let path = unit_path(&home);
+        let unit = "[Unit]\nDescription=Setup fixture\n";
+        assert!(install_for_setup(&path, unit).is_err());
+        assert!(pending_install(&path).is_some());
+        fs::write(home.join("retry"), "").unwrap();
+        install_for_setup(&path, unit).unwrap();
+        assert!(pending_install(&path).is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), unit);
+        assert!(install_for_setup(&path, unit).is_err());
+    }
+
+    #[test]
+    fn first_run_never_enables_an_edited_or_replaced_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UNIT);
+        let contents = b"[Unit]\nDescription=Setup fixture\n";
+        let marker = pending_name(&path, contents);
+        fs::write(&marker, contents).unwrap();
+        fs::write(&path, contents).unwrap();
+        assert!(pending_install(&path).is_none());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&marker, &path).unwrap();
+        assert_eq!(pending_install(&path), Some(marker));
+        fs::write(&path, "custom settings").unwrap();
+        assert!(pending_install(&path).is_none());
+    }
 
     #[test]
     fn renders_a_user_unit_that_restarts_on_failure() {
