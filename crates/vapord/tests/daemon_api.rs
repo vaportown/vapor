@@ -17,7 +17,6 @@ mod triggers;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,8 +39,6 @@ use vapord::http::{
 use vapord::plugins::PluginRegistry;
 use vapord::rex_client::{BlockProcess, RexClient, RexSpawnResult, locate_focus_target};
 use vapord::state::{DaemonState, FocusError};
-
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // macOS can delay a burst of freshly spawned shell fixtures beyond the production
 // routing deadline. Limit independent process fixtures, keeping each case's own
@@ -89,12 +86,8 @@ pub(crate) async fn ran_in_installed_copy() -> bool {
     true
 }
 
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("vapord-test-{label}-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+fn unique_temp_dir(label: &str) -> support::TempDir {
+    support::TempDir::new(&format!("vapord-test-{label}"))
 }
 
 fn make_account(id: &str, provider: ProviderKind) -> AccountRecord {
@@ -1253,7 +1246,7 @@ async fn hold_unhold_and_delete_account_endpoints() {
 
     let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
         .with_host_id(HostId("desk:2".into()))
-        .with_home_dir(dir.clone());
+        .with_home_dir(dir.to_path_buf());
     let mut rx = state.subscribe();
     let (addr, handle) = spawn_test_server(state.clone()).await;
 
@@ -3074,7 +3067,7 @@ async fn ordinary_dispatch_records_work_class_unless_a_provider_is_pinned() {
     let routing_path = config.join("routing.toml");
     let state_path = home.join("pool.json");
     let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
-        .with_home_dir(home.clone())
+        .with_home_dir(home.to_path_buf())
         .with_plugins(PluginRegistry::default())
         .with_rex_client(Arc::new(MockRexClient::new()));
     let mut expected = Vec::new();
@@ -3523,7 +3516,7 @@ async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligibl
     let status: RoutingStatus = serde_json::from_str(&body).unwrap();
     assert_eq!(status.select_account_plugin.as_deref(), Some("router"));
     handle.abort();
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = handle.await;
 }
 
 #[cfg(unix)]
@@ -3757,7 +3750,7 @@ async fn projects_and_dispatched_tasks_are_tagged_with_local_host_id() {
 
     let mock_rex = Arc::new(MockRexClient::new());
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(dir.clone())
+        .with_home_dir(dir.to_path_buf())
         .with_host_id(HostId("studio-m4".to_string()))
         .with_rex_client(mock_rex);
 
@@ -3808,7 +3801,7 @@ async fn relay_rpc_dispatches_through_real_daemon_routes_and_rejects_other_hosts
     std::fs::create_dir_all(home.join("src/relay-project/.git")).unwrap();
     let rex = Arc::new(MockRexClient::new());
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(home.clone())
+        .with_home_dir(home.to_path_buf())
         .with_host_id(HostId("linked-host".to_string()))
         .with_rex_client(rex.clone());
     let app = vapord::http::router(state.clone());
@@ -4017,19 +4010,19 @@ fn dispatch_req(prompt: &str) -> DispatchRequest {
 }
 
 /// A daemon with a mock Rex and a `~/src/vapor` project to dispatch into.
-fn state_with_project(label: &str, mock: &Arc<MockRexClient>) -> (DaemonState, PathBuf) {
+fn state_with_project(label: &str, mock: &Arc<MockRexClient>) -> (support::TempDir, DaemonState) {
     let dir = unique_temp_dir(label);
     let home = dir.join("home");
     std::fs::create_dir_all(home.join("src").join("vapor").join(".git")).unwrap();
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
         .with_home_dir(home)
         .with_rex_client(mock.clone());
-    (state, dir)
+    (dir, state)
 }
 
 #[tokio::test]
 async fn a_failed_wrapper_launch_settles_only_the_unattached_dispatched_task() {
-    let (state, dir) = state_with_project("launch-failure", &Arc::new(MockRexClient::new()));
+    let (_dir, state) = state_with_project("launch-failure", &Arc::new(MockRexClient::new()));
     let task = state
         .dispatch_task(dispatch_req("first"))
         .await
@@ -4057,7 +4050,7 @@ async fn a_failed_wrapper_launch_settles_only_the_unattached_dispatched_task() {
     assert_eq!(failed.prompt, task.prompt);
     assert_eq!(state.get_task(&live.id).unwrap().state, TaskState::Working);
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 /// Attaches a wrapper to `task`, so events for `session` reach it.
@@ -4115,7 +4108,7 @@ async fn wait_for_title(state: &DaemonState, id: &str, want: &str) {
 #[tokio::test]
 async fn a_group_fills_as_a_grid_of_four_then_the_next_group_opens() {
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("grid", &mock);
+    let (_dir, state) = state_with_project("grid", &mock);
 
     let mut tasks = Vec::new();
     for n in 1..=5 {
@@ -4166,13 +4159,12 @@ async fn a_group_fills_as_a_grid_of_four_then_the_next_group_opens() {
         .await
         .unwrap();
     assert_eq!(refill.task.rex_window, tasks[0].rex_window);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("reuse", &mock);
+    let (dir, state) = state_with_project("reuse", &mock);
     std::fs::create_dir_all(dir.join("home/.config/vapor")).unwrap();
     std::fs::write(
         dir.join("home/.config/vapor/routing.toml"),
@@ -4229,7 +4221,6 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
     assert_eq!(st.sessions[0].windows.len(), 2, "no third group was opened");
     assert_eq!(st.sessions[0].windows[0].block_ids.len(), 2);
     drop(st);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -4375,7 +4366,7 @@ async fn sessions_never_accept_manual_titles() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("automatic-title", &mock);
+    let (_dir, state) = state_with_project("automatic-title", &mock);
     let app = vapord::http::router_with_auth(state.clone(), Some("fixture-person".into()));
     let task = state
         .dispatch_task(dispatch_req("router"))
@@ -4393,14 +4384,13 @@ async fn sessions_never_accept_manual_titles() {
         assert_eq!(app.clone().oneshot(request).await.unwrap().status(), 404);
         assert_eq!(state.get_task(&task.id).unwrap().title, task.title);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
 #[ignore = "after the timed run: waits on real rename pauses (see long_run)"]
 async fn automatic_titles_follow_the_newest_terminal_topic() {
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("rename", &mock);
+    let (_dir, state) = state_with_project("rename", &mock);
     state.set_auto_rename_interval_for_test(Duration::from_millis(80));
 
     // The launch slug and request fallback agree before the first terminal topic.
@@ -4449,7 +4439,6 @@ async fn automatic_titles_follow_the_newest_terminal_topic() {
         "a second automatic rename waits for the pause"
     );
     wait_for_title(&state, &task.id, "Router lint: step 2").await;
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Writes a plugin folder: a manifest and an executable `run.sh` with `body`.
@@ -4475,7 +4464,7 @@ async fn a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_t
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("name-plugin", &mock);
+    let (dir, state) = state_with_project("name-plugin", &mock);
     let plugins = dir.join("plugins");
     std::fs::create_dir_all(&plugins).unwrap();
     let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
@@ -4670,7 +4659,7 @@ printf '%s' 'independent synthetic-naming-canary answer'"#,
     assert!(after[0].builtin && after[0].enabled);
 
     handle.abort();
-    std::fs::remove_dir_all(dir).unwrap();
+    let _ = handle.await;
 }
 
 #[cfg(unix)]
@@ -4680,7 +4669,7 @@ async fn task_lifecycle_plugins_hear_each_transition_with_flat_task_fields() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("lifecycle-plugin", &mock);
+    let (dir, state) = state_with_project("lifecycle-plugin", &mock);
     let plugins = dir.join("plugins");
     write_plugin(
         &plugins,
@@ -4764,8 +4753,6 @@ printf '%s %s %s\n' "$VAPOR_TRANSITION" "$VAPOR_TASK_STATE" "$VAPOR_TASK_TITLE" 
     assert_eq!(renamed["task"]["title"], "Router lint");
     assert_eq!(renamed["previous_title"], "fix-router-lint");
     assert_eq!(renamed["terminal_title"], "Router lint");
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -4774,7 +4761,7 @@ async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect(
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("target-proj", &mock);
+    let (dir, state) = state_with_project("target-proj", &mock);
     std::fs::create_dir_all(dir.join("home/src/other-proj/.git")).unwrap();
     std::fs::create_dir_all(dir.join("home/.config/vapor")).unwrap();
     std::fs::write(
@@ -4842,8 +4829,6 @@ async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect(
         redirected.rex_window, ci_one.rex_window,
         "plugin redirect into full `ci` window must reuse its exited pane even with 10 exited panes in other-proj"
     );
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(unix)]
@@ -4853,7 +4838,7 @@ async fn slow_naming_cannot_overwrite_a_newer_terminal_topic() {
     #[cfg(target_os = "macos")]
     let _slot = NATIVE_FIXTURES.acquire().await.unwrap();
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("name-race", &mock);
+    let (dir, state) = state_with_project("name-race", &mock);
     let plugins = dir.join("plugins");
     std::fs::create_dir_all(&plugins).unwrap();
     let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
@@ -4925,8 +4910,6 @@ fi
     .await
     .expect("the old evaluation must finish");
     assert_eq!(state.get_task(&task.id).unwrap().title, "Release blocker");
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -4934,7 +4917,7 @@ async fn entity_facets_routes_project_account_and_immutable_forum_posts() {
     let home = unique_temp_dir("entity-facets");
     std::fs::create_dir_all(home.join("src/work/.git")).unwrap();
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
-        .with_home_dir(home.clone())
+        .with_home_dir(home.to_path_buf())
         .with_host_id(HostId("facet-host".into()))
         .with_rex_client(Arc::new(MockRexClient::new()));
     let mut account = make_account("test-account", ProviderKind::Codex);
@@ -5086,12 +5069,13 @@ async fn history_is_scoped_to_the_addressed_host_and_rejects_partial_cursors() {
         404
     );
     server.abort();
+    let _ = server.await;
 }
 
 #[tokio::test]
 async fn mission_dispatch_records_intent_before_rex_can_start_a_process() {
     let mock = Arc::new(MockRexClient::new());
-    let (state, _home) = state_with_project("mission-launch", &mock);
+    let (_home, state) = state_with_project("mission-launch", &mock);
     mock.inner.lock().unwrap().inspect_launch = Some(state.vapor_store().unwrap());
     state
         .dispatch_task(dispatch_req("review the project"))
@@ -5133,7 +5117,7 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
     // spec[ref session.title.automatic]
     for opened in [None, Some(false), Some(true)] {
         let mock = Arc::new(MockRexClient::new());
-        let (state, dir) = state_with_project("resume-lost-receipt", &mock);
+        let (_dir, state) = state_with_project("resume-lost-receipt", &mock);
         let id = "0f8e6c1a-1111-4222-8333-444455556666";
         // Keep the opening request and pane slug identical through the failed
         // lookup. Publish a different title during a successful lookup below.
@@ -5305,7 +5289,7 @@ async fn a_lost_session_needs_a_pane_or_an_attached_wrapper_to_resume() {
         }
         assert_eq!(mock.inner.lock().unwrap().sessions.len(), 2);
         server.abort();
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = server.await;
     }
 }
 
@@ -5344,7 +5328,7 @@ async fn assert_resume_saved(state: &DaemonState, resumed: &TaskRecord) {
 
 #[tokio::test]
 async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
-    let (state, dir) = state_with_project("resume-lost", &Arc::new(MockRexClient::new()));
+    let (dir, state) = state_with_project("resume-lost", &Arc::new(MockRexClient::new()));
     // A rule that would move or switch any session mentioning "Resume" cannot move one.
     let config = dir.join("home").join(".config").join("vapor");
     std::fs::create_dir_all(&config).unwrap();
@@ -5582,7 +5566,7 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
     assert_eq!(ended.state, TaskState::Failed);
     assert_eq!(ended.resumable_conversation(), None);
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 /// Writes a transcript of Claude conversation `id` that ran in `cwd` under `profile`,
@@ -5606,7 +5590,7 @@ fn claude_transcript(profile: &std::path::Path, cwd: &str, id: &str, secs: u64) 
 #[tokio::test]
 async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() {
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("resume-untracked", &mock);
+    let (dir, state) = state_with_project("resume-untracked", &mock);
     let project = dir.join("home").join("src").join("vapor");
     let cwd = project.to_str().unwrap();
     let conversation = "0f8e6c1a-1111-4222-8333-444455556666";
@@ -5670,13 +5654,13 @@ async fn a_conversation_started_outside_vapor_resumes_by_its_id_in_a_new_pane() 
     assert_eq!(status, 404);
     assert!(body.contains("every Claude harness"), "{body}");
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 #[tokio::test]
 async fn concurrent_resumes_of_a_default_profile_conversation_open_once() {
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("resume-concurrent-default", &mock);
+    let (dir, state) = state_with_project("resume-concurrent-default", &mock);
     let home = dir.join("home");
     let project = home.join("src").join("vapor");
     let cwd = project.to_str().unwrap();
@@ -5709,14 +5693,14 @@ async fn concurrent_resumes_of_a_default_profile_conversation_open_once() {
         1
     );
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 #[tokio::test]
 async fn rejected_native_resume_withdraws_the_staged_copy_and_allows_a_retry() {
     let mock = Arc::new(MockRexClient::new());
     mock.inner.lock().unwrap().reject_new_session = true;
-    let (state, dir) = state_with_project("resume-rejected-default", &mock);
+    let (dir, state) = state_with_project("resume-rejected-default", &mock);
     let home = dir.join("home");
     let project = home.join("src").join("vapor");
     let cwd = project.to_str().unwrap();
@@ -5740,7 +5724,7 @@ async fn rejected_native_resume_withdraws_the_staged_copy_and_allows_a_retry() {
         "the accepted launch retains its staged copy"
     );
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -5748,7 +5732,7 @@ async fn native_resume_recovers_after_a_missing_rex_reply() {
     for pane_opened in [false, true] {
         let mock = Arc::new(MockRexClient::new());
         mock.inner.lock().unwrap().lose_resume_reply = Some(pane_opened);
-        let (state, dir) = state_with_project("resume-unconfirmed", &mock);
+        let (dir, state) = state_with_project("resume-unconfirmed", &mock);
         let home = dir.join("home");
         let project = home.join("src").join("vapor");
         let cwd = project.to_str().unwrap();
@@ -5830,14 +5814,14 @@ async fn native_resume_recovers_after_a_missing_rex_reply() {
             );
         }
         server.abort();
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = server.await;
     }
 }
 
 #[tokio::test]
 async fn native_resume_retries_when_the_acknowledged_wrapper_exits_before_registering() {
     let mock = Arc::new(MockRexClient::new());
-    let (state, dir) = state_with_project("resume-exited-before-attach", &mock);
+    let (dir, state) = state_with_project("resume-exited-before-attach", &mock);
     let home = dir.join("home");
     let project = home.join("src").join("vapor");
     let id = "0f8e6c1a-1111-4222-8333-444455556666";
@@ -5867,7 +5851,7 @@ async fn native_resume_retries_when_the_acknowledged_wrapper_exits_before_regist
         TaskState::Failed
     );
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 /// With `routing.scoped` on, the daemon seeds the global definition from the files and
@@ -6039,8 +6023,8 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
             "{meta}"
         );
         server.abort();
+        let _ = server.await;
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A limit a session reports keeps its harness out of routing until the reset its meters
@@ -6050,7 +6034,7 @@ async fn routing_scoped_places_dispatches_as_the_files_do_and_records_what_it_re
 async fn a_legacy_limit_is_telemetry_and_a_timed_hold_stops_leasing() {
     let dir = unique_temp_dir("limit-seen");
     let state = DaemonState::new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
-        .with_home_dir(dir.clone());
+        .with_home_dir(dir.to_path_buf());
     let (addr, handle) = spawn_test_server(state.clone()).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6150,7 +6134,7 @@ async fn a_legacy_limit_is_telemetry_and_a_timed_hold_stops_leasing() {
     };
     assert_eq!(state.acquire_lease(req).await.unwrap(), None);
     handle.abort();
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = handle.await;
 }
 
 #[tokio::test]
@@ -6238,5 +6222,5 @@ async fn harness_health_and_pool_horizon_endpoints_report_exclusive_slot_and_pre
     assert!(horizon.last_standing_harness);
 
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }

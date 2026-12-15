@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,17 +27,8 @@ use vapord::http::{serve_tcp, serve_tcp_with_shutdown};
 use vapord::state::DaemonState;
 
 const V1: &str = include_str!("../../../vapor-proto/fixtures/v1.json");
-static DIRS: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "vapord-events-{label}-{}-{}",
-        std::process::id(),
-        DIRS.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(label: &str) -> crate::support::TempDir {
+    crate::support::TempDir::new(&format!("vapord-events-{label}"))
 }
 
 fn fixture_events() -> BTreeMap<String, PoolEvent> {
@@ -343,7 +333,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     );
     assert_eq!(page(addr, "after=0").await.log, meta.log.id);
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 #[tokio::test]
@@ -488,7 +478,7 @@ async fn a_reader_resumes_by_cursor_across_a_daemon_restart() {
         "events after the restart follow on"
     );
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 // The daemon recorded a harness change, then stopped before the pool file was
@@ -535,7 +525,7 @@ async fn start_up_records_one_correction_for_a_lost_pool_write() {
     assert_eq!(last.data["readiness"], "ready", "the loaded state wins");
     assert_eq!(last.trust, Trust::Internal);
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 // The stream replays after the reader's position and then sends new events as they
@@ -642,7 +632,6 @@ async fn clean_restarts_record_no_corrections_after_leases_or_retention() {
         .unwrap()
         .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     assert_eq!(restarted.reconcile_event_log().await.unwrap(), 0);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A clock that moves only when a wait pauses on it, by the pause's step.
@@ -734,7 +723,7 @@ async fn a_locked_database_never_holds_up_a_broadcast_and_the_loss_is_counted() 
     assert_eq!(meta.log.lost, 3);
     assert!(meta.log.last_lost.is_some());
     server.abort();
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = server.await;
 }
 
 // A page wait and a stream are open when the daemon shuts down. The page wait answers,

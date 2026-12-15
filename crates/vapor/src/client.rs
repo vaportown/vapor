@@ -4190,12 +4190,41 @@ exit 1
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn unique_temp_path(name: &str) -> PathBuf {
+    #[must_use]
+    struct TempPath(PathBuf);
+
+    impl std::ops::Deref for TempPath {
+        type Target = Path;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempPath {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::ffi::OsStr> for TempPath {
+        fn as_ref(&self) -> &std::ffi::OsStr {
+            self.0.as_os_str()
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            if self.0.is_dir() {
+                let _ = fs::remove_dir_all(&self.0);
+            } else {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+    }
+
+    fn unique_temp_path(name: &str) -> TempPath {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "vapor-client-test-{name}-{}-{seq}",
-            std::process::id()
-        ))
+        TempPath(std::env::temp_dir().join(format!("vc-{name}-{}-{seq}", std::process::id())))
     }
 
     fn sample_account(id: &str) -> AccountRecord {
@@ -4451,7 +4480,7 @@ exit 1
     fn local_pool_store_persists_and_implements_pool_transport() {
         let path = unique_temp_path("pool.json");
         {
-            let store = LocalPoolStore::open(path.clone()).unwrap();
+            let store = LocalPoolStore::open(path.to_path_buf()).unwrap();
             store.upsert_account(sample_account("claude:a")).unwrap();
             store.upsert_account(sample_account("claude:b")).unwrap();
             let lease = store
@@ -4476,7 +4505,7 @@ exit 1
         }
 
         // Reopen and verify persisted accounts.
-        let reopened = LocalPoolStore::open(path.clone()).unwrap();
+        let reopened = LocalPoolStore::open(path.to_path_buf()).unwrap();
         let accounts = reopened.list_accounts().unwrap();
         assert_eq!(accounts.len(), 2);
 
@@ -4702,7 +4731,7 @@ exit 1
     #[tokio::test]
     async fn vapor_client_falls_back_to_local_pool_when_daemon_unreachable() {
         let path = unique_temp_path("fallback-pool.json");
-        let local = LocalPoolStore::open(path.clone()).unwrap();
+        let local = LocalPoolStore::open(path.to_path_buf()).unwrap();
         // Port 1 is unreachable (or blocked by sandbox); client should seamlessly fall back.
         let client = VaporClient::new("http://127.0.0.1:1", Some(local)).unwrap();
 
