@@ -3275,6 +3275,13 @@
       "after": "if let Some(override_provider) = resp.provider",
       "expect": ["dispatch.provider"]
     },
+    "dispatch.ignore-policy-at-launch": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "if provider_pinned && mission.is_none() {",
+      "after": "if req.provider.is_some() && mission.is_none() {",
+      "expect": ["dispatch.provider"],
+      "expectBroken": ["dispatch.provider"]
+    },
     "dispatch.drop-facet": {
       "path": "crates/vapord/src/state.rs",
       "before": "\"vapor.initial_provider\".into(),",

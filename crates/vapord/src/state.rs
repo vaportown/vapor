@@ -2775,7 +2775,7 @@ impl DaemonState {
                 serde_json::Value::Bool(true),
             );
         }
-        if req.provider.is_some() && mission.is_none() {
+        if provider_pinned && mission.is_none() {
             facets.insert(
                 "vapor.initial_provider".into(),
                 serde_json::Value::Bool(true),
