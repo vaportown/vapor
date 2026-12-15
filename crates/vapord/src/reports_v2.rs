@@ -133,6 +133,14 @@ fn visible(value: &str, max: usize) -> bool {
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+pub(crate) fn valid_report_id(id: &str) -> bool {
+    id.len() <= MAX_REPORT_ID
+        && !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
 /// Reads and checks a report body: an object with `id`, `type`, and `event`, where
 /// the event is one a wrapper reports and `type` names the log event it maps to.
 fn parse(body: &[u8]) -> Result<Report, Refusal> {
@@ -148,13 +156,7 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
     let id = map
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| {
-            id.len() <= MAX_REPORT_ID
-                && !id.is_empty()
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-        })
+        .filter(|id| valid_report_id(id))
         .ok_or_else(|| {
             bad(format!(
                 "id is 1 to {MAX_REPORT_ID} letters, digits, or - _ . :"

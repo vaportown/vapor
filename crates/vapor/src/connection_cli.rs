@@ -446,6 +446,7 @@ fn read_current(name: &str) -> Result<SecretBytes, String> {
 const SESSION_MARKERS: &[&str] = &[
     "VAPOR_SESSION_TOKEN",
     "VAPOR_SESSION_CREDENTIAL",
+    crate::client::session_access::LINK_ENV,
     "VAPOR_SESSION_ID",
     "VAPOR_ACCOUNT_ID",
     "VAPOR_SESSION_LINES",

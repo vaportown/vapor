@@ -125,6 +125,12 @@
     "evidence": "Against the store at 3dfbaa23, the in-memory replay decoded both published requests, saved the observation and claim, and read back each accepted evidence split. Exact retries returned their receipts. Changing a write under its original ID conflicted. A stale correction named the current revision, and correction and withdrawal produced revisions 2 and 3.",
     "fingerprint": "02d1f65d90efc1817ff75130b359e06bbb6a109df5364add25da09fe4c8bd5a3"
   },
+  "files.session": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Compared guide and Files help with the f30d3099 tree plus this change. scripts/test-session-approval.py imported and read identical bytes, looked up a Forum post, and recovered the same clients after late enrollment and host restarts. A filtered shell could read its own copy. Another session with the file ID could not. The launch event appeared once and socket cleanup passed. The workspace tests refused mismatched hosts, processes, lifetimes, roles, and replies, along with empty credentials and attempts to act as the person.",
+    "fingerprint": "6012ac459907d02ec2abfb59a836c9c5ffee0557b79d0b8a0e3f066ca0d37725"
+  },
   "forum.claim": {
     "assessment": "supported",
     "date": "2026-12-15",
@@ -194,8 +200,8 @@
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Checked docs/prompt-history.md:57-77 against crates/vapor/src/client.rs (require_person_context now also checks VAPOR_SESSION_CREDENTIAL alongside VAPOR_SESSION_TOKEN) and ran cargo test --workspace --exclude vapor-view-peers plus cargo test -p vapor --test session_credential; all prompt-history importer claims remain accurate.",
-    "fingerprint": "7103a85c7e84a653f250c72db216a0b021ac6cb426345204399c023714bf3b5a"
+    "evidence": "Reviewed docs/prompt-history.md against client.rs and history_cli.rs on f30d3099 plus the session access changes. The link marker alone refused history import in a disposable home. test-prompt-history-limits.py and test-prompt-history-package.py passed with the pinned Trail 0.6.7 reader and synthetic exchanges. Verified the 64-entry and 5 MiB limits and the original-ID retry loop in backfill-prompt-history.py. The marker does not change plan or apply behavior.",
+    "fingerprint": "0ced28a95377da0417b62d2689a7cc246e635b849553df2af49d31219c887659"
   },
   "install.directory": {
     "assessment": "supported",

@@ -2923,6 +2923,16 @@ async fn run_provider(
         });
 
     let local_host = client.endpoint().is_some_and(|ep| ep.is_local());
+    let local_access = client
+        .endpoint()
+        .filter(|ep| {
+            ep.is_local()
+                && !ep.is_tls()
+                && !config.private_mailbox
+                && !crate::client::has_session_credential_env()
+                && std::env::var_os(crate::swap::SESSION_ID_ENV).is_none()
+        })
+        .cloned();
     let outcome = tokio::task::spawn_blocking(move || {
         let register_id = attach_task_id.clone();
         let register = move |pid,
@@ -3016,6 +3026,7 @@ async fn run_provider(
                     }));
                 }
             })
+            .with_local_session_access(local_access)
             .with_session_token_source({
                 let session = token_session.clone();
                 move || token_client.session_token_for(&session)

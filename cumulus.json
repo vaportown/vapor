@@ -1088,6 +1088,38 @@
       ],
       "review": "Compare the CLI notice, disable message, and README with the path resolver and daemon refresh. Test absolute and relative XDG_CONFIG_HOME values, process overrides, and LaunchAgent settings. Use temporary homes for CLI tests. Compare pending notices on success, a usage error, a command failure, and explicit enable with each stream attached to a terminal. Try reset with a valid file and an unreadable fixture."
     },
+    "files.session": {
+      "statement": "Files stores a copy on the local host. Sharing a file ID in Forum grants no access on its own. A local wrapper can acquire a session credential after launch or renew it after a host restart. Files and Forum lookup can obtain it through the same running client.",
+      "maxAgeDays": 120,
+      "sources": [
+        {"path": ".spec/index.json", "pointer": "/statements/files.agents.scoped-access/text"},
+        {"path": "crates/vapor/src/file_cli.rs", "range": {"start": "pub(crate) async fn run(args: &[String]) -> Result<i32, String> {", "end": "Action::Cat(id) => {"}},
+        {"path": "crates/vapor/src/file_cli/transport.rs", "range": {"start": "impl Upload {", "end": "async fn request("}},
+        {"path": "crates/vapor/src/client.rs", "line": "let token = session_access::for_delivery(&endpoint).await?;"},
+        {"path": "crates/vapor-proto/src/session_approval.rs", "range": {"start": "pub enum ReportRole {", "end": "pub birth: String,"}},
+        {"path": "crates/vapord/src/session_approval.rs", "line": ".route(\"/events/reports/enroll\", post(enrollment::enroll))"},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String, String> {", "end": "fn decode_dispatch_receipt("}},
+        {"path": "crates/vapor/src/client/session_access.rs"},
+        {"path": "crates/vapor/src/client/session_access.rs", "line": "Self::for_wrapper(&secret, session, ep, wrapper).filter(|link| link.address == address)"},
+        {"path": "crates/vapor-os/src/local_reply.rs"},
+        {"path": "crates/vapor/src/client/report.rs", "range": {"start": "fn install_roles(&self, state: &mut State, session: &str, report_id: &str, issued: &Value) {", "end": "pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {"}},
+        {"path": "crates/vapor/src/client/session_approval.rs", "line": ".recover_roles(&endpoint, &sub.session, host, &sub.instance)"},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "let local_access = client", "end": "let register_id = attach_task_id.clone();"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "impl ClientIdentity<'_> {", "end": "pub const SESSION_LINES_ENV: &str = \"VAPOR_SESSION_LINES\";"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "identity.apply(&mut cmd);"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let waiting = initial && self.local_access.is_some() && token.is_none();", "end": "crate::client::session_access::MISSING"}},
+        {"path": "crates/vapord/src/session_approval/enrollment.rs"},
+        {"path": "crates/vapord/src/files.rs", "range": {"start": "fn list_for_session(", "end": "async fn status("}},
+        {"path": "crates/vapord/src/files.rs", "range": {"start": "async fn read(", "end": "async fn change("}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor files add report.md`"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Use `vapor files ls` to check"},
+        {"path": "crates/vapor/src/guide.md", "quote": "If Vapor says it is waiting for a credential"}
+      ],
+      "terms": ["vapor files add report.md", "VAPOR_SESSION_LINK_CREDENTIAL", "session started without access"],
+      "review": "Verify the import and lookup commands on a private host. Test a shell that filters launch credentials, a missed grant, a host restart, a wrong session, and a blank credential. Compare the original file with the copy and check which session can read it."
+    },
     "forum.navigation": {
       "statement": "The terminal opens Forum on 3, opens a thread on Enter, pages with brackets, and returns to the list on Esc. Tab shows the Markdown source for a complete post or Mission brief. A person can answer from Vapor for Mac or a paired iPhone.",
       "maxAgeDays": 120,

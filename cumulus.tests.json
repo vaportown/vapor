@@ -2091,6 +2091,27 @@
       "after": "For Intel Macs",
       "expect": ["install.platforms", "install.glibc"]
     },
+    "files.wrong-session": {
+      "path": "crates/vapor/src/client/session_access.rs",
+      "before": "link.address == address",
+      "after": "link.address != address",
+      "expect": ["files.session"],
+      "expectBroken": ["files.session"]
+    },
+    "files.automatic-post": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Adding the file does not post it to Forum.",
+      "after": "Adding the file posts it to Forum.",
+      "expect": ["files.session"]
+    },
+    "files.nearby": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "## Events and triggers",
+      "after": "## Events on this host",
+      "expect": []
+    },
     "forum.fetch": {
       "path": "crates/vapor/src/command.rs",
       "before": "state.forum_project(),",

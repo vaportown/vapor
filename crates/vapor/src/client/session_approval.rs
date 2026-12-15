@@ -19,6 +19,7 @@ const HOOK_OFFER_WAIT: Duration = Duration::from_millis(100);
 
 struct Subscription {
     sequence: u64,
+    enrollment: bool,
     session: String,
     instance: String,
     limits: Limits,
@@ -77,6 +78,7 @@ impl VaporClient {
             host: None,
             launch_events: None,
             managed: false,
+            enrollment: false,
             offered_on,
             subject: None,
             observed: None,
@@ -129,6 +131,16 @@ async fn watch(
                 }
                 Offer::Bound | Offer::Native => {}
             }
+        }
+        if sub.enrollment
+            && let Some(host) = &sub.host
+            && client
+                .reports
+                .recover_roles(&endpoint, &sub.session, host, &sub.instance)
+                .await
+        {
+            // Refresh the capabilities and approval revision for this new pair.
+            continue;
         }
         let Some(sequence) = sub.sequence.checked_add(1) else {
             gate.set_enabled(false);
@@ -219,6 +231,10 @@ async fn synchronize(
     let (response, role) = if let Some(token) = token {
         let first = send(endpoint, &body, &token).await?;
         if first.status == 401 {
+            if sub.enrollment {
+                client.reports.refused_wrapper(&sub.session, &token).await;
+                return None;
+            }
             (send(endpoint, &body, &fallback()?).await?, Role::Managed)
         } else {
             (first, Role::Wrapper)
@@ -348,6 +364,10 @@ impl Subscription {
                     .iter()
                     .any(|t| t.name == "approval.launch.observed" && t.emitted),
         );
+        self.enrollment = meta
+            .features
+            .iter()
+            .any(|entry| entry.name == vapor_proto::session_approval::ENROLL_FEATURE);
         self.host.get_or_insert(meta.host);
         if approval
             .levels
@@ -475,6 +495,7 @@ mod tests {
             host: Some(subject.host_id.clone()),
             launch_events: None,
             managed: false,
+            enrollment: false,
             offered_on: Arc::default(),
             subject: Some(subject.clone()),
             observed: Some((5, false)),
@@ -525,6 +546,7 @@ mod tests {
             host: None,
             launch_events: None,
             managed: false,
+            enrollment: false,
             offered_on: Arc::default(),
             subject: None,
             observed: None,

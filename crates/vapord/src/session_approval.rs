@@ -27,6 +27,7 @@ use vapor_proto::{
 };
 
 mod checkpoint;
+mod enrollment;
 mod input;
 
 const WATCH: Duration = Duration::from_secs(10);
@@ -106,6 +107,7 @@ struct Presence {
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .merge(input::routes())
+        .route("/events/reports/enroll", post(enrollment::enroll))
         .route("/session-approval/read", post(read))
         .route("/session-approval/set", post(set))
         .route("/session-approval/sync", post(sync))

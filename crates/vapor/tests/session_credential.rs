@@ -137,6 +137,39 @@ async fn empty_session_credential_env_blocks_local_token_fallback_and_person_com
     );
 }
 
+// spec[verify files.agents.scoped-access]
+#[tokio::test]
+async fn link_alone_cannot_grant_access_or_become_the_person() {
+    let home = tempfile::tempdir().unwrap();
+    let marker = "VAPOR_SESSION_LINK_CREDENTIAL";
+    for (args, message) in [
+        (&["files", "ls"][..], "original session"),
+        (
+            &["history", "import", "--after", "1"][..],
+            "person's local client",
+        ),
+        (
+            &["connections", "show", "forge"][..],
+            "VAPOR_SESSION_LINK_CREDENTIAL is set",
+        ),
+    ] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            vapor_cmd(home.path())
+                .env(marker, "invalid-private-marker")
+                .args(args)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!error.contains("invalid-private-marker"));
+        assert!(error.contains(message), "unexpected refusal for {args:?}");
+    }
+}
+
 #[tokio::test]
 async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_notification_writes()
  {
@@ -184,6 +217,7 @@ async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_
     for (env_name, env_value) in [
         ("VAPOR_SESSION_CREDENTIAL", ""),
         ("VAPOR_SESSION_CREDENTIAL", "   "),
+        ("VAPOR_SESSION_LINK_CREDENTIAL", "unavailable"),
         ("VAPOR_SESSION_TOKEN", ""),
     ] {
         for args in [
