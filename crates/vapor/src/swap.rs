@@ -634,6 +634,9 @@ pub type ClaimResetCallback =
 /// own conversation id, at the first launch and after every account switch.
 pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync>;
 
+type ActiveSpawnCallback =
+    Arc<dyn Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync>;
+
 /// A Claude conversation the first launch resumes instead of typing a prompt, last written
 /// under `account`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2581,7 +2584,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     judge: Option<JudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     inbox: Option<InboxLink>,
-    on_spawn: Option<SpawnCallback>,
+    on_spawn: Option<ActiveSpawnCallback>,
     session_token: Option<SessionTokenSource>,
     approval_control: SessionApproval,
     checkpoint_reminder: Option<crate::checkpoint_reminder::Reminder>,
@@ -2832,9 +2835,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ///
     /// After a switch it runs once [`PoolEvent::HandoffCommitted`] has been handed to the
     /// event callback. A caller that forwards both to the daemon must keep that order.
-    pub fn with_spawn_callback<F>(mut self, f: F) -> Self
+    pub fn with_spawn_callback<F>(self, f: F) -> Self
     where
         F: Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync + 'static,
+    {
+        self.with_active_spawn_callback(move |pid, session, account, _, native| {
+            f(pid, session, account, native)
+        })
+    }
+
+    /// Like [`Self::with_spawn_callback`], including the provider of the
+    /// active client. A replacement can use a different provider.
+    pub fn with_active_spawn_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync + 'static,
     {
         self.on_spawn = Some(Arc::new(f));
         self
@@ -2985,6 +2999,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 std::process::id(),
                 &self.config.session_id,
                 &active.account.id,
+                active.account.provider,
                 active.native_id.as_deref(),
             );
         }
@@ -3719,6 +3734,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     std::process::id(),
                     &self.config.session_id,
                     &active.account.id,
+                    active.account.provider,
                     active.native_id.as_deref(),
                 );
             }
@@ -4739,6 +4755,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             std::process::id(),
                             &self.config.session_id,
                             &active.account.id,
+                            active.account.provider,
                             active.native_id.as_deref(),
                         );
                     }
@@ -5019,7 +5036,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.health.enabled(),
         )
         .inspect_err(|_| {
-            if initial {
+            // A resumed conversation is already claimed under the wrapper
+            // PID. No child exited. Let host liveness mark the claim lost so
+            // a retry can recover the conversation after this wrapper exits.
+            if initial && self.config.resume.is_none() {
                 self.emit_event(PoolEvent::SessionEnded {
                     session_id: self.config.session_id.clone(),
                     account_id: lease.account_id.clone(),
@@ -11382,6 +11402,52 @@ mod tests {
              PoolEvent::SessionEnded { session_id: ended, exit_code: 1, .. }]
                  if session_id == ended && *ended == lease.session_id
         ));
+    }
+
+    #[test]
+    fn a_resume_without_a_child_leaves_the_claim_for_liveness_recovery() {
+        let store = LocalPoolStore::in_memory();
+        let folder = tempfile::tempdir().unwrap();
+        let profile = folder.path().join("profile");
+        let cwd = folder.path().to_str().unwrap();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let source = vapor_providers::claude::conversation_path(&profile, cwd, id);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+        let account = claude_account("claude:work", &profile, AccountReadiness::Ready);
+        store.upsert_account(account.clone()).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: account.id.clone(),
+        });
+        let lease = vapor_proto::Lease {
+            token: vapor_proto::LeaseToken(1),
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            account_id: account.id,
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            acquired_at_secs: 1,
+            expires_at_secs: 120,
+        };
+        let (send, events) = mpsc::channel();
+        let runner = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(|_, mut spec| {
+                spec.program = Path::new(&spec.cwd)
+                    .join("missing-client")
+                    .to_string_lossy()
+                    .into_owned();
+                spec
+            })
+            .with_event_callback(move |event| send.send(event).unwrap());
+        assert!(runner.spawn_for_lease(&lease, true).is_err());
+        assert!(source.exists());
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            matches!(events.as_slice(), [PoolEvent::SessionStarted { .. }]),
+            "{events:?}"
+        );
     }
 
     #[test]

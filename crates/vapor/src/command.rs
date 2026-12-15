@@ -2887,6 +2887,7 @@ async fn run_provider(
         let register = move |pid,
                              session_id: &vapor_proto::SessionId,
                              account_id: &AccountId,
+                             provider: ProviderKind,
                              native: Option<&str>| {
             let message = if let Some(tid) = &register_id {
                 ToDaemon::Attach(
@@ -2927,13 +2928,14 @@ async fn run_provider(
                 if let vapor_proto::PoolEvent::SessionStarted {
                     session_id,
                     account_id,
+                    provider,
                     ..
                 } = &event
                     && !native_resume
                 {
                     // File the start under the same record as later events.
                     // A native resume already claimed its record before leasing.
-                    first(std::process::id(), session_id, account_id, None);
+                    first(std::process::id(), session_id, account_id, *provider, None);
                 }
                 let wait = match event {
                     vapor_proto::PoolEvent::SessionStarted { .. } if local_host => {
@@ -2978,14 +2980,16 @@ async fn run_provider(
                 )
                 .with_inbox_recipient(inbox_recipient);
         }
-        runner = runner.with_spawn_callback(move |pid, session_id, account_id, native| {
-            // The first registration names the wrapper. A successful Claude
-            // launch also supplies a conversation ID. Always register again
-            // after a handoff, which clears the host's PID.
-            if spawned.swap(true, Ordering::Relaxed) || native.is_some() {
-                register(pid, session_id, account_id, native);
-            }
-        });
+        runner = runner.with_active_spawn_callback(
+            move |pid, session_id, account_id, provider, native| {
+                // The first registration names the wrapper. A successful Claude
+                // launch also supplies a conversation ID. Always register again
+                // after a handoff, which clears the host's PID.
+                if spawned.swap(true, Ordering::Relaxed) || native.is_some() {
+                    register(pid, session_id, account_id, provider, native);
+                }
+            },
+        );
         runner.run_interactive()
     })
     .await
