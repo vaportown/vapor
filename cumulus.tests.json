@@ -6406,6 +6406,63 @@
       "expect": ["event.content"],
       "expectBroken": []
     },
+    "event.emit-keys": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "&[\"emit\", \"data\"]",
+      "after": "&[\"emit\"]",
+      "expect": ["event.content"],
+      "expectBroken": ["event.content"]
+    },
+    "event.emit-field": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "if let Some(name) = field(map, \"emit\") {",
+      "after": "if let Some(name) = field(map, \"send\") {",
+      "expect": ["event.content"],
+      "expectBroken": ["event.content"]
+    },
+    "event.type": {
+      "path": "crates/vapord/src/triggers_v2.rs",
+      "before": "event_type: EventType::parse(event_type)?,",
+      "after": "event_type: EventType::parse(\"user.placeholder\")?,",
+      "expect": ["event.content"],
+      "expectBroken": ["event.content"]
+    },
+    "event.envelope": {
+      "path": "crates/vapord/src/triggers_v2.rs",
+      "before": "trust: firing.trust,\n        data,",
+      "after": "trust: firing.trust,\n        data: json!({}),",
+      "expect": ["event.content"]
+    },
+    "event.run-data": {
+      "path": "crates/vapord/src/trigger_runs.rs",
+      "before": "data.clone().unwrap_or_else(|| json!({})),",
+      "after": "json!({}),",
+      "expect": ["event.content"]
+    },
+    "event.depth-control": {
+      "path": "crates/vapord/src/triggers_v2.rs",
+      "before": "depth: fired_depth",
+      "after": "depth: 0",
+      "expect": []
+    },
+    "event.emit-prefix": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "format!(\"user.{}\",",
+      "after": "format!(\"custom.{}\",",
+      "expect": ["event.content"]
+    },
+    "event.emit-data": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "Some(Value::Object(data.clone()))",
+      "after": "Some(json!({}))",
+      "expect": ["event.content"]
+    },
+    "event.notify-control": {
+      "path": "crates/vapor-triggers/src/definition.rs",
+      "before": "map[\"notify\"]",
+      "after": "map[\"notice\"]",
+      "expect": []
+    },
     "event.check": {
       "path": "crates/vapor-events/src/map.rs",
       "before": "!written.contains(text.as_str()),",
@@ -6419,6 +6476,27 @@
       "after": "fn warning(from: u64, to: u64) -> String {",
       "expect": [],
       "expectBroken": []
+    },
+    "docs.event-scope": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "[Built-in events]",
+      "after": "[All events]",
+      "expect": ["event.content"]
+    },
+    "docs.event-data": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Log readers can see",
+      "after": "Log readers cannot see",
+      "expect": ["event.content"]
+    },
+    "docs.event-readme-control": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "`vapor trigger add`",
+      "after": "`vapor trigger add NAME`",
+      "expect": []
     },
     "docs.event-prompt": {
       "kind": "document",
