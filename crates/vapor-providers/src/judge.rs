@@ -717,7 +717,8 @@ fn select_standby(
 
 /// Tries local on-device ML (when enabled and available), then each configured judge in
 /// order. Eligible judges share one timeout plus up to 15 seconds for fallback.
-/// Each gets at most its configured timeout, split across its ready harnesses.
+/// Each gets at most its configured timeout. A quick failure leaves time for
+/// another ready harness. Slow attempts can use the share before every harness runs.
 /// The session's own harness comes last for each judge.
 ///
 /// # Errors
@@ -1069,6 +1070,9 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
         let left = window.saturating_sub(started.saturating_duration_since(start));
         let share = config.timeout.min(left / eligible.max(1));
         eligible = eligible.saturating_sub(1);
+        // Splitting 15 seconds four ways can time out every six-second reply.
+        // Leave room for a second attempt, or three in a full 30-second share.
+        let minimum = (share / 2).min(Duration::from_secs(10));
         let count = candidates.len();
         for (index, account) in candidates.into_iter().enumerate() {
             review.check()?;
@@ -1076,7 +1080,7 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let remaining =
                 share.saturating_sub(attempt_started.saturating_duration_since(started));
             let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
-            let budget = remaining / remaining_candidates;
+            let budget = (remaining / remaining_candidates).max(minimum.min(remaining));
             if budget.is_zero() {
                 timed_out = true;
                 failures.push(format!("{name}: review budget expired"));
@@ -4429,6 +4433,65 @@ mod tests {
         );
         assert!(matches!(result, Ok((Verdict::Escalate { .. }, _))));
         assert_eq!(attempts, [(first.id, 11_250), (second.id, 22_250)]);
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn a_large_pool_leaves_time_to_answer_and_try_a_backup() {
+        let mut config = JudgeConfig::default();
+        for choice in &mut config.judges {
+            choice.provider = ProviderKind::Claude;
+        }
+        let ready = ["a", "b", "c", "d"].map(|id| account(id, ProviderKind::Claude));
+        let answer = Duration::from_secs(6);
+        // Choices, offline harnesses, silent attempts, elapsed ms, and who answered.
+        for (choices, offline, silent, elapsed, answered) in [
+            (3, 0, 0, 6_000, Some((0usize, 0usize))),
+            (3, 3, 0, 6_300, Some((0, 3))),
+            (3, 0, 1, 13_500, Some((0, 1))),
+            (3, 0, 2, 21_000, Some((1, 0))),
+            (3, 0, 6, 45_000, None),
+            (1, 0, 2, 26_000, Some((0, 2))),
+        ] {
+            let mut config = config.clone();
+            config.judges.truncate(choices);
+            let start = Instant::now();
+            let now = std::cell::Cell::new(start);
+            let mut attempts = 0;
+            let result = try_judges(
+                &config,
+                Review::ALWAYS,
+                vec![],
+                |_| ready.iter().map(|a| (a, false)),
+                |_, _, budget| {
+                    attempts += 1;
+                    if attempts <= offline {
+                        now.set(now.get() + Duration::from_millis(100));
+                        return Err("offline".into());
+                    }
+                    if attempts <= silent || budget <= answer {
+                        now.set(now.get() + budget);
+                        return Err("timeout".into());
+                    }
+                    now.set(now.get() + answer);
+                    Ok(Verdict::Escalate {
+                        rationale: "ask".into(),
+                    })
+                },
+                || now.get(),
+            );
+            assert_eq!(now.get() - start, Duration::from_millis(elapsed));
+            assert_eq!(attempts, offline + silent + usize::from(answered.is_some()));
+            if let Some((choice, harness)) = answered {
+                let (Verdict::Escalate { .. }, judge) = result.unwrap() else {
+                    panic!("lost the reviewer's decision");
+                };
+                assert_eq!(judge.account_id, ready[harness].id);
+                assert_eq!(judge.model, config.judges[choice].model);
+            } else {
+                assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
+            }
+        }
     }
 
     // spec[verify approval-request.judge.unavailable]
