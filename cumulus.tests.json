@@ -850,42 +850,49 @@
     "development.vlint-map": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint map",
+      "before": "v0.10.0/vaportown-vlint-0.10.0.tgz vlint map",
       "after": "v0.9.2/vaportown-vlint-0.9.2.tgz vlint map",
       "expect": ["development.checks", "terminal.replay"]
     },
     "development.vlint-walk": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint walk",
+      "before": "v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk",
       "after": "v0.9.2/vaportown-vlint-0.9.2.tgz vlint walk",
       "expect": ["development.checks", "terminal.replay"]
     },
     "development.tui-map": {
       "kind": "document",
       "path": "crates/vapor-tui/AGENTS.md",
-      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint map",
+      "before": "v0.10.0/vaportown-vlint-0.10.0.tgz vlint map",
       "after": "v0.9.0/vaportown-vlint-0.9.0.tgz vlint map",
       "expect": ["development.checks", "terminal.replay"]
     },
     "development.tui-walk": {
       "kind": "document",
       "path": "crates/vapor-tui/AGENTS.md",
-      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz vlint walk",
+      "before": "v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk",
       "after": "v0.9.0/vaportown-vlint-0.9.0.tgz vlint walk",
       "expect": ["development.checks", "terminal.replay"]
+    },
+    "development.tui-group": {
+      "kind": "document",
+      "path": "crates/vapor-tui/AGENTS.md",
+      "before": "run every journey that names `vapor-tui`",
+      "after": "run every journey that names `vapord`",
+      "expect": ["development.checks"]
     },
     "development.tui-neighbor": {
       "kind": "document",
       "path": "crates/vapor-tui/AGENTS.md",
-      "before": "Or run the full terminal journey group",
-      "after": "Or replay the terminal journey group",
+      "before": "Run targeted Rust tests during iteration",
+      "after": "Run individual Rust tests during iteration",
       "expect": []
     },
     "development.just-package": {
       "kind": "document",
       "path": "justfile",
-      "before": "v0.9.4/vaportown-vlint-0.9.4.tgz",
+      "before": "v0.10.0/vaportown-vlint-0.10.0.tgz",
       "after": "v0.9.0/vaportown-vlint-0.9.0.tgz",
       "expect": ["development.checks"]
     },
@@ -898,15 +905,22 @@
     },
     "development.just-goals": {
       "path": "justfile",
-      "before": "bunx --package \"{{vlint_pkg}}\" vlint walk {{goals}}",
-      "after": "vlint walk {{goals}}",
+      "before": "bunx --package \"{{vlint_pkg}}\" vlint walk \"${goals[@]}\"",
+      "after": "vlint walk \"${goals[@]}\"",
       "expect": ["development.checks"],
       "expectBroken": ["development.checks"]
     },
     "development.just-default": {
       "path": "justfile",
-      "before": "bunx --package \"{{vlint_pkg}}\" vlint walk \\",
-      "after": "vlint walk \\",
+      "before": "run.includes(\"vapor-tui\")",
+      "after": "run.includes(\"vapord\")",
+      "expect": ["development.checks"],
+      "expectBroken": []
+    },
+    "development.just-positional": {
+      "path": "justfile",
+      "before": "[positional-arguments]",
+      "after": "# No positional arguments",
       "expect": ["development.checks"],
       "expectBroken": ["development.checks"]
     },

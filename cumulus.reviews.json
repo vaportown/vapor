@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Cumulus 0.18.0 on the ceb54464 branch found field.evidence at docs/field-memory.md line 118 and the accepted one-trail rule at behaviour/trail.md line 9, in agreement with the pinned index. In a disposable checkout a local check accepted the index paired with 96dcc8ce. Both trusted checks rejected it and accepted bafa013e. The two agent guides and justfile pin vlint 0.9.4. Its find-session walk matched the wide priority order, compact detail, empty search, and recovery instructions.",
-    "fingerprint": "0e8f9c8e1e0a903082bf40627ed7d5b362f92a678a1a1c3b8ed0bb25668f91e5"
+    "evidence": "On 95cc12e7, Cumulus 0.18.0 found field.evidence at docs/field-memory.md line 118 and the one-trail rule at behaviour/trail.md line 9. Both trusted checks accepted bafa013e. A local checksum accepted the same index paired with 96dcc8ce in a disposable copy. Both trusted checks rejected that pairing. The two guides and justfile pin vlint 0.10.0. With just 1.29 and 1.59, the default replay matched all 19 terminal goals and 163 images. Selecting three goals ran those three. One invalid name containing a space exited 2.",
+    "fingerprint": "e0a03532cf8a4511b630fa37bdb115732cdc71791488540b3418124e0376db0f"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -578,8 +578,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On the branch based on ceb54464, the pinned vlint 0.9.4 walk passed 82 session and 25 render tests. At 110 columns Needs you and Search receipts came before Working and Review sidebar. At 54 columns the detail showed the headline and prompt, the empty search offered Escape, and both sessions returned. All four captures matched byte for byte across the pinned and direct walks, VLINT_WALK_DIR, and RA_WALK_DIR. A temporary failing assertion left the command red and both test targets ran.",
-    "fingerprint": "391ae9c4763a3f1dc18451cb0dc23bc414604e2efd0e87d4a3c250717dacd500"
+    "evidence": "On c6317f50, the Bun and npm installs of vlint 0.10.0 produced identical find-session captures. At 110 columns Search receipts appeared under Needs you before Working and Review sidebar. At 54 columns the detail showed the prompt, the empty search offered Escape, and both sessions returned. The four search captures also matched VLINT_WALK_DIR and RA_WALK_DIR. All 21 journeys passed with 163 images. One temporary failure in the shared command kept both test targets running, preserved all images, and produced one exit message for 19 goals.",
+    "fingerprint": "2cb867860370e241bc66c99b508a9641e1084c5da8dd25140f429d64217082af"
   },
   "trail.approvals": {
     "assessment": "supported",
