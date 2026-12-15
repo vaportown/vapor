@@ -3466,7 +3466,17 @@ fn side_panel_preserves_edits_and_navigation_when_the_launch_finishes() {
                 state.handle_key(KeyCode::Esc);
                 if other == "reopen" {
                     state.handle_key(KeyCode::Char('n'));
+                    // Replace the pending draft with a new one containing identical text.
+                    state.voice_key(
+                        crossterm::event::KeyEvent::new(
+                            KeyCode::Char('u'),
+                            crossterm::event::KeyModifiers::CONTROL,
+                        ),
+                        Instant::now(),
+                        false,
+                    );
                     state.paste_draft("Check the release");
+                    assert_eq!(state.draft, "Check the release");
                 } else {
                     state.handle_key(KeyCode::Char('2'));
                     assert_ne!(state.workspace, WorkspaceTab::Sessions);
@@ -3530,18 +3540,155 @@ fn side_panel_retains_an_unconfirmed_send_without_repeating_it_on_enter() {
     );
 }
 
+// spec[verify compose.draft.recover]
+// spec[verify ui.action.check-before-repeat]
+#[test]
+fn side_panel_checks_an_unconfirmed_send_across_close_search_and_return() {
+    use crossterm::event::KeyModifiers;
+    for when in ["before close", "during search", "after return"] {
+        let mut state = send_from_side_panel();
+        if when == "before close" {
+            state.dispatch_unconfirmed("Check the release");
+        }
+        state.handle_key(KeyCode::Esc);
+        state.handle_key(KeyCode::Char('/'));
+        state.handle_key(KeyCode::Char('R'));
+        if when == "during search" {
+            state.dispatch_unconfirmed("Check the release");
+        }
+        assert_eq!(state.draft, "R");
+        state.handle_key(KeyCode::Esc);
+        if when == "during search" {
+            let mut row = task("old", "Review comments", "working");
+            row.rex_block = Some("block-1".into());
+            state.update_tasks(vec![row]);
+            state.set_terminal_width(30);
+            let list = checkpoint(&state, 30, "side-closed.svg");
+            assert!(
+                list.contains("n Open draft") && list.contains("o Open in Rex"),
+                "{list}"
+            );
+            click_label(&mut state, &list, "n Open draft");
+        } else {
+            state.handle_key(KeyCode::Char('n'));
+        }
+        if when == "after return" {
+            assert!(session_frame(&state).contains("Sending"));
+            assert_eq!(state.handle_key(KeyCode::Enter), None);
+            state.dispatch_unconfirmed("Check the release");
+        }
+        assert_eq!(state.draft, "Check the release", "{when}");
+        let view = if when == "during search" {
+            checkpoint(&state, 30, "side-return.svg")
+        } else {
+            session_frame(&state)
+        };
+        for label in [
+            "Check the release",
+            "Check Rex",
+            "Ctrl+R retry",
+            "Esc close",
+        ] {
+            assert!(view.contains(label), "{when}: {view}");
+        }
+        assert!(!view.contains("Enter send"));
+        assert_eq!(state.handle_key(KeyCode::Enter), None);
+        state.handle_key(KeyCode::Esc);
+        state.handle_key(KeyCode::Char('n'));
+        assert_eq!(state.handle_key(KeyCode::Enter), None);
+        assert_eq!(
+            state.handle_modified_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            Some(TuiAction::Dispatch("Check the release".into()))
+        );
+        state.start_dispatch();
+        assert_eq!(
+            state.handle_modified_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            None
+        );
+    }
+}
+
+// spec[verify compose.draft.recover]
+#[test]
+fn side_panel_late_success_only_clears_the_submitted_revision_when_closed() {
+    for edit in ["none", "append", "undo"] {
+        let mut state = send_from_side_panel();
+        if edit != "none" {
+            state.handle_key(KeyCode::Char('x'));
+            if edit == "undo" {
+                state.handle_key(KeyCode::Backspace);
+            }
+        }
+        state.handle_key(KeyCode::Esc);
+        state.handle_key(KeyCode::Char('/'));
+        state.handle_key(KeyCode::Char('R'));
+        state.finish_dispatch(
+            "Check the release",
+            Ok(task("new", "Starting", "launching")),
+        );
+        assert_eq!(state.draft, "R");
+        state.handle_key(KeyCode::Esc);
+        state.handle_key(KeyCode::Char('n'));
+        let expected = match edit {
+            "none" => "",
+            "append" => "Check the releasex",
+            _ => "Check the release",
+        };
+        assert_eq!(state.draft, expected, "{edit}");
+        assert!(!session_frame(&state).contains("Sending"));
+    }
+}
+
+// spec[verify compose.draft.recover]
+#[test]
+fn side_panel_keeps_a_rejected_send_until_retry_or_discard() {
+    use crossterm::event::{KeyEvent, KeyModifiers};
+    for closed in [true, false] {
+        let mut state = send_from_side_panel();
+        if closed {
+            state.handle_key(KeyCode::Esc);
+        }
+        state.finish_dispatch("Check the release", Err("Send rejected (HTTP 400)".into()));
+        if !closed {
+            state.handle_key(KeyCode::Esc);
+        }
+        state.handle_key(KeyCode::Char('n'));
+        assert!(session_frame(&state).contains("HTTP 400"));
+        assert_eq!(
+            state.handle_key(KeyCode::Enter),
+            Some(TuiAction::Dispatch("Check the release".into()))
+        );
+        state.start_dispatch();
+        state.dispatch_unconfirmed("Check the release");
+        state.voice_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            Instant::now(),
+            false,
+        );
+        let cleared = session_frame(&state);
+        assert!(
+            !cleared.contains("Check Rex") && !cleared.contains("Ctrl+R retry"),
+            "{cleared}"
+        );
+        state.handle_key(KeyCode::Esc);
+        assert!(session_frame(&state).contains("n New prompt"));
+        state.handle_key(KeyCode::Char('n'));
+        assert!(state.draft.is_empty());
+        assert!(!session_frame(&state).contains("Ctrl+R retry"));
+    }
+}
+
 // spec[verify ui.action.gesture]
 #[test]
 fn side_panel_rejected_launch_keeps_the_draft_and_can_retry() {
     let mut state = send_from_side_panel();
-    state.finish_dispatch(
-        "Check the release",
-        Err("vapord /v1/dispatch returned HTTP 400".into()),
-    );
+    state.enable_manual_missions();
+    state.set_terminal_width(30);
+    state.finish_dispatch("Check the release", Err("Send rejected (HTTP 400)".into()));
     assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
     assert_eq!(state.draft, "Check the release");
     assert_eq!(state.selected_task().unwrap().id, "old");
-    let error = checkpoint(&state, 54, "side-retry.svg");
+    let error = checkpoint(&state, 30, "side-retry.svg");
     assert!(
         error.contains("HTTP 400") && error.contains("Enter send") && error.contains("Esc close"),
         "{error}"

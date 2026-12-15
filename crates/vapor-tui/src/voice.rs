@@ -393,6 +393,10 @@ impl Default for Voice {
 }
 
 impl Voice {
+    pub(crate) fn has_kept_draft(&self) -> bool {
+        self.kept.is_some()
+    }
+
     pub fn recording(&self) -> bool {
         matches!(
             self.phase,
@@ -1105,16 +1109,14 @@ impl TuiState {
         self.voice.dictated_bytes = 0;
     }
 
-    /// Ctrl-U: the person discards the whole draft on purpose, dictated words included, so a
-    /// draft that Escape keeps can always be let go.
+    /// Ctrl-U discards the open draft, including dictated words. Keys typed after
+    /// Enter belong to the next prompt and wait in `kept` until it opens.
     fn voice_clear(&mut self) {
-        self.draft.clear();
-        self.composer.reset(&self.draft);
+        self.discard_prompt();
         let v = &mut self.voice;
         v.undo.clear();
         v.dictated = false;
         v.dictated_bytes = 0;
-        v.kept = None;
         v.notice = Some(CLEARED.to_owned());
     }
 
@@ -1913,6 +1915,7 @@ mod tests {
         );
     }
 
+    // spec[verify ui.action.check-before-repeat]
     #[test]
     fn keys_typed_after_enter_wait_for_the_next_prompt_in_order() {
         let t0 = Instant::now();
@@ -1925,6 +1928,27 @@ mod tests {
         type_text(&mut state, " test", ms(t0, 35));
         let outs = state.voice_event(SpeechEvent::Final("it".into()), ms(t0, 40));
         assert_eq!(sent(&outs), vec!["Deploy it".to_owned()]);
+        state.start_dispatch();
+        tap(&mut state, KeyCode::Esc, ms(t0, 42));
+        state.dispatch_unconfirmed("Deploy it");
+        state.handle_key(KeyCode::Char('n'));
+        assert_eq!(state.draft, "Deploy it");
+        // Discarding this submission must leave the next prompt alone.
+        let mut discarded = state.clone();
+        let clear = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        discarded.voice_key(clear, ms(t0, 43), false);
+        assert!(discarded.draft.is_empty());
+        tap(&mut discarded, KeyCode::Esc, ms(t0, 44));
+        discarded.handle_key(KeyCode::Char('n'));
+        assert_eq!(discarded.draft, "and then test");
+        assert_eq!(discarded.voice.notice.as_deref(), Some(LATE_KEYS));
+
+        let (outs, action) = tap(&mut state, KeyCode::Enter, ms(t0, 44));
+        assert!(sent(&outs).is_empty() && action.is_none());
+        assert_eq!(
+            state.handle_modified_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            Some(TuiAction::Dispatch("Deploy it".into()))
+        );
         accept(&mut state);
         state.voice_tick(ms(t0, 50));
         reopen(&mut state);

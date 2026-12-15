@@ -1581,18 +1581,10 @@ impl VaporClient {
             .await
             .map_err(Unconfirmed)?;
         if !(200..300).contains(&resp.status) {
-            let detail = String::from_utf8_lossy(&resp.body);
-            let detail = detail.trim();
-            let mut reason = format!("vapord /v1/dispatch returned HTTP {}", resp.status);
-            if !detail.is_empty() {
-                reason.push_str(": ");
-                reason.push_str(detail);
-            }
-            return Err(if (400..500).contains(&resp.status) && resp.status != 408 {
-                Rejected(reason)
-            } else {
-                Unconfirmed(reason)
-            });
+            return Err(crate::rex_panel::LaunchFailure::http(
+                resp.status,
+                &resp.body,
+            ));
         }
         let receipt: DispatchResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| Unconfirmed(format!("invalid dispatch JSON from vapord: {e}")))?;
