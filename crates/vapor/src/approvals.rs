@@ -39,7 +39,7 @@ use vapor_store::local_health::{ReviewCause, UnreadableReason};
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
-use crate::session_approval::{Policy, SessionApproval};
+use crate::session_approval::{Policy, ReviewRoute, SessionApproval};
 
 /// Codex's bounded native reviewer launch options.
 pub(crate) const CODEX_AUTO_REVIEW_ARGS: [&str; 6] = [
@@ -431,11 +431,8 @@ pub struct Approver {
     fast_allow: bool,
     /// Oversight strength derived from the session's active model tier.
     oversight: OversightLevel,
-    /// True when the active client runs Vapor's native structured approval hook
-    /// (`PreToolUse` / `PermissionRequest`). Any interactive prompt that still appears on
-    /// screen was already deferred to the person by the hook, so the PTY observer tracks
-    /// `Escalated` -> `Answered`/`Withdrawn` without re-judging or pressing approval keys.
-    hook_owned: bool,
+    /// Only the terminal route may judge a menu or send approval keys.
+    route: ReviewRoute,
 }
 
 impl Approver {
@@ -454,7 +451,7 @@ impl Approver {
             judge_deadline: LEFT_STANDING,
             fast_allow: false,
             oversight: OversightLevel::Fast,
-            hook_owned: false,
+            route: ReviewRoute::Terminal,
         }
     }
 
@@ -494,7 +491,15 @@ impl Approver {
     /// structured approval hook. When enabled, any interactive prompt that reaches the
     /// terminal is left straight to the person without re-judging or sending keys.
     pub const fn set_hook_owned(&mut self, hook_owned: bool) {
-        self.hook_owned = hook_owned;
+        self.route = if hook_owned {
+            ReviewRoute::Native
+        } else {
+            ReviewRoute::Terminal
+        };
+    }
+
+    pub(crate) fn set_review_route(&mut self, route: ReviewRoute) {
+        self.route = route;
     }
 
     /// Leaves a request to the person when no verdict came within `deadline`.
@@ -640,7 +645,9 @@ impl Approver {
     /// reported as waiting on the person until Vapor has left it to them.
     #[must_use]
     pub const fn handles_requests(&self) -> bool {
-        self.session_enabled && !matches!(self.mode, ApprovalMode::Off) && !self.hook_owned
+        self.session_enabled
+            && !matches!(self.mode, ApprovalMode::Off)
+            && matches!(self.route, ReviewRoute::Terminal)
     }
 
     /// Whether Vapor is still dealing with the request on screen itself. While it is, the
@@ -1366,7 +1373,13 @@ impl Approver {
                 record.rationale = Some("Auto-approval is off.".into());
                 Some(ReviewCause::Disabled)
             }
-            _ if self.hook_owned => {
+            _ if self.route == ReviewRoute::Person => {
+                record.rationale = Some(
+                    "Vapor needs a local connection to review this request. Choose an answer in the terminal.".into(),
+                );
+                Some(ReviewCause::FixedRule)
+            }
+            _ if self.route == ReviewRoute::Native => {
                 record.rationale = Some(
                     "The native approval hook left this request to you. Choose an answer in the terminal."
                         .into(),
@@ -1391,7 +1404,7 @@ impl Approver {
             }
             _ => None,
         };
-        let phase = if self.hook_owned || cause.is_some() {
+        let phase = if self.route != ReviewRoute::Terminal || cause.is_some() {
             record.state = ApprovalState::Escalated;
             record.decided_at_secs = Some(now_secs);
             Phase::Escalated
@@ -1436,7 +1449,7 @@ impl Approver {
     }
 
     fn fast_policy(&self) -> Option<OversightLevel> {
-        (self.mode == ApprovalMode::Auto && self.fast_allow && !self.hook_owned)
+        (self.mode == ApprovalMode::Auto && self.fast_allow && self.route == ReviewRoute::Terminal)
             .then_some(self.oversight)
     }
 
@@ -5107,6 +5120,34 @@ mod tests {
         assert!(fields.contains(&"fast_allow"), "{fields:?}");
         assert!(fields.contains(&"local_ml"), "{fields:?}");
         assert!(fields.contains(&"elevated_judges"), "{fields:?}");
+    }
+
+    // spec[verify naming.compat.features]
+    #[test]
+    fn missing_hook_capability_connection_keeps_the_decision_with_the_person() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.approver = rig.approver.with_fast_allow(true);
+        rig.approver.set_review_route(ReviewRoute::Person);
+        assert!(!rig.approver.handles_requests());
+        let req = request("cargo test", 0);
+        let step = rig.at(0, Some(&req), None);
+        assert!(step.judge.is_none() && step.keys.is_none());
+        let record = step.records.last().unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        assert!(
+            record
+                .rationale
+                .as_deref()
+                .unwrap()
+                .contains("local connection")
+        );
+        assert_eq!(
+            rig.approver.review_cause(&record.approval_id),
+            Some(ReviewCause::FixedRule)
+        );
+        assert!(rig.approver.waiting_on_person().is_some());
+        let retry = rig.at(900, Some(&req), None);
+        assert!(retry.judge.is_none() && retry.keys.is_none());
     }
 
     // spec[verify health.sample.evidence]

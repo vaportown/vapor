@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::{DaemonEndpoint, VaporClient, http_request_async_with_auth, report};
-use crate::session_approval::SessionApproval;
+use crate::session_approval::{ReviewRoute, SessionApproval};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -47,14 +47,14 @@ impl VaporClient {
             .clone()
             .filter(|e| e.is_local() && !e.is_tls())
         else {
-            return (SessionApproval::new(true), None);
+            return (SessionApproval::unavailable(true), None);
         };
         let mut random = [0u8; 16];
         if vapor_os::secrets::fill_random(&mut random).is_err() {
-            return (SessionApproval::new(false), None);
+            return (SessionApproval::unavailable(false), None);
         }
         let instance: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let mut gate = SessionApproval::watched(&instance);
+        let mut gate = SessionApproval::watched(&instance, self.reports.wrapper_clock());
         let (audit, observations) = crate::launch_choice::Audit::new();
         let offer = audit.offer.clone();
         let offered_on = Arc::new(AtomicU64::new(0));
@@ -83,18 +83,14 @@ impl VaporClient {
             applied_revision: None,
         };
         // Subscribe before spawning so a fast reply cannot be missed.
-        let offer = gate
-            .hook
-            .as_ref()
-            .filter(|_| wants_hook)
-            .map(|h| h.subscribe());
+        let offer = wants_hook.then(|| gate.hook_offers());
         let task = tokio::spawn(watch(self.clone(), endpoint, gate.clone(), sub, wake));
         wait_for_hook_offer(offer).await;
         (gate, Some(task))
     }
 }
 
-async fn wait_for_hook_offer(offer: Option<tokio::sync::watch::Receiver<bool>>) {
+async fn wait_for_hook_offer(offer: Option<tokio::sync::watch::Receiver<(u64, ReviewRoute)>>) {
     if let Some(mut offer) = offer {
         let _ = tokio::time::timeout(HOOK_OFFER_WAIT, offer.changed()).await;
     }
@@ -116,6 +112,9 @@ async fn watch(
                 .ok()
                 .filter(|r| r.status == 200 && r.body.len() <= 256 * 1024)
                 .and_then(|r| serde_json::from_slice::<vapor_events::Meta>(&r.body).ok());
+            if generation != client.reports.wrapper_generation() {
+                continue;
+            }
             match sub.apply_offer(&gate, meta) {
                 Offer::Legacy => {
                     // A positively identified older host cannot offer a live switch.
@@ -315,9 +314,10 @@ impl Subscription {
 
     fn apply_offer(&mut self, gate: &SessionApproval, meta: Option<vapor_events::Meta>) -> Offer {
         let offer = self.offer(meta);
-        if let Some(hook) = &gate.hook {
-            hook.send_replace(offer == Offer::Native);
-        }
+        gate.offer_hook(
+            self.offered_on.load(Ordering::Acquire),
+            offer == Offer::Native,
+        );
         offer
     }
 
@@ -367,6 +367,11 @@ impl Subscription {
         self.managed = role == Some(Role::Managed);
         if role != Some(Role::Wrapper) {
             self.launch_events = None;
+            // Before the first report, the local host can advertise hooks but
+            // have no session to synchronize yet. Keep that launch offer.
+            if self.observed.is_some() || self.managed {
+                gate.offer_hook(self.offered_on.load(Ordering::Acquire), false);
+            }
         }
         if let Some(audit) = &gate.audit {
             audit.confirm((self.launch_events == Some(true)).then_some(self.sequence));
@@ -528,10 +533,104 @@ mod tests {
     }
 
     // spec[verify naming.compat.features]
+    #[tokio::test(start_paused = true)]
+    async fn hook_capability_requires_a_local_subscription_in_the_cli() {
+        for url in ["https://127.0.0.1:7845", "https://remote.invalid"] {
+            let mut client = VaporClient::new(url, None).unwrap();
+            for connected in [true, false] {
+                if !connected {
+                    client.endpoint = None;
+                }
+                let (gate, task) = client
+                    .watch_session_approval(
+                        "wrapper".into(),
+                        None,
+                        subscription().limits,
+                        Arc::default(),
+                        true,
+                    )
+                    .await;
+                assert!(task.is_none());
+                assert!(gate.current().enabled, "keep unrelated launch choices");
+                assert_eq!(gate.hook_route(), ReviewRoute::Person);
+            }
+        }
+    }
+
+    fn native_offer() -> Option<vapor_events::Meta> {
+        let mut meta = metadata("local", true).unwrap();
+        meta.features[0].levels.push("native-hook-v1".into());
+        Some(meta)
+    }
+
+    // spec[verify naming.compat.features]
+    #[test]
+    fn hook_capability_expires_before_the_next_wrapper_offer() {
+        let generation = Arc::new(AtomicU64::new(1));
+        let gate = SessionApproval::watched("wrapper", generation.clone());
+        let mut sub = subscription();
+        assert!(sub.needs_offer(&gate, 1));
+        assert_eq!(sub.apply_offer(&gate, native_offer()), Offer::Native);
+        sub.confirm_audit(&gate, None);
+        assert_eq!(
+            gate.hook_route(),
+            ReviewRoute::Native,
+            "the first report can follow launch"
+        );
+        assert!(sub.needs_offer(&gate, 1));
+        assert_eq!(sub.apply_offer(&gate, native_offer()), Offer::Native);
+        sub.confirm_audit(&gate, Some(Role::Wrapper));
+        sub.observed = Some((1, true));
+        assert_eq!(gate.hook_route(), ReviewRoute::Native);
+        generation.store(2, Ordering::Release);
+        assert_eq!(
+            gate.hook_route(),
+            ReviewRoute::Terminal,
+            "an old poll is still pending"
+        );
+        assert_eq!(sub.apply_offer(&gate, native_offer()), Offer::Native);
+        assert_eq!(
+            gate.hook_route(),
+            ReviewRoute::Terminal,
+            "a late offer belongs to generation one"
+        );
+        assert!(sub.needs_offer(&gate, 2));
+        assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
+    }
+
+    // spec[verify naming.compat.features]
+    #[test]
+    fn hook_capability_expires_on_lost_enrollment_and_recovers_with_a_new_offer() {
+        for role in [Some(Role::Managed), None] {
+            let generation = Arc::new(AtomicU64::new(1));
+            let gate = SessionApproval::watched("wrapper", generation.clone());
+            let mut sub = subscription();
+            assert!(sub.needs_offer(&gate, 1));
+            assert_eq!(sub.apply_offer(&gate, native_offer()), Offer::Native);
+            sub.confirm_audit(&gate, Some(Role::Wrapper));
+            sub.observed = Some((1, true));
+            assert_eq!(gate.hook_route(), ReviewRoute::Native);
+            sub.confirm_audit(&gate, role);
+            assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
+            assert_eq!(sub.needs_offer(&gate, 1), role.is_none());
+            generation.store(2, Ordering::Release);
+            assert!(sub.needs_offer(&gate, 2));
+            assert_eq!(
+                sub.apply_offer(&gate, metadata("local", true)),
+                Offer::Bound
+            );
+            assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
+            generation.store(3, Ordering::Release);
+            assert!(sub.needs_offer(&gate, 3));
+            assert_eq!(sub.apply_offer(&gate, native_offer()), Offer::Native);
+            assert_eq!(gate.hook_route(), ReviewRoute::Native);
+        }
+    }
+
     // spec[verify naming.compat.features]
     #[tokio::test(start_paused = true)]
     async fn hook_capability_is_local_to_the_approval_feature_and_independent_of_the_switch() {
-        let gate = SessionApproval::watched("wrapper");
+        let gate = SessionApproval::watched("wrapper", Arc::default());
         let mut sub = subscription();
         let offer = |host: &str, levels: &[&str]| {
             let mut meta = metadata(host, false).unwrap();
@@ -542,7 +641,7 @@ mod tests {
             });
             Some(meta)
         };
-        let first = gate.hook.as_ref().unwrap().subscribe();
+        let first = gate.hook_offers();
         let start = tokio::time::Instant::now();
         assert_eq!(
             sub.apply_offer(&gate, offer("local", &["launch-choice-v1"])),
@@ -550,18 +649,18 @@ mod tests {
         );
         wait_for_hook_offer(Some(first)).await;
         assert!(start.elapsed().is_zero());
-        assert!(!gate.permits_native_hook());
+        assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
         let native = ["other", "native-hook-v1"];
         assert_eq!(
             sub.apply_offer(&gate, offer("local", &native)),
             Offer::Native
         );
-        assert!(gate.permits_native_hook());
+        assert_eq!(gate.hook_route(), ReviewRoute::Native);
         assert_eq!(sub.launch_events, Some(false));
         assert!(!gate.current().enabled);
         for bad in [None, offer("elsewhere", &native), offer("", &native)] {
             assert_eq!(sub.apply_offer(&gate, bad), Offer::Retry);
-            assert!(!gate.permits_native_hook());
+            assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
         }
         assert_eq!(
             sub.apply_offer(&gate, offer("local", &native)),
@@ -571,23 +670,24 @@ mod tests {
             sub.apply_offer(&gate, offer("local", &["native-hook-v2"])),
             Offer::Bound
         );
-        assert!(!gate.permits_native_hook());
+        assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
         assert!(!gate.current().enabled);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_missing_hook_capability_reply_cannot_block_startup_or_enable_answers() {
-        let gate = SessionApproval::watched("wrapper");
+        let gate = SessionApproval::watched("wrapper", Arc::default());
         let start = tokio::time::Instant::now();
         wait_for_hook_offer(None).await;
         assert!(start.elapsed().is_zero());
-        wait_for_hook_offer(Some(gate.hook.as_ref().unwrap().subscribe())).await;
+        wait_for_hook_offer(Some(gate.hook_offers())).await;
         assert!(start.elapsed() >= HOOK_OFFER_WAIT);
         assert!(start.elapsed() <= Duration::from_millis(101));
-        assert!(!gate.permits_native_hook());
+        assert_eq!(gate.hook_route(), ReviewRoute::Terminal);
         assert!(!gate.current().enabled);
     }
 
+    // spec[verify naming.compat.features]
     #[test]
     fn the_event_registry_alone_cannot_enable_launch_receipts_on_reconnect() {
         let (audit, _rx) = crate::launch_choice::Audit::new();

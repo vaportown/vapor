@@ -3,8 +3,22 @@
   "cases": {
     "health.hook-offer": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "&& self.approval_control.permits_native_hook()",
-      "after": "&& self.config.native_auto_review",
+      "before": "self.approval_control.hook_route()",
+      "after": "ReviewRoute::Native",
+      "expect": ["health.approval-route"],
+      "expectBroken": ["health.approval-route"]
+    },
+    "health.hook-generation": {
+      "path": "crates/vapor/src/session_approval.rs",
+      "before": "if generation == self.generation.load(Ordering::Acquire) {",
+      "after": "if true {",
+      "expect": ["health.approval-route"],
+      "expectBroken": ["health.approval-route"]
+    },
+    "health.hook-unavailable": {
+      "path": "crates/vapor/src/client/session_approval.rs",
+      "before": "return (SessionApproval::unavailable(true), None);",
+      "after": "return (SessionApproval::new(true), None);",
       "expect": ["health.approval-route"],
       "expectBroken": ["health.approval-route"]
     },
@@ -10357,8 +10371,8 @@
     },
     "mission.private-escalation": {
       "path": "crates/vapor/src/approvals.rs",
-      "before": "let phase = if self.hook_owned || cause.is_some() {",
-      "after": "let phase = if self.hook_owned || cause.is_none() {",
+      "before": "let phase = if self.route != ReviewRoute::Terminal || cause.is_some() {",
+      "after": "let phase = if self.route != ReviewRoute::Terminal || cause.is_none() {",
       "expect": ["mission.private"],
       "expectBroken": ["mission.private"]
     },
