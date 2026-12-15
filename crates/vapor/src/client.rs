@@ -64,6 +64,7 @@ pub(crate) fn require_person_context(purpose: &str) -> Result<(), String> {
     if [
         SESSION_TOKEN_ENV,
         SESSION_CREDENTIAL_ENV,
+        session_access::LINK_ENV,
         "VAPOR_SESSION_ID",
         "VAPOR_TASK_ID",
         "VAPOR_ACCOUNT_ID",
@@ -86,7 +87,18 @@ pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 
 mod report;
+pub(crate) mod session_access;
 mod session_approval;
+
+// Share the Tokio task implementation across the wrapper's background jobs.
+// Box once per task, outside the event and approval loops.
+pub(crate) fn spawn_session_task(
+    runtime: &tokio::runtime::Handle,
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let task: futures_util::future::BoxFuture<'static, ()> = Box::pin(task);
+    runtime.spawn(task)
+}
 
 pub(crate) use report::{
     SESSION_CREDENTIAL_ENV, SESSION_CREDENTIAL_ENVS, SESSION_TOKEN_ENV, has_session_credential_env,
@@ -797,6 +809,10 @@ impl VaporClient {
     /// Returns the configured daemon endpoint, if any.
     pub fn endpoint(&self) -> Option<&DaemonEndpoint> {
         self.endpoint.as_ref()
+    }
+
+    pub(crate) fn session_access_endpoint(&self) -> Option<&DaemonEndpoint> {
+        self.endpoint().filter(|ep| self.reports.can_enroll(ep))
     }
 
     pub async fn surface_feed(&self) -> Option<crate::surface_session::SurfaceFeed> {
@@ -3168,16 +3184,21 @@ impl PoolTransport for VaporClient {
     }
 }
 
-/// Wrapped sessions may read as themselves. Starting a session requires the person.
-fn local_dispatch_endpoint(person_required: bool) -> Result<(DaemonEndpoint, String), String> {
+pub(crate) fn local_endpoint() -> Result<DaemonEndpoint, String> {
     let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
     let endpoint = DaemonEndpoint::parse(&url)?;
     if !endpoint.is_local() {
         return Err("Run this command on the host that owns the session.".into());
     }
-    let token = local_actor_token(
-        person_required.then_some("Starting a session requires the person's confirmation."),
-    )?;
+    Ok(endpoint)
+}
+
+/// Starting a session requires the person.
+fn local_dispatch_endpoint() -> Result<(DaemonEndpoint, String), String> {
+    let endpoint = local_endpoint()?;
+    let token = local_actor_token(Some(
+        "Starting a session requires the person's confirmation.",
+    ))?;
     Ok((endpoint, token))
 }
 
@@ -3187,7 +3208,10 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
         crate::swap::SESSION_ID_ENV,
         SESSION_TOKEN_ENV,
         SESSION_CREDENTIAL_ENV,
+        session_access::LINK_ENV,
+        crate::swap::SESSION_LINES_ENV,
         "VAPOR_ACCOUNT_ID",
+        "VAPOR_TASK_ID",
     ]
     .iter()
     .any(|key| std::env::var_os(key).is_some());
@@ -3195,9 +3219,7 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
         if let Some(message) = person_required {
             return Err(message.into());
         }
-        session_token_from_env().ok_or_else(|| {
-            "This session started without access to the host. Keep it open and use a new Vapor session for this command.".to_owned()
-        })
+        session_token_from_env().ok_or_else(|| session_access::MISSING.to_owned())
     } else {
         crate::trigger_cli::write_token(
             true,
@@ -3246,7 +3268,7 @@ pub(crate) async fn dispatch_with_route(
     } else {
         crate::health::Submission::begin().await
     };
-    let (endpoint, token) = match local_dispatch_endpoint(true) {
+    let (endpoint, token) = match local_dispatch_endpoint() {
         Ok(local) => local,
         Err(_) if as_json => {
             // No HTTP write was attempted. Do not expose credentials or local paths.
@@ -3317,7 +3339,7 @@ pub(crate) async fn dispatch_with_route(
 
 pub(crate) async fn start_forum_session(id: &str) -> Result<DispatchResponse, String> {
     use std::io::Read;
-    let (endpoint, token) = local_dispatch_endpoint(true)?;
+    let (endpoint, token) = local_dispatch_endpoint()?;
     let mut body = Vec::new();
     const LIMIT: usize = 16 * 1024;
     io::stdin()
@@ -3362,7 +3384,8 @@ pub(crate) async fn read_forum_post(
     id: &str,
     location_only: bool,
 ) -> Result<serde_json::Value, String> {
-    let (endpoint, token) = local_dispatch_endpoint(false)?;
+    let endpoint = local_endpoint()?;
+    let token = session_access::for_delivery(&endpoint).await?;
     let mut path = format!("/v1/forum/posts/{}", encode_path_segment(id));
     let host = std::env::var_os("VAPOR_HOST_ID")
         .map(|id| id.into_string().map_err(|_| "Invalid selected host."))

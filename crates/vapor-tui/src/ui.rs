@@ -453,6 +453,10 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     } else {
         block.title_bottom(format!(" {note} "))
     };
+    // Reserve the extra cell for SIGNED OUT only when a row needs it.
+    let signed_out = ranked
+        .iter()
+        .any(|account| account.readiness == AccountReadiness::SignedOut);
     let mut fields = Vec::with_capacity(8);
     fields.extend([
         (
@@ -460,7 +464,10 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
             Constraint::Length(if named { 14 } else { 2 }),
         ),
         ("Harness", Constraint::Min(10)),
-        ("Readiness", Constraint::Length(10)),
+        (
+            "Readiness",
+            Constraint::Length(if signed_out { 10 } else { 9 }),
+        ),
     ]);
     if meters {
         let size = Constraint::Length(if full { 14 } else { 4 });
@@ -631,7 +638,8 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
         &[
             Constraint::Length(14),
             Constraint::Min(8),
-            Constraint::Length(12),
+            // Leave eight cells for the session, plus provider, TTL, gaps, and borders.
+            Constraint::Length((area.width - 33).min(16)),
             Constraint::Length(6),
         ]
     } else {

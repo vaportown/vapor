@@ -833,8 +833,15 @@ pub(crate) fn routes(
     rule: HostRule,
     auth_token: Option<String>,
 ) -> Router<DaemonState> {
+    let guard = Guard::new(state, rule, auth_token);
+    // A configured bearer must match every request. A scoped wrapper or
+    // session credential cannot pass that outer check.
+    let enrollment = guard.auth_token.is_none();
     let routes = Router::new()
-        .route("/meta", get(meta))
+        .route(
+            "/meta",
+            get(move |state, rule| meta(state, rule, enrollment)),
+        )
         .route("/events", get(events_page))
         .route("/events/stream", get(events_stream))
         // The wrapper's reports sit behind the same guard, and take its token.
@@ -847,11 +854,12 @@ pub(crate) fn routes(
         // So do the connection routes, which also check the `connections` switch.
         .merge(crate::connections::routes())
         .fallback(not_found);
-    let guard = Guard::new(state, rule, auth_token);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes
             .merge(crate::mission_commands::routes().layer(axum::Extension(guard.clone())))
-            .merge(crate::session_approval::routes().layer(axum::Extension(guard.clone())))
+            .merge(
+                crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
+            )
             .merge(
                 crate::session_views::management(guard.state.clone())
                     .merge(crate::sync::management(guard.state.clone()))
@@ -936,6 +944,7 @@ async fn log_position(state: &DaemonState) -> Result<(String, u64), String> {
 async fn meta(
     State(state): State<DaemonState>,
     axum::Extension(rule): axum::Extension<HostRule>,
+    enrollment: bool,
 ) -> Json<Meta> {
     let (lost, last_lost) = state.event_log().lost();
     let (id, head) = log_position(&state).await.unwrap_or_default();
@@ -974,6 +983,12 @@ async fn meta(
         if state.mission_checkpoint_reminders() {
             meta.features.push(vapor_events::Feature {
                 name: vapor_proto::session_approval::CHECKPOINT_FEATURE.into(),
+                levels: Vec::new(),
+            });
+        }
+        if enrollment {
+            meta.features.push(vapor_events::Feature {
+                name: vapor_proto::session_approval::ENROLL_FEATURE.into(),
                 levels: Vec::new(),
             });
         }

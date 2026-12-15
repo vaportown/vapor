@@ -32,21 +32,50 @@ process = helpers["process"]
 wait_for = helpers["wait_for"]
 
 CHILD = """
-import os, select, subprocess, sys, tty
+import os, select, subprocess, sys, time, tty
 from pathlib import Path
 home = Path(os.environ["HOME"])
 if not os.isatty(0) or any(a in ["-p", "--print", "--version", "auth"] for a in sys.argv[1:]):
     sys.exit(1)
 tty.setraw(0)
 state = None
+
+def cli(*args, env=None):
+    return subprocess.check_output([os.environ["FIXTURE_CLI"], *args], stdin=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, env=env, timeout=5)
+
+def refused(env, *args):
+    try:
+        cli("files", *(args or ["ls"]), env=env)
+    except subprocess.CalledProcessError:
+        return True
+    return False
+
+if os.environ.get("FIXTURE_IDLE"):
+    # No screen or title changes to cause a second lifecycle report.
+    assert "VAPOR_SESSION_TOKEN" not in os.environ and "VAPOR_SESSION_CREDENTIAL" not in os.environ
+    assert refused(os.environ)
+    (home / "idle-waiting").touch()
+    while not (home / "idle-restored").is_file():
+        time.sleep(.02)
+    for phase in ["authorized", "renewed"]:
+        if phase == "renewed":
+            while not (home / "idle-restarted").is_file():
+                time.sleep(.05)
+        while refused(os.environ):
+            time.sleep(.25)
+        # This session knows the original file's ID. It was never granted a copy.
+        assert refused(os.environ, "cat", (home / "file-id").read_text())
+        (home / ("idle-" + phase)).touch()
+    while not (home / "idle-exit").is_file():
+        time.sleep(.05)
+    sys.exit(0)
+
 (home / "child-started").touch()
 while True:
     if (home / "check-files").is_file():
         (home / "check-files").unlink()
         # spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
-        def cli(*args):
-            return subprocess.check_output([os.environ["FIXTURE_CLI"], *args], stdin=subprocess.DEVNULL,
-                                           stderr=subprocess.DEVNULL, timeout=5)
         try:
             post = (home / "post").read_text()
             assert b"Fixture delivery" in cli("forum", "show", "post/" + post, "--json")
@@ -54,10 +83,29 @@ while True:
             file.write_text("Fixture result")
             stored = cli("files", "add", file).decode().strip()
             assert cli("files", "cat", stored) == file.read_bytes()
+            # A shell can filter both launch credential names. Its own link
+            # works only for this session, and never overrides a blank value.
+            filtered = {k: v for k, v in os.environ.items()
+                        if k not in ("VAPOR_SESSION_TOKEN", "VAPOR_SESSION_CREDENTIAL")}
+            assert cli("files", "cat", stored, env=filtered) == file.read_bytes()
+            assert refused(dict(filtered, VAPOR_SESSION_ID="different"))
+            assert refused(dict(filtered, VAPOR_SESSION_CREDENTIAL=""))
+            assert refused(dict(filtered, VAPOR_SESSION_LINK_CREDENTIAL="invalid"))
+            (home / "file-id").write_text(stored)
         except (AssertionError, subprocess.SubprocessError, OSError):
             (home / "files-failed").touch()
         else:
             (home / "files-ok").touch()
+    if (home / "recheck-files").exists():
+        (home / "recheck-files").unlink()
+        try:
+            post = (home / "post").read_text()
+            assert b"Fixture delivery" in cli("forum", "show", "post/" + post, "--json")
+            assert cli("files", "cat", (home / "file-id").read_text()) == b"Fixture result"
+        except (AssertionError, subprocess.SubprocessError, OSError):
+            (home / "recheck-failed").touch()
+        else:
+            (home / "recheck-ok").touch()
     wanted = (home / "show").read_text()
     if wanted != state:
         state = wanted
@@ -447,6 +495,7 @@ def exercise(binaries, home, parent_namespace, read_trail):
         code, meta = request("/v2/meta")
         assert code == 200
         assert any(f["name"] == "local-session-input-v1" for f in meta["features"])
+        assert any(f["name"] == "local-report-enrollment-v1" for f in meta["features"])
         approval, = (f for f in meta["features"] if f["name"] == "local-session-vapor-approve-v1")
         levels = approval.get("levels")
         assert isinstance(levels, list) and "launch-choice-v1" in levels
@@ -548,9 +597,49 @@ def exercise(binaries, home, parent_namespace, read_trail):
                 draw("folder")
                 again = wait_for(lambda: effective(False), "private wrapper did not rebind the Off choice")
                 assert (again["subject"], again["instance"], again["revision"]) == (subject, off["instance"], off["revision"])
+                # spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
+                (home / "recheck-files").touch()
+                wait_for(lambda: (home / "recheck-ok").exists() or (home / "recheck-failed").exists(),
+                         "the original client did not retry after host restart")
+                assert (home / "recheck-ok").exists(), "the running client lost Forum or Files on restart"
                 assert received() == delivered
                 after_restart, _ = launch_choice_trace()
                 assert all(after_restart.get(key) == phases for key, phases in trace.items())
+
+    # spec[verify files.agents.scoped-access]
+    # Withhold only the disposable host's launch credential. The same silent
+    # client must gain access when it returns, without a second start event.
+    with process(host, project, env) as idle_host:
+        wait_for(ready, "private host did not return for the idle launch")
+        held = home / "withheld"
+        token_path.rename(held)
+        with process([binaries / "vapor", "claude", "--no-primer", "--approvals", "off"],
+                     project, dict(env, FIXTURE_IDLE="1")) as wrapper:
+            try:
+                wait_for((home / "idle-waiting").exists, "the idle client did not start without access", 10)
+            finally:
+                held.rename(token_path)
+            (home / "idle-restored").touch()
+            wait_for((home / "idle-authorized").exists, "the idle session could not enroll after launch", 10)
+            subject = wait_for(lambda: running(wrapper.pid), "no idle wrapper record")
+            def start_count():
+                code, page = request("/v2/events?after=0&limit=500")
+                assert code == 200
+                return sum(e["type"] == "session.started" and e["data"].get("wrapper_session") == subject["session_id"]
+                           for e in page["events"])
+            assert start_count() == 1
+            idle_host.terminate()
+            idle_host.wait(timeout=5)
+            with process(host, project, env):
+                wait_for(ready, "private host did not restart for the idle session")
+                (home / "idle-restarted").touch()
+                wait_for((home / "idle-renewed").exists, "the silent session lost access on restart", 20)
+                assert start_count() == 1 and wrapper.poll() is None
+                (home / "idle-exit").touch()
+                assert wrapper.wait(timeout=10) == 0
+                # Earlier test wrappers were interrupted. Their sockets should
+                # disappear at the next launch and this one on a normal exit.
+                assert not any((home / ".local/state/vapor/session-links").glob("*")), "left a session socket behind"
 
 
 if __name__ == "__main__":
@@ -570,4 +659,4 @@ if __name__ == "__main__":
             (package,) = extracted.iterdir()
         # A release must include the helper. Debug-only builds can exercise the wrapper alone.
         exercise(package, home, args.person_cli, archive_input or any(package.glob("vapor-trail-*")))
-    print("Session approval, personal replies, PTY, private host restart and exact wrapper acknowledgment passed.")
+    print("Session approval, personal replies, PTY, Files, Forum, private host restart and exact wrapper acknowledgment passed.")

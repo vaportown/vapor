@@ -1049,6 +1049,10 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         });
         let inner = border.inner(rect);
         let visible = &cells[offset..cells.len().min(offset + usize::from(inner.height))];
+        let visible = match visible {
+            [rows @ .., SessionLine::Section(_)] => rows,
+            rows => rows,
+        };
         let list = List::new(visible.iter().map(|line| line.render(state))).block(border);
         frame.render_widget(list, rect);
         state.record(inner, WidgetId::Sessions);

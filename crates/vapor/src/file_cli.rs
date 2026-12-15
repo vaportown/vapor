@@ -14,7 +14,13 @@ use serde::Deserialize;
 use transport::{Client, Upload};
 use vapor_files::{FileId, FileKind, manifest::FileMeta};
 
-const HELP: &str = "Keep finished files on this host.
+const HELP: &str = "Keep a copy of a finished file on this host.
+
+  vapor files add report.md
+
+The command prints a file ID. Read the copy with vapor files cat <id>.
+Adding a file leaves the original in place. It does not post to Forum.
+Use vapor files ls to check which files this session can read.
 
   vapor files add <file> [--kind <kind>]
   vapor files ls [--kind <kind>] [--held-by <holder>]
@@ -261,7 +267,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         println!("{HELP}");
         return Ok(0);
     }
-    let client = Client::from_env()?;
+    let client = Client::from_env().await?;
     match action {
         Action::Help => unreachable!(),
         Action::Add(path, kind) => {

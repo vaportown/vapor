@@ -19,6 +19,7 @@ const HOOK_OFFER_WAIT: Duration = Duration::from_millis(100);
 
 struct Subscription {
     sequence: u64,
+    supports_enrollment: bool,
     session: String,
     instance: String,
     limits: Limits,
@@ -61,15 +62,19 @@ impl VaporClient {
         let offer = audit.offer.clone();
         let offered_on = Arc::new(AtomicU64::new(0));
         gate.audit = Some(audit);
-        tokio::spawn(record_launch_choices(
-            self.clone(),
-            endpoint.clone(),
-            session.clone(),
-            instance.clone(),
-            observations,
-            offer,
-            offered_on.clone(),
-        ));
+        let runtime = tokio::runtime::Handle::current();
+        super::spawn_session_task(
+            &runtime,
+            record_launch_choices(
+                self.clone(),
+                endpoint.clone(),
+                session.clone(),
+                instance.clone(),
+                observations,
+                offer,
+                offered_on.clone(),
+            ),
+        );
         let sub = Subscription {
             sequence: 0,
             session,
@@ -79,6 +84,7 @@ impl VaporClient {
             host: None,
             launch_events: None,
             managed: false,
+            supports_enrollment: false,
             enrolled: false,
             offered_on,
             subject: None,
@@ -87,14 +93,10 @@ impl VaporClient {
         };
         // Subscribe before spawning so a fast reply cannot be missed.
         let offer = wants_hook.then(|| gate.hook_offers());
-        let task = tokio::spawn(watch(
-            self.clone(),
-            endpoint,
-            gate.clone(),
-            sub,
-            wake,
-            initial,
-        ));
+        let task = super::spawn_session_task(
+            &runtime,
+            watch(self.clone(), endpoint, gate.clone(), sub, wake, initial),
+        );
         wait_for_hook_offer(offer).await;
         (gate, Some(task))
     }
@@ -144,6 +146,16 @@ async fn watch(
                 }
                 Offer::Bound | Offer::Native => {}
             }
+        }
+        if sub.supports_enrollment
+            && let Some(host) = &sub.host
+            && client
+                .reports
+                .recover_roles(&endpoint, &sub.session, host, &sub.instance)
+                .await
+        {
+            // Refresh the capabilities and approval revision for this new pair.
+            continue;
         }
         let Some(sequence) = sub.sequence.checked_add(1) else {
             gate.set_enabled(false);
@@ -247,6 +259,10 @@ async fn synchronize(
     let (response, role) = if let Some(token) = token {
         let first = send(endpoint, &body, &token).await?;
         if first.status == 401 {
+            if sub.supports_enrollment {
+                client.reports.refused_wrapper(&sub.session, &token).await;
+                return None;
+            }
             (send(endpoint, &body, &fallback()?).await?, Role::Managed)
         } else {
             (first, Role::Wrapper)
@@ -258,7 +274,8 @@ async fn synchronize(
         return None;
     }
     let status: Status = serde_json::from_slice(&response.body).ok()?;
-    sub.accepts(&status).then_some((status, role))
+    sub.accepts(&status, client.reports.wrapper_generation())
+        .then_some((status, role))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -393,6 +410,10 @@ impl Subscription {
                     .iter()
                     .any(|t| t.name == "approval.launch.observed" && t.emitted),
         );
+        self.supports_enrollment = meta
+            .features
+            .iter()
+            .any(|entry| entry.name == vapor_proto::session_approval::ENROLL_FEATURE);
         self.host.get_or_insert(meta.host);
         if approval
             .levels
@@ -424,8 +445,9 @@ impl Subscription {
     }
 
     /// Reconnecting withdraws the applied acknowledgment without forgetting a newer choice.
-    fn accepts(&self, status: &Status) -> bool {
-        status.subject.valid()
+    fn accepts(&self, status: &Status, generation: u64) -> bool {
+        self.offered_on.load(Ordering::Acquire) == generation
+            && status.subject.valid()
             && status.instance == self.instance
             && status.limits == self.limits
             && status.subject.session_id == self.session
@@ -520,6 +542,7 @@ mod tests {
             host: Some(subject.host_id.clone()),
             launch_events: None,
             managed: false,
+            supports_enrollment: false,
             enrolled: false,
             offered_on: Arc::default(),
             subject: Some(subject.clone()),
@@ -534,16 +557,21 @@ mod tests {
             enabled: true,
             limits,
         };
-        assert!(!sub.accepts(&status));
+        assert!(!sub.accepts(&status, 0));
         status.revision = 5;
-        assert!(!sub.accepts(&status));
+        assert!(!sub.accepts(&status, 0));
         status.enabled = false;
-        assert!(sub.accepts(&status));
+        assert!(sub.accepts(&status, 0));
         status.revision = 6;
         status.enabled = true;
-        assert!(sub.accepts(&status));
+        assert!(sub.accepts(&status, 0));
+        // A successful poll under the old pair cannot enable answers
+        // after the wrapper has switched credentials.
+        assert!(!sub.accepts(&status, 1));
+        sub.offered_on.store(1, Ordering::Release);
+        assert!(sub.accepts(&status, 1));
         status.subject.created_at_secs += 1;
-        assert!(!sub.accepts(&status));
+        assert!(!sub.accepts(&status, 1));
     }
 
     fn metadata(host: &str, emitted: bool) -> Option<vapor_events::Meta> {
@@ -571,6 +599,7 @@ mod tests {
             host: None,
             launch_events: None,
             managed: false,
+            supports_enrollment: false,
             enrolled: false,
             offered_on: Arc::default(),
             subject: None,
@@ -625,14 +654,14 @@ mod tests {
                 enabled: true,
                 limits: sub.limits,
             };
-            assert!(sub.accepts(&status));
+            assert!(sub.accepts(&status, 1));
             sub.confirm_audit(&gate, early);
             assert!(!sub.first_terminal(early, &status.subject));
             sub.subject = Some(status.subject.clone());
             sub.observed = Some((1, true));
             assert!(sub.needs_offer(&gate, 2));
             assert_eq!(sub.offer(metadata("local", true)), Offer::Bound);
-            assert!(sub.accepts(&status));
+            assert!(sub.accepts(&status, 2));
             sub.confirm_audit(&gate, Some(Role::Wrapper));
             assert!(sub.first_terminal(Some(Role::Wrapper), &status.subject));
             assert!(!sub.first_terminal(Some(Role::Wrapper), &status.subject));

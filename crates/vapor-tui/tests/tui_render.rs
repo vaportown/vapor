@@ -844,3 +844,36 @@ fn side_panel_keeps_harnesses_grouped_and_pool_clicks_local_to_the_painted_table
     assert_eq!(state.handle_mouse(selected), None);
     assert_eq!(state.active_pane, ActivePane::Sessions);
 }
+
+// spec[verify harness.provider.grouping-everywhere]
+#[test]
+fn side_panel_keeps_personal_and_work_harnesses_distinct_at_52_columns() {
+    let mut pool = sample_snapshot();
+    pool.accounts[1].label = "Claude personal".into();
+    pool.accounts[1].id = AccountId("claude-personal".into());
+    pool.leases[0].account_id = pool.accounts[1].id.clone();
+    let mut work = pool.accounts[1].clone();
+    work.label = "Claude work".into();
+    work.id = AccountId("claude-work".into());
+    pool.accounts.push(work);
+    let mut state = TuiState::new(pool, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    for width in [52, 54, 58, 62] {
+        state.set_terminal_width(width);
+        let mut view = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        view.draw(|frame| draw_frame(frame, &state)).unwrap();
+        let text = buffer_to_string(&view);
+        for name in [
+            "Claude personal",
+            "Claude work",
+            "claude-personal",
+            "LIMITED",
+            "5h",
+            "7d",
+        ] {
+            assert!(
+                text.contains(name),
+                "Missing {name} at {width} columns in {text}"
+            );
+        }
+    }
+}

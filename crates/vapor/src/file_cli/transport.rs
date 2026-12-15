@@ -63,20 +63,16 @@ impl Upload {
 }
 
 impl Client {
-    pub(super) fn from_env() -> Result<Self, String> {
-        let url = std::env::var(client::DAEMON_URL_ENV)
-            .unwrap_or_else(|_| client::DEFAULT_DAEMON_URL.into());
-        let endpoint = DaemonEndpoint::parse(&url)?;
-        if !endpoint.is_local() || matches!(endpoint, DaemonEndpoint::Tcp { tls: true, .. }) {
+    pub(super) async fn from_env() -> Result<Self, String> {
+        let endpoint = client::local_endpoint()?;
+        if endpoint.is_tls() {
             return Err(
                 "Run file commands on their host over its Unix socket or local HTTP endpoint."
                     .into(),
             );
         }
-        Ok(Self {
-            endpoint,
-            token: Zeroizing::new(client::local_actor_token(None)?),
-        })
+        let token = client::session_access::for_delivery(&endpoint).await?;
+        Ok(Self { endpoint, token })
     }
 
     async fn request(

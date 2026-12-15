@@ -7,6 +7,50 @@ use serde::{Deserialize, Serialize};
 
 pub const CHECKPOINT_FEATURE: &str = "local-session-mission-checkpoint-reminder-v1";
 pub const FEATURE: &str = "local-session-vapor-approve-v1";
+pub const ENROLL_FEATURE: &str = "local-report-enrollment-v1";
+
+/// The two credentials returned for a local lifecycle report. Checking the
+/// wire format never authenticates a request. Only the issuing host can do that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReportRole {
+    Wrapper,
+    Session,
+}
+
+impl ReportRole {
+    pub const ID_LEN: usize = 16;
+    pub const SECRET_LEN: usize = 64;
+
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Wrapper => "vapor-wrapper-",
+            Self::Session => "vapor-session-",
+        }
+    }
+
+    pub fn parts(self, value: &str) -> Option<(&str, &str)> {
+        let (id, secret) = value.strip_prefix(self.prefix())?.split_once('.')?;
+        (id.len() == Self::ID_LEN
+            && secret.len() == Self::SECRET_LEN
+            && id
+                .bytes()
+                .chain(secret.bytes())
+                .all(|b| b.is_ascii_hexdigit()))
+        .then_some((id, secret))
+    }
+}
+
+/// Recover the roles issued with a lifecycle report without repeating its event.
+/// The host also checks the authenticated caller and the connected process.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportEnrollment {
+    pub host_id: String,
+    pub session_id: String,
+    pub report_id: String,
+    pub instance: String,
+    pub birth: String,
+}
 
 /// First reviewer process attempted for this request. Local Health only.
 /// A successful spawn says nothing about when the client became responsive.

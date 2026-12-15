@@ -3618,3 +3618,33 @@ fn side_panel_opens_only_the_action_advertised_before_a_reader_change() {
     assert_eq!(state.editor, InputMode::Normal);
     assert_eq!(state.handle_key(KeyCode::Enter), None);
 }
+
+// spec[verify session.grid.activity]
+#[test]
+fn side_panel_never_leaves_a_group_heading_without_a_session_when_resized() {
+    let mut state = compact_sessions(vec![
+        task("first", "Fix checkout", "working"),
+        task("last", "Test checkout", "exited"),
+    ]);
+    state.set_terminal_width(52);
+    let mut saw_recent = false;
+    for height in 10..=22 {
+        let mut view = Terminal::new(TestBackend::new(52, height)).unwrap();
+        view.draw(|frame| ui::draw_frame(frame, &state)).unwrap();
+        let text: String = view
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        if text.contains("Recent") {
+            assert!(
+                text.contains("Test checkout"),
+                "Heading alone at {height} rows in {text}"
+            );
+            saw_recent = true;
+        }
+    }
+    assert!(saw_recent);
+}

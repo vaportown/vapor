@@ -663,17 +663,27 @@ pub struct ResumeConversation {
     pub account: AccountId,
 }
 
-/// Gives a client the session's own credential, when the wrapper holds one: what
-/// the client writes through it is the session's, and it cannot answer a
-/// notification. Never the local token. Sets both `VAPOR_SESSION_TOKEN` and
-/// `VAPOR_SESSION_CREDENTIAL` so clients whose shell policy strips `*TOKEN*`
-/// names (such as Codex) still pass the credential to child commands.
-fn give_session_token(spec: &mut SpawnSpec, token: Option<String>) {
-    if let Some(token) = token {
-        spec.env
-            .retain(|(k, _)| !crate::client::SESSION_CREDENTIAL_ENVS.contains(&k.as_str()));
-        for name in crate::client::SESSION_CREDENTIAL_ENVS {
-            spec.env.push(((*name).into(), token.clone()));
+/// Keep credentials out of the serializable SpawnSpec. Only the client
+/// process receives them. A new client must never inherit a parent link.
+#[derive(Default)]
+struct ClientIdentity<'a> {
+    session: &'a str,
+    token: Option<vapor_os::secrets::Zeroizing<String>>,
+    link: Option<vapor_os::secrets::Zeroizing<String>>,
+}
+
+impl ClientIdentity<'_> {
+    fn apply(self, cmd: &mut CommandBuilder) {
+        cmd.env(SESSION_ID_ENV, self.session);
+        cmd.env_remove(crate::client::session_access::LINK_ENV);
+        if let Some(link) = self.link {
+            cmd.env(crate::client::session_access::LINK_ENV, link.as_str());
+        }
+        if let Some(token) = self.token {
+            // Clients that filter *TOKEN* names can pass the alias instead.
+            for name in crate::client::SESSION_CREDENTIAL_ENVS {
+                cmd.env(name, token.as_str());
+            }
         }
     }
 }
@@ -838,6 +848,7 @@ struct ApprovalProgress {
 }
 
 struct LivePty {
+    session_access: Option<crate::client::session_access::Active>,
     trail_source: Option<crate::trail::NativeSource>,
     /// The client's own conversation id, when it is known at launch.
     native_id: Option<String>,
@@ -1000,7 +1011,7 @@ impl LivePty {
         account: AccountRecord,
         provider: ProviderKind,
         size: TermSize,
-        session_id: &SessionId,
+        identity: ClientIdentity<'_>,
         mission_run_id: Option<&str>,
         observe_native: bool,
     ) -> Result<Self, String> {
@@ -1044,7 +1055,7 @@ impl LivePty {
             cmd.env(k, v);
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
-        cmd.env(SESSION_ID_ENV, &session_id.0);
+        identity.apply(&mut cmd);
         // Only Vapor speaks for this pane. The clients and the programs they
         // launch run inside its PTY and must not be able to replace its record.
         cmd.env_remove("OSC7577_TOKEN");
@@ -1127,6 +1138,7 @@ impl LivePty {
             None
         };
         Ok(Self {
+            session_access: None,
             native_id,
             trail_source,
             master: pair.master,
@@ -2621,6 +2633,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
     session_token: Option<SessionTokenSource>,
+    local_access: Option<crate::client::DaemonEndpoint>,
     approval_control: SessionApproval,
     checkpoint_reminder: Option<crate::checkpoint_reminder::Reminder>,
     rex_recovery: bool,
@@ -2666,6 +2679,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             inbox: None,
             on_spawn: None,
             session_token: None,
+            local_access: None,
             approval_control: SessionApproval::new(true),
             checkpoint_reminder: None,
             rex_recovery: false,
@@ -2938,6 +2952,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn() -> Option<String> + Send + Sync + 'static,
     {
         self.session_token = Some(Arc::new(f));
+        self
+    }
+
+    pub(crate) fn with_local_session_access(
+        mut self,
+        endpoint: Option<crate::client::DaemonEndpoint>,
+    ) -> Self {
+        self.local_access = endpoint;
         self
     }
 
@@ -5588,16 +5610,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         }
-        give_session_token(
-            &mut spec,
-            self.session_token.as_ref().and_then(|token| token()),
-        );
+        let token = self.session_token.as_ref().and_then(|token| token());
+        let waiting = initial && self.local_access.is_some() && token.is_none();
+        let (access, link) = self
+            .local_access
+            .as_ref()
+            .and_then(|ep| {
+                crate::client::session_access::Prepared::prepare(&self.config.session_id.0, ep)
+            })
+            .unzip();
+        let identity = ClientIdentity {
+            session: &self.config.session_id.0,
+            token: token.map(vapor_os::secrets::Zeroizing::new),
+            link,
+        };
         let mut pty = LivePty::spawn(
             &spec,
             account,
             lease.provider,
             self.size.get(),
-            &self.config.session_id,
+            identity,
             self.config.mission_run_id.as_deref(),
             self.health.enabled(),
         )
@@ -5617,6 +5649,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
             }
         })?;
+        if let (Some(access), Some(pid), Some(source)) =
+            (access, pty.child.process_id(), self.session_token.as_ref())
+        {
+            pty.session_access = access.serve(pid, Arc::clone(source));
+        }
+        if waiting {
+            let message = if pty.session_access.is_some() {
+                crate::client::session_access::PENDING
+            } else {
+                crate::client::session_access::MISSING
+            };
+            eprint!("vapor: {message}\r\n");
+        }
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
         pty.copier = AccountCopier::new(
@@ -8925,7 +8970,10 @@ mod tests {
             account,
             ProviderKind::Codex,
             TermSize { rows: 24, cols: 80 },
-            &SessionId("scoped-status".into()),
+            ClientIdentity {
+                session: "scoped-status",
+                ..Default::default()
+            },
             None,
             false,
         )
@@ -8997,7 +9045,10 @@ mod tests {
                 rows: 24,
                 cols: 100,
             },
-            &SessionId("pending-menu".into()),
+            ClientIdentity {
+                session: "pending-menu",
+                ..Default::default()
+            },
             None,
             false,
         )
@@ -11630,7 +11681,10 @@ mod tests {
             account,
             ProviderKind::Antigravity,
             TermSize { rows: 24, cols: 80 },
-            &SessionId("refused-prompt".into()),
+            ClientIdentity {
+                session: "refused-prompt",
+                ..Default::default()
+            },
             None,
             false,
         )
@@ -11803,38 +11857,46 @@ mod tests {
     // place of any it inherited; without one, its environment is left alone.
     #[test]
     fn the_client_gets_the_session_token_the_wrapper_holds() {
+        use crate::client::session_access::LINK_ENV;
+        use vapor_os::secrets::Zeroizing;
+        let mut cmd = CommandBuilder::new("client");
+        cmd.env(LINK_ENV, "outer-link");
+        for name in crate::client::SESSION_CREDENTIAL_ENVS {
+            cmd.env(name, "outer");
+        }
+        ClientIdentity {
+            session: "inner",
+            ..Default::default()
+        }
+        .apply(&mut cmd);
+        assert!(cmd.get_env(LINK_ENV).is_none());
+        for name in crate::client::SESSION_CREDENTIAL_ENVS {
+            assert!(cmd.get_env(name) == Some("outer".as_ref()));
+        }
+        ClientIdentity {
+            session: "inner",
+            token: Some(Zeroizing::new("inner-token".into())),
+            link: Some(Zeroizing::new("inner-link".into())),
+        }
+        .apply(&mut cmd);
+        assert!(cmd.get_env(SESSION_ID_ENV) == Some("inner".as_ref()));
+        assert!(cmd.get_env(LINK_ENV) == Some("inner-link".as_ref()));
+        for name in crate::client::SESSION_CREDENTIAL_ENVS {
+            assert!(cmd.get_env(name) == Some("inner-token".as_ref()));
+        }
+    }
+
+    #[test]
+    fn the_client_knows_if_its_wrapper_types_session_lines() {
         let mut spec = SpawnSpec {
             program: "client".into(),
             argv: Vec::new(),
-            env: vec![
-                ("VAPOR_SESSION_TOKEN".into(), "outer".into()),
-                ("VAPOR_SESSION_CREDENTIAL".into(), "outer".into()),
-            ],
+            env: vec![(SESSION_LINES_ENV.into(), "1".into())],
             cwd: "/".into(),
             initial_prompt_via_queue: false,
         };
-        give_session_token(&mut spec, None);
-        assert_eq!(
-            spec.env,
-            [
-                ("VAPOR_SESSION_TOKEN".into(), "outer".into()),
-                ("VAPOR_SESSION_CREDENTIAL".into(), "outer".into()),
-            ]
-        );
-        give_session_token(&mut spec, Some("vapor-session-0.s".into()));
-        assert_eq!(
-            spec.env,
-            [
-                ("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into()),
-                (
-                    "VAPOR_SESSION_CREDENTIAL".into(),
-                    "vapor-session-0.s".into()
-                ),
-            ]
-        );
         // A wrapper that types the session's lines says so, and one that types
         // none blanks a marker the client would inherit from an outer session.
-        spec.env = vec![(SESSION_LINES_ENV.into(), "1".into())];
         mark_session_lines(&mut spec, false);
         assert_eq!(spec.env, [(SESSION_LINES_ENV.into(), String::new())]);
         mark_session_lines(&mut spec, true);
