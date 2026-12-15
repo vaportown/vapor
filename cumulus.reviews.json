@@ -13,9 +13,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On 56ec6ece, Cumulus 0.16.0 found field.evidence on guide line 118 and the accepted trail rule at behaviour/trail.md line 9. Both trusted checks accepted bafa013e. Substituting 96dcc8ce passed a local checksum and failed both trusted checks. Both agent guides and the justfile pin vlint 0.9.4. Its map listed 21 journeys. The search replay showed the split view, compact detail, empty result, and recovery.",
-    "fingerprint": "148fd8f23d0cfb317f785b7a2f094d8b47cc059d4c1ed7e822a005ee7168a349"
+    "date": "2026-12-15",
+    "evidence": "On 5be2617, Cumulus 0.16.0 located field.evidence at docs/field-memory.md line 118 and the accepted trail rule at behaviour/trail.md line 9. A local checksum passed with a mismatched spec revision. Both trusted checks rejected 96dcc8ce and accepted bafa013e. The agent instructions and justfile select vlint 0.9.4. Its 21 journeys include find-session. The 110-column capture placed Needs you above Working. At 54 columns the search showed the selected session, no matches, and recovery.",
+    "fingerprint": "bad75ea36d84d3974cdfd75164237af7d7a328a3e2bf32fa864da2cce959441c"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -103,9 +103,9 @@
   },
   "field.replay": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Cumulus 0.16.0 matched the README lookup to docs/field-memory.md line 118. The shell replay compared both sides of a heading edit, reported a split passage without a selector, and withheld citations for a changed watch or evidence. The Rust example reused text keys across moves, kept distinct citations, rejected conflicting duplicates, and found stale text for repair. Missing and expired reviews, failed refreshes, and a review restored between reads could not authorize an earlier export.",
-    "fingerprint": "8fdd921a201949fa2d3ea97b1890029905e94fec3ccefa9bd0eecd55b13a6b3f"
+    "date": "2026-12-15",
+    "evidence": "On Vapor 5be2617 with Cumulus 0.16.0, the README lookup found the eight-observation limit in docs/field-memory.md at line 118. The shell replay detected moved text, a changed heading, and stale evidence. In 15 routing tests, edits to the guide, example, manifests, or lockfile selected the package build. Unrelated edits reused workspace libraries. Both builds printed identical results for search, changed evidence, and access decisions. Both stopped on interrupted, malformed, empty, or stale exports and a refused review, then passed again on valid input.",
+    "fingerprint": "4da9ab71a39b9bac7f27be3bee94a1f2fe8118f6471f998db1740d8edd46047e"
   },
   "field.search": {
     "assessment": "supported",
@@ -368,8 +368,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Cumulus 0.16.0 reported unmarked headings on both sides of an edit. A staged Markdown move retained coverage. A unique unchanged move outside the registry failed, while a staged rewrite surfaced in unregistered. The rollback wording reopened update.rollback only, left the source filter empty, and passed the independent edit cases. A nearby heading stayed quiet. Missing and expired pro.monthly reviews each stopped a strict export. The CI cases covered the trigger, checkout, installation, failure handling, and base revision. Verified after adding wide-dst to the Required job gate in .github/workflows/ci.yml and updating field.ci-ignore-fast in cumulus.tests.json; all 1,220 Cumulus cases and strict coverage checks pass.",
-    "fingerprint": "097e09619284c01914ba54ce272a6e139b5b6310016609b4e86e1b1657dcd224"
+    "evidence": "Cumulus 0.16.0 on 5be2617. Eight edits gave the same verdicts with the summary and the comparison against the base. The latter identified the source of each code edit. The rollback qualifier reopened only update.rollback with no source finding. A heading edit stayed quiet. Missing and expired pricing reviews blocked the check. The Field replay caught a split passage and both sides of an unmarked edit. An unchanged move out of Markdown failed. A rewritten move appeared in unregistered. The scope tests kept the checks on the integration commit.",
+    "fingerprint": "23ea5e31da58becf457bf1e5c86f0b38022363d03ac5f2cb7125f819c6c7133c"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -397,9 +397,9 @@
   },
   "routing.threshold": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "crates/vapor-core/src/ranking.rs, crates/vapor/src/swap.rs, verified by cargo test -p vapor-core and cargo test -p vapor --lib swap; credential handoff env plumbing does not change routing threshold behavior",
-    "fingerprint": "026ec1ace6ce3ade1c7bb7ed3bf93389d823a74aa4720736b12d9326ccbee65e"
+    "date": "2026-12-15",
+    "evidence": "Verified RunnerConfig::new in crates/vapor/src/swap.rs after removing unused credential_handoff field, along with crates/vapor-core/src/ranking.rs, lease.rs, and fuel_governor.rs against README.md lines 50-61. Ran cargo test -p vapor --lib readme_claude_launch (1/1 passed) and cargo test -p vapor-core (325/325 unit, PBT, and Lean oracle tests passed).",
+    "fingerprint": "cf53cc265421c84922f0ba45b96cb8aa009998ae36eeb6121cf35c385e647efe"
   },
   "session.continuation": {
     "assessment": "supported",

@@ -80,16 +80,16 @@
     },
     "development.ci": {
       "path": ".github/workflows/ci.yml",
-      "before": "run: cumulus check --require-reviews --summary",
-      "after": "run: cumulus check --summary",
-      "expect": ["development.checks", "review.passages"],
+      "before": "run: cumulus check --require-reviews --selectors --since \"${BASE:-HEAD}\"",
+      "after": "run: cumulus check --selectors --since \"${BASE:-HEAD}\"",
+      "expect": ["review.passages"],
       "expectBroken": []
     },
     "discovery.ci": {
       "path": ".github/workflows/ci.yml",
       "before": "--fail-on-exclusion --candidates",
       "after": "--fail-on-exclusion",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "discovery.command": {
@@ -243,28 +243,28 @@
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates || true",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.no-exclusion": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --candidates",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.no-gap": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-exclusion --candidates",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.wrong-base": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"HEAD\" --fail-on-loss --fail-on-exclusion --candidates",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": ["review.passages"]
     },
     "coverage.guide-no-exclusion": {
@@ -299,14 +299,14 @@
       "path": ".github/workflows/ci.yml",
       "before": "BASE: ${{ github.event.pull_request.base.sha }}\n        run: cumulus coverage",
       "after": "BASE: ${{ github.sha }}\n        run: cumulus coverage",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": []
     },
     "coverage.ignore": {
       "path": ".github/workflows/ci.yml",
       "before": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates",
       "after": "run: cumulus coverage --since \"$BASE\" --fail-on-loss --fail-on-exclusion --candidates\n        continue-on-error: true",
-      "expect": ["development.checks", "review.passages"],
+      "expect": ["review.passages"],
       "expectBroken": []
     },
     "coverage.after-replay": {
@@ -4495,8 +4495,29 @@
     },
     "field.ci-optional": {
       "path": ".github/workflows/ci.yml",
-      "before": "        run: cargo run --locked -p vapor-search --example cumulus_field",
-      "after": "        run: cargo run --locked -p vapor-search --example cumulus_field\n        continue-on-error: true",
+      "before": "            cargo run --locked -p vapor-search --example cumulus_field\n          fi",
+      "after": "            cargo run --locked -p vapor-search --example cumulus_field\n          fi\n        continue-on-error: true",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.ci-pr-run": {
+      "path": ".github/workflows/ci.yml",
+      "before": "            target/debug/examples/cumulus_field",
+      "after": "            echo target/debug/examples/cumulus_field",
+      "expect": ["field.replay"],
+      "expectBroken": ["field.replay"]
+    },
+    "field.ci-workspace": {
+      "path": ".github/workflows/ci.yml",
+      "before": "cargo build --locked --workspace --exclude vapor-view-peers",
+      "after": "cargo build --workspace --exclude vapor-view-peers",
+      "expect": ["field.replay"],
+      "expectBroken": []
+    },
+    "field.ci-standalone": {
+      "path": ".github/workflows/ci.yml",
+      "before": "cargo run --locked -p vapor-search --example cumulus_field",
+      "after": "echo cargo run --locked -p vapor-search --example cumulus_field",
       "expect": ["field.replay"],
       "expectBroken": ["field.replay"]
     },

@@ -4,6 +4,7 @@
 
 """Run the CI path filter against divergent base/head and an actual integration commit."""
 from pathlib import Path
+import json
 import os
 import subprocess
 import tempfile
@@ -14,8 +15,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk", "windows"}
 
 
-def filter_step():
-    step = WORKFLOW.read_text().split("      - id: filter\n", 1)[1]
+def run_block(marker):
+    step = WORKFLOW.read_text().split(marker + "\n", 1)[1]
     lines = step.split("        run: |\n", 1)[1].splitlines()
     end = next(i for i, line in enumerate(lines) if line.strip() and not line.startswith("          "))
     return textwrap.dedent("\n".join(lines[:end]))
@@ -65,7 +66,7 @@ class IntegrationScopes(unittest.TestCase):
         self.output.write_text("")
         env = {**os.environ, "EVENT": event, "PR_BASE": base, "PR_HEAD": head,
                "GITHUB_SHA": integration or self.git("rev-parse", "HEAD"), "GITHUB_OUTPUT": str(self.output)}
-        subprocess.run(["bash", "-eo", "pipefail", "-c", filter_step()], cwd=self.root, env=env, check=True)
+        subprocess.run(["bash", "-eo", "pipefail", "-c", run_block("      - id: filter")], cwd=self.root, env=env, check=True)
         values = dict(s.split("=", 1) for s in self.output.read_text().splitlines())
         self.assertEqual(values.keys(), ALL)
         self.assertTrue(all(v in ("true", "false") for v in values.values()))
@@ -74,6 +75,52 @@ class IntegrationScopes(unittest.TestCase):
     def test_base_only_model_and_crate_changes_do_not_expand_a_documentation_pr(self):
         self.add("docs/note.md", "changed on PR")
         self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_reviews_alone_keep_the_document_checks(self):
+        self.add("cumulus.reviews.json", "renew one review")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_guide_and_cumulus_metadata_skip_rust_builds(self):
+        self.add("docs/note.md", "revised command")
+        self.add("cumulus.json", "selector")
+        self.add("cumulus.tests.json", "edit and control")
+        self.add("cumulus.reviews.json", "evidence")
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+    def test_schema_and_review_change_checks_the_schema_without_rust(self):
+        repo = WORKFLOW.parents[2]
+        path = "docs/field-retrieval-feedback.schema.json"
+        schema = json.loads((repo / path).read_text())
+        self.add("cumulus.reviews.json", "renew one review")
+        self.add(path, json.dumps({**schema, "additionalProperties": True}))
+        self.assertEqual(self.scopes(*self.integrate()), set())
+
+        for name in ("check-tracked-files.py", "test-field-retrieval-eval.py", "eval-field-retrieval.py"):
+            self.add(f"scripts/{name}", (repo / "scripts" / name).read_text())
+        run = run_block("        if: steps.filter.outputs.code == 'false'")
+        command = ["bash", "-eo", "pipefail", "-c", run]
+        result = subprocess.run(command, cwd=self.root, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        (self.root / path).write_text(json.dumps(schema))
+        subprocess.run(command, cwd=self.root, capture_output=True, check=True)
+
+    def test_other_paths_alongside_metadata_keep_their_checks(self):
+        self.add("cumulus.reviews.json", "renew one review")
+        self.add("crates/vapor-vt/src/fixture.rs", "terminal change")
+        self.assertTrue({"code", "kani", "windows"} <= self.scopes(*self.integrate()))
+
+    def test_similarly_named_file_is_not_review_metadata(self):
+        self.add("cumulus.reviews.json.bak", "other file")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
+    def test_field_example_runs_when_its_guide_changes(self):
+        self.add("docs/field-memory.md", "revised writes")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
+
+    def test_guide_compiled_into_a_linux_test_keeps_the_build(self):
+        self.add("docs/programs.md", "changed task")
+        self.add("cumulus.tests.json", "document edit")
+        self.assertEqual(self.scopes(*self.integrate()), {"code"})
 
     def test_deletions_and_both_sides_of_renames_retain_their_gates(self):
         self.git("mv", "specs/RemovalFixture.cfg", "docs/model.md")
