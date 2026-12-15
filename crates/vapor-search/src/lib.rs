@@ -118,14 +118,26 @@ END;
 
 /// The table `/v1/forum/search` ranks with: the same columns and tokenizer as
 /// `vapor.db`'s `_vapor_search_fts`, so its BM25 order is unchanged.
+/// Only source rows participate. Their rowids preserve the order of ties.
+/// Both layouts support the same inserts, deletes, and queries, so leave a
+/// populated v1 table in place and share text on the next ordinary rebuild.
+// spec[impl search.index.derived+2]
+// spec[impl search.cli.old-form]
 const LEGACY_FTS_SQL: &str = r#"
+CREATE VIEW IF NOT EXISTS legacy_content AS
+    SELECT source_rowid, source AS doc_id, source_kind AS kind, project, title, text AS body
+    FROM docs WHERE source_rowid IS NOT NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS legacy_fts USING fts5(
     doc_id UNINDEXED,
     kind UNINDEXED,
     project,
     title,
-    body
+    body,
+    content='legacy_content',
+    content_rowid='source_rowid'
 );
+INSERT INTO legacy_fts(legacy_fts)
+    SELECT 'rebuild' WHERE EXISTS (SELECT 1 FROM docs WHERE source_rowid IS NOT NULL);
 "#;
 
 /// Which SQLite features this host's library gave the index.
@@ -200,13 +212,42 @@ pub struct SearchIndex {
     batch: usize,
 }
 
+fn ensure_legacy_fts(conn: &SqliteConn) -> Result<bool, String> {
+    // Opening a populated v1 cache needs no schema write. In particular, a
+    // busy writer must never disable updates to the table behind its cursor.
+    let present = |db: &SqliteConn| {
+        db.query(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_fts'",
+            &[],
+        )
+        .map(|rows| !rows.is_empty())
+    };
+    if present(conn)? {
+        return Ok(true);
+    }
+    if conn
+        .query("SELECT 1 FROM pragma_module_list WHERE name='fts5'", &[])?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    // Another writer may have installed either layout while we waited.
+    // Publish the view, index, and any pre-seeded postings together.
+    conn.with_tx(|db| {
+        if !present(db)? {
+            db.exec_batch(LEGACY_FTS_SQL)?;
+        }
+        Ok(true)
+    })
+}
+
 fn create(conn: &SqliteConn) -> Result<Features, SearchError> {
     conn.exec_batch(SCHEMA_SQL)
         .map_err(SearchError::from_index)?;
     let features = Features {
         lexical: conn.exec_batch(FTS_SQL).is_ok(),
         trigram: conn.exec_batch(IDFTS_SQL).is_ok(),
-        legacy: conn.exec_batch(LEGACY_FTS_SQL).is_ok(),
+        legacy: ensure_legacy_fts(conn).map_err(SearchError::from_index)?,
     };
     let current = conn
         .query("SELECT value FROM meta WHERE key = 'schema'", &[])
