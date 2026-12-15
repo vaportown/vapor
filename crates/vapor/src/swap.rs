@@ -865,6 +865,9 @@ struct LivePty {
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
     choice_audit: crate::launch_choice::Tracker,
+    /// True when Vapor's native structured approval hook (`PreToolUse` / `PermissionRequest`)
+    /// was wired into this client launch.
+    native_hook_active: bool,
 }
 
 /// Whether a person typed while the client's copy question was on screen: since `asked`,
@@ -1122,6 +1125,7 @@ impl LivePty {
             forks: false,
             copy_asked_at: None,
             choice_audit: Default::default(),
+            native_hook_active: false,
         })
     }
 
@@ -2316,8 +2320,9 @@ impl JudgeActivation {
         policy: SessionPolicy,
         account: &AccountId,
         oversight: vapor_core::approval::OversightLevel,
+        hook_owned: bool,
     ) -> bool {
-        if !policy.enabled {
+        if !policy.enabled || hook_owned {
             return self.0.take().is_some();
         }
         if let Some((previous, session, level)) = &self.0
@@ -3079,6 +3084,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .with_oversight(oversight),
         );
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
+        approver.set_hook_owned(active.native_hook_active);
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
         let mut facts = SessionFacts {
             private_mailbox: self.config.private_mailbox,
@@ -3509,6 +3515,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     approver.set_oversight(oversight);
                     let updated_judges = self.config.approvals.judges.effective_for(oversight);
                     approver.set_judge_deadline(updated_judges.review_deadline());
+                    approver.set_hook_owned(active.native_hook_active);
                     park = None;
                     limit_input = None;
                     menu_input = None;
@@ -3604,11 +3611,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_policy = policy;
             }
             if may_prewarm
-                && approver
-                    .activation
-                    .changed(policy, &active.account.id, oversight)
+                && approver.activation.changed(
+                    policy,
+                    &active.account.id,
+                    oversight,
+                    active.native_hook_active,
+                )
             {
-                if policy.enabled {
+                if policy.enabled && !active.native_hook_active {
                     let transport = Arc::clone(&self.transport);
                     let control = self.approval_control.clone();
                     approver.standby.activate(
@@ -4937,7 +4947,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         account: AccountRecord,
         initial: bool,
     ) -> Result<LivePty, String> {
-        let mut spec = self.build_spawn_spec(&account, initial)?;
+        let (mut spec, native_hook_active) = self.build_spawn_spec_with_hook(&account, initial)?;
         give_session_token(
             &mut spec,
             self.session_token.as_ref().and_then(|token| token()),
@@ -4992,6 +5002,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.known_conversations = known;
         pty.resumed = resumed;
         pty.forks = forks;
+        pty.native_hook_active = native_hook_active;
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -5188,11 +5199,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             })
     }
 
+    #[cfg(test)]
     fn build_spawn_spec(
         &self,
         account: &AccountRecord,
         include_initial_prompt: bool,
     ) -> Result<SpawnSpec, String> {
+        Ok(self
+            .build_spawn_spec_with_hook(account, include_initial_prompt)?
+            .0)
+    }
+
+    fn build_spawn_spec_with_hook(
+        &self,
+        account: &AccountRecord,
+        include_initial_prompt: bool,
+    ) -> Result<(SpawnSpec, bool), String> {
         let adapter = adapter_for(account.provider);
         let route = self.mission_route.borrow();
         if self.config.mission_class.is_some()
@@ -5213,12 +5235,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             None => self.config.extra_args.clone(),
         };
-        if !self.config.private_mailbox
+        let owned_auto_review = !self.config.private_mailbox
             && self.config.native_auto_review
             && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
-        {
-            crate::approvals::default_native_permissions(account.provider, &mut extra);
-        }
+            && crate::approvals::default_native_permissions(account.provider, &mut extra);
         if include_initial_prompt
             && let Some(prompt) = self
                 .config
@@ -5313,26 +5333,47 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             r.bind_spawn(&mut spec)?;
         }
         // Every client of the session gets it, the first and each one after a switch.
+        let home = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| std::ffi::OsString::from(v))
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|h| !h.is_empty());
         if self.config.primer {
-            // The client's own home: a launch can set HOME for an isolated profile.
-            let home = spec
-                .env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == "HOME")
-                .map(|(_, v)| std::ffi::OsString::from(v))
-                .or_else(|| std::env::var_os("HOME"))
-                .filter(|h| !h.is_empty());
             vapor_providers::primer::apply(
                 account.provider,
                 &mut spec,
                 home.as_deref().map(Path::new),
             );
         }
-        Ok(match &self.spawn_customizer {
+        // Wire native structured approval hooks (`PreToolUse` on Antigravity,
+        // `PermissionRequest` on Claude Code) whenever Vapor owns native auto-review
+        // on a real direct client launch (skipping mock test harnesses).
+        let native_hook_active = if owned_auto_review
+            && self.judge.is_none()
+            && self.spawn_customizer.is_none()
+            && let Ok(vapor_exe) = std::env::current_exe()
+        {
+            matches!(
+                vapor_providers::approval_hook::apply(
+                    account.provider,
+                    &mut spec,
+                    &vapor_exe,
+                    home.as_deref().map(Path::new),
+                ),
+                vapor_providers::approval_hook::Applied::Added
+                    | vapor_providers::approval_hook::Applied::Merged
+            )
+        } else {
+            false
+        };
+        let spec = match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
             None => spec,
-        })
+        };
+        Ok((spec, native_hook_active))
     }
 }
 
@@ -6924,18 +6965,23 @@ mod tests {
         let control = SessionApproval::new(false);
         let first = AccountId("first".into());
         let second = AccountId("second".into());
-        assert!(!activation.changed(control.current(), &first, Fast));
+        assert!(!activation.changed(control.current(), &first, Fast, false));
         control.set_enabled(true);
-        assert!(activation.changed(control.current(), &first, Elevated));
-        assert!(!activation.changed(control.current(), &first, Elevated));
-        assert!(activation.changed(control.current(), &second, Elevated));
-        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &first, Elevated, false));
+        assert!(!activation.changed(control.current(), &first, Elevated, false));
+        assert!(activation.changed(control.current(), &second, Elevated, false));
+        assert!(activation.changed(control.current(), &second, Fast, false));
+        // Native hook ownership disables wrapper-side standby once and stays quiet.
+        assert!(activation.changed(control.current(), &second, Fast, true));
+        assert!(!activation.changed(control.current(), &second, Fast, true));
+        // Leaving a hook-owned client (e.g. rotating to Codex) re-arms standby.
+        assert!(activation.changed(control.current(), &second, Fast, false));
         control.set_enabled(false);
         control.set_enabled(true);
-        assert!(activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &second, Fast, false));
         control.set_enabled(false);
-        assert!(activation.changed(control.current(), &second, Fast));
-        assert!(!activation.changed(control.current(), &second, Fast));
+        assert!(activation.changed(control.current(), &second, Fast, false));
+        assert!(!activation.changed(control.current(), &second, Fast, false));
     }
 
     #[test]
@@ -10659,13 +10705,14 @@ mod tests {
         };
 
         let claude_settings = ["--settings", r#"{"skipWorkflowUsageWarning":true}"#];
+        let claude_auto = launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true);
         assert_eq!(
-            launch(&claude, &["--model", "opus"], ApprovalMode::Auto, true),
-            [
-                &["--permission-mode", "auto", "--model", "opus"][..],
-                &claude_settings,
-            ]
-            .concat()
+            &claude_auto[..5],
+            ["--permission-mode", "auto", "--model", "opus", "--settings"]
+        );
+        assert!(
+            vapor_providers::approval_hook::is_vapor_claude_settings(&claude_auto[5]),
+            "{claude_auto:?}"
         );
         for explicit in [
             &["--permission-mode", "plan"][..],
@@ -10683,14 +10730,20 @@ mod tests {
             [&["--model", "opus"][..], &claude_settings].concat()
         );
 
+        let agy_auto = launch(
+            &agy,
+            &["--model", "gemini-4-neon"],
+            ApprovalMode::Auto,
+            true,
+        );
+        assert_eq!(agy_auto[0], "--add-dir");
+        assert!(
+            vapor_providers::approval_hook::is_vapor_agy_hook_dir(&agy_auto[1]),
+            "{agy_auto:?}"
+        );
         assert_eq!(
-            launch(
-                &agy,
-                &["--model", "gemini-4-neon"],
-                ApprovalMode::Auto,
-                true
-            ),
-            vec!["--mode", "auto", "--model", "gemini-4-neon"]
+            &agy_auto[2..],
+            ["--mode", "auto", "--model", "gemini-4-neon"]
         );
         for explicit in [
             &["--mode", "plan"][..],

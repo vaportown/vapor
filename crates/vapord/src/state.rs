@@ -476,6 +476,8 @@ struct RuntimeNotes {
     /// The approval requests wrappers reported, for timelines.
     approvals: crate::approvals::ApprovalHistory,
     approval_controls: crate::session_approval::Sessions,
+    /// Persistent warm mid-tier standby judge shared by native PreToolUse / PermissionRequest hooks.
+    hook_judge_standby: StdMutex<vapor_providers::judge::JudgeStandby>,
     /// The forge landings read and the supervisor's wake.
     landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
@@ -554,6 +556,7 @@ impl Default for RuntimeNotes {
             approval_order: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
             approval_controls: crate::session_approval::Sessions::default(),
+            hook_judge_standby: StdMutex::new(vapor_providers::judge::JudgeStandby::default()),
             landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
             rex_sessions: Mutex::default(),
@@ -4622,6 +4625,10 @@ impl DaemonState {
 
     pub(crate) fn approval_controls(&self) -> &crate::session_approval::Sessions {
         &self.inner.runtime.approval_controls
+    }
+
+    pub(crate) fn hook_judge_standby(&self) -> &StdMutex<vapor_providers::judge::JudgeStandby> {
+        &self.inner.runtime.hook_judge_standby
     }
 
     pub(crate) fn mission_checkpoint_reminders(&self) -> bool {

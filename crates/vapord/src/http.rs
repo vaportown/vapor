@@ -232,9 +232,14 @@ fn scoped_router(
                 "/v1/sessions/{id}/inbox/{message}",
                 post(crate::inbox::settle),
             )
-            // Courteous session messaging, PR shepherding, and landings either
-            // inject prompts into live sessions or run `gh` with the person's
-            // forge sign-in, so their routes sit behind the local page guard.
+            // Native approval hooks, courteous session messaging, PR shepherding,
+            // and landings sit behind the local page guard.
+            .merge(crate::events_v2::guarded(
+                crate::approvals::hook_routes(),
+                state.clone(),
+                rule,
+                auth_token.clone(),
+            ))
             .merge(crate::events_v2::guarded(
                 crate::inbox::messaging_routes(),
                 state.clone(),

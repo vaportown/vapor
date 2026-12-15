@@ -21,8 +21,9 @@ pub(super) enum Decision {
 }
 
 pub(super) fn large(request: &ApprovalRequest) -> bool {
-    // Six uncertain joins already fit the inline path on every client.
-    request.provider == vapor_vt::ProviderKind::Codex && request.readings.len() > 64
+    // Six uncertain joins (64 readings) fit the inline path on every client; larger
+    // sets offload to the background worker regardless of provider.
+    request.readings.len() > 64
 }
 
 pub(super) fn decide(

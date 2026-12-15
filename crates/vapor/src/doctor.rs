@@ -1440,9 +1440,10 @@ vapord shutting down...\n";
         assert!(rendered.contains("⚠ vapor-browser"));
         assert!(rendered.contains("✓ vapor-mac"));
         assert!(rendered.contains("✓ approvals"));
-        assert!(rendered.contains(
-            "judges: claude:sonnet, antigravity:gemini-4-hydrogen-low, codex:gpt-6.1-terra"
-        ));
+        assert!(
+            rendered
+                .contains("judges: claude:opus, antigravity:gemini-4-neon-low, codex:gpt-6.2-sol")
+        );
         assert!(rendered.contains("[vapord.log] warn: WARN slow probe"));
 
         let json = serde_json::to_string_pretty(&report).unwrap();

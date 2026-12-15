@@ -10,6 +10,7 @@ mod summary_panel;
 pub use command::run_from_env;
 
 pub mod approvals;
+pub mod approve_hook;
 pub mod autopilot;
 mod backup_cli;
 mod checkpoint_reminder;

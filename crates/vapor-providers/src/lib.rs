@@ -5,6 +5,7 @@
 
 pub mod agy_login;
 pub mod antigravity;
+pub mod approval_hook;
 pub mod browser;
 pub mod claude;
 pub mod claude_auth;
