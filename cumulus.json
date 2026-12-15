@@ -546,6 +546,24 @@
       "mentions": ["VAPOR_INSTALL_DIR"],
       "review": "Read install.sh and verify the override in a temporary installation directory."
     },
+    "update.request": {
+      "maxAgeDays": 365,
+      "statement": "By default, Vapor asks vapor.town/api/update/check for updates. The request sends the product, version, channel, operating system, architecture, and installation method. If the endpoint fails, Vapor can read the latest release manifest from GitHub.",
+      "sources": [
+        {"path": "crates/vapor-update/src/check.rs", "line": "pub const DEFAULT_BASE: &str = \"https://vapor.town\";"},
+        {"path": "crates/vapor-update/src/settings.rs", "range": {"start": "base_url: var(\"VAPOR_UPDATE_URL\")", "end": ".unwrap_or_else(|| crate::check::DEFAULT_BASE.to_string()),"}},
+        {"path": "crates/vapor-update/src/check.rs", "line": "(std::env::consts::OS, std::env::consts::ARCH)"},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub fn check_url(base: &str, q: &Query<'_>) -> String {", "end": "q.install"}},
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "pub fn check(&self, channel: Channel) -> Result<Checked, UpdateError> {", "end": "let answer = self.fetch.get(&url, CHECK_LIMIT).and_then(|body| {"}},
+        {"path": "crates/vapor-update/src/check.rs", "range": {"start": "pub const GITHUB_LATEST_MANIFEST: &str =", "end": "\"https://github.com/vaportown/vapor/releases/latest/download/vapor-release.json\";"}},
+        {"path": "crates/vapor-update/src/lib.rs", "range": {"start": "Err(endpoint_error) => {", "end": "Err(UpdateError::NotProvisioned) => return Err(endpoint_error),"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "The check contacts", "context": "line"}
+      ],
+      "terms": ["`vapor.town/api/update/check`", "latest GitHub release"],
+      "review": "Compare the default URL and all six query fields with the request test. Run the offline fallback test with its signed release and with no trusted keys. Check the URL override separately."
+    },
     "update.rollout": {
       "maxAgeDays": 180,
       "statement": "A successful first background check retains its rollout seed in writable update state. The same seed selects the same bucket and stays out of the request. Critical updates and installs below the supported minimum skip the staged wait.",
@@ -805,6 +823,24 @@
       ],
       "terms": ["has exited before starting", "exited and launches"],
       "review": "Trace replacement admission, the progress check, and the final switch. Run the original-progress PTY test and the rotation properties. Correct a shared example in vaportown/.github before syncing it."
+    },
+    "rotation.pane": {
+      "maxAgeDays": 365,
+      "statement": "When a switch succeeds, Vapor displays the replacement in the same terminal pane and starts it in the session directory. If no replacement qualifies, the original stays visible.",
+      "sources": [
+        {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::NoAccountAvailable { reason, .. } => {", "end": "message: Some(reason.clone()),"}},
+        {"path": "crates/vapor/src/swap.rs", "contains": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "if still_at_limit {", "end": "park = Some(Park::new(Instant::now() + wait));"}},
+        {"path": "crates/vapor/src/swap.rs", "contains": "let mut spec = adapter.build_spawn_spec(\n            account,\n            &self.config.cwd,"},
+        {"path": "crates/vapor/src/swap.rs", "line": "cmd.cwd(&spec.cwd);"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let replacement = pending_pty", "end": "*active = replacement;"}},
+        {"path": "crates/vapor/src/swap.rs", "line": ".paint_screen(host_out)"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "If the switch succeeds,", "context": "line"}
+      ],
+      "terms": ["takes over the pane", "original stays visible"],
+      "review": "Run the terminal tests for a successful handoff, a repeated offer, and a pool waiting for a reset. Compare the working directories of both mock clients. Confirm the original can write to the pane after the pool runs out."
     },
     "rotation.handoff": {
       "maxAgeDays": 365,

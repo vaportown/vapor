@@ -616,11 +616,13 @@ mod unix_e2e {
         fs::create_dir_all(&cfg_a).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
 
+        // Both scripts live in the session directory. Check it from inside each child.
+        let check_dir = r#"[ . -ef "${0%/*}" ] || { echo wrong-directory; exit 9; }"#;
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(
             &script_a,
             &format!(
-                "#!/bin/sh\ncat '{}'\nsleep 30\n",
+                "#!/bin/sh\n{check_dir}\ncat '{}'\nsleep 30\n",
                 frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU)
             ),
         );
@@ -632,7 +634,7 @@ mod unix_e2e {
                 "#!/bin/sh\n\
                  stty -echo\n\
                  cat '{}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line\n{check_dir}\n\
                  printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
                  exit 0\n",
                 frame_file(&dir, "idle", samples::CLAUDE_IDLE)
@@ -1305,7 +1307,8 @@ mod unix_e2e {
             &original,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -icanon -echo\ncat '{menu}'\n\
-                 IFS= read -r ack < '{}' || exit 2\nexit 0\n",
+                 IFS= read -r ack < '{}' || exit 2\n\
+                 printf 'ORIGINAL_AFTER_EXHAUSTION\\r\\n'\nexit 0\n",
                 fifo.display()
             ),
         );
@@ -1365,6 +1368,11 @@ mod unix_e2e {
         let captured = host_out.as_string();
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            captured.contains("ORIGINAL_AFTER_EXHAUSTION"),
+            "captured:\n{captured}"
+        );
+        assert_eq!(outcome.active_account_id, AccountId("claude:a".to_string()));
         assert_eq!(*replacements.lock().unwrap(), 1, "captured:\n{captured}");
         assert_eq!(
             needs_you_kinds(&events.lock().unwrap()).first(),

@@ -161,6 +161,13 @@
       "after": "All candidates exit 1.",
       "expect": ["review.passages"]
     },
+    "discovery.unchanged": {
+      "kind": "document",
+      "path": "AGENTS.md",
+      "before": "to find matches in unchanged text.",
+      "after": "to search only the changed lines.",
+      "expect": ["review.passages"]
+    },
     "discovery.control": {
       "kind": "document",
       "path": "AGENTS.md",
@@ -2445,26 +2452,68 @@
       "expect": [],
       "expectBroken": []
     },
+    "update.request-host": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "pub const DEFAULT_BASE: &str = \"https://vapor.town\";",
+      "after": "pub const DEFAULT_BASE: &str = \"https://example.invalid\";",
+      "expect": ["update.request"],
+      "expectBroken": ["update.request"]
+    },
+    "update.request-platform": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "(std::env::consts::OS, std::env::consts::ARCH)",
+      "after": "(\"linux\", \"x86_64\")",
+      "expect": ["update.request"],
+      "expectBroken": ["update.request"]
+    },
+    "update.request-latest": {
+      "path": "crates/vapor-update/src/check.rs",
+      "before": "/vapor/releases/latest/download/vapor-release.json",
+      "after": "/vapor/releases/download/v0.1.0/vapor-release.json",
+      "expect": ["update.request"],
+      "expectBroken": ["update.request"]
+    },
+    "update.request-fallback": {
+      "path": "crates/vapor-update/src/lib.rs",
+      "before": "let manifest = match self.manifest(check::GITHUB_LATEST_MANIFEST) {",
+      "after": "let manifest = match self.manifest(&url) {",
+      "expect": ["update.request", "update.rollback"],
+      "expectBroken": []
+    },
+    "update.request-fields": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "It sends the product, version, channel, operating system, architecture, and installation method.",
+      "after": "It also sends the current project path.",
+      "expect": ["update.request"]
+    },
+    "update.request-github": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "can fall back to the latest GitHub release",
+      "after": "never consults GitHub",
+      "expect": ["update.request"]
+    },
     "update.query-format": {
       "path": "crates/vapor-update/src/check.rs",
       "before": "&arch={}&install={}",
       "after": "&arch={}&install={}&seed=sample",
-      "expect": ["update.rollout"],
+      "expect": ["update.request", "update.rollout"],
       "expectBroken": []
     },
     "update.query-install": {
       "path": "crates/vapor-update/src/check.rs",
       "before": "        q.install\n",
       "after": "        q.arch\n",
-      "expect": ["update.rollout"],
-      "expectBroken": ["update.rollout"]
+      "expect": ["update.request", "update.rollout"],
+      "expectBroken": ["update.request", "update.rollout"]
     },
     "update.query-fetch": {
       "path": "crates/vapor-update/src/lib.rs",
       "before": "let answer = self.fetch.get(&url, CHECK_LIMIT).and_then(|body| {",
       "after": "let answer = self.fetch.get(&format!(\"{url}&seed=sample\"), CHECK_LIMIT).and_then(|body| {",
-      "expect": ["update.rollout"],
-      "expectBroken": ["update.rollout"]
+      "expect": ["update.request", "update.rollout"],
+      "expectBroken": ["update.request", "update.rollout"]
     },
     "update.query-control": {
       "path": "crates/vapor-update/src/lib.rs",
@@ -2869,12 +2918,12 @@
       "expect": ["update.restart"],
       "expectBroken": []
     },
-    "update.settings-control": {
+    "update.request-override": {
       "path": "crates/vapor-update/src/settings.rs",
       "before": "base_url: var(\"VAPOR_UPDATE_URL\")",
       "after": "base_url: var(\"VAPOR_TEST_URL\")",
-      "expect": [],
-      "expectBroken": []
+      "expect": ["update.request"],
+      "expectBroken": ["update.request"]
     },
     "update.restart-control": {
       "path": "crates/vapord/src/update.rs",
@@ -3142,6 +3191,76 @@
       "before": "\"run\": [\"cargo\",\"test\"",
       "after": "\"run\": [\"cargo\",\"test\",\"--release\"",
       "expect": ["development.checks", "terminal.replay"]
+    },
+    "rotation.pane-empty": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {",
+      "after": "Ok(None) => {\n                            return Err(\"no replacement\".into());\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-running": {
+      "path": "crates/vapor-core/src/rotation.rs",
+      "before": "self.tried_accounts.clear();\n                    self.replacement_user_typed = false;\n                    self.phase = RotationPhase::Running;",
+      "after": "self.active_lease = None;\n                    self.phase = RotationPhase::Running;",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-wait": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "park = Some(Park::new(Instant::now() + wait));",
+      "after": "return Err(\"no replacement\".into());",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-directory": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "let mut spec = adapter.build_spawn_spec(\n            account,\n            &self.config.cwd,",
+      "after": "let mut spec = adapter.build_spawn_spec(\n            account,\n            \"/\",",
+      "expect": ["mission.effort", "rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-child": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "cmd.cwd(&spec.cwd);",
+      "after": "cmd.cwd(\"/\");",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-attach": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "*active = replacement;",
+      "after": "drop(replacement);",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-draw": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "\n                        .paint_screen(host_out)\n",
+      "after": "\n                        .paint_screen(&mut std::io::sink())\n",
+      "expect": ["rotation.pane"],
+      "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-control": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "failed to draw replacement screen: {e}",
+      "after": "failed to paint replacement screen: {e}",
+      "expect": [],
+      "expectBroken": []
+    },
+    "rotation.pane-cwd-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "the new process takes over the pane in the same directory",
+      "after": "the new process opens a separate pane in the home directory",
+      "expect": ["rotation.pane"]
+    },
+    "rotation.pane-empty-copy": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "If no replacement qualifies, the original stays visible.",
+      "after": "If no replacement qualifies, Vapor closes the original.",
+      "expect": ["rotation.pane"]
     },
     "rotation.recheck": {
       "path": "crates/vapor-core/src/rotation.rs",
