@@ -1502,11 +1502,8 @@ pub(crate) mod tests {
     /// events lead back to the firing at position 7.
     pub(crate) fn with_started(
         label: &str,
-    ) -> (DaemonState, std::path::PathBuf, vapor_proto::TaskRecord) {
-        let dir =
-            std::env::temp_dir().join(format!("vapord-deadline-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    ) -> (crate::TempDir, DaemonState, vapor_proto::TaskRecord) {
+        let dir = crate::TempDir::new(&format!("vapord-deadline-{label}"));
         let state = DaemonState::load_or_new(
             vapor_core::RoutingPolicy::default(),
             Some(dir.join("pool.json")),
@@ -1523,7 +1520,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         state.vapor_store().unwrap().upsert_task(&task).unwrap();
-        (state, dir, task)
+        (dir, state, task)
     }
 
     /// Another process holds `vapor.db`'s write lock, and other store work holds the
@@ -1695,7 +1692,7 @@ pub(crate) mod tests {
     // on the store, and the append gets the 10 ms that leaves, not 50 more.
     #[test]
     fn the_lookup_and_the_append_share_one_deadline() {
-        let (state, dir, task) = with_started("forty");
+        let (dir, state, task) = with_started("forty");
         let (other, writer) = hold_store(&state, &dir, &task);
         let other = StdMutex::new(Some(other));
         let release: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -1710,14 +1707,13 @@ pub(crate) mod tests {
         assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
         assert_eq!(cause_at(&state, seq.unwrap()), Some(7));
         assert_eq!(state.event_log().lost().0, 0);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // The lookup waits out the whole deadline: the append is not tried, and the
     // event counts as lost once.
     #[test]
     fn a_lookup_that_uses_the_whole_deadline_skips_the_append() {
-        let (state, dir, task) = with_started("whole");
+        let (dir, state, task) = with_started("whole");
         let head = state.vapor_store().unwrap().event_head().unwrap();
         let (other, writer) = hold_store(&state, &dir, &task);
         let clock = Stepping::new(None, None);
@@ -1730,21 +1726,19 @@ pub(crate) mod tests {
         assert_eq!(granted(&state), vec![Duration::ZERO]);
         assert_eq!(state.event_log().lost().0, 1);
         assert_eq!(state.vapor_store().unwrap().event_head().unwrap(), head);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // With the store free, the lookup takes none of the deadline and the append gets
     // all of it, for an event about a started session and for any other.
     #[test]
     fn a_free_store_gives_the_append_the_whole_deadline() {
-        let (state, dir, task) = with_started("free");
+        let (_dir, state, task) = with_started("free");
         state.set_event_clock(Stepping::new(Some(Duration::ZERO), None));
         let seq = record(&state, task);
         record_harness_removed(&state, &AccountId("claude:work".into()));
         assert_eq!(granted(&state), vec![APPEND_BUSY, APPEND_BUSY]);
         assert_eq!(cause_at(&state, seq.unwrap()), Some(7));
         assert_eq!(state.event_log().lost().0, 0);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // The same through `emit_event`, the path a wrapper's v1 emit and the relay
@@ -1752,7 +1746,7 @@ pub(crate) mod tests {
     // the append gets the 10 ms that leaves.
     #[test]
     fn an_emitted_event_shares_one_deadline_between_lookup_and_append() {
-        let (state, dir, task) = with_started("emitted");
+        let (dir, state, task) = with_started("emitted");
         let (other, writer) = hold_store(&state, &dir, &task);
         let other = StdMutex::new(Some(other));
         let release: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -1769,7 +1763,6 @@ pub(crate) mod tests {
         assert_eq!(granted(&state), vec![Duration::from_millis(10)]);
         let head = state.vapor_store().unwrap().event_head().unwrap();
         assert_eq!(cause_at(&state, head), Some(7));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A session update waits more than 50 ms behind another publish for its place
@@ -1777,7 +1770,7 @@ pub(crate) mod tests {
     // whole deadline, and the event is recorded.
     #[test]
     fn a_wait_for_the_publish_order_does_not_spend_the_deadline() {
-        let (state, dir, task) = with_started("ordered");
+        let (_dir, state, task) = with_started("ordered");
         let head = state.vapor_store().unwrap().event_head().unwrap();
         let clock = Stepping::new(None, None);
         state.set_event_clock(clock.clone());
@@ -1793,7 +1786,6 @@ pub(crate) mod tests {
         assert_eq!(granted(&state), vec![APPEND_BUSY]);
         assert_eq!(state.event_log().lost().0, 0);
         assert!(state.vapor_store().unwrap().event_head().unwrap() > head);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A wrapper report waits more than 50 ms for the session table, which a save of
@@ -1801,7 +1793,7 @@ pub(crate) mod tests {
     // gets the whole deadline, and the event is recorded.
     #[test]
     fn a_wait_for_the_session_table_does_not_spend_the_deadline() {
-        let (state, dir, _) = with_started("table");
+        let (_dir, state, _) = with_started("table");
         let head = state.vapor_store().unwrap().event_head().unwrap();
         let clock = Stepping::new(None, None);
         state.set_event_clock(clock.clone());
@@ -1825,6 +1817,5 @@ pub(crate) mod tests {
         let (seq, _) = emitter.join().unwrap();
         assert_eq!(granted(&state), vec![APPEND_BUSY]);
         assert!(seq.is_some_and(|seq| seq > head));
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

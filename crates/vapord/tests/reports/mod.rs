@@ -11,8 +11,6 @@
 //! These run inside the `daemon_api` test binary, as the trigger tests do.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,27 +24,22 @@ use vapord::http::serve_tcp;
 use vapord::state::DaemonState;
 
 const TOKEN: &str = "local-secret";
-static DIRS: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "vapord-reports-{label}-{}-{}",
-        std::process::id(),
-        DIRS.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(label: &str) -> crate::support::TempDir {
+    crate::support::TempDir::new(&format!("vapord-reports-{label}"))
 }
 
-async fn serve(state: DaemonState, token: &str) -> SocketAddr {
+async fn serve_owned(state: DaemonState, token: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     state.set_local_token(token.into());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = serve_tcp(listener, state).await;
     });
-    addr
+    (addr, handle)
+}
+
+async fn serve(state: DaemonState, token: &str) -> SocketAddr {
+    serve_owned(state, token).await.0
 }
 
 async fn raw(addr: SocketAddr, head: &str, body: &str) -> (u16, Value) {
@@ -446,17 +439,20 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
-    let addr = serve(first.clone(), TOKEN).await;
+    let (addr, first_server) = serve_owned(first.clone(), TOKEN).await;
     let (_, pair) = report(addr, TOKEN, "r1", &started("s1")).await;
     let wrapper = pair["wrapper_token"].as_str().unwrap().to_owned();
     assert_eq!(report(addr, &wrapper, "r2", &ended("s1")).await.0, 200);
+    first_server.abort();
+    let _ = first_server.await;
+    drop(first);
 
     let second =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
     let mut rx = second.subscribe();
-    let addr = serve(second, "local-after-restart").await;
+    let (addr, second_server) = serve_owned(second, "local-after-restart").await;
     assert_eq!(report(addr, &wrapper, "r2", &ended("s1")).await.0, 401);
     let (status, again) = report(addr, "local-after-restart", "r2", &ended("s1")).await;
     assert_eq!(status, 200, "{again}");
@@ -466,6 +462,6 @@ async fn after_a_restart_the_local_token_is_presented_again_and_nothing_repeats(
         rx.try_recv().is_err(),
         "the repeat went out to v1 subscribers again"
     );
-    drop(first);
-    let _ = std::fs::remove_dir_all(dir);
+    second_server.abort();
+    let _ = second_server.await;
 }

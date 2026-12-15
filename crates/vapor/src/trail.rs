@@ -1367,7 +1367,7 @@ mod tests {
                 &["--model", "m", "--", "-c not an option"],
             ),
         ];
-        let home = std::env::temp_dir();
+        let home = tempfile::tempdir().unwrap();
         for (kind, program, argv) in launches {
             let plain = vapor_core::SpawnSpec {
                 program: program.into(),
@@ -1377,7 +1377,7 @@ mod tests {
                 initial_prompt_via_queue: true,
             };
             let mut primed = plain.clone();
-            vapor_providers::primer::apply(kind, &mut primed, Some(&home));
+            vapor_providers::primer::apply(kind, &mut primed, Some(home.path()));
             assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");
             assert_eq!(
                 local_subscription(&primed, kind),

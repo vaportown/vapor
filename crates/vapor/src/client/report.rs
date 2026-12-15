@@ -744,12 +744,32 @@ mod tests {
         (ep, seen)
     }
 
-    fn token_file(label: &str, token: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("vapor-report-{label}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("local-token");
+    #[must_use]
+    struct TokenFile {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    impl TokenFile {
+        fn path(&self) -> PathBuf {
+            self.path.clone()
+        }
+    }
+
+    impl AsRef<std::path::Path> for TokenFile {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    fn token_file(label: &str, token: &str) -> TokenFile {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("vapor-report-{label}-"))
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("local-token");
         std::fs::write(&path, format!("{token}\n")).unwrap();
-        path
+        TokenFile { _dir: dir, path }
     }
 
     fn started(session: &str) -> PoolEvent {
@@ -814,12 +834,8 @@ mod tests {
             })
         }))
         .await;
-        let reports = Reports::new(
-            Some(token_file("once", "local-secret")),
-            false,
-            None,
-            vec![],
-        );
+        let once = token_file("once", "local-secret");
+        let reports = Reports::new(Some(once.path()), false, None, vec![]);
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
         assert!(reports.holds_wrapper_token().await);
         assert_eq!(reports.session_token_for("s1").as_deref(), Some("s-1"));
@@ -852,16 +868,12 @@ mod tests {
 
         // The client's own bearer token, which may be the cloud token, is not what a
         // report sends: the client reports with the local token.
+        let cloud = token_file("cloud", "local-secret");
         let client = super::super::VaporClient {
             endpoint: Some(ep.clone()),
             fallback: None,
             bearer_token: Some("cloud-token".into()),
-            reports: Arc::new(Reports::new(
-                Some(token_file("cloud", "local-secret")),
-                false,
-                None,
-                vec![],
-            )),
+            reports: Arc::new(Reports::new(Some(cloud.path()), false, None, vec![])),
         };
         let before = seen.lock().unwrap().len();
         client.emit_event(&started("s3")).await.unwrap();
@@ -877,12 +889,8 @@ mod tests {
         // through v1 and never reads or sends the local token.
         let remote = DaemonEndpoint::parse("http://192.0.2.1:7845").unwrap();
         assert_eq!(reports.send(&remote, &ended("s1")).await, Sent::UseV1);
-        let inside = Reports::new(
-            Some(token_file("inside", "local-secret")),
-            true,
-            None,
-            vec![],
-        );
+        let inside_token = token_file("inside", "local-secret");
+        let inside = Reports::new(Some(inside_token.path()), true, None, vec![]);
         let before = seen.lock().unwrap().len();
         assert_eq!(inside.send(&ep, &ended("s1")).await, Sent::UseV1);
         assert!(inside.told().await[0].contains("VAPOR_SESSION_TOKEN"));
@@ -936,7 +944,7 @@ mod tests {
             }
         }))
         .await;
-        let reports = Reports::new(Some(file.clone()), false, None, vec![Duration::ZERO]);
+        let reports = Reports::new(Some(file.path()), false, None, vec![Duration::ZERO]);
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
         let first_role = reports.wrapper_generation();
         // The daemon restarts: it forgets w-1 and writes a new local token.
@@ -1038,13 +1046,9 @@ mod tests {
         }))
         .await;
         let screen = Screen::default();
-        let reports = Reports::new(
-            Some(token_file("screen", "local-secret")),
-            false,
-            None,
-            vec![],
-        )
-        .for_test(Duration::from_secs(5), Box::new(screen.clone()));
+        let screen_token = token_file("screen", "local-secret");
+        let reports = Reports::new(Some(screen_token.path()), false, None, vec![])
+            .for_test(Duration::from_secs(5), Box::new(screen.clone()));
         for _ in 0..12 {
             assert_eq!(reports.send(&ep, &ended("s1")).await, Sent::UseV1);
         }
@@ -1080,8 +1084,9 @@ mod tests {
     async fn a_hanging_daemon_costs_one_timeout_per_report() {
         let quick = Duration::from_millis(50);
         let (hung, seen) = mock(Arc::new(|_: &Seen| (0, json!({})))).await;
+        let hung_token = token_file("hung", "local-secret");
         let reports = Reports::new(
-            Some(token_file("hung", "local-secret")),
+            Some(hung_token.path()),
             false,
             None,
             vec![Duration::ZERO, Duration::ZERO],
@@ -1092,8 +1097,9 @@ mod tests {
         assert_eq!(lines(&seen).len(), 1, "one probe, not asked again");
 
         let (slow, seen) = mock(Arc::new(|seen: &Seen| meta(seen).unwrap_or((0, json!({}))))).await;
+        let slow_token = token_file("slow", "local-secret");
         let reports = Reports::new(
-            Some(token_file("slow", "local-secret")),
+            Some(slow_token.path()),
             false,
             None,
             vec![Duration::ZERO, Duration::ZERO],
@@ -1104,8 +1110,9 @@ mod tests {
 
         let (closing, seen) =
             mock(Arc::new(|seen: &Seen| meta(seen).unwrap_or((1, json!({}))))).await;
+        let closing_token = token_file("closing", "local-secret");
         let reports = Reports::new(
-            Some(token_file("closing", "local-secret")),
+            Some(closing_token.path()),
             false,
             None,
             vec![Duration::ZERO, Duration::ZERO],
@@ -1149,13 +1156,9 @@ mod tests {
             }))
             .await;
             let screen = Screen::default();
-            let reports = Reports::new(
-                Some(token_file("types", "local-secret")),
-                false,
-                None,
-                vec![],
-            )
-            .for_test(Duration::from_secs(5), Box::new(screen.clone()));
+            let types_token = token_file("types", "local-secret");
+            let reports = Reports::new(Some(types_token.path()), false, None, vec![])
+                .for_test(Duration::from_secs(5), Box::new(screen.clone()));
             assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
             assert_eq!(reports.send(&ep, &copied).await, Sent::Done);
             assert_eq!(lines(&seen).len(), sent, "{:?}", lines(&seen));
@@ -1194,13 +1197,9 @@ mod tests {
             (200, json!({"wrapper_token": "w-1"}))
         }))
         .await;
-        let reports = Reports::new(
-            Some(token_file("types-again", "local-secret")),
-            false,
-            None,
-            vec![],
-        )
-        .for_test(Duration::from_secs(5), Box::new(Screen::default()));
+        let types_again = token_file("types-again", "local-secret");
+        let reports = Reports::new(Some(types_again.path()), false, None, vec![])
+            .for_test(Duration::from_secs(5), Box::new(Screen::default()));
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
         // Read a moment ago: dropped without asking.
         assert_eq!(reports.send(&ep, &copied).await, Sent::Done);

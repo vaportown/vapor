@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -28,14 +29,19 @@ EARLY = (
 )
 
 
-def run(command, *, cwd=None, label=None):
+def run(command, *, cwd=None, label=None, env=None):
     binaries = []
     current = label
     mark = time.monotonic()
     if label:
         print(f"     Running {label} ({command[0]})", flush=True)
     with subprocess.Popen(
-        command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
     ) as process:
         for raw in process.stdout:
             now = time.monotonic()
@@ -203,11 +209,31 @@ def plan_suites(cargo, targets, expected):
     return groups, (cargo + ["--test", PTY, "--", "--quiet"], None, None)
 
 
-def run_suites(groups, pty):
+def test_temp_dir():
+    # macOS sets TMPDIR to a ~49-byte /var/folders/... path, leaving little room
+    # under the 104-byte Unix socket sun_path limit once a subfolder is added.
+    parent = tempfile.gettempdir()
+    base = (
+        "/tmp"
+        if os.name == "posix" and len(parent) > 40 and os.access("/tmp", os.W_OK | os.X_OK)
+        else None
+    )
+    return tempfile.TemporaryDirectory(prefix="vws-", dir=base)
+
+
+def temp_env(temp_dir):
+    env = dict(os.environ)
+    env["TMPDIR"] = temp_dir
+    env["TEMP"] = temp_dir
+    env["TMP"] = temp_dir
+    return env
+
+
+def run_suites(groups, pty, *, env=None):
     def invoke(job):
         command, cwd, label = job
         try:
-            return run(command, cwd=cwd, label=label)
+            return run(command, cwd=cwd, label=label, env=env)
         except OSError as exc:
             # Cargo arguments can contain private inline configuration.
             reason = os.strerror(exc.errno) if exc.errno else "launch failed"
@@ -228,15 +254,40 @@ def main():
     with open(targets_path) as reports:
         targets = read_targets(reports)
     expected = workspace_targets(cargo)
-    start = time.monotonic()
-    groups, pty = plan_suites(cargo, targets, expected)
-    results = run_suites(groups, pty)
-    elapsed = time.monotonic() - start
+    tmp = test_temp_dir()
+    leaks = []
+    cleanup_error = None
+    try:
+        env = temp_env(tmp.name)
+        start = time.monotonic()
+        groups, pty = plan_suites(cargo, targets, expected)
+        results = run_suites(groups, pty, env=env)
+        elapsed = time.monotonic() - start
+        leaks = sorted(os.listdir(tmp.name))
+    finally:
+        try:
+            tmp.cleanup()
+        except OSError as exc:
+            cleanup_error = exc
     binaries = [entry for _, group in results for entry in group]
     print("Slowest test binaries in this run:")
     for seconds, name in sorted(binaries, reverse=True)[:10]:
         print(f"  {seconds * 1000:6.0f} ms  {name}")
-    if any(code for code, _ in results):
+    if leaks:
+        shown = leaks[:20]
+        extra = f" (and {len(leaks) - len(shown)} more)" if len(leaks) > len(shown) else ""
+        print(
+            f"FAIL: workspace tests left {len(leaks)} entries in temporary directory{extra}:",
+            file=sys.stderr,
+        )
+        for name in shown:
+            print(f"  {name}", file=sys.stderr)
+    if cleanup_error is not None:
+        print(
+            f"FAIL: could not remove temporary test directory: {cleanup_error}",
+            file=sys.stderr,
+        )
+    if any(code for code, _ in results) or leaks or cleanup_error is not None:
         return 1
     Path(out_path).write_text(str(int(elapsed * 1000)))
     return 0

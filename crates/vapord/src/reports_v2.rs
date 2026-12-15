@@ -497,15 +497,12 @@ mod tests {
         );
     }
 
-    fn file_state(label: &str) -> (DaemonState, std::path::PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("vapord-report-{label}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn file_state(label: &str) -> (crate::TempDir, DaemonState) {
+        let dir = crate::TempDir::new(&format!("vapord-report-{label}"));
         let state =
             DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
                 .unwrap();
-        (state, dir)
+        (dir, state)
     }
 
     /// The log rows a report id names: type, trust, and subject.
@@ -535,7 +532,7 @@ mod tests {
     #[test]
     fn an_exit_before_the_first_report_cannot_leave_an_approval_waiting() {
         use vapor_proto::ApprovalState;
-        let (state, dir) = file_state("late-approval");
+        let (_dir, state) = file_state("late-approval");
         state.emit_event(PoolEvent::SessionEnded {
             session_id: SessionId("s1".into()),
             account_id: AccountId("claude:a".into()),
@@ -576,8 +573,6 @@ mod tests {
             state.session_approvals("s1").unwrap()[1].state,
             ApprovalState::Reviewing
         );
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // spec[verify timeline.approval.shown]
@@ -585,7 +580,7 @@ mod tests {
     #[test]
     fn only_an_internal_request_and_exit_produce_an_internal_withdrawal() {
         use vapor_events::Origin;
-        let (state, dir) = file_state("inferred-withdrawal");
+        let (dir, state) = file_state("inferred-withdrawal");
         let legacy = Origin {
             trust: vapor_events::Trust::Legacy,
             ..Origin::INTERNAL
@@ -638,13 +633,11 @@ mod tests {
                 .unwrap();
             assert_eq!(rows, [(expected.to_string(), "session.ended".to_string())]);
         }
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn stale_approval_reports_are_acknowledged_without_a_retry_or_log_entry() {
-        let (state, dir) = file_state("first-approval");
+        let (dir, state) = file_state("first-approval");
         let event = |status| approval("s1", "s1/1", status);
         let mut rx = state.subscribe();
         accepted(
@@ -663,13 +656,11 @@ mod tests {
         }
         assert_eq!(state.event_log().lost().0, lost);
         assert_eq!(broadcasts(&mut rx), 0);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_reconnected_wrapper_cannot_reopen_its_retained_answer() {
-        let (state, dir) = file_state("retained-approval");
+        let (dir, state) = file_state("retained-approval");
         let report = |id, session, key, status| {
             body(id, "approval.decided", &approval(session, key, status))
         };
@@ -709,13 +700,11 @@ mod tests {
             &report("other", "wrap-b", "wrap-b/1", "escalated"),
         );
         assert_eq!(broadcasts(&mut rx), 2);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn an_unauthenticated_legacy_report_cannot_block_the_wrappers_own_decision() {
-        let (state, dir) = file_state("approval-ingress");
+        let (dir, state) = file_state("approval-ingress");
         let event = |status| approval("s1", "s1/1", status);
         let legacy = vapor_events::Origin {
             trust: vapor_events::Trust::Legacy,
@@ -738,13 +727,11 @@ mod tests {
         let mut rx = state.subscribe();
         state.emit_event_as(event("escalated"), legacy);
         assert_eq!(broadcasts(&mut rx), 0);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_lost_append_of_an_applied_escalation_recovers_after_the_answer() {
-        let (state, dir) = file_state("late-approval-append");
+        let (dir, state) = file_state("late-approval-append");
         state.vapor_store().unwrap();
         let database = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
         database.execute_batch("CREATE TRIGGER block_one BEFORE INSERT ON events
@@ -779,8 +766,6 @@ mod tests {
         let rows = state.session_approvals("s1").unwrap();
         assert_eq!(rows[0].state, vapor_proto::ApprovalState::Answered);
         drop(database);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -811,7 +796,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_new_report_by_the_wrapper_on_its_harness_marks_the_limit() {
-        let (state, dir) = file_state("new-limit");
+        let (dir, state) = file_state("new-limit");
         let owner = SessionId("s1".into());
         let provider = ProviderKind::Claude;
         let leased = AccountId("claude:a".into());
@@ -960,7 +945,7 @@ mod tests {
     // again. A third copy changes nothing at all.
     #[tokio::test]
     async fn a_report_the_log_did_not_take_is_refused_and_its_repeat_only_records_it() {
-        let (state, dir) = file_state("unlogged");
+        let (dir, state) = file_state("unlogged");
         state
             .adopt_session(AdoptSessionRequest {
                 native_session_id: None,
@@ -1088,15 +1073,13 @@ mod tests {
         let approvals = state.session_approvals("s1").unwrap();
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0].state, vapor_proto::ApprovalState::Approved);
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // When the store cannot say whether it holds a report, the report is refused with
     // 503 and nothing is applied or broadcast.
     #[tokio::test]
     async fn a_report_is_refused_when_the_store_cannot_be_asked() {
-        let (state, dir) = file_state("unasked");
+        let (dir, state) = file_state("unasked");
         let mut rx = state.subscribe();
         accepted(
             &state,
@@ -1126,8 +1109,6 @@ mod tests {
             Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, _))
         ));
         assert_eq!((first > 0, broadcasts(&mut rx)), (true, 0));
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A report sent with the local token is the person's, for any kind and any
@@ -1136,7 +1117,7 @@ mod tests {
     // to; any other report of the person's for that session is applied without them.
     #[tokio::test]
     async fn the_person_gets_a_sessions_tokens_only_once_and_reports_any_kind() {
-        let (state, dir) = file_state("person");
+        let (dir, state) = file_state("person");
         let first = accepted(
             &state,
             &Writer::Person,
@@ -1187,7 +1168,5 @@ mod tests {
         );
         assert!(tokens_of(&fresh).is_some());
         assert_eq!(logged(&dir, "report/s2/r1")[0].1, "internal");
-        drop(state);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

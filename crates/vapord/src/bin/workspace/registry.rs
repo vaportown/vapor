@@ -324,11 +324,11 @@ mod exchange_tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = Transport::new(&origin, "").unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "vapor-registry-http-{}-{}",
-            std::process::id(),
-            vapord::DaemonState::now_secs()
-        ));
+        let dir = tempfile::Builder::new()
+            .prefix("vapor-registry-http-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("registry.db");
         let job = |action: &str, token: Option<String>| Request {
             host: "fixture".into(),
             database: Some(path.clone()),
@@ -417,6 +417,5 @@ mod exchange_tests {
         );
         drop(db);
         server.abort();
-        std::fs::remove_file(path).unwrap();
     }
 }
