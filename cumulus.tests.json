@@ -22,6 +22,26 @@
       "after": "## Reopen a conversation",
       "expect": []
     },
+    "health.screen-labels-thinking": {
+      "path": "crates/vapor/src/health.rs",
+      "before": "thinking_label_range_ms: range(work.model_ms),",
+      "after": "thinking_label_range_ms: range(work.tool_ms),",
+      "expect": ["health.screen-labels"],
+      "expectBroken": ["health.screen-labels"]
+    },
+    "health.screen-labels-control": {
+      "path": "crates/vapor/src/health.rs",
+      "before": "Screen label coverage  {share:.1}%",
+      "after": "Classified time  {share:.1}%",
+      "expect": []
+    },
+    "health.screen-labels-qualifier": {
+      "kind": "document",
+      "path": "docs/health.md",
+      "before": "every observed interval was unclassified",
+      "after": "no interval was observed",
+      "expect": ["health.screen-labels"]
+    },
     "health.launch-timing-attachment": {
       "path": "crates/vapor/src/health.rs",
       "before": "if dispatches.output > 0 || dispatches.attached > 0 {",
@@ -1479,13 +1499,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.75 | 22.25 |",
-      "after": "| Linux ARM64 (musl) | 15 | 22.25 |",
+      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
+      "after": "| Linux ARM64 (musl) | 15 | 22.5 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 15.75",
+      "before": "\"imageMiB\": 15.875",
       "after": "\"imageMiB\": 14.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -2816,7 +2836,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 22.25",
+      "before": "\"executablesMiB\": 22.5",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -7542,14 +7562,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.25",
+      "before": "\"imageMiB\": 18.375",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.0",
+      "before": "\"executablesMiB\": 27.125",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -7577,14 +7597,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.75 | 22.25 |",
+      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.5",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.625",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

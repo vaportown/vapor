@@ -53,17 +53,8 @@ impl DaemonState {
             }
             tasks.allow_pane_registration(Some(&req.block), Some(&id))?;
             let settings = files.consume(&item).map_err(|_| conflict())?;
-            let allowed = settings.continue_work && item.working && interrupted(&task);
-            task.rex_session = pane.session;
-            task.rex_window = pane.window;
-            task.rex_block = Some(req.block);
-            task.session_id = Some(req.session);
-            task.pid = Some(req.pid);
-            task.attention = None;
-            task.state = TaskState::Launching;
-            task.headline = "Reopening in Rex".into();
-            task.facets.remove(LOST_FACET);
-            task.updated_at_secs = Self::now_secs();
+            let allowed = settings.continue_work && item.working && interrupted(&task, &db);
+            reopen(&mut task, req, pane, &item.account, &item.conversation);
             tasks.upsert(task.clone());
             tasks.flush(&db, Self::now_secs())?;
             Ok((item, task, allowed))
@@ -107,33 +98,48 @@ impl DaemonState {
     fn confirm_rex_pane(&self, item: &Checkpoint, req: &Claim) -> Option<Pane> {
         let view = self.inner.rex_client.recovery_view(&req.block)?;
         let pane = view.pane?;
-        if pane.foreground != Some(req.pid)
-            || item
-                .server
-                .as_ref()
-                .is_some_and(|s| s.host_id != view.server.host_id)
-        {
+        if pane.foreground != Some(req.pid) || !item.admits(&req.block, &view.server) {
             return None;
         }
-        let allowed = match &item.replacement {
-            None => req.block == item.block,
-            Some(next) => {
-                req.block != item.block
-                    && pane.root == Some(req.pid)
-                    && next.server == view.server
-                    && next.title == pane.label
-                    && next.session.as_ref().is_none_or(|s| s == &pane.session)
+        if req.block != item.block {
+            let next = item.replacement.as_ref()?;
+            if pane.root != Some(req.pid)
+                || next.title != pane.label
+                || next.session.as_ref().is_some_and(|s| s != &pane.session)
+            {
+                return None;
             }
-        };
-        allowed.then_some(pane)
+        }
+        Some(pane)
     }
 }
 
 type Saved = std::collections::HashMap<String, Checkpoint>;
 type Closed = std::collections::HashSet<String>;
 
-fn interrupted(task: &TaskRecord) -> bool {
-    task.attention.is_none()
+fn reopen(
+    task: &mut TaskRecord,
+    req: Claim,
+    pane: Pane,
+    account: &vapor_proto::AccountId,
+    conversation: &str,
+) {
+    task.rex_session = pane.session;
+    task.rex_window = pane.window;
+    task.rex_block = Some(req.block);
+    task.session_id = Some(req.session);
+    task.pid = Some(req.pid);
+    task.attention = None;
+    task.state = TaskState::Launching;
+    task.headline = "Reopening in Rex".into();
+    // Manual resume looks for an owner under this same lock. A fast claim
+    // may precede the first native ID report or the sweep that records it.
+    crate::tasks::note_conversation(task, task.provider, account, Some(conversation));
+    task.updated_at_secs = DaemonState::now_secs();
+}
+
+fn interrupted(task: &TaskRecord, db: &vapor_store::VaporStore) -> bool {
+    let working = task.attention.is_none()
         && match task.state {
             TaskState::Working => true,
             TaskState::Failed => task
@@ -141,7 +147,21 @@ fn interrupted(task: &TaskRecord) -> bool {
                 .get(LOST_FACET)
                 .is_some_and(|f| f["working"] == true),
             _ => false,
-        }
+        };
+    let (Some(host), Some(session)) = (&task.host_id, &task.session_id) else {
+        return false;
+    };
+    // The person's Off can land after the wrapper's last checkpoint.
+    // Read the old binding while holding the task write lock.
+    working
+        && db
+            .session_approval(&vapor_proto::session_approval::Subject {
+                host_id: host.0.clone(),
+                task_id: task.id.clone(),
+                created_at_secs: task.created_at_secs,
+                session_id: session.0.clone(),
+            })
+            .is_ok_and(|(_, enabled)| enabled)
 }
 
 fn pending(task: &TaskRecord) -> bool {
@@ -305,7 +325,6 @@ impl DaemonState {
                     let Some(item) = files.get(&key) else { return };
                     if item.host != *state.host_id()
                         || item.server.is_none()
-                        || item.replacement.is_some()
                         || !item.processes_gone()
                     {
                         return;
@@ -313,6 +332,13 @@ impl DaemonState {
                     let Some(view) = state.inner.rex_client.recovery_view(&item.block) else {
                         return;
                     };
+                    if item
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|r| !view.server.restarted_from(&r.server))
+                    {
+                        return;
+                    }
                     let action = action(item.server.as_ref(), &view, Self::now_secs());
                     if action == Action::Wait {
                         return;
@@ -382,6 +408,60 @@ mod tests {
             host_id: host.into(),
             instance_id: instance.into(),
         }
+    }
+
+    fn working() -> TaskRecord {
+        serde_json::from_value(json!({
+            "id":"original","host_id":"local","session_id":"before","provider":"claude",
+            "account_id":"claude:work","cwd":"/work","project":"project","title":"work","rex_session":"project",
+            "prompt":"","headline":"","created_at_secs":2,"updated_at_secs":10,"state":"working"
+        })).unwrap()
+    }
+
+    #[test]
+    fn an_off_decision_after_the_last_working_checkpoint_vetoes_continuation() {
+        use vapor_proto::session_approval::Subject;
+        let db = vapor_store::VaporStore::open_in_memory("local").unwrap();
+        let mut task = working();
+        let subject = Subject {
+            host_id: "local".into(),
+            task_id: task.id.clone(),
+            created_at_secs: task.created_at_secs,
+            session_id: "before".into(),
+        };
+        assert!(interrupted(&task, &db));
+        assert_eq!(
+            db.change_session_approval(&subject, 1, false).unwrap(),
+            Some((2, false))
+        );
+        assert!(!interrupted(&task, &db));
+        task.state = TaskState::Failed;
+        task.facets
+            .insert(LOST_FACET.to_owned(), json!({"working":true}));
+        assert!(!interrupted(&task, &db));
+        assert_eq!(
+            db.change_session_approval(&subject, 2, true).unwrap(),
+            Some((3, true))
+        );
+        assert!(interrupted(&task, &db));
+    }
+
+    #[test]
+    fn a_quick_claim_owns_the_conversation_before_the_first_child_starts() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let mut task = working();
+        let req = Claim {
+            reference: "ref".into(),
+            session: vapor_proto::SessionId("after".into()),
+            block: "new".into(),
+            pid: 42,
+            digest: String::new(),
+        };
+        let pane = view(&server("local", "new"), Some(false)).pane.unwrap();
+        let account = task.account_id.clone().unwrap();
+        reopen(&mut task, req, pane, &account, id);
+        assert_eq!(task.state, TaskState::Launching);
+        assert!(super::super::runs_conversation(&task, id));
     }
 
     fn view(current: &Server, idle_shell: Option<bool>) -> View {

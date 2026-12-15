@@ -29,6 +29,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
 pub(crate) const WORKFLOW_CONSENT: &str = r#"{"skipWorkflowUsageWarning":true}"#;
 
+/// Whether a saved effort names one of the choices the router can offer.
+pub fn supported_effort(value: &str) -> bool {
+    EFFORTS.contains(&value)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRoute {
     pub account_id: AccountId,

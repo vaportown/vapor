@@ -90,10 +90,7 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
         args.extend(["--model".into(), model.clone()]);
     }
     if let Some(effort) = &opts.effort {
-        if !matches!(
-            effort.as_str(),
-            "minimal" | "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
-        ) {
+        if effort != "none" && !vapor_providers::mission_routing::supported_effort(effort) {
             return None;
         }
         if kind == Codex {
@@ -121,7 +118,7 @@ pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String
     }
     if let Some(mode) = &opts.mode {
         let name = match (kind, mode.as_str()) {
-            (Claude, "plan" | "manual" | "acceptEdits" | "auto") => "--permission-mode",
+            (Claude, "default" | "plan" | "manual" | "acceptEdits" | "auto") => "--permission-mode",
             (Antigravity, "plan" | "accept-edits" | "auto") => "--mode",
             _ => return None,
         };
@@ -207,6 +204,20 @@ mod tests {
         assert_eq!(
             arguments(Claude, &claude).unwrap(),
             ["--permission-mode", "manual"]
+        );
+    }
+
+    #[test]
+    fn rex_saves_routed_ultra_and_claude_default_permissions() {
+        let opts = saved(Codex, &["-c", "model_reasoning_effort=ultra"]).unwrap();
+        assert_eq!(
+            arguments(Codex, &opts).unwrap(),
+            ["-c", "model_reasoning_effort=ultra"]
+        );
+        let opts = saved(Claude, &["--permission-mode", "default"]).unwrap();
+        assert_eq!(
+            arguments(Claude, &opts).unwrap(),
+            ["--permission-mode", "default"]
         );
     }
 

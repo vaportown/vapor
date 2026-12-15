@@ -2625,6 +2625,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     checkpoint_reminder: Option<crate::checkpoint_reminder::Reminder>,
     rex_recovery: bool,
     restore: Option<Box<vapor_providers::rex_recovery::Checkpoint>>,
+    continuation: Option<mpsc::Receiver<SessionPolicy>>,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
@@ -2669,6 +2670,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             checkpoint_reminder: None,
             rex_recovery: false,
             restore: None,
+            continuation: None,
             size_source: None,
             size: Cell::new(size),
             limited: RefCell::new(BTreeMap::new()),
@@ -3002,9 +3004,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         mut self,
         enabled: bool,
         restore: Option<Box<vapor_providers::rex_recovery::Checkpoint>>,
+        continuation: Option<mpsc::Receiver<SessionPolicy>>,
     ) -> Self {
         self.rex_recovery = enabled;
         self.restore = restore;
+        self.continuation = continuation;
         self
     }
 
@@ -5563,6 +5567,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 cwd: self.config.cwd.clone(),
                 started_at_secs: now_secs(),
             });
+            // The first report enrolls this wrapper. Even an earlier service
+            // can confirm the person's setting after enrollment. Missing or
+            // stale permission leaves the conversation at its prompt.
+            if let Some(ready) = &self.continuation
+                && let Ok(policy) = ready.recv_timeout(Duration::from_secs(3))
+            {
+                self.approval_control.if_current(policy, || {
+                    let prompt = vapor_providers::interrupted::CONTINUE_PROMPT;
+                    spec.argv
+                        .extend(adapter_for(lease.provider).first_prompt_args(prompt));
+                });
+            }
         }
         give_session_token(
             &mut spec,

@@ -2739,12 +2739,12 @@ async fn run_provider(
         config.native_auto_review = approvals.mode == crate::approvals::ApprovalMode::Auto;
     }
     config.approvals = approvals;
-    let restore = if let SessionLaunch::Rex(item) = launch {
+    let (restore, resume_work) = if let SessionLaunch::Rex(item) = launch {
         crate::rex::recovery::apply(&mut config, &item)?;
-        crate::rex::recovery::claim(&client, &mut config, &item).await?;
-        Some(item)
+        let may_continue = crate::rex::recovery::claim(&client, &config, &item).await?;
+        (Some(item), may_continue)
     } else {
-        None
+        (None, false)
     };
 
     // Everything the daemon is told goes out from one task, in the order it
@@ -2807,6 +2807,12 @@ async fn run_provider(
         transient_retries: config.auto_continue,
     };
     let inbox_recipient = Arc::new(crate::swap::InboxWatch::default());
+    let (confirm, continuation) = if resume_work {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let (approval_control, approval_watcher) = client
         .watch_session_approval(
             config.session_id.0.clone(),
@@ -2814,6 +2820,7 @@ async fn run_provider(
             limits,
             inbox_recipient.wake.clone(),
             config.wants_approval_hook(),
+            confirm,
         )
         .await;
 
@@ -2998,8 +3005,9 @@ async fn run_provider(
             let _ = register_tx.send(message);
         };
         let first = register.clone();
+        let reopening = restore.as_ref().map(|item| item.conversation.clone());
         let mut runner = PtySessionRunner::new(config, client)
-            .with_rex_recovery(local_host && recoverable, restore)
+            .with_rex_recovery(local_host && recoverable, restore, continuation)
             .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
             .with_checkpoint_reminder(reminder)
@@ -3017,7 +3025,15 @@ async fn run_provider(
                 {
                     // File the start under the same record as later events.
                     // A native resume already claimed its record before leasing.
-                    first(std::process::id(), session_id, account_id, *provider, None);
+                    // A concurrent manual resume must see the Rex owner for
+                    // the whole interval between its claim and child spawn.
+                    first(
+                        std::process::id(),
+                        session_id,
+                        account_id,
+                        *provider,
+                        reopening.as_deref(),
+                    );
                 }
                 let wait = match event {
                     vapor_proto::PoolEvent::SessionStarted { .. } if local_host => {

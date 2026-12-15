@@ -167,6 +167,12 @@
     "evidence": "Vapor 29062c1a with source patch da0c16b8. The host deadline and timing code match the reviewed implementation in 3cbedfde for this change. Tests covered a silent reviewer, a late reply, cancellation, and a disabled session. Each client used the native route for an approval, a handoff, and another approval. After a cancellation each received the next approval. The terminal test tracked the native handoff through an answer from the person without sending a key or assigning a cause.",
     "fingerprint": "5314b986ba4cbab3014ec0b51bfac0f2a20d6e1d9c9ce4ac2dc4abae7277e72e"
   },
+  "health.screen-labels": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor 0ae7648e with the coverage change. In a temporary home, vapor health --json omitted screen_label_coverage with capture off and reported a null percent with capture on and no samples. The health and autopilot tests passed. They cover 979 ms unclassified, 21 ms classified out of 1,000, both upper bounds, overflow, and a newer Codex status replacing an older label.",
+    "fingerprint": "8c04e30586371a4a3e84e67efb8c66a481ea99f7bde7b4e9dc162d8df2ec297b"
+  },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-15",
@@ -422,14 +428,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Synced budgets.json from CI run 49577345368 on top of #524, updated docs/mission-delivery.md release table, and verified release_limits.",
-    "fingerprint": "ca14a377fd57767ba4b25778b0e052dec3ca41094485093285b75c94d95650bd"
+    "evidence": "At 062de4a2 with the Rex recovery changes, scripts/runtime-sizes.py accepted the GNU, both musl, and Apple silicon packages at each updated limit, and rejected one byte above each runtime, combined, or 6 MiB Trail cap. Synthetic commands shared one inode and the plugin host used another. Both scripts/test-release-archive.py paths run the same check before package_only. cargo test --workspace --test release_limits passed both tests and the guide table matches jq output. Historical measurements are unchanged.",
+    "fingerprint": "69e3f204579735641a56b4718987366fe8659c5290c6f5183097a77b881ca734"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases. Verified after splitting kernel_sim::kernel_wide_run into wide-dst and running check-budgets.sh --release-budgets in fast-release; standalone CLI and daemon share measurements and limits remain unchanged.",
-    "fingerprint": "f330c181c6066535d295dc8b1e458544c4b5a7a2a82d66dbde9bbdaa2a60f7f2"
+    "evidence": "At 062de4a2 with the Rex recovery changes, checked the guide against budgets.json, scripts/check-budgets.sh, and scripts/runtime-sizes.py. The CLI share limit is 7.625 MiB and the daemon share limit is 10.75 MiB. With separate builds saving 11 and 12 bytes, the fixture subtracted 5 and 6 bytes respectively from each role. It counted the shared image once and the separate plugin host once.",
+    "fingerprint": "8c981768d1024ae87063894183a23ff3eef16e4630b1f93e5565bb59061e03e7"
   },
   "reset.background": {
     "assessment": "supported",
@@ -458,8 +464,8 @@
   "rex.recovery": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At 5b2e6388 with the recovery changes (state/rex_recovery.rs blob 3116113e), scripts/test-rex-recovery.py exercised Rex with three synthetic clients. Graceful and forced restarts preserved each conversation. Only active turns got the continuation. The late service left a pending approval alone. A wrapper crash kept the old draft and focus. A missing layout reopened each session once. Normal exit, deliberate close, and off stayed closed.",
-    "fingerprint": "b05bdfc65b9d0f082028de75b0fc09991bc73b0212cde1205bc111a5da354fbe"
+    "evidence": "At 062de4a2 with recovery changes (state/rex_recovery.rs blob a83ad0db), scripts/test-rex-recovery.py reopened three synthetic conversations on an isolated Rex server after graceful and forced restarts, a late service, an interrupted tab launch, and loss of the layout. The wrapper crash left focus and a draft in the old shell. Only working clients received a continuation. Approval wait, normal exit, pane close, and opt-out stayed idle or closed. The daemon unit test vetoed a stale working checkpoint after Vapor Approve was turned off. An earlier service restored the three original records in place.",
+    "fingerprint": "19c403d9cb5be9c7b6b649a254b5b3658b07188fa72a50d017a8e57478d2058f"
   },
   "rotation.handoff": {
     "assessment": "supported",

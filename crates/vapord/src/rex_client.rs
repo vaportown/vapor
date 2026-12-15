@@ -458,25 +458,29 @@ impl CliRexClient {
         };
         // An earlier Rex understands structured launches but ignores an idempotency key.
         // It gets one request, with the same recovery label and fenced wrapper as a new Rex.
-        let instance = self
-            .query_rex(&["api", "call", "server.status"])
-            .ok()
-            .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
-            .filter(|status| {
-                status["api_revision"]
-                    .as_u64()
-                    .is_some_and(|revision| revision >= 26)
-            })
-            .and_then(|status| {
-                status["instance_id"]
-                    .as_str()
-                    .filter(|id| !id.trim().is_empty())
-                    .map(str::to_owned)
-            });
+        let instance = if let Launch::Recovery(source) = launch {
+            // Inspection already identified this instance. The guarded call
+            // verifies it on the connection that creates the tab.
+            Some(source.server.instance_id.clone())
+        } else {
+            self.query_rex(&["api", "call", "server.status"])
+                .ok()
+                .and_then(|reply| serde_json::from_str::<Value>(&reply).ok())
+                .filter(|status| {
+                    status["api_revision"]
+                        .as_u64()
+                        .is_some_and(|revision| revision >= 26)
+                })
+                .and_then(|status| {
+                    status["instance_id"]
+                        .as_str()
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_owned)
+                })
+        };
         let (command, label) = match launch {
-            Launch::Recovery(source) => {
-                if instance.as_ref() != Some(&source.server.instance_id)
-                    || matches!(plan.placement, RoutePlacement::SplitBlock { .. })
+            Launch::Recovery(_) => {
+                if matches!(plan.placement, RoutePlacement::SplitBlock { .. })
                     || !vapor_providers::trail::uuid(task_id)
                 {
                     return Err("Rex could not confirm the recovery tab.".into());

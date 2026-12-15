@@ -122,7 +122,7 @@ pub(crate) fn verify_account(item: &Checkpoint, account: &AccountRecord) -> Resu
 }
 
 fn same_place(item: &Checkpoint, home: &Path, cwd: &Path, block: &str) -> bool {
-    ((item.block == block) == item.replacement.is_none())
+    (item.block == block || item.replacement.is_some())
         && vapor_providers::host_identity::load_host_id(home).as_ref() == Some(&item.host)
         && cwd == Path::new(&item.cwd)
         && profile_key(cwd).as_ref() == Some(&item.cwd_key)
@@ -146,12 +146,7 @@ pub(crate) async fn prepare(id: &str) -> Result<Box<Checkpoint>, String> {
         return Err("This pane, host, or folder differs from the saved session.".into());
     }
     let here = server(&block, None).ok_or("Rex could not confirm this terminal.")?;
-    if item
-        .server
-        .as_ref()
-        .is_some_and(|s| s.host_id != here.host_id)
-        || item.replacement.as_ref().is_some_and(|r| r.server != here)
-    {
+    if !item.admits(&block, &here) {
         return Err("This Rex server differs from the saved session.".into());
     }
 
@@ -182,9 +177,9 @@ pub(crate) async fn prepare(id: &str) -> Result<Box<Checkpoint>, String> {
 
 pub(crate) async fn claim(
     client: &VaporClient,
-    config: &mut RunnerConfig,
+    config: &RunnerConfig,
     item: &Checkpoint,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let block = super::RexEnv::detect()
         .block
         .ok_or("Rex could not identify this pane.")?;
@@ -204,10 +199,7 @@ pub(crate) async fn claim(
         }
         None => return Err("Update the local Vapor service to restore a missing pane.".into()),
     };
-    if !may_continue {
-        config.initial_prompt = None;
-    }
-    Ok(())
+    Ok(may_continue && item.working && config.auto_continue)
 }
 
 async fn restore_with_earlier_host(
@@ -254,9 +246,7 @@ async fn restore_with_earlier_host(
             .await?;
     }
     Ok(settings.continue_work
-        && prior.is_none_or(|t| {
-            matches!(t.state, TaskState::Working | TaskState::Failed) && t.attention.is_none()
-        }))
+        && prior.is_some_and(|t| t.state == TaskState::Working && t.attention.is_none()))
 }
 
 pub(crate) fn apply(config: &mut RunnerConfig, item: &Checkpoint) -> Result<(), String> {
@@ -277,8 +267,5 @@ pub(crate) fn apply(config: &mut RunnerConfig, item: &Checkpoint) -> Result<(), 
         (ApprovalMode::Review, _) | (_, Some(ApprovalMode::Review)) => ApprovalMode::Review,
         _ => ApprovalMode::Auto,
     };
-    if item.working && config.auto_continue {
-        config.initial_prompt = Some(vapor_providers::interrupted::CONTINUE_PROMPT.into());
-    }
     Ok(())
 }

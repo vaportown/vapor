@@ -25,8 +25,10 @@
         {"path": "crates/vapor-providers/src/rex_recovery.lua"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "contains": "pub const CONTINUE_PROMPT:"},
         {"path": "crates/vapor/src/swap.rs", "contains": "let working = tracker.is_working()"},
+        {"path": "crates/vapor/src/swap.rs", "contains": "let prompt = vapor_providers::interrupted::CONTINUE_PROMPT;"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "ready.try_send(gate.current())"},
         {"path": "crates/vapord/src/state/rex_recovery.rs"},
-        {"path": "crates/vapord/src/rex_client.rs", "contains": "Launch::Recovery(source) => {"},
+        {"path": "crates/vapord/src/rex_client.rs", "contains": "Launch::Recovery(_) => {"},
         {"path": "crates/vapord/src/tasks.rs", "line": "let working = task.state == TaskState::Working && task.attention.is_none();"}
       ],
       "targets": [
@@ -35,6 +37,19 @@
         {"path": "crates/vapor/src/guide.md", "quote": "If the wrapper dies while Rex stays open", "context": "line"}
       ],
       "review": "Start working and idle clients on an isolated Rex server. Restart the server and lose the layout. Kill one wrapper and inspect its original draft and the replacement tab. Compare with a deliberate close and the off setting."
+    },
+    "health.screen-labels": {
+      "maxAgeDays": 120,
+      "statement": "The local report measures coverage over observed working time, distinguishes absent observations from unclassified time, and includes the same unknown time in each upper bound.",
+      "sources": [
+        {"path": "crates/vapor/src/health.rs", "range": {"start": "fn label_coverage(work: &Work) -> Option<ScreenLabelCoverage> {", "end": "thinking_label_range_ms: range(work.model_ms),"}},
+        {"path": "crates/vapor/src/health.rs", "range": {"start": "fn serialize_development<S: serde::Serializer>(", "end": ".and_then(|w| label_coverage(&w.work)),"}},
+        {"path": "crates/vapor/src/autopilot.rs", "line": "let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "before reporting tool or thinking time", "context": "line"}
+      ],
+      "review": "Read the aggregate fields with capture disabled and enabled. Compare no observation, a generic Working interval, and mixed labels. Confirm each bound uses the same unclassified time and only the latest status row contributes."
     },
     "health.launch-timing": {
       "maxAgeDays": 120,
@@ -1837,13 +1852,13 @@
       "maxAgeDays": 365,
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 19.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.375},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.625},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 19.625},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.125},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.875},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.125},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 19.5},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
         {"path": "crates/vapor/tests/release_limits.rs"},
@@ -1864,7 +1879,7 @@
       "maxAgeDays": 365,
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 7.5},
+        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 7.625},
         {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.75},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},

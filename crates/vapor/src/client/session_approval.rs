@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::{DaemonEndpoint, VaporClient, http_request_async_with_auth, report};
-use crate::session_approval::{ReviewRoute, SessionApproval};
+use crate::session_approval::{Policy, ReviewRoute, SessionApproval};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -41,6 +41,7 @@ impl VaporClient {
         limits: Limits,
         wake: Arc<tokio::sync::Notify>,
         wants_hook: bool,
+        initial: Option<std::sync::mpsc::SyncSender<Policy>>,
     ) -> (SessionApproval, Option<tokio::task::JoinHandle<()>>) {
         let Some(endpoint) = self
             .endpoint
@@ -84,7 +85,14 @@ impl VaporClient {
         };
         // Subscribe before spawning so a fast reply cannot be missed.
         let offer = wants_hook.then(|| gate.hook_offers());
-        let task = tokio::spawn(watch(self.clone(), endpoint, gate.clone(), sub, wake));
+        let task = tokio::spawn(watch(
+            self.clone(),
+            endpoint,
+            gate.clone(),
+            sub,
+            wake,
+            initial,
+        ));
         wait_for_hook_offer(offer).await;
         (gate, Some(task))
     }
@@ -102,6 +110,7 @@ async fn watch(
     gate: SessionApproval,
     mut sub: Subscription,
     wake: Arc<tokio::sync::Notify>,
+    mut initial: Option<std::sync::mpsc::SyncSender<Policy>>,
 ) {
     loop {
         let generation = client.reports.wrapper_generation();
@@ -157,6 +166,9 @@ async fn watch(
                 // The host also ends its long poll when a person sends a turn.
                 // This is a hint only. The enrolled wrapper must claim it separately.
                 if role == Role::Wrapper && generation == client.reports.wrapper_generation() {
+                    if let Some(ready) = initial.take() {
+                        let _ = ready.try_send(gate.current());
+                    }
                     wake.notify_one();
                 }
             }
@@ -548,6 +560,7 @@ mod tests {
                         subscription().limits,
                         Arc::default(),
                         true,
+                        None,
                     )
                     .await;
                 assert!(task.is_none());

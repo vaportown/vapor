@@ -36,7 +36,7 @@ pub struct TaskStore {
 
 /// Records which native conversation `task` runs now, or forgets it when the wrapper
 /// reported none (an account switch to another client, an older wrapper).
-fn note_conversation(
+pub(crate) fn note_conversation(
     task: &mut TaskRecord,
     provider: ProviderKind,
     account: &AccountId,

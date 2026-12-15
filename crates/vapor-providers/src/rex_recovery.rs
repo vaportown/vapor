@@ -32,6 +32,12 @@ pub struct Server {
     pub instance_id: String,
 }
 
+impl Server {
+    pub fn restarted_from(&self, old: &Self) -> bool {
+        self.host_id == old.host_id && self.instance_id != old.instance_id
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Replacement {
@@ -214,6 +220,24 @@ pub fn competing(other: &TaskRecord, item: &Checkpoint, block: &str, owner: &str
 }
 
 impl Checkpoint {
+    /// A reservation belongs to one Rex process. If it died before the
+    /// command claimed the record, the next process can restore the original
+    /// pane or reserve a replacement. Either operation fences the old launch.
+    pub fn admits(&self, block: &str, server: &Server) -> bool {
+        if self
+            .server
+            .as_ref()
+            .is_some_and(|old| old.host_id != server.host_id)
+        {
+            return false;
+        }
+        match &self.replacement {
+            Some(next) if next.server == *server => block != self.block,
+            Some(next) => block == self.block && server.restarted_from(&next.server),
+            None => block == self.block,
+        }
+    }
+
     pub fn matches(&self, task: &TaskRecord) -> bool {
         task.session_id.as_ref() == Some(&self.session)
             && task.host_id.as_ref() == Some(&self.host)
@@ -360,13 +384,23 @@ impl Recovery {
         self.replace(&reference(&item.session), item)
     }
 
-    /// Commit the launch decision before contacting Rex. A lost reply or
-    /// daemon restart must never create a second tab.
+    /// A lost reply or service restart must never create a second tab on
+    /// the same Rex instance. A new instance must claim the exact old file.
     pub fn reserve_tab(&self, expected: &Checkpoint, on: Replacement) -> io::Result<()> {
         self.directory()?;
         let _lock = private_file::lock(&self.0.join("lock"))?;
         let id = reference(&expected.session);
-        if expected.replacement.is_some() || self.get(&id).as_ref() != Some(expected) {
+        if expected
+            .replacement
+            .as_ref()
+            .is_some_and(|r| !on.server.restarted_from(&r.server))
+            || on.block != expected.block
+            || expected
+                .server
+                .as_ref()
+                .is_none_or(|s| s.host_id != on.server.host_id)
+            || self.get(&id).as_ref() != Some(expected)
+        {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let mut item = expected.clone();
@@ -479,6 +513,39 @@ mod tests {
         assert!(restarted.reserve_tab(&item, tab.clone()).is_err());
         assert!(restarted.reserve_tab(&reserved, tab).is_err());
         assert!(restarted.consume(&reserved).is_ok());
+    }
+
+    #[test]
+    fn only_a_different_instance_on_the_same_rex_host_can_replace_an_unused_reservation() {
+        let dir = test_dir();
+        let files = Recovery::new(&dir);
+        let item = example(&files);
+        let mut tab = Replacement {
+            server: item.server.clone().unwrap(),
+            session: Some("project".into()),
+            block: item.block.clone(),
+            title: "Recovered".into(),
+            previous: None,
+        };
+        let id = reference(&item.session);
+        files.save(&item).unwrap();
+        files.reserve_tab(&item, tab.clone()).unwrap();
+        let saved = files.get(&id).unwrap();
+        assert!(!saved.admits(&item.block, &tab.server));
+        assert!(saved.admits("replacement", &tab.server));
+        assert!(files.reserve_tab(&saved, tab.clone()).is_err());
+        tab.server.instance_id = random_conversation_id();
+        assert!(saved.admits(&item.block, &tab.server));
+        assert!(!saved.admits("replacement", &tab.server));
+        let mut wrong_host = tab.clone();
+        wrong_host.server.host_id = random_conversation_id();
+        assert!(files.reserve_tab(&saved, wrong_host).is_err());
+        files.reserve_tab(&saved, tab.clone()).unwrap();
+        assert!(files.consume(&saved).is_err());
+        let current = files.get(&id).unwrap();
+        assert_eq!(current.replacement.as_ref(), Some(&tab));
+        assert!(files.consume(&current).is_ok());
+        assert!(files.reserve_tab(&saved, tab).is_err());
     }
 
     #[test]

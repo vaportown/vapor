@@ -121,7 +121,15 @@ def exercise(root):
                VAPOR_AGY_BIN=str(tools / "agy"), VAPOR_CLAUDE_BIN=str(tools / "claude"),
                DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1")
     (root / ".zshenv").write_text("export PATH=" + shlex.quote(env["PATH"]) + "\n")
-    (tools / "rex").write_text("#!/bin/sh\nexec " + shlex.join([REX, "-S", server, "--autostart=false"]) + ' "$@"\n')
+    # Stop one reserved launch at the boundary between Vapor and Rex.
+    guard = """#!/bin/sh
+if [ -f "$HOME/withhold" ]; then
+    case "$*" in
+        *idempotency_key*) touch "$HOME/withheld"; exit 1 ;;
+    esac
+fi
+exec """
+    (tools / "rex").write_text(guard + shlex.join([REX, "-S", server, "--autostart=false"]) + ' "$@"\n')
     (tools / "rex").chmod(0o700)
     profiles = dict(agy=".gemini/antigravity-cli", codex=".codex", claude=".claude")
 
@@ -277,15 +285,20 @@ def exercise(root):
         assert len(visits()) == 10 and rows() == original
         print("Wrapper crash preserved the old shell, draft, focus, and record.")
 
+        (root / "withhold").touch()
+        interrupt(current["agy"])
+        wait_for(lambda: (root / "withheld").exists(), "service did not reserve a replacement")
+        assert len(visits()) == 10
         stop(host, True)
         stop(terminal, True)
+        (root / "withhold").unlink()
         # Withhold the disposable server's layout, keeping its machine identity
         # and normal resume support. --restore=false would disable reporting.
         (root / "state/servers").rename(root / "lost-layout")
         start_rex()
         start_host()
         current = verify(13, same=False)
-        print("A fresh layout after both processes died recovered each conversation once.")
+        print("A fresh layout recovered each conversation once, including an interrupted tab launch.")
 
         rex("block", "close", current["codex"]["block"])
         (root / "agy.state").write_text("exit")

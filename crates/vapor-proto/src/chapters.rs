@@ -11,6 +11,8 @@ pub const COMPLETION_FEATURE: &str = "history-turn-completion-v1";
 pub const SUMMARIES_FEATURE: &str = "history-session-summaries-v1";
 /// Optional Trail identity on each requested row. Legacy replies keep their original shape.
 pub const BOUND_SUMMARIES_FEATURE: &str = "history-session-summaries-v2";
+/// Optional final reply excerpt for a local, exactly bound conversation.
+pub const REPLY_EXCERPT_FEATURE: &str = "history-reply-excerpt-v1";
 pub const MAX_SESSION_SUMMARIES: usize = 32;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub struct SessionSelection {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trail_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply_excerpt: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -37,6 +41,8 @@ impl SessionSummaryQuery {
                 id(&row.task_id)
                     && row.session_id.as_deref().is_none_or(id)
                     && row.trail_session_id.as_deref().is_none_or(valid_trail_id)
+                    && (!row.reply_excerpt
+                        || (row.session_id.is_some() && row.trail_session_id.is_some()))
                     && !self.tasks[..i]
                         .iter()
                         .any(|other| other.task_id == row.task_id)
@@ -85,6 +91,44 @@ pub struct SessionSummary {
     pub pending_from: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_turn: Option<PendingTurn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_excerpt: Option<TurnSummary>,
+}
+
+impl SessionSummary {
+    /// An excerpt belongs to the latest indexed turn, or a later completed
+    /// turn after the verified digest prefix. It cannot replace a preview.
+    pub fn valid_excerpt(&self) -> bool {
+        self.reply_excerpt.as_ref().is_none_or(|reply| {
+            let text = &reply.summary;
+            let same = reply.turn == self.latest_turn.turn
+                && reply.exchange_id == self.latest_turn.exchange_id;
+            let follows = self.latest_turn.turn.checked_add(1);
+            let aligned = match self.source.as_str() {
+                "indexed_activity" => {
+                    same && (self.pending_from.is_none() || self.pending_from == follows)
+                }
+                "supplied_digests" => {
+                    self.pending_from == follows
+                        && reply.turn > self.latest_turn.turn
+                        && reply.exchange_id != self.latest_turn.exchange_id
+                }
+                _ => false,
+            };
+            aligned
+                && self.session_id.is_some()
+                && self.trail_session_id.is_some()
+                && self.pending_turn.is_none()
+                && !reply.exchange_id.is_empty()
+                && reply.exchange_id.len() <= 256
+                && !reply.exchange_id.chars().any(char::is_control)
+                && !text.is_empty()
+                && text.chars().count() <= 140
+                && !text.chars().any(char::is_control)
+                && text.split_whitespace().count() <= 40
+                && text.split_whitespace().collect::<Vec<_>>().join(" ") == *text
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,10 +150,12 @@ impl SessionSummaryQuery {
                     asked.task_id == row.task_id
                         && asked.session_id == row.session_id
                         && asked.trail_session_id == row.trail_session_id
+                        && (asked.reply_excerpt || row.reply_excerpt.is_none())
                 }) && !result.sessions[..n]
                     .iter()
                     .any(|other| other.task_id == row.task_id)
                     && matches!(row.source.as_str(), "supplied_digests" | "indexed_activity")
+                    && row.valid_excerpt()
                     && row.chapter.first_turn > 0
                     && row.chapter.first_turn <= row.chapter.last_turn
                     && row.chapter.last_turn == row.latest_turn.turn
@@ -175,6 +221,80 @@ impl ChapterQuery {
 #[cfg(test)]
 mod compact_tests {
     use super::*;
+
+    // spec[verify summary.final.fallback] spec[verify naming.compat.features]
+    #[test]
+    fn reply_excerpts_need_an_exact_opted_in_binding_and_an_eligible_turn() {
+        let selection = serde_json::json!({
+            "task_id":"demo","session_id":"wrap","trail_session_id":"codex:22635b11502532f4bbc60355"
+        });
+        let mut asked = selection.clone();
+        asked["reply_excerpt"] = true.into();
+        let parse = |task| {
+            serde_json::from_value::<SessionSummaryQuery>(
+                serde_json::json!({"host_id":"desk","tasks":[task]}),
+            )
+            .unwrap()
+        };
+        let query = parse(asked.clone());
+        assert!(query.valid());
+        for required in ["session_id", "trail_session_id"] {
+            let mut unbound = asked.clone();
+            unbound[required] = serde_json::Value::Null;
+            assert!(!parse(unbound).valid());
+        }
+        let mut row = selection.clone();
+        let fields = serde_json::json!({
+            "source":"indexed_activity","chapter":{"first_turn":1,"last_turn":2,"summary":"Two turns."},
+            "latest_turn":{"turn":2,"exchange_id":"e_d35feae92c11e24f6860abed","summary":"Completed."},
+            "pending_from":null,
+            "reply_excerpt":{"turn":2,"exchange_id":"e_d35feae92c11e24f6860abed","summary":"The release passed."}
+        });
+        row.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let result = |row| {
+            serde_json::from_value::<SessionSummaries>(
+                serde_json::json!({"host_id":"desk","sessions":[row]}),
+            )
+            .unwrap()
+        };
+        assert!(query.accepts(&result(row.clone())));
+        assert!(!parse(selection).accepts(&result(row.clone())));
+        let mut later = row.clone();
+        later["source"] = "supplied_digests".into();
+        later["pending_from"] = 3.into();
+        later["reply_excerpt"]["turn"] = 4.into();
+        assert!(!query.accepts(&result(later.clone())));
+        later["reply_excerpt"]["exchange_id"] = "e_48c994f82d341effaf59bc87".into();
+        assert!(query.accepts(&result(later.clone())));
+        later["pending_from"] = 2.into();
+        assert!(!query.accepts(&result(later)));
+        for (key, value) in [
+            ("source", serde_json::json!("supplied_digests")),
+            ("pending_from", serde_json::json!(2)),
+            ("pending_from", serde_json::json!(4)),
+            (
+                "pending_turn",
+                serde_json::json!({"turn":2,"exchange_id":"next","request":"Review","response":""}),
+            ),
+            ("reply_excerpt", serde_json::json!(" ")),
+            ("reply_excerpt", serde_json::json!("a".repeat(141))),
+            ("reply_excerpt", serde_json::json!("a ".repeat(41))),
+            ("reply_excerpt", serde_json::json!("arg\nline")),
+        ] {
+            let mut bad = row.clone();
+            if key == "reply_excerpt" {
+                bad[key]["summary"] = value;
+            } else {
+                bad[key] = value;
+            }
+            if key == "pending_turn" {
+                bad["pending_from"] = 2.into();
+            }
+            assert!(!query.accepts(&result(bad)), "{key}");
+        }
+    }
 
     // spec[verify naming.compat.features]
     #[test]
