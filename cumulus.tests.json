@@ -7541,14 +7541,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.0",
+      "before": "\"imageMiB\": 18.25",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 26.75",
+      "before": "\"executablesMiB\": 27.0",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

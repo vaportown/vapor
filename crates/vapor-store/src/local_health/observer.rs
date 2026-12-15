@@ -4,6 +4,7 @@
 use super::{Development, Permit, Sample, Scope, build, capture::now};
 use crate::sqlite_ffi::{Fault, with_fault};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 /// lookup keys cross the bounded queue. Full queues never block delivery.
 pub struct Observer {
     permit: Permit,
+    closing: Arc<OnceLock<Instant>>,
     sender: Option<SyncSender<Entry>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -25,19 +27,39 @@ struct Entry {
     queued: Instant,
 }
 
-// Competing sessions can finish reviews together. Only the background
-// writer waits. Count time in the queue so draining a full queue cannot
-// spend a fresh lock wait on each entry. Even an old entry gets one try.
+pub(super) enum WriteKind<'a> {
+    Other,
+    SessionApproval {
+        queued: Instant,
+        closing: &'a OnceLock<Instant>,
+    },
+    NativeApproval,
+}
+
+// Time in the queue counts toward the approval limit. On shutdown, cap
+// every pending approval at the same deadline. A retry already in progress
+// can use the remaining drain time, even if it started before shutdown.
 // spec[impl health.review.outcomes]
 pub(super) fn write_queued(
     mut append: impl FnMut() -> Result<bool, String>,
     elapsed: impl Fn() -> Duration,
     mut pause: impl FnMut(Duration),
+    kind: WriteKind<'_>,
 ) {
-    const LIMIT: Duration = Duration::from_millis(150);
+    const DRAIN: Duration = Duration::from_millis(150);
+    const APPROVAL: Duration = Duration::from_millis(500);
     let mut step = Duration::from_millis(1);
     while let Err(error) = with_fault(&mut append) {
-        let left = LIMIT.saturating_sub(elapsed());
+        let limit = match kind {
+            WriteKind::NativeApproval => APPROVAL,
+            WriteKind::SessionApproval { queued, closing } => {
+                closing.get().map_or(APPROVAL, |at| {
+                    APPROVAL.min(at.saturating_duration_since(queued) + DRAIN)
+                })
+            }
+            WriteKind::Other => DRAIN,
+        };
+        let left = limit.saturating_sub(elapsed());
         if error.fault != Some(Fault::Busy) || left.is_zero() {
             break;
         }
@@ -75,6 +97,8 @@ impl Development {
         let writer = self.writer().ok()??;
         let permit = writer.permit(self);
         let (sender, receiver) = sync_channel::<Entry>(64);
+        let closing = Arc::new(OnceLock::new());
+        let stop = closing.clone();
         let worker = thread::Builder::new()
             .name("health".into())
             .spawn(move || {
@@ -99,12 +123,20 @@ impl Development {
                         },
                         || entry.queued.elapsed(),
                         thread::sleep,
+                        match entry.sample {
+                            Sample::Approval { .. } => WriteKind::SessionApproval {
+                                queued: entry.queued,
+                                closing: &stop,
+                            },
+                            _ => WriteKind::Other,
+                        },
                     );
                 }
             })
             .ok()?;
         Some(Observer {
             permit,
+            closing,
             sender: Some(sender),
             worker: Some(worker),
         })
@@ -113,6 +145,7 @@ impl Development {
 
 impl Drop for Observer {
     fn drop(&mut self) {
+        self.closing.get_or_init(Instant::now);
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

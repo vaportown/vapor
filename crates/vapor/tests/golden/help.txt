@@ -9,11 +9,11 @@ USAGE:
       this Mac; Escape pauses and keeps the words, and only Enter sends. More:
       https://github.com/vaportown/vapor/blob/main/docs/voice.md
   vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--no-primer] [--approvals <auto|review|off>] [args...]
+        [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--no-primer] [--approvals <auto|review|off>] [args...]
+        [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
-        [--no-primer] [--approvals <auto|review|off>] [args...]
+        [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
       Each command starts the client you named. Run `vapor harness ls` to check
       which harnesses are ready. A running session can switch clients at a usage limit.
       By default a wrapped session answers the client's launch question about working in
@@ -22,8 +22,9 @@ USAGE:
       and only to the login that harness's profile is signed in to.
       The launch question is left to you once you have typed into the client, and the copy
       question once you type while it is on screen. Switch the questions off with
-      --no-auto-approve or VAPOR_AUTO_APPROVE=0, and retries with --no-auto-continue or
-      VAPOR_AUTO_CONTINUE=0.
+      --no-auto-approve or VAPOR_AUTO_APPROVE=0, retries with --no-auto-continue or
+      VAPOR_AUTO_CONTINUE=0, and automatic follow-ups with --no-auto-followup or
+      VAPOR_AUTO_FOLLOWUP=0.
       At a usage limit the session moves to a harness with room, even one of another
       provider. When none has room, it answers Claude's limit menu with its choice to wait
       here and tries the other harnesses again at the earliest reset Vapor knows of.
@@ -32,7 +33,9 @@ USAGE:
       When the client asks permission to run a command, edit a file or fetch a page,
       --approvals auto has a judge on one of your other harnesses decide, and allows it
       once when the judge does; review asks you, with what the judge would do; off
-      asks you without a judge. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
+      asks you without a judge. Under --approvals auto, Vapor can also inspect a finished
+      response at an idle prompt and send a follow-up when reasonable requested work
+      remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
