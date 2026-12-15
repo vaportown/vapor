@@ -3006,7 +3006,10 @@ async fn run_provider(
             })
             .with_claude_signed_out_callback(move |_account_id| {
                 let mut slot = probe_task_cb.lock().unwrap_or_else(|e| e.into_inner());
-                if slot.is_none() {
+                if slot
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
+                {
                     let client = probe_client.clone();
                     *slot = Some(probe_handle.spawn(async move {
                         let _ = client.probe().await;

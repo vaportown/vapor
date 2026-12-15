@@ -21,8 +21,13 @@ pub fn status_for_profile(bin: &str, profile: Option<&Path>, timeout: Duration) 
     let mut cmd = Command::new(bin);
     cmd.args(["auth", "status", "--json"])
         .current_dir(std::env::temp_dir());
-    if let Some(profile) = profile {
-        cmd.env("CLAUDE_CONFIG_DIR", profile);
+    match profile {
+        Some(profile) => {
+            cmd.env("CLAUDE_CONFIG_DIR", profile);
+        }
+        None => {
+            cmd.env_remove("CLAUDE_CONFIG_DIR");
+        }
     }
     let (exit, bytes) = crate::native_output::read(cmd, timeout, 65536).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;

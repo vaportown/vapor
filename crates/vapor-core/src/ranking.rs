@@ -724,6 +724,21 @@ mod tests {
         assert_eq!(stale_key.spare_score, Reverse(0));
         assert_eq!(stale_key.remaining_bps, Reverse(0));
 
+        // Exact equality boundary (`resets_at == now`) also projects as Unknown.
+        let mut at_boundary = stale.clone();
+        at_boundary
+            .usage
+            .as_mut()
+            .unwrap()
+            .weekly
+            .as_mut()
+            .unwrap()
+            .resets_at_secs = Some(now);
+        let boundary_key = rank_key(&at_boundary, now);
+        assert_eq!(boundary_key.bucket, QuotaBucket::Unknown);
+        assert_eq!(boundary_key.spare_score, Reverse(0));
+        assert_eq!(boundary_key.remaining_bps, Reverse(0));
+
         let accounts = [stale, fresh];
         let ranked = rank_accounts(&accounts, now);
         assert_eq!(ranked[0].id, AccountId("claude:fresh".into()));

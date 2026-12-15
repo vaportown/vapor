@@ -4667,6 +4667,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
+        let mut walk_signed_out: Vec<AccountId> = Vec::new();
         let progress = active.native_progress;
 
         while let Some(effect) = queue.pop_front() {
@@ -4706,6 +4707,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             exclude.push(id);
                         }
                     }
+                    for id in &walk_signed_out {
+                        if !exclude.contains(id) {
+                            exclude.push(id.clone());
+                        }
+                    }
                     let req = AcquireLeaseRequest {
                         session_id: self.config.session_id.clone(),
                         host_id: self.config.host_id.clone(),
@@ -4718,7 +4724,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         ttl_secs: self.config.lease_ttl_secs,
                     };
 
-                    match self.acquire(req, false) {
+                    self.signed_out_claude.borrow_mut().clear();
+                    let leased = self.acquire(req, false);
+                    for id in self.signed_out_claude.borrow_mut().drain(..) {
+                        if !walk_signed_out.contains(&id) {
+                            walk_signed_out.push(id);
+                        }
+                    }
+                    match leased {
                         // Each harness is tried once per walk. A pool that offers a tried
                         // one again would start the walk over without end.
                         Ok(Some(new_lease)) if tried.contains(&new_lease.account_id) => {
@@ -5138,7 +5151,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if account.provider != ProviderKind::Claude {
             return false;
         }
-        if initial && claude_launch_skips_auth_check(&self.config.extra_args) {
+        if initial
+            && self.config.provider == ProviderKind::Claude
+            && claude_launch_skips_auth_check(&self.config.extra_args)
+        {
             return false;
         }
         #[cfg(test)]
@@ -5148,16 +5164,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if self.spawn_customizer.is_some() {
             return false;
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            let install = vapor_providers::host_identity::load_host_id(Path::new(&home));
-            let hostname = vapor_providers::host_identity::local_hostname();
-            if !vapor_providers::host_identity::local_enrollment(
-                account,
-                install.as_ref(),
-                &hostname,
-            ) {
-                return false;
-            }
+        let install = std::env::var_os("HOME")
+            .and_then(|home| vapor_providers::host_identity::load_host_id(Path::new(&home)));
+        let hostname = vapor_providers::host_identity::local_hostname();
+        if !vapor_providers::host_identity::local_enrollment(account, install.as_ref(), &hostname) {
+            return false;
         }
         let profile = claude_profile_dir(account);
         if let Some(dir) = profile.as_deref() {
@@ -5266,7 +5277,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             true,
             self.config.launch_orders.as_ref(),
         )?;
-        let former = self.mission_route.replace(None);
+        let former = self.mission_route.borrow().clone();
         for route in routes {
             if let Some(former) = &former
                 && ((!req.allow_cross_provider && route.provider != former.provider)
@@ -7328,12 +7339,50 @@ fn claude_launch_skips_auth_check(extra_args: &[String]) -> bool {
         Some(end) => &extra_args[..end],
         None => extra_args,
     };
-    options
-        .first()
-        .is_some_and(|first| matches!(first.as_str(), "auth" | "setup-token" | "doctor" | "update"))
-        || options
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-v" | "--version"))
+    let mut i = 0;
+    while i < options.len() {
+        let arg = options[i].as_str();
+        if matches!(arg, "-h" | "--help" | "-v" | "--version") {
+            return true;
+        }
+        if matches!(
+            arg,
+            "-p" | "--print"
+                | "--model"
+                | "--fallback-model"
+                | "--resume"
+                | "-r"
+                | "--session-id"
+                | "--permission-mode"
+                | "--output-format"
+                | "--input-format"
+                | "--max-turns"
+                | "--max-budget-usd"
+                | "--system-prompt"
+                | "--append-system-prompt"
+                | "--settings"
+                | "--setting-sources"
+                | "--mcp-config"
+                | "--add-dir"
+                | "--allowedTools"
+                | "--allowed-tools"
+                | "--disallowedTools"
+                | "--disallowed-tools"
+                | "--tools"
+                | "--agent"
+                | "--agents"
+                | "--effort"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(arg, "auth" | "setup-token" | "doctor" | "update");
+    }
+    false
 }
 
 /// How long `claude auth status` may take to name the signed-in login.
@@ -12095,9 +12144,15 @@ mod tests {
             "auth".into(),
             "login".into()
         ]));
+        assert!(claude_launch_skips_auth_check(&[
+            "--debug".into(),
+            "auth".into(),
+            "login".into()
+        ]));
         assert!(claude_launch_skips_auth_check(&["--version".into()]));
         assert!(claude_launch_skips_auth_check(&["-h".into()]));
         assert!(!claude_launch_skips_auth_check(&[]));
+        assert!(!claude_launch_skips_auth_check(&["-p".into(), "-h".into()]));
         assert!(!claude_launch_skips_auth_check(&[
             "--model".into(),
             "opus".into()
@@ -12232,6 +12287,132 @@ mod tests {
             runner.transport.released.lock().unwrap().as_slice(),
             &[LeaseToken(7), LeaseToken(7)]
         );
+    }
+
+    #[test]
+    fn mission_route_is_preserved_when_exhausted_rotation_finds_only_signed_out_claude() {
+        const TEST: &str = "swap::tests::mission_route_is_preserved_when_exhausted_rotation_finds_only_signed_out_claude";
+        if std::env::var_os("VAPOR_TEST_MISSION_SIGNED_OUT_CHILD").is_none() {
+            let home = unique_temp_dir("mission-route-preserved");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("VAPOR_TEST_MISSION_SIGNED_OUT_CHILD", "1")
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .env_remove("VAPOR_CLAUDE_BIN")
+                .env_remove("VAPOR_AGY_BIN")
+                .env_remove("OH_AGY_BIN")
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(
+                result.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let first_dir = home.join("claude-first");
+        let second_dir = home.join("claude-second");
+        let agy_dir = home.join(".gemini/antigravity-cli");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        fs::create_dir_all(&agy_dir).unwrap();
+        fs::write(
+            first_dir.join("status"),
+            r#"{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","orgId":"test","accountId":"first"}"#,
+        )
+        .unwrap();
+        fs::write(
+            second_dir.join("status"),
+            r#"{"loggedIn":true,"apiProvider":"firstParty","authMethod":"claude.ai","orgId":"test","accountId":"second"}"#,
+        )
+        .unwrap();
+        write_script(
+            &home.join("claude"),
+            r#"#!/bin/sh
+if [ "$1" = auth ]; then
+    cat "$CLAUDE_CONFIG_DIR/status"
+    exit 0
+fi
+read -r request
+echo '{"type":"control_response","response":{"request_id":"vapor-models","response":{"models":[{"value":"fable","resolvedModel":"claude-fable-20-1","supportedEffortLevels":["high","max"]}]}}}'
+"#,
+        );
+        write_script(
+            &home.join("agy"),
+            r#"#!/bin/sh
+if [ "$1" = models ]; then
+    printf 'gemini-22-neon-xhigh\tNeon\ngemini-22-carbon-high\tCarbon\n'
+    exit 0
+fi
+exit 1
+"#,
+        );
+
+        let store = LocalPoolStore::in_memory();
+        let installation = vapor_providers::host_identity::load_or_create_host_id(&home).unwrap();
+        let mut first = codex_account("claude:first", "First", &first_dir, false);
+        first.provider = ProviderKind::Claude;
+        first.host_id = Some(installation.clone());
+        first.pinned_host = Some(HostId("local".into()));
+        let mut second = codex_account("claude:second", "Second", &second_dir, false);
+        second.provider = ProviderKind::Claude;
+        second.host_id = Some(installation);
+        second.pinned_host = Some(HostId("local".into()));
+        let mut agy = codex_account("agy:other", "Other", &agy_dir, false);
+        agy.provider = ProviderKind::Antigravity;
+        for acc in [first, second, agy] {
+            store.upsert_account(acc).unwrap();
+        }
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
+        config.mission_class = Some(WorkClass::Taste);
+        let recorded = serde_json::json!({"choice":"frontier","family_order":["fable","carbon"]});
+        config.launch_orders = Some(
+            vapor_core::mission_routing::admitted_choice(&recorded, WorkClass::Taste).unwrap(),
+        );
+        let initial_req = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let runner = PtySessionRunner::new(config, store);
+
+        // Initial routed acquire selects claude:first and records mission_route.
+        let initial = runner.acquire(initial_req.clone(), true).unwrap().unwrap();
+        assert_eq!(initial.account_id, AccountId("claude:first".into()));
+        let initial_route = runner.mission_route.borrow().clone().unwrap();
+
+        // claude:second signs out while its model offer is cached. Rotation must skip it,
+        // return Ok(None), and keep mission_route intact so later rewalks still enforce
+        // allow_cross_provider=false instead of switching to agy:other.
+        fs::write(
+            second_dir.join("status"),
+            r#"{"loggedIn":false,"authMethod":"none"}"#,
+        )
+        .unwrap();
+        let mut rotate_req = initial_req;
+        rotate_req
+            .exclude_accounts
+            .push(AccountId("claude:first".into()));
+        assert!(runner.acquire(rotate_req.clone(), false).unwrap().is_none());
+        assert_eq!(
+            runner.mission_route.borrow().as_ref(),
+            Some(&initial_route),
+            "exhausted rotation must not clear mission_route"
+        );
+        // A follow-up rewalk with allow_cross_provider=false must still stay off agy:other.
+        assert!(runner.acquire(rotate_req, false).unwrap().is_none());
+        assert_eq!(runner.mission_route.borrow().as_ref(), Some(&initial_route));
     }
 
     #[test]
@@ -12422,6 +12603,7 @@ mod tests {
                 .env("VAPOR_TEST_MISSION_ROUTE_CHILD", "1")
                 .env("HOME", &home)
                 .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .env_remove("VAPOR_CLAUDE_BIN")
                 .env_remove("VAPOR_AGY_BIN")
                 .env_remove("OH_AGY_BIN")
                 .output()
@@ -12598,6 +12780,7 @@ case "$line" in *json*) exit 0 ;; *) exit 1 ;; esac
                 .env("VAPOR_TEST_MISSION_SOURCE_CHILD", "1")
                 .env("HOME", &home)
                 .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .env_remove("VAPOR_CLAUDE_BIN")
                 .output()
                 .unwrap();
             let _ = fs::remove_dir_all(&home);

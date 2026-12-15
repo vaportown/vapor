@@ -238,7 +238,7 @@ pub(crate) async fn probe_observations(
                     {
                         return None;
                     }
-                    if !discard {
+                    if !discard && profile.is_none_or(Path::is_dir) {
                         usage = probe_claude_usage_native(
                             &bin,
                             account.config_dir.as_deref(),
@@ -1405,6 +1405,7 @@ exit 1
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then mkdir -p "$CLAUDE_CONFIG_DIR"; fi
 if [ "$*" = 'auth status --json' ]; then
     if [ -p "$CLAUDE_CONFIG_DIR/release" ]; then : > "$CLAUDE_CONFIG_DIR/entered"; read -r _ < "$CLAUDE_CONFIG_DIR/release"; fi
     cat "$CLAUDE_CONFIG_DIR/status"
