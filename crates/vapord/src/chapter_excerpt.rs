@@ -6,6 +6,7 @@
 //! request inference, or write the reply into the task or the history index.
 
 use super::{DaemonState, Path, Turn, pipe, redact};
+use crate::trail::revisions::verify_turn;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -25,8 +26,26 @@ struct Segment {
     final_reply: Option<String>,
 }
 
+/// Never serialize this witness. Retain it until the entire batch is ready.
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub(super) turn: Turn,
+    revision: String,
+}
+
+impl Candidate {
+    pub(super) async fn current(&self, state: &DaemonState, sid: &str) -> bool {
+        let (Some(_permit), Some(bin)) =
+            (state.chapter_reads().admit(), crate::trail::executable())
+        else {
+            return false;
+        };
+        verify_turn(&bin, sid, &self.turn.exchange_id, &self.revision).await
+    }
+}
+
 impl Reply {
-    fn selected(self, sid: &str, latest: &Turn) -> Option<String> {
+    fn selected(self, sid: &str, latest: &Turn) -> Option<(String, String)> {
         if self.action != "ready"
             || self.session_id != sid
             || self.turn == 0
@@ -43,6 +62,7 @@ impl Reply {
             .rev()
             .filter_map(|segment| segment.final_reply)
             .find(|reply| !reply.trim().is_empty())
+            .map(|reply| (self.source_revision, reply))
     }
 }
 
@@ -52,14 +72,22 @@ pub(super) async fn read(
     bin: &Path,
     sid: &str,
     latest: &Turn,
-) -> Option<String> {
+) -> Option<Candidate> {
     let selection = json!({"session_id":sid,"exchange_id":latest.exchange_id});
     let body = serde_json::to_vec(&selection).ok()?;
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("summary-input");
     let bytes = pipe(cmd, Some(&body), 256 * 1024).await?;
     let selected: Reply = serde_json::from_slice(&bytes).ok()?;
-    shorten(state, selected.selected(sid, latest)?).await
+    let (revision, full) = selected.selected(sid, latest)?;
+    Some(Candidate {
+        turn: Turn {
+            turn: latest.turn,
+            exchange_id: latest.exchange_id.clone(),
+            summary: shorten(state, full).await?,
+        },
+        revision,
+    })
 }
 
 pub(super) async fn shorten(state: &DaemonState, mut full: String) -> Option<String> {
@@ -103,7 +131,10 @@ mod tests {
                 .ok()?
                 .selected(sid, &latest)
         };
-        assert_eq!(select(row.clone()).as_deref(), Some("Passed."));
+        assert_eq!(
+            select(row.clone()),
+            Some(("a".repeat(64), "Passed.".to_owned()))
+        );
         for (key, replacement) in [
             ("action", json!("suppress")),
             ("action", json!("unavailable")),

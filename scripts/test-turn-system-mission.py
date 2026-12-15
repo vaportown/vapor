@@ -99,7 +99,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             assert visible(local|{"session_id":"rebound"})==[]
             replies=visible(local)
             assert len(replies)==1 and replies[0]["source"]=="indexed_activity"
-            assert replies[0]["reply_excerpt"]=="Checked the sample."
+            assert replies[0]["reply_excerpt"]=={"turn":1,"exchange_id":eid,"summary":"Checked the sample."}
             assert replies[0]["latest_turn"]["exchange_id"]==eid
             assert "Review the sample." not in json.dumps(replies)
             assert not (home/"digest-operating-calls").exists()
@@ -160,10 +160,22 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         second_rows[0].update(uuid="u2",timestamp="2026-10-01T12:01:01Z")
         second_rows[1].update(uuid="a2",timestamp="2026-10-01T12:01:02Z")
         second_rows[1]["message"]["id"]="m2"
+        second_rows[1]["message"]["content"][0]["text"]="Reviewed the second sample."
         original=source.read_text()+"".join(json.dumps(row)+"\n" for row in second_rows)
         source.write_text(original)
         trail(["sync","--claude",source])
         second=trail(["chapters","--from-session",sid])["latest_turn"]["exchange_id"]
+        if excerpts:
+            # spec[verify summary.final.fallback]
+            # A completed second turn can wait indefinitely for a new digest.
+            # The earlier chapter stays intact while the grid shows this reply.
+            earlier=visible(selection|{"trail_session_id":sid})
+            assert earlier[0]["latest_turn"]["exchange_id"]==eid and earlier[0]["pending_from"]==2
+            assert "reply_excerpt" not in earlier[0]
+            newer=visible(local)
+            assert newer==[earlier[0]|{"reply_excerpt":{"turn":2,"exchange_id":second,
+                "summary":"Reviewed the second sample."}}]
+            assert "Review the sample." not in json.dumps(newer)
         def report(identifier):
             event={"id":identifier,"type":"session.activity.changed","event":{"type":"session_status",
                 "session_id":"digest-pane","activity":"idle","attention":None,"detail":None}}
@@ -212,6 +224,8 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             "expected_revision":before["source_revision"]})["action"]=="verified"
         assert api("GET",route)=={"state":"unavailable","reason":"source_unavailable"}
         assert visible()==[]
+        if excerpts:
+            assert visible(local)==[]
         follow=api("POST","/v2/missions",{"request_id":"next-chapter-journey",
             "start":{"prompt":{"text":"Verify the next description."}}})["mission"]
         second_commands=f"/v2/missions/{follow}/commands"
@@ -236,6 +250,10 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             assert [r["exchange_id"] for r in read["chapters"][0]["turns"]]==[eid,second],read
             assert visible()[0]["latest_turn"]["exchange_id"]==second
             assert visible()[0]["chapter"]["title"]=="Sample rerun"
+            if excerpts:
+                published=visible(local)
+                assert published[0]["latest_turn"]["summary"]=="The second sample passed."
+                assert "reply_excerpt" not in published[0]
             # The next turn changes objective. Its single response closes the preceding
             # chapter and opens a new one, without retaining the intermediate title.
             third_rows=json.loads(json.dumps(events))

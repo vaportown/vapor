@@ -1478,13 +1478,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.5 | 22.25 |",
+      "before": "| Linux ARM64 (musl) | 15.75 | 22.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.25 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 15.5",
+      "before": "\"imageMiB\": 15.75",
       "after": "\"imageMiB\": 14.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -1989,9 +1989,47 @@
     "install.command": {
       "kind": "document",
       "path": "README.md",
-      "before": "vaportown/vapor/main/scripts/install.sh | sh",
-      "after": "vaportown/vapor/main/scripts/installer.sh | sh",
-      "expect": ["install.platforms", "install.glibc"]
+      "before": "vapor.town/install.sh) &&",
+      "after": "vapor.town/installer.sh) &&",
+      "expect": ["install.platforms", "install.glibc", "install.first-run"]
+    },
+    "install.open-launch": {
+      "path": "scripts/install.sh",
+      "before": "exec \"$INSTALL_DIR/vapor\"",
+      "after": "exec vapor",
+      "expect": ["install.first-run"]
+    },
+    "install.native-login": {
+      "path": "crates/vapor/src/onboarding.rs",
+      "before": "|| row.facets.contains_key(\"vapor-native-login\")",
+      "after": "|| true",
+      "expect": ["install.first-run"]
+    },
+    "install.native-login-control": {
+      "path": "crates/vapor/src/onboarding.rs",
+      "before": "fn first_run_waits_for_the_local_antigravity_observation()",
+      "after": "fn first_run_checks_import_status()",
+      "expect": []
+    },
+    "install.open-example": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "sh --open)",
+      "after": "sh --open) || vapor",
+      "expect": ["install.first-run"]
+    },
+    "install.open-instruction": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "The installer opens Vapor in the same terminal.",
+      "after": "The installer starts a background process.",
+      "expect": ["install.first-run"]
+    },
+    "install.open-comment": {
+      "path": "scripts/install.sh",
+      "before": "The installer tests load the functions above",
+      "after": "Shell tests load the functions above",
+      "expect": []
     },
     "install.instructions": {
       "kind": "document",
@@ -7538,7 +7576,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.5 | 22.25 |",
+      "before": "| Linux ARM64 (musl) | 15.75 | 22.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

@@ -260,6 +260,7 @@ mod tests {
         assert!(!PRIMER.contains('\u{2014}'), "no em dashes");
         assert!(PRIMER.contains("vapor guide"));
         assert!(PRIMER.contains("vapor land --no-merge"));
+        assert!(PRIMER.contains("Keep sessions running during harness cleanup"));
     }
 
     #[test]

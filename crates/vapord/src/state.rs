@@ -5170,10 +5170,7 @@ impl DaemonState {
                 account_id: account.id.clone(),
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
-                reason: Some(
-                    "Remove this retired harness with `vapor harness rm` and enroll a local Codex profile."
-                        .into(),
-                ),
+                reason: Some(vapor_providers::onboarding::RETIRED_CODEX_NOTICE.into()),
                 reason_code: None,
                 claim_url: None,
                 source: "pool".into(),
@@ -7250,7 +7247,7 @@ mod tests {
             claim
                 .reason
                 .as_deref()
-                .is_some_and(|r| r.contains("retired"))
+                .is_some_and(|r| r.contains("retired") && r.contains("after its sessions finish"))
         );
     }
 }

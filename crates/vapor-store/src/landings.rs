@@ -8,9 +8,10 @@
 //! the one-line messages a session's wrapper claims, types at an empty prompt, and
 //! settles. Both are host-local: neither feeds the replication outbox.
 
-use vapor_proto::InboxSettle;
+use vapor_proto::{InboxMessage, InboxSettle, MessageDeliveryMode};
 
 use super::VaporStore;
+use crate::shepherd::InboxMessageMeta;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 /// A claim the wrapper has not settled after this long returns to the queue.
@@ -52,6 +53,7 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
 }
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
+const INBOX_MODE: &str = "(SELECT delivery_mode FROM session_inbox_meta WHERE message_id = i.id)";
 
 /// One session record registered on a landing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +198,8 @@ pub struct InboxRow {
     pub claimed_at: Option<u64>,
     pub settled_at: Option<u64>,
     pub outcome: Option<String>,
+    /// Read with the text so a concurrent insert cannot turn a side question into a main turn.
+    pub delivery_mode: MessageDeliveryMode,
 }
 
 fn opt_u64(row: &SqlRow, idx: usize) -> Option<u64> {
@@ -274,6 +278,10 @@ fn inbox_row(row: &SqlRow) -> InboxRow {
         claimed_at: opt_u64(row, 7),
         settled_at: opt_u64(row, 8),
         outcome: row.get_opt_string(9),
+        delivery_mode: row
+            .get_opt_string(10)
+            .and_then(|mode| MessageDeliveryMode::parse(&mode))
+            .unwrap_or_default(),
     }
 }
 
@@ -606,13 +614,24 @@ impl VaporStore {
     /// already stored under `put.id`, whatever became of it. Also deletes messages
     /// older than [`INBOX_KEEP_SECS`].
     pub fn inbox_put(&self, put: &InboxPut<'_>, now: u64) -> Result<bool, String> {
+        self.inbox_put_with_meta(put, None, now)
+    }
+
+    /// Store the line and its delivery mode together. A duplicate keeps both
+    /// the original line and its original routing.
+    // spec[impl session.commands.durable+2]
+    pub fn inbox_put_with_meta(
+        &self,
+        put: &InboxPut<'_>,
+        meta: Option<&InboxMessageMeta>,
+        now: u64,
+    ) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             super::selection_effects::prune_listings(conn, now)?;
-            conn.execute(
-                "DELETE FROM session_inbox WHERE created < ?1",
-                &[now.saturating_sub(INBOX_KEEP_SECS).into()],
-            )?;
+            let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
+            conn.execute("DELETE FROM session_inbox WHERE created < ?1", &cutoff)?;
+            conn.execute("DELETE FROM session_inbox_meta WHERE created < ?1", &cutoff)?;
             let added = conn.execute(
                 "INSERT OR IGNORE INTO session_inbox (id, session, wrapper_session, text, source, \
                  state, created) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6)",
@@ -625,6 +644,11 @@ impl VaporStore {
                     now.into(),
                 ],
             )?;
+            if added > 0
+                && let Some(meta) = meta
+            {
+                crate::shepherd::put_inbox_meta(conn, put.id, meta, now)?;
+            }
             Ok(added > 0)
         })
     }
@@ -673,6 +697,25 @@ impl VaporStore {
             &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>,
         ) -> Result<InboxPlan, String>,
     {
+        Ok(self
+            .inbox_claim_message(wrapper_session, now, plan)?
+            .map(|message| (message.id, message.text)))
+    }
+
+    /// Read the selected line and its reply routing in the same transaction
+    /// that checked the delivery mode. Pruning cannot split them.
+    pub fn inbox_claim_message<F>(
+        &self,
+        wrapper_session: &str,
+        now: u64,
+        plan: F,
+    ) -> Result<Option<InboxMessage>, String>
+    where
+        F: FnOnce(
+            &[InboxRow],
+            &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>,
+        ) -> Result<InboxPlan, String>,
+    {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             conn.execute(
@@ -697,7 +740,7 @@ impl VaporStore {
             let waiting: Vec<InboxRow> = conn
                 .query(
                     &format!(
-                        "SELECT {INBOX_COLUMNS} FROM session_inbox \
+                        "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i \
                          WHERE wrapper_session = ?1 AND state = 'queued' ORDER BY created, rowid"
                     ),
                     &[wrapper_session.into()],
@@ -747,7 +790,17 @@ impl VaporStore {
                     ],
                 )?;
             }
-            Ok(Some((claim.id, claim.text)))
+            let meta = crate::shepherd::get_inbox_meta(conn, &claim.id)?.unwrap_or_default();
+            Ok(Some(InboxMessage {
+                id: claim.id,
+                text: claim.text,
+                selection_binding: None,
+                from_session: meta.from_session,
+                correlation_id: meta.correlation_id,
+                delivery_mode: meta.delivery_mode,
+                expects_reply: meta.expects_reply,
+                reply_to_id: meta.reply_to_id,
+            }))
         })
     }
 
@@ -837,7 +890,7 @@ impl VaporStore {
             .conn
             .query(
                 &format!(
-                    "SELECT {INBOX_COLUMNS} FROM (
+                    "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM (
                        SELECT {INBOX_COLUMNS},rowid AS tie FROM session_inbox WHERE session=?1
                        UNION ALL
                        SELECT 'selection/'||request,task,'','','selection',
@@ -845,7 +898,7 @@ impl VaporStore {
                            WHEN 'refused' THEN 'failed' ELSE 'claimed' END,
                          listed_at,started,settled,phase,0
                        FROM _vapor_selection_effects WHERE task=?1 AND listed_at IS NOT NULL
-                     ) ORDER BY created,tie,id"
+                     ) AS i ORDER BY created,tie,id"
                 ),
                 &[session.into()],
             )?
@@ -1058,6 +1111,63 @@ mod tests {
             .collect();
         assert_eq!(left.len(), 2);
         assert!(left.contains(&"a".to_owned()) && left.contains(&"d".to_owned()));
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_failed_side_message_cannot_reappear_as_a_main_turn() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .exec_batch(
+                "CREATE TEMP TRIGGER reject_meta BEFORE INSERT ON session_inbox_meta
+             BEGIN SELECT RAISE(ABORT, 'interrupted metadata write'); END",
+            )
+            .unwrap();
+        let msg = put("msg/1", "Which build passed?");
+        let meta = InboxMessageMeta {
+            message_id: msg.id.into(),
+            delivery_mode: MessageDeliveryMode::BtwSideChat,
+            correlation_id: Some("build".into()),
+            created: 100,
+            ..Default::default()
+        };
+        assert!(store.inbox_put_with_meta(&msg, Some(&meta), 100).is_err());
+        assert_eq!(store.inbox_claim("wrapper-1", 101).unwrap(), None);
+        store
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .exec_batch("DROP TRIGGER reject_meta")
+            .unwrap();
+        assert!(store.inbox_put_with_meta(&msg, Some(&meta), 102).unwrap());
+        assert!(
+            !store
+                .inbox_put_with_meta(&msg, Some(&InboxMessageMeta::default()), 103)
+                .unwrap()
+        );
+        let message = store
+            .inbox_claim_message("wrapper-1", 104, |waiting, _| {
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0].delivery_mode, MessageDeliveryMode::BtwSideChat);
+                Ok(InboxPlan {
+                    claim: Some(InboxClaim {
+                        id: waiting[0].id.clone(),
+                        text: waiting[0].text.clone(),
+                        carries: vec![],
+                    }),
+                    ..Default::default()
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.delivery_mode, MessageDeliveryMode::BtwSideChat);
+        assert_eq!(message.correlation_id, meta.correlation_id);
+        assert_eq!(store.inbox_meta_get(msg.id).unwrap().unwrap().created, 102);
     }
 
     #[test]
@@ -1328,7 +1438,13 @@ mod tests {
         store
             .inbox_settle("wrapper-1", "old/settled", "sent", 100)
             .unwrap();
-        store.inbox_put(&put("old/queued", "b"), 100).unwrap();
+        let side = InboxMessageMeta {
+            delivery_mode: MessageDeliveryMode::BtwSideChat,
+            ..Default::default()
+        };
+        store
+            .inbox_put_with_meta(&put("old/queued", "b"), Some(&side), 100)
+            .unwrap();
         store.inbox_put(&put("kept", "c"), 200).unwrap();
         assert_eq!(store.inbox("record-1").unwrap().len(), 3);
         store
@@ -1341,6 +1457,7 @@ mod tests {
             .map(|r| r.id)
             .collect();
         assert_eq!(ids, ["kept", "new"]);
+        assert_eq!(store.inbox_meta_get("old/queued").unwrap(), None);
     }
 
     #[test]

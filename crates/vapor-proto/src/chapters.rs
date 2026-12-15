@@ -92,20 +92,36 @@ pub struct SessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_turn: Option<PendingTurn>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_excerpt: Option<String>,
+    pub reply_excerpt: Option<TurnSummary>,
 }
 
 impl SessionSummary {
-    /// A rule-based excerpt does not belong to an inferred or pending turn.
+    /// An excerpt belongs to the latest indexed turn, or a later completed
+    /// turn after the verified digest prefix. It cannot replace a preview.
     pub fn valid_excerpt(&self) -> bool {
-        self.reply_excerpt.as_ref().is_none_or(|text| {
-            self.source == "indexed_activity"
+        self.reply_excerpt.as_ref().is_none_or(|reply| {
+            let text = &reply.summary;
+            let same = reply.turn == self.latest_turn.turn
+                && reply.exchange_id == self.latest_turn.exchange_id;
+            let follows = self.latest_turn.turn.checked_add(1);
+            let aligned = match self.source.as_str() {
+                "indexed_activity" => {
+                    same && (self.pending_from.is_none() || self.pending_from == follows)
+                }
+                "supplied_digests" => {
+                    self.pending_from == follows
+                        && reply.turn > self.latest_turn.turn
+                        && reply.exchange_id != self.latest_turn.exchange_id
+                }
+                _ => false,
+            };
+            aligned
                 && self.session_id.is_some()
                 && self.trail_session_id.is_some()
                 && self.pending_turn.is_none()
-                && self
-                    .pending_from
-                    .is_none_or(|next| self.latest_turn.turn.checked_add(1) == Some(next))
+                && !reply.exchange_id.is_empty()
+                && reply.exchange_id.len() <= 256
+                && !reply.exchange_id.chars().any(char::is_control)
                 && !text.is_empty()
                 && text.chars().count() <= 140
                 && !text.chars().any(char::is_control)
@@ -231,7 +247,8 @@ mod compact_tests {
         let fields = serde_json::json!({
             "source":"indexed_activity","chapter":{"first_turn":1,"last_turn":2,"summary":"Two turns."},
             "latest_turn":{"turn":2,"exchange_id":"e_d35feae92c11e24f6860abed","summary":"Completed."},
-            "pending_from":null,"reply_excerpt":"The release passed."
+            "pending_from":null,
+            "reply_excerpt":{"turn":2,"exchange_id":"e_d35feae92c11e24f6860abed","summary":"The release passed."}
         });
         row.as_object_mut()
             .unwrap()
@@ -244,6 +261,15 @@ mod compact_tests {
         };
         assert!(query.accepts(&result(row.clone())));
         assert!(!parse(selection).accepts(&result(row.clone())));
+        let mut later = row.clone();
+        later["source"] = "supplied_digests".into();
+        later["pending_from"] = 3.into();
+        later["reply_excerpt"]["turn"] = 4.into();
+        assert!(!query.accepts(&result(later.clone())));
+        later["reply_excerpt"]["exchange_id"] = "e_48c994f82d341effaf59bc87".into();
+        assert!(query.accepts(&result(later.clone())));
+        later["pending_from"] = 2.into();
+        assert!(!query.accepts(&result(later)));
         for (key, value) in [
             ("source", serde_json::json!("supplied_digests")),
             ("pending_from", serde_json::json!(2)),
@@ -258,7 +284,11 @@ mod compact_tests {
             ("reply_excerpt", serde_json::json!("arg\nline")),
         ] {
             let mut bad = row.clone();
-            bad[key] = value;
+            if key == "reply_excerpt" {
+                bad[key]["summary"] = value;
+            } else {
+                bad[key] = value;
+            }
             if key == "pending_turn" {
                 bad["pending_from"] = 2.into();
             }

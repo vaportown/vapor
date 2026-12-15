@@ -2893,6 +2893,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// to capability queries reach the child untouched, and the child PTY tracks the real
     /// terminal size.
     pub fn run_interactive(mut self) -> Result<SessionOutcome, String> {
+        let mut host_out = host_tty::output()
+            .map_err(|err| format!("could not prepare terminal output ({err})"))?;
         let raw_guard = match RawModeGuard::enter() {
             Ok(guard) => guard,
             Err(err) => {
@@ -2922,7 +2924,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         });
 
-        let outcome = self.run_with_input(io::stdout(), Some(host_in));
+        let outcome = self.run_with_input(&mut host_out, Some(host_in));
         drop(raw_guard);
         outcome
     }
@@ -12969,27 +12971,46 @@ esac
 
     #[test]
     fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
+        check_working_side_question(80, "Quick status check on #478?");
+        let limit = vapor_core::messaging::max_inbox_text_chars(
+            vapor_proto::MessageDeliveryMode::BtwSideChat,
+        );
+        let body = format!(
+            "{}?",
+            &"Which checks passed on this build ".repeat(16)[..limit - 1]
+        );
+        for cols in [40, 64, 120] {
+            check_working_side_question(cols, &body);
+        }
+    }
+
+    fn check_working_side_question(cols: usize, body: &str) {
         let start = Instant::now();
         let pace = Pace::default();
         let mut inbox = Inbox::new(pace);
-        let mut btw = InboxMessage::simple("msg/btw-agy", "Quick status check on #478?");
+        let mut btw = InboxMessage::simple("msg/btw-agy", body);
         btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
         inbox.offer(btw);
 
-        let rule = "────────────────────────────────────────────────────────────────";
-        let working_footer = "esc to cancel                     auto · Gemini 4 Neon · high";
-        let screen_for = |composer_lines: &[&str]| {
-            let mut rows = vec!["● Ran 2 commands", rule];
-            rows.extend_from_slice(composer_lines);
-            rows.push(rule);
+        let rule = "─".repeat(cols - 1);
+        let working_footer = "esc to cancel · auto · Gemini 4";
+        let screen_for = |text: &str| {
+            let wrapped = text
+                .as_bytes()
+                .chunks(cols - 4)
+                .map(|part| std::str::from_utf8(part).unwrap())
+                .collect::<Vec<_>>()
+                .join("\r\n  ");
+            let composer = format!("> {wrapped}");
+            let mut rows = vec!["● Ran 2 commands", &rule, &composer, &rule];
             rows.push(working_footer);
-            let mut screen = VtScreen::new(rows.len() + 2, 80, 16);
+            let mut screen = VtScreen::new(24, cols, 16);
             screen.feed(rows.join("\r\n").as_bytes());
             screen
         };
 
         // 1. Working with empty composer -> ActivelyWorking, types /btw.
-        let empty_screen = screen_for(&["> "]);
+        let empty_screen = screen_for("");
         assert!(vapor_vt::has_empty_working_composer(
             vapor_vt::ProviderKind::Antigravity,
             &empty_screen
@@ -13022,7 +13043,7 @@ esac
             InboxAction::Nothing
         );
         let (seen1, _, _) = make_seen(pace.idle_settle, true, inbox.holding());
-        let expected = "/btw Vapor: Quick status check on #478?";
+        let expected = format!("/btw Vapor: {body}");
         assert_eq!(
             inbox.tick(seen1, &TermModes::default(), &mut |_| false),
             InboxAction::Type(expected.as_bytes().to_vec())
@@ -13031,24 +13052,35 @@ esac
 
         // 2. Client draws the /btw draft while still working -> prompt_echo_while_working
         // confirms it and Inbox presses Enter (previously stuck in LEFT_IN_EDITOR).
-        let draft_screen = screen_for(&["> /btw Vapor: Quick status check on #478?"]);
+        let draft_screen = screen_for(&expected);
         assert!(!vapor_vt::has_empty_working_composer(
             vapor_vt::ProviderKind::Antigravity,
             &draft_screen
         ));
         let (seen2, _, _) = make_seen(pace.idle_settle + pace.enter_delay, false, inbox.holding());
-        let mut draft_shown = |text: &str| {
+        let draft_shown = |screen: &VtScreen, text: &str| {
             matches!(
                 vapor_vt::prompt_echo_while_working(
                     vapor_vt::ProviderKind::Antigravity,
-                    &draft_screen,
+                    screen,
                     text,
                 ),
                 Some(vapor_vt::PromptEcho::Complete)
             )
         };
+        // Withhold Enter until even the last character has been drawn.
+        let partial = screen_for(expected.strip_suffix('?').unwrap());
         assert_eq!(
-            inbox.tick(seen2, &TermModes::default(), &mut draft_shown),
+            inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
+                &partial, s
+            )),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
+                &draft_screen,
+                s
+            )),
             InboxAction::Type(b"\r".to_vec())
         );
 

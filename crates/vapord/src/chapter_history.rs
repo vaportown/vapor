@@ -56,8 +56,6 @@ struct Reader {
     pending_from: Option<u32>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pending_turn: Option<PendingTurn>,
-    #[serde(skip)]
-    reply_excerpt: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -485,6 +483,7 @@ struct BatchReceipt {
     last_revision: u64,
     exclusions: bool,
     preview: Option<Arc<super::chapter_reads::Preview>>,
+    excerpt: Option<excerpt::Candidate>,
 }
 
 impl BatchReceipt {
@@ -573,15 +572,17 @@ async fn verified(
             && p.previous == snapshot.key.last().map_or(0, |row| row.digest_revision)
     });
     // A legacy or unbound grid never starts a reader for a row without a digest.
-    let excerpt = match view {
-        View::Compact { reply_excerpt } if snapshot.input.is_none() && preview.is_none() => {
-            if !reply_excerpt || snapshot.exclusions {
-                return Err("no_digest");
-            }
-            true
+    let compact = matches!(view, View::Compact { .. });
+    let can_excerpt = matches!(
+        view,
+        View::Compact {
+            reply_excerpt: true
         }
-        _ => false,
-    };
+    ) && preview.is_none()
+        && !snapshot.exclusions;
+    if compact && !can_excerpt && snapshot.input.is_none() && preview.is_none() {
+        return Err("no_digest");
+    }
     let Some(bin) = crate::trail::executable() else {
         return Err("reader_unavailable");
     };
@@ -604,14 +605,30 @@ async fn verified(
     }) else {
         return Err("source_unavailable");
     };
-    if excerpt {
+    let excerpt = if can_excerpt && expected == "indexed_activity" {
         let turn = reader.latest_turn.as_ref().ok_or("source_unavailable")?;
-        reader.reply_excerpt = Some(
+        Some(
             excerpt::read(state, &bin, &selected.1, turn)
                 .await
                 .ok_or("source_unavailable")?,
-        );
-    }
+        )
+    } else if can_excerpt && let Some(next) = reader.pending_from {
+        // An earlier summary can outlive the helper. Keep its chapter and
+        // load only the latest unsummarized reply from the same conversation.
+        let indexed = project(bin.clone(), selected.1.clone(), None, None)
+            .await
+            .and_then(|bytes| serde_json::from_slice::<Reader>(&bytes).ok())
+            .filter(|index| index.source == "indexed_activity");
+        if let Some(turn) = indexed.and_then(|index| index.latest_turn)
+            && turn.turn >= next
+        {
+            excerpt::read(state, &bin, &selected.1, &turn).await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if snapshot.exclusions {
         reader.pending_from = None;
     }
@@ -691,6 +708,7 @@ async fn verified(
         last_revision: snapshot.key.last().map_or(0, |row| row.digest_revision),
         exclusions: snapshot.exclusions,
         preview,
+        excerpt,
     };
     Ok((reader, receipt))
 }
@@ -731,6 +749,7 @@ fn publish_rows(
         .filter_map(|(row, receipt)| {
             (displayable(&row)
                 && receipt.preview_current(state)
+                && row.reply_excerpt.as_ref() == receipt.excerpt.as_ref().map(|e| &e.turn)
                 && (row.reply_excerpt.is_none()
                     || state.chapter_reads().pending(&receipt.binding.1).is_none()))
             .then_some(row)
@@ -758,6 +777,7 @@ pub(super) async fn summaries(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Share admission with detail readers. A slow row cannot block the entire grid.
+    let has_excerpts = query.tasks.iter().any(|task| task.reply_excerpt);
     let rows = stream::iter(query.tasks)
         .map(|item| {
             let state = &state;
@@ -801,16 +821,47 @@ pub(super) async fn summaries(
                     latest_turn,
                     pending_from: reader.pending_from,
                     pending_turn: reader.pending_turn,
-                    reply_excerpt: reader.reply_excerpt,
+                    reply_excerpt: None,
                 };
                 Some((row, receipt))
             }
         })
         .buffer_unordered(2);
-    futures_util::pin_mut!(rows);
+    let mut rows = Box::pin(rows);
     let mut ready = Vec::new();
+    let mut candidates = Vec::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-    while let Ok(Some(row)) = tokio::time::timeout_at(deadline, rows.next()).await {
+    let read_until = if has_excerpts {
+        deadline - std::time::Duration::from_secs(2)
+    } else {
+        deadline
+    };
+    while let Ok(Some(row)) = tokio::time::timeout_at(read_until, rows.next()).await {
+        if let Some((row, receipt)) = row {
+            if receipt.excerpt.is_some() {
+                candidates.push((row, receipt));
+            } else {
+                ready.push((row, receipt));
+            }
+        }
+    }
+    // Drop slow readers and free their admission slots before the final check.
+    drop(rows);
+    let checked = stream::iter(candidates)
+        .map(|(mut row, receipt)| {
+            let state = &state;
+            async move {
+                let candidate = receipt.excerpt.as_ref()?;
+                if !candidate.current(state, &receipt.binding.1).await {
+                    return None;
+                }
+                row.reply_excerpt = Some(candidate.turn.clone());
+                Some((row, receipt))
+            }
+        })
+        .buffer_unordered(2);
+    futures_util::pin_mut!(checked);
+    while let Ok(Some(row)) = tokio::time::timeout_at(deadline, checked.next()).await {
         ready.extend(row);
     }
     let sessions = if ready.is_empty() {
@@ -1180,6 +1231,7 @@ mod tests {
             last_revision: 0,
             exclusions: false,
             preview: state.chapter_reads().pending(&sid),
+            excerpt: None,
         };
         assert!(proof.current(&state, &index, "focus"));
         // Inference can finish while a slower row checks its binding or lane.
@@ -1194,7 +1246,7 @@ mod tests {
         let mut local = delayed.clone();
         local.pending_from = None;
         local.pending_turn = None;
-        local.reply_excerpt = Some("Reviewed.".into());
+        local.reply_excerpt = Some(local.latest_turn.clone());
         local.trail_session_id = Some(sid.clone());
         let mut local_proof = proof.clone();
         local_proof.preview = None;
@@ -1203,7 +1255,9 @@ mod tests {
         let rows = vec![(delayed, proof.clone())];
         assert_eq!(publish_rows(&state, rows.clone()).len(), 1);
         drop(preview);
-        assert_eq!(publish_rows(&state, replies).len(), 1);
+        // A delayed response must not expose an excerpt unless its native
+        // revision was checked after the other rows completed.
+        assert!(publish_rows(&state, replies).is_empty());
         assert!(publish_rows(&state, rows.clone()).is_empty());
         assert!(!proof.current(&state, &index, "focus"));
         let _another = state

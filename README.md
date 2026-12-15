@@ -84,14 +84,18 @@ curl -fsSL https://raw.githubusercontent.com/vaportown/vapor-mac/main/scripts/in
 For Apple silicon Macs and Linux on x86-64 or ARM64, run this in a terminal.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/install.sh | sh
+(setup=$(curl -fsSL https://vapor.town/install.sh) &&
+  sh -c "${setup:?}" sh --open)
 ```
+
+<!-- claim[install.first-run] -->
+The installer opens Vapor in the same terminal. On a new host, choose **Install and start** if the local service is missing. Choose **Find and import** to bring in your sign-ins. Vapor shows which subscriptions are ready and how to start a session. Run `vapor` to return, or `~/.local/bin/vapor` if the default install directory is missing from your search path.
 
 On Linux x86-64, the installer selects the GNU build with glibc 2.39 or later and system SQLite. It selects the static musl build on older systems, on musl, or when SQLite is missing. Linux ARM64 uses the static build. [Archive selection and measurements](docs/mission-delivery.md#runtime-distribution)
 
 **From Windows**, connect over SSH to a Mac or Linux host and run the commands there. Vapor 0.7.26 has no native Windows installer. A [Rex server on Windows](https://www.superlogical.com/rex/docs/windows/installation) can host panes, but [launching a Vapor session there requires more work](https://vapor.town/blog/cross-platform-rust#evidence).
 
-[Start the service and import your sign-ins](#quickstart) after installation.
+[Set up the service and sign-ins by hand](#quickstart) if you skipped setup or installed a release without the guided steps.
 
 <details>
 <summary>Install paths, release verification, and source builds</summary>
@@ -150,6 +154,8 @@ The default channel is `channel = "stable"`. To try beta releases, set `channel 
 </details>
 
 ## Quickstart
+
+If you completed setup in the terminal, [start a session](#start-a-session). For manual setup, follow the steps below.
 
 In the terminal where you installed Vapor, add the default install directory to your search path. Use your chosen directory if you changed it.
 

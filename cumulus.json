@@ -536,6 +536,23 @@
       "mentions": ["vlint walk mission-lifecycle", "python3 scripts/test-mission-lifecycle.py target/debug"],
       "review": "Compare the command and prerequisites with the registered steps. Run the replay with the isolated daemon and synthetic provider."
     },
+    "install.first-run": {
+      "maxAgeDays": 180,
+      "statement": "The installer opens its own CLI with --open and a terminal. A new personal installation offers service setup and sign-in import before showing launch commands.",
+      "sources": [
+        {"path": "scripts/install.sh", "range": {"start": "main() {", "end": "PATH=\"$INSTALL_DIR:$PATH\" exec \"$INSTALL_DIR/vapor\""}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "let first_run = first_run", "end": "first_run: first_run.then_some(crate::onboarding::request),"}},
+        {"path": "crates/vapor/src/onboarding.rs", "range": {"start": "pub(crate) fn eligible(client: &VaporClient, personal: bool, daemon: &str) -> bool {", "end": "fn service_step(home: &Path) -> Step {"}},
+        {"path": "crates/vapor/src/onboarding.rs", "range": {"start": "async fn run(client: &VaporClient, home: &Path, action: Action) -> Result<Step, &'static str> {", "end": "preferences: vapor_providers::mission_routing::load_preferences(home).ok(),"}},
+        {"path": "crates/vapor-tui/src/onboarding.rs", "range": {"start": "pub fn key(&mut self, key: KeyCode) -> Option<Action> {", "end": "pub fn draw(&mut self, frame: &mut Frame<'_>) {"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "(setup=$(curl -fsSL", "context": "line"},
+        {"path": "README.md", "quote": "sh --open)", "context": "line"},
+        {"path": "README.md", "quote": "if you skipped setup", "context": "line"}
+      ],
+      "review": "Check the source and published installer separately. Exercise --open with and without a terminal, including a failed download and a different Vapor on PATH. Replay first-run, a failed import, and a configured host. Verify setup waits for the person's choice."
+    },
     "install.platforms": {
       "maxAgeDays": 365,
       "statement": "The CLI installer selects Apple silicon, x86-64 Linux, and ARM64 Linux archives. VAPOR_TARGET must match the host.",
@@ -553,7 +570,7 @@
       "targets": [
         {"path": "README.md", "quote": "run this in a terminal.", "context": "line"},
         {"path": "README.md", "quote": "**From Windows**", "context": "line"},
-        {"path": "README.md", "quote": "curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/", "context": "line"},
+        {"path": "README.md", "quote": "(setup=$(curl -fsSL", "context": "line"},
         {"path": "README.md", "quote": "### CLI only", "context": "line"},
         {"path": "docs/mission-delivery.md", "quote": "Set `VAPOR_TARGET`", "context": "line"},
         {"path": "README.md", "quote": "On Linux x86-64, the installer", "context": "line"}
@@ -961,7 +978,7 @@
         {"path": "crates/vapor/src/daemon.rs", "range": {"start": "pub fn telemetry_opt_out_env() -> Vec<(String, String)> {", "end": ".map(|key| (key.to_string(), \"1\".to_string()))"}},
         {"path": "crates/vapor/src/daemon.rs", "line": "let plist_xml = add_environment(&plist_xml, &telemetry_opt_out_env()).unwrap_or(plist_xml);"},
         {"path": "crates/vapor/src/daemon.rs", "line": "add_environment(changed.as_deref().unwrap_or(&xml), &telemetry_opt_out_env())"},
-        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {", "end": "let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;"}},
+        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {", "end": "announce && (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "fn interactive() -> bool {", "end": "impl Run {"}},
         {"path": "crates/vapor/src/telemetry.rs", "range": {"start": "\"enable\" => {", "end": "consent::mark_notice_shown(&paths.consent).map_err(failed)?;"}},
         {"path": "crates/vapor-telemetry/src/consent.rs", "range": {"start": "pub fn mark_notice_shown(path: &Path) -> io::Result<(Option<Consent>, bool)> {", "end": "Ok((after, marked))"}},
@@ -1811,13 +1828,13 @@
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 19.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 26.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 19.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 19.5},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},

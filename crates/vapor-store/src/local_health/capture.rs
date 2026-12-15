@@ -361,10 +361,9 @@ impl Development {
                     .checked_sub(submitted)
                     .filter(|delta| submitted > 0 && *delta <= 60_000);
             }
-            let sample = match row.get_opt_string(8) {
-                Some(data) => with_native_output(sample, serde_json::from_str(&data).ok()),
-                None => sample,
-            };
+            if let Some(SqlVal::Text(_)) = row.0.get(8) {
+                sample = with_native_output(sample, row.json(8).ok());
+            }
             if prior.is_some() {
                 comparison.observe(
                     is_current,

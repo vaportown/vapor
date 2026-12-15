@@ -220,33 +220,59 @@ pub struct TermModes {
     pub mouse_any: bool,
     pub focus_events: bool,
     pub mouse_sgr: bool,
+    mouse_rxvt: bool,
     pub bracketed_paste: bool,
     pub cursor_hidden: bool,
     alternate_scroll: Option<bool>,
     color_events: bool,
+    synchronized_output: bool,
     primary: Keyboard,
     alternate: Keyboard,
     carry: Vec<u8>,
 }
 
 impl TermModes {
+    /// A client that balanced its own modes needs no output after its last line.
+    pub(crate) fn needs_reset(&self) -> bool {
+        self.alt_screen
+            || self.app_cursor
+            || self.mouse_x10
+            || self.mouse_button
+            || self.mouse_any
+            || self.focus_events
+            || self.mouse_sgr
+            || self.mouse_rxvt
+            || self.bracketed_paste
+            || self.cursor_hidden
+            || self.alternate_scroll == Some(false)
+            || self.color_events
+            || self.synchronized_output
+            || !self.primary.empty()
+            || !self.alternate.empty()
+    }
+
     /// Leave the banner on the primary screen. Unwind each stack while its
     /// screen is selected, even if the client left the alternate screen early.
     // spec[impl session.switch.same-session]
     #[must_use]
     pub fn reset_bytes(&self) -> Vec<u8> {
         let mut out = b"\x1b[?2026l\x1b[?1l".to_vec();
-        if !self.alt_screen && !self.alternate.empty() {
-            out.extend_from_slice(b"\x1b[?1049h");
+        if self.alt_screen || !self.alternate.empty() {
+            if !self.alt_screen {
+                out.extend_from_slice(b"\x1b[?1049h");
+            }
+            self.alternate.reset(&mut out);
+            out.extend_from_slice(b"\x1b[?1049l");
         }
-        self.alternate.reset(&mut out);
-        out.extend_from_slice(b"\x1b[?1049l");
         self.primary.reset(&mut out);
         if self.alternate_scroll == Some(false) {
             out.extend_from_slice(b"\x1b[?1007h");
         }
         if self.color_events {
             out.extend_from_slice(b"\x1b[?2031l");
+        }
+        if self.mouse_rxvt {
+            out.extend_from_slice(b"\x1b[?1015l");
         }
         out.extend_from_slice(
             b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h",
@@ -298,7 +324,9 @@ impl TermModes {
                     b"1004" => self.focus_events = on,
                     b"1006" => self.mouse_sgr = on,
                     b"1007" => self.alternate_scroll = Some(on),
+                    b"1015" => self.mouse_rxvt = on,
                     b"2004" => self.bracketed_paste = on,
+                    b"2026" => self.synchronized_output = on,
                     b"2031" => self.color_events = on,
                     _ => {}
                 }
@@ -340,6 +368,9 @@ impl TermModes {
         }
         if self.focus_events {
             out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if self.mouse_rxvt {
+            out.extend_from_slice(b"\x1b[?1015h");
         }
         if self.mouse_sgr {
             out.extend_from_slice(b"\x1b[?1006h");
@@ -1409,7 +1440,7 @@ pub const INBOX_SESSION_ENDED: &str = "session_ended";
 /// Outcome of a message the typing rules refused; nothing of it was typed.
 pub const INBOX_REFUSED: &str = "refused";
 /// Outcome of a message longer than the inline typing limit; nothing of it was typed.
-pub const INBOX_TOO_LONG: &str = "too_long";
+pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
 /// Outcome of a message whose Enter went in, after which the screen showed neither a
 /// turn, nor the message, nor an empty prompt the person had left alone.
 pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
@@ -1942,6 +1973,26 @@ mod tests {
             modes.restore_bytes(),
             b"\x1b[?1049h\x1b[>7u\x1b[?1049l\x1b[?1000h\x1b[?1004h\x1b[?1006h"
         );
+    }
+
+    #[test]
+    fn modes_reset_only_pending_state_on_exit() {
+        let mut modes = TermModes::default();
+        // A partial sequence cannot enable tracking. A full sequence split
+        // between reads must be disabled even outside the alternate screen.
+        modes.feed(b"\x1b[?101");
+        assert!(!modes.needs_reset());
+        modes.feed(b"5h");
+        assert!(modes.needs_reset());
+        let reset = String::from_utf8(modes.reset_bytes()).unwrap();
+        assert!(reset.contains("\x1b[?1015l"));
+        assert!(!reset.contains("\x1b[?1049"));
+        modes.feed(reset.as_bytes());
+        assert!(!modes.needs_reset());
+        modes.feed(b"\x1b[?2026h");
+        assert!(modes.needs_reset());
+        modes.feed(b"\x1b[?2026l\x1b[?1049h\x1b[>7u\x1b[<u\x1b[?1049l");
+        assert!(!modes.needs_reset());
     }
 
     // spec[verify session.switch.same-session]

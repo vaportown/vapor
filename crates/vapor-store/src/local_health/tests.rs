@@ -1445,6 +1445,58 @@ fn arrival_to_output_is_a_bounded_join_even_when_the_wrapper_reports_first() {
     }
 }
 
+// spec[verify health.sample.evidence]
+// spec[verify health.measurement.content]
+#[test]
+fn invalid_joined_timing_keeps_the_attachment_but_invalid_observations_fail() {
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let permit = health.permit().unwrap();
+    permit.record(context(), attached(1000), Some("launch"));
+    permit.record_native(
+        context(),
+        "turn",
+        100,
+        Some((
+            "launch",
+            Interval {
+                lower: 1100,
+                upper: 1180,
+            },
+        )),
+    );
+    let writer = health.writer().unwrap().unwrap();
+    // The Mission sees the launch with its optional timing. An unfiltered
+    // report also decodes that timing row as a required observation.
+    let valid = r#"{"cl\u0069ent_turn":{"first_token_at_ms":{"lower":1100,"upper":1180},"first_token_ms":100}}"#;
+    for (data, accepted) in [
+        (valid.to_owned(), true),
+        (
+            valid.replace("100}}", "100,\"first_token_ms\":100}}"),
+            false,
+        ),
+        (valid.replace("100}}", "100,\"é\":0}}"), false),
+        (valid.replace(r"\u0069", r"\ud800"), false),
+        (valid.trim_end_matches('}').to_owned(), false),
+    ] {
+        assert_eq!(
+            writer
+                .db
+                .execute(
+                    "UPDATE samples SET mission=NULL, data=?1 WHERE origin IS NOT NULL",
+                    &[data.into()],
+                )
+                .unwrap(),
+            1
+        );
+        let dispatches = health.report(context()).unwrap().current.dispatches;
+        assert_eq!(dispatches.output, if accepted { 1 } else { 0 });
+        assert_eq!(dispatches.attached, if accepted { 0 } else { 1 });
+        assert_eq!(health.report(Scope::default()).is_ok(), accepted);
+    }
+}
+
 #[test]
 fn do_not_match_crossed_launches_bad_clocks_or_different_builds() {
     let root = Fixture::new();
