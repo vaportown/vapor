@@ -52,7 +52,7 @@ pub struct Pace {
     /// Extra patience per arrow key already sent, for a client that redraws slowly.
     pub settle_per_move: Duration,
     pub settle_cap: Duration,
-    /// An arrow key that changed nothing is sent again after this long.
+    /// Kept for callers that construct a Pace. Time alone cannot authorize another arrow.
     pub resend_after: Duration,
     /// Time from first seeing the folder question to giving up on answering it.
     pub deadline: Duration,
@@ -461,6 +461,15 @@ pub trait LaunchQuestion: Clone + PartialEq {
     /// Whether the question is only about what `allowed` names. `None` when the question
     /// names nothing to check, which leaves it unverified.
     fn names_only(&self, allowed: &[String]) -> Option<bool>;
+    /// Whether the same question shows the one move the client was asked to make.
+    /// A reader that cannot check the pointer must leave the next key to the person.
+    fn follows_arrow(&self, _previous: &Self) -> bool {
+        false
+    }
+}
+
+fn one_row_closer(previous: usize, current: usize, target: usize) -> bool {
+    previous.abs_diff(current) == 1 && current.abs_diff(target) < previous.abs_diff(target)
 }
 
 impl LaunchQuestion for FolderQuestion {
@@ -470,6 +479,14 @@ impl LaunchQuestion for FolderQuestion {
 
     fn names_only(&self, allowed: &[String]) -> Option<bool> {
         FolderQuestion::names_only(self, allowed)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.provider == previous.provider
+            && self.folders == previous.folders
+            && self.choice_count == previous.choice_count
+            && self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
     }
 }
 
@@ -482,6 +499,14 @@ impl LaunchQuestion for AccountCopyQuestion {
     /// never confirmed.
     fn names_only(&self, allowed: &[String]) -> Option<bool> {
         Some(allowed.iter().any(|login| self.copies_to(login)))
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.stage == previous.stage
+            && self.login == previous.login
+            && self.choice_count == previous.choice_count
+            && self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
     }
 }
 
@@ -617,16 +642,19 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             return None;
         }
 
-        let step = question.next_step();
-        if self.acted_on.as_ref() == Some(question) {
-            // The key already sent for this exact screen changed nothing yet.
-            let waited = self
-                .last_sent
-                .is_some_and(|sent| now.duration_since(sent) >= pace.resend_after);
-            if step == FolderStep::Confirm || !waited {
+        // spec[impl approval-request.reread]
+        // A slow redraw and a lost arrow look identical. A second arrow can
+        // overshoot the target. Keep the original deadline through blank frames.
+        if let Some(previous) = &self.acted_on {
+            if previous == question {
+                return None;
+            }
+            if !question.follows_arrow(previous) {
+                self.left = Some(LeftToPerson::Stuck);
                 return None;
             }
         }
+        let step = question.next_step();
         if step == FolderStep::Confirm {
             self.answered = true;
         } else {
@@ -2376,8 +2404,61 @@ mod tests {
         assert!(!left.awaits_login());
     }
 
+    // spec[verify approval-request.reread]
     #[test]
-    fn an_unanswered_arrow_is_resent_and_then_given_up_on() {
+    fn a_delayed_launch_redraw_gets_one_arrow_then_one_enter() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let mut a = answerer(start);
+        let before = question(0, 1);
+        let after = question(1, 1);
+        let mut at = |ms, reading: Option<&FolderQuestion>| {
+            a.observe(
+                start + Duration::from_millis(ms),
+                reading,
+                QUIET,
+                false,
+                &modes,
+            )
+        };
+        assert_eq!(at(0, Some(&before)), None);
+        assert_eq!(at(300, Some(&before)), Some(&b"\x1b[B"[..]));
+        // The client has read the arrow but has not painted the next row.
+        assert_eq!(at(1_800, Some(&before)), None);
+        assert_eq!(at(2_000, None), None);
+        assert_eq!(at(2_050, Some(&before)), None);
+        assert_eq!(at(2_650, Some(&before)), None);
+        assert_eq!(at(2_700, Some(&after)), None);
+        assert_eq!(at(3_300, Some(&after)), Some(&b"\r"[..]));
+        assert_eq!(at(6_000, Some(&after)), None);
+        assert!(a.answered());
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_copy_arrow_cannot_confirm_a_different_menu_or_a_skipped_row() {
+        use AccountCopyStage::OtherAccount;
+        let start = Instant::now();
+        let first = copy_question(OtherAccount, 0);
+        let mut changed = copy_question(OtherAccount, 1);
+        changed.accept = 1;
+        let mut extra = copy_question(OtherAccount, 1);
+        extra.choice_count += 1;
+        for unexpected in [copy_question(OtherAccount, 2), changed, extra] {
+            let mut copier =
+                AccountCopier::new(true, Some(first.login.clone()), start, Pace::default());
+            let mut now = start;
+            assert_eq!(
+                next_key(&mut copier, &mut now, Some(&first)),
+                Some(&b"\x1b[B"[..])
+            );
+            assert_eq!(next_key(&mut copier, &mut now, Some(&unexpected)), None);
+            assert_eq!(copier.copied_at(), None);
+        }
+    }
+
+    #[test]
+    fn an_unanswered_arrow_waits_until_the_original_deadline_without_a_retry() {
         let start = Instant::now();
         let modes = TermModes::default();
         let mut a = answerer(start);
@@ -2390,7 +2471,7 @@ mod tests {
                 sent += 1;
             }
         }
-        assert!((2..=MAX_MOVES).contains(&sent), "sent {sent} arrow keys");
+        assert_eq!(sent, 1);
         assert_eq!(a.left_to_person(), Some(LeftToPerson::Stuck));
         assert!(!a.engaged());
     }
