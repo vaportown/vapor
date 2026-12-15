@@ -78,6 +78,19 @@ pub async fn sessions_view() -> Result<(), String> {
     Ok(())
 }
 
+/// Maps a surface request error to a private pipe status below 100, distinct
+/// from every HTTP reply: 0 = unavailable, 1 = invalid request or target,
+/// 2 = connection denied (for example by an OS sandbox).
+fn surface_error_pipe_status(error: &vapor_app_core::bindings::SurfaceError) -> u16 {
+    if vapor_app_core::network_session::is_connection_denied(error) {
+        return 2;
+    }
+    match error {
+        vapor_app_core::bindings::SurfaceError::Unavailable { .. } => 0,
+        vapor_app_core::bindings::SurfaceError::Invalid { .. } => 1,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(resource: Option<&str>) -> Result<(), String> {
     let mut stdin = BufReader::new(tokio::io::stdin());
@@ -115,11 +128,12 @@ pub async fn run(resource: Option<&str>) -> Result<(), String> {
         .await
         {
             Ok(response) => response,
-            // Values below 100 are private pipe statuses, distinct from every HTTP reply.
-            Err(vapor_app_core::bindings::SurfaceError::Unavailable { .. }) => {
-                return out.write_u16(0).await.map_err(|e| e.to_string());
+            Err(error) => {
+                return out
+                    .write_u16(surface_error_pipe_status(&error))
+                    .await
+                    .map_err(|e| e.to_string());
             }
-            Err(_) => return out.write_u16(1).await.map_err(|e| e.to_string()),
         };
         out.write_u16(response.status)
             .await
@@ -201,4 +215,38 @@ pub async fn fuel_view() -> Result<(), String> {
         .await
         .map_err(|_| "Fuel view closed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::surface_error_pipe_status;
+    use vapor_app_core::bindings::SurfaceError;
+
+    #[test]
+    fn surface_error_pipe_status_distinguishes_denied_from_invalid() {
+        assert_eq!(
+            surface_error_pipe_status(&SurfaceError::Unavailable {
+                message: "could not connect to configured host".into(),
+            }),
+            0
+        );
+        assert_eq!(
+            surface_error_pipe_status(&SurfaceError::Invalid {
+                message: "invalid API path".into(),
+            }),
+            1
+        );
+        assert_eq!(
+            surface_error_pipe_status(&SurfaceError::Invalid {
+                message: "configured host connection denied".into(),
+            }),
+            2
+        );
+        assert_eq!(
+            surface_error_pipe_status(&SurfaceError::Invalid {
+                message: "local daemon connection denied".into(),
+            }),
+            2
+        );
+    }
 }

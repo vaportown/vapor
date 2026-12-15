@@ -642,13 +642,18 @@ pub struct ResumeConversation {
     pub account: AccountId,
 }
 
-/// Gives a client the session's own token, when the wrapper holds one: what the
-/// client writes through it is the session's, and it cannot answer a notification.
-/// Never the local token.
+/// Gives a client the session's own credential, when the wrapper holds one: what
+/// the client writes through it is the session's, and it cannot answer a
+/// notification. Never the local token. Sets both `VAPOR_SESSION_TOKEN` and
+/// `VAPOR_SESSION_CREDENTIAL` so clients whose shell policy strips `*TOKEN*`
+/// names (such as Codex) still pass the credential to child commands.
 fn give_session_token(spec: &mut SpawnSpec, token: Option<String>) {
     if let Some(token) = token {
-        spec.env.retain(|(k, _)| k != "VAPOR_SESSION_TOKEN");
-        spec.env.push(("VAPOR_SESSION_TOKEN".into(), token));
+        spec.env
+            .retain(|(k, _)| !crate::client::SESSION_CREDENTIAL_ENVS.contains(&k.as_str()));
+        for name in crate::client::SESSION_CREDENTIAL_ENVS {
+            spec.env.push(((*name).into(), token.clone()));
+        }
     }
 }
 
@@ -2841,7 +2846,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// Where each client this session starts gets the session's token from. A client
-    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN`.
+    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN` and
+    /// `VAPOR_SESSION_CREDENTIAL`.
     pub fn with_session_token_source<F>(mut self, f: F) -> Self
     where
         F: Fn() -> Option<String> + Send + Sync + 'static,
@@ -10805,16 +10811,31 @@ mod tests {
         let mut spec = SpawnSpec {
             program: "client".into(),
             argv: Vec::new(),
-            env: vec![("VAPOR_SESSION_TOKEN".into(), "outer".into())],
+            env: vec![
+                ("VAPOR_SESSION_TOKEN".into(), "outer".into()),
+                ("VAPOR_SESSION_CREDENTIAL".into(), "outer".into()),
+            ],
             cwd: "/".into(),
             initial_prompt_via_queue: false,
         };
         give_session_token(&mut spec, None);
-        assert_eq!(spec.env, [("VAPOR_SESSION_TOKEN".into(), "outer".into())]);
+        assert_eq!(
+            spec.env,
+            [
+                ("VAPOR_SESSION_TOKEN".into(), "outer".into()),
+                ("VAPOR_SESSION_CREDENTIAL".into(), "outer".into()),
+            ]
+        );
         give_session_token(&mut spec, Some("vapor-session-0.s".into()));
         assert_eq!(
             spec.env,
-            [("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into())]
+            [
+                ("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into()),
+                (
+                    "VAPOR_SESSION_CREDENTIAL".into(),
+                    "vapor-session-0.s".into()
+                ),
+            ]
         );
         // A wrapper that types the session's lines says so, and one that types
         // none blanks a marker the client would inherit from an outer session.

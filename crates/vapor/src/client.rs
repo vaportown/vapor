@@ -62,7 +62,8 @@ pub(crate) fn local_person_home(purpose: &str) -> Result<PathBuf, String> {
 
 pub(crate) fn require_person_context(purpose: &str) -> Result<(), String> {
     if [
-        "VAPOR_SESSION_TOKEN",
+        SESSION_TOKEN_ENV,
+        SESSION_CREDENTIAL_ENV,
         "VAPOR_SESSION_ID",
         "VAPOR_TASK_ID",
         "VAPOR_ACCOUNT_ID",
@@ -87,7 +88,10 @@ pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 mod report;
 mod session_approval;
 
-pub(crate) use report::{local_token_path, read_token, session_token_from_env};
+pub(crate) use report::{
+    SESSION_CREDENTIAL_ENV, SESSION_CREDENTIAL_ENVS, SESSION_TOKEN_ENV, has_session_credential_env,
+    local_token_path, read_token, session_token_from_env, session_token_from_env_strict,
+};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3046,7 +3050,8 @@ fn local_dispatch_endpoint(person_required: bool) -> Result<(DaemonEndpoint, Str
 pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String, String> {
     let inside = [
         crate::swap::SESSION_ID_ENV,
-        "VAPOR_SESSION_TOKEN",
+        SESSION_TOKEN_ENV,
+        SESSION_CREDENTIAL_ENV,
         "VAPOR_ACCOUNT_ID",
     ]
     .iter()

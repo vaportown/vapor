@@ -189,10 +189,10 @@ pub(crate) fn request_id() -> String {
 
 /// The token for a trigger write. Writes go only to a daemon on this machine: the
 /// person's local token never leaves it, and a cloud token is never sent to it.
-/// Inside a session, the token is the session's own (`VAPOR_SESSION_TOKEN`), and the
-/// local token is never read or sent. Otherwise it is `VAPOR_AUTH_TOKEN` when set
-/// (the daemon's `--auth-token`), else the local token the daemon writes beside its
-/// database at each start.
+/// Inside a session, the token is the session's own (`VAPOR_SESSION_TOKEN` or
+/// `VAPOR_SESSION_CREDENTIAL`), and the local token is never read or sent.
+/// Otherwise it is `VAPOR_AUTH_TOKEN` when set (the daemon's `--auth-token`),
+/// else the local token the daemon writes beside its database at each start.
 pub(crate) fn write_token(
     local: bool,
     session: Option<String>,
@@ -222,9 +222,10 @@ pub(crate) fn write_token(
 pub(crate) fn token(client: &VaporClient) -> Result<String, String> {
     let local = client.endpoint().is_some_and(|e| e.is_local());
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let session = crate::client::session_token_from_env_strict()?;
     write_token(
         local,
-        crate::client::session_token_from_env(),
+        session,
         std::env::var("VAPOR_AUTH_TOKEN").ok(),
         home.as_deref(),
     )

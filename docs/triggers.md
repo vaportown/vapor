@@ -384,7 +384,7 @@ Commands print JSON with control characters other than tabs and newlines removed
 | `vapor trigger fire <trigger> [--id <id>]` | Request an actual firing. Reusing an ID during retention returns the same firing and can finish pending work. A command or launch can return `starting` |
 | `vapor trigger firings <trigger> [--limit <n>]` | List recent firings, newest first |
 
-The CLI expects one JSON object for `--match` or `--file`. It sends writes over loopback or a Unix socket and refuses a remote `VAPOR_DAEMON_URL`. If `VAPOR_SESSION_TOKEN` is set, trigger writes get the session credential and the host refuses them. Use your own terminal outside the session.
+The CLI expects one JSON object for `--match` or `--file`. It sends writes over loopback or a Unix socket and refuses a remote `VAPOR_DAEMON_URL`. If `VAPOR_SESSION_TOKEN` or `VAPOR_SESSION_CREDENTIAL` is set, trigger writes get the session credential and the host refuses them. Use your own terminal outside the session.
 
 Otherwise, the CLI uses `VAPOR_AUTH_TOKEN` for a host running with `--auth-token` if configured, then the default [local token path](events.md#where-local-credentials-apply) if no such credential was configured. A host with a custom state path may keep the token elsewhere, resulting in 401. The CLI never uses cloud credentials here.
 
