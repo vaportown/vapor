@@ -185,7 +185,7 @@ class RequiredWindows(unittest.TestCase):
         ]:
             with self.subTest(scope=scope, result=result):
                 env = {**os.environ, "CHANGES": "success", "CODE": "true", "FAST": "success",
-                       "FAST_RELEASE": "success", "SCOPED": "success skipped",
+                       "FAST_RELEASE": "success", "WIDE_DST": "success", "SCOPED": "success skipped",
                        "WINDOWS_SCOPE": scope, "WINDOWS": result}
                 code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
                 self.assertEqual(code == 0, passes)
@@ -193,18 +193,21 @@ class RequiredWindows(unittest.TestCase):
     def test_both_fast_legs_track_code_scope(self):
         step = WORKFLOW.read_text().split("      - name: Check every result\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        for code_scope, fast, fast_release, passes in [
-            ("true", "success", "success", True),
-            ("false", "skipped", "skipped", True),
-            ("true", "success", "skipped", False),
-            ("true", "skipped", "success", False),
-            ("true", "success", "failure", False),
-            ("false", "success", "skipped", False),
-            ("false", "skipped", "success", False),
+        for code_scope, fast, fast_release, wide_dst, passes in [
+            ("true", "success", "success", "success", True),
+            ("false", "skipped", "skipped", "skipped", True),
+            ("true", "success", "skipped", "success", False),
+            ("true", "skipped", "success", "success", False),
+            ("true", "success", "failure", "success", False),
+            ("true", "success", "success", "failure", False),
+            ("true", "success", "success", "skipped", False),
+            ("false", "success", "skipped", "skipped", False),
+            ("false", "skipped", "success", "skipped", False),
+            ("false", "skipped", "skipped", "success", False),
         ]:
-            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release):
+            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release, wide_dst=wide_dst):
                 env = {**os.environ, "CHANGES": "success", "CODE": code_scope, "FAST": fast,
-                       "FAST_RELEASE": fast_release, "SCOPED": "success skipped",
+                       "FAST_RELEASE": fast_release, "WIDE_DST": wide_dst, "SCOPED": "success skipped",
                        "WINDOWS_SCOPE": "false", "WINDOWS": "skipped"}
                 code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
                 self.assertEqual(code == 0, passes)

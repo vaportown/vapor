@@ -209,8 +209,8 @@ jobs:
           if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
           fi
-      - name: Run release performance, wide DST, and binary size budgets
-        run: bash scripts/check-budgets.sh --release
+      - name: Run release performance and binary size budgets
+        run: bash scripts/check-budgets.sh --release-budgets
       - name: Verify Mission recovery, spare-capacity admission, and packaged file commands
         run: |
           sh scripts/stage-runtime.sh target/release "$RUNNER_TEMP/mission-release"
@@ -483,6 +483,24 @@ jobs:
             ~/.cargo/bin/kani
           key: ${{ runner.os }}-kani-v1
 
+  wide-dst:
+    name: Fast (Linux release wide DST)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: wide-dst
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run release wide mission kernel DST and trace validation
+        run: cargo test -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
+
   macos-smoke:
     name: macOS Smoke Test
     needs: changes
@@ -501,7 +519,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --workspace
+      # Pure zero-I/O crates (enforced by check-platform-cfg.py) and doc-tests run on Linux;
+      # exercise every macOS-coupled crate, binary, and integration suite here.
+      - run: >-
+          cargo test
+          -p vapor-os
+          -p vapor-update
+          -p vapor-files
+          -p vapor-library
+          -p vapor-store
+          -p vapor-search
+          -p vapor-providers
+          -p vapor-app-core
+          -p vapor-tui
+          -p vapor-view
+          -p vapord
+          -p vapor
+          -p vapor-runtime
+          --lib --bins --tests
       - name: Tests left out of the timed run (PTY, daemon API, daemon unit tests)
         run: bash scripts/long-tests.sh pty daemon_api vapord_lib
       - name: Black-box installer upgrade over a running daemon
@@ -602,7 +637,7 @@ jobs:
   required:
     name: Required
     if: always()
-    needs: [changes, fast, fast-release, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-macos, view-peers, vocab, client, release]
+    needs: [changes, fast, fast-release, wide-dst, windows, local-files, mission-shadow, formal-tla, formal-tamarin, formal-lean, formal-kani, macos-smoke, view-macos, view-peers, vocab, client, release]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -612,16 +647,17 @@ jobs:
           CODE: ${{ needs.changes.outputs.code }}
           FAST: ${{ needs.fast.result }}
           FAST_RELEASE: ${{ needs.fast-release.result }}
+          WIDE_DST: ${{ needs.wide-dst.result }}
           WINDOWS_SCOPE: ${{ needs.changes.outputs.windows }}
           WINDOWS: ${{ needs.windows.result }}
           SCOPED: ${{ needs.local-files.result }} ${{ needs.mission-shadow.result }} ${{ needs.formal-tla.result }} ${{ needs.formal-tamarin.result }} ${{ needs.formal-lean.result }} ${{ needs.formal-kani.result }} ${{ needs.macos-smoke.result }} ${{ needs.view-macos.result }} ${{ needs.view-peers.result }} ${{ needs.vocab.result }} ${{ needs.client.result }} ${{ needs.release.result }}
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES code=$CODE fast=$FAST fast_release=$FAST_RELEASE scoped=$SCOPED"
+          echo "changes=$CHANGES code=$CODE fast=$FAST fast_release=$FAST_RELEASE wide_dst=$WIDE_DST scoped=$SCOPED"
           [[ "$CHANGES" == success ]] || exit 1
-          case "$CODE/$FAST/$FAST_RELEASE" in
-            true/success/success|false/skipped/skipped) ;;
-            *) echo "Unexpected Fast result: $CODE/$FAST/$FAST_RELEASE"; exit 1 ;;
+          case "$CODE/$FAST/$FAST_RELEASE/$WIDE_DST" in
+            true/success/success/success|false/skipped/skipped/skipped) ;;
+            *) echo "Unexpected Fast result: $CODE/$FAST/$FAST_RELEASE/$WIDE_DST"; exit 1 ;;
           esac
           case "$WINDOWS_SCOPE/$WINDOWS" in
             true/success|false/skipped) ;;

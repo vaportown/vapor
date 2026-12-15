@@ -10,12 +10,14 @@ export PYTHONDONTWRITEBYTECODE=1
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 MODE="${1:---all}"
+RUN_WIDE_DST=1
 case "$MODE" in
   --all) RUN_DEV=1; RUN_RELEASE=1 ;;
-  --dev) RUN_DEV=1; RUN_RELEASE=0 ;;
+  --dev) RUN_DEV=1; RUN_RELEASE=0; RUN_WIDE_DST=0 ;;
   --release) RUN_DEV=0; RUN_RELEASE=1 ;;
+  --release-budgets) RUN_DEV=0; RUN_RELEASE=1; RUN_WIDE_DST=0 ;;
   *)
-    echo "Usage: $0 [--all | --dev | --release]" >&2
+    echo "Usage: $0 [--all | --dev | --release | --release-budgets]" >&2
     exit 2
     ;;
 esac
@@ -75,8 +77,10 @@ if [[ "$RUN_RELEASE" -eq 1 ]]; then
 
   # The mission actor kernel's wide simulation: thousands of seeds, a crash at every
   # boundary of whole runs, every rule turned off, and the trace validator. The timed
-  # run holds only its small fixed seeds; this is the same test in release.
-  cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
+  # run holds only its small fixed seeds; CI runs this in parallel in wide-dst.
+  if [[ "$RUN_WIDE_DST" -eq 1 ]]; then
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test dst_suite kernel_sim::kernel_wide_run -- --exact --nocapture
+  fi
 
   cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --workspace --exclude vapor-vocab --exclude vapor-client --bins --quiet
   stage="$(mktemp -d)"
@@ -168,7 +172,7 @@ for key, spec in budgets.items():
         continue
     if mode == "--dev" and key != "workspace_test_ms":
         continue
-    if mode == "--release" and key == "workspace_test_ms":
+    if mode in ("--release", "--release-budgets") and key == "workspace_test_ms":
         continue
     if key not in measured:
         failures.append(f"missing metric {key}")
