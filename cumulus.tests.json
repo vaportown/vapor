@@ -3715,6 +3715,27 @@
       "after": "fn mixed_tab_keeps_its_limits()",
       "expect": []
     },
+    "panel.require-focus": {
+      "path": "crates/vapord/src/rex_focus.lua",
+      "before": "if args.exact and not out.focused_block then",
+      "after": "if false then",
+      "expect": ["dispatch.panel"],
+      "expectBroken": ["dispatch.panel"]
+    },
+    "panel.keep-owner": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "owner.retire_replaced_pane(&plan_for_spawn, &owners_before_split);",
+      "after": "",
+      "expect": ["dispatch.panel"],
+      "expectBroken": ["dispatch.panel"]
+    },
+    "panel.retry": {
+      "path": "crates/vapor-tui/src/ui.rs",
+      "before": "Ctrl+R retry",
+      "after": "Enter send",
+      "expect": ["dispatch.panel"],
+      "expectBroken": ["dispatch.panel"]
+    },
     "panel.placement": {
       "kind": "document",
       "path": "README.md",
@@ -3935,13 +3956,13 @@
       "path": "crates/vapord/src/state.rs",
       "before": "sessions[si].windows[wi].slots[bi].reusable = true;",
       "after": "sessions[si].windows[wi].slots[bi].reusable = false;",
-      "expect": ["dispatch.placement"]
+      "expect": ["dispatch.placement", "dispatch.panel"]
     },
     "placement.confirm-exit": {
       "path": "crates/vapord/src/state.rs",
       "before": "rex.block_process(session, block),\n                        Ok(Some(BlockProcess::Exited))",
       "after": "rex.block_process(session, block),\n                        Ok(None)",
-      "expect": ["dispatch.placement"]
+      "expect": ["dispatch.placement", "dispatch.panel"]
     },
     "continue.trigger-row": {
       "kind": "document",

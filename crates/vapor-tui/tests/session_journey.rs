@@ -3264,6 +3264,10 @@ fn side_panel_opens_only_the_pane_that_offered_the_action() {
     let mut task = host_session("studio");
     task.rex_block = Some("block-1".into());
     let mut state = compact_sessions(vec![task.clone()]);
+    state.rex_focus_available = false;
+    assert!(!session_frame(&state).contains("Open in Rex"));
+    assert_eq!(state.handle_key(KeyCode::Char('o')), None);
+    state.rex_focus_available = true;
     let expected = Some(TuiAction::OpenInRex(Box::new(task.clone())));
     assert_eq!(state.handle_key(KeyCode::Char('o')), expected);
     assert_eq!(
@@ -3466,6 +3470,39 @@ fn side_panel_preserves_edits_and_navigation_when_the_launch_finishes() {
             );
         }
     }
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn side_panel_retains_an_unconfirmed_send_without_repeating_it_on_enter() {
+    use crossterm::event::KeyModifiers;
+    let mut state = send_from_side_panel();
+    state.dispatch_unconfirmed("Check the release");
+    for _ in 0..3 {
+        assert_eq!(state.handle_key(KeyCode::Enter), None);
+    }
+    assert_eq!(state.draft, "Check the release");
+    let text = session_frame(&state);
+    assert!(
+        text.contains("Check Rex") && text.contains("Ctrl+R retry") && !text.contains("Enter send"),
+        "{text}"
+    );
+    assert_eq!(
+        state.handle_modified_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        Some(TuiAction::Dispatch(state.draft.clone()))
+    );
+    state.start_dispatch();
+    assert_eq!(
+        state.handle_modified_key(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        None
+    );
+    state.paste_draft(" notes");
+    state.dispatch_unconfirmed("Check the release");
+    assert_eq!(state.draft, "Check the release notes");
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::Dispatch(state.draft.clone()))
+    );
 }
 
 // spec[verify ui.action.gesture]

@@ -54,6 +54,24 @@ impl RexSpawnResult {
         }
     }
 
+    /// A replacement needs a new block, not the anchor, an earlier sibling,
+    /// or a pane that was already open in another window.
+    pub(crate) fn confirms_new_pane(&self, plan: &RoutePlan, before: &[RexSessionInfo]) -> bool {
+        let (Some(block), Some(window)) = (&self.block_id, &self.window_id) else {
+            return false;
+        };
+        self.confirms(plan)
+            && vapor_proto::dispatch::usable_launch_id(window)
+            && !before.iter().any(|s| {
+                (matches!(plan.placement, RoutePlacement::NewSession) && s.id == self.session_id)
+                    || s.windows.iter().any(|w| {
+                        w.block_ids.contains(block)
+                            || (matches!(plan.placement, RoutePlacement::NewWindow { .. })
+                                && w.id == *window)
+                    })
+            })
+    }
+
     fn confirmed(self, plan: &RoutePlan) -> Result<Self, String> {
         if self.confirms(plan) {
             Ok(self)
@@ -153,6 +171,12 @@ pub trait RexClient: Send + Sync {
         rex_block: Option<&str>,
     ) -> Result<FocusTaskResponse, String>;
 
+    /// Focus exactly one attached pane. Implementations that can only select
+    /// a session or window must decline the request.
+    fn focus_exact_block(&self, _block: &str) -> Result<FocusTaskResponse, String> {
+        Err("Rex cannot select this pane.".into())
+    }
+
     /// Whether the program in a block is still running. `None` when Rex cannot say.
     fn block_process(
         &self,
@@ -190,17 +214,6 @@ pub trait RexClient: Send + Sync {
     }
 }
 
-// The finished command could have been restarted while the new pane was opening.
-// spec[impl session.archive.close-owned-pane]
-fn close_finished(rex: &(impl RexClient + ?Sized), session: &str, block: &str) {
-    if matches!(
-        rex.block_process(session, block),
-        Ok(Some(BlockProcess::Exited))
-    ) {
-        let _ = rex.close_block(session, block);
-    }
-}
-
 pub(crate) fn spawn_task(
     rex: &(impl RexClient + ?Sized),
     plan: &RoutePlan,
@@ -229,23 +242,17 @@ pub(crate) fn spawn_task(
             window_id,
             anchor_block_id,
             direction,
-            replaces_anchor,
-        } => {
-            let launched = rex.split_block(
-                session_id,
-                window_id,
-                anchor_block_id,
-                *direction,
-                &plan.cwd,
-                &plan.pane_label,
-                task_id,
-                provider,
-            );
-            if *replaces_anchor && launched.as_ref().is_ok_and(|pane| pane.confirms(plan)) {
-                close_finished(rex, session_id, anchor_block_id);
-            }
-            launched
-        }
+            ..
+        } => rex.split_block(
+            session_id,
+            window_id,
+            anchor_block_id,
+            *direction,
+            &plan.cwd,
+            &plan.pane_label,
+            task_id,
+            provider,
+        ),
     }
 }
 
@@ -563,7 +570,7 @@ impl CliRexClient {
                 .query_rex(&["api", "call", method, &request.to_string()])
                 .and_then(|raw| parse_receipt(&raw)),
         };
-        let spawned = match first {
+        match first {
             Err(error) if missing(&error) => {
                 let Some(id) = instance else {
                     return Err(format!(
@@ -572,20 +579,10 @@ impl CliRexClient {
                 };
                 guarded(&id).map_err(|retry| {
                     format!("Rex {NO_ANSWER} confirming the original launch: {retry}")
-                })?
+                })
             }
-            answer => answer?,
-        };
-        if let RoutePlacement::SplitBlock {
-            anchor_block_id,
-            replaces_anchor: true,
-            ..
-        } = &plan.placement
-            && spawned.confirms(plan)
-        {
-            close_finished(self, session, anchor_block_id);
+            answer => answer,
         }
-        Ok(spawned)
     }
 
     fn apply_model_wrapper(&self, args: &mut Vec<String>) -> Result<(), String> {
@@ -968,11 +965,16 @@ impl RexClient for CliRexClient {
         rex_window: Option<&str>,
         rex_block: Option<&str>,
     ) -> Result<FocusTaskResponse, String> {
-        match self.focus_in_one_call(rex_session, rex_window, rex_block) {
-            Ok(Some(resp)) => Ok(resp),
-            // This `rex` could not run the script. Its commands still work.
-            Ok(None) => self.focus_by_steps(rex_session, rex_window, rex_block),
-            Err(err) => Err(err),
+        match self.focus_in_one_call(rex_session, rex_window, rex_block, false)? {
+            Some(resp) => Ok(resp),
+            None => self.focus_by_steps(rex_session, rex_window, rex_block, false),
+        }
+    }
+
+    fn focus_exact_block(&self, block: &str) -> Result<FocusTaskResponse, String> {
+        match self.focus_in_one_call("", None, Some(block), true)? {
+            Some(response) => Ok(response),
+            None => self.focus_by_steps("", None, Some(block), true),
         }
     }
 }
@@ -990,8 +992,10 @@ impl CliRexClient {
         rex_session: &str,
         rex_window: Option<&str>,
         rex_block: Option<&str>,
+        exact: bool,
     ) -> Result<Option<FocusTaskResponse>, String> {
         let args = serde_json::json!({
+            "exact": exact,
             "session": rex_session.trim(),
             "window": rex_window.map(str::trim).unwrap_or_default(),
             "block": rex_block.map(str::trim).unwrap_or_default(),
@@ -1019,7 +1023,11 @@ impl CliRexClient {
             return Ok(None);
         };
         Ok(Some(FocusTaskResponse {
-            focused_block: answer.focused_block,
+            focused_block: answer.focused_block
+                && (!exact
+                    || (answer.block_id.as_deref() == rex_block
+                        && answer.session_id.as_deref().is_some_and(|s| !s.is_empty())
+                        && answer.window_id.as_deref().is_some_and(|w| !w.is_empty()))),
             // The app shows the session only with Remote Control on in its settings.
             // Otherwise the caller has to bring it forward.
             needs_app_activate: !answer.selected,
@@ -1041,6 +1049,7 @@ impl CliRexClient {
         rex_session: &str,
         rex_window: Option<&str>,
         rex_block: Option<&str>,
+        exact: bool,
     ) -> Result<FocusTaskResponse, String> {
         // What the task recorded can be stale (a label from before the session existed, a
         // closed block) or partial (a session started by hand only knows its block), so go
@@ -1052,24 +1061,37 @@ impl CliRexClient {
             }
             Err(_) => Vec::new(),
         };
-        let target = locate_focus_target(&sessions, rex_session, rex_window, rex_block);
+        let target = if exact
+            && sessions
+                .iter()
+                .flat_map(|s| &s.windows)
+                .flat_map(|w| &w.block_ids)
+                .filter(|b| Some(b.as_str()) == rex_block)
+                .count()
+                != 1
+        {
+            FocusTarget::default()
+        } else {
+            locate_focus_target(&sessions, rex_session, rex_window, rex_block)
+        };
         let session_id = target.session_id.clone().unwrap_or_default();
 
         // Focusing a block also makes its tab the session's active one. With the block gone,
         // its tab is the closest thing left.
         let focused_block = match (&target.block_id, &target.window_id) {
             (Some(block), _) => self.query_rex(&["focus", "-s", &session_id, block]).is_ok(),
-            (None, Some(window)) => {
+            (None, Some(window)) if !exact => {
                 let _ = self.query_rex(&["window", "focus", "-s", &session_id, window]);
                 false
             }
-            (None, None) => false,
+            (None, _) => false,
         };
 
         // Asking the app itself to switch session only works with Remote Control turned on
         // in Rex's settings. Otherwise the caller has to do it (`needs_app_activate`).
         let mut needs_app_activate = true;
-        if !session_id.is_empty()
+        if (!exact || focused_block)
+            && !session_id.is_empty()
             && let Ok(clients_raw) = self.query_rex(&["client", "ls", "--json"])
         {
             for client_id in parse_gui_client_ids(&clients_raw) {
@@ -2254,6 +2276,7 @@ case "$1 $2" in
     echo '{{"session_id":"sess:1","cwd":"/tmp/vapor","windows":[{{"window_id":"win:1","label":"ci","block_ids":["blk:1"]}}]}}'
     ;;
   "focus -s")
+    test ! -f "{stop}" || exit 1
     exit 0
     ;;
   "client ls")
@@ -2270,7 +2293,8 @@ case "$1 $2" in
     ;;
 esac
 "#,
-            log = log_file.display()
+            log = log_file.display(),
+            stop = dir.join("deny-focus").display()
         );
         vapor_test_support::write_executable(&fake_rex, script, 0o755);
 
@@ -2310,6 +2334,19 @@ esac
         assert!(log.contains("-C gui:dead do session.select session_id=sess:1 window_id=win:1"));
         assert!(log.contains("-C gui:live do session.select session_id=sess:1 window_id=win:1"));
 
+        // Compatibility path without Lua. A denied or missing block must
+        // never redirect the person to the tab, session, or another client.
+        assert!(client.focus_exact_block("blk:1").unwrap().focused_block);
+        std::fs::write(dir.join("deny-focus"), "").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        for id in ["blk:1", "blk:gone"] {
+            assert!(!client.focus_exact_block(id).unwrap().focused_block);
+        }
+        let denied = std::fs::read_to_string(&log_file).unwrap();
+        assert!(denied.contains("focus -s sess:1 blk:1"));
+        assert!(!denied.lines().any(|s| s.starts_with("window focus ")
+            || s.starts_with("client ls ")
+            || s.starts_with("-C ")));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[cfg(unix)]
@@ -2776,12 +2813,12 @@ printf '%s\n' "$answer"
                     std::fs::remove_file(dir.join("calls")).unwrap();
                     if (session, window, block) == ("s", "w", "b") {
                         assert_eq!(reply.unwrap().block_id.as_deref(), Some("b"));
-                        assert_eq!(calls.lines().count(), 2, "{calls}");
-                        assert_eq!(calls.matches("split --json").count(), 1);
                     } else {
                         assert!(rex_no_answer_error(&reply.unwrap_err()));
-                        assert_eq!(calls, "split --json\n");
                     }
+                    // Only the daemon can verify the owner after a split.
+                    // Even a valid receipt must leave the anchor untouched here.
+                    assert_eq!(calls, "split --json\n");
                 }
                 std::fs::remove_dir_all(dir).unwrap();
             }
@@ -3069,6 +3106,16 @@ exit 1
             assert_eq!(moved.rex_session_label.as_deref(), Some("vapor"));
             // No app is attached, so the caller is told to bring Rex forward.
             assert!(moved.needs_app_activate);
+
+            let exact = client.focus_exact_block(&second_block).unwrap();
+            assert!(exact.focused_block);
+            assert_eq!(exact.rex_session, second);
+            let absent = client
+                .focus_exact_block("block:01a25af8-0000-7000-8000-000000000000")
+                .unwrap();
+            assert!(!absent.focused_block);
+            assert!(absent.rex_session.is_empty());
+            assert!(absent.rex_window.is_none());
 
             // The pane is gone: the recorded session and tab are shown.
             let closed_pane = client

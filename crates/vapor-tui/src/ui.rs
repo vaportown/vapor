@@ -747,7 +747,12 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             InputMode::Composer => match state.voice.phase {
                 crate::voice::VoicePhase::Finishing => &[],
                 crate::voice::VoicePhase::Arming => &["F2 cancel"],
-                crate::voice::VoicePhase::Listening if state.sending.is_some() => &["Esc pause"],
+                crate::voice::VoicePhase::Listening
+                    if state.sending.is_some() || state.needs_dispatch_review() =>
+                {
+                    &["Esc pause"]
+                }
+                _ if state.needs_dispatch_review() => &["Ctrl+R retry", "Esc close", "Ctrl+G edit"],
                 crate::voice::VoicePhase::Listening => &["Esc pause", "Enter send"],
                 _ if state.sending.is_some() => &["Esc close", "Ctrl+G edit"],
                 _ if state.draft.trim().is_empty() && state.voice.host.is_ok() => {

@@ -1616,6 +1616,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 initial_snapshot,
                 override_graphics,
                 rex_summary,
+                rex_focus_available: client.endpoint().is_some_and(|ep| ep.is_local()),
                 daemon_label,
                 ..TuiConfig::default()
             };

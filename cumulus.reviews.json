@@ -26,14 +26,14 @@
   "dispatch.panel": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "The local CLI and daemon built against 062de4a2 ran in an isolated Rex session. Sending from an 80 by 24 list kept focus, then o selected the exact new pane. Seventeen workers filled six columns and three rows with the list. Two more shared another tab. An ended wrapper kept its running program until Rex confirmed exit. Tests also covered a refused split, restart, stale focus, and an explicit pane limit.",
-    "fingerprint": "85fbcdfea287afc7745ef72364ed917f7108d4d9c03956dbe40807b0d517a7bf"
+    "evidence": "On b31e5a53 plus the focus and receipt changes, two private Rex tabs grew from one pane and from four columns by two rows to 18 panes. The first launch kept the list selected and o reached the requested block. A running process kept its place through two overflow launches. Only an exited pane with the original owner gave up its place. A dropped HTTP confirmation and three Enter presses left one launch. The focus, interleaving, receipt, and prompt tests passed.",
+    "fingerprint": "97bd2bf1e6b56a8db20ad0bc681db7c390b7520c7ef13370abb5ccbd5edfaf88"
   },
   "dispatch.placement": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On 062de4a2 plus the panel changes, 27 dispatch tests passed, including the seeded grid and custom bucket cases. The daemon fixture filled a two-by-two group before opening the next, used an open slot first, and left a restarted command alone. Four routing plugin tests covered redirects, invalid paths, and failed hooks.",
-    "fingerprint": "95082c67e9498f2559a35738eb2ccedb4abf2a1e19a903964cbad83f7e57a7f6"
+    "evidence": "On b31e5a53 plus the receipt changes, the 27 dispatch tests covered four-pane groups and explicit overrides. Nine daemon cases exercised repeated focus, occupied panes, failed splits, restarts, and another owner arriving during a split. The replacement leaves its anchor in place when the owner changes. The CLI and panel keep the configured pane cap.",
+    "fingerprint": "15f36d936339891d63497f451d9dccf270a746e8e14ba04dc4e97079f07cf505"
   },
   "dispatch.provider": {
     "assessment": "supported",

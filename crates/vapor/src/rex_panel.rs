@@ -13,9 +13,22 @@ struct Focus {
     reply: oneshot::Receiver<Result<bool, ()>>,
 }
 
+pub(crate) enum LaunchFailure {
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+impl LaunchFailure {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Rejected(reason) | Self::Unconfirmed(reason) => reason,
+        }
+    }
+}
+
 struct Launch {
     sent: String,
-    reply: oneshot::Receiver<Result<TaskRecord, String>>,
+    reply: oneshot::Receiver<Result<TaskRecord, LaunchFailure>>,
 }
 
 #[derive(Default)]
@@ -95,13 +108,16 @@ impl RexPanel {
             Err(oneshot::error::TryRecvError::Empty) => return false,
             Ok(result) => result,
             Err(oneshot::error::TryRecvError::Closed) => {
-                Err("Check Sessions before sending again.".into())
+                Err(LaunchFailure::Unconfirmed(String::new()))
             }
         };
-        let accepted = result.is_ok();
-        state.finish_dispatch(&launch.sent, result);
+        let refresh = !matches!(result, Err(LaunchFailure::Rejected(_)));
+        match result {
+            Err(LaunchFailure::Unconfirmed(_)) => state.dispatch_unconfirmed(&launch.sent),
+            other => state.finish_dispatch(&launch.sent, other.map_err(LaunchFailure::message)),
+        }
         self.launch = None;
-        accepted
+        refresh
     }
 
     fn collect_focus(&mut self, state: &mut TuiState) {

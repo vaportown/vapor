@@ -76,6 +76,7 @@ pub struct TuiState {
     pub editor: InputMode,
     pub draft: String,
     pub(crate) sending: Option<u64>,
+    unconfirmed: Option<u64>,
     pub(crate) composer: crate::compose::ComposerEdit,
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
@@ -132,6 +133,7 @@ pub struct TuiState {
     pub graphics_mode: GraphicsMode,
     pub rex_summary: String,
     pub daemon_label: String,
+    pub rex_focus_available: bool,
     pub status_message: Option<String>,
     pub should_quit: bool,
     /// The run's `/voice` setting and the open recording, if any.
@@ -268,6 +270,7 @@ impl TuiState {
             editor: InputMode::Normal,
             draft: String::new(),
             sending: None,
+            unconfirmed: None,
             composer: Default::default(),
             external_editor_requested: false,
             composer_width: std::cell::Cell::new(70),
@@ -323,6 +326,7 @@ impl TuiState {
             graphics_mode,
             rex_summary: rex_summary.into(),
             daemon_label: daemon_label.into(),
+            rex_focus_available: true,
             status_message: None,
             should_quit: false,
             voice: Default::default(),
@@ -933,7 +937,8 @@ impl TuiState {
     }
 
     pub(crate) fn rex_target(&self) -> Option<&TaskRecord> {
-        self.selected_task().filter(|row| can_focus(row))
+        self.selected_task()
+            .filter(|row| self.rex_focus_available && can_focus(row))
     }
 
     fn open_in_rex(&mut self) -> Option<TuiAction> {
@@ -947,8 +952,28 @@ impl TuiState {
     /// A second Enter may already be waiting in the terminal input queue.
     // spec[impl ui.action.gesture]
     pub fn start_dispatch(&mut self) {
+        self.unconfirmed = None;
         self.sending.get_or_insert(self.composer.revision);
         self.status_message = Some("Sending".into());
+    }
+
+    /// A connection can close after Rex has started work. Keep the text
+    /// and require a deliberate retry instead of accepting a buffered Enter.
+    pub fn dispatch_unconfirmed(&mut self, sent: &str) {
+        let Some(revision) = self.sending.take() else {
+            return;
+        };
+        if self.editor == InputMode::Composer
+            && self.draft == sent
+            && self.composer.revision == revision
+        {
+            self.unconfirmed = Some(revision);
+        }
+        self.status_message = Some("May have started. Check Rex.".into());
+    }
+
+    pub(crate) fn needs_dispatch_review(&self) -> bool {
+        self.editor == InputMode::Composer && self.unconfirmed == Some(self.composer.revision)
     }
 
     /// The feed may have advanced and the person may be writing another prompt.
@@ -1183,7 +1208,7 @@ impl TuiState {
     }
 
     pub(crate) fn dispatch_draft(&mut self) -> Option<TuiAction> {
-        if self.sending.is_some() || self.reviewing_mission() {
+        if self.sending.is_some() || self.reviewing_mission() || self.needs_dispatch_review() {
             return None;
         }
         if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&self.draft) {
@@ -1204,6 +1229,14 @@ impl TuiState {
         }
         if self.reviewing_mission() {
             return self.mission_review_key(key, modifiers);
+        }
+        if self.needs_dispatch_review()
+            && !self.voice.recording()
+            && key == KeyCode::Char('r')
+            && modifiers == KeyModifiers::CONTROL
+        {
+            self.unconfirmed = None;
+            return self.dispatch_draft();
         }
         if self.chapters.is_some() {
             return if modifiers.is_empty() {

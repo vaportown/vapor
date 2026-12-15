@@ -1529,25 +1529,28 @@ impl VaporClient {
 
     /// Dispatches a prompt to Rex via `vapord` (`POST /v1/dispatch`).
     pub async fn dispatch_task(&self, req: &DispatchRequest) -> Result<DispatchResponse, String> {
-        self.dispatch_from_panel(req, None).await
+        self.dispatch_from_panel(req, None)
+            .await
+            .map_err(crate::rex_panel::LaunchFailure::message)
     }
 
     pub(crate) async fn dispatch_from_panel(
         &self,
         req: &DispatchRequest,
         panel: Option<&str>,
-    ) -> Result<DispatchResponse, String> {
+    ) -> Result<DispatchResponse, crate::rex_panel::LaunchFailure> {
+        use crate::rex_panel::LaunchFailure::{Rejected, Unconfirmed};
         let ep = self
             .endpoint
             .as_ref()
-            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+            .ok_or_else(|| Rejected("vapord daemon not configured".into()))?;
         let submission = if ep.is_local() {
             crate::health::Submission::begin().await
         } else {
             None
         };
         let body = serde_json::to_vec(req)
-            .map_err(|e| format!("failed to serialize dispatch request: {e}"))?;
+            .map_err(|e| Rejected(format!("failed to serialize dispatch request: {e}")))?;
         let path;
         let target = if let Some(block) =
             panel.filter(|b| ep.is_local() && vapor_core::dispatch::panel::valid_block(b))
@@ -1557,21 +1560,26 @@ impl VaporClient {
         } else {
             "/v1/dispatch"
         };
-        let resp = self.req_async(ep, "POST", target, Some(&body)).await?;
+        let resp = self
+            .req_async(ep, "POST", target, Some(&body))
+            .await
+            .map_err(Unconfirmed)?;
         if !(200..300).contains(&resp.status) {
             let detail = String::from_utf8_lossy(&resp.body);
             let detail = detail.trim();
-            return if detail.is_empty() {
-                Err(format!("vapord /v1/dispatch returned HTTP {}", resp.status))
+            let mut reason = format!("vapord /v1/dispatch returned HTTP {}", resp.status);
+            if !detail.is_empty() {
+                reason.push_str(": ");
+                reason.push_str(detail);
+            }
+            return Err(if (400..500).contains(&resp.status) && resp.status != 408 {
+                Rejected(reason)
             } else {
-                Err(format!(
-                    "vapord /v1/dispatch returned HTTP {}: {detail}",
-                    resp.status
-                ))
-            };
+                Unconfirmed(reason)
+            });
         }
         let receipt: DispatchResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))?;
+            .map_err(|e| Unconfirmed(format!("invalid dispatch JSON from vapord: {e}")))?;
         if let Some(submission) = submission {
             submission.confirmed(&receipt.task.id).await;
         }
@@ -2239,7 +2247,7 @@ impl VaporClient {
         }
         let block = target.rex_block.as_deref().ok_or(())?;
         let mut path = format!(
-            "/v1/tasks/{}/focus?block={}",
+            "/v1/tasks/{}/focus-pane?block={}",
             encode_path_segment(&target.id),
             encode_path_segment(block)
         );

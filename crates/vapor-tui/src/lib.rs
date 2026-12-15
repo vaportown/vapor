@@ -53,6 +53,7 @@ pub struct TuiConfig {
     pub space_transport: Option<SpaceTransport>,
     pub tick_rate: Duration,
     pub rex_summary: String,
+    pub rex_focus_available: bool,
     pub daemon_label: String,
     pub override_graphics: Option<bool>,
     pub initial_snapshot: PoolSnapshot,
@@ -68,6 +69,7 @@ impl Default for TuiConfig {
             initial_snapshot: PoolSnapshot::default(),
             override_graphics: None,
             rex_summary: "rex: local".to_string(),
+            rex_focus_available: true,
             daemon_label: "local".to_string(),
             tick_rate: Duration::from_millis(250),
             refresh_interval: Duration::from_secs(2),
@@ -265,6 +267,7 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    state.rex_focus_available = config.rex_focus_available;
     state.apps_directory = config.local_apps;
     if state.apps_directory.is_some() {
         state.apps_worker.transport = config.space_transport;

@@ -1134,7 +1134,7 @@
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "rule.max_panes_per_window = Some(value.into_usize(&key, line)?);"},
         {"path": "crates/vapord/src/state.rs", "line": "const MAX_REUSE_CHECKS: usize = 8;"},
         {"path": "crates/vapor-core/src/routing_config.rs", "line": "max_panes_per_window: self.max_panes_per_window,"},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "async fn mark_reusable_slots(", "end": "!ended.is_empty()"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "async fn mark_reusable_slots(", "end": "owners_before_split.insert(block, task);"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "let mut resolved = resolve_dispatch_with_config(", "end": "let source = resolved.intent.pane_label_input(prompt_body).to_owned();"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "let base_intent = resolved.intent.clone();", "end": "&target_bucket,"}}
       ],
@@ -1171,9 +1171,15 @@
         {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {", "end": "Ok(focus.needs_app_activate)"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if resp.pins_placement() {", "end": "let base_intent = resolved.intent.clone();"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "&& let Some((session, window)) = panel::place(", "end": "let _ = panel::place(&mut plan, &rex_sessions, block, None);"}},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "if owners.next().is_some()", "end": "candidates.push((si, wi, bi, session.id.clone(), slot.block_id.clone()));"}},
-        {"path": "crates/vapord/src/rex_client.rs", "range": {"start": "fn close_finished(rex: &(impl RexClient + ?Sized), session: &str, block: &str) {", "end": "let _ = rex.close_block(session, block);"}},
-        {"path": "crates/vapord/src/rex_client.rs", "line": "if *replaces_anchor && launched.as_ref().is_ok_and(|pane| pane.confirms(plan)) {"}
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "if owners.next().is_some()", "end": "owners_before_split.insert(block, task);"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "fn retire_replaced_pane(&self, plan: &RoutePlan, owners: &HashMap<String, TaskRecord>) {", "end": "let _ = rex.close_block(session_id, anchor_block_id);"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "let replacing = matches!(", "end": "owner.retire_replaced_pane(&plan_for_spawn, &owners_before_split);"}},
+        {"path": "crates/vapord/src/rex_client.rs", "range": {"start": "pub(crate) fn confirms_new_pane(&self, plan: &RoutePlan, before: &[RexSessionInfo]) -> bool {", "end": "fn confirmed(self, plan: &RoutePlan) -> Result<Self, String> {"}},
+        {"path": "crates/vapord/src/rex_focus.lua", "line": "if args.exact and not block_id then"},
+        {"path": "crates/vapord/src/rex_focus.lua", "line": "if args.exact and not out.focused_block then"},
+        {"path": "crates/vapord/src/rex_client.rs", "line": "if (!exact || focused_block)"},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "pub fn dispatch_unconfirmed(&mut self, sent: &str) {", "end": "self.editor == InputMode::Composer && self.unconfirmed == Some(self.composer.revision)"}},
+        {"path": "crates/vapor-tui/src/ui.rs", "contains": "Ctrl+R retry"}
       ],
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "In a local Rex pane, the person can run", "context": "line"}

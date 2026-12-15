@@ -222,6 +222,9 @@ fn scoped_router(
                 "/v1/routing/launch/{id}",
                 get(crate::routing_preview::launch_orders),
             )
+            // Older hosts must reject a pane-only request, not treat it as
+            // a request to select any surviving tab.
+            .route("/v1/tasks/{id}/focus-pane", post(focus_pane))
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
             .route("/v1/accounts/{id}/activate", post(activate_account_slot))
@@ -1050,20 +1053,32 @@ async fn adopt_session(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FocusTarget {
-    block: Option<String>,
+    block: String,
     wrapper: Option<String>,
+}
+
+async fn focus_pane(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    axum::extract::Query(target): axum::extract::Query<FocusTarget>,
+) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
+    focus_selected(state, id, Some((&target.block, target.wrapper.as_deref()))).await
 }
 
 async fn focus_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    axum::extract::Query(target): axum::extract::Query<FocusTarget>,
 ) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
-    let expected = target
-        .block
-        .as_deref()
-        .map(|id| (id, target.wrapper.as_deref()));
+    focus_selected(state, id, None).await
+}
+
+async fn focus_selected(
+    state: DaemonState,
+    id: String,
+    expected: Option<(&str, Option<&str>)>,
+) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
     match state.focus_selected(&id, expected).await {
         Ok(Some(resp)) => Ok(Json(resp)),
         Ok(None) => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
