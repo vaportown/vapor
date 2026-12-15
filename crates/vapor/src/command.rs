@@ -2602,14 +2602,13 @@ async fn run_provider(
             }
             config.mission_class = Some(class);
         }
-        native_resume = task.resumes_native_conversation();
-        if launch == SessionLaunch::NativeResume && !native_resume {
+        if launch == SessionLaunch::NativeResume && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
-        if native_resume && provider != ProviderKind::Claude {
-            return Err("A native Claude resume requires the Claude provider.".into());
-        }
         match resume_from(&task)? {
+            Some(_) if provider != ProviderKind::Claude => {
+                return Err("A native Claude resume requires the Claude provider.".into());
+            }
             Some(resume) => {
                 // Resuming keeps the conversation on Claude, whichever account leases.
                 config.allow_cross_provider = false;
@@ -2633,9 +2632,11 @@ async fn run_provider(
     let host_id = env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
-    if native_resume && let (Some(id), Some(resume)) = (task_id, &config.resume) {
-        // Claim the task before opening the provider. If a previously timed-out
-        // Rex launch starts after its task was retired, its wrapper exits here.
+    // Older hosts used the ordinary wrapper for session-ID resumes. Claim
+    // every validated resume with its original account and conversation.
+    // An ordinary first registration would erase that ID before Claude starts.
+    if let (Some(id), Some(resume)) = (task_id, &config.resume) {
+        // A timed-out Rex launch cannot claim a retired task.
         client
             .attach_task(
                 id,
@@ -2649,6 +2650,7 @@ async fn run_provider(
                 },
             )
             .await?;
+        native_resume = true;
     }
     config.extra_args = extra_args;
     // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
