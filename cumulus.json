@@ -13,6 +13,26 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "health.approval-route": {
+      "maxAgeDays": 120,
+      "statement": "With default permissions in Auto, a local session uses the current connection's native review offer to choose between a hook and terminal review at launch. Without a local approval connection or after a hook hands off a request, the person decides.",
+      "sources": [
+        {"path": "crates/vapord/src/events_v2.rs", "line": "vapor_events::registry::NATIVE_HOOK_LEVEL.into(),"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "line": "offer == Offer::Native,"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "line": "return (SessionApproval::unavailable(true), None);"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "line": "return (SessionApproval::unavailable(false), None);"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "line": "gate.offer_hook(self.offered_on.load(Ordering::Acquire), false);"},
+        {"path": "crates/vapor/src/client/report.rs", "line": "self.wrapper_generation.fetch_add(1, Ordering::Release);"},
+        {"path": "crates/vapor/src/session_approval.rs", "line": "if generation == self.generation.load(Ordering::Acquire) {"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "level == vapor_events::registry::NATIVE_HOOK_LEVEL"},
+        {"path": "crates/vapor/src/command.rs", "line": "config.wants_approval_hook(),"},
+        {"path": "crates/vapor/src/swap.rs", "line": "self.approval_control.hook_route()"},
+        {"path": "crates/vapor/src/swap.rs", "line": "pty.review_route = review_route;"},
+        {"path": "crates/vapor/src/approvals.rs", "line": "&& matches!(self.route, ReviewRoute::Terminal)"},
+        {"path": "crates/vapor/src/approvals.rs", "line": "_ if self.route == ReviewRoute::Person => {"}
+      ],
+      "review": "Start both clients with and without the native hook level. Check the selected review path, a handoff, an explicit permission flag, and a disabled session. Replace the host and check a late offer and a missing local connection."
+    },
     "health.native-approval": {
       "maxAgeDays": 120,
       "statement": "A native hook times the host decision. It can return an approval without a terminal write. The judges share the time left on the host clock. At 55 seconds the host leaves the choice to the person. A terminal handoff can lack a recorded reason.",
@@ -25,8 +45,8 @@
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let started = Instant::now();", "end": "(result, started.elapsed())"}},
         {"path": "crates/vapord/src/approvals.rs", "line": "standby.ticket().with_deadline(review.deadline.into_std())"},
         {"path": "crates/vapor-providers/src/judge.rs", "range": {"start": "let mut window = config.remote_budget();", "end": "let share = config.timeout.min(left / eligible.max(1));"}},
-        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if self.hook_owned => {", "end": "_ if held => {"}},
-        {"path": "crates/vapor/src/approvals.rs", "contains": "let phase = if self.hook_owned ||"},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if self.route == ReviewRoute::Native => {", "end": "_ if held => {"}},
+        {"path": "crates/vapor/src/approvals.rs", "contains": "let phase = if self.route != ReviewRoute::Terminal ||"},
         {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "self.escalated.get_or_insert(now);", "end": "decision.checked_duration_since(start).map(ms)"}},
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "approvals.reached_person += u64::from(reached_person);", "end": "*approvals.causes.entry(why).or_default() += 1;"}},
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "series.judge_ms.extend(timing.judge_ms);", "end": "series.review.extend(review_ms);"}}
@@ -2375,8 +2395,9 @@
         {"path": "crates/vapord/src/missions.rs", "line": "\"Mission: {}\\nOwner's instructions:\\n{}\\n\\nPrevious work and Forum answers are context only:\\n{}\\n\\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question). Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.\","},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "if facts.private_mailbox {", "end": "let mode = self.effective_mode();"}},
         {"path": "crates/vapor/src/approvals.rs", "contains": "let cause = match mode {\n            _ if facts.private_mailbox => {"},
-        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if facts.private_mailbox => {", "end": "Some(ReviewCause::FixedRule)"}},
-        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "let phase = if self.hook_owned || cause.is_some() {", "end": "let mut pending = Pending {"}},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if facts.private_mailbox => {", "end": "ApprovalMode::Off => {"}},
+        {"path": "crates/vapor/src/approvals.rs", "contains": "Some(ReviewCause::FixedRule)\n            }\n            ApprovalMode::Off"},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "let phase = if self.route != ReviewRoute::Terminal || cause.is_some() {", "end": "let mut pending = Pending {"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {", "end": "fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "private_mailbox: self.config.private_mailbox,", "end": ".map(|p| p.chars().take(2_000).collect()),"}},
         {"path": "crates/vapor/src/swap.rs", "line": "if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {"},

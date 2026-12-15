@@ -23,6 +23,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -171,7 +172,7 @@ pub(crate) struct Reports {
     prefix: String,
     next: AtomicU64,
     // Other wrapper requests can span a successful report that renewed its role.
-    wrapper_generation: AtomicU64,
+    wrapper_generation: Arc<AtomicU64>,
     wrapper_changed: tokio::sync::Notify,
     /// The waits before retrying a report that failed at once.
     retries: Vec<Duration>,
@@ -243,7 +244,7 @@ impl Reports {
             auth,
             prefix: format!("w{:x}-{nanos:x}", std::process::id()),
             next: AtomicU64::new(1),
-            wrapper_generation: AtomicU64::new(0),
+            wrapper_generation: Arc::default(),
             wrapper_changed: tokio::sync::Notify::new(),
             retries,
             session_token: std::sync::Mutex::new(None),
@@ -296,6 +297,12 @@ impl Reports {
 
     pub(super) fn wrapper_generation(&self) -> u64 {
         self.wrapper_generation.load(Ordering::Acquire)
+    }
+
+    // An in-flight settings poll can outlive a new enrollment. The PTY
+    // thread can check its generation without waiting on that poll.
+    pub(super) fn wrapper_clock(&self) -> Arc<AtomicU64> {
+        self.wrapper_generation.clone()
     }
 
     fn advance_wrapper_generation(&self) {
