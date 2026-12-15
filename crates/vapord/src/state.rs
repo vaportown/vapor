@@ -2843,24 +2843,30 @@ impl DaemonState {
                 None => {}
             }
         }
+        let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));
         if let Some(block) = beside
-            && let Some((session, window)) = panel::place(
-                &mut plan,
-                &rex_sessions,
-                block,
-                overflow_tabs.get(block).map(String::as_str),
-            )
-            && self
-                .mark_reusable_slots(
-                    &mut rex_sessions,
-                    &session,
-                    &window,
-                    Some(block),
-                    &mut owners_before_split,
-                )
-                .await
+            && let Some((session, window)) = panel::place(&mut plan, &rex_sessions, block, overflow)
         {
-            let _ = panel::place(&mut plan, &rex_sessions, block, None);
+            // Try the panel's tab first. Only probe its confirmed overflow tab
+            // if there is no room there either and we would open another tab.
+            let full_overflow = overflow.filter(|id| {
+                *id != window && matches!(plan.placement, RoutePlacement::NewWindow { .. })
+            });
+            for tab in std::iter::once(window.as_str()).chain(full_overflow) {
+                if self
+                    .mark_reusable_slots(
+                        &mut rex_sessions,
+                        &session,
+                        tab,
+                        Some(block),
+                        &mut owners_before_split,
+                    )
+                    .await
+                {
+                    let _ = panel::place(&mut plan, &rex_sessions, block, overflow);
+                    break;
+                }
+            }
         }
         if let Some(confirmed) = forum {
             let matches = known_projects.iter().any(|p| {

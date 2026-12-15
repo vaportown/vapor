@@ -300,6 +300,8 @@ fn shows_new_action(prior: &ApprovalRequest, shown: &ApprovalRequest) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ApprovalFrame<'a> {
     Visible(&'a ApprovalRequest, Duration),
+    /// Work or an empty prompt on a complete screen, awaiting a second reading.
+    SettlingProgress(Duration),
     Progress,
     /// How long the caller has seen the menu absent on a complete screen.
     Missing(Duration),
@@ -571,6 +573,19 @@ impl Approver {
             return None;
         };
         Some((&pending.record.approval_id, at))
+    }
+
+    // spec[impl approval-request.reread]
+    // The client met the deadline if a complete reply arrived in time.
+    // Let that frame finish its short reread. A different frame starts
+    // with zero visible time. No unsent key can use this allowance.
+    fn confirming(&self, now: Instant, visible_for: Duration) -> bool {
+        visible_for < APPROVAL_REDRAW_SETTLE
+            && self.written_answer().is_some_and(|(_, at)| {
+                now.saturating_duration_since(at)
+                    .saturating_sub(visible_for)
+                    <= self.pace.answer_grace
+            })
     }
 
     pub(crate) fn answer_expired(&self, id: &str) -> bool {
@@ -1032,7 +1047,8 @@ impl Approver {
                 step.records.extend(self.displaced(now_secs));
                 return step;
             }
-            ApprovalFrame::Incomplete => {
+            ApprovalFrame::SettlingProgress(age) if self.confirming(now, age) => return step,
+            ApprovalFrame::Incomplete | ApprovalFrame::SettlingProgress(_) => {
                 step.records.extend(self.incomplete(now, now_secs));
                 return step;
             }
@@ -1148,7 +1164,9 @@ impl Approver {
                     pending.stop_review();
                     pending.phase = Phase::Replacing(now);
                 }
-                step.records.extend(self.incomplete(now, now_secs));
+                if !self.confirming(now, visible_for) {
+                    step.records.extend(self.incomplete(now, now_secs));
+                }
                 return step;
             }
             let first = self
@@ -5512,6 +5530,11 @@ mod tests {
         );
         let confirm = rig.at(20, Some(&subagent), None);
         assert_eq!(confirm.keys, Some(&b"\x0b"[..]));
+        // spec[verify health.review.outcomes]
+        let written = rig.start + Duration::from_millis(20);
+        rig.approver.key_written(written);
+        assert_eq!(rig.approver.written_answer(), Some((id.as_str(), written)));
+        assert_eq!(rig.at(21, Some(&subagent), None).keys, None);
 
         // A subagent cue mentioning a file alongside a dangerous command must hit the
         // Command hard floor and escalate immediately rather than calling a judge.

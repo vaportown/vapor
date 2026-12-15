@@ -96,14 +96,15 @@ impl NativeTiming {
                 ..Scope::default()
             };
             let operation = format!("{id}/{}", timing.turn);
-            if let Some(first_token_ms) = timing.first_token_ms {
-                self.permit.record_native(
+            if timing.first_token_ms.is_some() || timing.codex_review {
+                self.permit.record_codex_turn(
                     scope,
                     &operation,
-                    first_token_ms,
+                    timing.first_token_ms,
                     launch.as_ref().zip(timing.first_output_window).map(
                         |((_, task), (lower, upper))| (task.as_str(), Interval { lower, upper }),
                     ),
+                    timing.codex_review,
                 );
             }
             if let Some(output) = timing.output {
@@ -167,6 +168,8 @@ mod tests {
         let path = profile.join("sessions/rollout-one.jsonl");
         let records = r#"{"type":"session_meta","payload":{"id":"one","model_provider":"openai","source":"cli","cli_version":"1.3.5","cwd":"/work"}}
 {"type":"event_msg","payload":{"type":"task_started","turn_id":"t1","started_at":100}}
+{"type":"event_msg","payload":{"type":"raw_response_completed","response_id":"r-1","guardian":{"model":"private-review-model","parent_turn_id":"t1"}}}
+{"type":"event_msg","payload":{"type":"raw_response_completed","response_id":"r-2","guardian":{"model":"private-review-model","parent_turn_id":"t1","incomplete_error":true}}}
 {"type":"turn_context","payload":{"turn_id":"t1","model":"local-model"}}
 {"timestamp":"1970-01-01T00:01:40.900Z","type":"response_item","payload":{"type":"function_call","name":"private program","call_id":"private-handle","arguments":"private arguments"}}
 {"type":"event_msg","payload":{"type":"item_completed","turn_id":"t1","thread_id":"one","item":{"type":"AgentMessage","id":"a","content":[{"text":"private message"}]},"started_at_ms":100650,"completed_at_ms":101450,"content_token_count":40}}
@@ -204,6 +207,10 @@ mod tests {
         assert_eq!(report.current.output.first_token_ms.p50, Some(480));
         assert_eq!(report.current.output.tokens_per_second.p50, Some(50));
         let measured = serde_json::to_value(&report.current).unwrap();
+        // Two reviewer responses in a turn prove activity, not two approvals or a verdict.
+        assert_eq!(measured["approvals"]["codex_review_turns"], 1);
+        assert_eq!(measured["approvals"]["auto"], 0);
+        assert!(!measured.to_string().contains("private-review-model"));
         assert_eq!(
             measured["output"]["codex_turns"],
             serde_json::json!({

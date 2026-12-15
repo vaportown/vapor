@@ -601,6 +601,9 @@ Use the [developer tools](https://vapor.town/developers) to review a change befo
 - **Rotation.** `InPlaceRotation` decides when to switch processes. Its invariants cover changes to the original session, typed input in the replacement, and queued prompts. See [the rotation model](specs/README.md).
 - **Plugins.** The Ed25519 signature covers `["vapor-vpkg-v1", id, version, permissions, source]`. The signed package runs through `vapor-plugin-host`.
 
+<!-- node ../vapor-diagrams/src/cli.ts export docs/diagrams/agent-loop.json --out docs/diagrams/agent-loop.svg -->
+![Agents fix local compiler and test failures. The paths in a pull request select which formal checks run in CI.](docs/diagrams/agent-loop.svg)
+
 | Method | Location | What it verifies |
 | --- | --- | --- |
 | **TLA+** | [`specs/`](specs/README.md) | Protocol safety invariants (`InPlaceRotation.tla`, `NoStaleOriginalStop`, `PoolLease.tla`, `NoDoubleLease`) and JSONL trace validation |

@@ -450,6 +450,7 @@ impl Job<'_> {
                     permit.record(
                         scope,
                         Sample::ClientTurn {
+                            codex_review: false,
                             first_token_at_ms: None,
                             api_ms: Some(api_ms),
                             output_tokens: Some(usage.output_tokens),

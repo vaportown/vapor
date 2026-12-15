@@ -553,11 +553,14 @@ struct HookMeasurement {
     harness: Option<AccountId>,
     model: Option<String>,
     judge: Option<Duration>,
+    startup: Option<vapor_proto::session_approval::ReviewerStartup>,
 }
 
 impl HookMeasurement {
     fn record(self, approval: &ApprovalRecord, elapsed: Duration) {
-        use vapor_store::local_health::{ReviewMode, ReviewOutcome, ReviewTiming, Sample, Scope};
+        use vapor_store::local_health::{
+            ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming, Sample, Scope,
+        };
 
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let sample = Sample::Approval {
@@ -567,8 +570,12 @@ impl HookMeasurement {
             cause: None,
             review_ms: Some(ms(elapsed)),
             person_ms: None,
-            timing: self.judge.map(|duration| ReviewTiming {
-                judge_ms: Some(ms(duration)),
+            timing: Some(ReviewTiming {
+                details: ReviewDetails {
+                    source: ReviewSource::NativeHook,
+                    startup: self.startup,
+                },
+                judge_ms: self.judge.map(ms),
                 ..ReviewTiming::default()
             }),
         };
@@ -866,6 +873,9 @@ async fn review_hook(
     }
 
     let permit = state.begin_observation().await;
+    let clock = permit
+        .as_ref()
+        .map(|_| vapor_providers::judge::ReviewClock::default());
     let approve = |judge: Option<vapor_proto::ApprovalJudge>, rationale: String, elapsed| {
         if !hook_is_current(state, &task, &subject, &policy, &settings) {
             return ask_response(
@@ -895,6 +905,7 @@ async fn review_hook(
                 harness: task.account_id.clone(),
                 model: task.model.clone(),
                 judge: elapsed,
+                startup: clock.as_ref().and_then(|c| c.snapshot()),
             }),
         )
     };
@@ -945,7 +956,10 @@ async fn review_hook(
             || true,
             move || Some(accounts_for_prewarm),
         );
-        standby.ticket().with_deadline(review.deadline.into_std())
+        standby
+            .ticket()
+            .with_deadline(review.deadline.into_std())
+            .with_clock(clock.clone())
     };
     let session_for_judge = session_account.clone();
     let reviewed = subject.clone();
@@ -1338,6 +1352,7 @@ mod tests {
             harness: None,
             model: None,
             judge: Some(Duration::from_millis(17)),
+            startup: Some(vapor_proto::session_approval::ReviewerStartup::Standby),
         };
         local.configure(true).unwrap();
         let old = measure();
@@ -1358,6 +1373,11 @@ mod tests {
         assert_eq!(a.approved, 1);
         assert_eq!(a.judge_ms.p95, Some(17));
         assert_eq!(a.review_ms.p95, Some(21));
+        assert_eq!(a.reviewer_starts.standby, 1);
+        assert_eq!(
+            serde_json::to_value(a).unwrap()["sources"]["native_hook"],
+            1
+        );
     }
 
     // spec[verify health.review.outcomes]

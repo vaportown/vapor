@@ -38,6 +38,8 @@ use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 
 mod reply;
+mod startup;
+pub use startup::ReviewClock;
 
 /// One client and model that may judge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,6 +477,7 @@ impl Drop for JudgeStandby {
 /// A review keeps the activation it started with, including across account lookup.
 #[derive(Clone)]
 pub struct StandbyTicket {
+    clock: Option<ReviewClock>,
     slot: Weak<Mutex<StandbySlot<StandbyWorker>>>,
     generation: u64,
     current: Option<Current>,
@@ -486,6 +489,7 @@ impl JudgeStandby {
     #[must_use]
     pub fn ticket(&self) -> StandbyTicket {
         StandbyTicket {
+            clock: None,
             slot: Arc::downgrade(&self.slot),
             generation: self.slot.lock().map_or(0, |s| s.generation),
             current: self.current.clone(),
@@ -715,14 +719,26 @@ struct AgyBrainCleanup {
 // cancellation and early pipe errors, go through the same cleanup path.
 struct ReviewProcess {
     child: Child,
+    output_clock: Option<ReviewClock>,
     agy_cleanup: Option<AgyBrainCleanup>,
 }
 
 impl ReviewProcess {
+    #[cfg(test)]
     fn spawn(command: &mut Command) -> io::Result<Self> {
-        let child = vapor_os::process::own_group(command).spawn()?;
+        Self::start(command, None)
+    }
+
+    fn start(command: &mut Command, clock: Option<&ReviewClock>) -> io::Result<Self> {
+        let command = vapor_os::process::own_group(command);
+        let output_clock = clock.and_then(|c| c.begin(Instant::now()));
+        let child = command.spawn();
+        if let Some(c) = &output_clock {
+            c.returned(Instant::now(), child.is_ok());
+        }
         Ok(Self {
-            child,
+            child: child?,
+            output_clock,
             agy_cleanup: None,
         })
     }
@@ -978,6 +994,7 @@ pub fn run_followup_judge_while(
     let review = Review {
         current: &active,
         deadline,
+        clock: None,
     };
     review.check()?;
     let installation = std::env::var_os("HOME")
@@ -1018,6 +1035,13 @@ pub fn run_followup_judge_while(
 }
 
 impl StandbyTicket {
+    /// Measure this request only. Preparing the next worker is independent.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Option<ReviewClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     /// Limit this request to the time left on its caller's clock. The next
     /// ticket gets its own deadline, even if it uses the same warm worker.
     #[must_use]
@@ -1082,6 +1106,7 @@ impl StandbyTicket {
         let review = Review {
             current: &active,
             deadline: self.deadline,
+            clock: self.clock.as_ref(),
         };
         review.check()?;
         let installation = std::env::var_os("HOME")
@@ -1116,6 +1141,7 @@ impl StandbyTicket {
 struct Review<'a> {
     current: &'a dyn Fn() -> bool,
     deadline: Option<Instant>,
+    clock: Option<&'a ReviewClock>,
 }
 
 const INPUT_CLOSED: &str = "the reviewer closed its input";
@@ -1134,12 +1160,14 @@ impl<'a> Review<'a> {
         Self {
             current,
             deadline: None,
+            clock: None,
         }
     }
 
     const ALWAYS: Review<'static> = Review {
         current: &|| true,
         deadline: None,
+        clock: None,
     };
 
     fn check(self) -> Result<(), String> {
@@ -1688,7 +1716,7 @@ fn run_one_followup(
         }
         ProviderKind::Antigravity => {
             let deadline = Instant::now() + timeout;
-            let mut worker = spawn_standby(choice, account)?;
+            let mut worker = spawn_standby(choice, account, None)?;
             let payload = serde_json::json!({
                 "event": "user",
                 "message": { "content": prompt },
@@ -1743,7 +1771,11 @@ fn run_one(
     Ok(verdict)
 }
 
-fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<StandbyWorker, String> {
+fn spawn_standby(
+    choice: &JudgeChoice,
+    account: &AccountRecord,
+    clock: Option<&ReviewClock>,
+) -> Result<StandbyWorker, String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
     fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
@@ -1771,11 +1803,12 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
     {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let process = ReviewProcess::spawn(
+    let process = ReviewProcess::start(
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
+        clock,
     )
     .map_err(|e| format!("cannot start `{}`: {e}", spec.program))?;
     let (mut process, agy_session_id) = if choice.provider == ProviderKind::Antigravity {
@@ -1817,7 +1850,7 @@ struct PendingFrame {
 }
 
 struct StandbyReader<'a> {
-    stdout: ChildStdout,
+    stdout: startup::Output<ChildStdout>,
     review: Review<'a>,
     deadline: Instant,
     provider: ProviderKind,
@@ -1850,7 +1883,7 @@ impl StandbyReader<'_> {
         loop {
             let left = self.remaining()?;
             let readable = |timeout| {
-                vapor_os::process::wait_readable(&self.stdout, timeout)
+                vapor_os::process::wait_readable(&self.stdout.0, timeout)
                     .map_err(|_| "cannot check the reviewer's output")
             };
             if let Some(frame) = &mut self.pending {
@@ -2082,7 +2115,7 @@ impl StandbyWorker {
         let delivery = review.start_delivery(stdin, line, deadline, Some(gate))?;
         let agy_session = self.agy_session_id.as_deref();
         StandbyReader {
-            stdout,
+            stdout: startup::Output(stdout, self.process.output_clock.take()),
             review,
             deadline,
             provider: self.choice.provider,
@@ -2186,7 +2219,7 @@ impl StandbyTicket {
                 if !current() {
                     return None;
                 }
-                spawn_standby(&choice, &account).ok()
+                spawn_standby(&choice, &account, None).ok()
             })
         });
         let start = slot
@@ -2211,7 +2244,13 @@ impl StandbyTicket {
             }
             state.ready.take()?
         };
-        worker.alive().then_some(worker)
+        if !worker.alive() {
+            return None;
+        }
+        if let Some(clock) = &self.clock {
+            clock.standby();
+        }
+        Some(worker)
     }
 }
 
@@ -2258,7 +2297,7 @@ fn run_agy_warm_or_cold(
         Some(worker) => worker,
         None => {
             review.check()?;
-            spawn_standby(choice, account)?
+            spawn_standby(choice, account, review.clock)?
         }
     };
     let payload = serde_json::json!({
@@ -2953,11 +2992,12 @@ fn run_decoded_with<T, P: PartialEq + Send + 'static>(
 ) -> Attempt<T> {
     review.check()?;
     let deadline = Instant::now() + timeout;
-    let mut process = ReviewProcess::spawn(
+    let mut process = ReviewProcess::start(
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
+        review.clock,
     )
     .map_err(|e| {
         format!(
@@ -2968,7 +3008,10 @@ fn run_decoded_with<T, P: PartialEq + Send + 'static>(
     let child = &mut process.child;
     review.check()?;
     let stdin = child.stdin.take().ok_or("no input pipe")?;
-    let stdout = child.stdout.take().ok_or("no output pipe")?;
+    let stdout = startup::Output(
+        child.stdout.take().ok_or("no output pipe")?,
+        process.output_clock.take(),
+    );
     let mut stderr = child.stderr.take().ok_or("no error pipe")?;
     let (sent_diagnostic, diagnostic) = mpsc::channel();
     thread::spawn(move || {
@@ -5130,6 +5173,7 @@ mod tests {
                 Review {
                     current: &current,
                     deadline: Some(deadline),
+                    clock: None,
                 },
                 vec![],
                 |_| std::iter::once((&fixture, false)),
@@ -5759,7 +5803,7 @@ mod tests {
         delivery: mpsc::Receiver<()>,
     ) -> StandbyReader<'a> {
         StandbyReader {
-            stdout: worker.process.child.stdout.take().unwrap(),
+            stdout: startup::Output(worker.process.child.stdout.take().unwrap(), None),
             review,
             deadline: Instant::now() + Duration::from_secs(5),
             provider: worker.choice.provider,
@@ -6322,14 +6366,25 @@ mod tests {
     fn a_judge_reads_its_prompt_from_stdin() {
         let mut command = Command::new("cat");
         command.stderr(Stdio::null());
+        let clock = ReviewClock::default();
         let out = run_process(
             command,
             "the prompt",
             Duration::from_secs(5),
-            Review::ALWAYS,
+            Review {
+                clock: Some(&clock),
+                ..Review::ALWAYS
+            },
         )
         .unwrap();
         assert_eq!(out, b"the prompt");
+        assert!(matches!(
+            clock.snapshot(),
+            Some(vapor_proto::session_approval::ReviewerStartup::Started {
+                first_output_ms: Some(_),
+                ..
+            })
+        ));
     }
 
     #[test]

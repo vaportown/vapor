@@ -13,6 +13,40 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "health.approval-evidence": {
+      "maxAgeDays": 120,
+      "statement": "Health separates written answers, observed sources, Codex reviewer activity, the first reviewer process, and technical handoffs per 1,000 eligible Auto decisions.",
+      "sources": [
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn confirming(&self, now: Instant, visible_for: Duration) -> bool {", "end": "<= self.pace.answer_grace"}},
+        {"path": "crates/vapor/src/approvals.rs", "line": "ApprovalFrame::SettlingProgress(age) if self.confirming(now, age) => return step,"},
+        {"path": "crates/vapor/src/approvals.rs", "line": "step.keys = Some(request.shortcut.unwrap_or_else(|| modes.key_for(key)));"},
+        {"path": "crates/vapor-vt/src/approval.rs", "line": "shortcut: Some(b\"\\x0b\"),"},
+        {"path": "crates/vapor/src/swap.rs", "line": "ApprovalFrame::SettlingProgress(visible_for)"},
+        {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "source: if self.started.is_some() {", "end": "startup: self.startup,"}},
+        {"path": "crates/vapord/src/approvals.rs", "line": "source: ReviewSource::NativeHook,"},
+        {"path": "crates/vapor-providers/src/codex_timing.rs", "range": {"start": "(\"event_msg\", Some(\"raw_response_completed\")) => {", "end": "turn.codex_review = true;"}},
+        {"path": "crates/vapor-providers/src/judge/startup.rs", "range": {"start": "pub(super) fn begin(&self, start: Instant) -> Option<Self> {", "end": "first_output_ms: output.get().and_then(|&at| ms(end, at)),"}},
+        {"path": "crates/vapor-store/src/local_health/observations.rs", "line": "JudgeUnavailable | JudgeTimeout | DeliveryFailed | ClientIgnored"},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "impl TechnicalHandoffs {", "end": "self.per_thousand = Some(1_000.0 * self.numerator as f64 / self.denominator as f64);"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "line": "*self.approvals.codex_review_turns.get_or_insert(0) += 1;"},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "*approvals.sources.entry(details.source).or_default() += 1;", "end": "series.first_output_ms.extend(first_output_ms);"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "if timing.request_to_write_ms.is_some() || timing.verdict_to_write_ms.is_some()", "end": "_ => approvals.terminal_answers.unconfirmed += 1,"}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Vapor sent an answer and could not confirm the result", "context": "line"}
+      ],
+      "review": "Compare Health with the keys, approvals, and withdrawals in a disposable session. Try a prompt at the deadline, a shortcut, a flash, a stalled process, and a replacement. Count two attributed responses in one Codex turn, an unrelated response, and no eligible requests."
+    },
+    "health.approval-retention": {
+      "maxAgeDays": 120,
+      "statement": "The bounded Health window protects up to 1,024 recent approval rows and lends unused slots to other observations.",
+      "sources": [
+        {"path": "crates/vapor-store/src/local_health/mod.rs", "line": "const MAX_ROWS: u64 = 8192;"},
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "line": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 8;"},
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "range": {"start": "r#\"DELETE FROM samples WHERE seq = CASE", "end": "&[MAX_ROWS.into(), RESERVED_APPROVALS.into()],"}}
+      ],
+      "review": "Fill the window, exceed the reserve, and add work observations. Check the total, an approval update, expiry, opt-out, and the eviction rule in the preceding writer."
+    },
     "health.screen-labels": {
       "maxAgeDays": 120,
       "statement": "The local report measures coverage over observed working time, distinguishes absent observations from unclassified time, and includes the same unknown time in each upper bound.",
@@ -79,7 +113,7 @@
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let deadline = tokio::time::Instant::now() + HOOK_REVIEW_TIMEOUT;", "end": "\"The review timed out. Choose an answer in the terminal.\","}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let arrival = Instant::now();", "end": "measurement.record(&record, arrival.elapsed());"}},
         {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let started = Instant::now();", "end": "(result, started.elapsed())"}},
-        {"path": "crates/vapord/src/approvals.rs", "line": "standby.ticket().with_deadline(review.deadline.into_std())"},
+        {"path": "crates/vapord/src/approvals.rs", "line": ".with_deadline(review.deadline.into_std())"},
         {"path": "crates/vapor-providers/src/judge.rs", "range": {"start": "let mut window = config.remote_budget();", "end": "let share = config.timeout.min(left / eligible.max(1));"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if self.route == ReviewRoute::Native => {", "end": "_ if held => {"}},
         {"path": "crates/vapor/src/approvals.rs", "contains": "let phase = if self.route != ReviewRoute::Terminal ||"},
@@ -150,6 +184,29 @@
         {"path": "docs/diagrams/README.md", "quote": "node ../vapor-diagrams/src/cli.ts render vapor", "context": "line"}
       ],
       "review": "Render both files from the diagram catalog and compare the SVGs with the README images. Verify the visible commands and JSON action names against the CLI and daemon. Preserve the stable diagram card IDs."
+    },
+    "development.loop": {
+      "maxAgeDays": 180,
+      "statement": "The diagram labels five seconds as a local goal. On a pull request changing only one crate, the terminal UI skips formal jobs, the terminal parser runs Kani, and the core runs TLC and Lean.",
+      "sources": [
+        {"path": "AGENTS.md", "contains": "Local `cargo test --workspace` must stay **under 5 seconds**"},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/(missions|sealed/)|crates/vapord/src/missions|crates/vapor-proto/src/missions|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tla=true\" >> \"$GITHUB_OUTPUT\" || echo \"tla=false\" >> \"$GITHUB_OUTPUT\"", "end": "grep -Eq '^(specs/tamarin/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tamarin=true\" >> \"$GITHUB_OUTPUT\" || echo \"tamarin=false\" >> \"$GITHUB_OUTPUT\""}},
+        {"path": ".github/workflows/ci.yml", "line": "grep -Eq '^(crates/vapor-vt/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\""},
+        {"path": ".github/workflows/ci.yml", "line": "if: needs.changes.outputs.tla == 'true'"},
+        {"path": ".github/workflows/ci.yml", "line": "if: needs.changes.outputs.lean == 'true'"},
+        {"path": ".github/workflows/ci.yml", "line": "if: needs.changes.outputs.kani == 'true'"},
+        {"path": "docs/diagrams/agent-loop.svg", "contains": "aria-label=\"Local goal &lt; 5 seconds\""},
+        {"path": "docs/diagrams/agent-loop.svg", "contains": "aria-label=\"Terminal UI\""},
+        {"path": "docs/diagrams/agent-loop.svg", "contains": "aria-label=\"No formal job\""},
+        {"path": "docs/diagrams/agent-loop.svg", "contains": "aria-label=\"Terminal parser\""},
+        {"path": "docs/diagrams/agent-loop.svg", "contains": "aria-label=\"Kani\""},
+        {"path": "docs/diagrams/agent-loop.svg", "contains": "aria-label=\"Decision logic\""},
+        {"path": "docs/diagrams/agent-loop.svg", "contains": "aria-label=\"TLC and Lean\""}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Agents fix local compiler and test failures.", "context": "line"}
+      ],
+      "review": "Run the CI filter on a change confined to each of vapor-tui, vapor-vt, and vapor-core. Compare the formal jobs and the local goal with the drawing. Export agent-loop.json and compare the SVG with the README asset."
     },
     "development.checks": {
       "dependsOn": ["field.evidence", "terminal.replay"],
@@ -1170,7 +1227,7 @@
         {"path": "crates/vapor/src/rex_panel.rs", "range": {"start": "let panel = crate::rex::RexEnv::detect().block;", "end": ".dispatch_from_panel(&req, panel.as_deref())"}},
         {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {", "end": "Ok(focus.needs_app_activate)"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if resp.pins_placement() {", "end": "let base_intent = resolved.intent.clone();"}},
-        {"path": "crates/vapord/src/state.rs", "range": {"start": "&& let Some((session, window)) = panel::place(", "end": "let _ = panel::place(&mut plan, &rex_sessions, block, None);"}},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));", "end": "let _ = panel::place(&mut plan, &rex_sessions, block, overflow);"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if owners.next().is_some()", "end": "owners_before_split.insert(block, task);"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "fn retire_replaced_pane(&self, plan: &RoutePlan, owners: &HashMap<String, TaskRecord>) {", "end": "let _ = rex.close_block(session_id, anchor_block_id);"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "let replacing = matches!(", "end": "owner.retire_replaced_pane(&plan_for_spawn, &owners_before_split);"}},

@@ -541,6 +541,179 @@ fn approval_sample(outcome: ReviewOutcome) -> Sample {
     }
 }
 
+// spec[verify health.local.bounded-records]
+// spec[verify health.review.outcomes]
+#[test]
+fn busy_work_cannot_displace_the_last_approval_or_expand_the_window() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let approval = |outcome, at| {
+        writer
+            .append(
+                context(),
+                &approval_sample(outcome),
+                Some("request"),
+                "v",
+                at,
+            )
+            .unwrap()
+    };
+    assert!(approval(ReviewOutcome::Reviewing, 1));
+    // Fill the rest of the window in one transaction, then exercise the real writer.
+    writer
+        .db
+        .execute(
+            r#"WITH RECURSIVE fill(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fill WHERE n < ?)
+           INSERT INTO samples(at_secs,build,stage,data)
+           SELECT 2,'v',1,'{"work":{"tool_ms":1,"model_ms":0,"unknown_ms":0}}' FROM fill"#,
+            &[(MAX_ROWS - 1).into()],
+        )
+        .unwrap();
+    let busy = |at| {
+        writer
+            .append(
+                Scope::default(),
+                &Sample::Work {
+                    tool_ms: 1,
+                    model_ms: 0,
+                    unknown_ms: 0,
+                },
+                None,
+                "v",
+                at,
+            )
+            .unwrap()
+    };
+    assert!(busy(3));
+    assert_eq!(
+        host.read(context(), "v", 3)
+            .unwrap()
+            .current
+            .approvals
+            .reviewing,
+        1
+    );
+    assert!(approval(ReviewOutcome::Approved, 4));
+    assert!(!approval(ReviewOutcome::Reviewing, 5));
+    assert!(busy(6));
+    let report = host.read(context(), "v", 6).unwrap().current;
+    assert_eq!((report.observations, report.approvals.approved), (1, 1));
+    assert_eq!(
+        writer
+            .db
+            .query("SELECT COUNT(*) FROM samples", &[])
+            .unwrap()[0]
+            .get_u64(0),
+        MAX_ROWS
+    );
+    assert_eq!(
+        host.read(context(), "v", 5 + WINDOW_SECS)
+            .unwrap()
+            .current
+            .observations,
+        0
+    );
+}
+
+// spec[verify health.local.bounded-records]
+#[test]
+fn the_reserve_protects_the_newest_1024_approvals_within_the_total() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let approval = approval_sample(ReviewOutcome::Approved);
+    let work = Sample::Work {
+        tool_ms: 1,
+        model_ms: 0,
+        unknown_ms: 0,
+    };
+    // The first work row is newer than every approval. The first two
+    // evictions must remove one approval, then one work row.
+    writer
+        .db
+        .execute(
+            "WITH RECURSIVE fill(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fill WHERE n < ?)
+         INSERT INTO samples(at_secs,build,stage,data)
+         SELECT n,'v',1,CASE WHEN n <= 1025 THEN ? ELSE ? END FROM fill",
+            &[
+                MAX_ROWS.into(),
+                serde_json::to_string(&approval).unwrap().into(),
+                serde_json::to_string(&work).unwrap().into(),
+            ],
+        )
+        .unwrap();
+    for (i, row) in [&work, &work, &approval].into_iter().enumerate() {
+        assert!(
+            writer
+                .append(Scope::default(), row, None, "v", MAX_ROWS + i as u64 + 1)
+                .unwrap()
+        );
+        let rows = writer
+            .db
+            .query(
+                "SELECT COUNT(*), MIN(at_secs), SUM(at_secs=1026) FROM samples",
+                &[],
+            )
+            .unwrap();
+        let (oldest, first_work) = [(2, 1), (2, 0), (3, 0)][i];
+        assert_eq!(
+            (rows[0].get_u64(0), rows[0].get_u64(1), rows[0].get_u64(2)),
+            (MAX_ROWS, oldest, first_work)
+        );
+    }
+}
+
+// spec[verify health.review.outcomes] spec[verify health.sample.evidence]
+#[test]
+fn auto_interruptions_count_only_technical_handoffs_and_name_their_denominator() {
+    use ReviewCause::*;
+    use ReviewOutcome::*;
+    let row = |outcome, cause, handoff, mode| {
+        (
+            10,
+            Sample::Approval {
+                mode,
+                outcome,
+                cause,
+                reached_person: handoff,
+                review_ms: None,
+                person_ms: None,
+                timing: None,
+            },
+        )
+    };
+    let auto = ReviewMode::Auto;
+    let rows = [
+        row(Approved, None, false, auto),
+        row(Answered, Some(JudgeAsked), true, auto),
+        row(Escalated, Some(JudgeUnavailable), true, auto),
+        row(Withdrawn, Some(JudgeTimeout), true, auto),
+        row(Answered, Some(ClientIgnored), true, auto),
+        row(Answered, Some(DeliveryFailed), true, auto),
+        row(Reviewing, None, false, auto),
+        row(Withdrawn, None, false, auto),
+        row(Answered, Some(FixedRule), true, auto),
+        row(Answered, Some(Unreadable), true, auto),
+        row(Answered, Some(RepeatedRequest), true, auto),
+        row(Answered, Some(PersonTookOver), true, auto),
+        row(Answered, Some(JudgeTimeout), true, ReviewMode::Review),
+        row(Answered, Some(Disabled), true, ReviewMode::Off),
+    ];
+    let report = |rows: &[(u64, Sample)]| {
+        serde_json::to_value(Window::from_rows("v", rows.iter().copied()).approvals).unwrap()
+    };
+    let a = report(&rows);
+    assert_eq!(a["technical_handoffs"]["numerator"], 4);
+    assert_eq!(a["technical_handoffs"]["denominator"], 6);
+    assert_eq!(a["technical_handoffs"]["per_thousand"], 4000.0 / 6.0);
+    let excluded = report(&rows[6..]);
+    assert_eq!(excluded["technical_handoffs"]["denominator"], 0);
+    assert!(excluded["technical_handoffs"]["per_thousand"].is_null());
+}
+
 // spec[verify health.review.outcomes]
 // spec[verify health.development.local]
 #[test]
@@ -1051,12 +1224,14 @@ fn account_verification_and_provider_latency_use_separate_outcomes_and_endpoints
     });
     let client = [
         Sample::ClientTurn {
+            codex_review: false,
             first_token_at_ms: None,
             first_token_ms: Some(17),
             api_ms: None,
             output_tokens: None,
         },
         Sample::ClientTurn {
+            codex_review: false,
             first_token_at_ms: None,
             first_token_ms: None,
             api_ms: Some(200),
@@ -2372,7 +2547,12 @@ fn upgrading_health_keeps_partial_review_evidence_in_the_original_opt_in_window(
         .unwrap();
     writer
         .db
-        .exec_batch("ALTER TABLE samples DROP COLUMN review_timing;")
+        .exec_batch(
+            "DROP INDEX sample_class;
+            ALTER TABLE samples DROP COLUMN review_details;
+            ALTER TABLE samples DROP COLUMN codex_review;
+            ALTER TABLE samples DROP COLUMN review_timing;",
+        )
         .unwrap();
     drop(writer);
 
@@ -2381,6 +2561,10 @@ fn upgrading_health_keeps_partial_review_evidence_in_the_original_opt_in_window(
     let timing = ReviewTiming {
         lookup_ms: Some(0),
         judge_ms: Some(17),
+        details: ReviewDetails {
+            source: ReviewSource::Terminal,
+            startup: Some(vapor_proto::session_approval::ReviewerStartup::Failed { spawn_ms: 13 }),
+        },
         ..ReviewTiming::default()
     };
     let failed = event(ReviewOutcome::Escalated, Some(timing));
@@ -2410,6 +2594,12 @@ fn upgrading_health_keeps_partial_review_evidence_in_the_original_opt_in_window(
         (Some(25), Some(5))
     );
     assert_eq!((a.untimed, a.failed, a.waiting), (2, 1, 1));
+    assert_eq!(a.sources[&ReviewSource::Unmeasured], 1);
+    assert_eq!(a.sources[&ReviewSource::Terminal], 1);
+    assert_eq!(a.reviewer_starts.failed, 1);
+    assert_eq!(a.reviewer_starts.spawn_ms.p95, Some(13));
+    assert_eq!(a.reviewer_starts.first_output_ms.count, 0);
+    assert_eq!(a.codex_review_turns, None);
     assert_eq!(a.causes[&ReviewCause::JudgeUnavailable], 1);
     assert_eq!(a.lookup_ms.p50, Some(0));
     assert_eq!(a.judge_ms.p95, Some(17));

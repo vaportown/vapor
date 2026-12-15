@@ -86,6 +86,16 @@ pub enum ReviewCause {
     PersonTookOver,
 }
 
+impl ReviewCause {
+    pub(super) fn technical(self) -> bool {
+        use ReviewCause::*;
+        matches!(
+            self,
+            JudgeUnavailable | JudgeTimeout | DeliveryFailed | ClientIgnored
+        )
+    }
+}
+
 /// Why the wrapper could not verify what the client displayed.
 /// Missing observations remain distinct from other observed limits.
 // spec[impl health.sample.evidence]
@@ -96,6 +106,23 @@ pub enum UnreadableReason {
     HiddenLines,
     Other,
     Unmeasured,
+}
+
+/// Where Vapor observed the request. A handoff can occur on either path.
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSource {
+    Terminal,
+    NativeHook,
+    #[default]
+    Unmeasured,
+}
+
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewDetails {
+    pub source: ReviewSource,
+    pub startup: Option<vapor_proto::session_approval::ReviewerStartup>,
 }
 
 /// Keep only measured intervals. A stage that never ran has no duration.
@@ -117,6 +144,8 @@ pub struct ReviewTiming {
     pub withdrawn_on: Option<WithdrawalEvent>,
     #[serde(skip)]
     pub unreadable_reason: Option<UnreadableReason>,
+    #[serde(skip)]
+    pub details: ReviewDetails,
 }
 
 impl ReviewOutcome {
@@ -159,7 +188,7 @@ impl ReviewOutcome {
             return Some(true);
         }
         match cause {
-            Some(JudgeUnavailable | JudgeTimeout | DeliveryFailed | ClientIgnored) => Some(true),
+            Some(reason) if reason.technical() => Some(true),
             Some(JudgeAsked | ReviewOnly) if self != Self::Withdrawn => Some(false),
             Some(Disabled | FixedRule | Unreadable | RepeatedRequest | PersonTookOver) => None,
             None if matches!(self, Self::Approved | Self::Declined) => Some(false),
@@ -218,6 +247,9 @@ pub enum Sample {
     },
     ClientTurn {
         first_token_at_ms: Option<Interval>,
+        /// A response attributed to the Codex reviewer, never a decision.
+        #[serde(skip)]
+        codex_review: bool,
         first_token_ms: Option<u64>,
         api_ms: Option<u64>,
         output_tokens: Option<u64>,

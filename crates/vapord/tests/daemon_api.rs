@@ -4281,6 +4281,30 @@ async fn terminal_dispatch_keeps_the_panel_and_verifies_both_owners_before_reuse
         assert_eq!(window.block_ids.len(), 18);
         assert!(window.block_ids.iter().any(|id| id == panel));
     }
+
+    // Prefer free space in the confirmed overflow tab. Once both tabs are
+    // full, an exited session in the overflow tab can give up its own place.
+    attach(&state, &overflow, "finished-overflow").await;
+    end_session(&state, "finished-overflow");
+    let spare = overflow.rex_block.clone().unwrap();
+    mock.inner.lock().unwrap().exited.push(spare.clone());
+    for _ in 0..16 {
+        let task = launch("check tests").await;
+        assert_eq!(task.rex_window, overflow.rex_window);
+        assert_eq!(mock.inner.lock().unwrap().closed.len(), 1);
+    }
+    let next = launch("review the last change").await;
+    assert_eq!(next.rex_window, overflow.rex_window);
+    assert_ne!(next.rex_block, overflow.rex_block);
+    {
+        let st = mock.inner.lock().unwrap();
+        assert_eq!(st.closed.len(), 2);
+        assert_eq!(st.closed.last(), Some(&spare));
+        assert_eq!(st.sessions[0].windows.len(), 2);
+        for window in &st.sessions[0].windows {
+            assert_eq!(window.block_ids.len(), 18);
+        }
+    }
     server.abort();
     let _ = server.await;
 }
