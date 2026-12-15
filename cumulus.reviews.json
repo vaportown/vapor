@@ -143,6 +143,12 @@
     "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry. Changing the applied duration, stored deadline, or returned holder reopened review.",
     "fingerprint": "28ffcf43acf44f797d663462071333e2e6b458474611244c3fa95e64e5d76b79"
   },
+  "health.approval-route": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor 12aaac68 with the native review offer. The wrapper completed 1080 synthetic terminal reviews with three hosts that did not advertise the hook. Both clients used the native route when offered. A handoff and a cancellation each left the next request usable. The launch tests cover explicit flags and the session switch.",
+    "fingerprint": "016abd1c2f47179fbbee357cedaaf237b98d5c938df10a1a090c57a7b9332c5b"
+  },
   "health.native-approval": {
     "assessment": "supported",
     "date": "2026-12-15",

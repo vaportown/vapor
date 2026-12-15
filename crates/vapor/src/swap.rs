@@ -718,6 +718,17 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
+    fn defaults_to_auto_review(&self) -> bool {
+        !self.private_mailbox
+            && self.native_auto_review
+            && self.approvals.mode == crate::approvals::ApprovalMode::Auto
+    }
+
+    pub(crate) fn wants_approval_hook(&self) -> bool {
+        self.defaults_to_auto_review()
+            && crate::approvals::hook_defaults(self.provider, &self.extra_args).is_some()
+    }
+
     fn permits_judge_prewarm(&self) -> bool {
         !self.private_mailbox && self.approvals.mode != crate::approvals::ApprovalMode::Off
     }
@@ -5237,9 +5248,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             None => self.config.extra_args.clone(),
         };
-        let owned_auto_review = !self.config.private_mailbox
-            && self.config.native_auto_review
-            && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
+        let owned_auto_review = self.config.defaults_to_auto_review()
             && crate::approvals::default_native_permissions(account.provider, &mut extra);
         if include_initial_prompt
             && let Some(prompt) = self
@@ -5350,10 +5359,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 home.as_deref().map(Path::new),
             );
         }
-        // Wire native structured approval hooks (`PreToolUse` on Antigravity,
-        // `PermissionRequest` on Claude Code) whenever Vapor owns native auto-review
-        // on a real direct client launch (skipping mock test harnesses).
+        // spec[impl naming.compat.features]
+        // Choose one reviewer for this child. A reconnect can affect the next
+        // launch, but a prompt the installed hook deferred stays with the person.
         let native_hook_active = if owned_auto_review
+            && self.approval_control.permits_native_hook()
             && self.judge.is_none()
             && self.spawn_customizer.is_none()
             && let Ok(vapor_exe) = std::env::current_exe()
@@ -10788,6 +10798,77 @@ mod tests {
         }
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
+    }
+
+    #[test]
+    fn only_default_native_clients_wait_for_hook_capability() {
+        use crate::approvals::ApprovalMode;
+        for (provider, option) in [
+            (ProviderKind::Claude, "--permission-mode=plan"),
+            (ProviderKind::Antigravity, "--mode=plan"),
+            (ProviderKind::Codex, "--profile"),
+        ] {
+            let mut config = RunnerConfig::new(provider, "/fixture/project");
+            config.native_auto_review = true;
+            for mode in [ApprovalMode::Off, ApprovalMode::Review, ApprovalMode::Auto] {
+                config.approvals.mode = mode;
+                assert_eq!(
+                    config.wants_approval_hook(),
+                    provider != ProviderKind::Codex && mode == ApprovalMode::Auto
+                );
+            }
+            config.extra_args.push(option.into());
+            assert!(!config.wants_approval_hook());
+            config.extra_args.insert(0, "--".into());
+            assert_eq!(
+                config.wants_approval_hook(),
+                provider != ProviderKind::Codex
+            );
+            config.private_mailbox = true;
+            assert!(!config.wants_approval_hook());
+            config.private_mailbox = false;
+            config.native_auto_review = false;
+            assert!(!config.wants_approval_hook());
+        }
+    }
+
+    // spec[verify naming.compat.features]
+    #[test]
+    fn a_session_switch_without_hook_capability_keeps_terminal_review() {
+        let claude = claude_account(
+            "claude:local",
+            Path::new("/fixture/claude"),
+            AccountReadiness::Ready,
+        );
+        let mut agy = codex_account(
+            "antigravity:local",
+            "Local",
+            Path::new("/fixture/agy"),
+            false,
+        );
+        agy.provider = ProviderKind::Antigravity;
+        for (account, mode) in [(&claude, "--permission-mode"), (&agy, "--mode")] {
+            let mut config = RunnerConfig::new(account.provider, "/fixture/project");
+            config.approvals.mode = crate::approvals::ApprovalMode::Auto;
+            config.native_auto_review = true;
+            config.primer = false;
+            let control = crate::session_approval::SessionApproval::watched("wrapper");
+            control.set_enabled(true);
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+                .with_session_approval(control.clone());
+            for initial in [true, false] {
+                let (spec, installed) =
+                    runner.build_spawn_spec_with_hook(account, initial).unwrap();
+                assert!(!installed, "the daemon never offered a native review route");
+                assert_eq!(&spec.argv[..2], [mode, "auto"]);
+            }
+            let offer = control.hook.as_ref().unwrap();
+            offer.send_replace(true);
+            let (_, installed) = runner.build_spawn_spec_with_hook(account, false).unwrap();
+            offer.send_replace(false);
+            assert!(installed);
+            assert!(!runner.build_spawn_spec_with_hook(account, false).unwrap().1);
+        }
     }
 
     #[test]

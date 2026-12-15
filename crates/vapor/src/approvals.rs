@@ -101,53 +101,47 @@ pub(crate) fn default_codex_permissions(args: &mut Vec<String>) -> bool {
     !explicit
 }
 
-/// Give a Claude Code session native automatic permission review when the caller
-/// has left permissions to Vapor.
-pub(crate) fn default_claude_permissions(args: &mut Vec<String>) -> bool {
+/// The provider flags Vapor may add for a native hook. Use the same decision
+/// before starting the watch and when building the child's effective arguments.
+pub(crate) fn hook_defaults(provider: ProviderKind, args: &[String]) -> Option<[&'static str; 2]> {
+    let (defaults, overrides): (_, &[&str]) = match provider {
+        ProviderKind::Codex => return None,
+        ProviderKind::Claude => (
+            CLAUDE_AUTO_REVIEW_ARGS,
+            &[
+                "--permission-mode",
+                "--dangerously-skip-permissions",
+                "--allow-dangerously-skip-permissions",
+                "--safe-mode",
+                "--restricted",
+            ],
+        ),
+        ProviderKind::Antigravity => (
+            ANTIGRAVITY_AUTO_REVIEW_ARGS,
+            &["--mode", "--dangerously-skip-permissions"],
+        ),
+    };
     let explicit = args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
         .any(|arg| {
             let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            matches!(
-                name,
-                "--permission-mode"
-                    | "--dangerously-skip-permissions"
-                    | "--allow-dangerously-skip-permissions"
-                    | "--safe-mode"
-                    | "--restricted"
-            )
+            overrides.contains(&name)
         });
-    if !explicit {
-        args.splice(0..0, CLAUDE_AUTO_REVIEW_ARGS.map(str::to_owned));
-    }
-    !explicit
-}
-
-/// Give an Antigravity session native automatic mode when the caller has left
-/// permissions to Vapor.
-pub(crate) fn default_antigravity_permissions(args: &mut Vec<String>) -> bool {
-    let explicit = args
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
-            let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-            matches!(name, "--mode" | "--dangerously-skip-permissions")
-        });
-    if !explicit {
-        args.splice(0..0, ANTIGRAVITY_AUTO_REVIEW_ARGS.map(str::to_owned));
-    }
-    !explicit
+    (!explicit).then_some(defaults)
 }
 
 /// Apply the provider's native automatic permission mode when the caller has
 /// left permissions to Vapor. Returns `true` when Vapor owns native auto-review.
 pub(crate) fn default_native_permissions(provider: ProviderKind, args: &mut Vec<String>) -> bool {
-    match provider {
-        ProviderKind::Codex => default_codex_permissions(args),
-        ProviderKind::Claude => default_claude_permissions(args),
-        ProviderKind::Antigravity => default_antigravity_permissions(args),
+    if provider == ProviderKind::Codex {
+        return default_codex_permissions(args);
     }
+    let Some(defaults) = hook_defaults(provider, args) else {
+        return false;
+    };
+    args.splice(0..0, defaults.map(str::to_owned));
+    true
 }
 
 /// How long a request may stand on screen after Vapor stopped acting on it, or while Vapor

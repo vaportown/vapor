@@ -13,6 +13,20 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "health.approval-route": {
+      "maxAgeDays": 120,
+      "statement": "With default permissions in Auto, local sessions use the host's native review offer to choose between a hook and terminal review. A menu a hook left to the person stays with the person.",
+      "sources": [
+        {"path": "crates/vapord/src/events_v2.rs", "line": "vapor_events::registry::NATIVE_HOOK_LEVEL.into(),"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "line": "hook.send_replace(offer == Offer::Native);"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "level == vapor_events::registry::NATIVE_HOOK_LEVEL"},
+        {"path": "crates/vapor/src/command.rs", "line": "config.wants_approval_hook(),"},
+        {"path": "crates/vapor/src/swap.rs", "line": "&& self.approval_control.permits_native_hook()"},
+        {"path": "crates/vapor/src/swap.rs", "line": "pty.native_hook_active = native_hook_active;"},
+        {"path": "crates/vapor/src/approvals.rs", "line": "self.session_enabled && !matches!(self.mode, ApprovalMode::Off) && !self.hook_owned"}
+      ],
+      "review": "Start both clients with and without the native hook level. Check the selected review path, a handoff, an explicit permission flag, and a disabled session."
+    },
     "health.native-approval": {
       "maxAgeDays": 120,
       "statement": "A native hook times the host decision. It can return an approval without a terminal write. The judges share the time left on the host clock. At 55 seconds the host leaves the choice to the person. A terminal handoff can lack a recorded reason.",

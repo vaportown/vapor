@@ -17,6 +17,9 @@ pub(crate) struct Policy {
 pub struct SessionApproval {
     policy: Arc<RwLock<Policy>>,
     pub(crate) audit: Option<crate::launch_choice::Audit>,
+    // Standalone runners keep their own launch configuration. A local subscription
+    // must learn the hook route independently of the person's on/off choice.
+    pub(crate) hook: Option<tokio::sync::watch::Sender<bool>>,
     instance: Option<Arc<str>>,
 }
 
@@ -30,15 +33,21 @@ impl SessionApproval {
                 revision: 0,
             })),
             audit: None,
+            hook: None,
             instance: None,
         }
     }
 
     pub(crate) fn watched(instance: &str) -> Self {
         Self {
+            hook: Some(tokio::sync::watch::Sender::new(false)),
             instance: Some(Arc::from(instance)),
             ..Self::new(false)
         }
+    }
+
+    pub(crate) fn permits_native_hook(&self) -> bool {
+        self.hook.as_ref().is_none_or(|hook| *hook.borrow())
     }
 
     pub(crate) fn instance(&self) -> Option<&str> {

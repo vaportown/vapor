@@ -2716,12 +2716,15 @@ async fn run_provider(
         transient_retries: config.auto_continue,
     };
     let inbox_recipient = Arc::new(crate::swap::InboxWatch::default());
-    let (approval_control, approval_watcher) = client.watch_session_approval(
-        config.session_id.0.clone(),
-        attach_task_id.clone(),
-        limits,
-        inbox_recipient.wake.clone(),
-    );
+    let (approval_control, approval_watcher) = client
+        .watch_session_approval(
+            config.session_id.0.clone(),
+            attach_task_id.clone(),
+            limits,
+            inbox_recipient.wake.clone(),
+            config.wants_approval_hook(),
+        )
+        .await;
 
     // Mission passes and remote daemons do not accept inbox messages.
     let inbox = has_inbox(mission_run, &client).then(|| {

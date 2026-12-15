@@ -1,6 +1,19 @@
 {
   "version": 1,
   "cases": {
+    "health.hook-offer": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "&& self.approval_control.permits_native_hook()",
+      "after": "&& self.config.native_auto_review",
+      "expect": ["health.approval-route"],
+      "expectBroken": ["health.approval-route"]
+    },
+    "health.hook-wait": {
+      "path": "crates/vapor/src/client/session_approval.rs",
+      "before": "const HOOK_OFFER_WAIT: Duration = Duration::from_millis(100);",
+      "after": "const HOOK_OFFER_WAIT: Duration = Duration::from_millis(95);",
+      "expect": []
+    },
     "health.native-approval-clock": {
       "path": "crates/vapor-providers/src/approval_hook.rs",
       "before": "const HOOK_TIMEOUT_SECS: u64 = 65;",
