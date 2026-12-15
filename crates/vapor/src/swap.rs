@@ -1181,6 +1181,7 @@ impl LivePty {
         }
         let previous = self.approval_progress.take();
         if view.folder_question.is_some()
+            || view.model_change
             || view.account_copy.is_some()
             || is_limit_state(view.classification).is_some()
         {
@@ -1469,6 +1470,8 @@ impl LivePty {
         // else the client reports.
         if self.blocked_handoff.is_some() || answering {
             None
+        } else if view.model_change {
+            Some("This model is unavailable. Review the change in the Codex terminal.")
         } else if view.folder_question.is_some() {
             Some("Asking whether to work in this folder")
         } else if view.account_copy.is_some() {
@@ -3585,11 +3588,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if still_at_limit {
                         let wait = self.rewalk_wait(&active.account.id);
                         park = Some(Park::new(Instant::now() + wait));
-                        let notice = format!(
-                            "\r\n[vapor] No harness has capacity. Waiting for a limit to \
-                             reset; Vapor tries the other harnesses again in {}.\r\n",
-                            wait_words(wait)
-                        );
+                        let notice = rotation_wait_notice(wait, &self.switch_misses.borrow());
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -4501,6 +4500,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         AdmissionResult::Admitted => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
+                        AdmissionResult::ModelChange => Some(SwitchMiss::ModelChange),
                     };
                     if let Some(miss) = miss {
                         self.switch_misses
@@ -4517,9 +4517,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             now_secs: now_secs(),
                             reason,
                         },
-                        AdmissionResult::TimedOut => RotationInput::ReplacementTimedOut {
-                            now_secs: now_secs(),
-                        },
+                        AdmissionResult::TimedOut | AdmissionResult::ModelChange => {
+                            RotationInput::ReplacementTimedOut {
+                                now_secs: now_secs(),
+                            }
+                        }
                     };
                     let (next, _) = rotation.step(input);
                     queue.extend(next);
@@ -4772,7 +4774,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .switch_misses
             .borrow()
             .iter()
-            .any(|(_, miss)| *miss == SwitchMiss::DidNotStart)
+            .any(|(_, miss)| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::ModelChange))
         {
             timing.failed();
         }
@@ -5370,6 +5372,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
 enum AdmissionResult {
     Admitted,
+    ModelChange,
     Limited(String),
     TimedOut,
 }
@@ -5531,6 +5534,11 @@ fn wait_for_replacement_admission(
         if permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()) {
             return AdmissionResult::TimedOut;
         }
+        // This client has no attached terminal for the person to decide in.
+        // Decline the handoff without approving a switch or charging a limit.
+        if view.model_change && rep.output_current() {
+            return AdmissionResult::ModelChange;
+        }
         if view.account_copy.is_some() {
             // Nobody else will answer it: a replacement left to wait cannot take over.
             if !rep.copier.enabled() || rep.copier.left_to_person().is_some() {
@@ -5556,6 +5564,8 @@ struct ScreenView {
     classification: ScreenClassification,
     /// The folder question the client is waiting on, read structurally.
     folder_question: Option<FolderQuestion>,
+    /// Only the person can accept the proposed model.
+    model_change: bool,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
     /// Claude Code's question about a conversation another account started.
@@ -5570,6 +5580,7 @@ impl Default for ScreenView {
         Self {
             classification: ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
             folder_question: None,
+            model_change: false,
             approval: None,
             account_copy: None,
             at_empty_prompt: false,
@@ -5617,6 +5628,7 @@ impl ScreenView {
             Self {
                 classification,
                 folder_question: None,
+                model_change: false,
                 approval: None,
                 account_copy: None,
                 at_empty_prompt: false,
@@ -5636,6 +5648,8 @@ impl ScreenView {
         Self {
             classification,
             folder_question: read_folder_question_lines(provider, &lines, cols),
+            model_change: pty.provider == ProviderKind::Codex
+                && vapor_vt::codex_model_change_lines(&lines),
             approval: read_approval_request_lines(provider, &lines, cols),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
@@ -6471,6 +6485,21 @@ enum SwitchMiss {
     Limited,
     /// Its client did not start, or did not reach an empty prompt in time.
     DidNotStart,
+    /// Codex asked the person to change models.
+    ModelChange,
+}
+
+// spec[impl session.rotation.none-left]
+fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> String {
+    let why = if misses
+        .iter()
+        .any(|(_, miss)| *miss == SwitchMiss::ModelChange)
+    {
+        "Another login needs a model change in Codex. Retrying in"
+    } else {
+        "No harness has capacity. Waiting for a limit to reset; Vapor tries the other harnesses again in"
+    };
+    format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
 }
 
 // spec[impl session.rotation.none-left]
@@ -6506,6 +6535,13 @@ fn rotation_failed_headline(
         [] => {}
         [one] => outcomes.push(format!("{one} did not reach its prompt")),
         many => outcomes.push(format!("{} did not reach their prompts", series(many))),
+    }
+    let changed = named(SwitchMiss::ModelChange);
+    if !changed.is_empty() {
+        outcomes.push(format!(
+            "Codex requires a model change on {}",
+            series(&changed)
+        ));
     }
     if outcomes.is_empty() {
         text.push_str(" No other harness is available.");
@@ -8130,6 +8166,89 @@ mod tests {
             ..Pace::default()
         };
         (pty, tx, written, pace)
+    }
+
+    const MODEL_CHANGE: &str = "\x1b[2J\x1b[H\r\n  GPT-5.4 is no longer available\r\n\r\n  Codex now uses GPT-6 Sol in place of GPT-5.4. Switch to GPT-6 Sol to continue.\r\n  enter/esc continue · ⌃c quit";
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        reader
+            .send(PtyEvent::Output(MODEL_CHANGE.as_bytes().to_vec()))
+            .unwrap();
+        drop(reader);
+        let admission = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(written.text().is_empty());
+        assert!(
+            matches!(admission, AdmissionResult::ModelChange),
+            "identify the model prompt before waiting for more output"
+        );
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn codex_model_change_waits_for_the_person_and_clears_at_the_editor() {
+        let (mut pty, _reader, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+
+        pty.draw(MODEL_CHANGE.as_bytes());
+        let start = Instant::now();
+        let view = ScreenView::read(&pty);
+        assert!(matches!(
+            pty.approval_frame(&view, start),
+            ApprovalFrame::OtherDialog
+        ));
+        let mut tracker = StatusTracker::new(SessionId("fixture".into()), start, pace);
+        let mut last = None;
+        let mut out = Vec::new();
+        let mut poll = |pty: &mut LivePty, seconds| {
+            let view = ScreenView::read(pty);
+            assert!(view.approval.is_none() && view.folder_question.is_none());
+            assert!(is_limit_state(view.classification).is_none());
+            if let Some(base) = pty.supervision_status(&view) {
+                tracker.set_base(base);
+            }
+            pty.sync_permission(
+                &mut tracker,
+                pty.pending_question(&view, false),
+                None,
+                &mut out,
+                &mut last,
+            )
+            .unwrap();
+            tracker.poll(start + Duration::from_secs(seconds), seconds, false)
+        };
+        assert!(!pty.ready_for_swap().unwrap());
+        assert!(poll(&mut pty, 0).is_none());
+        let Some(PoolEvent::SessionStatus {
+            activity: SessionActivity::NeedsYou,
+            attention: Some(why),
+            ..
+        }) = poll(&mut pty, 1)
+        else {
+            panic!("Codex is waiting for a model decision");
+        };
+        assert!(why.message.contains("model") && why.message.contains("terminal"));
+        assert!(poll(&mut pty, 2).is_none());
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        assert!(matches!(
+            poll(&mut pty, 3),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::Idle,
+                attention: None,
+                ..
+            })
+        ));
+        assert!(pty.ready_for_swap().unwrap());
+        assert!(written.text().is_empty());
     }
 
     #[test]
@@ -11823,6 +11942,21 @@ esac
         let tried = |pairs: &[(&str, SwitchMiss)]| -> Vec<(String, SwitchMiss)> {
             pairs.iter().map(|(l, m)| ((*l).to_string(), *m)).collect()
         };
+        let mixed = tried(&[
+            ("work", SwitchMiss::Limited),
+            ("home", SwitchMiss::ModelChange),
+        ]);
+        let wait = Duration::from_secs(120);
+        assert_eq!(
+            rotation_wait_notice(wait, &mixed),
+            "\r\n[vapor] Another login needs a model change in Codex. Retrying in 2 minutes.\r\n"
+        );
+        assert!(rotation_wait_notice(wait, &mixed[..1]).contains("No harness has capacity"));
+        assert_eq!(
+            rotation_failed_headline("Codex usage limit reached", None, &mixed),
+            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+             and Codex requires a model change on home."
+        );
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[]),
             "Claude usage limit reached. No other harness is available."

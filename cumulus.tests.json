@@ -3121,8 +3121,8 @@
     },
     "rotation.timeout": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "AdmissionResult::TimedOut => RotationInput::ReplacementTimedOut",
-      "after": "AdmissionResult::TimedOut => RotationInput::ReplacementAdmitted",
+      "before": "AdmissionResult::TimedOut | AdmissionResult::ModelChange => {\n                            RotationInput::ReplacementTimedOut",
+      "after": "AdmissionResult::TimedOut | AdmissionResult::ModelChange => {\n                            RotationInput::ReplacementAdmitted",
       "expect": ["rotation.order"]
     },
     "handoff.claude-count": {

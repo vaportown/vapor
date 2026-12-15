@@ -379,9 +379,9 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On f18adae7 plus the paired Codex changes d8f4588d371d, traced replacement admission and the final terminal, input, and transcript checks before the original stops. A silent quota reset supplies no progress signal. The original-progress PTY retained the active session without a handoff. All seven rotation tests passed, including arbitrary event sequences.",
-    "fingerprint": "eea6db6b38c05ef55c29264fb7bafa45c99bcecfcfb21b71004a01df8f9d5bf8"
+    "date": "2026-12-15",
+    "evidence": "At c24d9b72 with the Codex notice fix, traced admission and the terminal, input, and transcript checks before the original stops. A model question on the replacement preserved the original in a two-login PTY replay. The original-progress PTY test and all seven rotation tests passed, including arbitrary event sequences.",
+    "fingerprint": "25eec765425dc473fa624e8df5ffedf25818eb55e3a5addaa287f900039e8130"
   },
   "rotation.reset": {
     "assessment": "supported",
