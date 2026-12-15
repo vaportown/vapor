@@ -2873,6 +2873,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// to capability queries reach the child untouched, and the child PTY tracks the real
     /// terminal size.
     pub fn run_interactive(mut self) -> Result<SessionOutcome, String> {
+        let mut host_out = host_tty::output()
+            .map_err(|err| format!("could not prepare terminal output ({err})"))?;
         let raw_guard = match RawModeGuard::enter() {
             Ok(guard) => guard,
             Err(err) => {
@@ -2902,7 +2904,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         });
 
-        let outcome = self.run_with_input(host_tty::output(), Some(host_in));
+        let outcome = self.run_with_input(&mut host_out, Some(host_in));
         drop(raw_guard);
         outcome
     }

@@ -46,10 +46,25 @@ mod imp {
         track: bool,
     }
 
-    pub fn output() -> Output {
-        Output {
+    pub fn output() -> io::Result<Output> {
+        // Even with input from a pipe, a client can enable mouse reporting
+        // on the shell's terminal. Track output independently of raw stdin.
+        let track = is_tty(STDOUT_FD);
+        if track {
+            install_signal_restore()?;
+            *MODES.lock().unwrap_or_else(|e| e.into_inner()) = Some(TermModes::default());
+        }
+        Ok(Output {
             stdout: io::stdout(),
-            track: MODES.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            track,
+        })
+    }
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            if self.track {
+                reset_output(&mut MODES.lock().unwrap_or_else(|e| e.into_inner()));
+            }
         }
     }
 
@@ -119,8 +134,6 @@ mod imp {
         let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         set_attrs(fd, &raw)?;
         *saved = Some((fd, original));
-        *MODES.lock().unwrap_or_else(|e| e.into_inner()) =
-            is_tty(STDOUT_FD).then(TermModes::default);
         Ok(())
     }
 
@@ -140,7 +153,6 @@ mod imp {
 
     pub fn restore() {
         restore_attrs(&mut SAVED.lock().unwrap_or_else(|e| e.into_inner()));
-        reset_output(&mut MODES.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// A panic may have interrupted the thread holding either lock.
@@ -221,14 +233,14 @@ mod imp {
     pub fn enter_raw(_fd: RawFd) -> io::Result<()> {
         Err(io::Error::other("raw mode is only supported on unix"))
     }
-    pub fn output() -> io::Stdout {
-        io::stdout()
+    pub fn output() -> io::Result<io::Stdout> {
+        Ok(io::stdout())
     }
     pub fn restore() {}
     pub fn restore_saved() {}
 }
 
-/// Puts the terminal back as it was before raw mode, when a raw-mode session is active.
+/// Restores the saved input flags and resets modes sent to the terminal.
 /// A panic hook may call it without taking the terminal lock twice.
 pub fn restore_terminal() {
     imp::restore_saved();
