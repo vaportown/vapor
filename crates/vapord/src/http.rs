@@ -226,6 +226,7 @@ fn scoped_router(
             // a request to select any surviving tab.
             .route("/v1/tasks/{id}/focus-pane", post(focus_pane))
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
+            .route("/v1/sessions/recover-rex", post(recover_rex))
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
             .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))
@@ -1039,6 +1040,31 @@ async fn task_launch_failed(
 ) -> Result<StatusCode, (StatusCode, String)> {
     state.task_launch_failed(id).await.map_err(internal_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn recover_rex(
+    State(state): State<DaemonState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<Peer>,
+    Json(request): Json<vapor_providers::rex_recovery::Claim>,
+) -> Result<Json<bool>, (StatusCode, String)> {
+    let owns = match peer {
+        Peer::Process(pid) => pid == request.pid,
+        Peer::Tcp { client, server } => {
+            vapor_os::peer::owns_loopback_connection(request.pid, client, server)
+        }
+        Peer::Unknown => false,
+    };
+    if !owns {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Only the local wrapper can restore this session.".into(),
+        ));
+    }
+    state
+        .claim_rex_restore(request)
+        .await
+        .map(Json)
+        .map_err(registration_error)
 }
 
 async fn adopt_session(

@@ -163,6 +163,8 @@ enum Command {
         dir: Option<PathBuf>,
     },
     RexStatus,
+    RexRecovery(Option<bool>),
+    RexRestore(String),
     RoutedDispatch {
         request: vapor_proto::dispatch::RoutedDispatchRequest,
         prompt_stdin: bool,
@@ -914,15 +916,18 @@ fn parse_rex_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
-    let Some(sub) = iter.next() else {
-        return Err("missing `rex` subcommand (expected: status)".to_string());
-    };
-    match sub.as_str() {
-        "status" => Ok(Command::RexStatus),
-        "-h" | "--help" => Ok(Command::Help),
-        other => Err(format!(
-            "unknown `rex` subcommand `{other}` (expected: status)"
-        )),
+    let args: Vec<_> = iter.by_ref().take(4).collect();
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["status"] => Ok(Command::RexStatus),
+        ["recovery", "on"] => Ok(Command::RexRecovery(Some(false))),
+        ["recovery", "on", "--continue"] => Ok(Command::RexRecovery(Some(true))),
+        ["recovery", "off"] => Ok(Command::RexRecovery(None)),
+        ["restore", id] if vapor_providers::trail::uuid(id) => {
+            Ok(Command::RexRestore((*id).into()))
+        }
+        ["-h" | "--help"] | ["recovery", "--help"] => Ok(Command::Help),
+        _ => Err("Usage: vapor rex status | recovery on [--continue] | recovery off".into()),
     }
 }
 
@@ -1375,6 +1380,11 @@ USAGE:
       Write an editable copy of the built-in session namer into
       ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
   vapor rex status
+  vapor rex recovery on [--continue]
+      Reopen saved conversations when Rex restarts. Add the printed rule to Rex's init.lua.
+      With --continue, ask a client to finish a turn interrupted while it was working.
+  vapor rex recovery off
+      Revoke saved recoveries and stop recording new ones.
   vapor search <query> [--project <name>]
   vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor describe fact [--json]              List local fact kinds and their evidence
@@ -1834,7 +1844,22 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::RexStatus => {
             println!("{}", rex_status_summary());
+            println!("Session recovery: {}", crate::rex::recovery::status());
             Ok(0)
+        }
+        Command::RexRecovery(mode) => {
+            crate::rex::recovery::configure(mode)?;
+            Ok(0)
+        }
+        Command::RexRestore(id) => {
+            let restore = crate::rex::recovery::prepare(&id).await?;
+            run_session_command(
+                restore.provider,
+                None,
+                Vec::new(),
+                SessionLaunch::Rex(restore),
+            )
+            .await
         }
         Command::PoolLs => {
             let client = VaporClient::from_env()?;
@@ -2513,11 +2538,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum SessionLaunch {
     Provider,
     SelectedModel,
     NativeResume,
+    Rex(Box<vapor_providers::rex_recovery::Checkpoint>),
 }
 
 async fn run_session_command(
@@ -2527,7 +2553,11 @@ async fn run_session_command(
     launch: SessionLaunch,
 ) -> Result<i32, String> {
     let _release = crate::update_cli::hold_release();
-    let client = VaporClient::from_env()?;
+    let client = if matches!(launch, SessionLaunch::Rex(_)) {
+        VaporClient::local_from_env()?
+    } else {
+        VaporClient::from_env()?
+    };
     let spawned = Arc::new(AtomicBool::new(false));
     let result = run_provider(
         client.clone(),
@@ -2568,6 +2598,7 @@ async fn run_provider(
     // provider. Tasks and Mission passes carry their own routing instructions.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
+    let mut recoverable = task_id.is_none();
     let mission_run =
         task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
     if let Some(run) = mission_run {
@@ -2601,6 +2632,8 @@ async fn run_provider(
         config.initial_prompt = Some(prompt);
     } else if let Some(tid) = task_id {
         let task = client.get_task(tid).await?;
+        recoverable = !task.facets.contains_key("vapor.trigger")
+            && !task.facets.contains_key("vapor.mission");
         config.pin_initial_provider =
             task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
         config.native_auto_review =
@@ -2707,6 +2740,13 @@ async fn run_provider(
         config.native_auto_review = approvals.mode == crate::approvals::ApprovalMode::Auto;
     }
     config.approvals = approvals;
+    let (restore, resume_work) = if let SessionLaunch::Rex(item) = launch {
+        crate::rex::recovery::apply(&mut config, &item)?;
+        let may_continue = crate::rex::recovery::claim(&client, &mut config, &item).await?;
+        (Some(item), may_continue)
+    } else {
+        (None, false)
+    };
 
     // Everything the daemon is told goes out from one task, in the order it
     // happened, so a slow or absent daemon never holds up terminal output and a
@@ -2768,6 +2808,14 @@ async fn run_provider(
         transient_retries: config.auto_continue,
     };
     let inbox_recipient = Arc::new(crate::swap::InboxWatch::default());
+    // Every restored terminal needs a fresh wrapper binding. Only an
+    // interrupted turn waits for its confirmation before spawning.
+    let (confirm, continuation) = if restore.is_some() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        (Some(tx), resume_work.then_some(rx))
+    } else {
+        (None, None)
+    };
     let (approval_control, approval_watcher) = client
         .watch_session_approval(
             config.session_id.0.clone(),
@@ -2775,6 +2823,7 @@ async fn run_provider(
             limits,
             inbox_recipient.wake.clone(),
             config.wants_approval_hook(),
+            confirm,
         )
         .await;
 
@@ -2959,7 +3008,9 @@ async fn run_provider(
             let _ = register_tx.send(message);
         };
         let first = register.clone();
+        let reopening = restore.as_ref().map(|item| item.conversation.clone());
         let mut runner = PtySessionRunner::new(config, client)
+            .with_rex_recovery(local_host && recoverable, restore, continuation)
             .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
             .with_checkpoint_reminder(reminder)
@@ -2977,7 +3028,15 @@ async fn run_provider(
                 {
                     // File the start under the same record as later events.
                     // A native resume already claimed its record before leasing.
-                    first(std::process::id(), session_id, account_id, *provider, None);
+                    // A concurrent manual resume must see the Rex owner for
+                    // the whole interval between its claim and child spawn.
+                    first(
+                        std::process::id(),
+                        session_id,
+                        account_id,
+                        *provider,
+                        reopening.as_deref(),
+                    );
                 }
                 let wait = match event {
                     vapor_proto::PoolEvent::SessionStarted { .. } if local_host => {
@@ -3800,6 +3859,27 @@ mod tests {
         let run = "mission-1234567890abcdef1234567890abcdef";
         assert!(!has_inbox(Some(run), &local));
         assert!(!has_inbox(Some(run), &socket));
+    }
+
+    #[test]
+    fn rex_recovery_accepts_only_the_fixed_resume_command() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        for args in [
+            &["rex", "recovery", "on"][..],
+            &["rex", "recovery", "on", "--continue"],
+            &["rex", "recovery", "off"],
+            &["rex", "restore", id],
+        ] {
+            assert!(parse_args(vec_s(args)).is_ok(), "{args:?}");
+        }
+        for args in [
+            &["rex", "restore", "../outside"][..],
+            &["rex", "restore", id, "extra"],
+            &["rex", "restore", "--help"],
+            &["rex", "recovery", "off", "--continue"],
+        ] {
+            assert!(parse_args(vec_s(args)).is_err(), "{args:?}");
+        }
     }
 
     fn vec_s(items: &[&str]) -> Vec<String> {

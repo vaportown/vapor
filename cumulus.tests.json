@@ -1,6 +1,34 @@
 {
   "version": 1,
   "cases": {
+    "rex.recovery-working": {
+      "path": "crates/vapord/src/tasks.rs",
+      "before": "let working = task.state == TaskState::Working && task.attention.is_none();",
+      "after": "let working = task.attention.is_none();",
+      "expect": ["rex.recovery"],
+      "expectBroken": ["rex.recovery"]
+    },
+    "rex.recovery-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "a client that was working",
+      "after": "every client",
+      "expect": ["rex.recovery"]
+    },
+    "rex.recovery-upgrade": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Vapor leaves automatic answers off",
+      "after": "Vapor enables automatic answers",
+      "expect": ["rex.recovery"]
+    },
+    "rex.recovery-control": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "## Resume a conversation",
+      "after": "## Reopen a conversation",
+      "expect": []
+    },
     "health.approval-evidence-denominator": {
       "path": "crates/vapor-store/src/local_health/report.rs",
       "before": "self.per_thousand = Some(1_000.0 * self.numerator as f64 / self.denominator as f64);",
@@ -1531,13 +1559,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.75 | 22.25 |",
-      "after": "| Linux ARM64 (musl) | 15 | 22.25 |",
+      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
+      "after": "| Linux ARM64 (musl) | 15 | 22.5 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 15.75",
+      "before": "\"imageMiB\": 15.875",
       "after": "\"imageMiB\": 14.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -2868,7 +2896,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 22.25",
+      "before": "\"executablesMiB\": 22.5",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -4270,7 +4298,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 10.75",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 10.875",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -7674,14 +7702,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.25",
+      "before": "\"imageMiB\": 18.375",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.0",
+      "before": "\"executablesMiB\": 27.125",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -7709,14 +7737,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.75 | 22.25 |",
+      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.5",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.625",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
@@ -7737,7 +7765,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "10.75 MiB for the daemon share",
+      "before": "10.875 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"
