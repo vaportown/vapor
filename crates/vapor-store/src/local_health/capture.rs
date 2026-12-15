@@ -9,7 +9,7 @@ use crate::sqlite_ffi::{SqlVal, SqliteConn};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::private_file;
 
 const DATABASE: &str = "observations-v1.db";
@@ -542,7 +542,9 @@ impl Writer {
         };
         self.db.with_tx(|db| {
             self.expire(db, time)?;
-            let written = db.execute(
+            // A session reuses this writer. Prepare both statements once to
+            // spend less time holding the write lock during a burst.
+            let written = db.execute_cached(
                 "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end,turn_clock,review_display)
                  SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14,?15,?16
                  FROM development WHERE enabled=1 AND generation=?11
@@ -556,7 +558,7 @@ impl Writer {
             if written == 0 {
                 return Ok(false);
             }
-            db.execute("DELETE FROM samples WHERE seq <= (SELECT MAX(seq) FROM samples) - ?", &[MAX_ROWS.into()])?;
+            db.execute_cached("DELETE FROM samples WHERE seq <= (SELECT MAX(seq) FROM samples) - ?", &[MAX_ROWS.into()])?;
             Ok(true)
         })
     }
@@ -571,23 +573,67 @@ pub struct Permit {
 impl Permit {
     /// Check again before reading any additional provider evidence.
     pub fn active(&self) -> bool {
-        self.writer().is_some()
+        matches!(self.writer(), Ok(Some(_)))
     }
 
     fn completion(&self) -> Option<(std::sync::MutexGuard<'_, ()>, Writer)> {
         let serial = self.health.writes.lock().ok()?;
-        Some((serial, self.writer()?))
+        Some((serial, self.writer().ok()??))
     }
 
-    fn writer(&self) -> Option<Writer> {
-        self.health
-            .writer()
-            .ok()?
-            .filter(|writer| writer.generation == self.generation)
+    fn writer(&self) -> Result<Option<Writer>, String> {
+        Ok(self
+            .health
+            .writer()?
+            .filter(|writer| writer.generation == self.generation))
     }
 
+    /// Submit native approvals from a background worker. Only those
+    /// observations can wait for a busy database.
     pub fn record(&self, scope: Scope<'_>, sample: Sample, operation: Option<&str>) {
-        if let Some((_serial, writer)) = self.completion() {
+        let start = Instant::now();
+        self.record_with(
+            scope,
+            sample,
+            operation,
+            || start.elapsed(),
+            std::thread::sleep,
+        );
+    }
+
+    pub(super) fn record_with(
+        &self,
+        scope: Scope<'_>,
+        sample: Sample,
+        operation: Option<&str>,
+        elapsed: impl Fn() -> Duration,
+        pause: impl FnMut(Duration),
+    ) {
+        // Keep the consent interval and timestamp across attempts. Release
+        // the host's mutex before sleeping so other measurements can finish.
+        // spec[impl health.review.outcomes]
+        if matches!(sample, Sample::Approval { .. }) {
+            let mut connection = None;
+            let version = build();
+            let time = now();
+            super::observer::write_queued(
+                || {
+                    let Ok(_serial) = self.health.writes.lock() else {
+                        return Ok(false);
+                    };
+                    if connection.is_none() {
+                        connection = self.writer()?;
+                    }
+                    let Some(writer) = &connection else {
+                        return Ok(false);
+                    };
+                    writer.append(scope, &sample, operation, &version, time)
+                },
+                elapsed,
+                pause,
+                super::observer::WriteKind::NativeApproval,
+            );
+        } else if let Some((_serial, writer)) = self.completion() {
             let _ = writer.append(scope, &sample, operation, &build(), now());
         }
     }

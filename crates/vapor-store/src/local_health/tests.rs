@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use observer::WriteKind;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 struct Fixture(std::path::PathBuf);
 
@@ -526,6 +529,18 @@ fn concurrent_starts_share_one_opt_in_without_losing_a_permit_on_last_close() {
     assert!(permits.iter().all(|p| !p.active()));
 }
 
+fn approval_sample(outcome: ReviewOutcome) -> Sample {
+    Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome,
+        reached_person: false,
+        cause: None,
+        review_ms: (outcome == ReviewOutcome::Approved).then_some(17),
+        person_ms: None,
+        timing: None,
+    }
+}
+
 // spec[verify health.review.outcomes]
 // spec[verify health.development.local]
 #[test]
@@ -536,22 +551,26 @@ fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
     host.configure(true).unwrap();
     let writer = host.writer().unwrap().unwrap();
     let other = fixture.health().writer().unwrap().unwrap();
-    let record = |outcome| Sample::Approval {
-        mode: ReviewMode::Auto,
-        outcome,
-        reached_person: false,
-        cause: None,
-        review_ms: (outcome == ReviewOutcome::Approved).then_some(17),
-        person_ms: None,
-        timing: None,
+    let closing = OnceLock::new();
+    let send = |outcome| {
+        writer.append(
+            context(),
+            &approval_sample(outcome),
+            Some("request"),
+            "v",
+            10,
+        )
     };
-    let send = |outcome| writer.append(context(), &record(outcome), Some("request"), "v", 10);
     assert!(send(ReviewOutcome::Reviewing).unwrap());
     other.db.exec_batch("BEGIN IMMEDIATE").unwrap();
     observer::write_queued(
         || send(ReviewOutcome::Approved),
         || Duration::ZERO,
         |_| other.db.exec_batch("ROLLBACK").unwrap(),
+        WriteKind::SessionApproval {
+            queued: Instant::now(),
+            closing: &closing,
+        },
     );
     let stats = host.read(context(), "v", 11).unwrap().current.approvals;
     assert_eq!((stats.auto, stats.approved, stats.reviewing), (1, 1, 0));
@@ -562,7 +581,7 @@ fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
         || {
             writer.append(
                 context(),
-                &record(ReviewOutcome::Approved),
+                &approval_sample(ReviewOutcome::Approved),
                 Some("late"),
                 "v",
                 12,
@@ -574,11 +593,143 @@ fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
             host.configure(false).unwrap();
             host.configure(true).unwrap();
         },
+        WriteKind::SessionApproval {
+            queued: Instant::now(),
+            closing: &closing,
+        },
     );
     assert_eq!(
         host.read(context(), "v", 13).unwrap().current.observations,
         0
     );
+}
+
+// spec[verify health.review.outcomes]
+// spec[verify health.development.local]
+#[test]
+fn busy_approval_from_a_native_hook_keeps_its_consent_and_identity() {
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let permit = host.permit().unwrap();
+    let other = fixture.health().writer().unwrap().unwrap();
+    other.db.exec_batch("BEGIN IMMEDIATE").unwrap();
+    permit.record_with(
+        context(),
+        switch(SwitchOutcome::Continued, 21),
+        None,
+        || Duration::ZERO,
+        |_| panic!("a synchronous measurement cannot wait for SQLite"),
+    );
+    permit.record_with(
+        context(),
+        approval_sample(ReviewOutcome::Approved),
+        Some("first"),
+        || Duration::ZERO,
+        |_| {
+            other.db.exec_batch("ROLLBACK").unwrap();
+            // This completion uses the same host mutex as the approval.
+            permit.record(context(), switch(SwitchOutcome::Continued, 21), None);
+        },
+    );
+    let report = host.report(context()).unwrap().current;
+    assert_eq!(report.observations, 2);
+    let stats = report.approvals;
+    assert_eq!((stats.approved, stats.review_ms.p95), (1, Some(17)));
+    permit.record(
+        context(),
+        approval_sample(ReviewOutcome::Approved),
+        Some("first"),
+    );
+    assert_eq!(host.report(context()).unwrap().current.approvals.auto, 1);
+
+    other.db.exec_batch("BEGIN IMMEDIATE").unwrap();
+    permit.record_with(
+        context(),
+        approval_sample(ReviewOutcome::Approved),
+        Some("next"),
+        || Duration::ZERO,
+        |_| {
+            other.db.exec_batch("ROLLBACK").unwrap();
+            host.configure(false).unwrap();
+            host.configure(true).unwrap();
+        },
+    );
+    assert_eq!(host.report(context()).unwrap().current.observations, 0);
+}
+
+// spec[verify health.review.outcomes]
+#[test]
+fn busy_approval_in_a_running_session_outlasts_the_shutdown_window() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let other = fixture.health().writer().unwrap().unwrap();
+    let elapsed = Cell::new(Duration::ZERO);
+    other.db.exec_batch("BEGIN IMMEDIATE").unwrap();
+    observer::write_queued(
+        || {
+            writer.append(
+                context(),
+                &approval_sample(ReviewOutcome::Approved),
+                Some("request"),
+                "v",
+                10,
+            )
+        },
+        || elapsed.get(),
+        |step| {
+            elapsed.set(elapsed.get() + step);
+            if elapsed.get() >= Duration::from_millis(320) {
+                other.db.exec_batch("ROLLBACK").unwrap();
+            }
+        },
+        WriteKind::SessionApproval {
+            queued: Instant::now(),
+            closing: &OnceLock::new(),
+        },
+    );
+    let stats = host.read(context(), "v", 11).unwrap().current.approvals;
+    assert_eq!((stats.approved, stats.review_ms.p95), (1, Some(17)));
+}
+
+// spec[verify health.review.outcomes]
+#[test]
+fn shutdown_gives_pending_approvals_one_shared_drain_window_within_the_live_limit() {
+    use crate::sqlite_ffi::{Fault, error_for_tests};
+    use std::cell::Cell;
+    use std::time::Duration;
+    let elapsed = Cell::new(Duration::ZERO);
+    let wait = |kind: WriteKind<'_>| {
+        observer::write_queued(
+            || Err(error_for_tests(Fault::Busy)),
+            || elapsed.get(),
+            |step| {
+                elapsed.set(elapsed.get() + step);
+                assert!(elapsed.get() <= Duration::from_millis(500));
+            },
+            kind,
+        );
+    };
+    wait(WriteKind::NativeApproval);
+    assert_eq!(elapsed.get().as_millis(), 500);
+    for (age, deadline) in [(0, 150), (200, 350), (450, 500)] {
+        let queued = Instant::now();
+        let closing = OnceLock::new();
+        elapsed.set(Duration::from_millis(age));
+        closing.set(queued + elapsed.get()).unwrap();
+        for _ in 0..64 {
+            wait(WriteKind::SessionApproval {
+                queued,
+                closing: &closing,
+            });
+        }
+        assert_eq!(elapsed.get().as_millis(), deadline);
+    }
 }
 
 #[test]
@@ -610,11 +761,17 @@ fn session_writer_shares_one_lock_wait_across_a_backlog_and_skips_other_errors()
                 elapsed.set(elapsed.get() + step);
                 assert!(elapsed.get() <= Duration::from_millis(150));
             },
+            WriteKind::Other,
         );
     }
     assert_eq!(elapsed.get(), Duration::from_millis(150));
     other.db.exec_batch("ROLLBACK").unwrap();
-    observer::write_queued(send, || elapsed.get(), |_| panic!("expired"));
+    observer::write_queued(
+        send,
+        || elapsed.get(),
+        |_| panic!("expired"),
+        WriteKind::Other,
+    );
     assert_eq!(
         host.read(context(), "v", 11).unwrap().current.observations,
         1
@@ -623,6 +780,7 @@ fn session_writer_shares_one_lock_wait_across_a_backlog_and_skips_other_errors()
         || Err("database is locked".into()),
         || Duration::ZERO,
         |_| panic!("a message cannot identify a SQLite error"),
+        WriteKind::NativeApproval,
     );
 }
 
