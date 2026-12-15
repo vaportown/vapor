@@ -243,6 +243,13 @@ fn sent_landing(fields: &serde_json::Map<String, Value>) -> Value {
     Value::Object(sent)
 }
 
+pub(crate) fn is_icon_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Session art as it leaves: the icon digest (64 lowercase hex digits), a fallback glyph
 /// of 1 to [`MAX_ART_GLYPH_CHARS`] non-ASCII, non-control characters, and the accent
 /// colour (`#` and 6 or 8 hex digits). Anything else is dropped.
@@ -253,12 +260,7 @@ fn sent_art(fields: &serde_json::Map<String, Value>) -> Value {
             continue;
         };
         let keep = match key.as_str() {
-            "icon_sha256" => {
-                text.len() == 64
-                    && text
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }
+            "icon_sha256" => is_icon_digest(text),
             "fallback_glyph" => {
                 let count = text.chars().count();
                 (1..=MAX_ART_GLYPH_CHARS).contains(&count)
