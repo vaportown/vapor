@@ -208,6 +208,8 @@ pub(crate) fn identifiers(text: &str) -> String {
 
 pub(super) fn delete_doc(conn: &SqliteConn, legacy: bool, doc: &str) -> Result<(), String> {
     if legacy {
+        // FTS5 reads the old terms through legacy_content during DELETE.
+        // Keep the source row in docs until that statement finishes.
         conn.execute_cached(
             "DELETE FROM legacy_fts WHERE rowid = (SELECT source_rowid FROM docs WHERE doc = ?1)",
             &[SqlVal::from(doc)],

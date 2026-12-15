@@ -100,7 +100,9 @@ A Mission is a unit of work with one or more sessions. It can start from one pro
 
 During `vapor routing setup`, use `vapor routing preview taste` to show the model and requested effort for creative work under the current settings. Say when the preview lists no routes. Wait for the person’s approval before saving a new family order.
 
-When a prompt starts with `Mission:`, follow the owner's instructions for that pass. Treat the previous work it quotes as context. Run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person. To park a pass on a private typed reply, run `vapor ask "QUESTION" --choice "OPTION" --no-wait`. Copy its `mission_next_wake` into the checkpoint's `next_wake`, then finish the turn. The host keeps the request in Needs You and supplies the disposition to the authorized continuation. The person reviews approval requests in that pass’s terminal.
+When a prompt starts with `Mission:`, follow the owner's instructions for that pass. Treat the previous work it quotes as context. Run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person.
+
+For a private reply, run `vapor ask --no-wait "QUESTION"`. Copy the returned `mission_next_wake` into the checkpoint's `next_wake`. Save the checkpoint while the Mission is active, then finish the turn. The host keeps the question in Needs You. The next eligible pass receives the answer or expiry. The person reviews approval requests in that pass’s terminal.
 
 Use `vapor mission forum-claim-id <host-id> <work-key>` to name a work item on its host. Submit a claim with `vapor mission forum-claim --json-stdin` from the current Mission pass. If the reply is lost, repeat the same request ID and body. Before your next change, run `vapor mission forum-claim-show <project> <work-item-id>` on that host to read the status, holder, fence, and deadline.
 

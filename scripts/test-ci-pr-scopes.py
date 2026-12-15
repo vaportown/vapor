@@ -160,15 +160,31 @@ class IntegrationScopes(unittest.TestCase):
         self.add("docs/two\nlines.md", "valid Git pathname")
         self.assertEqual(self.scopes(*self.integrate()), ALL)
 
+    def test_fast_forwarded_base_branch_uses_first_merge_parent_without_expanding_scopes(self):
+        self.add("docs/note.md", "topic")
+        base, head = self.integrate()
+        self.assertNotEqual(self.original, base)
+        self.assertEqual(self.scopes(self.original, head), set())
+
     def test_unverified_integration_runs_every_pr_gate(self):
         self.add("docs/note.md", "topic")
         base, head = self.integrate()
-        for wrong_base, wrong_head, wrong_tree in [(self.original, head, None), (base, self.original, None),
-                                                   (base, head, self.original)]:
-            self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
         merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "divergent", self.original)
+        self.add("docs/divergent.md", "divergent")
+        divergent = self.commit("divergent base")
+        self.git("switch", "-q", "--detach", merge)
+        for wrong_base, wrong_head, wrong_tree in [
+            (divergent, head, None),
+            (head, head, None),
+            ("--not-a-sha", head, None),
+            (base, self.original, None),
+            (base, head, self.original),
+        ]:
+            self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
         self.git("switch", "-q", "--detach", head)
         self.assertEqual(self.scopes(base, head), ALL)
+        self.assertEqual(self.scopes(self.original, ""), ALL)
         # Like a depth-one Actions checkout, Git cannot traverse either merge parent.
         self.git("switch", "-q", "--detach", merge)
         (self.root / ".git/shallow").write_text(merge + "\n")
@@ -185,7 +201,7 @@ class RequiredWindows(unittest.TestCase):
         ]:
             with self.subTest(scope=scope, result=result):
                 env = {**os.environ, "CHANGES": "success", "CODE": "true", "FAST": "success",
-                       "FAST_RELEASE": "success", "SCOPED": "success skipped",
+                       "FAST_RELEASE": "success", "WIDE_DST": "success", "SCOPED": "success skipped",
                        "WINDOWS_SCOPE": scope, "WINDOWS": result}
                 code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
                 self.assertEqual(code == 0, passes)
@@ -193,18 +209,21 @@ class RequiredWindows(unittest.TestCase):
     def test_both_fast_legs_track_code_scope(self):
         step = WORKFLOW.read_text().split("      - name: Check every result\n", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        for code_scope, fast, fast_release, passes in [
-            ("true", "success", "success", True),
-            ("false", "skipped", "skipped", True),
-            ("true", "success", "skipped", False),
-            ("true", "skipped", "success", False),
-            ("true", "success", "failure", False),
-            ("false", "success", "skipped", False),
-            ("false", "skipped", "success", False),
+        for code_scope, fast, fast_release, wide_dst, passes in [
+            ("true", "success", "success", "success", True),
+            ("false", "skipped", "skipped", "skipped", True),
+            ("true", "success", "skipped", "success", False),
+            ("true", "skipped", "success", "success", False),
+            ("true", "success", "failure", "success", False),
+            ("true", "success", "success", "failure", False),
+            ("true", "success", "success", "skipped", False),
+            ("false", "success", "skipped", "skipped", False),
+            ("false", "skipped", "success", "skipped", False),
+            ("false", "skipped", "skipped", "success", False),
         ]:
-            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release):
+            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release, wide_dst=wide_dst):
                 env = {**os.environ, "CHANGES": "success", "CODE": code_scope, "FAST": fast,
-                       "FAST_RELEASE": fast_release, "SCOPED": "success skipped",
+                       "FAST_RELEASE": fast_release, "WIDE_DST": wide_dst, "SCOPED": "success skipped",
                        "WINDOWS_SCOPE": "false", "WINDOWS": "skipped"}
                 code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
                 self.assertEqual(code == 0, passes)

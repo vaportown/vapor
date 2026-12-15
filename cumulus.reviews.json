@@ -41,6 +41,12 @@
     "evidence": "At 3dfbaa23 the mapping tests searched the data, references, and subjects for marked session text. None reached the built-in events. The daemon test for an emit action returned the supplied kind field on user.session-finished. The command result test kept output separate from the event.",
     "fingerprint": "27ac93fecfb1a1c091b8d2a3784403d763ccbe6ab7fdd49aaa54caa76904469b"
   },
+  "event.forum": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, state.rs, forum_events.rs, and the Mission supervisor. The daemon connects the store switch before processing changes. A synced answer records the transition after applying the change. The replay produced zero events with the switch off and one with it on, without author or message text. Two restarts kept the count. Enabling the switch recovered the missing event for an active Mission waiting for fuel and none for a paused Mission. Both spec statements are proposals.",
+    "fingerprint": "4ace5bef963b5843fa4f037ee3de0ec3434973600f1b04cfca06dc773ad01cfe"
+  },
   "event.log": {
     "assessment": "supported",
     "date": "2026-12-14",
@@ -197,11 +203,29 @@
     "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
     "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
   },
+  "mission.answers": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, notification_cli.rs, mission_checkpoint.rs, missions.rs, schema_inputs.rs, and the lifecycle replay. The guide command and two retries through ask and ask-question returned the same ID. Adding --no-wait to --forum failed. An unrelated project could neither read nor answer the question. The next pass received the answer once after resume with the switch off and on. A grant after recovery delivered it once. Store tests cover stale answers, cursor replay, and concurrent answers.",
+    "fingerprint": "918b59c8400e51dc5ffe922050b27d827854b30773778bb29243955d91a25d0d"
+  },
   "mission.checkpoint": {
     "assessment": "supported",
     "date": "2026-12-14",
     "evidence": "On 56ec6ece, the daemon requires the value 1 and the wrapper checks approval and continuation. The guide matched 0.7.33. Tests covered the ten-second deadline, stale responses, changed drafts, revoked approval, and unconfirmed and submitted receipts. Ten synthetic pass scenarios covered retries and cancellation. A nine-frame replay kept the retry out of pending reminder frames and caught both guard mutations.",
     "fingerprint": "dc800ea5f217c9aa18903d80147078c1ff95967bad5f548ec50ae5c5d65aceb5"
+  },
+  "mission.commands": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, command.rs, mission.rs, http.rs, and the disposable host replay. The CLI passed create and list through to the host. Listing returned the saved Mission. A zero interval and a mismatched directory both failed. The local host exposed the pass routes.",
+    "fingerprint": "ce63f7bbdae666cb01c2c955f9628346a5b962cbd85b7280a9639352b323bd58"
+  },
+  "mission.draft": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294 and Vapor for Mac v0.14.42 (974ea71). The 27 MissionRecoveryTests passed on matching Swift sources, including blank and copied briefs, attachment refusal, project selection, and lost replies. The submitted prompt has a separate brief action. Terminal tests exercise Ctrl+N, cancellation, and retry. In a disposable host a manual save started no pass and --from-session kept the source project and directory across checkouts.",
+    "fingerprint": "77e69fcfd321210bf4966c29a994f2ff95bc1d783f694b68268ad9f9b2ab9674"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -215,17 +239,59 @@
     "evidence": "At 6f1b63e, the eight vapor-core mission_routing tests and 16 vapor-providers routing tests passed. All three guide rows match the complete default orders, including Carbon after Fable for complex work. The simulated CLIs returned Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 outranked 12.9. Returning the sorted routes in reverse reopened both routing reviews.",
     "fingerprint": "97936b85e81e721a8920bec3ad9f2a42f52c5e158fa6ac8d8efd22e07160015b"
   },
+  "mission.fuel": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294 and the v0.7.3 to v0.7.4 host projection change. The example starts at 90 and reserves 30. From a balance of 30 a cost of 42 leaves -12. At 60 per day the next 30 becomes available after 60480 seconds. With zero refill the local CLI showed waiting for fuel in list and show. Retrying the grant funded one pass. Store tests cover late receipts, caps, and grants.",
+    "fingerprint": "dae104ecb9de57f70990359af2c3632966c2c6e540c4a06eafe471f83c110e36"
+  },
+  "mission.private": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "On 950b5cf8, checked the six guide and manual passages against notification_cli.rs, request_wait.rs, notifications_v2.rs, swap.rs, and approvals.rs. No-wait returns the record immediately. A checkpoint retains the exact mailbox request. Pickup requires an active run and the same ready wake. The approval changes in #496 preserve the private branch before other approval modes, clear the client reason, replace the summary, and leave the decision to the person. The wrapper does not prewarm a reviewer or copy a title for this pass.",
+    "fingerprint": "7248db17c3cc39648507d6befe6e8126e91930d2d659c329ca7f95db2dc8c3ae"
+  },
   "mission.replay": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "The pinned vlint 0.9.0 walk ran scripts/test-mission-lifecycle.py target/debug with an isolated daemon, synthetic provider, and staged Trail. It verified restart, pause, a Forum answer, measured settlement, and recovery after an overrun.",
     "fingerprint": "7a869e9c01f8929cc7828dfd6d47bc2cccb6e36cf5399ac29c123711d7c2f6f8"
   },
+  "mission.sessions": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Pinned glossary and trail.identity.one-per-session, plus the 64a66dc Mission replay. The session definition allows a harness switch. Separate passes shared the saved brief and checkpoint goals and ran in separate sessions. One trail per session is accepted. Stable trail identifiers across switches are proposed. A native client identifier alone does not establish that property.",
+    "fingerprint": "0de1180ada5c89c0343e261bb6217fa4a00915204495843874b4f2a66b0ef800"
+  },
+  "mission.shares": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, missions.rs, fuel_pool.rs, and relay.rs. In a temporary host, share and pool returned both members and revision 1. Weights 2 and 1 split 90 into 60 and 30. The host rejected zero and stale revision 0. All 32 seeded allocations conserved the daily total and the last revision survived restart. Comparing v0.7.1 with v0.7.2 locates the complete relay response in 8060360. Relay evidence comes from source and tests.",
+    "fingerprint": "c991a4e02d3c421cd0d91f7a0d43dc0ad6ab7abdc70778cdbdc3c558d7af03d5"
+  },
+  "mission.spare": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, missions.rs, capacity.rs, and scripts/test-mission-lifecycle.py --case spare with Trail 0.6.7. A calibrated fixture launched and settled once. Stale usage, a distant reset, insufficient reserve, and an unpriced model all deferred the pass. The CLI stored a reserve of 100 for 3600 seconds and removed the condition on request. Daemon tests require the current enrollment.",
+    "fingerprint": "563a904cdc63c846284efec31e0e920622263f4c5078d605d80204743bbea268"
+  },
+  "mission.start": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor v0.7.0 (b66e00d), mission.rs, and the fae2294 host replay. The setup prompt asks about scope, daily fuel, cap, estimate, and the first wake before requesting approval. The list request returned the saved Mission. A mismatched project directory returned 400. A reservation survived restart and waited for a harness. The Rex 1.0.0 arm64 appcast names macOS 15. The replay used synthetic Rex and provider commands.",
+    "fingerprint": "e1daa2ee593490bc3e5c36271ff6794cfc90d162c78c9dcc942244bdc7e27e98"
+  },
   "mission.table": {
     "assessment": "supported",
     "date": "2026-12-14",
     "evidence": "At 3dfbaa23 the WebKit invoice fixture returned 700, 360, and 0 cents. The page loop in WebKitBrowserRead.swift at 1d9cbcb checked each tab and its next link. A stale tab, wrong profile or origin, and missing page failed. Dropping the reply and restarting both daemons recovered 700 cents with one execution. Store tests rejected changed arguments and inconsistent results.",
     "fingerprint": "a5d4998af1af15b3cf13d808c751d86ecb99b1bff2010fa7dc20782bd8072c37"
+  },
+  "mission.wakes": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, mission.rs and missions.rs. In a temporary host a manual save did not launch, a zero interval failed, and 14400 scheduled the first visit four hours out. A wrong event key failed. Four signals across two release IDs while paused kept the latest distinct ID through restart. Store tests cover interval jumps and phase. The lifecycle replay forwarded the event to one later pass.",
+    "fingerprint": "74c7e2b566070ce9a069f85cd3b08545e6f892d2a23d2f9c3ba1ef1d4a379d06"
   },
   "plugin.output": {
     "assessment": "supported",
@@ -277,9 +343,9 @@
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases.",
-    "fingerprint": "b85d033f3fd3c1daa394abe392044bc7c921a1afc59c5c7b0b948bc6adc2d2ff"
+    "date": "2026-12-15",
+    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases. Verified after splitting kernel_sim::kernel_wide_run into wide-dst and running check-budgets.sh --release-budgets in fast-release; standalone CLI and daemon share measurements and limits remain unchanged.",
+    "fingerprint": "f330c181c6066535d295dc8b1e458544c4b5a7a2a82d66dbde9bbdaa2a60f7f2"
   },
   "reset.background": {
     "assessment": "supported",
@@ -301,9 +367,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Cumulus 0.16.0 reported unmarked headings on both sides of an edit. A staged Markdown move retained coverage. A unique unchanged move outside the registry failed, while a staged rewrite surfaced in unregistered. The rollback wording reopened update.rollback only, left the source filter empty, and passed the independent edit cases. A nearby heading stayed quiet. Missing and expired pro.monthly reviews each stopped a strict export. The CI cases covered the trigger, checkout, installation, failure handling, and base revision.",
-    "fingerprint": "834535ed12c2f5ff9bad8fbb54ab6890c2f2ad247b7341832225c84050322e9e"
+    "date": "2026-12-15",
+    "evidence": "Cumulus 0.16.0 reported unmarked headings on both sides of an edit. A staged Markdown move retained coverage. A unique unchanged move outside the registry failed, while a staged rewrite surfaced in unregistered. The rollback wording reopened update.rollback only, left the source filter empty, and passed the independent edit cases. A nearby heading stayed quiet. Missing and expired pro.monthly reviews each stopped a strict export. The CI cases covered the trigger, checkout, installation, failure handling, and base revision. Verified after adding wide-dst to the Required job gate in .github/workflows/ci.yml and updating field.ci-ignore-fast in cumulus.tests.json; all 1,220 Cumulus cases and strict coverage checks pass.",
+    "fingerprint": "097e09619284c01914ba54ce272a6e139b5b6310016609b4e86e1b1657dcd224"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -436,5 +502,17 @@
     "date": "2026-12-13",
     "evidence": "A fresh background check lost its seed when the result overwrote the newer state. The regression failed before the repair. Two later checks retained the same 64 hex digits. The ordinary rollout test checked all 100 buckets at 101 rollout percentages. The decision matrix covered 323,200 results including withdrawals, unsupported installs, and critical updates. The fixture accepted no seed in the request URL. OpenSSL SHA-256 agreed for 4,353 synthetic seeds across 100 buckets. Using the next digest byte moved 4,287 assignments and passed the old suite. Four independent vectors and the body selector catch it. All ten on-disk edits matched, including three controls.",
     "fingerprint": "87fb52b67edc2cbb5d3eed22b90f05cc8a116001d370e415ea56d991d41a869d"
+  },
+  "workflow.example": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor fae2294, command.rs, workflow_cli.rs, and the catalog from vapor-spec 75e8a9ab. The bundle check passed and rejected a changed reader. With an unavailable daemon, list and show selected Release arrives and the Check the guide branch. Redirected open matched show byte for byte. Replacing either the revision or the step returned status 1 and reported the link unavailable.",
+    "fingerprint": "321208bb8849289ba260c16cfafa86ccd225ec2f4f103a5282ad11b274e3dbb3"
+  },
+  "workflow.keys": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor 64a66dc, app.rs, workflow_view.rs, and vlint 0.9.4. The inspect-workflow and steer-mission replays passed 22 steps with distinct captures, including a withdrawn link and the viewer at 64 and 30 columns. The key handlers distinguish W from the Mission wake key w and provide step navigation, examples, scrolling, return, and close.",
+    "fingerprint": "069a3046608418da6a27c16a0b4886eda16bb274480d55902d8b1547d45cc7ca"
   }
 }
