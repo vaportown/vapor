@@ -445,6 +445,7 @@ fn read_current(name: &str) -> Result<SecretBytes, String> {
 /// coding agent.
 const SESSION_MARKERS: &[&str] = &[
     "VAPOR_SESSION_TOKEN",
+    "VAPOR_SESSION_CREDENTIAL",
     "VAPOR_SESSION_ID",
     "VAPOR_ACCOUNT_ID",
     "VAPOR_SESSION_LINES",

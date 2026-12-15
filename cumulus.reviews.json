@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Against 6e36fc1f, checked command.rs, local_apps.rs, form.rs, files.rs, worker.rs, view.rs, and the app store. cargo test -p vapor-tui --lib local_apps:: passed the private item, signed design, selected edits, and second-library update tests. The Spaces key is scoped to the library and Share to the app.",
-    "fingerprint": "c0116c58cfb25545c176a5118a64261dc48fcd85c0ef5d5c64ba745564513ecb"
+    "date": "2026-12-15",
+    "evidence": "command.rs (361a4a7a) keeps the local_apps path behind the personal host guard. vlint walk native-apps passed all six steps from an empty library through sharing and signed review to an empty second copy. The two-library test kept private items while reviewing partial design edits.",
+    "fingerprint": "9d6fbed162236f18d8ba849522f2d28f4404a555dfd03d91e45e407637518391"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -169,9 +169,9 @@
   },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Removed legacy ~/.local/state/diocles directory scan from scripts/backfill-prompt-history.py while preserving native Codex, Claude, and Antigravity discovery, Trail checksum verification, default dry-run vs --apply, 64-exchange/5 MiB paging, and refresh-changed-sources retry. python3 scripts/test-prompt-history-limits.py passed.",
-    "fingerprint": "de8d7b08cbf9f3c8f60b8c249328cc96aa189c42e6917de0a6324616b370b984"
+    "date": "2026-12-15",
+    "evidence": "Checked docs/prompt-history.md:57-77 against crates/vapor/src/client.rs (require_person_context now also checks VAPOR_SESSION_CREDENTIAL alongside VAPOR_SESSION_TOKEN) and ran cargo test --workspace --exclude vapor-view-peers plus cargo test -p vapor --test session_credential; all prompt-history importer claims remain accurate.",
+    "fingerprint": "7103a85c7e84a653f250c72db216a0b021ac6cb426345204399c023714bf3b5a"
   },
   "install.directory": {
     "assessment": "supported",
@@ -179,11 +179,17 @@
     "evidence": "The script uses ~/.local/bin by default. The updater reads a nonempty VAPOR_INSTALL_DIR before the receipt and the default. The temporary installer fixture exercised linked and external directories, a second install, an open descriptor, and failed rename recovery in both layouts.",
     "fingerprint": "a087ec250159d64c3746eb146cd681c95b3a348d53ba6b48ad6de0848069def7"
   },
+  "install.first-run": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "In installer 20a78991, --open waits for a verified installation before launching its path. The terminal matrix exercised failed and empty transfers, an older copy on PATH, and interactive shells. At onboarding.rs cbdd7e9b and the panel at 8ccea180, the narrow and wide tmux replay covered quit during a stalled installation, service retry, explicit discovery, a missing sign-in, rescan, and routing details. The workspace tests recovered a lost import reply and kept a configured host in its workspace. The first-run journey passed all seven steps. The public installer predates --open until this change lands.",
+    "fingerprint": "6a27fee78b60c5746812f28e94fa34fd134d3ba54d0baad941fcc7150dcc0d65"
+  },
   "install.glibc": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The GNU ABI check and installer at 1795959 require glibc 2.39 and system SQLite. The target fixture selected musl with glibc 2.36 or glibc 2.39 without SQLite and used the GNU build with a supported library. Kept the historical 0.7.3 measurement separate. The revised platform table matches the unknown-library fallback, older glibc, and explicit target branches in install.sh.",
-    "fingerprint": "92ac428fa7541df6bc787b72a71e580cf8a62692a99fc81a8cdce7bbc19b705e"
+    "date": "2026-12-15",
+    "evidence": "scripts/install.sh (20a78991) keeps the 2.39 GNU ABI and SQLite checks. Installer fixtures selected musl for 2.36, 2.39 without SQLite and unknown libc, GNU for 2.39 with SQLite, and GNU for unknown libc when only GNU was published. The older measured examples retain their release labels.",
+    "fingerprint": "b82c6fc825860f03f6207cc7bfc62399ada970bbe1015d1922d474f65a943085"
   },
   "install.layout": {
     "assessment": "supported",
@@ -193,9 +199,9 @@
   },
   "install.platforms": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The signed 0.7.26 manifest and four archive digests cover Apple silicon, ARM64 Linux, and GNU and musl on x86-64 Linux. The installer tests cover the four target choices. The Windows instructions use a remote supported host.",
-    "fingerprint": "73e414ce1c2196b662a66fe30bde203898cfc67f536e6c916ff516674c3a4e26"
+    "date": "2026-12-15",
+    "evidence": "Compared scripts/install.sh (20a78991) with the four public v0.7.35 archives and the vapor.town installer on 2026-12-15. The live installer matched the parent revision. Both Linux x86-64 archives, Linux ARM64 musl and Apple silicon match. The target tests cover a mismatched override. The new --open option leaves selection unchanged.",
+    "fingerprint": "15eb5551540deb572c88e4d841dedb2fd962349b0d1a04f2d9dd7e2f3992497c"
   },
   "land.cancel": {
     "assessment": "supported",
@@ -415,9 +421,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Used CI 49351058395 and scripts/sync-budgets-from-run.py --sync-all for all eight ceilings across #468 and #469. The release_limits test matched docs/mission-delivery.md to the configured values (18/24.25, 19.25/26.75, 15.5/22.25, and 14/19.25 MiB). Traced both archive modes to runtime-sizes.py and verified the separate 6 MiB Trail limit.",
-    "fingerprint": "e2f3864a5359bf195a4e8f370e9f99bea6fdbf87b75ded00ca899ca1538e44de"
+    "date": "2026-12-15",
+    "evidence": "CI 49571733907 measured 25,453,800 native bytes for Linux GNU, 16,285,656 runtime bytes for ARM64 musl, and 20,199,248 native bytes for Mac. scripts/sync-budgets-from-run.py applied the next size step only to exceeded limits. Both modes in test-release-archive.py call runtime-sizes.py. For all four targets, linked commands and a separate helper passed exactly at the runtime, combined, and 6 MiB Trail limits. Each one-byte excess failed. The release_limits test detected the old table and passed with the new values.",
+    "fingerprint": "277c3d7027274ee9402f3d605da8801d37c8dcac490771db25828164c0554cf1"
   },
   "release.shares": {
     "assessment": "supported",
@@ -505,9 +511,9 @@
   },
   "telemetry.consent": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At f7da852 the consent tests caught both a missing ID rotation and a new file marked as shown. In temporary homes the signed CLI 0.7.27 showed the notice once on success, usage error, and command failure only with terminals on stdin and stderr. Explicit enable marked it with terminal stderr. Normal reset changed the ID. Malformed consent survived until reset --force. Linux config path and LaunchAgent override tests passed.",
-    "fingerprint": "edeb1d87c790a75d89c15f80b4f6b5c98610fc3f7b11205aacedda210ffab136"
+    "date": "2026-12-15",
+    "evidence": "daemon.rs (8501d9da) applies telemetry_opt_out_env to a new LaunchAgent. A setup start leaves an installed plist as supplied. Explicit start and restart retain upgrade_installed_launch_agent. Workspace tests passed for absolute Linux config paths, process opt-outs, pending notices, unreadable files, ID rotation, and LaunchAgent environment values.",
+    "fingerprint": "9359558cb34068268fb174dd470cc11d4b5659db30eb06247cf96d37244fd5df"
   },
   "telemetry.delivery": {
     "assessment": "supported",

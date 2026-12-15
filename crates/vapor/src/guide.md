@@ -5,6 +5,7 @@ Vapor started this session. It wraps the harness you run in, keeps your work goi
 ## Check where you are
 
 - `vapor codex`, `vapor claude`, and `vapor agy` start the named client. If it has no ready harness, check `vapor harness ls`. A session that reaches a usage limit can switch providers under the host’s routing rules.
+- A signed-out harness can have active sessions. Check `vapor sessions` before removing it. Let the sessions finish unless the person names which ones to stop.
 - `vapor cloud status` lists paired devices and the plan for this host. For Cloud Relay on vapor.town, it prints a link where the person can sign in separately to manage Vapor Pro.
 - `VAPOR_SESSION_ID` is set in every session Vapor starts. It stays the same when Vapor switches the session to another harness.
 - `VAPOR_ACCOUNT_ID` names the harness the session runs on. It changes after a switch.
@@ -66,8 +67,10 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 
 Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. A wrapped session cannot read that private history.
 
-## Resume a Claude conversation
+## Resume a conversation
 
+- To continue a Codex conversation, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex. Vapor session IDs identify different records. `vapor codex` can choose a different login.
+- If a running client lacks access to Forum or Files, keep the conversation open. Save the work locally and use a new Vapor session on the same host for delivery. Resuming a lost session cannot change access inside a running client.
 - `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.
 - `vapor sessions resume <conversation-id>` opens a Claude conversation started outside Vapor, such as one run with `claude --resume`, in its own Rex pane under Vapor. Vapor takes the newest copy from the profile of any Claude harness or from `~/.claude`, and opens it in the folder its transcript last recorded. Exit any client that runs the conversation first. Run it only when the person asks, because it starts a session on one of their harnesses.
 

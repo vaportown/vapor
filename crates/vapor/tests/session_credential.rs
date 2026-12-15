@@ -1,0 +1,221 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Verify that wrapped sessions authenticate with `VAPOR_SESSION_CREDENTIAL`
+//! when a client strips `*TOKEN*` environment variables, and never fall back
+//! to the person's local credential.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::process::Command;
+
+fn vapor_cmd(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
+    command.env_clear().env("HOME", home).current_dir(home);
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    command.kill_on_drop(true);
+    command
+}
+
+#[tokio::test]
+async fn files_ls_authenticates_with_session_credential_when_token_env_is_stripped() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person-local-secret\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    let mut command = vapor_cmd(home.path());
+    command
+        .env("VAPOR_DAEMON_URL", &url)
+        .env("VAPOR_SESSION_ID", "session-codex-fixture")
+        .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-codex.cred")
+        .args(["files", "ls"]);
+
+    let server = tokio::spawn(async move {
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut request_line = String::new();
+        socket.read_line(&mut request_line).await.unwrap();
+        assert!(
+            request_line.starts_with("GET /v2/files"),
+            "unexpected request: {request_line}"
+        );
+        let mut auth = None;
+        loop {
+            let mut line = String::new();
+            let read = socket.read_line(&mut line).await.unwrap();
+            assert_ne!(read, 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("authorization")
+            {
+                auth = Some(value.trim().to_owned());
+            }
+        }
+        assert_eq!(auth.as_deref(), Some("Bearer vapor-session-codex.cred"));
+        let body = r#"{"files":[]}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    });
+
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    if !output.status.success() {
+        server.abort();
+        panic!(
+            "vapor files ls failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_session_credential_env_blocks_local_token_fallback_and_person_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person-local-secret\n").unwrap();
+
+    // Even without VAPOR_SESSION_ID or VAPOR_SESSION_TOKEN, an empty
+    // VAPOR_SESSION_CREDENTIAL keeps the process in session context and refuses
+    // to read the local token.
+    let files = tokio::time::timeout(
+        Duration::from_secs(10),
+        vapor_cmd(home.path())
+            .env("VAPOR_DAEMON_URL", "http://127.0.0.1:1")
+            .env("VAPOR_SESSION_CREDENTIAL", "")
+            .args(["files", "ls"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!files.status.success());
+    let stderr = String::from_utf8_lossy(&files.stderr);
+    assert!(
+        stderr.contains("This session started without access to the host."),
+        "expected the missing host access message, got: {stderr}"
+    );
+
+    // Person-only connections commands also refuse when only VAPOR_SESSION_CREDENTIAL is set.
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        vapor_cmd(home.path())
+            .env("VAPOR_DAEMON_URL", "http://127.0.0.1:1")
+            .env("VAPOR_SESSION_CREDENTIAL", "vapor-session-codex.cred")
+            .args(["connections", "show", "forge"])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!conn.status.success());
+    let conn_err = String::from_utf8_lossy(&conn.stderr);
+    assert!(
+        conn_err.contains("VAPOR_SESSION_CREDENTIAL is set"),
+        "expected session marker rejection, got: {conn_err}"
+    );
+}
+
+#[tokio::test]
+async fn blank_session_credential_never_falls_back_to_local_token_on_trigger_or_notification_writes()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let local_token_path = home.path().join(".local/share/vapor/local-token");
+    std::fs::create_dir_all(local_token_path.parent().unwrap()).unwrap();
+    std::fs::write(&local_token_path, "person-local-secret\n").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let saw_write = Arc::new(AtomicBool::new(false));
+    let saw_write_srv = Arc::clone(&saw_write);
+
+    let server = tokio::spawn(async move {
+        while let Ok(Ok((socket, _))) =
+            tokio::time::timeout(Duration::from_secs(10), listener.accept()).await
+        {
+            let mut socket = BufReader::new(socket);
+            let mut request_line = String::new();
+            if socket.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut line = String::new();
+                if socket.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            if request_line.starts_with("GET /v2/meta") {
+                let body = r#"{"features":[{"name":"triggers"},{"name":"notifications"}]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            } else {
+                saw_write_srv.store(true, Ordering::SeqCst);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        }
+    });
+
+    for (env_name, env_value) in [
+        ("VAPOR_SESSION_CREDENTIAL", ""),
+        ("VAPOR_SESSION_CREDENTIAL", "   "),
+        ("VAPOR_SESSION_TOKEN", ""),
+    ] {
+        for args in [
+            &["trigger", "fire", "demo"][..],
+            &["ask", "Need confirmation"][..],
+        ] {
+            let output = tokio::time::timeout(
+                Duration::from_secs(10),
+                vapor_cmd(home.path())
+                    .env("VAPOR_DAEMON_URL", &url)
+                    .env(env_name, env_value)
+                    .args(args)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                !output.status.success(),
+                "{args:?} unexpectedly succeeded with {env_name}={env_value:?}"
+            );
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                err.contains("empty") && err.contains("local token"),
+                "expected empty session credential refusal for {args:?}, got: {err}"
+            );
+        }
+    }
+
+    server.abort();
+    assert!(
+        !saw_write.load(Ordering::SeqCst),
+        "blank session credential must never send a write request with the local token"
+    );
+}

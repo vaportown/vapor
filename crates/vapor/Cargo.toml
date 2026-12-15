@@ -40,6 +40,7 @@ serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+signal-hook = "0.3"
 
 [dev-dependencies]
 vapor-test-support = { workspace = true }

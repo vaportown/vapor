@@ -66,6 +66,7 @@ pub(crate) async fn launch_with_config(
     Ok(child)
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReadFailure {
     Unavailable(String),
     Invalid(String),
@@ -78,13 +79,25 @@ impl ReadFailure {
     }
 }
 
+fn decode_status(status: u16, body: Vec<u8>) -> Result<Option<HttpResponse>, ReadFailure> {
+    use ReadFailure::{Invalid, Unavailable};
+    match status {
+        0 => Err(Unavailable("surface endpoint is unavailable".into())),
+        2 => Err(Invalid(
+            "connection to the Vapor host was denied (for example by a sandbox)".into(),
+        )),
+        100..=599 => Ok(Some(HttpResponse { status, body })),
+        _ => Err(Invalid("invalid surface request or connection".into())),
+    }
+}
+
 /// A missing pre-session helper can use the legacy transport. A completed HTTP status is authoritative.
 pub(crate) async fn fetch(
     ep: &DaemonEndpoint,
     bearer: Option<&str>,
     resource: &str,
 ) -> Result<Option<HttpResponse>, ReadFailure> {
-    use ReadFailure::{Invalid, Unavailable};
+    use ReadFailure::Invalid;
     let mut child = match launch(ep, bearer, Some(resource)).await {
         Ok(child) => child,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -114,11 +127,7 @@ pub(crate) async fn fetch(
         {
             return Err(Invalid("surface response interrupted".into()));
         }
-        match status {
-            0 => Err(Unavailable("surface endpoint is unavailable".into())),
-            100..=599 => Ok(Some(HttpResponse { status, body })),
-            _ => Err(Invalid("invalid surface request or connection".into())),
-        }
+        decode_status(status, body)
     })
     .await
     .map_err(|_| Invalid("surface helper timed out".into()))?
@@ -246,4 +255,30 @@ pub enum FeedStatus {
     Active,
     Unavailable,
     Denied,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReadFailure, decode_status};
+
+    #[test]
+    fn decode_status_distinguishes_connection_denied_from_invalid_request() {
+        assert_eq!(
+            decode_status(0, Vec::new()).unwrap_err(),
+            ReadFailure::Unavailable("surface endpoint is unavailable".into())
+        );
+        assert_eq!(
+            decode_status(1, Vec::new()).unwrap_err(),
+            ReadFailure::Invalid("invalid surface request or connection".into())
+        );
+        assert_eq!(
+            decode_status(2, Vec::new()).unwrap_err(),
+            ReadFailure::Invalid(
+                "connection to the Vapor host was denied (for example by a sandbox)".into()
+            )
+        );
+        let ok = decode_status(200, b"[]".to_vec()).unwrap().unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, b"[]");
+    }
 }

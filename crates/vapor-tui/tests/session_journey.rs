@@ -10,6 +10,105 @@ use support::checkpoint;
 use vapor_proto::{AttentionKind, PoolSnapshot, TaskAttention, TaskRecord};
 use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
 
+// spec[verify onboarding.first-run.cli]
+// spec[verify onboarding.harness.first]
+// spec[verify onboarding.harness.several]
+// spec[verify harness.provider.grouping]
+// spec[verify routing.config.visible]
+#[test]
+fn first_run_needs_consent_for_service_and_import_and_can_recover() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use vapor_proto::ProviderKind;
+    use vapor_tui::onboarding::{Action, Panel, Step};
+
+    let mut panel = Panel::new(Step::Install);
+    let first = support::surface(100, "first-run-service.svg", |f| panel.draw(f));
+    for hint in ["i Install", "Esc Skip", "q Quit"] {
+        assert!(first.contains(hint), "{first}");
+    }
+    assert_eq!(panel.key(KeyCode::Enter), None);
+    assert_eq!(panel.key(KeyCode::Char('i')), Some(Action::Install));
+    let busy = support::surface(30, "first-run-wait.svg", |f| panel.draw(f));
+    assert!(
+        busy.contains("Installing") && busy.contains("q Quit"),
+        "{busy}"
+    );
+    assert_eq!(panel.key(KeyCode::Char('i')), None);
+    panel.update(Step::AddHarnesses);
+    let add = support::surface(30, "first-run-add.svg", |f| panel.draw(f));
+    for phrase in [
+        "Add harnesses",
+        "Claude Code",
+        "Codex",
+        "Antigravity",
+        "f Find and import",
+        "Esc Skip",
+    ] {
+        assert!(add.contains(phrase), "{add}");
+    }
+    let (row, line) = add
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("f Find and import"))
+        .unwrap();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: line.find("f Find and import").unwrap() as u16,
+        row: row as u16,
+        modifiers: KeyModifiers::empty(),
+    };
+    assert_eq!(
+        panel.mouse(MouseEvent {
+            modifiers: KeyModifiers::ALT,
+            ..click
+        }),
+        None
+    );
+    assert_eq!(panel.mouse(click), Some(Action::Import));
+    assert_eq!(panel.mouse(click), None);
+    panel.update(Step::SignIn);
+    let empty = support::surface(30, "first-run-empty.svg", |f| panel.draw(f));
+    assert!(
+        empty.contains("Sign in") && empty.contains("f Find and import"),
+        "{empty}"
+    );
+    assert!(empty.contains("second terminal"), "{empty}");
+    assert_eq!(panel.key(KeyCode::Char('f')), Some(Action::Import));
+    panel.update(Step::Routing {
+        ready: vec![ProviderKind::Codex; 2],
+        unavailable: 0,
+        preferences: Some(Default::default()),
+    });
+    let routing = support::surface(30, "first-run-routing.svg", |f| panel.draw(f));
+    for phrase in [
+        "Set up routing",
+        "Codex",
+        "2 harnesses",
+        "vapor codex",
+        "Enter Open",
+        "d Details",
+    ] {
+        assert!(routing.contains(phrase), "{routing}");
+    }
+    assert!(!routing.contains("Mission") && !routing.contains("Fable"));
+    assert_eq!(panel.key(KeyCode::Char('d')), None);
+    let details = support::surface(100, "first-run-details.svg", |f| panel.draw(f));
+    for phrase in ["Fable", "Astra", "Routine", "Esc Back"] {
+        assert!(details.contains(phrase), "{details}");
+    }
+    assert_eq!(panel.key(KeyCode::Esc), None);
+    assert_eq!(panel.key(KeyCode::Esc), None);
+    assert_eq!(panel.key(KeyCode::Char('f')), Some(Action::Import));
+    panel.update(Step::Retry("The service stopped during import."));
+    let retry = support::surface(30, "first-run-retry.svg", |f| panel.draw(f));
+    assert!(
+        retry.contains("r Retry") && retry.contains("Esc Skip"),
+        "{retry}"
+    );
+    assert_eq!(panel.key(KeyCode::Char('f')), None);
+    assert_eq!(panel.key(KeyCode::Char('r')), Some(Action::Retry));
+}
+
 fn task(id: &str, title: &str, state: &str) -> TaskRecord {
     serde_json::from_value(serde_json::json!({
         "id": id, "title": title, "state": state, "provider":"codex", "project":"Terminal",

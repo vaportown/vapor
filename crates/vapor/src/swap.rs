@@ -634,6 +634,9 @@ pub type ClaimResetCallback =
 /// own conversation id, at the first launch and after every account switch.
 pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync>;
 
+type ActiveSpawnCallback =
+    Arc<dyn Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync>;
+
 /// A Claude conversation the first launch resumes instead of typing a prompt, last written
 /// under `account`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -642,13 +645,18 @@ pub struct ResumeConversation {
     pub account: AccountId,
 }
 
-/// Gives a client the session's own token, when the wrapper holds one: what the
-/// client writes through it is the session's, and it cannot answer a notification.
-/// Never the local token.
+/// Gives a client the session's own credential, when the wrapper holds one: what
+/// the client writes through it is the session's, and it cannot answer a
+/// notification. Never the local token. Sets both `VAPOR_SESSION_TOKEN` and
+/// `VAPOR_SESSION_CREDENTIAL` so clients whose shell policy strips `*TOKEN*`
+/// names (such as Codex) still pass the credential to child commands.
 fn give_session_token(spec: &mut SpawnSpec, token: Option<String>) {
     if let Some(token) = token {
-        spec.env.retain(|(k, _)| k != "VAPOR_SESSION_TOKEN");
-        spec.env.push(("VAPOR_SESSION_TOKEN".into(), token));
+        spec.env
+            .retain(|(k, _)| !crate::client::SESSION_CREDENTIAL_ENVS.contains(&k.as_str()));
+        for name in crate::client::SESSION_CREDENTIAL_ENVS {
+            spec.env.push(((*name).into(), token.clone()));
+        }
     }
 }
 
@@ -2581,7 +2589,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     judge: Option<JudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     inbox: Option<InboxLink>,
-    on_spawn: Option<SpawnCallback>,
+    on_spawn: Option<ActiveSpawnCallback>,
     session_token: Option<SessionTokenSource>,
     approval_control: SessionApproval,
     checkpoint_reminder: Option<crate::checkpoint_reminder::Reminder>,
@@ -2832,16 +2840,28 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ///
     /// After a switch it runs once [`PoolEvent::HandoffCommitted`] has been handed to the
     /// event callback. A caller that forwards both to the daemon must keep that order.
-    pub fn with_spawn_callback<F>(mut self, f: F) -> Self
+    pub fn with_spawn_callback<F>(self, f: F) -> Self
     where
         F: Fn(u32, &SessionId, &AccountId, Option<&str>) + Send + Sync + 'static,
+    {
+        self.with_active_spawn_callback(move |pid, session, account, _, native| {
+            f(pid, session, account, native)
+        })
+    }
+
+    /// Like [`Self::with_spawn_callback`], including the provider of the
+    /// active client. A replacement can use a different provider.
+    pub fn with_active_spawn_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u32, &SessionId, &AccountId, ProviderKind, Option<&str>) + Send + Sync + 'static,
     {
         self.on_spawn = Some(Arc::new(f));
         self
     }
 
     /// Where each client this session starts gets the session's token from. A client
-    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN`.
+    /// started while the wrapper holds one sees it as `VAPOR_SESSION_TOKEN` and
+    /// `VAPOR_SESSION_CREDENTIAL`.
     pub fn with_session_token_source<F>(mut self, f: F) -> Self
     where
         F: Fn() -> Option<String> + Send + Sync + 'static,
@@ -2873,6 +2893,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// to capability queries reach the child untouched, and the child PTY tracks the real
     /// terminal size.
     pub fn run_interactive(mut self) -> Result<SessionOutcome, String> {
+        let mut host_out = host_tty::output()
+            .map_err(|err| format!("could not prepare terminal output ({err})"))?;
         let raw_guard = match RawModeGuard::enter() {
             Ok(guard) => guard,
             Err(err) => {
@@ -2902,7 +2924,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         });
 
-        let outcome = self.run_with_input(io::stdout(), Some(host_in));
+        let outcome = self.run_with_input(&mut host_out, Some(host_in));
         drop(raw_guard);
         outcome
     }
@@ -2985,19 +3007,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 std::process::id(),
                 &self.config.session_id,
                 &active.account.id,
+                active.account.provider,
                 active.native_id.as_deref(),
             );
         }
 
-        let started_at_secs = now_secs();
         let started_instant = Instant::now();
-        self.emit_event(PoolEvent::SessionStarted {
-            session_id: self.config.session_id.clone(),
-            account_id: active.account.id.clone(),
-            provider: active.provider,
-            cwd: self.config.cwd.clone(),
-            started_at_secs,
-        });
 
         // A lease expires unless renewed; a session can outlive its first lease by days.
         let heartbeat = LeaseHeartbeat::start(
@@ -3727,6 +3742,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     std::process::id(),
                     &self.config.session_id,
                     &active.account.id,
+                    active.account.provider,
                     active.native_id.as_deref(),
                 );
             }
@@ -4747,6 +4763,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             std::process::id(),
                             &self.config.session_id,
                             &active.account.id,
+                            active.account.provider,
                             active.native_id.as_deref(),
                         );
                     }
@@ -4970,10 +4987,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let (mut spec, review_route) = self.build_spawn_spec_with_hook(&account, initial)?;
-        give_session_token(
-            &mut spec,
-            self.session_token.as_ref().and_then(|token| token()),
-        );
         mark_session_lines(&mut spec, self.inbox.is_some());
         if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
@@ -5004,6 +5017,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .then(|| provider_config_dir(&account, ProviderKind::Claude))
             .flatten()
             .map(|profile| claude::conversation_ids(&profile, &self.config.cwd));
+        // spec[impl files.agents.scoped-access]
+        // The first report enrolls the wrapper. Finish launch checks first, then
+        // give the initial client the same session identity as a replacement.
+        // A child cannot inherit an environment change after spawn.
+        if initial {
+            self.emit_event(PoolEvent::SessionStarted {
+                session_id: self.config.session_id.clone(),
+                account_id: lease.account_id.clone(),
+                provider: lease.provider,
+                cwd: self.config.cwd.clone(),
+                started_at_secs: now_secs(),
+            });
+        }
+        give_session_token(
+            &mut spec,
+            self.session_token.as_ref().and_then(|token| token()),
+        );
         let mut pty = LivePty::spawn(
             &spec,
             account,
@@ -5012,7 +5042,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
             self.health.enabled(),
-        )?;
+        )
+        .inspect_err(|_| {
+            // A resumed conversation is already claimed under the wrapper
+            // PID. No child exited. Let host liveness mark the claim lost so
+            // a retry can recover the conversation after this wrapper exits.
+            if initial && self.config.resume.is_none() {
+                self.emit_event(PoolEvent::SessionEnded {
+                    session_id: self.config.session_id.clone(),
+                    account_id: lease.account_id.clone(),
+                    provider: lease.provider,
+                    cwd: self.config.cwd.clone(),
+                    exit_code: 1,
+                    transcript_path: None,
+                    duration_secs: 0,
+                });
+            }
+        })?;
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
         pty.copier = AccountCopier::new(
@@ -10805,16 +10851,31 @@ mod tests {
         let mut spec = SpawnSpec {
             program: "client".into(),
             argv: Vec::new(),
-            env: vec![("VAPOR_SESSION_TOKEN".into(), "outer".into())],
+            env: vec![
+                ("VAPOR_SESSION_TOKEN".into(), "outer".into()),
+                ("VAPOR_SESSION_CREDENTIAL".into(), "outer".into()),
+            ],
             cwd: "/".into(),
             initial_prompt_via_queue: false,
         };
         give_session_token(&mut spec, None);
-        assert_eq!(spec.env, [("VAPOR_SESSION_TOKEN".into(), "outer".into())]);
+        assert_eq!(
+            spec.env,
+            [
+                ("VAPOR_SESSION_TOKEN".into(), "outer".into()),
+                ("VAPOR_SESSION_CREDENTIAL".into(), "outer".into()),
+            ]
+        );
         give_session_token(&mut spec, Some("vapor-session-0.s".into()));
         assert_eq!(
             spec.env,
-            [("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into())]
+            [
+                ("VAPOR_SESSION_TOKEN".into(), "vapor-session-0.s".into()),
+                (
+                    "VAPOR_SESSION_CREDENTIAL".into(),
+                    "vapor-session-0.s".into()
+                ),
+            ]
         );
         // A wrapper that types the session's lines says so, and one that types
         // none blanks a marker the client would inherit from an outer session.
@@ -11324,6 +11385,91 @@ mod tests {
         assert_eq!(
             no_eligible_harness_error(ProviderKind::Claude, &[expired], now),
             "No eligible harness for `claude`. Run `vapor harness ls` to check availability."
+        );
+    }
+
+    #[test]
+    fn a_failed_first_client_closes_the_started_session_and_a_replacement_does_not() {
+        let store = LocalPoolStore::in_memory();
+        let folder = tempfile::tempdir().unwrap();
+        let account = codex_account("codex:fixture", "Fixture", folder.path(), false);
+        store.upsert_account(account.clone()).unwrap();
+        let config = RunnerConfig::new(ProviderKind::Codex, folder.path().to_string_lossy());
+        let lease = vapor_proto::Lease {
+            token: vapor_proto::LeaseToken(1),
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            account_id: account.id,
+            provider: ProviderKind::Codex,
+            tier: config.tier,
+            acquired_at_secs: 1,
+            expires_at_secs: 120,
+        };
+        let (send, events) = mpsc::channel();
+        let runner = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(|_, mut spec| {
+                spec.program = Path::new(&spec.cwd)
+                    .join("missing-client")
+                    .to_string_lossy()
+                    .into_owned();
+                spec
+            })
+            .with_event_callback(move |event| send.send(event).unwrap());
+        for initial in [true, false] {
+            assert!(runner.spawn_for_lease(&lease, initial).is_err());
+        }
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [PoolEvent::SessionStarted { session_id, .. },
+             PoolEvent::SessionEnded { session_id: ended, exit_code: 1, .. }]
+                 if session_id == ended && *ended == lease.session_id
+        ));
+    }
+
+    #[test]
+    fn a_resume_without_a_child_leaves_the_claim_for_liveness_recovery() {
+        let store = LocalPoolStore::in_memory();
+        let folder = tempfile::tempdir().unwrap();
+        let profile = folder.path().join("profile");
+        let cwd = folder.path().to_str().unwrap();
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let source = vapor_providers::claude::conversation_path(&profile, cwd, id);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "{\"type\":\"user\"}\n").unwrap();
+        let account = claude_account("claude:work", &profile, AccountReadiness::Ready);
+        store.upsert_account(account.clone()).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.resume = Some(ResumeConversation {
+            id: id.into(),
+            account: account.id.clone(),
+        });
+        let lease = vapor_proto::Lease {
+            token: vapor_proto::LeaseToken(1),
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            account_id: account.id,
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            acquired_at_secs: 1,
+            expires_at_secs: 120,
+        };
+        let (send, events) = mpsc::channel();
+        let runner = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(|_, mut spec| {
+                spec.program = Path::new(&spec.cwd)
+                    .join("missing-client")
+                    .to_string_lossy()
+                    .into_owned();
+                spec
+            })
+            .with_event_callback(move |event| send.send(event).unwrap());
+        assert!(runner.spawn_for_lease(&lease, true).is_err());
+        assert!(source.exists());
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            matches!(events.as_slice(), [PoolEvent::SessionStarted { .. }]),
+            "{events:?}"
         );
     }
 
@@ -12825,27 +12971,46 @@ esac
 
     #[test]
     fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
+        check_working_side_question(80, "Quick status check on #478?");
+        let limit = vapor_core::messaging::max_inbox_text_chars(
+            vapor_proto::MessageDeliveryMode::BtwSideChat,
+        );
+        let body = format!(
+            "{}?",
+            &"Which checks passed on this build ".repeat(16)[..limit - 1]
+        );
+        for cols in [40, 64, 120] {
+            check_working_side_question(cols, &body);
+        }
+    }
+
+    fn check_working_side_question(cols: usize, body: &str) {
         let start = Instant::now();
         let pace = Pace::default();
         let mut inbox = Inbox::new(pace);
-        let mut btw = InboxMessage::simple("msg/btw-agy", "Quick status check on #478?");
+        let mut btw = InboxMessage::simple("msg/btw-agy", body);
         btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
         inbox.offer(btw);
 
-        let rule = "────────────────────────────────────────────────────────────────";
-        let working_footer = "esc to cancel                     auto · Gemini 4 Neon · high";
-        let screen_for = |composer_lines: &[&str]| {
-            let mut rows = vec!["● Ran 2 commands", rule];
-            rows.extend_from_slice(composer_lines);
-            rows.push(rule);
+        let rule = "─".repeat(cols - 1);
+        let working_footer = "esc to cancel · auto · Gemini 4";
+        let screen_for = |text: &str| {
+            let wrapped = text
+                .as_bytes()
+                .chunks(cols - 4)
+                .map(|part| std::str::from_utf8(part).unwrap())
+                .collect::<Vec<_>>()
+                .join("\r\n  ");
+            let composer = format!("> {wrapped}");
+            let mut rows = vec!["● Ran 2 commands", &rule, &composer, &rule];
             rows.push(working_footer);
-            let mut screen = VtScreen::new(rows.len() + 2, 80, 16);
+            let mut screen = VtScreen::new(24, cols, 16);
             screen.feed(rows.join("\r\n").as_bytes());
             screen
         };
 
         // 1. Working with empty composer -> ActivelyWorking, types /btw.
-        let empty_screen = screen_for(&["> "]);
+        let empty_screen = screen_for("");
         assert!(vapor_vt::has_empty_working_composer(
             vapor_vt::ProviderKind::Antigravity,
             &empty_screen
@@ -12878,7 +13043,7 @@ esac
             InboxAction::Nothing
         );
         let (seen1, _, _) = make_seen(pace.idle_settle, true, inbox.holding());
-        let expected = "/btw Vapor: Quick status check on #478?";
+        let expected = format!("/btw Vapor: {body}");
         assert_eq!(
             inbox.tick(seen1, &TermModes::default(), &mut |_| false),
             InboxAction::Type(expected.as_bytes().to_vec())
@@ -12887,24 +13052,35 @@ esac
 
         // 2. Client draws the /btw draft while still working -> prompt_echo_while_working
         // confirms it and Inbox presses Enter (previously stuck in LEFT_IN_EDITOR).
-        let draft_screen = screen_for(&["> /btw Vapor: Quick status check on #478?"]);
+        let draft_screen = screen_for(&expected);
         assert!(!vapor_vt::has_empty_working_composer(
             vapor_vt::ProviderKind::Antigravity,
             &draft_screen
         ));
         let (seen2, _, _) = make_seen(pace.idle_settle + pace.enter_delay, false, inbox.holding());
-        let mut draft_shown = |text: &str| {
+        let draft_shown = |screen: &VtScreen, text: &str| {
             matches!(
                 vapor_vt::prompt_echo_while_working(
                     vapor_vt::ProviderKind::Antigravity,
-                    &draft_screen,
+                    screen,
                     text,
                 ),
                 Some(vapor_vt::PromptEcho::Complete)
             )
         };
+        // Withhold Enter until even the last character has been drawn.
+        let partial = screen_for(expected.strip_suffix('?').unwrap());
         assert_eq!(
-            inbox.tick(seen2, &TermModes::default(), &mut draft_shown),
+            inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
+                &partial, s
+            )),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
+                &draft_screen,
+                s
+            )),
             InboxAction::Type(b"\r".to_vec())
         );
 

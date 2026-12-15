@@ -357,9 +357,10 @@ fn report(args: &[String]) -> Result<Plan, String> {
 fn token(client: &VaporClient) -> Result<String, String> {
     let local = client.endpoint().is_some_and(|e| e.is_local());
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let session = crate::client::session_token_from_env_strict()?;
     write_token(
         local,
-        crate::client::session_token_from_env(),
+        session,
         std::env::var("VAPOR_AUTH_TOKEN").ok(),
         home.as_deref(),
     )

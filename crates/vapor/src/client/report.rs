@@ -82,12 +82,62 @@ pub(crate) fn read_token(path: &Path) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
+/// Primary environment variable holding the session credential.
+pub(crate) const SESSION_TOKEN_ENV: &str = "VAPOR_SESSION_TOKEN";
+
+/// Alias environment variable for clients whose shell policy filters `*TOKEN*`
+/// names (such as Codex with `shell_environment_policy.ignore_default_excludes = false`).
+pub(crate) const SESSION_CREDENTIAL_ENV: &str = "VAPOR_SESSION_CREDENTIAL";
+
+/// Both environment variables that carry a session credential.
+pub(crate) const SESSION_CREDENTIAL_ENVS: &[&str] = &[SESSION_TOKEN_ENV, SESSION_CREDENTIAL_ENV];
+
+fn session_token_from(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    SESSION_CREDENTIAL_ENVS.iter().find_map(|name| {
+        lookup(name)
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+    })
+}
+
 /// The session token the wrapper of an enclosing session gave this process, if any.
 pub(crate) fn session_token_from_env() -> Option<String> {
-    std::env::var("VAPOR_SESSION_TOKEN")
-        .ok()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
+    session_token_from(|name| std::env::var(name).ok())
+}
+
+fn has_session_credential_in(present: impl Fn(&str) -> bool) -> bool {
+    SESSION_CREDENTIAL_ENVS.iter().any(|name| present(name))
+}
+
+/// Whether any session credential environment variable is present (even if empty).
+pub(crate) fn has_session_credential_env() -> bool {
+    has_session_credential_in(|name| std::env::var_os(name).is_some())
+}
+
+fn session_token_strict(
+    lookup: impl Fn(&str) -> Option<String>,
+    present: impl Fn(&str) -> bool,
+) -> Result<Option<String>, String> {
+    if let Some(token) = session_token_from(lookup) {
+        return Ok(Some(token));
+    }
+    if has_session_credential_in(present) {
+        return Err(
+            "The session credential environment variable is set but empty; refusing to use the person's local token."
+                .into(),
+        );
+    }
+    Ok(None)
+}
+
+/// Resolves the session credential for a local write. Returns `Ok(None)` only when
+/// neither session credential variable is present; returns `Err` when either is
+/// present but blank so callers never fall back to the person's local token.
+pub(crate) fn session_token_from_env_strict() -> Result<Option<String>, String> {
+    session_token_strict(
+        |name| std::env::var(name).ok(),
+        |name| std::env::var_os(name).is_some(),
+    )
 }
 
 /// Whether the wrapper reports `event` on the report route.
@@ -203,7 +253,7 @@ pub(crate) enum Sent {
 
 impl Reports {
     /// Reports for this process: the local token under `HOME`, and no local token at
-    /// all when `VAPOR_SESSION_TOKEN` is set.
+    /// all when a session credential variable is set.
     pub(crate) fn from_env() -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let auth = std::env::var(super::AUTH_TOKEN_ENV)
@@ -212,7 +262,7 @@ impl Reports {
             .filter(|t| !t.is_empty());
         Self::new(
             home.as_deref().map(local_token_path),
-            session_token_from_env().is_some(),
+            has_session_credential_env(),
             auth,
             vec![Duration::from_millis(250), Duration::from_secs(1)],
         )
@@ -341,7 +391,8 @@ impl Reports {
     fn token(&self, state: &State, session: &str) -> Result<(String, Kind), String> {
         if self.in_session {
             return Err(
-                "VAPOR_SESSION_TOKEN is set, and a session token cannot report a session".into(),
+                "VAPOR_SESSION_TOKEN or VAPOR_SESSION_CREDENTIAL is set, and a session token cannot report a session"
+                    .into(),
             );
         }
         if let Some(auth) = &self.auth {
@@ -1187,5 +1238,63 @@ mod tests {
             tls: false,
         };
         assert_eq!(reports.send(&gone, &copied).await, Sent::Done);
+    }
+
+    #[test]
+    fn session_credential_survives_token_env_filtering() {
+        // Codex's shell_environment_policy default excludes match *KEY*, *SECRET*, and *TOKEN*.
+        let upper = SESSION_CREDENTIAL_ENV.to_ascii_uppercase();
+        for forbidden in ["KEY", "SECRET", "TOKEN"] {
+            assert!(
+                !upper.contains(forbidden),
+                "{SESSION_CREDENTIAL_ENV} must not match *{forbidden}*"
+            );
+        }
+
+        // Primary variable wins when present.
+        let both = |name: &str| match name {
+            SESSION_TOKEN_ENV => Some("tok-primary".into()),
+            SESSION_CREDENTIAL_ENV => Some("tok-alias".into()),
+            _ => None,
+        };
+        assert_eq!(session_token_from(both).as_deref(), Some("tok-primary"));
+
+        // When a client strips *TOKEN* variables, VAPOR_SESSION_CREDENTIAL still authenticates.
+        let stripped =
+            |name: &str| (name == SESSION_CREDENTIAL_ENV).then(|| "  tok-alias \n".into());
+        assert_eq!(session_token_from(stripped).as_deref(), Some("tok-alias"));
+
+        // Blank VAPOR_SESSION_TOKEN falls back to VAPOR_SESSION_CREDENTIAL.
+        let blank_primary = |name: &str| match name {
+            SESSION_TOKEN_ENV => Some("   ".into()),
+            SESSION_CREDENTIAL_ENV => Some("tok-alias".into()),
+            _ => None,
+        };
+        assert_eq!(
+            session_token_from(blank_primary).as_deref(),
+            Some("tok-alias")
+        );
+
+        assert_eq!(session_token_from(|_| None), None);
+
+        // Blank credential env vars still mark session context and refuse local-token fallback.
+        for env_name in SESSION_CREDENTIAL_ENVS {
+            for blank in ["", "   \n"] {
+                let present = |name: &str| name == *env_name;
+                let lookup = |name: &str| (name == *env_name).then(|| blank.to_owned());
+                assert!(has_session_credential_in(present));
+                let err = session_token_strict(lookup, present).unwrap_err();
+                assert!(err.contains("empty"), "{err}");
+            }
+        }
+        assert_eq!(
+            session_token_strict(blank_primary, |name| {
+                matches!(name, SESSION_TOKEN_ENV | SESSION_CREDENTIAL_ENV)
+            })
+            .unwrap()
+            .as_deref(),
+            Some("tok-alias")
+        );
+        assert_eq!(session_token_strict(|_| None, |_| false).unwrap(), None);
     }
 }

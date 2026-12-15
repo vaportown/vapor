@@ -29,8 +29,8 @@ def executable(path, body):
     path.chmod(0o755)
 
 
-def archive(target):
-    """A release archive whose programs print the target they were built for."""
+def archive(target, cli=None):
+    """A release archive whose programs print their target unless a test supplies the CLI."""
     directory = f"vapor-{VERSION}-{target}"
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as package:
@@ -42,19 +42,19 @@ def archive(target):
             else:
                 info.size = len(body)
             package.addfile(info, io.BytesIO(body) if body else None)
-        add("vapor", f"#!/bin/sh\necho 'vapor {target}'\n".encode())
+        add("vapor", cli or f"#!/bin/sh\necho 'vapor {target}'\n".encode())
         add("vapord", b"", link="vapor")
         add("vapor-plugin-host", f"#!/bin/sh\necho 'host {target}'\n".encode())
         add("vapor-trail-0.3.1", b"Trail fixture")
     return data.getvalue()
 
 
-def release(folder, targets, corrupt=None, sums_text=None):
+def release(folder, targets, corrupt=None, sums_text=None, cli=None):
     folder.mkdir()
     sums = []
     for target in targets:
         name = f"vapor-{VERSION}-{target}.tar.gz"
-        body = archive(target)
+        body = archive(target, cli)
         (folder / name).write_bytes(body + b"tampered" if target == corrupt else body)
         sums.append(f"{hashlib.sha256(body).hexdigest()}  {name}\n")
     text = "".join(sums)
@@ -69,9 +69,12 @@ LDCONFIG = "\tlibsqlite3.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libsqlite3
 NO_SQLITE = "\tlibc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6\n"
 
 
-def run(root, release_folder, getconf="", ldd="", fail="", target="", ldconfig=LDCONFIG):
+def run(root, release_folder, getconf="", ldd="", fail="", target="", ldconfig=LDCONFIG,
+        args=(), terminal=False):
     tools = root / "tools"
     tools.mkdir(exist_ok=True)
+    # A second copy on PATH must never run in place of the installed CLI.
+    executable(tools / "vapor", '#!/bin/sh\nexit 83\n')
     executable(tools / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n')
     # An empty answer is a command that fails, as on a system without it.
     executable(tools / "getconf", f"#!/bin/sh\nprintf '%s' '{getconf}'\n[ -n '{getconf}' ]\n")
@@ -103,7 +106,17 @@ exec cp "$TEST_RELEASE/$name" "$out"
            "TEST_FAIL": fail, "TEST_CURL_LOG": str(log)}
     if target:
         env["VAPOR_TARGET"] = target
-    done = subprocess.run(["sh", str(installer)], env=env, capture_output=True, text=True, timeout=60)
+    if terminal:
+        master, slave = os.openpty()
+        try:
+            done = subprocess.run(["sh", "-c", installer.read_text(), "sh", *args], env=env,
+                                  stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True, timeout=60)
+        finally:
+            os.close(slave)
+            os.close(master)
+    else:
+        done = subprocess.run(["sh", str(installer), *args], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
     return done, log.read_text().split()
 
 
@@ -177,6 +190,36 @@ FAILURES = [
 
 with tempfile.TemporaryDirectory(prefix="vapor-release-choice-") as temp:
     base = Path(temp).resolve()
+    # spec[verify onboarding.commands.never-delayed]
+    root = base / "new host"
+    root.mkdir()
+    release(root / "release", [STATIC], cli=b"""#!/bin/sh
+set -eu
+test -t 0 && test -t 1 || exit 20
+test "$#" = 0
+test "$0" = "$VAPOR_INSTALL_DIR/vapor"
+test "$(command -v vapor)" = "$0"
+test -f "$HOME/.config/vapor/install.json"
+for stage in "$VAPOR_INSTALL_DIR"/.vapor-install.*; do test ! -e "$stage"; done
+echo opened >> "$HOME/launches"
+exit 42
+""")
+    for args, terminal in ((["--open"], False), (["--opne"], True), (["--open", "extra"], True)):
+        done, fetched = run(root, root / "release", args=args, terminal=terminal)
+        assert done.returncode != 0 and not fetched and not (root / "bin").exists(), (args, done)
+    # spec[ref onboarding.first-run.cli]
+    launches = root / "launches"
+    for attempt in (1, 2):
+        done, _ = run(root, root / "release", args=["--open"], terminal=True)
+        assert done.returncode == 42 and launches.read_text().splitlines() == ["opened"] * attempt, done
+    done, _ = run(root, root / "release", terminal=True)
+    assert done.returncode == 0 and launches.read_text().splitlines() == ["opened"] * 2, done
+    release(root / "damaged", [STATIC], corrupt=STATIC)
+    done, _ = run(root, root / "damaged", args=["--open"], terminal=True)
+    assert "checksum mismatch" in done.stderr and done.returncode == 1, done
+    assert launches.read_text().splitlines() == ["opened"] * 2
+    print("PASS: --open launches the installed CLI only after a successful install in a terminal")
+
     for index, (name, targets, getconf, ldd, fail, corrupt, error, *extra) in enumerate(FAILURES):
         sums_text = extra[0] if extra else None
         ldconfig = extra[1] if len(extra) > 1 else LDCONFIG

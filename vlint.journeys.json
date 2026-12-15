@@ -1,6 +1,21 @@
 {
   "version": 1,
   "journeys": {
+    "first-run": {
+      "title": "Start Vapor and import local sign-ins",
+      "start": "A new host has no service. The terminal receives synthetic service and provider results.",
+      "steps": [
+        {"action":"Open Vapor on a new host.","expect":"Installation requires a keypress. Skip and Quit are available.","image":"first-run-service.svg"},
+        {"action":"Press i, then resize to 30 columns before the service answers.","expect":"The terminal shows progress and accepts no second installation.","image":"first-run-wait.svg"},
+        {"action":"Let the local service answer.","expect":"Add harnesses offers to import sign-ins from the three supported providers.","image":"first-run-add.svg"},
+        {"action":"Import with no signed-in client.","expect":"The terminal explains where to sign in and offers another import.","image":"first-run-empty.svg"},
+        {"action":"Try again after signing in to two Codex profiles.","expect":"Set up routing lists both harnesses together and shows the launch command.","image":"first-run-routing.svg"},
+        {"action":"Press d to see routing details.","expect":"The default order appears for each kind of work. Escape returns to the launch command.","image":"first-run-details.svg"},
+        {"action":"Return to Add harnesses and lose the service during import.","expect":"Retry checks the service before offering another import.","image":"first-run-retry.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/onboarding.rs","crates/vapor-tui/src/lib.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/onboarding.rs","crates/vapor/src/command.rs","crates/vapor/src/daemon.rs","crates/vapor/src/systemd.rs","crates/vapor/src/client.rs"]
+    },
     "native-apps": {
       "title": "Share an app design with a friend",
       "start": "Two local terminals use separate temporary app libraries.",

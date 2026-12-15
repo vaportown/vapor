@@ -76,6 +76,7 @@ enum Command {
     Version,
     Tui {
         override_graphics: Option<bool>,
+        first_run: bool,
     },
     NativeResumeWrapper {
         task_id: String,
@@ -201,6 +202,7 @@ where
     let Some(first) = iter.next() else {
         return Ok(Command::Tui {
             override_graphics: None,
+            first_run: true,
         });
     };
 
@@ -395,7 +397,10 @@ where
             }
         }
     }
-    Ok(Command::Tui { override_graphics })
+    Ok(Command::Tui {
+        override_graphics,
+        first_run: false,
+    })
 }
 
 fn parse_doctor_args<I>(iter: I) -> Result<Command, String>
@@ -1315,6 +1320,8 @@ USAGE:
       pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
       its transcript last recorded. Exit any client that runs it first.
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
+      For Codex, exit the client first. Run codex resume <conversation-id> in the original
+      Codex profile with the ID from Codex.
   vapor harness ls
   vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
   vapor harness import
@@ -1553,15 +1560,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{}", crate::completions::help_text());
             Ok(0)
         }
-        Command::Tui { override_graphics } => {
+        Command::Tui {
+            override_graphics,
+            first_run,
+        } => {
+            use std::io::IsTerminal;
             let _release = crate::update_cli::hold_release();
             let client = VaporClient::from_env()?;
-            let mut feed = client.surface_feed().await;
-            let initial_snapshot = if feed.is_some() {
-                Default::default()
-            } else {
-                client.snapshot().await?
-            };
             let daemon_label =
                 env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
             let rex_env = RexEnv::detect();
@@ -1583,7 +1588,19 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 && env::var_os("VAPOR_HOST_ID").is_none()
                 && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
                 && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none();
+            // spec[impl onboarding.commands.never-delayed]
+            let first_run = first_run
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && crate::onboarding::eligible(&client, personal, &daemon_label);
+            let mut feed = client.surface_feed().await;
+            let initial_snapshot = if feed.is_some() || first_run {
+                Default::default()
+            } else {
+                client.snapshot().await?
+            };
             let config = TuiConfig {
+                first_run: first_run.then_some(crate::onboarding::request),
                 space_transport: Some(crate::client::spaces::exchange),
                 local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),
                 initial_snapshot,
@@ -1602,6 +1619,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     FeedStatus::Unavailable
                 });
                 let feed = std::cell::RefCell::new(feed.take());
+                let mut refresh_after_setup = first_run;
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
@@ -1755,7 +1773,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 Err(err) => state.status_message = Some(err),
                             }
                         }
-                        None if status.get() == FeedStatus::Active => {}
+                        None if status.get() == FeedStatus::Active => {
+                            // The helper may have read the pool before setup added harnesses.
+                            if std::mem::take(&mut refresh_after_setup)
+                                && let Some(session) = &mut *feed.borrow_mut()
+                            {
+                                session.after_mutation();
+                            }
+                        }
                         None => {
                             match handle.block_on(client.list_tasks()) {
                                 Ok(tasks) => state.update_tasks(tasks),
@@ -2345,16 +2370,26 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::SessionResume { ids, all } => {
+            const SESSION_ID: &str = "This command resumes Claude conversations. Only lost sessions accept a Vapor session ID.";
+            const CODEX: &str = "For Codex, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex.";
             let client = VaporClient::from_env()?;
-            let lost: Vec<vapor_proto::TaskRecord> = client
-                .list_tasks()
-                .await?
-                .into_iter()
-                .filter(|t| t.resumable_conversation().is_some())
-                .collect();
+            // The local host checks each named session on the resume request.
+            // Keep the surface read for discovery and for remote endpoints.
+            let local = client.endpoint().is_some_and(|ep| ep.is_local());
+            let lost: Vec<_> = if local && !ids.is_empty() {
+                Vec::new()
+            } else {
+                client
+                    .list_tasks()
+                    .await
+                    .map_err(|err| format!("{err}\n{SESSION_ID}\n{CODEX}"))?
+                    .into_iter()
+                    .filter(|t| t.resumable_conversation().is_some())
+                    .collect()
+            };
             if ids.is_empty() && !all {
                 if lost.is_empty() {
-                    println!("No lost sessions to resume.");
+                    println!("No lost Claude sessions to resume.\n{CODEX}");
                     return Ok(0);
                 }
                 println!("{}", session_table_header());
@@ -2370,7 +2405,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     );
                 }
                 println!(
-                    "\nResume one with `vapor sessions resume <session-id>`, or all with `--all`."
+                    "\nResume one lost Claude session with `vapor sessions resume <session-id>`, or all with `--all`.\n{CODEX}"
                 );
                 return Ok(0);
             }
@@ -2389,6 +2424,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         eprintln!("vapor: {err}");
                     }
                 }
+            }
+            if failed > 0 && !all {
+                eprintln!("{SESSION_ID}\n{CODEX}");
             }
             Ok(i32::from(failed > 0))
         }
@@ -2587,14 +2625,13 @@ async fn run_provider(
             }
             config.mission_class = Some(class);
         }
-        native_resume = task.resumes_native_conversation();
-        if launch == SessionLaunch::NativeResume && !native_resume {
+        if launch == SessionLaunch::NativeResume && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
-        if native_resume && provider != ProviderKind::Claude {
-            return Err("A native Claude resume requires the Claude provider.".into());
-        }
         match resume_from(&task)? {
+            Some(_) if provider != ProviderKind::Claude => {
+                return Err("A native Claude resume requires the Claude provider.".into());
+            }
             Some(resume) => {
                 // Resuming keeps the conversation on Claude, whichever account leases.
                 config.allow_cross_provider = false;
@@ -2618,9 +2655,11 @@ async fn run_provider(
     let host_id = env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
-    if native_resume && let (Some(id), Some(resume)) = (task_id, &config.resume) {
-        // Claim the task before opening the provider. If a previously timed-out
-        // Rex launch starts after its task was retired, its wrapper exits here.
+    // Older hosts used the ordinary wrapper for session-ID resumes. Claim
+    // every validated resume with its original account and conversation.
+    // An ordinary first registration would erase that ID before Claude starts.
+    if let (Some(id), Some(resume)) = (task_id, &config.resume) {
+        // A timed-out Rex launch cannot claim a retired task.
         client
             .attach_task(
                 id,
@@ -2634,6 +2673,7 @@ async fn run_provider(
                 },
             )
             .await?;
+        native_resume = true;
     }
     config.extra_args = extra_args;
     // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
@@ -2866,34 +2906,81 @@ async fn run_provider(
             })
         });
 
+    let local_host = client.endpoint().is_some_and(|ep| ep.is_local());
     let outcome = tokio::task::spawn_blocking(move || {
+        let register_id = attach_task_id.clone();
+        let register = move |pid,
+                             session_id: &vapor_proto::SessionId,
+                             account_id: &AccountId,
+                             provider: ProviderKind,
+                             native: Option<&str>| {
+            let message = if let Some(tid) = &register_id {
+                ToDaemon::Attach(
+                    tid.clone(),
+                    AttachTaskRequest {
+                        pid,
+                        host_id: host_id.clone(),
+                        session_id: session_id.clone(),
+                        account_id: account_id.clone(),
+                        rex_block: rex_env.block.clone(),
+                        native_session_id: native.map(str::to_owned),
+                    },
+                )
+            } else {
+                ToDaemon::Adopt(AdoptSessionRequest {
+                    native_session_id: native.map(str::to_owned),
+                    pid,
+                    host_id: host_id.clone(),
+                    session_id: session_id.clone(),
+                    account_id: account_id.clone(),
+                    provider,
+                    cwd: cwd.clone(),
+                    rex_session: rex_env.session.clone(),
+                    rex_block: rex_env.block.clone(),
+                })
+            };
+            let _ = register_tx.send(message);
+        };
+        let first = register.clone();
         let mut runner = PtySessionRunner::new(config, client)
             .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
             .with_checkpoint_reminder(reminder)
             .with_event_callback(move |event| {
-                let mut limit_receipt = None;
-                let settled = if matches!(
-                    event,
+                // Before the first child starts, allow the host time to enroll
+                // this wrapper, including a report retry. During rotation only
+                // wait briefly for the host to check the live lease.
+                if let vapor_proto::PoolEvent::SessionStarted {
+                    session_id,
+                    account_id,
+                    provider,
+                    ..
+                } = &event
+                    && !native_resume
+                {
+                    // File the start under the same record as later events.
+                    // A native resume already claimed its record before leasing.
+                    first(std::process::id(), session_id, account_id, *provider, None);
+                }
+                let wait = match event {
+                    vapor_proto::PoolEvent::SessionStarted { .. } if local_host => {
+                        std::time::Duration::from_secs(3)
+                    }
                     vapor_proto::PoolEvent::LimitHit {
                         resolved_by_reset: false,
                         ..
+                    } => std::time::Duration::from_millis(100),
+                    _ => {
+                        let _ = event_tx.send(ToDaemon::Event(Box::new(event), None));
+                        return;
                     }
-                ) {
-                    // Let the daemon check the live lease before rotation releases it.
-                    // A delayed report must never hold up a switch indefinitely.
-                    let (sent, received) = std::sync::mpsc::sync_channel(1);
-                    limit_receipt = Some(received);
-                    Some(sent)
-                } else {
-                    None
                 };
+                let (sent, received) = std::sync::mpsc::sync_channel(1);
                 if event_tx
-                    .send(ToDaemon::Event(Box::new(event), settled))
+                    .send(ToDaemon::Event(Box::new(event), Some(sent)))
                     .is_ok()
-                    && let Some(received) = limit_receipt
                 {
-                    let _ = received.recv_timeout(std::time::Duration::from_millis(100));
+                    let _ = received.recv_timeout(wait);
                 }
             })
             .with_claim_reset_callback(move |account| {
@@ -2918,37 +3005,16 @@ async fn run_provider(
                 )
                 .with_inbox_recipient(inbox_recipient);
         }
-        if let Some(tid) = attach_task_id {
-            runner = runner.with_spawn_callback(move |pid, session_id, account_id, native| {
-                spawned.store(true, Ordering::Relaxed);
-                let req = AttachTaskRequest {
-                    pid,
-                    host_id: host_id.clone(),
-                    session_id: session_id.clone(),
-                    account_id: account_id.clone(),
-                    rex_block: env::var("REX_BLOCK").ok(),
-                    native_session_id: native.map(str::to_owned),
-                };
-                let _ = register_tx.send(ToDaemon::Attach(tid.clone(), req));
-            });
-        } else {
-            // Started by hand: register the session so the menu bar can show when
-            // it needs the person.
-            runner = runner.with_spawn_callback(move |pid, session_id, account_id, native| {
-                let req = AdoptSessionRequest {
-                    native_session_id: native.map(str::to_owned),
-                    pid,
-                    host_id: host_id.clone(),
-                    session_id: session_id.clone(),
-                    account_id: account_id.clone(),
-                    provider,
-                    cwd: cwd.clone(),
-                    rex_session: rex_env.session.clone(),
-                    rex_block: rex_env.block.clone(),
-                };
-                let _ = register_tx.send(ToDaemon::Adopt(req));
-            });
-        }
+        runner = runner.with_active_spawn_callback(
+            move |pid, session_id, account_id, provider, native| {
+                // The first registration names the wrapper. A successful Claude
+                // launch also supplies a conversation ID. Always register again
+                // after a handoff, which clears the host's PID.
+                if spawned.swap(true, Ordering::Relaxed) || native.is_some() {
+                    register(pid, session_id, account_id, provider, native);
+                }
+            },
+        );
         runner.run_interactive()
     })
     .await
@@ -3184,9 +3250,14 @@ fn format_readiness(readiness: &AccountReadiness) -> &'static str {
     }
 }
 
-/// "sign-in expires in 2d" for a Claude harness whose sign-in expires within 7 days.
+/// A harness can have running sessions even after it stops accepting new ones.
 fn sign_in_note(account: &AccountRecord, now: u64) -> Option<String> {
     use vapor_providers::claude_login::{SHOW_WITHIN_SECS, remaining};
+    if account.active_sessions > 0 && account.readiness == AccountReadiness::SignedOut {
+        return Some(
+            "Leave active sessions running during cleanup. Check `vapor sessions`.".into(),
+        );
+    }
     let at = account.facets.get("vapor-claude-login")?["expires_at_secs"].as_u64()?;
     if at > now.saturating_add(SHOW_WITHIN_SECS) {
         return None;
@@ -3743,29 +3814,50 @@ mod tests {
     }
 
     #[test]
+    // spec[verify onboarding.first-run.cli]
+    // spec[verify onboarding.commands.never-delayed]
+    fn only_bare_vapor_requests_first_run_setup() {
+        let bare = parse_args(vec_s(&[])).unwrap();
+        for command in [
+            &["tui"][..],
+            &["tui", "--graphics"],
+            &["claude"],
+            &["codex"],
+            &["agy"],
+            &["--version"],
+        ] {
+            assert_ne!(bare, parse_args(vec_s(command)).unwrap(), "{command:?}");
+        }
+    }
+
+    #[test]
     fn parses_tui_commands() {
         assert_eq!(
             parse_args(vec_s(&[])).unwrap(),
             Command::Tui {
                 override_graphics: None,
+                first_run: true,
             }
         );
         assert_eq!(
             parse_args(vec_s(&["tui"])).unwrap(),
             Command::Tui {
                 override_graphics: None,
+                first_run: false,
             }
         );
         assert_eq!(
             parse_args(vec_s(&["tui", "--no-graphics"])).unwrap(),
             Command::Tui {
                 override_graphics: Some(false),
+                first_run: false,
             }
         );
         assert_eq!(
             parse_args(vec_s(&["tui", "--graphics"])).unwrap(),
             Command::Tui {
                 override_graphics: Some(true),
+                first_run: false,
             }
         );
         assert_eq!(
@@ -4811,6 +4903,31 @@ mod tests {
         ] {
             assert!(help.contains(current), "help lacks `{current}`");
         }
+    }
+
+    #[test]
+    fn sign_in_cleanup_distinguishes_a_live_session_from_an_unused_login() {
+        let mut row = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("codex:work".into()),
+            label: "Work".into(),
+            provider: ProviderKind::Codex,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::SignedOut,
+            usage: None,
+            active_sessions: 1,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let note = sign_in_note(&row, 1_000).expect("a signed-out harness can have live sessions");
+        assert!(note.contains("vapor sessions"));
+        row.active_sessions = 0;
+        assert_eq!(sign_in_note(&row, 1_000), None);
+        row.active_sessions = 1;
+        row.readiness = AccountReadiness::Ready;
+        assert_eq!(sign_in_note(&row, 1_000), None);
     }
 
     #[test]

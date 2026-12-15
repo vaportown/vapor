@@ -371,6 +371,34 @@ fn upgrade_installed_launch_agent(plist_path: &Path) -> Result<bool, String> {
 
 /// Installs and bootstraps the `town.vapor.vapord` LaunchAgent on macOS.
 pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
+    install(opts, false)
+}
+
+/// A second terminal may have installed the service since the first one offered setup.
+/// Publish a complete file only if the destination is free, and never restart a service.
+pub(crate) fn install_for_setup() -> Result<(), String> {
+    install(&InstallOptions::default(), true)
+}
+
+pub(crate) fn write_new_service(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let folder = path.parent().ok_or("Missing service directory.")?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| e.to_string())?;
+    file.persist_noclobber(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn installed_vapord(home: &Path, force: bool) -> Result<PathBuf, String> {
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|exe| stable_exe_path(&exe));
+    resolve_vapord_binary(current_exe.as_deref(), home, force)
+}
+
+fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
     if opts.listen.parse::<SocketAddr>().is_err() {
         return Err(format!(
             "invalid `--listen` address `{}` (expected host:port, e.g. {DEFAULT_LISTEN_ADDR})",
@@ -379,10 +407,7 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
     }
 
     let home = resolve_home_dir()?;
-    let current_exe = std::env::current_exe()
-        .ok()
-        .map(|exe| stable_exe_path(&exe));
-    let vapord_bin = resolve_vapord_binary(current_exe.as_deref(), &home, opts.force)?;
+    let vapord_bin = installed_vapord(&home, opts.force)?;
     let state_path = match &opts.state {
         Some(raw) => expand_tilde(raw, &home),
         None => default_state_path(&home),
@@ -417,6 +442,9 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+        }
+        if first_run {
+            return crate::systemd::install_for_setup(&unit_path, &unit);
         }
         crate::systemd::install(&unit_path, &unit)?;
         println!("Installed systemd user service `{}`", crate::systemd::UNIT);
@@ -466,6 +494,11 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
             })?;
         }
 
+        if first_run {
+            let domain = launchctl_domain()?;
+            write_new_service(&plist_path, &plist_xml)?;
+            return bootstrap_launch_agent(&domain, &plist_path.to_string_lossy());
+        }
         fs::write(&plist_path, plist_xml)
             .map_err(|e| format!("failed to write plist `{}`: {e}", plist_path.display()))?;
 
@@ -492,12 +525,24 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
 
 /// Starts the local service. A start leaves an already running daemon in place.
 pub fn start_daemon() -> Result<(), String> {
+    start(true)
+}
+
+pub(crate) fn start_for_setup() -> Result<(), String> {
+    start(false)
+}
+
+fn start(announce: bool) -> Result<(), String> {
     if crate::systemd::applies() {
-        return crate::systemd::start();
+        return if announce {
+            crate::systemd::start()
+        } else {
+            crate::systemd::start_for_setup()
+        };
     }
     #[cfg(target_os = "macos")]
     {
-        start_launch_agent(restart::ServiceAction::Start)
+        start_launch_agent(restart::ServiceAction::Start, announce)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -525,7 +570,7 @@ pub async fn restart_daemon(force: bool) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        start_launch_agent(action)
+        start_launch_agent(action, true)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -534,7 +579,7 @@ pub async fn restart_daemon(force: bool) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn start_launch_agent(action: restart::ServiceAction) -> Result<(), String> {
+fn start_launch_agent(action: restart::ServiceAction, announce: bool) -> Result<(), String> {
     let plist_path = default_plist_path(&resolve_home_dir()?);
     let domain = launchctl_domain()?;
     let service = format!("{domain}/{LAUNCH_AGENT_LABEL}");
@@ -551,11 +596,14 @@ fn start_launch_agent(action: restart::ServiceAction) -> Result<(), String> {
     }
     let restart = action != restart::ServiceAction::Start;
     if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {
-        println!("Already running `{LAUNCH_AGENT_LABEL}`.");
+        if announce {
+            println!("Already running `{LAUNCH_AGENT_LABEL}`.");
+        }
         return Ok(());
     }
     // Upgrading a loaded plist requires bootout. Only a deliberate restart may do that.
-    let reconfigure = (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;
+    let reconfigure =
+        announce && (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;
     if loaded && !reconfigure {
         let mut args = vec!["kickstart"];
         if restart {
@@ -585,7 +633,9 @@ fn start_launch_agent(action: restart::ServiceAction) -> Result<(), String> {
             println!("Updated the installed LaunchAgent.");
         }
     }
-    println!("Started `{LAUNCH_AGENT_LABEL}`.");
+    if announce {
+        println!("Started `{LAUNCH_AGENT_LABEL}`.");
+    }
     Ok(())
 }
 

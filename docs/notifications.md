@@ -104,7 +104,7 @@ The paths below share the `/v2` prefix and the [web request checks](events.md#re
 Any caller who can read this API can see records across sessions. Write scope depends on the credential the caller supplies.
 
 - With `VAPOR_SESSION_TOKEN`, `vapor ask` and `vapor report` use the session's identity. The host supplies the session ID even if the body names another one.
-- The wrapper receives the [session token](events.md#tokens) after the first client starts. A later client can receive it after a switch. The initial client, a resumed or trigger-started session, or a client under an older wrapper can lack one.
+- The wrapper requests the [session token](events.md#tokens) before starting the first client. If the host cannot confirm the session in time, the client can start without a token.
 - Without a session token, these commands use the local token and name the session. Opening a declared request this way attributes it to that session. Acknowledgements, snoozes, and resolutions made with the local token are the person's. An answer must also pass the local-person checks. Programs running as the same OS user can read the local credential.
 
 ## Delivery

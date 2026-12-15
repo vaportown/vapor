@@ -3415,8 +3415,8 @@ impl DaemonState {
             }
             // Only a wrapper which registers first can be fenced out after
             // Rex reports a missing pane. An older attempt may yet attach.
-            if resumed.resumes_native_conversation() && resumed.session_id.is_none() {
-                if resumed.state == TaskState::Launching {
+            if resumed.resumes_native_conversation() {
+                if resumed.session_id.is_none() && resumed.state == TaskState::Launching {
                     if let Some(found) = self.reconcile_native_resume(&resumed).await? {
                         return self.settle_resumed(&lost, found).await;
                     }
@@ -3428,6 +3428,10 @@ impl DaemonState {
                     }
                     break;
                 }
+                // A claimed wrapper can disappear before its first child
+                // starts. Follow it only after liveness confirms the loss or
+                // the same record has already been resumed. A live claim and
+                // a reported client exit both remain terminal for this lookup.
                 if resumed.resumable_conversation().is_some()
                     || replacements.contains_key(&resumed.id)
                 {
@@ -5166,10 +5170,7 @@ impl DaemonState {
                 account_id: account.id.clone(),
                 provider: account.provider,
                 status: ClaimResetStatus::Unavailable,
-                reason: Some(
-                    "Remove this retired harness with `vapor harness rm` and enroll a local Codex profile."
-                        .into(),
-                ),
+                reason: Some(vapor_providers::onboarding::RETIRED_CODEX_NOTICE.into()),
                 reason_code: None,
                 claim_url: None,
                 source: "pool".into(),
@@ -7246,7 +7247,7 @@ mod tests {
             claim
                 .reason
                 .as_deref()
-                .is_some_and(|r| r.contains("retired"))
+                .is_some_and(|r| r.contains("retired") && r.contains("after its sessions finish"))
         );
     }
 }
