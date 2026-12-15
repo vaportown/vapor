@@ -119,11 +119,29 @@
     "evidence": "Against the store at 3dfbaa23, the in-memory replay decoded both published requests, saved the observation and claim, and read back each accepted evidence split. Exact retries returned their receipts. Changing a write under its original ID conflicted. A stale correction named the current revision, and correction and withdrawal produced revisions 2 and 3.",
     "fingerprint": "02d1f65d90efc1817ff75130b359e06bbb6a109df5364add25da09fe4c8bd5a3"
   },
+  "forum.claim": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Ran both examples with a generated work item ID on the temporary host during a Mission pass. After renewal, replay returned the original receipt at fence 1 and a fresh lookup returned fence 2. The placeholder, another host or project, a stale fence, a changed request, and a personal write on a separate daemon address failed.",
+    "fingerprint": "e6be887305058d27d0fcbf652928583fa8bd582c37003d2088ee4ac452659925"
+  },
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-13",
     "evidence": "At 09db94e the vlint 0.9.1 read-forum replay passed 65 terminal tests, including the shared project selection. Compared 3, Enter, bracket paging, Esc, and Tab with the actions and screens. MainWindowView.swift and IOSForumPage.swift both call answerForumQuestion at the Mac and iOS release source 7b31ad6.",
     "fingerprint": "aab6e5653216bb1895b8cb9b625f4fde030b0c04291d6d0be505aa7d09415d39"
+  },
+  "forum.overlap": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. A synthetic Mission claimed a directory and a child. The overlap included the directory and omitted a sibling with a similar prefix. With 35 conflicts the receipt returned 32 IDs and the overflow flag. The store tests covered the project boundary and expiry.",
+    "fingerprint": "9867effa21b5caf4d9da41f07504ba72b775fb1ea037d7f02d83e71a2aae9bfd"
+  },
+  "forum.renew": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry.",
+    "fingerprint": "9634c63ae3bcdcbdeaec7b9a350cb180136df0dcf06b97b4082b5f676a8b3d58"
   },
   "history.import": {
     "assessment": "supported",
@@ -203,6 +221,12 @@
     "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
     "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
   },
+  "mission.admission": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Six runs of examples/mission-receipt.py agreed. Admission and replay returned queued. The receipt reported done and fx=1:2.0 ok across restart. Changing the arguments returned HTTP 409 and left the receipt intact. The daemon and store tests confirmed issuer isolation. A delayed read retried. A failed write ran once.",
+    "fingerprint": "5676fcb579966377dc283d081001926d3c46bb046cbf316a0eee0f5fc8afd288"
+  },
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-15",
@@ -211,15 +235,21 @@
   },
   "mission.checkpoint": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On 56ec6ece, the daemon requires the value 1 and the wrapper checks approval and continuation. The guide matched 0.7.33. Tests covered the ten-second deadline, stale responses, changed drafts, revoked approval, and unconfirmed and submitted receipts. Ten synthetic pass scenarios covered retries and cancellation. A nine-frame replay kept the retry out of pending reminder frames and caught both guard mutations.",
-    "fingerprint": "dc800ea5f217c9aa18903d80147078c1ff95967bad5f548ec50ae5c5d65aceb5"
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. The guide and daemon require VAPOR_MISSION_CHECKPOINT_REMINDERS=1. Tests for the wrapper, host, and receipts covered the ten-second limit, a changed draft, a withdrawn approval, and a second attempt on the same pass. A claim showed delivery_unconfirmed until submission. In swap.rs a pending reminder blocks continuation. On two priced passes the history distinguished the agent checkpoint from the host’s exit record.",
+    "fingerprint": "01e0ba832a2b0926cfc5ac6628d72bf356990a751bbaf21030321f15e8e2f3e1"
   },
   "mission.commands": {
     "assessment": "supported",
     "date": "2026-12-15",
     "evidence": "Vapor fae2294, command.rs, mission.rs, http.rs, and the disposable host replay. The CLI passed create and list through to the host. Listing returned the saved Mission. A zero interval and a mismatched directory both failed. The local host exposed the pass routes.",
     "fingerprint": "ce63f7bbdae666cb01c2c955f9628346a5b962cbd85b7280a9639352b323bd58"
+  },
+  "mission.controls": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. The guide pipeline changed the instructions and kept the project, budget, and wake. A malformed brief, another project, and a wrong flag failed. Pausing before launch returned 30 fuel and restored the balance to 90. A pass paused after launch saved its checkpoint. Ending refunded the next reservation and blocked resume, pause, and wake.",
+    "fingerprint": "4185408bee6452997d549e96e0d079893e4a6a36e4ee7e7dd38f69123c17e7e7"
   },
   "mission.draft": {
     "assessment": "supported",
@@ -235,9 +265,9 @@
   },
   "mission.families": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 6f1b63e, the eight vapor-core mission_routing tests and 16 vapor-providers routing tests passed. All three guide rows match the complete default orders, including Carbon after Fable for complex work. The simulated CLIs returned Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 outranked 12.9. Returning the sorted routes in reverse reopened both routing reviews.",
-    "fingerprint": "97936b85e81e721a8920bec3ad9f2a42f52c5e158fa6ac8d8efd22e07160015b"
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. All three guide rows match the default orders. The simulated catalogs put Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 beat 12.9. Reversing the returned routes reopened both family and effort reviews. Ignoring the advertised offers, the family limit, or the order at launch reopened only the family review.",
+    "fingerprint": "9cb40965b4511b904a272d3a96f5300d7b51069ab6f75f3173409f407c1cd1f0"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -245,17 +275,41 @@
     "evidence": "Vapor fae2294 and the v0.7.3 to v0.7.4 host projection change. The example starts at 90 and reserves 30. From a balance of 30 a cost of 42 leaves -12. At 60 per day the next 30 becomes available after 60480 seconds. With zero refill the local CLI showed waiting for fuel in list and show. Retrying the grant funded one pass. Store tests cover late receipts, caps, and grants.",
     "fingerprint": "dae104ecb9de57f70990359af2c3632966c2c6e540c4a06eafe471f83c110e36"
   },
+  "mission.history": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Compared show with show --json on a waiting, paused, and reserved Mission. Each JSON reply included brief.wake. The paused and reserved summaries showed status instead. The host returned the latest pass first. Passing its ID after --after returned the older entry. The store orders equal start times by descending row ID. The client checks the host and Mission ID.",
+    "fingerprint": "8c14a74c966d8df0c00331cb0205c8cd7ddc4c054505570a73fe458032347d60"
+  },
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-15",
     "evidence": "Vapor 8dd596c. Both private approval tests passed. The rule removes the reason and leaves the decision to the person. Across 720 redraw cases on the same approval code, the private rule took precedence in every mode. The guide command accepted text and rejected a single choice. Its wake survived a paused restart. All six mailbox tests passed. Replaying 48e84c2 left six passages alone. Removing the decision, retaining the reason, and reversing the escalation test each reopened review.",
     "fingerprint": "4fef4ca051fa0c1639678a0007ecf50370bf5cb75dd9aa0da90e5a173d4e35be"
   },
+  "mission.refresh": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. With a temporary managed CLI and a counted updater, a successful stamp suppressed a second call at 21,540 seconds and allowed it at 21,600. A retry marker blocked the call at 15 seconds and allowed it at 60. A held lock prevented another update. The external path ran no updater. The code records the start before invoking the CLI.",
+    "fingerprint": "acdae8b3cd32c470a2b510c9a2cca11121e4162ed1e726438f50fffe5cac7f1a"
+  },
   "mission.replay": {
     "assessment": "supported",
     "date": "2026-12-14",
     "evidence": "Removed only onboard-codex-work from vlint.journeys.json and AGENTS.md; mission-lifecycle command and prerequisites are unchanged. Built target/debug vapor and vapord, staged Trail, and ran python3 scripts/test-mission-lifecycle.py target/debug (passed).",
     "fingerprint": "815db59ecd23c11ce6cfca26955e6a6be170cf62c51a852fe15dc4ddef5a3ece"
+  },
+  "mission.result": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Ran the same synthetic session with and without an agent checkpoint. Both passes showed measured. Only the early exit produced the host’s message and a manual wake. Pausing and editing the brief during each pass preserved the owner’s event in both runs.",
+    "fingerprint": "cde82cbb919d19b6a4d58c6baf0c912f27bf56c67d5878ebeab72fc63275e20d"
+  },
+  "mission.retry": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor d453545. Replayed the pause after resuming and restarting the temporary host. It returned the first paused reply and left the Mission active. A different body under that ID, a stale revision with another ID, an extra field, and a different host all failed.",
+    "fingerprint": "64853b0f5a9c8abe412020845eb63c03f9e8af7e769a8d53a3fdd98309183a0d"
   },
   "mission.sessions": {
     "assessment": "supported",

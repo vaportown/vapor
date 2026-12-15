@@ -36,9 +36,9 @@ def host(binaries, home, name):
     process = subprocess.Popen(args, cwd=home, env=env, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def mission(*words, body=None, conflict=False):
+    def mission(*words, body=None, conflict=False, timeout=30):
         result = subprocess.run(
-            [binaries / "vapor", "mission", *words], cwd=home, env=env, timeout=30,
+            [binaries / "vapor", "mission", *words], cwd=home, env=env, timeout=timeout,
             input=json.dumps(body) if body is not None else "", text=True, capture_output=True,
         )
         if conflict:
@@ -51,10 +51,18 @@ def host(binaries, home, name):
 
     try:
         deadline = time.monotonic() + 20
-        while not sock.is_socket():
-            if process.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError("The temporary daemon did not open its socket")
+        # The socket can exist before the host serves requests. Retry only a read.
+        last_error = None
+        while process.poll() is None and time.monotonic() < deadline:
+            if sock.is_socket():
+                try:
+                    mission("list", "--json", timeout=2)
+                    break
+                except (RuntimeError, subprocess.TimeoutExpired) as error:
+                    last_error = error
             time.sleep(0.05)
+        else:
+            raise RuntimeError("The temporary host did not answer vapor mission list") from last_error
         yield mission
     finally:
         if process.poll() is None:
