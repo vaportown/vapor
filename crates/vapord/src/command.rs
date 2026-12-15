@@ -473,14 +473,8 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     let probe_interval_secs = cfg
         .probe_interval_secs
         .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
-    if probe_interval_secs > 0 {
-        let initial_probe_state = state.clone();
-        crate::spawn_background(async move {
-            if let Err(err) = initial_probe_state.probe_local_usage().await {
-                eprintln!("vapord: initial background usage probe failed: {err}");
-            }
-        });
-    }
+    // `spawn_prober` runs the initial startup pass through `SharedPass`, avoiding duplicate
+    // startup probes when a client calls `POST /v1/probe` right after launch.
     let prober = (probe_interval_secs > 0)
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

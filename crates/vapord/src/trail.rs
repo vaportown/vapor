@@ -55,7 +55,7 @@ pub(crate) async fn claude_status(bin: &str, profile: &Path) -> Option<Value> {
     let bin = bin.to_owned();
     let path = profile.to_owned();
     crate::blocking::run(move || {
-        vapor_providers::claude_auth::status(&bin, &path, Duration::from_secs(3))
+        vapor_providers::claude_auth::status(&bin, &path, Duration::from_secs(8))
     })
     .await
     .ok()

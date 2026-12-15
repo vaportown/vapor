@@ -1505,7 +1505,65 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
         "\n  7 days  Measured Fuel {fuel} · resets observed {} · earned {}",
         row.resets_observed_7d, row.earned_resets_7d
     );
+    harness_health_row_probe(row, &mut text);
     text
+}
+
+fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\x07' || (prev_esc && next == '\\') {
+                            break;
+                        }
+                        prev_esc = next == '\x1b';
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let is_bidi_or_format = matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        );
+        if c.is_control() || is_bidi_or_format {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn harness_health_row_probe(row: &vapor_proto::HarnessHealthSummary, text: &mut String) {
+    use std::fmt::Write as _;
+    if let Some(failures) = row.probe_consecutive_failures.filter(|&n| n > 0) {
+        let sanitized = row
+            .last_probe_error
+            .as_deref()
+            .map(sanitize_terminal_text)
+            .filter(|s| !s.is_empty());
+        let detail = sanitized.as_deref().unwrap_or("probe failed");
+        let _ = write!(text, "\n  Probe   Failed {failures} consecutive · {detail}");
+    }
 }
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
@@ -4278,6 +4336,17 @@ mod tests {
             zero.contains("0 ms") && !zero.contains("No observations"),
             "{zero}"
         );
+        let mut failing = summarize_harness_health(&account, &[], 1000);
+        failing.last_probe_attempt_secs = Some(1000);
+        failing.probe_consecutive_failures = Some(3);
+        failing.last_probe_error = Some("\x1b[31mtimed out\x1b[0m\u{202E} after 15s".into());
+        let rendered_failure = harness_health_row(&failing);
+        assert!(
+            rendered_failure.contains("Probe   Failed 3 consecutive · timed out after 15s"),
+            "{rendered_failure}"
+        );
+        assert!(!rendered_failure.contains('\x1b'));
+        assert!(!rendered_failure.contains('\u{202E}'));
     }
 
     #[test]

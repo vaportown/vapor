@@ -136,8 +136,7 @@ pub fn discover_local_inventory(
             if let Some(login) = login {
                 key = login.identity;
                 login_hint = Some(login.email.to_lowercase());
-                if !managed_by_vapor
-                    && let Some(stamp) = stamp
+                if let Some(stamp) = stamp
                     && let Ok(time) =
                         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     && let Some(display) = NativeCodexDisplay::capture(
