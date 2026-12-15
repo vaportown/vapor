@@ -66,7 +66,7 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 
 ## Session summaries
 
-Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. A wrapped session cannot read that private history.
+Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. If the host advertises `history-reply-excerpt-v1`, a local reader can request a short, redacted final reply for a completed turn without a summary. A wrapped session cannot read that private history.
 
 ## Resume a conversation
 
@@ -79,7 +79,9 @@ Vapor names each session automatically. The title follows the latest chapter. Th
 
 Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence. For withdrawals, read `development.current.approvals` in `vapor health --json`. The field `withdrawn_at` groups them by stage and `withdrawn_on` groups the same requests by closing event. An entry under `after_write` means Vapor sent Enter and could not confirm the result. Check the session before trying again.
 
-Development measurements stay on this machine. Only the person can turn them on or off. In Vapor for Mac, open Settings > General > Health. In a terminal outside a Vapor session, run `vapor health development on`. Vapor measures approvals in new sessions. `vapor health development off` stops capture and clears the local measurements.
+Check `development.screen_label_coverage.current.classified_share` before reporting tool or thinking time. The denominator is observed working time in milliseconds. A null percentage means no interval was observed. Zero percent means all the time was unclassified. Each upper bound includes the same unclassified time, so never add the upper bounds.
+
+Development measurements stay on this machine. Only the person can turn them on or off. In Vapor for Mac, look for local measurements under Settings > General. In a terminal outside a Vapor session, run `vapor health development on`. Vapor measures approvals in new sessions. `vapor health development off` stops capture and clears the local measurements.
 
 ## Trails and fuel
 

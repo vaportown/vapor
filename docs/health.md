@@ -27,7 +27,7 @@ The [calculation](../crates/vapor-store/src/local_health/report.rs) divides `fai
 
 ## Capture an example
 
-Capture starts off. On Mac, open Settings > General > Health in Vapor and select **Turn on measurements**. You can also run this command in a terminal outside a Vapor session on the machine that runs the session.
+Capture starts off. In Vapor for Mac, open **Settings** > **General** and select **Turn on measurements**. Expand **Advanced** if the control is hidden. You can also run this command in a terminal outside a Vapor session on the machine that runs the session.
 
 ```sh
 vapor health development on
@@ -59,6 +59,9 @@ Each stage answers a different question. A wrapper can attach before the first t
 | How long did delivery take? | `dispatches` separates admission, pane startup, wrapper startup, and observed model output. A wrapper can attach before a model responds. Local CLI submissions can also supply a client timestamp. Use both bounds where the native clock has limited precision. A rejected prompt and an unconfirmed launch stay separate from a confirmed failure. |
 | How fast did output arrive? | `output` includes the client's time to first token when available. For supported Codex records, message token counts and their generation intervals give tokens per second. `effective_api_tokens_per_second` uses API elapsed time for measured summary requests. Compare each series to itself. |
 | How much fuel went to summaries? | `fuel` compares priced summary calls with measured Mission work. `system_share_of_classified` excludes unclassified receipts. `coverage` describes classifications among captured receipts. Estimates, unmetered routing, and sessions without a measured receipt cannot establish a share of total installation spend. |
+
+<!-- claim[health.screen-labels] -->
+Check `development.screen_label_coverage.current.classified_share` in `vapor health --json`. If the client shows a tool for 250 ms and only “Working” for another 750 ms, Vapor classifies 25% of that second. The tool label range is 250 to 1,000 ms and the thinking label range is 0 to 750 ms. Each upper bound includes the same 750 ms. A null percentage means no working interval was observed. Zero percent means every observed interval was unclassified.
 
 For each matched function or custom tool call, Vapor measures the time from the request to the result. Within each turn, overlapping calls count once. The report adds these durations across measured turns, separating milliseconds with only calls pending, only message output, both, and neither. Pending calls can include approval waits. Gaps can include other work. Keep this breakdown separate from `work`, which uses screen labels.
 

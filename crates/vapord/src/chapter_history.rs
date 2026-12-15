@@ -5,6 +5,8 @@
 
 #[path = "chapter_completion.rs"]
 mod completion;
+#[path = "chapter_excerpt.rs"]
+mod excerpt;
 
 use super::{Origin, refusal};
 use crate::trail::revisions::{SourceRevision, pipe, verify};
@@ -118,6 +120,9 @@ struct Lane {
 async fn lane(path: PathBuf, host: String, sid: String) -> Result<Option<Lane>, ()> {
     crate::blocking::run(move || {
         if !path.try_exists().map_err(|_| ())? {
+            if !completion::permitted_on_disk(&path, &host, &sid)? {
+                return Ok(None);
+            }
             return Ok(Some(Lane {
                 key: vec![],
                 titles: BTreeMap::new(),
@@ -451,7 +456,7 @@ pub(super) async fn read(
     if query.completion_only {
         return completion::read(&state, query, &selected, dir).await;
     }
-    let (reader, receipt) = match verified(&state, &query, &selected, dir, false).await {
+    let (reader, receipt) = match verified(&state, &query, &selected, dir, View::Detail).await {
         Ok(result) => result,
         Err(reason) => return unavailable(reason),
     };
@@ -478,12 +483,11 @@ struct BatchReceipt {
     last_revision: u64,
     exclusions: bool,
     preview: Option<Arc<super::chapter_reads::Preview>>,
+    excerpt: Option<excerpt::Candidate>,
 }
 
 impl BatchReceipt {
-    /// A slower neighbor can leave a finished row waiting for several seconds.
-    /// Recheck its local dependencies immediately before publishing the batch.
-    fn current(&self, state: &DaemonState, index: &SearchIndex, task: &str) -> bool {
+    fn binding_current(&self, state: &DaemonState, task: &str) -> bool {
         let host = &state.host_id().0;
         let (bound, sid) = &self.binding;
         let Ok(db) = state.vapor_store() else {
@@ -492,7 +496,15 @@ impl BatchReceipt {
         let Ok(Some(now)) = db.task_chapter_binding(host, task) else {
             return false;
         };
-        if &now != bound || track(&state.effective_home_dir(), &now).as_ref() != Some(sid) {
+        &now == bound && track(&state.effective_home_dir(), &now).as_ref() == Some(sid)
+    }
+
+    /// A slower neighbor can leave a finished row waiting for several seconds.
+    /// Recheck its local dependencies immediately before publishing the batch.
+    fn current(&self, state: &DaemonState, index: &SearchIndex, task: &str) -> bool {
+        let host = &state.host_id().0;
+        let sid = &self.binding.1;
+        if !self.binding_current(state, task) {
             return false;
         }
         let Ok(Some(rows)) = index.digest_lane(host, sid) else {
@@ -501,6 +513,24 @@ impl BatchReceipt {
         rows.last().map_or(0, |turn| turn.revision) == self.last_revision
             && index.history_session_has_exclusions(host, sid).ok() == Some(self.exclusions)
             && self.preview_current(state)
+    }
+
+    // An excerpt never needs to create a history database. Distinguish a
+    // missing file from a damaged database or an unsafe directory.
+    fn current_without_index(
+        &self,
+        state: &DaemonState,
+        row: &SessionSummary,
+        path: &Path,
+    ) -> bool {
+        // A newer reply can share a row with an earlier digest. Without
+        // its index we cannot verify the chapter that accompanies the reply.
+        self.last_revision == 0
+            && row.source == "indexed_activity"
+            && row.reply_excerpt.is_some()
+            && self.binding_current(state, &row.task_id)
+            && completion::permitted_on_disk(path, &state.host_id().0, &self.binding.1) == Ok(true)
+            && matches!(path.try_exists(), Ok(false))
     }
 
     /// Binding checks and other rows can finish after the inference. Recheck
@@ -533,12 +563,17 @@ fn display_title(
         .or_else(|| vapor_core::naming::title_from_intent(summary).filter(distinct))
 }
 
+enum View {
+    Detail,
+    Compact { reply_excerpt: bool },
+}
+
 async fn verified(
     state: &DaemonState,
     query: &ChapterQuery,
     selected: &(ChapterBinding, String),
     dir: PathBuf,
-    compact: bool,
+    view: View,
 ) -> Result<(Reader, BatchReceipt), &'static str> {
     let Some(caller) = state.chapter_reads().admit() else {
         return Err("reader_busy");
@@ -554,8 +589,16 @@ async fn verified(
             && p.turn.turn as usize == snapshot.key.len() + 1
             && p.previous == snapshot.key.last().map_or(0, |row| row.digest_revision)
     });
-    // Grid refreshes never start a Trail process for an ordinary unindexed row.
-    if compact && snapshot.input.is_none() && preview.is_none() {
+    // A legacy or unbound grid never starts a reader for a row without a digest.
+    let compact = matches!(view, View::Compact { .. });
+    let can_excerpt = matches!(
+        view,
+        View::Compact {
+            reply_excerpt: true
+        }
+    ) && preview.is_none()
+        && !snapshot.exclusions;
+    if compact && !can_excerpt && snapshot.input.is_none() && preview.is_none() {
         return Err("no_digest");
     }
     let Some(bin) = crate::trail::executable() else {
@@ -579,6 +622,30 @@ async fn verified(
             .filter(|reader| reader.source == expected)
     }) else {
         return Err("source_unavailable");
+    };
+    let excerpt = if can_excerpt && expected == "indexed_activity" {
+        let turn = reader.latest_turn.as_ref().ok_or("source_unavailable")?;
+        Some(
+            excerpt::read(state, &bin, &selected.1, turn)
+                .await
+                .ok_or("source_unavailable")?,
+        )
+    } else if can_excerpt && let Some(next) = reader.pending_from {
+        // An earlier summary can outlive the helper. Keep its chapter and
+        // load only the latest unsummarized reply from the same conversation.
+        let indexed = project(bin.clone(), selected.1.clone(), None, None)
+            .await
+            .and_then(|bytes| serde_json::from_slice::<Reader>(&bytes).ok())
+            .filter(|index| index.source == "indexed_activity");
+        if let Some(turn) = indexed.and_then(|index| index.latest_turn)
+            && turn.turn >= next
+        {
+            excerpt::read(state, &bin, &selected.1, &turn).await
+        } else {
+            None
+        }
+    } else {
+        None
     };
     if snapshot.exclusions {
         reader.pending_from = None;
@@ -659,6 +726,7 @@ async fn verified(
         last_revision: snapshot.key.last().map_or(0, |row| row.digest_revision),
         exclusions: snapshot.exclusions,
         preview,
+        excerpt,
     };
     Ok((reader, receipt))
 }
@@ -669,7 +737,8 @@ fn displayable(row: &SessionSummary) -> bool {
     let bounded = |text: &str, cap| !text.trim().is_empty() && text.chars().count() <= cap;
     let chapter = &row.chapter;
     let last = chapter.last_turn;
-    chapter.first_turn > 0
+    row.valid_excerpt()
+        && chapter.first_turn > 0
         && chapter.first_turn <= last
         && row.latest_turn.turn == last
         && !row.latest_turn.exchange_id.is_empty()
@@ -696,7 +765,12 @@ fn publish_rows(
     ready
         .into_iter()
         .filter_map(|(row, receipt)| {
-            (displayable(&row) && receipt.preview_current(state)).then_some(row)
+            (displayable(&row)
+                && receipt.preview_current(state)
+                && row.reply_excerpt.as_ref() == receipt.excerpt.as_ref().map(|e| &e.turn)
+                && (row.reply_excerpt.is_none()
+                    || state.chapter_reads().pending(&receipt.binding.1).is_none()))
+            .then_some(row)
         })
         .collect()
 }
@@ -721,6 +795,7 @@ pub(super) async fn summaries(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // Share admission with detail readers. A slow row cannot block the entire grid.
+    let has_excerpts = query.tasks.iter().any(|task| task.reply_excerpt);
     let rows = stream::iter(query.tasks)
         .map(|item| {
             let state = &state;
@@ -743,8 +818,11 @@ pub(super) async fn summaries(
                 {
                     return None;
                 }
+                let view = View::Compact {
+                    reply_excerpt: item.reply_excerpt,
+                };
                 let (mut reader, receipt) =
-                    verified(state, &selected, &binding, dir, true).await.ok()?;
+                    verified(state, &selected, &binding, dir, view).await.ok()?;
                 let chapter = reader.chapters.pop()?;
                 let latest_turn = reader.latest_turn?;
                 let row = SessionSummary {
@@ -761,15 +839,47 @@ pub(super) async fn summaries(
                     latest_turn,
                     pending_from: reader.pending_from,
                     pending_turn: reader.pending_turn,
+                    reply_excerpt: None,
                 };
                 Some((row, receipt))
             }
         })
         .buffer_unordered(2);
-    futures_util::pin_mut!(rows);
+    let mut rows = Box::pin(rows);
     let mut ready = Vec::new();
+    let mut candidates = Vec::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-    while let Ok(Some(row)) = tokio::time::timeout_at(deadline, rows.next()).await {
+    let read_until = if has_excerpts {
+        deadline - std::time::Duration::from_secs(2)
+    } else {
+        deadline
+    };
+    while let Ok(Some(row)) = tokio::time::timeout_at(read_until, rows.next()).await {
+        if let Some((row, receipt)) = row {
+            if receipt.excerpt.is_some() {
+                candidates.push((row, receipt));
+            } else {
+                ready.push((row, receipt));
+            }
+        }
+    }
+    // Drop slow readers and free their admission slots before the final check.
+    drop(rows);
+    let checked = stream::iter(candidates)
+        .map(|(mut row, receipt)| {
+            let state = &state;
+            async move {
+                let candidate = receipt.excerpt.as_ref()?;
+                if !candidate.current(state, &receipt.binding.1).await {
+                    return None;
+                }
+                row.reply_excerpt = Some(candidate.turn.clone());
+                Some((row, receipt))
+            }
+        })
+        .buffer_unordered(2);
+    futures_util::pin_mut!(checked);
+    while let Ok(Some(row)) = tokio::time::timeout_at(deadline, checked.next()).await {
         ready.extend(row);
     }
     let sessions = if ready.is_empty() {
@@ -778,12 +888,13 @@ pub(super) async fn summaries(
         let state = state.clone();
         let path = dir.clone();
         crate::blocking::run(move || {
-            let Ok(index) = SearchIndex::open_history(&path, false) else {
-                return Vec::new();
-            };
+            let index = SearchIndex::open_history(&path, false).ok();
             ready
                 .into_iter()
-                .filter(|(row, receipt)| receipt.current(&state, &index, &row.task_id))
+                .filter(|(row, receipt)| match &index {
+                    Some(db) => receipt.current(&state, db, &row.task_id),
+                    None => receipt.current_without_index(&state, row, &path),
+                })
                 .collect()
         })
         .await
@@ -916,6 +1027,12 @@ mod tests {
         assert!(!row.request.contains("fixt"));
         assert!(row.request.ends_with("[conne"));
         assert_eq!(row.response.chars().count(), 2048);
+        let excerpt = excerpt::shorten(&state, format!("Published {value} in the build."))
+            .await
+            .unwrap();
+        assert!(excerpt.starts_with("Published "));
+        assert!(excerpt.ends_with(" in the build."));
+        assert!(!excerpt.contains(value));
     }
 
     // spec[verify session.title.not-redundant]
@@ -1121,6 +1238,7 @@ mod tests {
             last_revision: 0,
             exclusions: false,
             preview: state.chapter_reads().pending(&sid),
+            excerpt: None,
         };
         assert!(proof.current(&state, &index, "focus"));
         // Inference can finish while a slower row checks its binding or lane.
@@ -1132,9 +1250,41 @@ mod tests {
         }))
         .unwrap();
         delayed.pending_turn = proof.preview.as_ref().map(|p| p.turn.clone());
+        let mut local = delayed.clone();
+        local.pending_from = None;
+        local.pending_turn = None;
+        local.reply_excerpt = Some(local.latest_turn.clone());
+        local.trail_session_id = Some(sid.clone());
+        let mut local_proof = proof.clone();
+        local_proof.preview = None;
+        // A slower neighbor can outlive the index. An excerpt after a
+        // supplied digest cannot stand in for the missing chapter.
+        let absent = root.path().join("absent").join("history.db");
+        assert!(local.valid_excerpt());
+        assert!(local_proof.current_without_index(&state, &local, &absent));
+        assert!(!local_proof.current_without_index(&state, &local, &file));
+        let mut mixed = local.clone();
+        mixed.source = "supplied_digests".into();
+        mixed.pending_from = Some(2);
+        mixed.reply_excerpt = Some(Turn {
+            turn: 2,
+            exchange_id: "second".into(),
+            summary: "New reply.".into(),
+        });
+        assert!(mixed.valid_excerpt());
+        let mut prior = local_proof.clone();
+        prior.last_revision = 1;
+        assert!(!prior.current_without_index(&state, &mixed, &absent));
+        assert!(!prior.current_without_index(&state, &local, &absent));
+        assert!(!local_proof.current_without_index(&state, &mixed, &absent));
+        let replies = vec![(local, local_proof)];
+        assert!(publish_rows(&state, replies.clone()).is_empty());
         let rows = vec![(delayed, proof.clone())];
         assert_eq!(publish_rows(&state, rows.clone()).len(), 1);
         drop(preview);
+        // A delayed response must not expose an excerpt unless its native
+        // revision was checked after the other rows completed.
+        assert!(publish_rows(&state, replies).is_empty());
         assert!(publish_rows(&state, rows.clone()).is_empty());
         assert!(!proof.current(&state, &index, "focus"));
         let _another = state
@@ -1215,6 +1365,19 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
+        let excerpt = json!({"task_id":"focus","session_id":"pane","trail_session_id":sid,"reply_excerpt":true});
+        assert_eq!(
+            batch(&session_token, vec![excerpt.clone()])
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let denied = batch("fixture-person", vec![excerpt]).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(denied.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"host_id":host,"sessions":[]}));
         let mut malformed = row.clone();
         malformed["trail_session_id"] = json!("codex:bad");
         assert_eq!(

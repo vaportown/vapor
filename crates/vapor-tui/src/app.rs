@@ -596,6 +596,7 @@ impl TuiState {
                     task_id: id.clone(),
                     session_id: task.session_id.as_ref().map(|id| id.0.clone()),
                     trail_session_id,
+                    reply_excerpt: false,
                 });
                 sources.push(source);
                 observed.push((task.state, task.updated_at_secs));

@@ -41,8 +41,14 @@ pub(crate) async fn verify(bin: &Path, sid: &str, rows: &[SourceRevision]) -> bo
     let [row] = rows else {
         return false;
     };
-    let query = json!({"session_id":sid,"exchange_id":row.exchange_id,
-        "expected_revision":row.expected_revision});
+    verify_turn(bin, sid, &row.exchange_id, &row.expected_revision).await
+}
+
+/// A single completed turn can follow an undigested gap. Prefix verification
+/// starts at turn one, so use the individual exchange and its content revision.
+pub(crate) async fn verify_turn(bin: &Path, sid: &str, exchange: &str, revision: &str) -> bool {
+    let query = json!({"session_id":sid,"exchange_id":exchange,
+        "expected_revision":revision});
     let Ok(body) = serde_json::to_vec(&query) else {
         return false;
     };
@@ -52,7 +58,7 @@ pub(crate) async fn verify(bin: &Path, sid: &str, rows: &[SourceRevision]) -> bo
         return false;
     };
     serde_json::from_slice::<serde_json::Value>(&reply)
-        .is_ok_and(|r| r["action"] == "verified" && r["revision"] == row.expected_revision)
+        .is_ok_and(|r| r["action"] == "verified" && r["revision"] == revision)
 }
 
 pub(crate) async fn pipe(

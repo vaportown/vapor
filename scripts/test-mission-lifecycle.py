@@ -96,7 +96,8 @@ elif "--max-budget-usd" in args:
         assert material["request"]=="Draft the announcement." and material["response"]=="Drafted the news."
         assert material["current_chapter"]=="The sample passed both checks."
     else:
-        assert material["request"] == "Review the sample." and material["response"] == "Checked the sample."
+        expected="Reviewed the second sample." if material["turn"]==2 else "Checked the sample."
+        assert material["request"] == "Review the sample." and material["response"] == expected
     assert "SENSITIVE TOOL TEXT" not in str(material)
     with (home/"digest-operating-calls").open("a") as count: print(material["turn"],file=count)
     until=time.monotonic()+20
@@ -107,7 +108,7 @@ elif "--max-budget-usd" in args:
         "chapter_title":"Sample verification","finalized_chapter":None,
         "starts_chapter":material["turn"]==1,"outcome":"done","asks":[]}
     if material["turn"]==2:
-        result.update(chapter_title="Sample rerun",chapter_summary="The sample passed both checks.")
+        result.update(turn_summary="The second sample passed.",chapter_title="Sample rerun",chapter_summary="The sample passed both checks.")
     if material["turn"]==3:
         result.update(starts_chapter=True,turn_summary="Drafted the news.",chapter_title="Release announcement",
             chapter_summary="The announcement is ready for editing.",

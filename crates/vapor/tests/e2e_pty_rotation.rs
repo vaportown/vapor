@@ -547,7 +547,7 @@ mod unix_e2e {
                 );
                 let error = String::from_utf8_lossy(&output.stderr);
                 assert!(error.contains("person's local client"));
-                assert!(error.contains("Settings > General > Health"));
+                assert!(error.contains("local measurements under Settings > General."));
                 assert!(error.contains("outside a Vapor session"));
                 assert_ne!(health.report(Default::default()).unwrap().enabled, enabled);
             }

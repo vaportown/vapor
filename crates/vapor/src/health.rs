@@ -11,8 +11,8 @@ use serde::Serialize;
 use std::fmt::Write;
 use vapor_os::host_health::HostHealth;
 use vapor_store::local_health::{
-    Comparison, Development, Distribution, Fraction, Metric, Report, ReviewCause, Scope, Signal,
-    UnreadableReason, WithdrawalEvent, WithdrawalStage,
+    Comparison, Development, Distribution, Fraction, Interval, Metric, Report, ReviewCause, Scope,
+    Signal, UnreadableReason, WithdrawalEvent, WithdrawalStage, Work,
 };
 
 const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
@@ -132,7 +132,7 @@ impl Request {
             Self::Development(enabled) => {
                 // spec[impl health.development.local]
                 crate::client::require_person_context("Changing Health capture").map_err(|reason| {
-                    format!("{reason}. In Vapor for Mac, open Settings > General > Health. You can also use a terminal outside a Vapor session.")
+                    format!("{reason}. In Vapor for Mac, look for local measurements under Settings > General. You can also use a terminal outside a Vapor session.")
                 })?;
                 health.configure(enabled)?;
                 if enabled {
@@ -170,7 +170,70 @@ impl Request {
 struct Snapshot {
     version: u8,
     host: Option<HostHealth>,
+    #[serde(serialize_with = "serialize_development")]
     development: Report,
+}
+
+// spec[impl health.sample.evidence] spec[impl health.session.work]
+#[derive(Serialize)]
+struct ScreenLabelCoverage {
+    classified_share: Fraction,
+    tool_label_range_ms: Option<Interval>,
+    thinking_label_range_ms: Option<Interval>,
+}
+
+fn label_coverage(work: &Work) -> Option<ScreenLabelCoverage> {
+    let classified = work.tool_ms.checked_add(work.model_ms)?;
+    let observed = classified.checked_add(work.unknown_ms)?;
+    // Each upper bound assigns the same unclassified time to one label.
+    // Keep the ranges separate from the native call and message clocks.
+    let range = |ms: u64| {
+        (observed > 0).then_some(Interval {
+            lower: ms,
+            upper: ms + work.unknown_ms,
+        })
+    };
+    Some(ScreenLabelCoverage {
+        classified_share: Fraction {
+            numerator: classified,
+            denominator: observed,
+            percent: (observed > 0).then(|| 100.0 * classified as f64 / observed as f64),
+        },
+        tool_label_range_ms: range(work.tool_ms),
+        thinking_label_range_ms: range(work.model_ms),
+    })
+}
+
+// Keep the version 1 report intact for consumers of the stored measures.
+fn serialize_development<S: serde::Serializer>(
+    report: &Report,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if !report.enabled {
+        return report.serialize(serializer);
+    }
+    #[derive(Serialize)]
+    struct Windows {
+        current: Option<ScreenLabelCoverage>,
+        previous: Option<ScreenLabelCoverage>,
+    }
+    #[derive(Serialize)]
+    struct View<'a> {
+        #[serde(flatten)]
+        report: &'a Report,
+        screen_label_coverage: Windows,
+    }
+    View {
+        report,
+        screen_label_coverage: Windows {
+            current: label_coverage(&report.current.work),
+            previous: report
+                .previous
+                .as_ref()
+                .and_then(|w| label_coverage(&w.work)),
+        },
+    }
+    .serialize(serializer)
 }
 
 fn percent(value: &Fraction) -> String {
@@ -314,7 +377,7 @@ impl Snapshot {
         if !self.development.enabled {
             let _ = writeln!(
                 text,
-                "Local development measurements are off. In Vapor for Mac, open Settings > General > Health. You can also run `vapor health development on` in a terminal outside a Vapor session."
+                "Local development measurements are off. In Vapor for Mac, look for local measurements under Settings > General. You can also run `vapor health development on` in a terminal outside a Vapor session."
             );
             return text;
         }
@@ -497,15 +560,38 @@ impl Snapshot {
             }
         }
         let work = &current.work;
-        elapsed(
-            &mut text,
-            "Working time from screen labels",
-            &[
-                ("Tools", work.tool_ms),
-                ("Thinking", work.model_ms),
-                ("Unclassified", work.unknown_ms),
-            ],
-        );
+        if let Some(coverage) = label_coverage(work)
+            && let Some(share) = coverage.classified_share.percent
+        {
+            let _ = writeln!(
+                text,
+                "Screen label coverage  {share:.1}% ({} of {} ms)",
+                coverage.classified_share.numerator, coverage.classified_share.denominator
+            );
+            elapsed(
+                &mut text,
+                "Working time from screen labels",
+                &[
+                    ("Tools", work.tool_ms),
+                    ("Thinking", work.model_ms),
+                    ("Unclassified", work.unknown_ms),
+                ],
+            );
+            if work.unknown_ms > 0
+                && let (Some(tool), Some(thinking)) = (
+                    coverage.tool_label_range_ms,
+                    coverage.thinking_label_range_ms,
+                )
+            {
+                let _ = writeln!(
+                    text,
+                    "  Tool label range  {} to {} ms\n  Thinking label range  {} to {} ms\n  Each upper bound includes the same unclassified time.",
+                    tool.lower, tool.upper, thinking.lower, thinking.upper
+                );
+            }
+        } else {
+            let _ = writeln!(text, "Screen label coverage  unavailable");
+        }
         if let Some(turns) = &current.output.codex_turns {
             let _ = writeln!(
                 text,
@@ -709,6 +795,118 @@ mod tests {
         let text = report.text();
         assert!(text.contains("run ID. Summaries use the conversation ID."));
         assert!(!text.contains("100.0%"));
+    }
+
+    // spec[verify health.sample.evidence] spec[verify health.session.work]
+    #[test]
+    fn screen_label_coverage_distinguishes_absence_ambiguity_and_observed_zero() {
+        use serde_json::{json, to_value};
+        use vapor_store::local_health::Sample;
+        let root = tempfile::tempdir().unwrap();
+        let health = Development::in_state(root.path());
+        let mut report = snapshot();
+        let read = |snapshot: &Snapshot| {
+            let wire = to_value(snapshot).unwrap();
+            assert_eq!(wire["version"], 1);
+            let mut development = wire["development"].clone();
+            let coverage = development
+                .as_object_mut()
+                .unwrap()
+                .remove("screen_label_coverage");
+            assert_eq!(development, to_value(&snapshot.development).unwrap());
+            coverage
+        };
+        report.development = health.report(Scope::default()).unwrap();
+        assert!(read(&report).is_none());
+        health.configure(true).unwrap();
+        let scope = Scope {
+            session: Some("fixture-only"),
+            ..Scope::default()
+        };
+        let permit = health.permit().unwrap();
+        let sample = |tool_ms, model_ms, unknown_ms| Sample::Work {
+            tool_ms,
+            model_ms,
+            unknown_ms,
+        };
+        // A native timing sample and another session's work cannot fill this gap.
+        permit.record_native(scope, "synthetic-turn", 15, None);
+        permit.record(Scope::default(), sample(5, 7, 0), None);
+        report.development = health.report(scope).unwrap();
+        assert_eq!(report.development.current.output.first_token_ms.count, 1);
+        let missing = read(&report).unwrap();
+        assert_eq!(
+            missing["current"]["classified_share"],
+            json!({"numerator":0,"denominator":0,"percent":null})
+        );
+        assert!(missing["current"]["tool_label_range_ms"].is_null());
+        assert!(missing["previous"].is_null());
+        assert!(report.text().contains("Screen label coverage  unavailable"));
+        permit.record(scope, sample(0, 0, 979), None);
+        report.development = health.report(scope).unwrap();
+        let unknown = read(&report).unwrap();
+        assert_eq!(
+            unknown["current"]["classified_share"],
+            json!({"numerator":0,"denominator":979,"percent":0.0})
+        );
+        assert_eq!(
+            unknown["current"]["tool_label_range_ms"],
+            json!({"lower":0, "upper":979})
+        );
+        permit.record(scope, sample(21, 0, 0), None);
+        report.development = health.report(scope).unwrap();
+        report.development.previous = Some(vapor_store::local_health::Window {
+            work: Work {
+                model_ms: 916,
+                ..Work::default()
+            },
+            ..Default::default()
+        });
+        let partial = read(&report).unwrap();
+        assert_eq!(
+            partial["current"]["classified_share"],
+            json!({"numerator":21,"denominator":1000,"percent":2.1})
+        );
+        assert_eq!(
+            partial["current"]["tool_label_range_ms"],
+            json!({"lower":21, "upper":1000})
+        );
+        assert_eq!(
+            partial["current"]["thinking_label_range_ms"],
+            json!({"lower":0, "upper":979})
+        );
+        assert_eq!(
+            partial["previous"]["tool_label_range_ms"],
+            json!({"lower":0,"upper":0})
+        );
+        assert_eq!(partial["previous"]["classified_share"]["percent"], 100.0);
+        assert!(
+            report
+                .text()
+                .contains("Screen label coverage  2.1% (21 of 1000 ms)")
+        );
+        assert!(report.text().contains("Thinking label range  0 to 979 ms"));
+        assert!(!partial.to_string().contains("fixture-only"));
+        // A late interval from a revoked permit cannot enter a fresh capture.
+        health.configure(false).unwrap();
+        health.configure(true).unwrap();
+        permit.record(scope, sample(500, 200, 0), None);
+        report.development = health.report(scope).unwrap();
+        assert_eq!(read(&report).unwrap()["current"], missing["current"]);
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn screen_label_coverage_rejects_an_overflowing_total() {
+        let mut report = snapshot();
+        report.development.current.observations = 2;
+        report.development.current.work.tool_ms = u64::MAX;
+        report.development.current.work.unknown_ms = 1;
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["development"]["screen_label_coverage"]["current"].is_null());
+        let text = report.text();
+        assert!(text.contains("Screen label coverage  unavailable"));
+        assert!(!text.contains("Working time from screen labels"));
     }
 
     #[test]

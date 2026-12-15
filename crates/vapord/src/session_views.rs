@@ -162,7 +162,9 @@ async fn manage(
 }
 
 fn decode<T: DeserializeOwned>(body: &RawValue) -> Result<T, Error> {
-    serde_json::from_str(body.get()).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+    // Share the CLI's typed slice decoder in the combined runtime. Keep
+    // the original bytes so duplicate fields reach the requested type.
+    serde_json::from_slice(body.get().as_bytes()).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 fn reply<T: Serialize>(
@@ -600,6 +602,18 @@ mod tests {
                 "create",
                 "application/json",
                 r#"{"host_id":"x","host_id":"isolated-host","project":"p","instance_id":"panel"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "create",
+                "application/json",
+                r#"{"host_id":"isolated-host","project":"p","pr\u006fject":"q","instance_id":"panel"}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "create",
+                "application/json",
+                r#"{"host_id":"isolated-host","project":"\ud800","instance_id":"panel"}"#,
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (

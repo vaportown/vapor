@@ -13,6 +13,19 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "health.screen-labels": {
+      "maxAgeDays": 120,
+      "statement": "The local report measures coverage over observed working time, distinguishes absent observations from unclassified time, and includes the same unknown time in each upper bound.",
+      "sources": [
+        {"path": "crates/vapor/src/health.rs", "range": {"start": "fn label_coverage(work: &Work) -> Option<ScreenLabelCoverage> {", "end": "thinking_label_range_ms: range(work.model_ms),"}},
+        {"path": "crates/vapor/src/health.rs", "range": {"start": "fn serialize_development<S: serde::Serializer>(", "end": ".and_then(|w| label_coverage(&w.work)),"}},
+        {"path": "crates/vapor/src/autopilot.rs", "line": "let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "before reporting tool or thinking time", "context": "line"}
+      ],
+      "review": "Read the aggregate fields with capture disabled and enabled. Compare no observation, a generic Working interval, and mixed labels. Confirm each bound uses the same unclassified time and only the latest status row contributes."
+    },
     "health.launch-timing": {
       "maxAgeDays": 120,
       "statement": "The CLI separates timed and untimed attachments, measured launch stages, and client turn timing. First token intervals start at host receipt or a measured CLI submission.",
