@@ -2414,7 +2414,7 @@ impl VaporClient {
             "POST",
             &path,
             Some(&body),
-            Duration::from_secs(60),
+            vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT,
             "approve-hook",
         )
         .await

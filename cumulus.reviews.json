@@ -143,6 +143,12 @@
     "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry. Changing the applied duration, stored deadline, or returned holder reopened review.",
     "fingerprint": "28ffcf43acf44f797d663462071333e2e6b458474611244c3fa95e64e5d76b79"
   },
+  "health.native-approval": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor tree d6541089. I read both passages and compared the 11 source selections with 30 calls through the same hook code. Claude Code and Antigravity fixtures returned a choice to the person at 55.01 seconds. Cancellation stopped the reviewer. Health counted local and judged approvals without a terminal write. Each fallback menu redrew once and closed when the client resumed. Health recorded one withdrawal after handoff per menu and left the cause empty.",
+    "fingerprint": "be3645425021dab8cba418b9c0c8811c642d14bdaf9a0db35c97d5ac69a4b167"
+  },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-14",
@@ -284,8 +290,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor 8dd596c. Both private approval tests passed. The rule removes the reason and leaves the decision to the person. Across 720 redraw cases on the same approval code, the private rule took precedence in every mode. The guide command accepted text and rejected a single choice. Its wake survived a paused restart. All six mailbox tests passed. Replaying 48e84c2 left six passages alone. Removing the decision, retaining the reason, and reversing the escalation test each reopened review.",
-    "fingerprint": "4fef4ca051fa0c1639678a0007ecf50370bf5cb75dd9aa0da90e5a173d4e35be"
+    "evidence": "Vapor tree fd87b7b0. In 864 private approval cases, the wrapper hid the request and reason and left the answer to the person in each mode, including a handoff from a native hook. The guide command accepted text, rejected a single choice, and delivered the reply after a paused restart. The first run reached the second pass and timed out during fuel accounting. The same test passed on retry. All six mailbox tests passed. I compared six passages and 42 source selections. Reversing the escalation condition broke support. Editing the hook message left support intact.",
+    "fingerprint": "d7ebb43544f361b386c56790eebf7fa134971d764d24443db00aa11c6820b12d"
   },
   "mission.refresh": {
     "assessment": "supported",

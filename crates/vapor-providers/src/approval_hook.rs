@@ -18,6 +18,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -31,8 +32,18 @@ pub const AGY_HOOK_MATCHER: &str = "run_command|write_to_file|replace_file_conte
 /// Hook name key inside Antigravity's `.agents/hooks.json`.
 const AGY_HOOK_NAME: &str = "vapor-approve";
 
-/// Timeout in seconds for hook execution (covers remote judge fallback budget).
+// Reserve time on each side of the local request. The daemon has to return
+// a decision and the client has to print it before the harness stops reading.
 const HOOK_TIMEOUT_SECS: u64 = 65;
+const REPLY_MARGIN_SECS: u64 = 5;
+
+/// How long the local hook client waits for the daemon.
+pub const HOOK_CLIENT_TIMEOUT: Duration =
+    Duration::from_secs(HOOK_TIMEOUT_SECS - REPLY_MARGIN_SECS);
+
+/// Time available for policy checks and review from arrival at the daemon.
+pub const HOOK_REVIEW_TIMEOUT: Duration =
+    Duration::from_secs(HOOK_CLIENT_TIMEOUT.as_secs() - REPLY_MARGIN_SECS);
 
 /// Directory marker segment inside Vapor's state folder so `launch_options` can
 /// recognize the ephemeral hook `--add-dir` argument.

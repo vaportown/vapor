@@ -13,6 +13,24 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "health.native-approval": {
+      "maxAgeDays": 120,
+      "statement": "A native hook times the host decision. It can return an approval without a terminal write. At 55 seconds the host leaves the choice to the person. A terminal handoff can lack a recorded reason.",
+      "sources": [
+        {"path": "crates/vapor-providers/src/approval_hook.rs", "range": {"start": "const HOOK_TIMEOUT_SECS: u64 = 65;", "end": "Duration::from_secs(HOOK_CLIENT_TIMEOUT.as_secs() - REPLY_MARGIN_SECS);"}},
+        {"path": "crates/vapor/src/client.rs", "line": "vapor_providers::approval_hook::HOOK_CLIENT_TIMEOUT,"},
+        {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let sample = Sample::Approval {", "end": "let id = approval.approval_id.clone();"}},
+        {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let deadline = tokio::time::Instant::now() + HOOK_REVIEW_TIMEOUT;", "end": "\"The review timed out. Choose an answer in the terminal.\","}},
+        {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let arrival = Instant::now();", "end": "measurement.record(&record, arrival.elapsed());"}},
+        {"path": "crates/vapord/src/approvals.rs", "range": {"start": "let started = Instant::now();", "end": "(result, started.elapsed())"}},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if self.hook_owned => {", "end": "_ if held => {"}},
+        {"path": "crates/vapor/src/approvals.rs", "contains": "let phase = if self.hook_owned ||"},
+        {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "self.escalated.get_or_insert(now);", "end": "decision.checked_duration_since(start).map(ms)"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "approvals.reached_person += u64::from(reached_person);", "end": "*approvals.causes.entry(why).or_default() += 1;"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "series.judge_ms.extend(timing.judge_ms);", "end": "series.review.extend(review_ms);"}}
+      ],
+      "review": "Run the native hooks with a local rule, a judge, and a reply after 60 seconds. Compare the approval count and timings with a terminal handoff. Check that cancelling a request stops the judge and leaves the next request usable."
+    },
     "recovery.queue": {
       "maxAgeDays": 120,
       "statement": "Only the local person can inspect the sync queue, save a scrubbed edit, retry an eligible edit, or choose from the answer versions they reviewed. These actions do not enable sync.",
@@ -2307,7 +2325,7 @@
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "if facts.private_mailbox {", "end": "let mode = self.effective_mode();"}},
         {"path": "crates/vapor/src/approvals.rs", "contains": "let cause = match mode {\n            _ if facts.private_mailbox => {"},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if facts.private_mailbox => {", "end": "Some(ReviewCause::FixedRule)"}},
-        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "let phase = if cause.is_some() {", "end": "let mut pending = Pending {"}},
+        {"path": "crates/vapor/src/approvals.rs", "range": {"start": "let phase = if self.hook_owned || cause.is_some() {", "end": "let mut pending = Pending {"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn a_private_mailbox_pass_keeps_the_approval_with_the_person() {", "end": "fn a_private_mailbox_pass_keeps_its_limits_after_session_approval_is_reenabled() {"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "private_mailbox: self.config.private_mailbox,", "end": ".map(|p| p.chars().take(2_000).collect()),"}},
         {"path": "crates/vapor/src/swap.rs", "line": "if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {"},

@@ -1373,7 +1373,9 @@ impl Approver {
                     "The native approval hook left this request to you. Choose an answer in the terminal."
                         .into(),
                 );
-                Some(ReviewCause::JudgeAsked)
+                // The terminal sees the handoff, but cannot tell whether the
+                // hook reached a judge, timed out, or applied a fixed rule.
+                None
             }
             _ if held => {
                 record.rationale =
@@ -1391,7 +1393,7 @@ impl Approver {
             }
             _ => None,
         };
-        let phase = if cause.is_some() {
+        let phase = if self.hook_owned || cause.is_some() {
             record.state = ApprovalState::Escalated;
             record.decided_at_secs = Some(now_secs);
             Phase::Escalated
@@ -5107,6 +5109,7 @@ mod tests {
         assert!(fields.contains(&"elevated_judges"), "{fields:?}");
     }
 
+    // spec[verify health.sample.evidence]
     #[test]
     fn hook_owned_approver_never_rejudges_or_presses_keys_on_fallback_prompt() {
         let mut rig = Rig::new(ApprovalMode::Auto);
@@ -5124,6 +5127,10 @@ mod tests {
         assert_eq!(step.records[0].state, ApprovalState::Reviewing);
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
         assert!(rig.approver.waiting_on_person().is_some());
+        assert_eq!(
+            rig.approver.review_cause(&step.records[1].approval_id),
+            None
+        );
 
         // Human presses Enter -> client moves on -> cleanly settled as Answered.
         rig.prompt = true;

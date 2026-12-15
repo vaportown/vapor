@@ -1,6 +1,41 @@
 {
   "version": 1,
   "cases": {
+    "health.native-approval-clock": {
+      "path": "crates/vapor-providers/src/approval_hook.rs",
+      "before": "const HOOK_TIMEOUT_SECS: u64 = 65;",
+      "after": "const HOOK_TIMEOUT_SECS: u64 = 75;",
+      "expect": ["health.native-approval"],
+      "expectBroken": ["health.native-approval"]
+    },
+    "health.native-approval-approval": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "let sample = Sample::Approval {",
+      "after": "let sample = vapor_store::local_health::Sample::Approval {",
+      "expect": ["health.native-approval"],
+      "expectBroken": ["health.native-approval"]
+    },
+    "health.native-approval-window": {
+      "path": "crates/vapord/src/approvals.rs",
+      "before": "let deadline = tokio::time::Instant::now() + HOOK_REVIEW_TIMEOUT;",
+      "after": "let deadline = tokio::time::Instant::now() + Duration::from_secs(90);",
+      "expect": ["health.native-approval"],
+      "expectBroken": ["health.native-approval"]
+    },
+    "health.native-approval-nearby": {
+      "path": "crates/vapor-providers/src/approval_hook.rs",
+      "before": "const AGY_HOOK_NAME: &str = \"vapor-approve\";",
+      "after": "const AGY_HOOK_NAME: &str = \"local-approval\";",
+      "expect": [],
+      "expectBroken": []
+    },
+    "health.native-approval-qualifier": {
+      "kind": "document",
+      "path": "docs/health.md",
+      "before": "If the host has no decision after 55 seconds",
+      "after": "If the host has no decision after 90 seconds",
+      "expect": ["health.native-approval"]
+    },
     "recovery.local": {
       "path": "crates/vapor/src/sync_cli.rs",
       "before": "client::local_history_home(\"Sync recovery\")?;",
@@ -10209,10 +10244,17 @@
       "expect": ["routing.threshold"],
       "expectBroken": ["routing.threshold"]
     },
+    "mission.private-hook-message": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "The native approval hook left this request to you.",
+      "after": "The hook left the choice to you.",
+      "expect": ["health.native-approval"],
+      "expectBroken": []
+    },
     "mission.private-escalation": {
       "path": "crates/vapor/src/approvals.rs",
-      "before": "let phase = if cause.is_some() {",
-      "after": "let phase = if cause.is_none() {",
+      "before": "let phase = if self.hook_owned || cause.is_some() {",
+      "after": "let phase = if self.hook_owned || cause.is_none() {",
       "expect": ["mission.private"],
       "expectBroken": ["mission.private"]
     },
