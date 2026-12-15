@@ -4538,6 +4538,8 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "socket2",
+ "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
  "zeroize",
 ]

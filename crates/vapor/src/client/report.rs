@@ -107,6 +107,7 @@ pub(crate) fn session_token_from_env() -> Option<String> {
 
 fn has_session_credential_in(present: impl Fn(&str) -> bool) -> bool {
     SESSION_CREDENTIAL_ENVS.iter().any(|name| present(name))
+        || present(super::session_access::LINK_ENV)
 }
 
 /// Whether any session credential environment variable is present (even if empty).
@@ -123,7 +124,7 @@ fn session_token_strict(
     }
     if has_session_credential_in(present) {
         return Err(
-            "The session credential environment variable is set but empty; refusing to use the person's local token."
+            "The session credential is empty or unavailable. Vapor cannot use the person's local token here."
                 .into(),
         );
     }
@@ -173,6 +174,9 @@ enum Kind {
 
 struct State {
     route: Route,
+    /// Only the wrapper that attempted the launch report can request its
+    /// roles. Keep the report ID, never a copy of the event or its contents.
+    enrollment: Option<Enrollment>,
     /// The wrapper token, and the session it was issued for.
     wrapper: Option<(String, String)>,
     selection_actions: bool,
@@ -186,6 +190,41 @@ struct State {
     types: Option<Vec<String>>,
     /// When `types` was read. `None` once the daemon may have restarted.
     types_at: Option<tokio::time::Instant>,
+}
+
+struct Enrollment {
+    endpoint: DaemonEndpoint,
+    session: String,
+    report_id: String,
+    offered: u64,
+    candidate: u64,
+    last_attempt: Option<tokio::time::Instant>,
+}
+
+impl Enrollment {
+    // A start can miss the host. Any later person-authenticated report can
+    // then get the first pair and lose its reply. Give those reports consecutive
+    // suffixes so we retain all possible IDs without keeping a list or events.
+    fn id(&self, n: u64) -> String {
+        if n == 0 {
+            self.report_id.clone()
+        } else {
+            format!("{}.{n:x}", self.report_id)
+        }
+    }
+
+    fn reserve(&mut self) -> String {
+        self.offered += 1;
+        self.id(self.offered)
+    }
+
+    fn conflict(&mut self) {
+        self.candidate = if self.candidate < self.offered {
+            self.candidate + 1
+        } else {
+            0
+        };
+    }
 }
 
 impl State {
@@ -281,6 +320,7 @@ impl Reports {
         Self {
             state: tokio::sync::Mutex::new(State {
                 route: Route::Unknown,
+                enrollment: None,
                 wrapper: None,
                 selection_actions: false,
                 session_input: false,
@@ -375,6 +415,148 @@ impl Reports {
         self.state.lock().await.wrapper_for(session)
     }
 
+    pub(super) fn can_enroll(&self, ep: &DaemonEndpoint) -> bool {
+        !self.in_session
+            && self.auth.is_none()
+            && (DaemonEndpoint::parse(super::DEFAULT_DAEMON_URL).as_ref() == Ok(ep)
+                || ep
+                    .surface_target()
+                    .is_ok_and(|(target, _)| target.starts_with("unix:///")))
+    }
+
+    fn next_report_id(&self) -> String {
+        format!(
+            "{}-{}",
+            self.prefix,
+            self.next.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn install_roles(&self, state: &mut State, session: &str, issued: &Value) {
+        let Some(wrapper) = issued["wrapper_token"].as_str() else {
+            return;
+        };
+        state.wrapper = Some((wrapper.to_owned(), session.to_owned()));
+        *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = issued["session_token"]
+            .as_str()
+            .map(|token| (token.to_owned(), session.to_owned()));
+        self.advance_wrapper_generation();
+    }
+
+    fn forget_roles(&self, state: &mut State, retrying: Option<&str>) {
+        if let Some((_, session)) = state.wrapper.take()
+            && let Some(attempt) = &mut state.enrollment
+            && attempt.session == session
+        {
+            // Start a fresh sequence only for a rejected, known pair. A
+            // refusal of the person's request cannot discard uncertain IDs.
+            attempt.report_id = retrying.map_or_else(|| self.next_report_id(), str::to_owned);
+            attempt.offered = 0;
+            attempt.candidate = 0;
+        }
+        *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        state.types_at = None;
+        self.advance_wrapper_generation();
+    }
+
+    /// A watch can return a late 401 after a report replaced the pair.
+    pub(super) async fn refused_wrapper(&self, session: &str, token: &str) {
+        let mut state = self.state.lock().await;
+        if state
+            .wrapper
+            .as_ref()
+            .is_some_and(|(value, owner)| value == token && owner == session)
+        {
+            self.forget_roles(&mut state, None);
+        }
+    }
+
+    /// The local watch, never a child request, drives idle enrollment. Use
+    /// only the launch report's own origin, session and authentication policy.
+    pub(super) async fn recover_roles(
+        &self,
+        ep: &DaemonEndpoint,
+        session: &str,
+        host: &str,
+        instance: &str,
+    ) -> bool {
+        use vapor_proto::session_approval::{ReportEnrollment, ReportRole};
+        let mut state = self.state.lock().await;
+        let Some(attempt) = &state.enrollment else {
+            return false;
+        };
+        if state.wrapper.is_some()
+            || attempt.session != session
+            || &attempt.endpoint != ep
+            || attempt
+                .last_attempt
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(1))
+        {
+            return false;
+        }
+        let Ok((token, Kind::Person)) = self.token(&state, session) else {
+            return false;
+        };
+        let Some(birth) = vapor_os::peer::process_birth(std::process::id()) else {
+            return false;
+        };
+        let req = ReportEnrollment {
+            session_id: session.to_owned(),
+            report_id: attempt.id(attempt.candidate),
+            host_id: host.to_owned(),
+            instance: instance.to_owned(),
+            birth,
+        };
+        let Ok(body) = serde_json::to_vec(&req) else {
+            return false;
+        };
+        // A rejected pair advances the generation and wakes the watcher.
+        // Even a host that rejects every pair cannot make it spin.
+        if let Some(attempt) = &mut state.enrollment {
+            attempt.last_attempt = Some(tokio::time::Instant::now());
+        }
+        let timeout = Duration::from_millis(500);
+        let Ok(answer) = http_request_async_with_auth(
+            ep,
+            "POST",
+            "/v2/events/reports/enroll",
+            Some(&body),
+            Some(&token),
+            timeout,
+            timeout,
+        )
+        .await
+        else {
+            return false;
+        };
+        // Only an explicit conflict rules out this report. A lost enrollment
+        // reply can be retried with the same ID. Retain the one-second limit.
+        if answer.status == 409
+            && let Some(attempt) = &mut state.enrollment
+        {
+            attempt.conflict();
+        }
+        if answer.status != 200 || answer.body.len() > 1024 {
+            return false;
+        }
+        let Ok(issued) = serde_json::from_slice::<Value>(&answer.body) else {
+            return false;
+        };
+        if issued["session_token"]
+            .as_str()
+            .and_then(|v| ReportRole::Session.parts(v))
+            .is_none()
+            || issued["wrapper_token"]
+                .as_str()
+                .and_then(|v| ReportRole::Wrapper.parts(v))
+                .is_none()
+        {
+            return false;
+        }
+        self.install_roles(&mut state, session, &issued);
+        state.wrapper.is_some()
+    }
+
     /// The session token the daemon issued for `session`, once a report brought it.
     pub(crate) fn session_token_for(&self, session: &str) -> Option<String> {
         self.session_token
@@ -391,7 +573,7 @@ impl Reports {
     fn token(&self, state: &State, session: &str) -> Result<(String, Kind), String> {
         if self.in_session {
             return Err(
-                "VAPOR_SESSION_TOKEN or VAPOR_SESSION_CREDENTIAL is set, and a session token cannot report a session"
+                "a session credential is set (VAPOR_SESSION_TOKEN, VAPOR_SESSION_CREDENTIAL, or VAPOR_SESSION_LINK_CREDENTIAL) and cannot report a session"
                     .into(),
             );
         }
@@ -434,6 +616,21 @@ impl Reports {
             return Sent::UseV1;
         };
         let mut state = self.state.lock().await;
+        let mut id = self.next_report_id();
+        // Reserve the ID even if the metadata probe loses its reply. The
+        // watcher independently requires an offer from the original host.
+        if matches!(event, PoolEvent::SessionStarted { .. }) {
+            state.enrollment = self.can_enroll(ep).then(|| Enrollment {
+                endpoint: ep.clone(),
+                session: session.to_owned(),
+                report_id: id.clone(),
+                offered: 0,
+                candidate: 0,
+                last_attempt: None,
+            });
+        } else if matches!(event, PoolEvent::SessionEnded { .. }) {
+            state.enrollment = None;
+        }
         let mut rechecked = false;
         loop {
             if state.route == Route::Unknown {
@@ -524,12 +721,7 @@ impl Reports {
             }
             break;
         }
-        let id = format!(
-            "{}-{}",
-            self.prefix,
-            self.next.fetch_add(1, Ordering::Relaxed)
-        );
-        let body = json!({ "id": id, "type": event_type, "event": event }).to_string();
+        let mut body = None;
         let mut refused = false;
         let mut retries = self.retries.iter();
         loop {
@@ -540,6 +732,17 @@ impl Reports {
                     return Sent::UseV1;
                 }
             };
+            let body = body.get_or_insert_with(|| {
+                if kind == Kind::Person
+                    && let Some(attempt) = &mut state.enrollment
+                    && attempt.session == session
+                    && &attempt.endpoint == ep
+                    && attempt.report_id != id
+                {
+                    id = attempt.reserve();
+                }
+                json!({ "id": id, "type": event_type, "event": event }).to_string()
+            });
             let answer = http_request_async_with_auth(
                 ep,
                 "POST",
@@ -555,15 +758,8 @@ impl Reports {
                     let issued = (kind == Kind::Person)
                         .then(|| serde_json::from_slice::<Value>(&answer.body).ok())
                         .flatten();
-                    if let Some(issued) = issued
-                        && let Some(wrapper) = issued["wrapper_token"].as_str()
-                    {
-                        state.wrapper = Some((wrapper.to_owned(), session.to_owned()));
-                        self.advance_wrapper_generation();
-                        if let Some(token) = issued["session_token"].as_str() {
-                            *self.session_token.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some((token.to_owned(), session.to_owned()));
-                        }
+                    if let Some(issued) = issued {
+                        self.install_roles(&mut state, session, &issued);
                     }
                     return Sent::Done;
                 }
@@ -577,10 +773,7 @@ impl Reports {
                 // local token: present the local token, read again, once.
                 Ok(answer) if answer.status == 401 && !refused => {
                     refused = true;
-                    state.wrapper = None;
-                    self.advance_wrapper_generation();
-                    // A daemon that restarted may be a newer one.
-                    state.types_at = None;
+                    self.forget_roles(&mut state, Some(&id));
                 }
                 // The daemon's own words are never printed: a listener on its port
                 // could send anything.
@@ -901,6 +1094,107 @@ mod tests {
         );
     }
 
+    // spec[verify files.agents.scoped-access]
+    #[test]
+    fn enrollment_requires_a_local_wrapper_without_a_configured_bearer() {
+        for (url, allowed) in [
+            (super::super::DEFAULT_DAEMON_URL, true),
+            ("unix:///host.sock", true),
+            ("http://127.0.0.1:8000", false),
+            ("https://127.0.0.1:7845", false),
+            ("http://remote.invalid", false),
+        ] {
+            let ep = match DaemonEndpoint::parse(url) {
+                Err(_) if url.starts_with("unix:") => continue,
+                result => result.unwrap(),
+            };
+            let normal = Reports::new(None, false, None, vec![]);
+            let nested = Reports::new(None, true, None, vec![]);
+            let configured = Reports::new(None, false, Some("fixture".to_owned()), vec![]);
+            assert_eq!(normal.can_enroll(&ep), allowed);
+            assert!(!nested.can_enroll(&ep) && !configured.can_enroll(&ep));
+        }
+    }
+
+    // spec[verify files.agents.scoped-access]
+    #[tokio::test]
+    async fn a_later_report_can_own_the_lost_enrollment_reply() {
+        let file = token_file("lost", "");
+        let reports = Reports::new(Some(file.path()), false, None, vec![])
+            .for_test(Duration::from_secs(2), Box::new(Screen::default()));
+        let Ok(local) = DaemonEndpoint::parse("unix:///unavailable.sock") else {
+            return;
+        };
+        reports.state.lock().await.route = Route::Reports;
+        assert_eq!(reports.send(&local, &started("s1")).await, Sent::UseV1);
+        assert!(!reports.holds_wrapper_token().await);
+
+        // A never arrived. B is applied but loses its answer. C receives a
+        // normal acknowledgment without the pair, which belongs only to B.
+        let issued = Mutex::new(None::<Value>);
+        let (ep, seen) = mock(Arc::new(move |r: &Seen| {
+            let mut owner = issued.lock().unwrap();
+            if r.line.starts_with("POST /v2/events/reports ") {
+                return if owner.is_none() {
+                    *owner = Some(r.body["id"].clone());
+                    (1, json!({}))
+                } else {
+                    (200, json!({}))
+                };
+            }
+            if r.line.starts_with("POST /v2/events/reports/enroll ")
+                && owner.as_ref() == Some(&r.body["report_id"])
+            {
+                return (200, json!({
+                    "wrapper_token": format!("vapor-wrapper-{}.{}", "1".repeat(16), "a".repeat(64)),
+                    "session_token": format!("vapor-session-{}.{}", "2".repeat(16), "b".repeat(64)),
+                }));
+            }
+            (409, json!({}))
+        })).await;
+        // Redirect only this fixture's reserved enrollment to the mock.
+        reports
+            .state
+            .lock()
+            .await
+            .enrollment
+            .as_mut()
+            .unwrap()
+            .endpoint = ep.clone();
+        std::fs::write(file.path(), "fixture").unwrap();
+        let activity = PoolEvent::SessionStatus {
+            session_id: SessionId("s1".into()),
+            activity: vapor_proto::SessionActivity::Working,
+            attention: None,
+            detail: None,
+        };
+        for _ in 0..2 {
+            assert_eq!(reports.send(&ep, &activity).await, Sent::Done);
+        }
+        for _ in 0..3 {
+            reports
+                .state
+                .lock()
+                .await
+                .enrollment
+                .as_mut()
+                .unwrap()
+                .last_attempt = None;
+            if reports.recover_roles(&ep, "s1", "host", "instance").await {
+                break;
+            }
+        }
+        assert!(reports.session_token_for("s1").is_some());
+        assert!(reports.holds_wrapper_token().await);
+        let log = seen.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|r| r.body.get("event").is_some()).count(),
+            2
+        );
+        assert_ne!(log[0].body["id"], log[1].body["id"]);
+        assert_eq!(log.last().unwrap().body["report_id"], log[0].body["id"]);
+    }
+
     // An older daemon gets v1, silently. A daemon that restarted refuses the wrapper
     // token: the same report goes again with the local token, read afresh. A report
     // the daemon did not answer goes again with the same id. A refusal sends that
@@ -937,7 +1231,7 @@ mod tests {
                 );
             }
             match seen.bearer.as_deref() {
-                Some("local-1") => (200, json!({"wrapper_token": "w-1"})),
+                Some("local-1") => (200, json!({"wrapper_token": "w-1", "session_token":"s-1"})),
                 Some("local-2") => (200, json!({"wrapper_token": "w-2"})),
                 Some("w-2") => (200, json!({})),
                 _ => (401, json!({"error": "unknown token"})),
@@ -947,6 +1241,7 @@ mod tests {
         let reports = Reports::new(Some(file.path()), false, None, vec![Duration::ZERO]);
         assert_eq!(reports.send(&ep, &started("s1")).await, Sent::Done);
         let first_role = reports.wrapper_generation();
+        assert!(reports.session_token_for("s1").is_some());
         // The daemon restarts: it forgets w-1 and writes a new local token.
         std::fs::write(&file, "local-2").unwrap();
         let titled = PoolEvent::SessionTitle {
@@ -955,6 +1250,15 @@ mod tests {
         };
         assert_eq!(reports.send(&ep, &titled).await, Sent::Done);
         assert_ne!(reports.wrapper_generation(), first_role);
+        // The old long poll can finish after this replacement. It cannot
+        // invalidate either the replacement or a different session's pair.
+        let renewed = reports.wrapper_generation();
+        reports.refused_wrapper("s1", "w-1").await;
+        reports.refused_wrapper("s2", "w-2").await;
+        assert_eq!(reports.wrapper_generation(), renewed);
+        assert!(reports.holds_wrapper_token().await);
+        // A replacement that did not issue a session role cannot reuse the old one.
+        assert!(reports.session_token_for("s1").is_none());
         let seen_now = seen.lock().unwrap().clone();
         let tail: Vec<_> = seen_now[2..]
             .iter()
@@ -1242,12 +1546,17 @@ mod tests {
     #[test]
     fn session_credential_survives_token_env_filtering() {
         // Codex's shell_environment_policy default excludes match *KEY*, *SECRET*, and *TOKEN*.
-        let upper = SESSION_CREDENTIAL_ENV.to_ascii_uppercase();
-        for forbidden in ["KEY", "SECRET", "TOKEN"] {
-            assert!(
-                !upper.contains(forbidden),
-                "{SESSION_CREDENTIAL_ENV} must not match *{forbidden}*"
-            );
+        for name in [
+            SESSION_CREDENTIAL_ENV,
+            super::super::session_access::LINK_ENV,
+        ] {
+            let upper = name.to_ascii_uppercase();
+            for forbidden in ["KEY", "SECRET", "TOKEN"] {
+                assert!(
+                    !upper.contains(forbidden),
+                    "{name} must not match *{forbidden}*"
+                );
+            }
         }
 
         // Primary variable wins when present.
@@ -1277,7 +1586,10 @@ mod tests {
         assert_eq!(session_token_from(|_| None), None);
 
         // Blank credential env vars still mark session context and refuse local-token fallback.
-        for env_name in SESSION_CREDENTIAL_ENVS {
+        for env_name in SESSION_CREDENTIAL_ENVS
+            .iter()
+            .chain([&super::super::session_access::LINK_ENV])
+        {
             for blank in ["", "   \n"] {
                 let present = |name: &str| name == *env_name;
                 let lookup = |name: &str| (name == *env_name).then(|| blank.to_owned());

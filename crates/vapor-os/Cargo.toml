@@ -8,6 +8,8 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
+# Socket peer identification for a local wrapper and its child commands.
+local-reply = ["dep:tokio"]
 # On-demand desktop host measurements, linked only by clients that read them.
 host-health = [
     "dep:serde",
@@ -30,6 +32,7 @@ secrets = ["dep:base64", "dep:rand", "dep:sha2", "dep:zeroize"]
 test-store = ["secrets"]
 
 [dependencies]
+tokio = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 rusqlite = { version = "0.41", optional = true, features = ["blob"] }
 base64 = { workspace = true, optional = true }
@@ -57,6 +60,7 @@ seccompiler = "0.5"
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading"] }
 
 [dev-dependencies]
+tempfile = "3"
 base64 = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }

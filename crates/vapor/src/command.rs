@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient};
+use crate::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient, spawn_session_task};
 use crate::cloud::{
     cloud_status, link_cloud_from_stdin, login_cloud, logout_cloud, unlink_cloud_from_stdin,
 };
@@ -2755,7 +2755,7 @@ async fn run_provider(
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
     let settling = Arc::clone(&input);
-    let event_sender = tokio::spawn(async move {
+    let event_sender = spawn_session_task(&handle, async move {
         while let Some(message) = event_rx.recv().await {
             match message {
                 ToDaemon::Event(event, settled) => {
@@ -2912,14 +2912,17 @@ async fn run_provider(
                 crate::autopilot::INBOX_SESSION_ENDED,
             ));
         };
-        let poller = tokio::spawn(poll_inbox(
-            fetch,
-            Arc::clone(&idle),
-            inbox_recipient.wake.clone(),
-            messages,
-            stopped,
-            lost,
-        ));
+        let poller = spawn_session_task(
+            &handle,
+            poll_inbox(
+                fetch,
+                Arc::clone(&idle),
+                inbox_recipient.wake.clone(),
+                messages,
+                stopped,
+                lost,
+            ),
+        );
         (
             poller,
             stop,
@@ -2960,7 +2963,7 @@ async fn run_provider(
                 let request = vapor_proto::session_approval::CheckpointReminder {
                     run: run.clone(), instance: instance.clone(), after_ms, witness
                 };
-                runtime.spawn(async move {
+                spawn_session_task(&runtime, async move {
                     tokio::select! {
                         biased;
                         _ = tx.closed() => {},
@@ -2972,6 +2975,15 @@ async fn run_provider(
         });
 
     let local_host = client.endpoint().is_some_and(|ep| ep.is_local());
+    let local_access = client
+        .session_access_endpoint()
+        .filter(|ep| {
+            ep.is_local()
+                && !ep.is_tls()
+                && !config.private_mailbox
+                && std::env::var_os(crate::swap::SESSION_ID_ENV).is_none()
+        })
+        .cloned();
     let outcome = tokio::task::spawn_blocking(move || {
         let register_id = attach_task_id.clone();
         let register = move |pid,
@@ -3070,11 +3082,12 @@ async fn run_provider(
                     .is_none_or(tokio::task::JoinHandle::is_finished)
                 {
                     let client = probe_client.clone();
-                    *slot = Some(probe_handle.spawn(async move {
+                    *slot = Some(spawn_session_task(&probe_handle, async move {
                         let _ = client.probe().await;
                     }));
                 }
             })
+            .with_local_session_access(local_access)
             .with_session_token_source({
                 let session = token_session.clone();
                 move || token_client.session_token_for(&session)

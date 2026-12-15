@@ -6,15 +6,13 @@
 //! in its memory and uses for that session's lifecycle reports, and a session token
 //! for the agent inside the session.
 //!
-//! Both are issued in the answer to the first report sent with the local token for a
-//! session, and again only to a repeat of that same report, and live in the daemon's
-//! memory only, until it restarts or drops the pair for room. A daemon that restarts forgets them; the wrapper finds
-//! out from the 401 on its next report and presents the local token again, which
-//! the daemon writes afresh at each start, and receives a new pair. Holding them in
-//! memory means no copy of a token is ever on disk.
+//! The first local report receives both roles. A repeat or the registered
+//! wrapper's enrollment request must name the same report ID. The daemon
+//! holds the pair in memory until it restarts or drops the pair for room.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex as StdMutex;
+use vapor_proto::session_approval::ReportRole;
 
 /// Who wrote a request, as its token says. The page guard adds it to every request
 /// that changes state; routes take the writer from here, never from the body.
@@ -39,12 +37,8 @@ impl Writer {
     }
 }
 
-const WRAPPER_PREFIX: &str = "vapor-wrapper-";
-const SESSION_PREFIX: &str = "vapor-session-";
-/// Hex digits in a token's public id, which finds it, and in its secret, which is
-/// compared in constant time.
-const ID_LEN: usize = 16;
-const SECRET_LEN: usize = 64;
+const WRAPPER_PREFIX: &str = ReportRole::Wrapper.prefix();
+const SESSION_PREFIX: &str = ReportRole::Session.prefix();
 
 /// The most sessions the daemon holds tokens for. Past it the least recently used
 /// pair is dropped; its wrapper presents the local token again on its next report.
@@ -130,10 +124,6 @@ fn random_hex(len: usize) -> std::io::Result<String> {
     Ok(hex)
 }
 
-fn is_hex(value: &str, len: usize) -> bool {
-    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 impl TokenNotes {
     fn lock(&self) -> std::sync::MutexGuard<'_, Tokens> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
@@ -164,8 +154,14 @@ impl TokenNotes {
         {
             tokens.drop_pair(&oldest);
         }
-        let (wrapper_id, session_id) = (random_hex(ID_LEN)?, random_hex(ID_LEN)?);
-        let (wrapper_secret, session_secret) = (random_hex(SECRET_LEN)?, random_hex(SECRET_LEN)?);
+        let (wrapper_id, session_id) = (
+            random_hex(ReportRole::ID_LEN)?,
+            random_hex(ReportRole::ID_LEN)?,
+        );
+        let (wrapper_secret, session_secret) = (
+            random_hex(ReportRole::SECRET_LEN)?,
+            random_hex(ReportRole::SECRET_LEN)?,
+        );
         let pair = Pair {
             selection: None,
             wrapper: format!("{WRAPPER_PREFIX}{wrapper_id}.{wrapper_secret}"),
@@ -218,14 +214,13 @@ impl TokenNotes {
     /// The writer a presented token stands for, if the daemon issued it. The public
     /// id finds the token; the secret is compared in constant time.
     pub(crate) fn resolve(&self, presented: &str) -> Option<Writer> {
-        let (wrapper, rest) = match presented.strip_prefix(WRAPPER_PREFIX) {
-            Some(rest) => (true, rest),
-            None => (false, presented.strip_prefix(SESSION_PREFIX)?),
+        let wrapper = presented.starts_with(WRAPPER_PREFIX);
+        let role = if wrapper {
+            ReportRole::Wrapper
+        } else {
+            ReportRole::Session
         };
-        let (id, secret) = rest.split_once('.')?;
-        if !is_hex(id, ID_LEN) || !is_hex(secret, SECRET_LEN) {
-            return None;
-        }
+        let (id, secret) = role.parts(presented)?;
         let mut tokens = self.lock();
         let entry = tokens.by_id.get(id)?;
         if entry.wrapper != wrapper

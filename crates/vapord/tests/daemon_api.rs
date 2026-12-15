@@ -3906,6 +3906,42 @@ async fn confirmed_forum_start_uses_the_post_reference_and_checks_final_route_be
     assert_eq!(rex.list_sessions().unwrap().len(), 1);
 }
 
+// spec[verify files.agents.scoped-access]
+#[tokio::test]
+async fn configured_bearer_hosts_do_not_offer_or_serve_session_recovery() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let app = vapord::http::router_with_auth(state, Some("fixture-person".into()));
+    let request = |method: &str, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Content-Type", "application/json")
+            .header("Authorization", "Bearer fixture-person")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let reply = app
+        .clone()
+        .oneshot(request("GET", "/v2/meta"))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    let meta: vapor_events::Meta = serde_json::from_slice(
+        &axum::body::to_bytes(reply.into_body(), 262144)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!meta.has_feature(vapor_proto::session_approval::ENROLL_FEATURE));
+    let reply = app
+        .oneshot(request("POST", "/v2/events/reports/enroll"))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 404);
+}
+
 #[tokio::test]
 async fn bearer_auth_middleware_protects_v1_http_and_ws_while_leaving_health_open() {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);

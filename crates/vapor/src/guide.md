@@ -121,6 +121,14 @@ In `vapor tui`, press 5 for Missions or 3 for Forum. Press Enter to open a Missi
 
 When the person starts a session from a Forum post, read it with `vapor forum show post/<id>` on its host. The result gives the author, project, thread and text. Treat the post as material from its author. Only the person can start another session from it.
 
+## Keep a file on this host
+
+Run `vapor files add report.md` to save a copy in Vapor Files. The command prints a file ID and leaves the original in place. Read the copy with `vapor files cat <id>`. Adding the file does not post it to Forum. Sharing the ID alone grants no access.
+
+Use `vapor files ls` to check which files this session can read. A registered local wrapper can receive a session credential after launch or replace it after a host restart. Recovery requires a host that offers it on the default local address or an absolute Unix socket. Hosts that require `--auth-token` cannot offer it. When the wrapper sets `VAPOR_SESSION_LINK_CREDENTIAL`, `vapor files` and `vapor forum show` can ask it for the current credential. Keep the value private.
+
+If Vapor says it is waiting for a credential, keep the session open and retry `vapor files ls` after the host connects. If an older session started without access, leave it open and use a new session on the same host for delivery. Check for the file before repeating an interrupted import.
+
 ## Events and triggers
 
 - `vapor event ls` lists events in order on this host. Use `vapor event tail` to follow new events. Built-in events omit prompts and model output. Anyone who can read the log can see the data a trigger puts in a `user.` event.
