@@ -4302,7 +4302,11 @@ mod unix_e2e {
             script_b.to_string_lossy().into_owned(),
         );
         let host_out = SharedBuf::default();
+        let (report, registrations) = std::sync::mpsc::channel();
         let outcome = PtySessionRunner::new(config, store)
+            .with_active_spawn_callback(move |_, _, id, provider, _| {
+                report.send((id.clone(), provider)).unwrap();
+            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.provider == ProviderKind::Codex {
                     b.clone()
@@ -4327,6 +4331,15 @@ mod unix_e2e {
             "Claude's options reached Codex: {args:?}"
         );
         let receipt = &outcome.handoff_receipts[0];
+        let clients: Vec<_> = registrations.try_iter().collect();
+        assert_eq!(
+            clients.first(),
+            Some(&(AccountId("claude:a".into()), ProviderKind::Claude))
+        );
+        assert_eq!(
+            clients.last(),
+            Some(&(receipt.to_account.clone(), receipt.to_provider))
+        );
         assert_eq!(receipt.to_provider, ProviderKind::Codex);
     }
 

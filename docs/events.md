@@ -223,7 +223,7 @@ For v2 event reports and trigger writes, the daemon identifies the writer throug
 The first report normally uses the person's local token. If the session has no token pair, the response gives the wrapper one credential for reporting and another for the session. A retry of that first report can recover the pair. Other reports sent with the person's credential get no pair while this one exists.
 
 - **Wrapper credential.** The wrapper keeps it in memory and uses it for later reports. It never passes this credential to the client.
-- **Session credential.** The first client is already running when the response arrives. A client launched later, for example after a harness switch, can receive `VAPOR_SESSION_TOKEN`. A nested wrapper with that variable set uses v1 for reports and tells you why.
+- **Session credential.** The wrapper reports its start after the launch checks and waits up to three seconds before starting the first client. A client receives `VAPOR_SESSION_TOKEN` when the wrapper has the session credential at launch. A late response can reach a later client after a switch. It cannot change a running client’s environment. A nested wrapper with that variable set uses v1 for reports and tells you why.
 - **Lifetime.** The daemon keeps up to 1,024 pairs in memory. Ending a session does not immediately remove its pair. A restart forgets all pairs. At capacity, the daemon evicts the least recently used pair.
 
 ### Where local credentials apply

@@ -17,8 +17,8 @@
 //! listener on another interface, nothing here changes. The token rules keep a
 //! session's own token from answering; a program running as the same user can still
 //! read the person's local token, so they are one layer, not confinement. A client
-//! without a session token (the first client of a session, a resumed or
-//! trigger-started one, or one under an older wrapper) writes with the local token:
+//! without a session token (for example, after a late first report) writes
+//! with the local token:
 //! `open` naming a session is recorded as that session's, while any other change
 //! sent with the local token is recorded as the person's.
 
