@@ -805,12 +805,25 @@ impl Approver {
         if input.current == first && input.current == input.menu_start {
             return;
         }
+        self.menu_input(now, now_secs, input.current > first, step);
+    }
+
+    // Both observers may learn about input after opening the request.
+    // A key from earlier in this menu stops the review but cannot count
+    // as an answer to a request that had yet to appear.
+    fn menu_input(
+        &mut self,
+        now: Instant,
+        now_secs: u64,
+        on_request: bool,
+        step: &mut ApproverStep,
+    ) {
         step.keys = None;
         step.judge = None;
-        // A key read before this request may flush afterwards. It blocks
-        // automation here but cannot count as an answer to this request.
-        if input.current > first {
-            pending.person_took_over(now);
+        if on_request {
+            if let Some(pending) = self.current.as_mut() {
+                pending.person_took_over(now);
+            }
         } else if let Some(record) =
             self.leave_to_person(ReviewCause::PersonTookOver, MENU_INPUT, now_secs)
         {
@@ -1001,11 +1014,10 @@ impl Approver {
             && self.menu.first_seen.is_some_and(|start| at >= start)
         {
             self.menu.typed = true;
-            if let Some(pending) = self.current.as_mut()
-                && at >= pending.first_seen
+            if let Some(pending) = self.current.as_ref()
                 && self.menu.frame.as_ref().is_none_or(|next| at < next.since)
             {
-                pending.person_took_over(now);
+                self.menu_input(now, now_secs, at >= pending.first_seen, &mut step);
             }
         }
 
@@ -3434,6 +3446,50 @@ mod tests {
                     );
                     assert!(rig.at(22 + gap, Some(&full), Some(21 + gap)).keys.is_none());
                 }
+            }
+        }
+    }
+
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn a_late_report_of_typing_on_the_clip_blocks_the_complete_request() {
+        let clipped = codex_redraw(true);
+        let full = codex_redraw(false);
+        for gap in [0, 250] {
+            for judged in [true, false] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                rig.frame(0, Some(&clipped), 0);
+                if gap > 0 {
+                    rig.frame(2, None, 0);
+                    rig.frame(2 + gap, None, gap);
+                }
+                let id = rig.at(6 + gap, Some(&full), None).judge.unwrap().0;
+                if judged {
+                    approve(&mut rig, &id);
+                }
+                // The key at 1 ms reaches the observer one reading late.
+                let held = rig.at(22 + gap, Some(&full), Some(21 + gap));
+                assert!(held.keys.is_none() && held.judge.is_none());
+                assert_eq!(held.records[0].state, ApprovalState::Escalated);
+                assert_eq!(
+                    rig.approver.review_cause(&id),
+                    Some(ReviewCause::PersonTookOver)
+                );
+                assert!(!rig.approver.awaiting_verdict(&id));
+                assert_eq!(
+                    rig.at(26 + gap, Some(&full), Some(25 + gap)),
+                    ApproverStep::default()
+                );
+                // The key cannot prove that the later request was answered.
+                rig.prompt = true;
+                let closed = rig.at(40 + gap, None, None);
+                assert_eq!(closed.records[0].state, ApprovalState::Withdrawn);
+                rig.prompt = false;
+                assert!(
+                    rig.at(60 + gap, Some(&full), Some(59 + gap))
+                        .judge
+                        .is_some()
+                );
             }
         }
     }
