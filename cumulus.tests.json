@@ -10187,6 +10187,41 @@
       "after": "allow_cross_provider: false,\n            pin_initial_provider: false,",
       "expect": ["routing.threshold"],
       "expectBroken": ["routing.threshold"]
+    },
+    "routing.default-mission": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "mission_class: None,",
+      "after": "mission_class: Some(WorkClass::Routine),",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "routing.request-tier": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "tier: self.config.tier,\n            exclude_accounts: Vec::new(),",
+      "after": "tier: ModelTier::Standard,\n            exclude_accounts: Vec::new(),",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "routing.mission-branch": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "let Some(class) = self.config.mission_class else {",
+      "after": "let Some(class) = self.config.mission_class.or(Some(WorkClass::Routine)) else {",
+      "expect": ["routing.threshold"],
+      "expectBroken": ["routing.threshold"]
+    },
+    "mission.private-escalation": {
+      "path": "crates/vapor/src/approvals.rs",
+      "before": "let phase = if cause.is_some() {",
+      "after": "let phase = if cause.is_none() {",
+      "expect": ["mission.private"],
+      "expectBroken": ["mission.private"]
+    },
+    "routing.runner-pin": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "pin_initial_provider: false,",
+      "after": "pin_initial_provider: true,",
+      "expect": [],
+      "expectBroken": []
     }
   }
 }
