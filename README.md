@@ -77,14 +77,16 @@ For a new host, choose the CLI alone or the Mac app with the CLI. Both include t
 ```text
 Set up the Vapor CLI from https://github.com/vaportown/vapor
 on this machine. Check the OS, CPU, and any vapor on PATH.
-Reuse a working Vapor install. If another program owns that
-name or this host needs an upgrade, stop and show me the paths.
+Reuse a working install. Stop if another program owns that
+name or this host needs an upgrade.
 On a new supported host, download https://vapor.town/install.sh
 to a temporary file. Stop on an error or an empty file.
-Inspect the installer, then run it with sh. Leave out --open.
-Check the installed binary with --version. Show me its path
-and the command to open Vapor in my terminal. Leave service
-setup and importing sign-ins to me. Do not edit my shell files.
+Inspect the installer and ${VAPOR_INSTALL_DIR:-$HOME/.local/bin}.
+Stop and show me any files or links it would replace.
+Run it with sh. Leave out --open. Check the installed binary
+with --version and DO_NOT_TRACK=1 for that command only.
+Show me its path and how to open it. Leave service setup,
+sign-in import, and shell configuration to me.
 ```
 
 ### Mac app and CLI

@@ -6,7 +6,7 @@
       "path": "README.md",
       "before": "Leave out --open.",
       "after": "Add --open.",
-      "expect": ["install.first-run"]
+      "expect": ["install.directory", "install.first-run"]
     },
     "setup.heading": {
       "kind": "document",
