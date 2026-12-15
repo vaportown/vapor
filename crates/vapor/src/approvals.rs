@@ -151,6 +151,7 @@ pub const LEFT_STANDING: Duration = vapor_providers::judge::REVIEW_LIMIT;
 /// Most arrow keys sent toward the approving choice before the request is left alone.
 const MAX_MOVES: u32 = 4;
 const MOVE_FAILED: &str = "Vapor could not reach the approving choice.";
+const SESSION_DISABLED: &str = "Vapor Approve was switched off for this session.";
 
 /// Let a split redraw finish without applying the folder-trust menu's pacing to
 /// a permission request that has already been read and judged.
@@ -396,6 +397,7 @@ pub fn checked_out_branch(folder: &Path) -> Option<String> {
 struct Replacement {
     request: ApprovalRequest,
     before_display: Option<u64>,
+    interrupted: bool,
     since: Instant,
     hidden_until: Option<Instant>,
     reread_at: Option<Instant>,
@@ -567,11 +569,10 @@ impl Approver {
         if !interrupted {
             return None;
         }
-        self.leave_to_person(
-            ReviewCause::Disabled,
-            "Vapor Approve was switched off for this session.",
-            now_secs,
-        )
+        if let Some(next) = &mut self.replacement {
+            next.interrupted = true;
+        }
+        self.leave_to_person(ReviewCause::Disabled, SESSION_DISABLED, now_secs)
     }
 
     /// A new frame can arrive while preparing the review. Reconsider the
@@ -1026,17 +1027,30 @@ impl Approver {
         // even if the selection or the possible action keeps changing.
         let settle = self.pace.settle.min(APPROVAL_REDRAW_SETTLE);
         let since = self.replacement.as_ref().map_or(now, |next| next.since);
+        // A clipped first frame gets one chance to finish. Moving the
+        // pointer or repainting the clip cannot postpone the handoff.
+        let age = now.saturating_duration_since(since);
+        let elapsed = match &self.replacement {
+            Some(next) if next.request.display_limit().is_some() && request.unclear.is_some() => {
+                age.max(visible_for)
+            }
+            _ => visible_for,
+        };
+        let wait = settle.saturating_sub(elapsed);
         let overdue = self.current.is_none()
             && self.replacement.is_some()
-            && visible_for < settle
-            && now.saturating_duration_since(since) >= self.pace.answer_grace;
-        let settling = visible_for < settle && !overdue;
+            && !wait.is_zero()
+            && age >= self.pace.answer_grace;
+        let settling = !wait.is_zero() && !overdue;
         // Keep the input boundary through a clipped intermediate frame.
         // With no pending request, a lasting clip needs its own handoff.
-        if self.replacement.is_some()
+        if let Some(next) = &mut self.replacement
             && request.unclear.is_some()
             && (self.current.is_some() || settling)
         {
+            if self.current.is_none() {
+                next.reread_at = Some(now + wait);
+            }
             step.records.extend(self.incomplete(now, now_secs));
             return step;
         }
@@ -1045,11 +1059,22 @@ impl Approver {
             .as_ref()
             .is_none_or(|p| shows_new_action(&p.request, request))
         {
+            // The first frame can show a display limit that the next write
+            // removes. Give it the same short window as a replacement. Only
+            // the complete request can start a review.
+            let first_clip = request.display_limit().is_some()
+                && self.handles_requests()
+                && !facts.private_mailbox;
+            let interrupted = self
+                .replacement
+                .as_ref()
+                .is_some_and(|next| next.interrupted);
             // A competing menu can be a single write of a larger redraw.
             // Retire any unsent verdict immediately, but keep evidence of an
             // earlier write until a replacement has stayed on screen.
             if settling
-                && (self.current.is_some()
+                && (first_clip
+                    || self.current.is_some()
                     || self
                         .cleared
                         .as_ref()
@@ -1057,13 +1082,14 @@ impl Approver {
             {
                 // Keep the input boundary for the same request. Only the latest
                 // complete frame tells us how long this menu has been visible.
-                let reread_at = Some(now + (settle - visible_for));
+                let reread_at = Some(now + wait);
                 match &mut self.replacement {
                     Some(next) if next.request.same_request(request) => next.reread_at = reread_at,
                     _ => {
                         self.replacement = Some(Replacement {
                             request: request.clone(),
                             before_display: None,
+                            interrupted: interrupted || !self.session_enabled,
                             since,
                             hidden_until: None,
                             reread_at,
@@ -1097,6 +1123,7 @@ impl Approver {
             }
             let (mut pending, judge) = self.open(
                 request,
+                interrupted,
                 now,
                 now_secs,
                 provider,
@@ -1328,6 +1355,7 @@ impl Approver {
     fn open(
         &mut self,
         request: ApprovalRequest,
+        interrupted: bool,
         now: Instant,
         now_secs: u64,
         provider: ProviderKind,
@@ -1371,6 +1399,10 @@ impl Approver {
             }
             ApprovalMode::Off => {
                 record.rationale = Some("Auto-approval is off.".into());
+                Some(ReviewCause::Disabled)
+            }
+            _ if interrupted => {
+                record.rationale = Some(SESSION_DISABLED.into());
                 Some(ReviewCause::Disabled)
             }
             _ if self.route == ReviewRoute::Person => {
@@ -2632,6 +2664,18 @@ mod tests {
         }
     }
 
+    fn codex_command_menu(details: &str) -> ApprovalRequest {
+        let text = format!(
+            "  Would you like to run the following command?\n\n  Thread: /root/test\n\n  Environment: local\n\n  Reason: Private note\n\n  $ cargo test -- private-input\n{details}\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel or o to open thread"
+        );
+        vapor_vt::read_approval_request_lines(
+            VtProvider::Codex,
+            &text.lines().map(str::to_owned).collect::<Vec<_>>(),
+            96,
+        )
+        .unwrap()
+    }
+
     // spec[verify approval-request.left-needs-you]
     #[test]
     fn approval_notice_distinguishes_clipping_from_ambiguous_word_breaks() {
@@ -2652,15 +2696,7 @@ mod tests {
             ),
         ] {
             let mut rig = Rig::new(ApprovalMode::Auto);
-            let text = format!(
-                "  Would you like to run the following command?\n\n  Thread: /root/test\n\n  Environment: local\n\n  Reason: Private note\n\n  $ cargo test -- private-input\n{details}\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel or o to open thread"
-            );
-            let menu = vapor_vt::read_approval_request_lines(
-                VtProvider::Codex,
-                &text.lines().map(str::to_owned).collect::<Vec<_>>(),
-                96,
-            )
-            .unwrap();
+            let menu = codex_command_menu(details);
             assert!(menu.unclear.is_some());
             let step = rig.at(0, Some(&menu), None);
             assert!(step.judge.is_none() && step.keys.is_none());
@@ -3191,6 +3227,119 @@ mod tests {
             }
             assert_eq!(rig.frame(5_000, Some(&menu), 0), ApproverStep::default());
             assert!(rig.frame(5_015, Some(&menu), 15).judge.is_some());
+        }
+    }
+
+    fn codex_redraw(clipped: bool) -> ApprovalRequest {
+        codex_command_menu(if clipped {
+            "  [… 3 lines] ⌃g view all"
+        } else {
+            ""
+        })
+    }
+
+    // spec[verify approval-request.reread] spec[verify approval-request.review-not-needs-you]
+    #[test]
+    fn first_codex_redraw_reviews_only_the_complete_request() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let clipped = codex_redraw(true);
+        let full = codex_redraw(false);
+        assert_eq!(
+            clipped.display_limit(),
+            Some(vapor_vt::approval::DisplayLimit::HiddenLines)
+        );
+        assert_eq!(clipped.summary, full.summary);
+        assert!(full.unclear.is_none());
+        assert_eq!(rig.frame(0, Some(&clipped), 0), ApproverStep::default());
+        assert_eq!(rig.approver.notice(), None);
+        let normal = Duration::from_millis(20);
+        assert_eq!(
+            rig.approver.poll_timeout(rig.start, normal),
+            APPROVAL_REDRAW_SETTLE
+        );
+        let step = rig.frame(14, Some(&full), 0);
+        assert_eq!(step.records.len(), 1);
+        assert_eq!(step.records[0].state, ApprovalState::Reviewing);
+        let id = step.judge.unwrap().0;
+        approve(&mut rig, &id);
+        assert!(rig.frame(28, Some(&full), 14).keys.is_none());
+        assert_eq!(rig.frame(29, Some(&full), 15).keys, Some(&b"\r"[..]));
+        assert!(rig.frame(30, Some(&full), 16).keys.is_none());
+    }
+
+    // spec[verify approval-request.left-needs-you] spec[verify approval-request.once-only]
+    #[test]
+    fn first_codex_redraw_leaves_a_persistent_clip_or_input_with_the_person() {
+        let clipped = codex_redraw(true);
+        let full = codex_redraw(false);
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        assert_eq!(rig.frame(0, Some(&clipped), 0), ApproverStep::default());
+        assert_eq!(rig.frame(14, Some(&clipped), 14), ApproverStep::default());
+        let held = rig.frame(15, Some(&clipped), 15);
+        assert!(held.judge.is_none() && held.keys.is_none());
+        assert_eq!(held.records.last().unwrap().state, ApprovalState::Escalated);
+        assert_eq!(rig.frame(45, Some(&full), 30), ApproverStep::default());
+        assert!(rig.approver.waiting_on_person().is_some());
+
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        assert!(rig.menu_input(0, &clipped, 0, 0).records.is_empty());
+        rig.menu_input(5, &full, 0, 1);
+        rig.menu_input(21, &full, 16, 1);
+        assert!(rig.approver.waiting_on_person().is_some());
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn first_codex_redraw_respects_an_interruption_during_settling() {
+        let clipped = codex_redraw(true);
+        let full = codex_redraw(false);
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        assert!(rig.frame(0, Some(&clipped), 0).records.is_empty());
+        rig.approver.apply_session_policy(true, true, 1_000);
+        let held = rig.frame(12, Some(&full), 0);
+        assert!(held.judge.is_none() && held.keys.is_none());
+        let id = &held.records.last().unwrap().approval_id;
+        assert_eq!(rig.approver.review_cause(id), Some(ReviewCause::Disabled));
+        assert_eq!(rig.frame(30, Some(&full), 18), ApproverStep::default());
+    }
+
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn first_codex_redraw_cannot_delay_the_handoff_by_moving() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let mut clipped = codex_redraw(true);
+        let normal = Duration::from_millis(20);
+        for ms in [0, 7, 14] {
+            clipped.selected ^= 1;
+            assert_eq!(rig.frame(ms, Some(&clipped), 0), ApproverStep::default());
+            assert_eq!(
+                rig.approver
+                    .poll_timeout(rig.start + Duration::from_millis(ms), normal),
+                APPROVAL_REDRAW_SETTLE - Duration::from_millis(ms)
+            );
+        }
+        let held = rig.frame(15, Some(&clipped), 1);
+        assert!(held.judge.is_none() && held.keys.is_none());
+        assert_eq!(held.records.last().unwrap().state, ApprovalState::Escalated);
+        assert!(rig.approver.waiting_on_person().is_some());
+    }
+
+    // spec[verify approval-request.reread] spec[verify approval-request.left-needs-you]
+    #[test]
+    fn first_codex_redraw_never_delays_a_request_reserved_for_the_person() {
+        for (mode, route, private) in [
+            (ApprovalMode::Off, ReviewRoute::Terminal, false),
+            (ApprovalMode::Auto, ReviewRoute::Native, false),
+            (ApprovalMode::Auto, ReviewRoute::Person, false),
+            (ApprovalMode::Auto, ReviewRoute::Terminal, true),
+        ] {
+            let mut rig = Rig::new(mode);
+            rig.facts.private_mailbox = private;
+            rig.approver.set_review_route(route);
+            let held = rig.frame(0, Some(&codex_redraw(true)), 0);
+            assert!(held.judge.is_none() && held.keys.is_none());
+            assert_eq!(held.records.last().unwrap().state, ApprovalState::Escalated);
+            assert!(rig.approver.waiting_on_person().is_some());
         }
     }
 
