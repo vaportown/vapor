@@ -118,13 +118,23 @@ END;
 
 /// The table `/v1/forum/search` ranks with: the same columns and tokenizer as
 /// `vapor.db`'s `_vapor_search_fts`, so its BM25 order is unchanged.
+/// Only source rows participate. Their rowids preserve the order of ties.
+/// Both layouts support the same inserts, deletes, and queries, so leave a
+/// populated v1 table in place and share text on the next ordinary rebuild.
+// spec[impl search.index.derived+2]
+// spec[impl search.cli.old-form]
 const LEGACY_FTS_SQL: &str = r#"
+CREATE VIEW IF NOT EXISTS legacy_content AS
+    SELECT source_rowid, source AS doc_id, source_kind AS kind, project, title, text AS body
+    FROM docs WHERE source_rowid IS NOT NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS legacy_fts USING fts5(
     doc_id UNINDEXED,
     kind UNINDEXED,
     project,
     title,
-    body
+    body,
+    content='legacy_content',
+    content_rowid='source_rowid'
 );
 "#;
 

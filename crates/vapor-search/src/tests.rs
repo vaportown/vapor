@@ -62,6 +62,12 @@ fn synced(db: &VaporStore) -> SearchIndex {
 
 /// Everything the index holds, in a form two indexes can be compared by.
 fn snapshot(index: &SearchIndex) -> Vec<String> {
+    // A scan without MATCH can read only the external content. Compare the
+    // index itself with the source rows as well, including after deletions.
+    index
+        .conn
+        .exec_batch("INSERT INTO legacy_fts(legacy_fts, rank) VALUES('integrity-check', 1)")
+        .unwrap();
     let mut out = Vec::new();
     for sql in [
         "SELECT rowid, doc_id, kind, project, title, body FROM legacy_fts ORDER BY rowid",
@@ -104,6 +110,58 @@ fn fts5_and_the_trigram_tokenizer_come_from_the_linked_sqlite() {
         },
         "SQLite {version}"
     );
+}
+
+// spec[verify search.index.derived+2]
+// spec[verify search.cli.old-form]
+#[test]
+fn forum_search_reuses_document_text_and_keeps_older_indexes_readable() {
+    let db = store_with_posts("text");
+    let mut compact = synced(&db);
+    let stores_a_second_copy = |index: &SearchIndex| {
+        !index
+            .conn
+            .query(
+                "SELECT 1 FROM sqlite_master WHERE name='legacy_fts_content'",
+                &[],
+            )
+            .unwrap()
+            .is_empty()
+    };
+    assert!(!stores_a_second_copy(&compact));
+
+    // A pre-upgrade index has a content table and may be ahead of the
+    // surviving log. Keep it in place until the next ordinary rebuild.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    {
+        let mut old = SearchIndex::open(&path).unwrap();
+        old.conn
+            .exec_batch(
+                "DROP TABLE legacy_fts;
+                 DROP VIEW IF EXISTS legacy_content;
+                 CREATE VIRTUAL TABLE legacy_fts USING fts5(
+                   doc_id UNINDEXED, kind UNINDEXED, project, title, body);",
+            )
+            .unwrap();
+        follow(&mut old, &db);
+    }
+    let mut old = SearchIndex::open(&path).unwrap();
+    assert!(stores_a_second_copy(&old));
+    assert_eq!(snapshot(&old), snapshot(&compact));
+    for body in ["coast and relay", "relay only"] {
+        db.index_document("memo", "post", "design", "Map", body, false)
+            .unwrap();
+        follow(&mut old, &db);
+        follow(&mut compact, &db);
+        assert_eq!(snapshot(&old), snapshot(&compact));
+        for project in [None, Some("design")] {
+            assert_eq!(
+                old.forum_search(project, "coast", None, 10).unwrap(),
+                compact.forum_search(project, "coast", None, 10).unwrap()
+            );
+        }
+    }
 }
 
 // spec[verify search.index.derived+2]
