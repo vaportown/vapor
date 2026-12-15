@@ -49,6 +49,8 @@ pub fn sqlite_files_current(
     Ok(true)
 }
 
+#[cfg(feature = "paired-browser")]
+pub mod browser_channel;
 pub mod command_output;
 pub mod embedding_power;
 pub mod host;

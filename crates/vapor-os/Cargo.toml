@@ -10,6 +10,8 @@ repository.workspace = true
 [features]
 # Socket peer identification for a local wrapper and its child commands.
 local-reply = ["dep:tokio"]
+# Private, single-message channel to the native Browser on a paired Mac.
+paired-browser = ["dep:tokio"]
 # On-demand desktop host measurements, linked only by clients that read them.
 host-health = [
     "dep:serde",

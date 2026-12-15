@@ -23,6 +23,9 @@ pub fn device_identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+pub const BROWSER_VIEW_FEATURE: &str = "browser-view-stills-v1";
+pub const BROWSER_VIEW_AUDIENCE: &str = "vapor.browser.view.v1";
+
 impl PairedSessionAudience {
     pub fn valid(&self) -> bool {
         self.audience == PAIRED_AUDIENCE && self.current_pair()
@@ -30,6 +33,10 @@ impl PairedSessionAudience {
 
     pub fn valid_for_fuel(&self) -> bool {
         self.audience == crate::fuel_views::PAIRED_FUEL_AUDIENCE && self.current_pair()
+    }
+
+    pub fn valid_for_browser(&self) -> bool {
+        self.audience == BROWSER_VIEW_AUDIENCE && self.current_pair()
     }
 
     fn current_pair(&self) -> bool {

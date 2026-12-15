@@ -25,7 +25,7 @@ vapor-notify = { workspace = true }
 vapor-triggers = { workspace = true }
 vapor-core = { workspace = true }
 vapor-providers = { workspace = true }
-vapor-os = { workspace = true, features = ["secrets"] }
+vapor-os = { workspace = true, features = ["secrets", "paired-browser"] }
 vapor-tls = { workspace = true }
 vapor-telemetry = { workspace = true }
 vapor-update = { workspace = true }

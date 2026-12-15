@@ -442,6 +442,9 @@ pub async fn run_relay_session(
     state.sync_wake().notify_one();
     // Internal in-process router for executing relay-dispatched RPCs without local HTTP auth.
     let rpc_router = relay_router(state.clone());
+    // Drop the pending exchange with this connection. A slow Browser must
+    // not delay heartbeats, shutdown, or a caller's other requests.
+    let mut browser = futures_util::stream::FuturesUnordered::new();
     let refresh_period = Duration::from_secs(30);
     let mut refresh =
         tokio::time::interval_at(tokio::time::Instant::now() + refresh_period, refresh_period);
@@ -449,6 +452,14 @@ pub async fn run_relay_session(
 
     loop {
         tokio::select! {
+            Some(reply) = browser.next(), if !browser.is_empty() => {
+                if let Some(reply) = reply {
+                    let send = ws_tx.send(Message::text(reply));
+                    if !matches!(tokio::time::timeout(Duration::from_secs(2), send).await, Ok(Ok(()))) {
+                        return RelaySessionOutcome::Disconnected("browser reply stalled".into());
+                    }
+                }
+            }
             _ = refresh.tick() => {
                 // Refresh discovery and keep the outbound connection alive while idle.
                 if let Ok(payload) = encode_host_hello(cfg, state).await
@@ -518,6 +529,14 @@ pub async fn run_relay_session(
                         }
                         if kind.as_deref() == Some("sync_delta") {
                             state.sync_wake().notify_one();
+                            continue;
+                        }
+                        if kind.as_deref() == Some(paired::browser::KIND) {
+                            if browser.is_empty()
+                                && let Some(request) = paired::browser::Request::decode(&text, &cfg.host_id)
+                            {
+                                browser.push(request.answer(state, cfg));
+                            }
                             continue;
                         }
                         // Wait for the socket before reading an authorized page for delivery.
@@ -1244,6 +1263,26 @@ mod tests {
         assert_eq!(ev_msg["hostId"], "mac-relay-test");
         assert_eq!(ev_msg["event"]["type"], "task_removed");
         assert_eq!(ev_msg["event"]["task_id"], "task-99");
+
+        // spec[verify view.remote.stills-sealed] A signed-out host must not
+        // contact a local browser, pass through an RPC, or echo the request.
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../vapor-proto/fixtures/browser-view-v1.json"
+        ))
+        .unwrap();
+        let mut view = fixture["request"].clone();
+        view["authority"]["host_id"] = hello["hostId"].clone();
+        server_cmd_tx.send(view.to_string()).unwrap();
+        let unavailable = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unavailable,
+            serde_json::json!({
+                "type":"browser_view_reply", "request_id":view["request_id"], "envelope":null
+            })
+        );
 
         // spec[ref ui.relay.typed] A signed-out host owes the paired Fuel reader a
         // typed unavailable reply. Use the next RPC as a fence for dropped frames.
