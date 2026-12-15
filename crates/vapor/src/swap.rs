@@ -4267,7 +4267,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || active.copier.answering(now)
                     || reminder_owns_frame
                     || continuation.typing()
-                    || inbox.holding();
+                    || inbox.typing()
+                    || (!followup.typing() && inbox.holding());
                 let idle_non_modal = view.approval.is_none()
                     && view.folder_question.is_none()
                     && view.account_copy.is_none()
@@ -4399,29 +4400,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         });
                     }
                     FollowupAction::Paste { bytes, .. } => {
-                        // Atomically revoke daemon reply claims and drain any message claimed
-                        // before this paste so an incoming reply always takes precedence over
-                        // an automated follow-up without leaving an orphaned draft.
+                        // Drain any already-claimed person reply before revoking `InboxWatch`
+                        // so a reply sitting in `link.messages` still passes `take_claim` and
+                        // preempts the automated follow-up; then revoke idle claims and drain
+                        // once more to catch any message queued in the gap before pasting.
                         if let Some(link) = inbox_link {
-                            if let Some(slot) = &link.inbox_recipient {
-                                slot.recipient
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .observe(
-                                        inbox_child,
-                                        active.provider,
-                                        &active.account.id.0,
-                                        false,
-                                    );
-                            }
-                            if let Some(readiness) = &link.readiness {
-                                readiness.store(
-                                    SessionDeliveryState::HumanActive.to_u8(),
-                                    Ordering::Relaxed,
-                                );
-                            }
-                            link.idle.store(false, Ordering::Relaxed);
                             link.receive(&mut inbox);
+                            if !inbox.holding() {
+                                if let Some(slot) = &link.inbox_recipient {
+                                    slot.recipient
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .observe(
+                                            inbox_child,
+                                            active.provider,
+                                            &active.account.id.0,
+                                            false,
+                                        );
+                                }
+                                if let Some(readiness) = &link.readiness {
+                                    readiness.store(
+                                        SessionDeliveryState::HumanActive.to_u8(),
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                link.idle.store(false, Ordering::Relaxed);
+                                link.receive(&mut inbox);
+                            }
                         }
                         if inbox.holding()
                             || !matches!(

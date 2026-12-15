@@ -110,6 +110,7 @@ struct PendingJudge {
     selection_generation: u64,
     policy: Policy,
     rx: mpsc::Receiver<FollowupReviewResult>,
+    ready: Option<FollowupReviewResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +253,7 @@ impl AutoFollowup {
             selection_generation,
             policy,
             rx,
+            ready: None,
         });
     }
 
@@ -417,21 +419,49 @@ impl AutoFollowup {
             if !screen_settled {
                 return FollowupAction::Nothing;
             }
-            let reply = match pending.rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return FollowupAction::Nothing,
-                Err(mpsc::TryRecvError::Disconnected) => None,
-                Ok(result) => Some(result),
+            if pending.ready.is_none() {
+                match pending.rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return FollowupAction::Nothing,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let pending = self.pending_judge.take().expect("pending judge present");
+                        self.remember_evaluated(pending.turn_id);
+                        self.idle_since = None;
+                        self.next_check = Some(seen.now + self.pace.idle_recheck);
+                        return FollowupAction::Nothing;
+                    }
+                    Ok(result) => pending.ready = Some(result),
+                }
+            }
+            if !matches!(
+                pending.ready.as_ref(),
+                Some(Ok((FollowupVerdict::Followup { .. }, _)))
+            ) {
+                let pending = self.pending_judge.take().expect("pending judge present");
+                self.remember_evaluated(pending.turn_id);
+                self.idle_since = None;
+                self.next_check = Some(seen.now + self.pace.idle_recheck);
+                return FollowupAction::Nothing;
+            }
+            // Re-read the conversation right before pasting to verify nothing moved on. If
+            // a Codex rollout probe is still in flight after an idle redraw, keep the stashed
+            // verdict until the probe wakes the loop.
+            let latest = match read_turn() {
+                TurnRead::Pending => return FollowupAction::Nothing,
+                TurnRead::None => {
+                    let pending = self.pending_judge.take().expect("pending judge present");
+                    self.remember_evaluated(pending.turn_id);
+                    self.idle_since = None;
+                    self.next_check = Some(seen.now + self.pace.idle_recheck);
+                    return FollowupAction::Nothing;
+                }
+                TurnRead::Ready(latest) => latest,
             };
             let pending = self.pending_judge.take().expect("pending judge present");
             self.remember_evaluated(pending.turn_id.clone());
             self.idle_since = None;
             self.next_check = Some(seen.now + self.pace.idle_recheck);
 
-            let Some(Ok((FollowupVerdict::Followup { prompt, .. }, _judge))) = reply else {
-                return FollowupAction::Nothing;
-            };
-            // Re-read the conversation right before pasting to verify nothing moved on.
-            let TurnRead::Ready(latest) = read_turn() else {
+            let Some(Ok((FollowupVerdict::Followup { prompt, .. }, _judge))) = pending.ready else {
                 return FollowupAction::Nothing;
             };
             if latest.id != pending.turn_id || latest.has_active_background {
@@ -518,12 +548,6 @@ impl AutoFollowup {
             self.consecutive = 0;
         }
 
-        // For own-PTY screen-tail snapshots, allow at most one evaluation per working -> idle
-        // cycle so dynamic status bar clocks, hints, or resizes cannot cause repeated judging.
-        if turn.from_screen_tail {
-            self.turn_seen = false;
-        }
-
         if self.consecutive >= self.max_consecutive {
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
@@ -533,6 +557,11 @@ impl AutoFollowup {
             .is_some_and(|at| seen.now_ms.saturating_sub(at) < self.min_gap_ms)
         {
             return FollowupAction::Nothing;
+        }
+        // For own-PTY screen-tail snapshots, allow at most one evaluation per working -> idle
+        // cycle so dynamic status bar clocks, hints, or resizes cannot cause repeated judging.
+        if turn.from_screen_tail {
+            self.turn_seen = false;
         }
         if turn.assistant_response.trim().is_empty() {
             self.remember_evaluated(turn.id);
@@ -1434,5 +1463,101 @@ mod tests {
             ),
             FollowupAction::Paste { .. }
         ));
+    }
+
+    #[test]
+    fn pending_turn_read_preserves_ready_followup_verdict_until_probe_finishes() {
+        let t0 = Instant::now();
+        let mut af = AutoFollowup::new(true, 3, 10_000, fast_pace());
+        let modes = TermModes::default();
+        let facts = sample_facts();
+        let turn = sample_turn(
+            "turn-codex-probe",
+            12_000,
+            Some("Do work"),
+            "Step 1 done. Continue?",
+        );
+
+        let mut f = base_frame(t0, 12_000);
+        f.seen.working = true;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        );
+        f.seen.working = false;
+        tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        );
+        f.seen.now = t0 + Duration::from_millis(25);
+        f.seen.now_ms = 12_025;
+        let FollowupAction::StartJudge {
+            turn_id,
+            selection_generation,
+            policy,
+            ..
+        } = tick_turn(
+            &mut af,
+            f,
+            &facts,
+            &modes,
+            TurnRead::Ready(turn.clone()),
+            &mut |_| false,
+        )
+        else {
+            panic!("expected StartJudge");
+        };
+        let (tx, rx) = mpsc::channel();
+        af.set_pending_judge(turn_id, selection_generation, policy, rx);
+        tx.send(Ok((
+            FollowupVerdict::Followup {
+                prompt: "Finish step 2 now.".into(),
+                rationale: "Step 2 remains.".into(),
+            },
+            sample_judge(),
+        )))
+        .unwrap();
+
+        // While a Codex rollout probe is re-running after a benign idle redraw, Phase 1b
+        // stashes the ready verdict and waits without consuming or marking the turn evaluated.
+        assert_eq!(
+            tick_turn(&mut af, f, &facts, &modes, TurnRead::Pending, &mut |_| {
+                false
+            }),
+            FollowupAction::Nothing
+        );
+        assert!(af.judging());
+
+        // Even a second pending tick keeps the stashed verdict alive.
+        assert_eq!(
+            tick_turn(&mut af, f, &facts, &modes, TurnRead::Pending, &mut |_| {
+                false
+            }),
+            FollowupAction::Nothing
+        );
+        assert!(af.judging());
+
+        // Once the rollout probe wakes the loop with the same turn, the stashed verdict pastes.
+        assert!(matches!(
+            tick_turn(
+                &mut af,
+                f,
+                &facts,
+                &modes,
+                TurnRead::Ready(turn),
+                &mut |_| false
+            ),
+            FollowupAction::Paste { .. }
+        ));
+        assert!(!af.judging());
+        assert!(af.typing());
     }
 }
