@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On 95cc12e7, Cumulus 0.18.0 found field.evidence at docs/field-memory.md line 118 and the one-trail rule at behaviour/trail.md line 9. Both trusted checks accepted bafa013e. A local checksum accepted the same index paired with 96dcc8ce in a disposable copy. Both trusted checks rejected that pairing. The two guides and justfile pin vlint 0.10.0. With just 1.29 and 1.59, the default replay matched all 19 terminal goals and 163 images. Selecting three goals ran those three. One invalid name containing a space exited 2.",
-    "fingerprint": "e0a03532cf8a4511b630fa37bdb115732cdc71791488540b3418124e0376db0f"
+    "evidence": "On 95cc12e7, Cumulus 0.18.0 found field.evidence at docs/field-memory.md line 118 and the one-trail rule at behaviour/trail.md line 9. Both trusted checks accepted bafa013e. A local checksum accepted the same index paired with 96dcc8ce in a disposable copy. Both trusted checks rejected that pairing. The two guides and justfile pin vlint 0.10.0. With just 1.29 and 1.59, the default replay matched all 19 terminal goals and 163 images. Both first-run and native-apps invoke vapor-tui. Changing either command reopened review. Editing the native-apps title left the claim unchanged. Selecting three goals ran those three. One invalid name containing a space exited 2.",
+    "fingerprint": "a6b8f68ee1209d73fa1b4f632a6a724b90b7bc03f11bc262116c5a603d4eaabe"
   },
   "development.diagram": {
     "assessment": "supported",

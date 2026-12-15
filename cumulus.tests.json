@@ -924,6 +924,27 @@
       "expect": ["development.checks"],
       "expectBroken": ["development.checks"]
     },
+    "development.first-run-command": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/first-run/run",
+      "value": ["cargo", "test", "-p", "vapord"],
+      "expect": ["development.checks"],
+      "expectBroken": []
+    },
+    "development.native-apps-command": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/native-apps/run",
+      "value": ["cargo", "test", "-p", "vapor"],
+      "expect": ["development.checks"],
+      "expectBroken": []
+    },
+    "development.native-apps-title": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/native-apps/title",
+      "value": "Edit a shared app",
+      "expect": [],
+      "expectBroken": []
+    },
     "development.just-neighbor": {
       "path": "justfile",
       "before": "# List available recipes.",
