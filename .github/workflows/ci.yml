@@ -143,9 +143,11 @@ jobs:
           RELEASE="$RELEASE"'|\.github/workflows/(ci|release|release-build)\.yml$)'
           grep -Eq "$RELEASE" <<< "$DIFF" && echo "release=true" >> "$GITHUB_OUTPUT" || echo "release=false" >> "$GITHUB_OUTPUT"
 
-      - name: Check tracked files when the Rust jobs are skipped
+      - name: Check tracked files and the Field schema when the Rust jobs are skipped
         if: steps.filter.outputs.code == 'false'
-        run: python3 -I scripts/check-tracked-files.py
+        run: |
+          python3 -I scripts/check-tracked-files.py
+          python3 -I -B scripts/test-field-retrieval-eval.py Grades.test_portable_grade_schema_matches_the_envelope_vocabulary
 
   windows:
     needs: changes
@@ -197,10 +199,13 @@ jobs:
       - name: Install the verified Cumulus release for the Field replay
         uses: vaportown/cumulus@7ac3b29ce89b67d741627c3af8a85c8f06f8f4d0 # v0.16.0
       - name: Exercise passage retrieval and Field permissions in memory
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          # Reuse the workspace test build on pull requests. On main, exercise
-          # the guide command with the package's own dependencies and features.
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          # Run the guide command on main and when its inputs change. Other
+          # pull requests can reuse the libraries from the workspace tests.
+          if [[ -n "$BASE" ]] &&
+             git diff --quiet "$BASE" HEAD -- Cargo.lock Cargo.toml 'crates/*/Cargo.toml' crates/vapor-search/examples docs/field-memory.md; then
             cargo build --locked --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --example cumulus_field
             target/debug/examples/cumulus_field
           else

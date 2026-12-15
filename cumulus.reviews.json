@@ -104,8 +104,8 @@
   "field.replay": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On Vapor 5be2617 with Cumulus 0.16.0, the README lookup found the eight-observation limit in docs/field-memory.md at line 118. The shell replay detected moved text, a changed heading, and stale evidence. The pull request build reused the workspace libraries. Its Field example and the standalone guide command printed identical results for search, changed evidence, and access decisions. Both stopped on interrupted, malformed, empty, or stale exports and a refused review, then passed again on valid input.",
-    "fingerprint": "8e944fa8da6b3ff4a239d3a7cbaa28d8f2df00cca0c4f2060db15daa28656acd"
+    "evidence": "On Vapor 5be2617 with Cumulus 0.16.0, the README lookup found the eight-observation limit in docs/field-memory.md at line 118. The shell replay detected moved text, a changed heading, and stale evidence. In 15 routing tests, edits to the guide, example, manifests, or lockfile selected the package build. Unrelated edits reused workspace libraries. Both builds printed identical results for search, changed evidence, and access decisions. Both stopped on interrupted, malformed, empty, or stale exports and a refused review, then passed again on valid input.",
+    "fingerprint": "4da9ab71a39b9bac7f27be3bee94a1f2fe8118f6471f998db1740d8edd46047e"
   },
   "field.search": {
     "assessment": "supported",
