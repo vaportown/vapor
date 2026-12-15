@@ -6700,11 +6700,7 @@ fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
 
 /// The directory a client keeps its conversations under for `account`.
 fn provider_config_dir(account: &AccountRecord, provider: ProviderKind) -> Option<PathBuf> {
-    if account
-        .id
-        .0
-        .starts_with(vapor_providers::managed_codex::PREFIX)
-    {
+    if vapor_providers::onboarding::is_retired_managed_codex(account) {
         return None;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -12537,17 +12533,16 @@ esac
     }
 
     #[test]
-    fn managed_codex_never_falls_back_to_default_codex_home_and_router_tracks_live_drafts() {
-        let dir = unique_temp_dir("managed-no-fallback");
-        let mut managed = codex_account(
+    fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
+        let dir = unique_temp_dir("router-drafts-and-stale-limit");
+        let mut retired = codex_account(
             &format!("codex:managed:{}", "a".repeat(64)),
-            "Managed Seat",
+            "Retired",
             &dir,
             true,
         );
-        managed.config_dir = None;
-        assert_eq!(provider_config_dir(&managed, ProviderKind::Codex), None);
-
+        retired.config_dir = None;
+        assert_eq!(provider_config_dir(&retired, ProviderKind::Codex), None);
         let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
         let router = InputRouter::new(sink);
         assert!(!router.has_draft());

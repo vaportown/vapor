@@ -318,22 +318,10 @@ pub fn build_handoff_with_rollout(
     }
     let resolved_rollout = explicit_rollout;
 
-    let owner_home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let source_is_managed = source_account
-        .id
-        .0
-        .starts_with(crate::managed_codex::PREFIX)
-        || resolved_rollout.is_some_and(|p| crate::managed_codex::owns_profile(&owner_home, p));
-
     if let Some(src_rollout) = resolved_rollout {
-        // Never persist private Diocles profile paths inside the on-disk handoff JSON.
-        if !source_is_managed {
-            let wm = capture_watermark(src_rollout)
-                .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
-            watermark = Some(wm);
-        }
+        let wm = capture_watermark(src_rollout)
+            .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
+        watermark = Some(wm);
 
         recent_turns = read_public_turns(src_rollout)
             .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
@@ -427,20 +415,11 @@ impl ProviderAdapter for CodexAdapter {
             argv.push(model_id.to_string());
         }
         argv.extend(extra_args.iter().cloned());
-        if account.id.0.starts_with(crate::managed_codex::PREFIX) {
-            return crate::managed_codex::spawn_spec(account, cwd, argv);
-        }
-        let owner_home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let effective = account
-            .config_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-            .unwrap_or_else(|| owner_home.join(".codex"));
-        if crate::managed_codex::owns_profile(&owner_home, &effective) {
-            return Err("A Diocles profile must use its registered work seat".into());
+        if crate::onboarding::is_retired_managed_codex(account) {
+            return Err(
+                "Retired managed Codex harness has no local config_dir; remove it with `vapor harness rm`."
+                    .into(),
+            );
         }
         let mut env = Vec::new();
         if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
@@ -549,6 +528,17 @@ mod tests {
         );
         assert_eq!(spec.cwd, "/Users/dev/src/vapor");
         assert!(spec.initial_prompt_via_queue);
+
+        let retired = account_for(
+            ProviderKind::Codex,
+            &format!("codex:managed:{}", "a".repeat(64)),
+            None,
+        );
+        assert!(
+            adapter
+                .build_spawn_spec(&retired, "/Users/dev/src/vapor", None, &[])
+                .is_err()
+        );
     }
 
     #[test]
@@ -716,37 +706,6 @@ mod tests {
             .expect("staged rollout path for Codex target");
         assert_eq!(fs::read_to_string(staged).unwrap(), rollout_body);
 
-        // Managed Codex source seat without `config_dir`: stages public turns and rollout copy
-        // without persisting the private profile path in `watermark`.
-        let managed_src = account_for(
-            ProviderKind::Codex,
-            &format!("codex:managed:{}", "1".repeat(64)),
-            None,
-        );
-        let managed_bundle = build_handoff_with_rollout(
-            &SessionId("sess-managed".to_string()),
-            "/Users/dev/src/vapor",
-            &managed_src,
-            &codex_dst,
-            "usage limit hit",
-            &handoff_dir,
-            Some(&rollout_path),
-        )
-        .unwrap();
-        assert_eq!(managed_bundle.recent_turns.len(), 2);
-        assert!(managed_bundle.staged_transcript_path.is_some());
-        assert!(
-            managed_bundle.watermark.is_none(),
-            "managed seat handoff JSON must not persist private profile watermark path"
-        );
-        let persisted =
-            fs::read_to_string(handoff_json_path(&handoff_dir, &managed_bundle.handoff_id))
-                .unwrap();
-        assert!(
-            !persisted.contains(&rollout_dir.to_string_lossy().into_owned()),
-            "handoff JSON leaked source profile directory: {persisted}"
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -912,22 +871,17 @@ mod tests {
                 && ambiguous.staged_transcript_path.is_none()
                 && ambiguous.watermark.is_none()
         );
-        let managed = account_for(
-            ProviderKind::Codex,
-            &format!("codex:managed:{}", "a".repeat(64)),
-            None,
-        );
         let exact = build_handoff_with_rollout(
             &SessionId("exact".into()),
             "/work/demo",
-            &managed,
+            &src,
             &dst,
             "limit",
             &handoff_dir,
             Some(&primary),
         )
         .unwrap();
-        assert!(exact.watermark.is_none());
+        assert!(exact.watermark.is_some());
         assert_eq!(exact.recent_turns.len(), 1);
         assert_eq!(exact.recent_turns[0].text, "primary release verification");
         assert!(exact.staged_transcript_path.is_some());

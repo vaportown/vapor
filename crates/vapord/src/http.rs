@@ -223,10 +223,6 @@ fn scoped_router(
                 get(crate::routing_preview::launch_orders),
             )
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
-            .route(
-                "/v1/accounts/{id}/qualify",
-                post(crate::qualification::qualify),
-            )
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
             .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))

@@ -92,38 +92,13 @@ pub fn updated(
     .then(|| observed.clone())
 }
 
-fn is_diocles_claude_profile(home: &Path, profile: &Path) -> bool {
-    let Some(name) = profile.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if name != "config" {
-        return false;
-    }
-    let Some(key_dir) = profile.parent() else {
-        return false;
-    };
-    let Some(key) = key_dir.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if !crate::managed_codex::valid_key(key) {
-        return false;
-    }
-    key_dir.parent().is_some_and(|parent| {
-        parent == home.join(".local/state/diocles/claude-profiles")
-            || parent == home.join(".local/state/diocles/claude-personal")
-            || parent == home.join(".local/state/oh/claude-profiles")
-            || parent == home.join(".local/state/oh/claude-personal")
-    })
-}
-
 pub fn local_profile(home: &Path, profile: &Path) -> bool {
     profile.is_absolute()
         && (profile == home.join(".claude")
             || std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|d| Path::new(&d) == profile)
             || profile
                 .parent()
-                .is_some_and(|p| p == home.join(".config/vapor/profiles/claude"))
-            || is_diocles_claude_profile(home, profile))
+                .is_some_and(|p| p == home.join(".config/vapor/profiles/claude")))
 }
 
 pub fn bin() -> String {
@@ -218,38 +193,17 @@ mod tests {
     }
 
     #[test]
-    fn local_profile_recognizes_vapor_and_diocles_claude_profiles_but_not_custom_dirs() {
+    fn local_profile_recognizes_vapor_claude_profiles_but_not_custom_dirs() {
         let home = Path::new("/Users/example");
-        let key = "a".repeat(64);
         assert!(local_profile(home, &home.join(".claude")));
         assert!(local_profile(
             home,
             &home.join(".config/vapor/profiles/claude/work")
         ));
-        assert!(local_profile(
-            home,
-            &home.join(format!(".local/state/diocles/claude-profiles/{key}/config"))
-        ));
-        assert!(local_profile(
-            home,
-            &home.join(format!(".local/state/diocles/claude-personal/{key}/config"))
-        ));
-        assert!(local_profile(
-            home,
-            &home.join(format!(".local/state/oh/claude-profiles/{key}/config"))
-        ));
-        assert!(local_profile(
-            home,
-            &home.join(format!(".local/state/oh/claude-personal/{key}/config"))
-        ));
         assert!(!local_profile(home, &home.join("custom")));
         assert!(!local_profile(
             home,
-            &home.join(format!(".local/state/diocles/claude-profiles/{key}/other"))
-        ));
-        assert!(!local_profile(
-            home,
-            &home.join(".local/state/diocles/claude-profiles/not-a-hex-key/config")
+            &home.join(".config/vapor/profiles/claude/work/nested")
         ));
     }
 }

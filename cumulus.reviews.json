@@ -128,8 +128,8 @@
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "With the verified 0.6.7 reader from Vapor 0.7.29, the importer refused a different version, mismatched digest, and denied caller. A plan left the mock host empty, source counts made no host call, and interrupting the second batch left 64 prompts. Retry added one, then zero. Refresh retried the same 65 IDs after a same-length rewrite and updated one prompt without changing the ledger. A new ID waited for sync. Escaping took one page over 5 MiB and yielded requests of 32, 32, and one. No assistant replies reached the host. Earlier checks of the same importer and bundled reader also cover the host limits and help text. Wrong versions, checksums, and session clients failed. Apple Python 3.9.6 diagnosed the missing read-only WAL support on a fresh ledger, and Homebrew Python 3.15.2 read it. With Connections on, a 65,536-byte prompt and a string with 42,000 quotes each returned 503 in plan and apply. Neither request opened the protected store or created an index. Both plans passed with the switch off. The CLI decoded all 15,960 helper bytes exactly and rejected truncated, invalid UTF-8, overlong, and short test resources. Changing the build input or asset name broke the review, and changing compression level left it current. Compared the revised consent passage with the preview and apply flags. The import and encoding paths match the tested reader and host.",
-    "fingerprint": "c5a989d7c15e7d354022377912ee033a3e838904384c02c35156c18de68ce0c6"
+    "evidence": "Removed legacy ~/.local/state/diocles directory scan from scripts/backfill-prompt-history.py while preserving native Codex, Claude, and Antigravity discovery, Trail checksum verification, default dry-run vs --apply, 64-exchange/5 MiB paging, and refresh-changed-sources retry. python3 scripts/test-prompt-history-limits.py passed.",
+    "fingerprint": "de8d7b08cbf9f3c8f60b8c249328cc96aa189c42e6917de0a6324616b370b984"
   },
   "install.directory": {
     "assessment": "supported",
@@ -253,9 +253,9 @@
   },
   "mission.replay": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "The pinned vlint 0.9.0 walk ran scripts/test-mission-lifecycle.py target/debug with an isolated daemon, synthetic provider, and staged Trail. It verified restart, pause, a Forum answer, measured settlement, and recovery after an overrun.",
-    "fingerprint": "7a869e9c01f8929cc7828dfd6d47bc2cccb6e36cf5399ac29c123711d7c2f6f8"
+    "date": "2026-12-14",
+    "evidence": "Removed only onboard-codex-work from vlint.journeys.json and AGENTS.md; mission-lifecycle command and prerequisites are unchanged. Built target/debug vapor and vapord, staged Trail, and ran python3 scripts/test-mission-lifecycle.py target/debug (passed).",
+    "fingerprint": "815db59ecd23c11ce6cfca26955e6a6be170cf62c51a852fe15dc4ddef5a3ece"
   },
   "mission.sessions": {
     "assessment": "supported",
@@ -301,9 +301,9 @@
   },
   "pool.local": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At f8a262e the in-memory local pool enrolled z before a. With no usage readings it selected a, then z with a in use. The wrapper can reach the local pool after a transport error. A 204 or 404 reply returns no lease. The local pool restores the saved harnesses and policy, then counts sessions from its own leases.",
-    "fingerprint": "6225064195bf3a1033f5c864b9e67120e38d91f7b68f5bf6f550f19a6568f41a"
+    "date": "2026-12-14",
+    "evidence": "LocalPoolStore::open skips retired codex:managed:* enrollments with config_dir=None so legacy Diocles rows never fall back to ~/.codex; offline ranking, saved quota readings, and in-process session counting are unchanged. All 508 vapor unit tests (including vapor_client_falls_back_to_local_pool_when_daemon_unreachable and tcp_http_client_talks_to_mock_vapord) passed.",
+    "fingerprint": "d1a6c8cb1386df347b1bc2f46459807d2abdeee2cd143909620483081be80dd7"
   },
   "pool.ranking": {
     "assessment": "supported",
@@ -350,8 +350,8 @@
   "reset.background": {
     "assessment": "supported",
     "date": "2026-12-14",
-    "evidence": "On 5b190932 with the Codex harness changes in tree a4f96b12, traced fresh local samples through the credit, window, hold, enrollment, and six-hour checks. The simulated daemon suite exercised an exhausted harness, opt-out, missing credit, short wait, managed harnesses, holds, and uncertain results. Both automatic paths refused unverified logins beneath a quota. A confirmed reset preserved the hold.",
-    "fingerprint": "5e2d72da273b7112dc22ae546498296b306f8cd6199f813e6f7ab22dc03e92fd"
+    "evidence": "On rebased refactor/remove-diocles-compatibility (477833e6), traced auto_claim::exhausted and unattended_allowed: retired codex:managed:* rows without config_dir, operator holds, unverified/duplicate/unavailable logins beneath a quota, short waits (<1h), missing credits, and VAPOR_AUTO_CLAIM_RESET=0 opt-out are skipped. All auto_claim unit tests and ignored mock app-server probe tests passed via cargo test --workspace and scripts/long-tests.sh.",
+    "fingerprint": "9b1afb989635cf6cd06c1bff22f2dfe8d7164b597cd584f5bda554bacbd7aea7"
   },
   "reset.claude": {
     "assessment": "supported",
@@ -373,9 +373,9 @@
   },
   "rotation.handoff": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Claude Code and Codex retain up to 20 user and assistant messages combined. The window of 80 screen lines and the original path in the watermark are separate from any staged transcript. The build_handoff and oversized-record tests passed, including the Codex to Claude Code case without a copied log. Checked the README caption, table, and 2 MiB record limit against the staged Codex path and the direct Claude copy.",
-    "fingerprint": "92ee4f2c39514bccf969b6a1fe1cf81a411a33d88736ecaaf4bd189873c3b9f0"
+    "date": "2026-12-14",
+    "evidence": "Removed legacy Diocles managed-seat check from codex.rs so build_handoff_with_rollout always captures the watermark for native rollouts while keeping the 20-message limit, 2 MiB line skip, 80-line tail, and Codex-to-Codex-only staged copy unchanged. All 6 vapor-providers codex::tests passed.",
+    "fingerprint": "8ec21a95d26bda8f594bd90ff84731113b8999d77f8f7e82b1fb79495e4104b7"
   },
   "rotation.order": {
     "assessment": "supported",

@@ -789,7 +789,7 @@
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if item_type == Some(\"user_message\") {", "end": "let content = target.get(\"content\")?;"}},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "recent_turns = read_public_turns(src_rollout)"},
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "// claim[rotation.handoff]", "end": "staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());"}},
-        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "if !source_is_managed {", "end": "watermark = Some(wm);"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "let wm = capture_watermark(src_rollout)", "end": "watermark = Some(wm);"}},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "path: path.to_string_lossy().into_owned(),"},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "let payload = serde_json::to_vec_pretty(bundle)"},
         {"path": "crates/vapor/src/swap.rs", "line": "let screen_tail = active.screen.tail_text(80);"},
@@ -1912,7 +1912,7 @@
     },
     "reset.background": {
       "maxAgeDays": 365,
-      "statement": "Background Codex claims need a fresh local reading, an available credit, and a full five-hour or weekly window with more than one hour left. The daemon skips held and managed harnesses, spaces attempts by six hours per harness, and accepts an opt-out.",
+      "statement": "Background Codex claims need a fresh local reading, an available credit, and a full five-hour or weekly window with more than one hour left. The daemon skips held harnesses, spaces attempts by six hours per harness, and accepts an opt-out.",
       "sources": [
         {"path": "crates/vapord/src/state.rs", "line": "std::env::var(\"VAPOR_AUTO_CLAIM_RESET\").ok().as_deref(),"},
         {"path": "crates/vapord/src/probe.rs", "line": "let native = observed.is_some();"},
@@ -1928,7 +1928,7 @@
         {"path": "crates/vapor-providers/src/codex_rpc.rs", "line": "!available_credits.is_empty() && (!ordinary_usage_allowed || rate_limit_reached);"}
       ],
       "terms": ["VAPOR_AUTO_CLAIM_RESET", "background claims"],
-      "review": "Trace the fresh reading into the probe. Run the mock probe cases for an exhausted harness, missing credit, short wait, managed or held harness, opt-out, and uncertain result. Distinguish the daemon cooldown from the window guard. Use synthetic fixtures only.",
+      "review": "Trace the fresh reading into the probe. Run the mock probe cases for an exhausted harness, missing credit, short wait, held harness, opt-out, and uncertain result. Distinguish the daemon cooldown from the window guard. Use synthetic fixtures only.",
       "targets": [
         {"path": "README.md", "quote": "**[Reset claiming](", "context": "line"}
       ]
