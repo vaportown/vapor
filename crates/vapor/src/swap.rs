@@ -6218,13 +6218,17 @@ fn wait_for_replacement_admission(
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
         });
+        // No person can answer on the hidden terminal. Wait for a redraw
+        // after Enter and consume any newer output before giving up.
+        let cannot_answer_folder = view.folder_question.is_some()
+            && !answerer.engaged()
+            && !answerer.answered()
+            && rep.output_current();
         if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
-            || (view.folder_question.is_some() && answerer.left_to_person().is_some())
+            || cannot_answer_folder
             || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
         {
             rep.choice_audit.waiting();
-        }
-        if permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()) {
             return AdmissionResult::TimedOut;
         }
         // This client has no attached terminal for the person to decide in.
@@ -6234,7 +6238,7 @@ fn wait_for_replacement_admission(
         }
         if view.account_copy.is_some() {
             // Nobody else will answer it: a replacement left to wait cannot take over.
-            if !rep.copier.enabled() || rep.copier.left_to_person().is_some() {
+            if !rep.copier.enabled() {
                 return AdmissionResult::TimedOut;
             }
             continue;
@@ -9070,6 +9074,57 @@ mod tests {
     }
 
     const MODEL_CHANGE: &str = "\x1b[2J\x1b[H\r\n  GPT-5.4 is no longer available\r\n\r\n  Codex now uses GPT-6 Sol in place of GPT-5.4. Switch to GPT-6 Sol to continue.\r\n  enter/esc continue · ⌃c quit";
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question() {
+        for (enabled, allowed) in [(true, "/other"), (false, "/tmp/vapor-fixture/project")] {
+            let (mut pty, reader, written, pace) = idle_handoff_client();
+            reader
+                .send(PtyEvent::Output(
+                    vapor_vt::samples::CLAUDE_FOLDER_QUESTION
+                        .as_bytes()
+                        .to_vec(),
+                ))
+                .unwrap();
+            // A wake marks the next loop iteration without changing the screen.
+            // Leave it unread when the displayed question cannot be answered.
+            reader.send(PtyEvent::Wake).unwrap();
+            drop(reader);
+            let result = wait_for_replacement_admission(
+                &mut pty,
+                Duration::from_secs(1),
+                &SessionApproval::new(true),
+                FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
+            );
+            assert!(matches!(result, AdmissionResult::TimedOut));
+            assert!(written.0.lock().unwrap().is_empty());
+            assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        for frame in [
+            vapor_vt::samples::CLAUDE_FOLDER_QUESTION,
+            vapor_vt::samples::CLAUDE_IDLE,
+        ] {
+            reader
+                .send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                .unwrap();
+        }
+        drop(reader);
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
+        );
+        assert!(matches!(result, AdmissionResult::Admitted));
+        assert!(written.0.lock().unwrap().is_empty());
+    }
 
     // spec[verify session.rotation.at-limit]
     #[test]

@@ -90,13 +90,14 @@ mod report;
 pub(crate) mod session_access;
 mod session_approval;
 
-// Share one Tokio task implementation across the local session watchers.
-// Each task is allocated once when the wrapper or its client starts.
-fn spawn_session_task(
+// Share the Tokio task implementation across the wrapper's background jobs.
+// Box once per task, outside the event and approval loops.
+pub(crate) fn spawn_session_task(
+    runtime: &tokio::runtime::Handle,
     task: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let task: futures_util::future::BoxFuture<'static, ()> = Box::pin(task);
-    tokio::spawn(task)
+    runtime.spawn(task)
 }
 
 pub(crate) use report::{

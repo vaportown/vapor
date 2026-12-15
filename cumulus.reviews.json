@@ -128,8 +128,8 @@
   "files.session": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Compared the guide and Files help with 42922df8 plus this change. scripts/test-session-approval.py checked byte readback, Forum lookup, idle enrollment, host restarts, one launch event, filtered shells, cross-session denial, and socket cleanup. Workspace tests covered a lost grant reply on a later report, invalid lengths, changed host, process, lifetime, and role, blank credential refusal, --auth-token exclusion, and stale settings. Rex recovered on private hosts and across an upgrade.",
-    "fingerprint": "b9cff4036ad4c692407036623284480b65bc4a5c0b0ac8477cdc6847f343183c"
+    "evidence": "Compared the guide and Files help with 5d33c2fe plus this change. scripts/test-session-approval.py checked byte readback, Forum lookup, idle enrollment, one launch event, filtered shells, cross-session denial, and socket cleanup. The same idle client recovered after five private host restarts. A 0.7.35 wrapper that missed its grant required a new session. Workspace tests covered a lost later reply, mismatched host, process, lifetime, and role, a blank credential, --auth-token exclusion, and stale settings. Rex recovered across an upgrade.",
+    "fingerprint": "ba5fc76257ebfe694fc7c33cb697055d8d60caec1825a56f653ed24607bd5f1c"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -200,7 +200,7 @@
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Reviewed docs/prompt-history.md against client.rs and history_cli.rs on f30d3099 plus the session access changes. The link marker alone refused history import in a disposable home. test-prompt-history-limits.py and test-prompt-history-package.py passed with the pinned Trail 0.6.7 reader and synthetic exchanges. Verified the 64-entry and 5 MiB limits and the original-ID retry loop in backfill-prompt-history.py. The marker does not change plan or apply behavior.",
+    "evidence": "Reviewed docs/prompt-history.md against client.rs and history_cli.rs on 5d33c2fe plus the session access changes. The link marker alone refused history import in a disposable home. test-prompt-history-limits.py and test-prompt-history-package.py passed with the pinned Trail 0.6.7 reader and synthetic exchanges. Verified the 64-entry and 5 MiB limits and the original-ID retry loop in backfill-prompt-history.py. The marker does not change plan or apply behavior.",
     "fingerprint": "0ced28a95377da0417b62d2689a7cc246e635b849553df2af49d31219c887659"
   },
   "install.directory": {

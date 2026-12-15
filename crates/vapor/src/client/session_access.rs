@@ -187,7 +187,8 @@ impl Prepared {
 
     pub(crate) fn serve(mut self, pid: u32, token: SessionTokenSource) -> Option<Active> {
         let birth = vapor_os::peer::process_birth(pid)?;
-        Some(Active(super::spawn_session_task(async move {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(Active(super::spawn_session_task(&runtime, async move {
             while self
                 .socket
                 .reply(pid, &birth, || self.link.seal(token()?))

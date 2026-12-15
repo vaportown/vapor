@@ -109,10 +109,15 @@ pub(crate) fn routes(allow_enrollment: bool) -> Router<DaemonState> {
     if allow_enrollment {
         router = router.route("/events/reports/enroll", post(enrollment::enroll));
     }
+    let control = |change| {
+        post(move |State(state), Extension(guard), peer, headers, body| {
+            person(state, guard, peer, headers, body, change)
+        })
+    };
     router
         .merge(input::routes())
-        .route("/session-approval/read", post(read))
-        .route("/session-approval/set", post(set))
+        .route("/session-approval/read", control(false))
+        .route("/session-approval/set", control(true))
         .route("/session-approval/sync", post(sync))
         .route(
             "/session-approval/launch-choice",
@@ -170,25 +175,6 @@ fn response(result: Result<Status, Error>) -> Response {
         header::HeaderValue::from_static("no-store"),
     );
     r
-}
-
-async fn read(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
-    peer: Option<Extension<ConnectInfo<Peer>>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    person(state, guard, peer, headers, body, false).await
-}
-async fn set(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
-    peer: Option<Extension<ConnectInfo<Peer>>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    person(state, guard, peer, headers, body, true).await
 }
 
 async fn person(

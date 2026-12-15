@@ -840,7 +840,7 @@ pub(crate) fn routes(
     let routes = Router::new()
         .route(
             "/meta",
-            get(meta).layer(axum::Extension(Enrollment(enrollment))),
+            get(move |state, rule| meta(state, rule, enrollment)),
         )
         .route("/events", get(events_page))
         .route("/events/stream", get(events_stream))
@@ -941,13 +941,10 @@ async fn log_position(state: &DaemonState) -> Result<(String, u64), String> {
     .map_err(|e| e.to_string())?
 }
 
-#[derive(Clone, Copy)]
-struct Enrollment(bool);
-
 async fn meta(
     State(state): State<DaemonState>,
     axum::Extension(rule): axum::Extension<HostRule>,
-    axum::Extension(Enrollment(enrollment)): axum::Extension<Enrollment>,
+    enrollment: bool,
 ) -> Json<Meta> {
     let (lost, last_lost) = state.event_log().lost();
     let (id, head) = log_position(&state).await.unwrap_or_default();

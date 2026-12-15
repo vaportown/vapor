@@ -62,15 +62,19 @@ impl VaporClient {
         let offer = audit.offer.clone();
         let offered_on = Arc::new(AtomicU64::new(0));
         gate.audit = Some(audit);
-        super::spawn_session_task(record_launch_choices(
-            self.clone(),
-            endpoint.clone(),
-            session.clone(),
-            instance.clone(),
-            observations,
-            offer,
-            offered_on.clone(),
-        ));
+        let runtime = tokio::runtime::Handle::current();
+        super::spawn_session_task(
+            &runtime,
+            record_launch_choices(
+                self.clone(),
+                endpoint.clone(),
+                session.clone(),
+                instance.clone(),
+                observations,
+                offer,
+                offered_on.clone(),
+            ),
+        );
         let sub = Subscription {
             sequence: 0,
             session,
@@ -89,14 +93,10 @@ impl VaporClient {
         };
         // Subscribe before spawning so a fast reply cannot be missed.
         let offer = wants_hook.then(|| gate.hook_offers());
-        let task = super::spawn_session_task(watch(
-            self.clone(),
-            endpoint,
-            gate.clone(),
-            sub,
-            wake,
-            initial,
-        ));
+        let task = super::spawn_session_task(
+            &runtime,
+            watch(self.clone(), endpoint, gate.clone(), sub, wake, initial),
+        );
         wait_for_hook_offer(offer).await;
         (gate, Some(task))
     }
