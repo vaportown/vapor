@@ -38,14 +38,28 @@ type Error = StatusCode;
 pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>);
 
 impl Sessions {
-    /// Returns the live wrapper's reported permission limits for `session_id` if a fresh
-    /// presence record exists on this daemon.
-    pub(crate) fn permission_limits(&self, session_id: &str) -> Option<Limits> {
-        let sessions = self.0.lock().ok()?;
-        sessions
-            .get(session_id)
-            .filter(|presence| presence.seen.elapsed() < FRESH)
-            .map(|presence| presence.limits)
+    /// A hook can precede first enrollment. A stale or restricted enrollment
+    /// must never be mistaken for an unregistered launch.
+    pub(crate) fn hook_instance(
+        &self,
+        subject: &Subject,
+        pid: Option<u32>,
+    ) -> Result<Option<String>, Error> {
+        let birth = pid.and_then(vapor_os::peer::process_birth);
+        let sessions = self.0.lock().map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+        let Some(live) = sessions.get(&subject.session_id) else {
+            return Ok(None);
+        };
+        if live.subject != *subject
+            || Some(live.pid) != pid
+            || birth.is_none()
+            || live.process_birth != birth
+            || live.seen.elapsed() >= FRESH
+            || live.limits.permissions != vapor_proto::session_approval::PermissionMode::Auto
+        {
+            return Err(Error::CONFLICT);
+        }
+        Ok(Some(live.instance.clone()))
     }
 }
 struct Presence {
@@ -539,6 +553,10 @@ mod tests {
         req.applied_revision = Some(first.revision);
         let confirmed = synchronize(&state, peer, &req, true).unwrap().0;
         assert!(confirmed.applied && confirmed.enabled);
+        assert_eq!(
+            state.approval_controls().hook_instance(&subject, task.pid),
+            Ok(Some(req.instance.clone()))
+        );
         let change = Change {
             subject: subject.clone(),
             instance: req.instance.clone(),
@@ -556,6 +574,12 @@ mod tests {
                 .get_mut(&subject.session_id)
                 .unwrap()
                 .process_birth = birth;
+            assert!(
+                state
+                    .approval_controls()
+                    .hook_instance(&subject, task.pid)
+                    .is_err()
+            );
             assert_eq!(
                 person_setting(&state, &subject, None),
                 Err(Error::NOT_FOUND)

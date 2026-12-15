@@ -37,7 +37,6 @@ use vapor_events::Trust;
 use vapor_proto::{
     AccountId, ApprovalActionKind, ApprovalRecord, ApprovalState, ApproveHookRequest,
     ApproveHookResponse, ModelTier, PoolEvent, SessionId, WithdrawalEvent,
-    session_approval::PermissionMode,
 };
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 
@@ -505,6 +504,62 @@ fn ask_response(
     })
 }
 
+// spec[impl approval-request.policy.scoped]
+// A verdict belongs to the session, launch and policy that requested it. Check
+// the revision even when the person has already switched approval back on.
+fn finish_hook(
+    state: &crate::state::DaemonState,
+    task: &vapor_proto::TaskRecord,
+    subject: &vapor_proto::session_approval::Subject,
+    revision: u32,
+    instance: Option<&str>,
+    settings: &ApprovalSettings,
+    approved: ApprovalRecord,
+) -> Json<ApproveHookResponse> {
+    let (current, problems) = ApprovalSettings::load_from(Some(&state.effective_home_dir()));
+    let db = state.vapor_store();
+    let valid = problems.is_empty()
+        && current == *settings
+        && state.with_approval_task(&subject.task_id, |live| {
+            live.created_at_secs == subject.created_at_secs
+                && live
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|s| s.0 == subject.session_id)
+                && !matches!(
+                    live.state,
+                    vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
+                )
+                && live.host_id == task.host_id
+                && live.pid == task.pid
+                && live.provider == task.provider
+                && live.account_id == task.account_id
+                && live.cwd == task.cwd
+                && live.model == task.model
+                && live.tier == task.tier
+                && live.facets.get("vapor.native_auto_review")
+                    != Some(&serde_json::Value::Bool(false))
+                && state
+                    .approval_controls()
+                    .hook_instance(subject, live.pid)
+                    .is_ok_and(|owner| owner.as_deref() == instance)
+        }) == Some(true)
+        && db.is_ok_and(|db| db.session_approval(subject).ok() == Some((revision, true)));
+    if !valid {
+        return ask_response(
+            "The session or its approval settings changed. Decide in the terminal.",
+            approved.judge,
+        );
+    }
+    let response = Json(ApproveHookResponse {
+        decision: "allow".into(),
+        rationale: approved.rationale.clone().unwrap_or_default(),
+        judge: approved.judge.clone(),
+    });
+    state.emit_event(PoolEvent::ApprovalUpdated(approved));
+    response
+}
+
 /// Local-only guarded HTTP handler for native harness approval hooks
 /// (`POST /v1/sessions/{id}/approve-hook`).
 ///
@@ -592,16 +647,18 @@ pub(crate) async fn evaluate_hook(
             None,
         ));
     }
-    if let Some(limits) = state
-        .approval_controls()
-        .permission_limits(&wrapper_session)
-        && limits.permissions != PermissionMode::Auto
-    {
+    let subject = vapor_proto::session_approval::Subject {
+        host_id: state.host_id().0.clone(),
+        task_id: task.id.clone(),
+        created_at_secs: task.created_at_secs,
+        session_id: wrapper_session.clone(),
+    };
+    let Ok(instance) = state.approval_controls().hook_instance(&subject, task.pid) else {
         return Ok(ask_response(
             "Session launch policy does not permit automatic approvals.",
             None,
         ));
-    }
+    };
 
     let home_dir = state.effective_home_dir();
     let (settings, problems) = ApprovalSettings::load_from(Some(&home_dir));
@@ -619,14 +676,8 @@ pub(crate) async fn evaluate_hook(
             None,
         ));
     };
-    let subject = vapor_proto::session_approval::Subject {
-        host_id: state.host_id().0.clone(),
-        task_id: task.id.clone(),
-        created_at_secs: task.created_at_secs,
-        session_id: wrapper_session.clone(),
-    };
-    match db.session_approval(&subject) {
-        Ok((_, true)) => {}
+    let revision = match db.session_approval(&subject) {
+        Ok((revision, true)) => revision,
         Ok((_, false)) => {
             return Ok(ask_response(
                 "Vapor Approve is turned off for this session.",
@@ -639,7 +690,7 @@ pub(crate) async fn evaluate_hook(
                 None,
             ));
         }
-    }
+    };
     let host_id = state.host_id().0.clone();
     for candidate_run in [wrapper_session.as_str(), task.id.as_str()] {
         match db.mission_run(&host_id, candidate_run) {
@@ -703,11 +754,9 @@ pub(crate) async fn evaluate_hook(
         branch: task_branch.as_deref(),
     };
 
-    let record_approved = |state_ref: &crate::state::DaemonState,
-                           judge: Option<vapor_proto::ApprovalJudge>,
-                           rationale: &str| {
+    let allow = |judge: Option<vapor_proto::ApprovalJudge>, rationale: String| {
         let now = crate::state::DaemonState::now_secs();
-        state_ref.emit_event(PoolEvent::ApprovalUpdated(ApprovalRecord {
+        let approved = ApprovalRecord {
             approval_id: approval_id.clone(),
             session_id: SessionId(wrapper_session.clone()),
             provider: req.provider,
@@ -718,11 +767,20 @@ pub(crate) async fn evaluate_hook(
             cwd: task_cwd.to_owned(),
             state: ApprovalState::Approved,
             judge,
-            rationale: Some(rationale.to_owned()),
+            rationale: Some(rationale),
             withdrawn_on: None,
             requested_at_secs: requested_at,
             decided_at_secs: Some(now),
-        }));
+        };
+        finish_hook(
+            &state,
+            &task,
+            &subject,
+            revision,
+            instance.as_deref(),
+            &settings,
+            approved,
+        )
     };
 
     // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,
@@ -741,12 +799,7 @@ pub(crate) async fn evaluate_hook(
         && within_task_workspace
         && let Some(reason) = fast_allow_for_oversight(kind, &summary, &effective_facts, oversight)
     {
-        record_approved(&state, None, reason);
-        return Ok(Json(ApproveHookResponse {
-            decision: "allow".into(),
-            rationale: reason.into(),
-            judge: None,
-        }));
+        return Ok(allow(None, reason.into()));
     }
 
     // 3. Mid-tier remote judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`) via warm standby.
@@ -790,26 +843,20 @@ pub(crate) async fn evaluate_hook(
         standby.ticket()
     };
     let session_for_judge = session_account.clone();
+    let reviewed = subject.clone();
     let review_outcome = tokio::task::spawn_blocking(move || {
         ticket.review_while(
             &config,
             &accounts,
             Some(&session_for_judge),
             &prompt,
-            || true,
+            || db.session_approval(&reviewed).ok() == Some((revision, true)),
         )
     })
     .await;
 
     match review_outcome {
-        Ok(Ok((Verdict::Approve { rationale }, judge))) => {
-            record_approved(&state, Some(judge.clone()), &rationale);
-            Ok(Json(ApproveHookResponse {
-                decision: "allow".into(),
-                rationale,
-                judge: Some(judge),
-            }))
-        }
+        Ok(Ok((Verdict::Approve { rationale }, judge))) => Ok(allow(Some(judge), rationale)),
         Ok(Ok((Verdict::Escalate { rationale }, judge))) => {
             Ok(ask_response(rationale, Some(judge)))
         }
@@ -1378,11 +1425,29 @@ mod tests {
         let db = state.vapor_store().unwrap();
         let (rev, enabled) = db.session_approval(&subject).unwrap();
         assert!(enabled);
+
+        // spec[verify approval-request.policy.scoped]
+        // A positive verdict can arrive after a person changes the session policy.
+        let settings = ApprovalSettings::load_from(Some(dir.path())).0;
+        let late = |revision, observed: &vapor_proto::TaskRecord, instance: Option<&str>| {
+            finish_hook(
+                &state,
+                observed,
+                &subject,
+                revision,
+                instance,
+                &settings,
+                record("wrapper-hook-1", 88, ApprovalState::Approved),
+            )
+            .0
+            .decision
+        };
         assert!(
             db.change_session_approval(&subject, rev, false)
                 .unwrap()
                 .is_some()
         );
+        assert_eq!(late(rev, &task, None), "ask");
         let disabled = post_hook(
             "wrapper-hook-1",
             ApproveHookRequest {
@@ -1406,9 +1471,20 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let (fresh, _) = db.session_approval(&subject).unwrap();
+        assert_eq!(
+            late(rev, &task, None),
+            "ask",
+            "a later enable cannot revive a verdict"
+        );
+        assert_eq!(late(fresh, &task, Some(&"c".repeat(32))), "ask");
+        let mut previous = task.clone();
+        previous.pid = None;
+        assert_eq!(late(fresh, &previous, None), "ask");
         let cfg_dir = dir.path().join(".config/vapor");
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(cfg_dir.join("approvals.json"), r#"{"mode":"review"}"#).unwrap();
+        assert_eq!(late(fresh, &task, None), "ask");
         let review_mode = post_hook(
             "wrapper-hook-1",
             ApproveHookRequest {
