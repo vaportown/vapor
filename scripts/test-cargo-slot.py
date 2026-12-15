@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parent / "cargo-slot.py"
@@ -117,6 +119,51 @@ class CargoSlotTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(completed.returncode, 19)
+
+    def test_prunes_stale_artifacts_above_threshold_while_keeping_fresh_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            slot = pool / "slot-0" / "debug"
+            deps = slot / "deps"
+            fp = slot / ".fingerprint"
+            deps.mkdir(parents=True)
+            (fp / "stale-crate-111").mkdir(parents=True)
+            (fp / "fresh-crate-222").mkdir(parents=True)
+
+            stale_dep = deps / "libstale-111.rlib"
+            fresh_dep = deps / "libfresh-222.rlib"
+            third_dep = deps / "libfresh-333.rlib"
+            stale_fp_file = fp / "stale-crate-111" / "dep-lib"
+            fresh_fp_file = fp / "fresh-crate-222" / "dep-lib"
+            for f in (stale_dep, fresh_dep, third_dep, stale_fp_file, fresh_fp_file):
+                f.write_text("artifact")
+
+            old_ts = time.time() - (48 * 3600)
+            os.utime(stale_dep, (old_ts, old_ts))
+            os.utime(stale_fp_file, (old_ts, old_ts))
+            os.utime(fp / "stale-crate-111", (old_ts, old_ts))
+
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--pool-dir",
+                    str(pool),
+                    "--no-seed",
+                    "--deps-threshold",
+                    "2",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "pass",
+                ],
+                check=True,
+            )
+            self.assertFalse(stale_dep.exists())
+            self.assertFalse((fp / "stale-crate-111").exists())
+            self.assertTrue(fresh_dep.exists())
+            self.assertTrue(third_dep.exists())
+            self.assertTrue((fp / "fresh-crate-222").exists())
 
 
 if __name__ == "__main__":
