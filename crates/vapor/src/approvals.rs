@@ -152,6 +152,7 @@ pub const LEFT_STANDING: Duration = vapor_providers::judge::REVIEW_LIMIT;
 const MAX_MOVES: u32 = 4;
 const MOVE_FAILED: &str = "Vapor could not reach the approving choice.";
 const SESSION_DISABLED: &str = "Vapor Approve was switched off for this session.";
+const MENU_INPUT: &str = "You used this menu. Choose an answer in the terminal.";
 
 /// Let a split redraw finish without applying the folder-trust menu's pacing to
 /// a permission request that has already been read and judged.
@@ -391,13 +392,39 @@ pub fn checked_out_branch(folder: &Path) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_string())
 }
 
-/// Input during the short replacement interval belongs to the candidate,
-/// even though the last request has not been settled yet.
+/// One menu can span several requests. A clear, a different dialog, or
+/// a brief glimpse of the prompt cannot return control to Vapor.
+#[derive(Debug, Default)]
+struct Menu {
+    first_seen: Option<Instant>,
+    /// Input flushed before the first possible bytes of the question.
+    input_at_start: Option<u64>,
+    typed: bool,
+    /// A switch change while a request is drawing survives a screen clear.
+    interrupted: bool,
+    /// Only progress or a distinct readable action lets the client ask again.
+    cleared: Option<ApprovalRequest>,
+    frame: Option<Replacement>,
+}
+
+impl Menu {
+    /// A long clear retires the old frame and its timers. It cannot
+    /// discard the person's input or a switch interruption.
+    fn visible(&mut self, now: Instant) -> Option<&mut Replacement> {
+        if let Some(next) = &mut self.frame
+            && next.hidden_until.take().is_some_and(|until| now >= until)
+        {
+            self.frame = None;
+        }
+        self.frame.as_mut()
+    }
+}
+
+/// Only input on this particular frame can count as an answer.
 #[derive(Debug)]
 struct Replacement {
     request: ApprovalRequest,
     before_display: Option<u64>,
-    interrupted: bool,
     since: Instant,
     hidden_until: Option<Instant>,
     reread_at: Option<Instant>,
@@ -423,10 +450,7 @@ pub struct Approver {
     seq: u64,
     current: Option<Pending>,
     checks: readings::Worker,
-    /// A missing menu can return in the next write. Only progress or a
-    /// distinct readable action lets the client ask again.
-    cleared: Option<ApprovalRequest>,
-    replacement: Option<Replacement>,
+    menu: Menu,
     /// How long a judge may take before the request is left to the person.
     judge_deadline: Duration,
     /// Layer 0 deterministic fast-allow for benign workspace operations (< 1 ms).
@@ -448,8 +472,7 @@ impl Approver {
             seq: 0,
             current: None,
             checks: readings::Worker::default(),
-            cleared: None,
-            replacement: None,
+            menu: Menu::default(),
             judge_deadline: LEFT_STANDING,
             fast_allow: false,
             oversight: OversightLevel::Fast,
@@ -459,7 +482,7 @@ impl Approver {
 
     /// Wake once to reread a settled menu or choice. The wake carries no key or verdict.
     pub(crate) fn poll_timeout(&mut self, now: Instant, normal: Duration) -> Duration {
-        let reread_at = match &mut self.replacement {
+        let reread_at = match &mut self.menu.frame {
             Some(next) => next.reread_at.take(),
             None => self
                 .current
@@ -569,8 +592,8 @@ impl Approver {
         if !interrupted {
             return None;
         }
-        if let Some(next) = &mut self.replacement {
-            next.interrupted = true;
+        if self.menu.frame.is_some() || (self.current.is_none() && self.tracks_menu_input()) {
+            self.menu.interrupted = true;
         }
         self.leave_to_person(ReviewCause::Disabled, SESSION_DISABLED, now_secs)
     }
@@ -752,7 +775,7 @@ impl Approver {
 
     /// An input before the next frame belongs to the request being replaced.
     pub(crate) fn input_before_display(&mut self, now: Instant, generation: u64) {
-        if self.replacement.is_none()
+        if self.menu.frame.is_none()
             && let Some(pending) = self.current.as_mut()
             && pending
                 .menu_generation
@@ -771,7 +794,7 @@ impl Approver {
         input: MenuInput,
         step: &mut ApproverStep,
     ) {
-        if let Some(next) = self.replacement.as_mut() {
+        if let Some(next) = &mut self.menu.frame {
             next.before_display.get_or_insert(input.before_display);
             return;
         }
@@ -788,11 +811,9 @@ impl Approver {
         // automation here but cannot count as an answer to this request.
         if input.current > first {
             pending.person_took_over(now);
-        } else if let Some(record) = self.leave_to_person(
-            ReviewCause::PersonTookOver,
-            "You used the previous menu. Choose an answer in the terminal.",
-            now_secs,
-        ) {
+        } else if let Some(record) =
+            self.leave_to_person(ReviewCause::PersonTookOver, MENU_INPUT, now_secs)
+        {
             step.records.push(record);
         }
     }
@@ -800,7 +821,7 @@ impl Approver {
     /// Settle a request at client exit. Only a complete screen that proves
     /// progress can confirm an answer. An exit, scroll, or screen clear cannot.
     pub fn client_exited(&mut self, now_secs: u64, last: LastScreen<'_>) -> Option<ApprovalRecord> {
-        self.cleared = None;
+        self.menu = Menu::default();
         let end = match (&self.current, last) {
             (Some(pending), LastScreen::Request(shown))
                 if shows_new_action(&pending.request, shown) =>
@@ -821,18 +842,18 @@ impl Approver {
     }
 
     pub(crate) fn client_switched(&mut self, now_secs: u64) -> Option<ApprovalRecord> {
-        self.cleared = None;
+        self.menu = Menu::default();
         self.finish(End::Switched, now_secs)
     }
 
     // spec[impl health.review.outcomes]
     fn finish(&mut self, end: End, now_secs: u64) -> Option<ApprovalRecord> {
-        self.replacement = None;
+        self.menu.frame = None;
         let mut done = self.current.take()?;
         if matches!(end, End::Missing | End::OtherDialog)
-            && (done.request.unclear.is_none() || self.cleared.is_none())
+            && (done.request.unclear.is_none() || self.menu.cleared.is_none())
         {
-            self.cleared = Some(done.request);
+            self.menu.cleared = Some(done.request);
         }
         let state = if matches!(end, End::Progress | End::Replaced) {
             settled_state(done.phase)
@@ -891,7 +912,15 @@ impl Approver {
     /// A menu can span a clear and a replacement without an open record.
     /// Keep its input until the client confirms progress or leaves.
     pub(crate) fn tracks_menu_input(&self) -> bool {
-        self.current.is_some() || self.replacement.is_some() || self.cleared.is_some()
+        self.menu.first_seen.is_some() || self.menu.input_at_start.is_some()
+    }
+
+    pub(crate) fn begin_menu_input(&mut self, generation: u64) {
+        self.menu.input_at_start.get_or_insert(generation);
+    }
+
+    pub(crate) fn menu_input_start(&self) -> Option<u64> {
+        self.menu.input_at_start
     }
 
     // A fixed observation can travel to local Health without copying the
@@ -963,18 +992,27 @@ impl Approver {
         modes: &TermModes,
     ) -> ApproverStep {
         let mut step = ApproverStep::default();
-        if let Some(pending) = self.current.as_mut()
-            && typed_since
-                .and_then(|ago| now.checked_sub(ago))
-                .is_some_and(|at| at >= pending.first_seen)
+        if matches!(frame, ApprovalFrame::Visible(..)) {
+            self.menu.first_seen.get_or_insert(now);
+        }
+        // The public observer supplies a timestamp. The terminal loop
+        // keeps the same boundary with input generations in keep_selection.
+        if let Some(at) = typed_since.and_then(|ago| now.checked_sub(ago))
+            && self.menu.first_seen.is_some_and(|start| at >= start)
         {
-            pending.person_took_over(now);
+            self.menu.typed = true;
+            if let Some(pending) = self.current.as_mut()
+                && at >= pending.first_seen
+                && self.menu.frame.as_ref().is_none_or(|next| at < next.since)
+            {
+                pending.person_took_over(now);
+            }
         }
 
         let (request, visible_for) = match frame {
             ApprovalFrame::Visible(request, visible_for) => (request, visible_for),
             ApprovalFrame::Progress => {
-                self.cleared = None;
+                self.menu = Menu::default();
                 step.records.extend(self.finish(End::Progress, now_secs));
                 return step;
             }
@@ -1003,34 +1041,30 @@ impl Approver {
                         self.finish(End::Missing, now_secs)
                     };
                     step.records.extend(record);
-                } else if let Some(next) = self.replacement.as_mut() {
+                } else if let Some(next) = &mut self.menu.frame {
                     // A brief clear belongs to this redraw. Repeated clears
                     // cannot extend the input boundary or the settling window.
                     let until = *next.hidden_until.get_or_insert_with(|| {
                         now + self.pace.output_quiet.saturating_sub(visible_for)
                     });
                     if now >= until {
-                        self.replacement = None;
+                        self.menu.frame = None;
                     }
                 }
                 return step;
             }
         };
 
-        if let Some(next) = self.replacement.as_mut()
-            && next.hidden_until.take().is_some_and(|until| now >= until)
-        {
-            self.replacement = None;
-        }
+        let frame = self.menu.visible(now);
         // A pending request owns its deadline. After a clear there may be
         // only a candidate. Give the entire redraw one window to settle,
         // even if the selection or the possible action keeps changing.
         let settle = self.pace.settle.min(APPROVAL_REDRAW_SETTLE);
-        let since = self.replacement.as_ref().map_or(now, |next| next.since);
+        let since = frame.as_ref().map_or(now, |next| next.since);
         // A clipped first frame gets one chance to finish. Moving the
         // pointer or repainting the clip cannot postpone the handoff.
         let age = now.saturating_duration_since(since);
-        let elapsed = match &self.replacement {
+        let elapsed = match &frame {
             Some(next) if next.request.display_limit().is_some() && request.unclear.is_some() => {
                 age.max(visible_for)
             }
@@ -1038,13 +1072,13 @@ impl Approver {
         };
         let wait = settle.saturating_sub(elapsed);
         let overdue = self.current.is_none()
-            && self.replacement.is_some()
+            && frame.is_some()
             && !wait.is_zero()
             && age >= self.pace.answer_grace;
         let settling = !wait.is_zero() && !overdue;
         // Keep the input boundary through a clipped intermediate frame.
         // With no pending request, a lasting clip needs its own handoff.
-        if let Some(next) = &mut self.replacement
+        if let Some(next) = frame
             && request.unclear.is_some()
             && (self.current.is_some() || settling)
         {
@@ -1065,10 +1099,6 @@ impl Approver {
             let first_clip = request.display_limit().is_some()
                 && self.handles_requests()
                 && !facts.private_mailbox;
-            let interrupted = self
-                .replacement
-                .as_ref()
-                .is_some_and(|next| next.interrupted);
             // A competing menu can be a single write of a larger redraw.
             // Retire any unsent verdict immediately, but keep evidence of an
             // earlier write until a replacement has stayed on screen.
@@ -1076,6 +1106,7 @@ impl Approver {
                 && (first_clip
                     || self.current.is_some()
                     || self
+                        .menu
                         .cleared
                         .as_ref()
                         .is_some_and(|last| shows_new_action(last, request)))
@@ -1083,13 +1114,13 @@ impl Approver {
                 // Keep the input boundary for the same request. Only the latest
                 // complete frame tells us how long this menu has been visible.
                 let reread_at = Some(now + wait);
-                match &mut self.replacement {
+                self.menu.interrupted |= !self.session_enabled;
+                match &mut self.menu.frame {
                     Some(next) if next.request.same_request(request) => next.reread_at = reread_at,
                     _ => {
-                        self.replacement = Some(Replacement {
+                        self.menu.frame = Some(Replacement {
                             request: request.clone(),
                             before_display: None,
-                            interrupted: interrupted || !self.session_enabled,
                             since,
                             hidden_until: None,
                             reread_at,
@@ -1109,7 +1140,8 @@ impl Approver {
                 return step;
             }
             let first = self
-                .replacement
+                .menu
+                .frame
                 .take()
                 .filter(|next| next.request.same_request(request))
                 .and_then(|next| next.before_display);
@@ -1123,7 +1155,6 @@ impl Approver {
             }
             let (mut pending, judge) = self.open(
                 request,
-                interrupted,
                 now,
                 now_secs,
                 provider,
@@ -1149,7 +1180,8 @@ impl Approver {
         let pace = self.pace;
         let judge_deadline = self.judge_deadline;
         let pending = self.current.as_mut().expect("same request is pending");
-        if self.replacement.take().is_some() {
+        if self.menu.frame.take().is_some() {
+            self.menu.interrupted = false;
             // The original menu returned. An input on the intervening
             // menu blocks automation, but cannot answer this request.
             pending.menu_generation = None;
@@ -1355,7 +1387,6 @@ impl Approver {
     fn open(
         &mut self,
         request: ApprovalRequest,
-        interrupted: bool,
         now: Instant,
         now_secs: u64,
         provider: ProviderKind,
@@ -1388,9 +1419,11 @@ impl Approver {
         // A clipped reading cannot consume a hidden menu. Wait for a full reading.
         let held = request.unclear.is_none()
             && self
+                .menu
                 .cleared
                 .take()
                 .is_some_and(|cleared| !shows_new_action(&cleared, &request));
+        let interrupted = std::mem::take(&mut self.menu.interrupted);
         let cause = match mode {
             _ if facts.private_mailbox => {
                 record.rationale =
@@ -1433,6 +1466,12 @@ impl Approver {
                     .unwrap_or("The request is longer than a judge reads.");
                 record.rationale = Some(format!("Vapor could not read the request: {why}"));
                 Some(ReviewCause::Unreadable)
+            }
+            // Match the terminal input path. An interaction can stop a
+            // review, but cannot change why a request already needs a person.
+            _ if self.menu.typed => {
+                record.rationale = Some(MENU_INPUT.into());
+                Some(ReviewCause::PersonTookOver)
             }
             _ => None,
         };
@@ -3303,6 +3342,125 @@ mod tests {
         assert_eq!(rig.frame(30, Some(&full), 18), ApproverStep::default());
     }
 
+    // spec[verify approval-request.reread] spec[verify approval-request.left-needs-you]
+    #[test]
+    fn first_codex_redraw_keeps_the_input_boundary_after_a_clear() {
+        let clipped = codex_redraw(true);
+        let full = codex_redraw(false);
+        for dialog in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            assert!(rig.menu_input(0, &clipped, 0, 0).records.is_empty());
+            if dialog {
+                assert!(rig.approver.displaced(1_000).is_none());
+            } else {
+                rig.frame(2, None, 0);
+                rig.frame(252, None, 250);
+            }
+            // An idle flash cannot reset the terminal's input generation.
+            assert!(rig.approver.tracks_menu_input());
+            assert!(
+                rig.approver
+                    .incomplete(rig.start + Duration::from_millis(253), 1_000)
+                    .is_none()
+            );
+            rig.menu_input(255, &full, 0, 1);
+            rig.menu_input(270, &full, 15, 1);
+            assert!(rig.approver.waiting_on_person().is_some());
+            rig.prompt = true;
+            rig.at(300, None, None);
+            assert!(!rig.approver.tracks_menu_input());
+            assert!(rig.at(310, Some(&full), None).judge.is_some());
+        }
+    }
+
+    // spec[verify approval-request.reread] spec[verify approval-request.left-needs-you]
+    #[test]
+    fn first_codex_redraw_keeps_a_policy_change_across_a_clear() {
+        let clipped = codex_redraw(true);
+        let full = codex_redraw(false);
+        for gap in ["clear", "quiet", "dialog"] {
+            for before_clear in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                rig.frame(0, Some(&clipped), 0);
+                if before_clear {
+                    rig.approver.apply_session_policy(true, true, 1_000);
+                }
+                if gap == "dialog" {
+                    rig.approver.displaced(1_000);
+                } else {
+                    rig.frame(2, None, 0);
+                    if gap == "quiet" {
+                        rig.frame(252, None, 250);
+                    }
+                }
+                if !before_clear {
+                    rig.approver.apply_session_policy(true, true, 1_000);
+                }
+                let held = rig.frame(254, Some(&full), 0);
+                assert!(held.judge.is_none() && held.keys.is_none());
+                let id = &held.records.last().unwrap().approval_id;
+                assert_eq!(rig.approver.review_cause(id), Some(ReviewCause::Disabled));
+                assert_eq!(rig.frame(270, Some(&full), 16), ApproverStep::default());
+                assert!(
+                    rig.at(300, Some(&request("cargo check", 0)), None)
+                        .judge
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread] spec[verify approval-request.left-needs-you]
+    #[test]
+    fn first_codex_redraw_respects_typing_before_the_complete_reading() {
+        let clipped = codex_redraw(true);
+        let full = codex_redraw(false);
+        for gap in [0, 250] {
+            for typed in [false, true] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                rig.frame(0, Some(&clipped), 0);
+                if gap > 0 {
+                    rig.frame(2, None, 0);
+                    rig.frame(2 + gap, None, gap);
+                }
+                let ago = if typed { 5 } else { 7 };
+                let step = rig.at(6 + gap, Some(&full), Some(ago + gap));
+                assert_eq!(step.judge.is_none(), typed);
+                if typed {
+                    let id = &step.records.last().unwrap().approval_id;
+                    assert_eq!(
+                        rig.approver.review_cause(id),
+                        Some(ReviewCause::PersonTookOver)
+                    );
+                    assert!(rig.at(22 + gap, Some(&full), Some(21 + gap)).keys.is_none());
+                }
+            }
+        }
+    }
+
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn a_new_client_cannot_inherit_a_redraw_or_its_input() {
+        for exit in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.frame(0, Some(&codex_redraw(true)), 0);
+            rig.approver.apply_session_policy(true, true, 1_000);
+            rig.at(2, None, Some(1));
+            assert!(rig.approver.tracks_menu_input());
+            if exit {
+                rig.approver.client_exited(1_000, LastScreen::Unread);
+            } else {
+                rig.approver.client_switched(1_000);
+            }
+            assert!(!rig.approver.tracks_menu_input());
+            assert!(
+                rig.at(5, Some(&codex_redraw(false)), Some(4))
+                    .judge
+                    .is_some()
+            );
+        }
+    }
+
     // spec[verify approval-request.left-needs-you]
     #[test]
     fn first_codex_redraw_cannot_delay_the_handoff_by_moving() {
@@ -3516,6 +3674,72 @@ mod tests {
         rig.prompt = false;
         let next = rig.at(1_250, Some(&menu), None);
         assert_ne!(next.judge.unwrap().0, id);
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn a_late_observation_of_earlier_input_cannot_confirm_an_enter() {
+        let (mut rig, first) = approved_rig();
+        assert!(rig.at(20, Some(&first), None).keys.is_some());
+        let second = request("cargo check", 0);
+        assert_eq!(rig.frame(30, Some(&second), 0), ApproverStep::default());
+        // The key belongs to the old request but only reaches the observer
+        // after the new one starts drawing. Neither can take another key.
+        let step = rig.at(50, Some(&second), Some(25));
+        assert_eq!(step.records[0].state, ApprovalState::Answered);
+        assert!(step.judge.is_none() && step.keys.is_none());
+        assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
+        let third = request("cargo fmt", 0);
+        let step = rig.at(70, Some(&third), None);
+        assert!(step.judge.is_none() && step.keys.is_none());
+        rig.prompt = true;
+        rig.at(90, None, None);
+        rig.prompt = false;
+        assert!(rig.at(120, Some(&third), Some(95)).judge.is_some());
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_key_in_a_clear_preserves_the_handoff_reason_on_both_input_paths() {
+        let first = request("cargo test", 0);
+        for (menu, cause) in [
+            (&first, ReviewCause::RepeatedRequest),
+            (&codex_redraw(true), ReviewCause::Unreadable),
+            (&request("cargo check", 0), ReviewCause::PersonTookOver),
+        ] {
+            for terminal in [true, false] {
+                let mut rig = Rig::new(ApprovalMode::Auto);
+                rig.at(0, Some(&first), None);
+                rig.at(20, None, None);
+                let step = if terminal {
+                    rig.menu_input(50, menu, 15, 1)
+                } else {
+                    rig.at(30, None, Some(5));
+                    rig.at(50, Some(menu), None)
+                };
+                assert!(step.judge.is_none() && step.keys.is_none());
+                let last = step.records.last().unwrap();
+                assert_eq!(last.state, ApprovalState::Escalated);
+                assert_eq!(rig.approver.review_cause(&last.approval_id), Some(cause));
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn typing_in_a_clear_blocks_the_next_menu_until_progress() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        rig.at(0, Some(&request("cargo test", 0)), None);
+        rig.at(20, None, None);
+        // A key during the gap blocks automation without proving an answer.
+        rig.at(30, None, Some(5));
+        let next = request("cargo check", 0);
+        let held = rig.at(40, Some(&next), None);
+        assert!(held.judge.is_none() && held.keys.is_none());
+        rig.prompt = true;
+        rig.at(60, None, None);
+        rig.prompt = false;
+        assert!(rig.at(80, Some(&next), None).judge.is_some());
     }
 
     // spec[verify health.review.outcomes]

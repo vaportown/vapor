@@ -3014,7 +3014,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Human input from the first display of a limit owns its menu until the limit ends.
         let mut limit_input = None;
         let mut last_work_input = router.input_generation();
-        let mut menu_input = None;
         let mut pending_output = None;
         let mut last_resize_check = Instant::now();
 
@@ -3174,13 +3173,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     view = ScreenView::read(&active);
                     let cls = view.classification;
-                    // A question can take several writes. Keep the input from
-                    // before its first visible bytes across redraws and idle ticks.
-                    if view.can_forget_menu_input(&approver) {
-                        menu_input = None;
-                    } else {
-                        menu_input.get_or_insert(before_selection);
-                    }
+                    view.track_menu_input(&mut approver, before_selection.generation);
                     if active.native_progress != progress {
                         park = None;
                         parked_transcript_failure = None;
@@ -3531,7 +3524,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     approver.set_review_route(active.review_route);
                     park = None;
                     limit_input = None;
-                    menu_input = None;
                     last_work_input = input_before_walk;
                     suppressed_limit_epoch = None;
                     parked_transcript_failure = None;
@@ -3594,7 +3586,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // ---- Supervision, on every pass: after output and on every quiet tick. ----
             let now = Instant::now();
             let typed_ago = router.since_last_typed();
-            let selection = menu_input.unwrap_or_else(|| router.selection());
+            let mut selection = router.selection();
+            if let Some(first) = approver.menu_input_start() {
+                selection.generation = first;
+            }
             let policy = self.approval_control.current();
             if policy != last_policy {
                 // A disable and re-enable can occur between two frames. Nothing queued
@@ -3784,8 +3779,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         },
                         &mut step,
                     );
-                } else if matches!(frame, ApprovalFrame::Progress) {
-                    menu_input = None;
                 }
                 if visible
                     && selection.current()
@@ -5614,12 +5607,18 @@ impl Default for ScreenView {
 }
 
 impl ScreenView {
-    fn can_forget_menu_input(&self, approver: &Approver) -> bool {
-        !approver.tracks_menu_input()
-            && self.folder_question.is_none()
-            && self.account_copy.is_none()
-            && self.approval.is_none()
-            && (self.at_empty_prompt || at_work(self.classification))
+    // spec[impl approval-request.reread]
+    /// Even a queued frame can contain the first bytes of a question.
+    /// Start tracking before supervision. Only confirmed progress or
+    /// leaving this client clears the input boundary.
+    fn track_menu_input(&self, approver: &mut Approver, generation: u64) {
+        if self.folder_question.is_some()
+            || self.account_copy.is_some()
+            || self.approval.is_some()
+            || !(self.at_empty_prompt || at_work(self.classification))
+        {
+            approver.begin_menu_input(generation);
+        }
     }
 
     fn command_prompt(&self) -> bool {
@@ -9390,6 +9389,7 @@ mod tests {
                     approver.displaced(1_000).unwrap();
 
                     pty.draw(first.as_bytes());
+                    ScreenView::read(&pty).track_menu_input(&mut approver, 0);
                     let mut step = terminal_step(&mut approver, &mut pty, at(30));
                     let input = |menu_start, generation| MenuInput {
                         menu_start,
@@ -9413,7 +9413,8 @@ mod tests {
                     let at = |ms| at(ms + gap);
                     pty.draw(status.as_bytes());
                     let view = ScreenView::read(&pty);
-                    let menu_start = u64::from(view.can_forget_menu_input(&approver));
+                    view.track_menu_input(&mut approver, 1);
+                    let menu_start = approver.menu_input_start().unwrap_or(1);
                     assert!(matches!(
                         pty.approval_frame(&view, at(32)),
                         ApprovalFrame::Incomplete
@@ -9439,7 +9440,7 @@ mod tests {
                             ApprovalState::Withdrawn
                         }
                     );
-                    assert!(ScreenView::read(&pty).can_forget_menu_input(&approver));
+                    assert_eq!(approver.menu_input_start(), None);
                 }
             }
         }
@@ -9546,6 +9547,94 @@ mod tests {
                     }
                 );
                 assert_ne!(next.judge.unwrap().0, id);
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn a_queued_or_coalesced_clear_cannot_lose_control_of_a_menu() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        let (provider, full, work, idle) = approval_screens()[1];
+        pty.provider = provider;
+        let clipped = full.replace("› 1.", "  [… 3 lines] ⌃g view all\r\n› 1.");
+        let clip = format!("\x1b[?2026h{clipped}\x1b[?2026l");
+        let clear = "\x1b[?2026h\x1b[2J\x1b[H\x1b[?2026l";
+        for joined in [false, true] {
+            for status in [idle, work] {
+                for key in [true, false] {
+                    let mut approver =
+                        Approver::new(ApprovalMode::Auto, SessionId("queued".into()), pace);
+                    let start = Instant::now();
+                    let at = |ms| start + Duration::from_millis(ms);
+                    // The client clears the request before supervision can
+                    // use it. The reader may deliver both writes together.
+                    if joined {
+                        pty.draw(format!("{clip}{clear}").as_bytes());
+                    } else {
+                        pty.reads.fetch_add(2, Ordering::Release);
+                        pty.absorb(clip.as_bytes(), false);
+                        assert!(!pty.output_current());
+                        let view = ScreenView::read(&pty);
+                        view.track_menu_input(&mut approver, 0);
+                        assert!(view.approval.unwrap().display_limit().is_some());
+                        assert_eq!(
+                            terminal_step(&mut approver, &mut pty, start),
+                            ApproverStep::default()
+                        );
+                        pty.absorb(clear.as_bytes(), false);
+                    }
+                    assert!(pty.output_current());
+                    ScreenView::read(&pty).track_menu_input(&mut approver, 0);
+                    assert_eq!(
+                        terminal_step(&mut approver, &mut pty, at(1)),
+                        ApproverStep::default()
+                    );
+                    if !key {
+                        approver.apply_session_policy(true, true, 1_000);
+                    }
+                    terminal_step(&mut approver, &mut pty, at(280));
+                    pty.draw(status.as_bytes());
+                    let generation = u64::from(key);
+                    ScreenView::read(&pty).track_menu_input(&mut approver, generation);
+                    let menu_start = approver.menu_input_start().unwrap_or(generation);
+                    assert_eq!(
+                        terminal_step(&mut approver, &mut pty, at(290)),
+                        ApproverStep::default()
+                    );
+                    pty.draw(full.as_bytes());
+                    for ms in [292, 307, 325] {
+                        let mut step = terminal_step(&mut approver, &mut pty, at(ms));
+                        approver.keep_selection(
+                            at(ms),
+                            1_000,
+                            MenuInput {
+                                menu_start,
+                                before_display: generation,
+                                current: generation,
+                            },
+                            &mut step,
+                        );
+                        assert!(
+                            step.judge.is_none() && step.keys.is_none(),
+                            "joined={joined} key={key}"
+                        );
+                    }
+                    assert!(approver.waiting_on_person().is_some());
+                    pty.draw(status.as_bytes());
+                    for ms in [340, 355] {
+                        terminal_step(&mut approver, &mut pty, at(ms));
+                    }
+                    assert!(!approver.tracks_menu_input());
+                    pty.draw(full.as_bytes());
+                    assert!(
+                        terminal_step(&mut approver, &mut pty, at(360))
+                            .judge
+                            .is_some()
+                    );
+                }
             }
         }
     }
