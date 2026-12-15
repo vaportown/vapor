@@ -3056,7 +3056,7 @@ pub(crate) fn local_actor_token(person_required: Option<&str>) -> Result<String,
             return Err(message.into());
         }
         session_token_from_env().ok_or_else(|| {
-            "The session credential is unavailable. Resume the session to refresh it.".to_owned()
+            "This session started without access to the host. Keep it open and use a new Vapor session for this command.".to_owned()
         })
     } else {
         crate::trigger_cli::write_token(

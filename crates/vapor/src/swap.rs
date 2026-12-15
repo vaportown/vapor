@@ -2989,15 +2989,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             );
         }
 
-        let started_at_secs = now_secs();
         let started_instant = Instant::now();
-        self.emit_event(PoolEvent::SessionStarted {
-            session_id: self.config.session_id.clone(),
-            account_id: active.account.id.clone(),
-            provider: active.provider,
-            cwd: self.config.cwd.clone(),
-            started_at_secs,
-        });
 
         // A lease expires unless renewed; a session can outlive its first lease by days.
         let heartbeat = LeaseHeartbeat::start(
@@ -4970,10 +4962,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let (mut spec, review_route) = self.build_spawn_spec_with_hook(&account, initial)?;
-        give_session_token(
-            &mut spec,
-            self.session_token.as_ref().and_then(|token| token()),
-        );
         mark_session_lines(&mut spec, self.inbox.is_some());
         if let Some(run) = self.config.mission_run_id.as_deref() {
             let home = std::env::var_os("HOME")
@@ -5004,6 +4992,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .then(|| provider_config_dir(&account, ProviderKind::Claude))
             .flatten()
             .map(|profile| claude::conversation_ids(&profile, &self.config.cwd));
+        // spec[impl files.agents.scoped-access]
+        // The first report enrolls the wrapper. Finish launch checks first, then
+        // give the initial client the same session identity as a replacement.
+        // A child cannot inherit an environment change after spawn.
+        if initial {
+            self.emit_event(PoolEvent::SessionStarted {
+                session_id: self.config.session_id.clone(),
+                account_id: lease.account_id.clone(),
+                provider: lease.provider,
+                cwd: self.config.cwd.clone(),
+                started_at_secs: now_secs(),
+            });
+        }
+        give_session_token(
+            &mut spec,
+            self.session_token.as_ref().and_then(|token| token()),
+        );
         let mut pty = LivePty::spawn(
             &spec,
             account,
@@ -5012,7 +5017,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &self.config.session_id,
             self.config.mission_run_id.as_deref(),
             self.health.enabled(),
-        )?;
+        )
+        .inspect_err(|_| {
+            if initial {
+                self.emit_event(PoolEvent::SessionEnded {
+                    session_id: self.config.session_id.clone(),
+                    account_id: lease.account_id.clone(),
+                    provider: lease.provider,
+                    cwd: self.config.cwd.clone(),
+                    exit_code: 1,
+                    transcript_path: None,
+                    duration_secs: 0,
+                });
+            }
+        })?;
         // Copying a conversation from another account is part of resuming it here, and is
         // answered with the client's other launch questions.
         pty.copier = AccountCopier::new(
@@ -11325,6 +11343,45 @@ mod tests {
             no_eligible_harness_error(ProviderKind::Claude, &[expired], now),
             "No eligible harness for `claude`. Run `vapor harness ls` to check availability."
         );
+    }
+
+    #[test]
+    fn a_failed_first_client_closes_the_started_session_and_a_replacement_does_not() {
+        let store = LocalPoolStore::in_memory();
+        let folder = tempfile::tempdir().unwrap();
+        let account = codex_account("codex:fixture", "Fixture", folder.path(), false);
+        store.upsert_account(account.clone()).unwrap();
+        let config = RunnerConfig::new(ProviderKind::Codex, folder.path().to_string_lossy());
+        let lease = vapor_proto::Lease {
+            token: vapor_proto::LeaseToken(1),
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            account_id: account.id,
+            provider: ProviderKind::Codex,
+            tier: config.tier,
+            acquired_at_secs: 1,
+            expires_at_secs: 120,
+        };
+        let (send, events) = mpsc::channel();
+        let runner = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(|_, mut spec| {
+                spec.program = Path::new(&spec.cwd)
+                    .join("missing-client")
+                    .to_string_lossy()
+                    .into_owned();
+                spec
+            })
+            .with_event_callback(move |event| send.send(event).unwrap());
+        for initial in [true, false] {
+            assert!(runner.spawn_for_lease(&lease, initial).is_err());
+        }
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [PoolEvent::SessionStarted { session_id, .. },
+             PoolEvent::SessionEnded { session_id: ended, exit_code: 1, .. }]
+                 if session_id == ended && *ended == lease.session_id
+        ));
     }
 
     #[test]

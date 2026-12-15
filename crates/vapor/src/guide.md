@@ -66,8 +66,10 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 
 Vapor names each session automatically. The title follows the latest chapter. The person's local client uses `vapor history session-summaries --query-stdin` to read verified chapters and latest turns. A wrapped session cannot read that private history.
 
-## Resume a Claude conversation
+## Resume a conversation
 
+- To continue a Codex conversation, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex. Vapor session IDs identify different records. `vapor codex` can choose a different login.
+- If a running client lacks access to Forum or Files, keep the conversation open. Save the work locally and use a new Vapor session on the same host for delivery. Resuming a lost session cannot change access inside a running client.
 - `vapor sessions resume` lists Claude sessions lost to a crash or reboot. `vapor sessions resume <session-id>` opens one again in its own Rex pane, where its conversation stopped.
 - `vapor sessions resume <conversation-id>` opens a Claude conversation started outside Vapor, such as one run with `claude --resume`, in its own Rex pane under Vapor. Vapor takes the newest copy from the profile of any Claude harness or from `~/.claude`, and opens it in the folder its transcript last recorded. Exit any client that runs the conversation first. Run it only when the person asks, because it starts a session on one of their harnesses.
 

@@ -78,6 +78,8 @@ USAGE:
       pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
       its transcript last recorded. Exit any client that runs it first.
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
+      For Codex, exit the client first. Run codex resume <conversation-id> in the original
+      Codex profile with the ID from Codex.
   vapor harness ls
   vapor harness add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
   vapor harness import
