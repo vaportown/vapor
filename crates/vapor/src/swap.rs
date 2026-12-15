@@ -641,6 +641,12 @@ pub type EventCallback = Arc<dyn Fn(PoolEvent) + Send + Sync>;
 pub type ClaimResetCallback =
     Arc<dyn Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync>;
 
+/// Optional callback invoked when launch-time verification observes a signed-out Claude harness.
+pub type ClaudeSignedOutCallback = Arc<dyn Fn(&AccountId) + Send + Sync>;
+
+#[cfg(test)]
+type ClaudeAuthCheck = Arc<dyn Fn(&AccountRecord) -> Option<bool> + Send + Sync>;
+
 /// Optional callback invoked right after the initial child PTY spawns (`pid`, `session_id`, `account_id`).
 /// Told the wrapper's pid, its session, the leased account and, when known, the client's
 /// own conversation id, at the first launch and after every account switch.
@@ -2606,6 +2612,9 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// Decides post-turn follow-ups in place of the configured judges. For tests.
     followup_judge: Option<FollowupJudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
+    on_claude_signed_out: Option<ClaudeSignedOutCallback>,
+    #[cfg(test)]
+    claude_auth_check: Option<ClaudeAuthCheck>,
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
     session_token: Option<SessionTokenSource>,
@@ -2618,6 +2627,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// lift (Unix seconds). A limit the client showed outranks a meter that says there is
     /// room: until then the harness is not offered the session again.
     limited: RefCell<BTreeMap<AccountId, u64>>,
+    /// Claude harnesses observed signed out before launch so errors summarize them accurately.
+    signed_out_claude: RefCell<Vec<AccountId>>,
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
@@ -2643,6 +2654,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             judge: None,
             followup_judge: None,
             on_claim_reset: None,
+            on_claude_signed_out: None,
+            #[cfg(test)]
+            claude_auth_check: None,
             inbox: None,
             on_spawn: None,
             session_token: None,
@@ -2651,6 +2665,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             size_source: None,
             size: Cell::new(size),
             limited: RefCell::new(BTreeMap::new()),
+            signed_out_claude: RefCell::new(Vec::new()),
         }
     }
 
@@ -2803,6 +2818,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
     {
         self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    /// Attaches a callback invoked when a leased Claude harness reports `loggedIn: false`.
+    pub fn with_claude_signed_out_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&AccountId) + Send + Sync + 'static,
+    {
+        self.on_claude_signed_out = Some(Arc::new(f));
+        self
+    }
+
+    #[cfg(test)]
+    fn with_claude_auth_check<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&AccountRecord) -> Option<bool> + Send + Sync + 'static,
+    {
+        self.claude_auth_check = Some(Arc::new(f));
         self
     }
 
@@ -2999,8 +3032,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ttl_secs: self.config.lease_ttl_secs,
         };
 
-        let initial_lease = self.acquire(initial_req)?.ok_or_else(|| {
-            let accounts = self.transport.list_accounts().unwrap_or_default();
+        let initial_lease = self.acquire(initial_req, true)?.ok_or_else(|| {
+            let mut accounts = self.transport.list_accounts().unwrap_or_default();
+            let signed_out = self.signed_out_claude.borrow();
+            for account in &mut accounts {
+                if signed_out.contains(&account.id)
+                    && !vapor_core::ranking::operator_hold(&account.readiness)
+                {
+                    account.readiness = AccountReadiness::SignedOut;
+                }
+            }
             no_eligible_harness_error(self.config.provider, &accounts, now_secs())
         })?;
 
@@ -4677,7 +4718,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         ttl_secs: self.config.lease_ttl_secs,
                     };
 
-                    match self.acquire(req) {
+                    match self.acquire(req, false) {
                         // Each harness is tried once per walk. A pool that offers a tried
                         // one again would start the walk over without end.
                         Ok(Some(new_lease)) if tried.contains(&new_lease.account_id) => {
@@ -5093,7 +5134,101 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Ok(outcome)
     }
 
-    fn acquire(&self, req: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
+    fn is_claude_signed_out(&self, account: &AccountRecord, initial: bool) -> bool {
+        if account.provider != ProviderKind::Claude {
+            return false;
+        }
+        if initial && claude_launch_skips_auth_check(&self.config.extra_args) {
+            return false;
+        }
+        #[cfg(test)]
+        if let Some(check) = &self.claude_auth_check {
+            return check(account) == Some(false);
+        }
+        if self.spawn_customizer.is_some() {
+            return false;
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let install = vapor_providers::host_identity::load_host_id(Path::new(&home));
+            let hostname = vapor_providers::host_identity::local_hostname();
+            if !vapor_providers::host_identity::local_enrollment(
+                account,
+                install.as_ref(),
+                &hostname,
+            ) {
+                return false;
+            }
+        }
+        let profile = claude_profile_dir(account);
+        if let Some(dir) = profile.as_deref() {
+            if !dir.is_dir() {
+                return false;
+            }
+        } else {
+            let default_present = std::env::var_os("HOME").is_some_and(|h| {
+                let h = Path::new(&h);
+                h.join(".claude").is_dir() || h.join(".claude.json").is_file()
+            });
+            if !default_present {
+                return false;
+            }
+        }
+        let bin = vapor_providers::claude_auth::bin();
+        let status = vapor_providers::claude_auth::status_for_profile(
+            &bin,
+            profile.as_deref(),
+            Duration::from_secs(3),
+        );
+        matches!(
+            vapor_providers::claude_auth::status_login(status.as_ref()),
+            StatusLogin::SignedOut
+        )
+    }
+
+    fn acquire(
+        &self,
+        mut req: AcquireLeaseRequest,
+        initial: bool,
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        let mut checked: Vec<AccountId> = Vec::new();
+        loop {
+            let prior_route = self.mission_route.borrow().clone();
+            let Some(lease) = self.acquire_once(req.clone())? else {
+                return Ok(None);
+            };
+            if lease.provider != ProviderKind::Claude {
+                return Ok(Some(lease));
+            }
+            if checked.contains(&lease.account_id) {
+                let _ = self.transport.release_lease(lease.token);
+                self.mission_route.replace(prior_route);
+                return Ok(None);
+            }
+            checked.push(lease.account_id.clone());
+            let signed_out = self
+                .find_account(&lease.account_id)
+                .is_ok_and(|account| self.is_claude_signed_out(&account, initial));
+            if !signed_out {
+                return Ok(Some(lease));
+            }
+            let _ = self.transport.release_lease(lease.token);
+            self.mission_route.replace(prior_route);
+            {
+                let mut observed = self.signed_out_claude.borrow_mut();
+                if !observed.contains(&lease.account_id) {
+                    observed.push(lease.account_id.clone());
+                }
+            }
+            if !req.exclude_accounts.contains(&lease.account_id) {
+                req.exclude_accounts.push(lease.account_id.clone());
+            }
+            if let Some(cb) = &self.on_claude_signed_out {
+                cb(&lease.account_id);
+            }
+        }
+    }
+
+    fn acquire_once(&self, req: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
         let Some(class) = self.config.mission_class else {
             return self.acquire_provider_default(req);
         };
@@ -7181,7 +7316,24 @@ fn claude_profile_dir(account: &AccountRecord) -> Option<PathBuf> {
         .as_deref()
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+fn claude_launch_skips_auth_check(extra_args: &[String]) -> bool {
+    let options = match extra_args.iter().position(|a| a == "--") {
+        Some(end) => &extra_args[..end],
+        None => extra_args,
+    };
+    options
+        .first()
+        .is_some_and(|first| matches!(first.as_str(), "auth" | "setup-token" | "doctor" | "update"))
+        || options
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-h" | "--help" | "-v" | "--version"))
 }
 
 /// How long `claude auth status` may take to name the signed-in login.
@@ -11851,6 +12003,238 @@ mod tests {
     }
 
     #[test]
+    fn claude_launch_skips_signed_out_harnesses_and_reports_them() {
+        let store = LocalPoolStore::in_memory();
+        let make_claude = |id: &str, label: &str| {
+            let mut acc = codex_account(id, label, Path::new("/fixture/claude"), false);
+            acc.provider = ProviderKind::Claude;
+            acc
+        };
+        let mut held = make_claude("claude:held", "held");
+        held.readiness = AccountReadiness::Held {
+            reason: "assigned elsewhere".into(),
+        };
+        let first = make_claude("claude:first", "first");
+        let second = make_claude("claude:second", "second");
+        let third = make_claude("claude:third", "third");
+        for acc in [&first, &held, &second, &third] {
+            store.upsert_account(acc.clone()).unwrap();
+        }
+
+        let observed = Arc::new(Mutex::new(Vec::<AccountId>::new()));
+        let observed_cb = Arc::clone(&observed);
+        let config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        let req = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: true,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let runner = PtySessionRunner::new(config, store)
+            .with_claude_auth_check(|acc| Some(acc.id.0 == "claude:third"))
+            .with_claude_signed_out_callback(move |id| {
+                observed_cb.lock().unwrap().push(id.clone());
+            });
+
+        let lease = runner.acquire(req, true).unwrap().unwrap();
+        assert_eq!(lease.account_id, AccountId("claude:third".into()));
+        let reported = observed.lock().unwrap().clone();
+        assert!(reported.contains(&AccountId("claude:first".into())));
+        assert!(reported.contains(&AccountId("claude:second".into())));
+        assert!(!reported.contains(&AccountId("claude:third".into())));
+
+        // Skipped harnesses must have their temporary leases released.
+        let snap = runner.transport.snapshot().unwrap();
+        assert_eq!(snap.leases.len(), 1);
+        assert_eq!(snap.leases[0].account_id, AccountId("claude:third".into()));
+    }
+
+    #[test]
+    fn claude_launch_fails_cleanly_when_all_harnesses_are_signed_out() {
+        let store = LocalPoolStore::in_memory();
+        let make_claude = |id: &str, label: &str| {
+            let mut acc = codex_account(id, label, Path::new("/fixture/claude"), false);
+            acc.provider = ProviderKind::Claude;
+            acc
+        };
+        let mut held = make_claude("claude:held", "held");
+        held.readiness = AccountReadiness::Held {
+            reason: "maintenance".into(),
+        };
+        store.upsert_account(held).unwrap();
+        store
+            .upsert_account(make_claude("claude:first", "first"))
+            .unwrap();
+        store
+            .upsert_account(make_claude("claude:second", "second"))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        config.pin_initial_provider = true;
+        let runner = PtySessionRunner::new(config, store)
+            .with_claude_auth_check(|_| Some(false))
+            .with_spawn_customizer(|_, _| panic!("must not spawn a signed-out Claude harness"));
+        let transport = Arc::clone(&runner.transport);
+
+        let err = runner.run_with_writer(Vec::new(), None).unwrap_err();
+        assert_eq!(
+            err,
+            "No eligible harness for `claude` (1 held, 2 signed out). Run `vapor harness ls` to check availability."
+        );
+        assert!(transport.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn claude_launch_auth_check_respects_unknown_status_and_passthrough_args() {
+        assert!(claude_launch_skips_auth_check(&[
+            "auth".into(),
+            "login".into()
+        ]));
+        assert!(claude_launch_skips_auth_check(&["--version".into()]));
+        assert!(claude_launch_skips_auth_check(&["-h".into()]));
+        assert!(!claude_launch_skips_auth_check(&[]));
+        assert!(!claude_launch_skips_auth_check(&[
+            "--model".into(),
+            "opus".into()
+        ]));
+        assert!(!claude_launch_skips_auth_check(&[
+            "--".into(),
+            "auth".into()
+        ]));
+
+        let make_store = || {
+            let store = LocalPoolStore::in_memory();
+            let mut acc = codex_account("claude:only", "only", Path::new("/fixture/claude"), false);
+            acc.provider = ProviderKind::Claude;
+            store.upsert_account(acc).unwrap();
+            store
+        };
+
+        // Unknown / unreadable status fails open so transient CLI errors never block launch.
+        let config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        let req = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: true,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let runner = PtySessionRunner::new(config, make_store()).with_claude_auth_check(|_| None);
+        let lease = runner.acquire(req.clone(), true).unwrap().unwrap();
+        assert_eq!(lease.account_id, AccountId("claude:only".into()));
+        runner.transport.release_lease(lease.token).unwrap();
+
+        // `vapor claude auth login` bypasses the initial signed-out check.
+        let mut auth_cfg = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        auth_cfg.extra_args = vec!["auth".into(), "login".into()];
+        let auth_runner =
+            PtySessionRunner::new(auth_cfg, make_store()).with_claude_auth_check(|_| Some(false));
+        let lease = auth_runner.acquire(req, true).unwrap().unwrap();
+        assert_eq!(lease.account_id, AccountId("claude:only".into()));
+    }
+
+    #[test]
+    fn claude_rotation_skips_signed_out_candidate_and_falls_back_cross_provider() {
+        let store = LocalPoolStore::in_memory();
+        let mut signed_out =
+            codex_account("claude:stale", "stale", Path::new("/fixture/claude"), false);
+        signed_out.provider = ProviderKind::Claude;
+        let codex = codex_account("codex:backup", "backup", Path::new("/fixture/codex"), false);
+        store.upsert_account(signed_out).unwrap();
+        store.upsert_account(codex).unwrap();
+
+        let config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        let req = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let runner = PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(false));
+
+        let lease = runner.acquire(req, false).unwrap().unwrap();
+        assert_eq!(lease.account_id, AccountId("codex:backup".into()));
+        assert_eq!(lease.provider, ProviderKind::Codex);
+        assert_eq!(runner.transport.snapshot().unwrap().leases.len(), 1);
+    }
+
+    #[test]
+    fn claude_launch_guard_terminates_if_transport_ignores_exclusions() {
+        struct StickyTransport {
+            account: AccountRecord,
+            released: Mutex<Vec<LeaseToken>>,
+        }
+        impl PoolTransport for StickyTransport {
+            fn acquire_lease(
+                &self,
+                req: AcquireLeaseRequest,
+            ) -> Result<Option<vapor_proto::Lease>, String> {
+                Ok(Some(vapor_proto::Lease {
+                    token: LeaseToken(7),
+                    session_id: req.session_id,
+                    host_id: req.host_id,
+                    account_id: self.account.id.clone(),
+                    provider: ProviderKind::Claude,
+                    tier: req.tier,
+                    acquired_at_secs: 1,
+                    expires_at_secs: 60,
+                }))
+            }
+            fn renew_lease(&self, _token: LeaseToken, _ttl_secs: u64) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+                self.released.lock().unwrap().push(token);
+                Ok(())
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                Ok(vec![self.account.clone()])
+            }
+        }
+
+        let mut account =
+            codex_account("claude:stuck", "stuck", Path::new("/fixture/claude"), false);
+        account.provider = ProviderKind::Claude;
+        let config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
+        let req = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: ProviderKind::Claude,
+            tier: config.tier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: true,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let transport = StickyTransport {
+            account,
+            released: Mutex::new(Vec::new()),
+        };
+        let runner =
+            PtySessionRunner::new(config, transport).with_claude_auth_check(|_| Some(false));
+        assert!(runner.acquire(req, true).unwrap().is_none());
+        assert_eq!(
+            runner.transport.released.lock().unwrap().as_slice(),
+            &[LeaseToken(7), LeaseToken(7)]
+        );
+    }
+
+    #[test]
     fn a_failed_first_client_closes_the_started_session_and_a_replacement_does_not() {
         let store = LocalPoolStore::in_memory();
         let folder = tempfile::tempdir().unwrap();
@@ -12006,7 +12390,7 @@ mod tests {
         };
         let runner = PtySessionRunner::new(config, store);
         let acquire = |request| {
-            runner.acquire(request).unwrap().map(|lease| {
+            runner.acquire(request, true).unwrap().map(|lease| {
                 runner.transport.release_lease(lease.token).unwrap();
                 lease.account_id
             })

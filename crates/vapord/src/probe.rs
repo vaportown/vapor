@@ -1425,9 +1425,19 @@ fi
         elsewhere.host_id = Some(HostId("fixture-remote".into()));
         let mut custom = sample_account("claude:manual", "Manual", ProviderKind::Claude);
         custom.config_dir = Some(home.join("custom").to_string_lossy().into_owned());
+        custom.usage = Some(UsageSnapshot {
+            observed_at_secs: 1,
+            five_hour: None,
+            weekly: None,
+            groups: Vec::new(),
+            earned_reset_available: false,
+        });
         fs::create_dir_all(custom.config_dir.as_ref().unwrap()).unwrap();
         fs::write(home.join("custom/status"), r#"{"loggedIn":false}"#).unwrap();
-        for row in [&native, &elsewhere, &custom] {
+        let mut missing = sample_account("claude:missing", "Missing", ProviderKind::Claude);
+        let missing_dir = home.join("missing");
+        missing.config_dir = Some(missing_dir.to_string_lossy().into_owned());
+        for row in [&native, &elsewhere, &custom, &missing] {
             state.upsert_account(row.clone()).await.unwrap();
         }
         for (body, expected) in [
@@ -1445,18 +1455,28 @@ fi
                 )
                 .await
                 .unwrap();
-            for row in [&native, &elsewhere, &custom] {
+            for row in [&native, &elsewhere, &custom, &missing] {
                 let actual = snap.accounts.iter().find(|a| a.id == row.id).unwrap();
-                assert_eq!(
-                    actual.readiness,
-                    if row.id == native.id {
-                        expected.clone()
-                    } else {
-                        AccountReadiness::Ready
-                    }
-                );
+                let want = if row.id == native.id {
+                    expected.clone()
+                } else if row.id == custom.id {
+                    AccountReadiness::SignedOut
+                } else {
+                    AccountReadiness::Ready
+                };
+                assert_eq!(actual.readiness, want, "{}", row.id.0);
+                if row.id == custom.id {
+                    assert!(
+                        actual.usage.is_none(),
+                        "signed-out custom profile must clear stale usage"
+                    );
+                }
                 assert_eq!(actual.label, row.label);
             }
+            assert!(
+                !missing_dir.exists(),
+                "probing must not create a missing custom config_dir"
+            );
         }
         let held = AccountReadiness::Held {
             reason: "maintenance".into(),

@@ -11,16 +11,23 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 pub const UNVERIFIED: &str = "Claude sign-in unverified";
 
 pub fn status(bin: &str, profile: &Path, timeout: Duration) -> Option<Value> {
+    status_for_profile(bin, Some(profile), timeout)
+}
+
+pub fn status_for_profile(bin: &str, profile: Option<&Path>, timeout: Duration) -> Option<Value> {
     if timeout.is_zero() {
         return None;
     }
     let mut cmd = Command::new(bin);
     cmd.args(["auth", "status", "--json"])
-        .env("CLAUDE_CONFIG_DIR", profile)
         .current_dir(std::env::temp_dir());
+    if let Some(profile) = profile {
+        cmd.env("CLAUDE_CONFIG_DIR", profile);
+    }
     let (exit, bytes) = crate::native_output::read(cmd, timeout, 65536).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
-    if let Some(actual) = v.get("configDirectory").and_then(Value::as_str)
+    if let Some(profile) = profile
+        && let Some(actual) = v.get("configDirectory").and_then(Value::as_str)
         && Path::new(actual).canonicalize().ok()? != profile.canonicalize().ok()?
     {
         return None;
@@ -98,7 +105,8 @@ pub fn local_profile(home: &Path, profile: &Path) -> bool {
             || std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|d| Path::new(&d) == profile)
             || profile
                 .parent()
-                .is_some_and(|p| p == home.join(".config/vapor/profiles/claude")))
+                .is_some_and(|p| p == home.join(".config/vapor/profiles/claude"))
+            || profile.is_dir())
 }
 
 pub fn bin() -> String {
@@ -193,17 +201,22 @@ mod tests {
     }
 
     #[test]
-    fn local_profile_recognizes_vapor_claude_profiles_but_not_custom_dirs() {
-        let home = Path::new("/Users/example");
+    fn local_profile_recognizes_existing_custom_dirs_and_rejects_missing_or_relative_paths() {
+        let dir = crate::claude_usage::PrivateTempDir::create().unwrap();
+        let home = dir.path();
+        let custom = home.join("custom/profile/config");
+        std::fs::create_dir_all(&custom).unwrap();
+        let regular_file = home.join("not-a-dir");
+        std::fs::write(&regular_file, b"").unwrap();
+
         assert!(local_profile(home, &home.join(".claude")));
         assert!(local_profile(
             home,
             &home.join(".config/vapor/profiles/claude/work")
         ));
-        assert!(!local_profile(home, &home.join("custom")));
-        assert!(!local_profile(
-            home,
-            &home.join(".config/vapor/profiles/claude/work/nested")
-        ));
+        assert!(local_profile(home, &custom));
+        assert!(!local_profile(home, &home.join("missing")));
+        assert!(!local_profile(home, &regular_file));
+        assert!(!local_profile(home, Path::new("relative/profile")));
     }
 }

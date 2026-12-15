@@ -2893,6 +2893,11 @@ async fn run_provider(
     // machine watches its pid.
     let reset_client = client.clone();
     let reset_handle = handle.clone();
+    let probe_client = client.clone();
+    let probe_handle = handle.clone();
+    let probe_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let probe_task_cb = Arc::clone(&probe_task);
     let token_client = client.clone();
     let token_session = config.session_id.0.clone();
     let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)
@@ -2999,6 +3004,15 @@ async fn run_provider(
                     .block_on(reset_client.claim_reset(&account.id))
                     .ok()
             })
+            .with_claude_signed_out_callback(move |_account_id| {
+                let mut slot = probe_task_cb.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    let client = probe_client.clone();
+                    *slot = Some(probe_handle.spawn(async move {
+                        let _ = client.probe().await;
+                    }));
+                }
+            })
             .with_session_token_source({
                 let session = token_session.clone();
                 move || token_client.session_token_for(&session)
@@ -3031,6 +3045,12 @@ async fn run_provider(
     .await
     .map_err(|e| format!("session runner task panicked: {e}"))
     .and_then(|result| result);
+    let pending_probe = probe_task.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if outcome.is_err()
+        && let Some(task) = pending_probe
+    {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), task).await;
+    }
     if let Some(watcher) = approval_watcher {
         watcher.abort();
         let _ = watcher.await;
