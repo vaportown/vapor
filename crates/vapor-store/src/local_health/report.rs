@@ -633,7 +633,9 @@ impl Window {
         a.auto_review_ms = Distribution::summarize(series.automatic_review);
         a.person_ms = Distribution::summarize(series.person);
         let d = &mut self.dispatches;
-        d.failure = Fraction::of(d.failed, d.attached + d.output + d.failed);
+        if scope.covers_dispatch_failures() {
+            d.failure = Fraction::of(d.failed, d.attached + d.output + d.failed);
+        }
         d.admission_ms = Distribution::summarize(series.admission_dispatch);
         d.pane_ms = Distribution::summarize(series.pane);
         d.wrapper_ms = Distribution::summarize(series.wrapper);

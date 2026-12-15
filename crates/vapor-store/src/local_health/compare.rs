@@ -147,12 +147,7 @@ impl Comparisons {
     pub(super) fn finish(self, scope: Scope<'_>) -> Vec<Comparison> {
         let mut result = Vec::new();
         for (metric, buckets) in self.0 {
-            if metric == Metric::DispatchFailure
-                && (scope.session.is_some()
-                    || scope.harness.is_some()
-                    || scope.model.is_some()
-                    || scope.client.is_some())
-            {
+            if metric == Metric::DispatchFailure && !scope.covers_dispatch_failures() {
                 continue;
             }
             let (mut previous, mut current) = (Vec::new(), Vec::new());
