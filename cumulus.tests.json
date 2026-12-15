@@ -4523,8 +4523,8 @@
     },
     "field.ci-ignore-fast": {
       "path": ".github/workflows/ci.yml",
-      "before": "true/success/success|false/skipped/skipped",
-      "after": "true/failure/success|false/skipped/skipped",
+      "before": "true/success/success/success|false/skipped/skipped/skipped",
+      "after": "true/failure/success/success|false/skipped/skipped/skipped",
       "expect": ["review.passages"],
       "expectBroken": []
     },

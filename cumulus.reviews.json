@@ -277,9 +277,9 @@
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases.",
-    "fingerprint": "b85d033f3fd3c1daa394abe392044bc7c921a1afc59c5c7b0b948bc6adc2d2ff"
+    "date": "2026-12-15",
+    "evidence": "Inspected the half-savings rounding in scripts/runtime-sizes.py and enforcement in scripts/check-budgets.sh. CI 49348257051 and 49351058395 measured CLI and daemon shares up to 7.255325 and 10.519756 MiB. Updated docs/mission-delivery.md and budgets.json to 7.5 and 10.75 MiB, and verified all Cumulus cases. Verified after splitting kernel_sim::kernel_wide_run into wide-dst and running check-budgets.sh --release-budgets in fast-release; standalone CLI and daemon share measurements and limits remain unchanged.",
+    "fingerprint": "f330c181c6066535d295dc8b1e458544c4b5a7a2a82d66dbde9bbdaa2a60f7f2"
   },
   "reset.background": {
     "assessment": "supported",
@@ -301,9 +301,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Cumulus 0.16.0 reported unmarked headings on both sides of an edit. A staged Markdown move retained coverage. A unique unchanged move outside the registry failed, while a staged rewrite surfaced in unregistered. The rollback wording reopened update.rollback only, left the source filter empty, and passed the independent edit cases. A nearby heading stayed quiet. Missing and expired pro.monthly reviews each stopped a strict export. The CI cases covered the trigger, checkout, installation, failure handling, and base revision.",
-    "fingerprint": "834535ed12c2f5ff9bad8fbb54ab6890c2f2ad247b7341832225c84050322e9e"
+    "date": "2026-12-15",
+    "evidence": "Cumulus 0.16.0 reported unmarked headings on both sides of an edit. A staged Markdown move retained coverage. A unique unchanged move outside the registry failed, while a staged rewrite surfaced in unregistered. The rollback wording reopened update.rollback only, left the source filter empty, and passed the independent edit cases. A nearby heading stayed quiet. Missing and expired pro.monthly reviews each stopped a strict export. The CI cases covered the trigger, checkout, installation, failure handling, and base revision. Verified after adding wide-dst to the Required job gate in .github/workflows/ci.yml and updating field.ci-ignore-fast in cumulus.tests.json; all 1,220 Cumulus cases and strict coverage checks pass.",
+    "fingerprint": "097e09619284c01914ba54ce272a6e139b5b6310016609b4e86e1b1657dcd224"
   },
   "rotation.handoff": {
     "assessment": "supported",
