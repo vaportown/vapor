@@ -474,14 +474,14 @@ impl Snapshot {
                 technical.numerator, technical.denominator
             );
         }
-        let enter = &approvals.enter;
-        if enter.accepted + enter.left_standing + enter.unconfirmed > 0 {
+        let answers = &approvals.terminal_answers;
+        if answers.accepted + answers.left_standing + answers.unconfirmed > 0 {
             let _ = writeln!(
                 text,
-                "After Enter  {} accepted, {} left on screen, {} unconfirmed",
-                enter.accepted, enter.left_standing, enter.unconfirmed
+                "Terminal answers  {} accepted, {} left on screen, {} unconfirmed",
+                answers.accepted, answers.left_standing, answers.unconfirmed
             );
-            if enter.unconfirmed > 0 {
+            if answers.unconfirmed > 0 {
                 let _ = writeln!(text, "  Check the session before repeating a command.");
             }
         }
@@ -548,7 +548,7 @@ impl Snapshot {
                 WithdrawalStage::BeforeLookup => "before a recorded lookup",
                 WithdrawalStage::InReview => "during review",
                 WithdrawalStage::AfterVerdict => "after a review result",
-                WithdrawalStage::AfterWrite => "after Enter without confirmation",
+                WithdrawalStage::AfterWrite => "after an unconfirmed answer",
                 WithdrawalStage::AfterHandoff => "after handoff",
                 WithdrawalStage::Unmeasured => "with no stage recorded",
             };
@@ -594,9 +594,9 @@ impl Snapshot {
             ("Reviewer process launch", &starts.spawn_ms),
             ("Launch to first output", &starts.first_output_ms),
             ("Verdict delivery", &approvals.verdict_delivery_ms),
-            ("Verdict to Enter", &approvals.verdict_to_write_ms),
-            ("Request to Enter", &approvals.request_to_write_ms),
-            ("Enter to acceptance", &approvals.acceptance_ms),
+            ("Verdict to answer", &approvals.verdict_to_write_ms),
+            ("Request to answer", &approvals.request_to_write_ms),
+            ("Answer to acceptance", &approvals.acceptance_ms),
             ("Time before withdrawal", &approvals.withdrawn_ms),
             ("Wait for an answer", &approvals.person_ms),
         ] {
@@ -1133,7 +1133,7 @@ mod tests {
         report.development.current = current;
         let text = report.text();
         assert!(text.contains("4 withdrawn"));
-        assert!(text.contains("Withdrawn after Enter without confirmation  2"));
+        assert!(text.contains("Withdrawn after an unconfirmed answer  2"));
         assert!(text.contains("Withdrawn with no stage recorded  2"));
         assert!(text.contains("Session ended before a final report  1"));
         assert!(text.contains("Menu disappeared  1"));
@@ -1196,13 +1196,17 @@ mod tests {
             denominator: 40,
             per_thousand: Some(25.0),
         };
-        approvals.enter.unconfirmed = 1;
+        approvals.terminal_answers.unconfirmed = 1;
         approvals.reviewer_starts.started = 3;
         approvals.reviewer_starts.spawn_ms = measured(7);
         approvals.reviewer_starts.first_output_ms = measured(41);
         let output = snapshot.text();
         assert!(output.contains("25.0 per 1,000 (1/40)"));
-        assert!(output.contains("1 unconfirmed"));
+        // Antigravity can answer with Ctrl+K. A write alone cannot identify the key.
+        assert!(output.contains("Terminal answers  0 accepted, 0 left on screen, 1 unconfirmed"));
+        assert!(!output.contains("Enter"));
+        let json = serde_json::to_value(&snapshot.development.current.approvals).unwrap();
+        assert_eq!(json["terminal_answers"]["unconfirmed"], 1);
         assert!(output.contains("Reviewer process launch"));
         assert!(output.contains("Launch to first output"));
     }

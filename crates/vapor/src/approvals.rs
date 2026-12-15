@@ -5530,6 +5530,11 @@ mod tests {
         );
         let confirm = rig.at(20, Some(&subagent), None);
         assert_eq!(confirm.keys, Some(&b"\x0b"[..]));
+        // spec[verify health.review.outcomes]
+        let written = rig.start + Duration::from_millis(20);
+        rig.approver.key_written(written);
+        assert_eq!(rig.approver.written_answer(), Some((id.as_str(), written)));
+        assert_eq!(rig.at(21, Some(&subagent), None).keys, None);
 
         // A subagent cue mentioning a file alongside a dangerous command must hit the
         // Command hard floor and escalate immediately rather than calling a judge.

@@ -264,7 +264,7 @@ def check_delivery(vapor, home, env, account, frame, request, running, *, enforc
         assert stats["acceptance_ms"]["count"] == stats["approved"]
         assert stats["withdrawn_ms"]["count"] == len(causes)
         assert stats["sources"] == {"terminal": len(rows)}
-        assert stats["enter"] == {"accepted": 21, "left_standing": 1, "unconfirmed": 1}
+        assert stats["terminal_answers"] == {"accepted": 21, "left_standing": 1, "unconfirmed": 1}
         # The deliberately ignored Enter is the only technical handoff.
         # The replaced review and the unexplained clear had no decision.
         rate = stats["technical_handoffs"]

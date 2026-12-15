@@ -159,7 +159,7 @@ impl TechnicalHandoffs {
 }
 
 #[derive(Debug, Default, Serialize)]
-pub struct EnterOutcomes {
+pub struct TerminalAnswers {
     pub accepted: u64,
     pub left_standing: u64,
     pub unconfirmed: u64,
@@ -183,7 +183,7 @@ pub struct Approvals {
     /// Count turns with positive evidence only. Absent events cannot prove
     /// there was no native review, or that Codex approved a request.
     pub codex_review_turns: Option<u64>,
-    pub enter: EnterOutcomes,
+    pub terminal_answers: TerminalAnswers,
     pub reviewer_starts: ReviewerStarts,
     pub auto: u64,
     pub review: u64,
@@ -598,12 +598,12 @@ impl Window {
                             (ReviewOutcome::Approved, _)
                                 if timing.acceptance_ms.is_some() && !reached_person =>
                             {
-                                approvals.enter.accepted += 1
+                                approvals.terminal_answers.accepted += 1
                             }
                             (_, Some(ReviewCause::ClientIgnored)) => {
-                                approvals.enter.left_standing += 1
+                                approvals.terminal_answers.left_standing += 1
                             }
-                            _ => approvals.enter.unconfirmed += 1,
+                            _ => approvals.terminal_answers.unconfirmed += 1,
                         }
                     }
                     approvals.answer_expired += u64::from(timing.answer_expired);

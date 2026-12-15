@@ -1175,7 +1175,7 @@ mod tests {
         assert_eq!((a.auto, a.off, a.answered, a.approved), (3, 1, 1, 1));
         let result = serde_json::to_value(&a).unwrap();
         assert_eq!(result["sources"]["terminal"], 4);
-        assert_eq!(result["enter"]["accepted"], 1);
+        assert_eq!(result["terminal_answers"]["accepted"], 1);
         assert_eq!(
             (a.withdrawn, a.untimed, a.failed, a.answer_expired),
             (2, 1, 1, 1)

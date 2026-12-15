@@ -77,7 +77,7 @@ Vapor names each session automatically. The title follows the latest chapter. Th
 
 ## Health
 
-Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence. For withdrawals, read `development.current.approvals` in `vapor health --json`. The field `withdrawn_at` groups them by stage and `withdrawn_on` groups the same requests by closing event. An entry under `after_write` means Vapor sent Enter and could not confirm the result. Check the session before trying again.
+Run `vapor health` for this machine's readings and the current build's observed outcomes. Add `--json` for distributions and a separate comparison window. Restrict measurements with `--session ID`, `--mission ID`, `--harness ID`, `--model ID`, or `--client VERSION`. A missing observation means the client or build supplied no evidence. For withdrawals, read `development.current.approvals` in `vapor health --json`. The field `withdrawn_at` groups them by stage and `withdrawn_on` groups the same requests by closing event. An entry under `after_write` means Vapor sent an answer and could not confirm the result. Check the session before trying again.
 
 Check `development.screen_label_coverage.current.classified_share` before reporting tool or thinking time. The denominator is observed working time in milliseconds. A null percentage means no interval was observed. Zero percent means all the time was unclassified. Each upper bound includes the same unclassified time, so never add the upper bounds.
 

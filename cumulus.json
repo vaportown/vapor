@@ -19,6 +19,8 @@
       "sources": [
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "fn confirming(&self, now: Instant, visible_for: Duration) -> bool {", "end": "<= self.pace.answer_grace"}},
         {"path": "crates/vapor/src/approvals.rs", "line": "ApprovalFrame::SettlingProgress(age) if self.confirming(now, age) => return step,"},
+        {"path": "crates/vapor/src/approvals.rs", "line": "step.keys = Some(request.shortcut.unwrap_or_else(|| modes.key_for(key)));"},
+        {"path": "crates/vapor-vt/src/approval.rs", "line": "shortcut: Some(b\"\\x0b\"),"},
         {"path": "crates/vapor/src/swap.rs", "line": "ApprovalFrame::SettlingProgress(visible_for)"},
         {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "source: if self.started.is_some() {", "end": "startup: self.startup,"}},
         {"path": "crates/vapord/src/approvals.rs", "line": "source: ReviewSource::NativeHook,"},
@@ -28,9 +30,12 @@
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "impl TechnicalHandoffs {", "end": "self.per_thousand = Some(1_000.0 * self.numerator as f64 / self.denominator as f64);"}},
         {"path": "crates/vapor-store/src/local_health/report.rs", "line": "*self.approvals.codex_review_turns.get_or_insert(0) += 1;"},
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "*approvals.sources.entry(details.source).or_default() += 1;", "end": "series.first_output_ms.extend(first_output_ms);"}},
-        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "if timing.request_to_write_ms.is_some() || timing.verdict_to_write_ms.is_some()", "end": "_ => approvals.enter.unconfirmed += 1,"}}
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "if timing.request_to_write_ms.is_some() || timing.verdict_to_write_ms.is_some()", "end": "_ => approvals.terminal_answers.unconfirmed += 1,"}}
       ],
-      "review": "Compare Health with the keys, approvals, and withdrawals in a disposable session. Try a prompt at the deadline, a flash, a stalled process, and a replacement. Count two attributed responses in one Codex turn, an unrelated response, and no eligible requests."
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Vapor sent an answer and could not confirm the result", "context": "line"}
+      ],
+      "review": "Compare Health with the keys, approvals, and withdrawals in a disposable session. Try a prompt at the deadline, a shortcut, a flash, a stalled process, and a replacement. Count two attributed responses in one Codex turn, an unrelated response, and no eligible requests."
     },
     "health.approval-retention": {
       "maxAgeDays": 120,

@@ -146,8 +146,8 @@
   "health.approval-evidence": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "report.rs 958e7bee and approvals.rs 472fc86b on 062de4a2. The PTY journey counted 21 accepted writes, one standing menu, one unconfirmed write, and one replacement. One technical handoff in 22 eligible requests. Tests cover the deadline reread, flashes, no eligible requests, first process, and two attributed responses in one Codex turn. Unrelated responses contributed none.",
-    "fingerprint": "e8bfbcd903049643f0b0a7b84e75c5bd9921838788e5c2bb9501e3f8dd6180ba"
+    "evidence": "report.rs 7359e279 and approvals.rs f02dbb1c on 062de4a2. The PTY journey counted 21 accepted writes, one standing menu, one unconfirmed write, and one replacement. One technical handoff in 22 eligible requests. Ctrl+K registered one answer. Tests cover the deadline reread, flashes, no eligible requests, the first process, and two attributed responses in one Codex turn. Unrelated responses contributed none.",
+    "fingerprint": "7dc8259d413106e9c9ff085dc15eaf0c0c94eaead799a87c6733460b2d0999b7"
   },
   "health.approval-retention": {
     "assessment": "supported",

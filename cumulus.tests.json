@@ -10,7 +10,7 @@
     },
     "health.approval-evidence-control": {
       "path": "crates/vapor-store/src/local_health/report.rs",
-      "before": "pub struct EnterOutcomes {",
+      "before": "pub struct TerminalAnswers {",
       "after": "pub struct WrittenAnswers {",
       "expect": []
     },
