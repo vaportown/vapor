@@ -345,6 +345,25 @@ impl Snapshot {
                 "  {} failed, {} wrong {unit}, {} refused, {} unconfirmed",
                 changes.failed, changes.wrong_account, changes.refused, changes.unconfirmed
             );
+            // spec[impl health.lifecycle.stages]
+            if let Some(stages) = &changes.last_stage_on_failure {
+                let _ = writeln!(
+                    text,
+                    "  Failures by last measured stage  check {}, authentication {}, verification {}, unmeasured {}",
+                    stages.check, stages.authentication, stages.verification, stages.unmeasured
+                );
+            }
+            for (name, stage) in [
+                ("Verified sign-in change", &changes.verified_ms),
+                ("Failed or incorrect sign-in", &changes.failed_ms),
+                ("Initial sign-in check", &changes.check_ms),
+                ("Authentication", &changes.authentication_ms),
+                ("Sign-in verification", &changes.verification_ms),
+            ] {
+                if stage.count > 0 {
+                    let _ = writeln!(text, "  {name}  {}", latency(stage));
+                }
+            }
         }
         let _ = writeln!(text, "Autonomy  {}", percent(&approvals.autonomy));
         if approvals.auto == 0 && approvals.review == 0 && approvals.off == 0 {
@@ -545,12 +564,29 @@ impl Snapshot {
                 );
             }
         }
-        let _ = writeln!(
-            text,
-            "System share of classified fuel  {}, {} microfuel unclassified",
-            percent(&current.fuel.system_share_of_classified),
-            current.fuel.unknown_microfuel
-        );
+        // spec[impl health.fuel.purpose]
+        let fuel = &current.fuel;
+        match fuel.ratios_unavailable {
+            Some(vapor_store::local_health::FuelGap::MissionWorkUntagged) => {
+                let _ = writeln!(
+                    text,
+                    "System share unavailable. Mission fuel has no breakdown by harness, model, or client version."
+                );
+                let _ = writeln!(
+                    text,
+                    "  Matching microfuel  Mission work {}, summaries {}, unclassified {}",
+                    fuel.user_microfuel, fuel.system_microfuel, fuel.unknown_microfuel
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    text,
+                    "System share of classified fuel  {}, {} microfuel unclassified",
+                    percent(&fuel.system_share_of_classified),
+                    fuel.unknown_microfuel
+                );
+            }
+        }
         text
     }
 }
@@ -604,6 +640,21 @@ mod tests {
         }
     }
 
+    // spec[verify health.fuel.purpose]
+    #[test]
+    fn show_filtered_fuel_without_claiming_a_share_of_mission_work() {
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 1;
+        current.fuel.system_microfuel = 100;
+        current.fuel.ratios_unavailable =
+            Some(vapor_store::local_health::FuelGap::MissionWorkUntagged);
+        let text = report.text();
+        assert!(text.contains("summaries 100"), "{text}");
+        assert!(text.contains("Mission fuel has no breakdown"));
+        assert!(!text.contains("100.0%"));
+    }
+
     #[test]
     fn unknown_screen_time_does_not_turn_into_inference() {
         let mut report = snapshot();
@@ -631,6 +682,17 @@ mod tests {
         changes.wrong_account = 3;
         changes.refused = 4;
         changes.unconfirmed = 2;
+        changes.last_stage_on_failure = Some(vapor_store::local_health::AccountFailureStages {
+            authentication: 1,
+            verification: 3,
+            ..Default::default()
+        });
+        changes.authentication_ms = Distribution {
+            count: 12,
+            p50: Some(8),
+            p95: Some(55),
+            ..Default::default()
+        };
         changes.failure = Fraction {
             numerator: 4,
             denominator: 10,
@@ -641,6 +703,11 @@ mod tests {
         assert!(text.contains("40.0% (4 of 10)"));
         assert!(text.contains("1 failed") && text.contains("3 wrong sign-ins"));
         assert!(text.contains("4 refused") && text.contains("2 unconfirmed"));
+        assert!(
+            text.contains("Authentication  8 ms median, 55 ms p95 (12 samples)"),
+            "{text}"
+        );
+        assert!(text.contains("check 0, authentication 1, verification 3, unmeasured 0"));
     }
 
     #[test]
@@ -658,6 +725,8 @@ mod tests {
         let text = report.text();
         assert!(text.contains("Sign-in failure rate  unavailable"));
         assert!(text.contains("0 refused, 1 unconfirmed"));
+        assert!(!text.contains("last measured stage"));
+        assert!(!text.contains("Sign-in verification"));
     }
 
     // spec[verify health.sample.evidence]

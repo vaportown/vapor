@@ -58,12 +58,24 @@ pub struct Accounts {
     pub unconfirmed: u64,
     pub failed: u64,
     pub wrong_account: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stage_on_failure: Option<AccountFailureStages>,
     pub failure: Fraction,
     pub verified_ms: Distribution,
     pub failed_ms: Distribution,
     pub check_ms: Distribution,
     pub authentication_ms: Distribution,
     pub verification_ms: Distribution,
+}
+
+/// Last measured stage for each failed or incorrect sign-in. Saving the
+/// change can fail after verification, so a stage cannot establish cause.
+#[derive(Debug, Default, Serialize)]
+pub struct AccountFailureStages {
+    pub check: u64,
+    pub authentication: u64,
+    pub verification: u64,
+    pub unmeasured: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -241,6 +253,14 @@ pub struct Fuel {
     pub unknown_microfuel: u64,
     pub system_share_of_classified: Fraction,
     pub coverage: Fraction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratios_unavailable: Option<FuelGap>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuelGap {
+    MissionWorkUntagged,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -310,10 +330,15 @@ fn rate(tokens: u64, time_ms: u64) -> Option<u64> {
 
 impl Window {
     pub(super) fn from_rows(build: &str, rows: impl Iterator<Item = (u64, Sample)>) -> Self {
-        Self::at(build, rows, 0)
+        Self::at(build, rows, 0, Scope::default())
     }
 
-    pub(super) fn at(build: &str, rows: impl Iterator<Item = (u64, Sample)>, at_secs: u64) -> Self {
+    pub(super) fn at(
+        build: &str,
+        rows: impl Iterator<Item = (u64, Sample)>,
+        at_secs: u64,
+        scope: Scope<'_>,
+    ) -> Self {
         let mut window = Self {
             build: build.into(),
             ..Self::default()
@@ -325,7 +350,7 @@ impl Window {
             window.observations += 1;
             window.observe(sample, &mut series, at_secs.saturating_sub(time));
         }
-        window.finish(series);
+        window.finish(series, scope);
         window
     }
 
@@ -344,13 +369,21 @@ impl Window {
                         account.verified += 1;
                         series.verified.push(elapsed_ms);
                     }
-                    AccountOutcome::Failed => {
-                        account.failed += 1;
+                    // spec[impl health.lifecycle.stages]
+                    AccountOutcome::Failed | AccountOutcome::WrongAccount => {
+                        if outcome == AccountOutcome::WrongAccount {
+                            account.wrong_account += 1;
+                        } else {
+                            account.failed += 1;
+                        }
                         series.account_failed.push(elapsed_ms);
-                    }
-                    AccountOutcome::WrongAccount => {
-                        account.wrong_account += 1;
-                        series.account_failed.push(elapsed_ms);
+                        let stages = account.last_stage_on_failure.get_or_insert_default();
+                        match (check_ms, authentication_ms, verification_ms) {
+                            (_, _, Some(_)) => stages.verification += 1,
+                            (_, Some(_), _) => stages.authentication += 1,
+                            (Some(_), _, _) => stages.check += 1,
+                            _ => stages.unmeasured += 1,
+                        }
                     }
                     AccountOutcome::Refused => account.refused += 1,
                     AccountOutcome::Unconfirmed => account.unconfirmed += 1,
@@ -562,7 +595,7 @@ impl Window {
         }
     }
 
-    fn finish(&mut self, series: Series) {
+    fn finish(&mut self, series: Series, scope: Scope<'_>) {
         let acc = &mut self.account_changes;
         let failure = acc.failed + acc.wrong_account;
         acc.failure = Fraction::of(failure, acc.verified + failure);
@@ -618,7 +651,16 @@ impl Window {
         self.output.tokens_per_second = Distribution::summarize(series.tokens);
         let f = &mut self.fuel;
         let classified = f.user_microfuel.saturating_add(f.system_microfuel);
-        f.system_share_of_classified = Fraction::of(f.system_microfuel, classified);
-        f.coverage = Fraction::of(classified, classified.saturating_add(f.unknown_microfuel));
+        let total = classified.saturating_add(f.unknown_microfuel);
+        // spec[impl health.fuel.purpose]
+        // Mission charges identify the run and Mission. Only summaries can
+        // match a harness or model. Neither writer identifies the client.
+        if total > 0 && (scope.harness.is_some() || scope.model.is_some() || scope.client.is_some())
+        {
+            f.ratios_unavailable = Some(FuelGap::MissionWorkUntagged);
+        } else {
+            f.system_share_of_classified = Fraction::of(f.system_microfuel, classified);
+            f.coverage = Fraction::of(classified, total);
+        }
     }
 }
