@@ -33,7 +33,7 @@ Capture starts off. On Mac, open Settings > General > Health in Vapor and select
 vapor health development on
 ```
 
-Vapor measures approvals in sessions you start after you turn on measurements. You can leave earlier sessions open. Start a new session, reproduce the issue, and read `vapor health --json` again. [Turning it off clears the history](#control-local-capture).
+To measure a terminal menu, start a new session after you turn on measurements. You can leave earlier sessions open. Reproduce the issue and read `vapor health --json` again. [Turning it off clears the history](#control-local-capture).
 
 Start with the report for the whole installation. Then choose a narrower view. Replace each placeholder with the value from your run.
 
@@ -69,7 +69,13 @@ Vapor reads timing data from a Codex conversation while the client holds its fil
 
 Use `vapor health --session ID --json` to inspect `development.current.approvals`. Start with `reviewing` and `waiting`. They count requests last seen in review and requests last seen waiting for you. The oldest observation in each state gives `oldest_review_age_secs` and `oldest_wait_age_secs`. A busy store or a full queue can drop an update and leave an old observation after a session ends. Vapor cannot count a prompt it never recognized. Approval rows omit the client version, so leave out `--client` when reviewing them.
 
-`review_ms` starts when Vapor recognizes a request. It ends when Vapor hands the choice to you or sees the client accept its answer. An immediate handoff can take less than 1 ms. `untimed` counts requests without both observations. Each stage reports its own sample count, median (`p50`), and 95th percentile (`p95`). Some intervals overlap.
+For a terminal menu, `review_ms` starts when Vapor recognizes a request. It ends when Vapor hands the choice to you or sees the client accept its answer. An immediate handoff can take less than 1 ms. `untimed` counts requests without both observations. Each stage reports its own sample count, median (`p50`), and 95th percentile (`p95`). Some intervals overlap.
+
+<!-- claim[health.native-approval] -->
+Claude Code and Antigravity can ask Vapor for a decision through a [native hook](../crates/vapord/src/approvals.rs). When Vapor approves through a hook, `review_ms` runs from the time the host receives the request until it decides. `judge_ms` covers the judge call if Vapor made one. The hook replies directly to the client. An approval can therefore raise `approved` without adding a sample for `request_to_write_ms` or `acceptance_ms`.
+
+<!-- claim[health.native-approval] -->
+The judges share the time left after lookup and local review. Setting a longer timeout for a judge cannot extend the host's deadline. If the host has no decision after 55 seconds, it leaves the choice to you. Vapor counts the handoff when it sees the terminal menu. That menu can omit the reason for the handoff, so `causes` can have fewer entries than `reached_person`.
 
 | Field | Interval |
 | --- | --- |
