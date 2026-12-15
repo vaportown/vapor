@@ -134,6 +134,7 @@ pub struct Approvals {
     pub failed: u64,
     pub reached_person: u64,
     pub causes: std::collections::BTreeMap<ReviewCause, u64>,
+    pub unreadable_by_reason: std::collections::BTreeMap<UnreadableReason, u64>,
     pub autonomy: Fraction,
     pub intervention: Fraction,
     pub withdrawal: Fraction,
@@ -431,6 +432,12 @@ impl Window {
                 approvals.reached_person += u64::from(reached_person);
                 if reached_person && let Some(why) = cause {
                     *approvals.causes.entry(why).or_default() += 1;
+                    if why == ReviewCause::Unreadable {
+                        let reason = timing
+                            .and_then(|t| t.unreadable_reason)
+                            .unwrap_or(UnreadableReason::Unmeasured);
+                        *approvals.unreadable_by_reason.entry(reason).or_default() += 1;
+                    }
                 }
                 if let Some(failure) = outcome.technical_failure(mode, cause) {
                     series.attempted += 1;

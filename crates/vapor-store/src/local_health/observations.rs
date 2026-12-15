@@ -74,6 +74,18 @@ pub enum ReviewCause {
     PersonTookOver,
 }
 
+/// Why the wrapper could not verify what the client displayed.
+/// Missing observations remain distinct from other observed limits.
+// spec[impl health.sample.evidence]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreadableReason {
+    WrapLimit,
+    HiddenLines,
+    Other,
+    Unmeasured,
+}
+
 /// Keep only measured intervals. A stage that never ran has no duration.
 // spec[impl health.sample.evidence]
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +103,8 @@ pub struct ReviewTiming {
     // Older clients read the timing JSON with deny_unknown_fields.
     #[serde(skip)]
     pub withdrawn_on: Option<WithdrawalEvent>,
+    #[serde(skip)]
+    pub unreadable_reason: Option<UnreadableReason>,
 }
 
 impl ReviewOutcome {

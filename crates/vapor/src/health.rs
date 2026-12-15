@@ -12,7 +12,7 @@ use std::fmt::Write;
 use vapor_os::host_health::HostHealth;
 use vapor_store::local_health::{
     Comparison, Development, Distribution, Fraction, Metric, Report, ReviewCause, Scope, Signal,
-    WithdrawalEvent, WithdrawalStage,
+    UnreadableReason, WithdrawalEvent, WithdrawalStage,
 };
 
 const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
@@ -316,10 +316,12 @@ impl Snapshot {
                 older.build, older.observations
             );
         }
+        // spec[impl health.review.outcomes]
+        const NO_APPROVALS: &str = "No matching approval measurements. Vapor measures approvals in sessions you start after turning on measurements.";
         if current.observations == 0 {
             let _ = writeln!(
                 text,
-                "No matching observations for this build in the last seven days."
+                "No matching observations for this build in the last seven days.\n{NO_APPROVALS}"
             );
             return text;
         }
@@ -345,11 +347,18 @@ impl Snapshot {
             );
         }
         let _ = writeln!(text, "Autonomy  {}", percent(&approvals.autonomy));
-        let _ = writeln!(
-            text,
-            "Approvals  {} reached a person, {} answered, {} withdrawn",
-            approvals.reached_person, approvals.answered, approvals.withdrawn
-        );
+        if approvals.auto == 0 && approvals.review == 0 && approvals.off == 0 {
+            let _ = writeln!(text, "{NO_APPROVALS}");
+        } else {
+            let _ = writeln!(
+                text,
+                "Approvals  {} approved automatically, {} reached a person, {} answered, {} withdrawn",
+                approvals.approved,
+                approvals.reached_person,
+                approvals.answered,
+                approvals.withdrawn
+            );
+        }
         let _ = writeln!(
             text,
             "Intervention in Auto  {}",
@@ -388,6 +397,17 @@ impl Snapshot {
                 ReviewCause::PersonTookOver => "You took over",
             };
             let _ = writeln!(text, "  {reason}  {count}");
+            if *cause == ReviewCause::Unreadable {
+                for (limit, requests) in &approvals.unreadable_by_reason {
+                    let detail = match limit {
+                        UnreadableReason::WrapLimit => "Ambiguous line breaks",
+                        UnreadableReason::HiddenLines => "Hidden lines",
+                        UnreadableReason::Other => "Other reasons",
+                        UnreadableReason::Unmeasured => "No detail recorded",
+                    };
+                    let _ = writeln!(text, "    {detail}  {requests}");
+                }
+            }
         }
         for (stage, count) in &approvals.withdrawn_at {
             let when = match stage {
@@ -703,11 +723,33 @@ mod tests {
 
     // spec[verify health.review.outcomes]
     #[test]
+    fn unreadable_choices_show_the_reason_for_handoff() {
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 5;
+        let approvals = &mut current.approvals;
+        approvals.auto = 5;
+        approvals.answered = 5;
+        approvals.reached_person = 5;
+        approvals.causes.insert(ReviewCause::Unreadable, 5);
+        approvals.unreadable_by_reason.extend([
+            (UnreadableReason::WrapLimit, 2),
+            (UnreadableReason::HiddenLines, 1),
+            (UnreadableReason::Other, 1),
+            (UnreadableReason::Unmeasured, 1),
+        ]);
+        let text = report.text();
+        assert!(text.contains("  Unreadable choice  5\n    Ambiguous line breaks  2\n    Hidden lines  1\n    Other reasons  1\n    No detail recorded  1"));
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
     fn withdrawals_show_the_last_stage_even_without_a_measured_answer() {
         let mut current = vapor_store::local_health::Window {
             observations: 4,
             ..Default::default()
         };
+        current.approvals.auto = 4;
         current.approvals.withdrawn = 4;
         current.approvals.withdrawn_at.extend([
             (WithdrawalStage::AfterWrite, 2),
@@ -743,6 +785,30 @@ mod tests {
         };
         assert_eq!(latency(&d).matches("0 ms").count(), 2);
         assert!(latency(&d).ends_with("(1 sample)"));
+    }
+
+    // spec[verify health.review.outcomes]
+    #[test]
+    fn empty_approval_history_explains_which_sessions_contribute() {
+        let mut report = snapshot();
+        for observations in [0, 1] {
+            report.development.current.observations = observations;
+            let text = report.text();
+            assert!(text.contains("No matching approval measurements."));
+            assert!(text.contains("sessions you start after turning on measurements"));
+            assert!(!text.contains("0 reached a person"));
+        }
+
+        let window = &mut report.development.current;
+        window.approvals.auto = 1;
+        window.approvals.approved = 1;
+        let text = report.text();
+        assert!(!text.contains("No matching approval measurements."));
+        assert!(text.contains("1 approved automatically"));
+        assert!(text.contains("0 reached a person"));
+        report.development.enabled = false;
+        report.development.current = Default::default();
+        assert!(!report.text().contains("No matching approval measurements."));
     }
 
     #[test]

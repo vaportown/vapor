@@ -116,6 +116,16 @@ For a specific request, run `vapor trail approvals --session ID` on the host. Wh
 
 `causes` groups the requests that reached you. `answer_expired` counts deadlines reached before Vapor could write Enter. A withdrawal contributes no successful review. A technical failure stays in the count if the request is withdrawn or you answer it. Private Mission mailboxes skip wrapper capture.
 
+When `causes.unreadable` is high, check what the client displayed.
+
+```sh
+vapor health --json | jq '.development.current.approvals | {causes, unreadable_by_reason}'
+```
+
+A command can wrap where a space would change its meaning. Vapor asks you to decide when there are too many ways to join the lines (`wrap_limit`) or when Codex hides lines (`hidden_lines`). A wider terminal can help with wrapping. If Codex hides lines, review the full command in Codex before you answer.
+
+Each unreadable request that reaches you counts once, even if the client withdraws it later. `other` covers remaining cases, such as a menu that changed during review. `unmeasured` means the record lacks a detail Vapor can read. Health keeps these counts without the command or the reviewer's explanation.
+
 ## Compare builds
 
 Vapor groups measurements by the version and build revision of the process that observed the outcome. A daemon finishing an older session can write to its own window after an update. A build compiled without a revision uses `local` for that version.
