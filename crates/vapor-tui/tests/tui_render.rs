@@ -147,7 +147,7 @@ fn headless_render_with_accounts_and_sessions() {
     assert!(rendered.contains("vapord"));
     assert!(rendered.contains("KITTY-GFX"));
     assert!(rendered.contains("1/2 ready"));
-    assert!(rendered.contains("1 sess"));
+    assert!(rendered.contains("1 session"));
     assert!(rendered.contains("claude-alpha"));
     assert!(rendered.contains("codex-beta"));
     assert!(rendered.contains("READY"));
@@ -368,7 +368,7 @@ fn pool_matches_visible_controls_to_the_focused_pane() {
         "codex-beta",
         "LIMITED",
         "RESET",
-        "95%",
+        "5%",
         "r reset",
         "sess-01",
         "5m05s",
@@ -669,3 +669,211 @@ fn trail_runway_tracks_selected_account_meter_evidence() {
 
 #[path = "documents/new_mission.rs"]
 mod new_mission;
+
+#[test]
+fn the_pool_shows_what_is_left_without_counting_expired_or_missing_windows() {
+    let mut snapshot = sample_snapshot();
+    let state = TuiState::new(
+        snapshot.clone(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    for (width, height) in [(30, 21), (54, 24), (132, 30)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw_frame(f, &state)).unwrap();
+        let screen = buffer_to_string(&terminal);
+        for label in ["left", "75%", "70%"] {
+            assert!(screen.contains(label), "{label} at {width}: {screen}");
+        }
+        assert!(!screen.contains("95%"));
+    }
+    let observed = snapshot.generated_at_secs;
+    let usage = snapshot.accounts[0].usage.as_mut().unwrap();
+    usage.five_hour.as_mut().unwrap().used = BasisPoints(9999);
+    usage.weekly.as_mut().unwrap().resets_at_secs = Some(observed);
+    snapshot.accounts[1]
+        .usage
+        .as_mut()
+        .unwrap()
+        .observed_at_secs = observed + 1;
+    let state = TuiState::new(snapshot, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    let mut terminal = Terminal::new(TestBackend::new(54, 30)).unwrap();
+    terminal.draw(|f| draw_frame(f, &state)).unwrap();
+    let screen = buffer_to_string(&terminal);
+    let expired = screen.lines().find(|s| s.contains("codex-beta")).unwrap();
+    assert!(
+        expired.contains("<1%") && expired.contains("n/a"),
+        "{expired}"
+    );
+    let future = screen.lines().find(|s| s.contains("claude-alpha")).unwrap();
+    assert_eq!(future.matches("n/a").count(), 2, "{future}");
+    assert!(!future.contains('%'), "{future}");
+}
+
+// spec[verify harness.provider.grouping-everywhere]
+#[test]
+fn pool_draws_the_provider_in_the_same_two_cells_as_its_text_fallback() {
+    let mut snapshot = sample_snapshot();
+    let mut third = snapshot.accounts[1].clone();
+    third.id = AccountId("third".into());
+    third.label = "Lab".into();
+    third.provider = ProviderKind::Antigravity;
+    snapshot.accounts.push(third);
+    let mut state = TuiState::new(snapshot, GraphicsMode::KittyGraphics, "Rex", "Local");
+    for width in [30, 54, 80, 132, 162] {
+        let area = Rect::new(0, 0, width, 30);
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| draw_frame(f, &state)).unwrap();
+        let overlay = render_kitty_overlay(&state, area).expect("visible provider artwork");
+        let cells = terminal.backend().buffer();
+        let mut marks = 0;
+        for y in 0..area.height {
+            for x in 0..width - 1 {
+                let pair = (cells[(x, y)].symbol(), cells[(x + 1, y)].symbol());
+                if matches!(pair, ("*", " ") | (">", "_") | ("/", "\\")) {
+                    let cursor = format!("\x1b[{};{}H\x1b_G", y + 1, x + 1);
+                    assert!(
+                        overlay.contains(&cursor),
+                        "icon at {x},{y} in {width} columns"
+                    );
+                    marks += 1;
+                }
+            }
+        }
+        assert_eq!(marks, 4, "three harnesses and one active session");
+        assert_eq!(overlay.matches("c=2,r=1,").count(), marks);
+    }
+    state.update_snapshot(PoolSnapshot::default());
+    let mut terminal = Terminal::new(TestBackend::new(30, 20)).unwrap();
+    terminal.draw(|f| draw_frame(f, &state)).unwrap();
+    assert!(render_kitty_overlay(&state, Rect::new(0, 0, 30, 20)).is_none());
+}
+
+// spec[verify harness.provider.grouping-everywhere]
+#[test]
+fn side_panel_identifies_clients_at_every_width_without_a_special_font() {
+    let mut pool = sample_snapshot();
+    let mut agy = pool.accounts[1].clone();
+    agy.provider = ProviderKind::Antigravity;
+    agy.id = AccountId("third".into());
+    agy.label = "Lab".into();
+    pool.accounts[0].label = "Office".into();
+    pool.accounts[1].label = "Home".into();
+    pool.accounts.push(agy);
+    let state = TuiState::new(pool, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    let compact = support::sized_surface(54, 30, "side-pool.svg", |f| draw_frame(f, &state));
+    for width in [54, 30, 44, 56, 90, 130, 162] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| draw_frame(f, &state)).unwrap();
+        let screen = buffer_to_string(&terminal);
+        if width == 54 {
+            assert_eq!(screen, compact);
+        }
+        for (label, icon, name) in [
+            ("Home", "*", "Claude Code"),
+            ("Office", ">_", "Codex"),
+            ("Lab", "/\\", "Antigravity"),
+        ] {
+            let line = screen.lines().find(|line| line.contains(label)).unwrap();
+            assert!(line.contains(icon), "Missing {icon} in {screen}");
+            if width >= 54 {
+                assert!(line.contains(name), "Missing {name} in {screen}");
+            }
+        }
+        assert!(
+            screen.contains("LIMITED") && screen.contains("q Quit"),
+            "{screen}"
+        );
+    }
+}
+
+// spec[verify ui.action.gesture] spec[verify harness.provider.grouping-everywhere]
+#[test]
+fn side_panel_keeps_harnesses_grouped_and_pool_clicks_local_to_the_painted_table() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let mut pool = sample_snapshot();
+    let mut second = pool.accounts[0].clone();
+    second.id = AccountId("other".into());
+    second.label = "Other".into();
+    second.provider = ProviderKind::Claude;
+    second.readiness = AccountReadiness::SignedOut;
+    pool.accounts.push(second);
+    let mut state = TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    let ranked = state.ranked_accounts();
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["claude-alpha", "Other", "codex-beta"]
+    );
+    let mut terminal = Terminal::new(TestBackend::new(54, 30)).unwrap();
+    terminal.draw(|frame| draw_frame(frame, &state)).unwrap();
+    let pane = buffer_to_string(&terminal);
+    let click = |name: &str| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        row: pane.lines().position(|line| line.contains(name)).unwrap() as u16,
+        column: 5,
+        modifiers: KeyModifiers::NONE,
+    };
+    let selected = click("codex-beta");
+    assert_eq!(
+        state.handle_mouse(MouseEvent {
+            modifiers: KeyModifiers::ALT,
+            ..selected
+        }),
+        None
+    );
+    assert_eq!(state.selected_account, 0);
+    assert_eq!(state.handle_mouse(selected), None);
+    assert_eq!(state.selected_account_record().unwrap().label, "codex-beta");
+    assert_eq!(
+        state.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            ..selected
+        }),
+        None
+    );
+    assert_eq!(state.selected_account_record().unwrap().label, "Other");
+    assert_eq!(state.handle_mouse(click("sess-01")), None);
+    assert_eq!(state.active_pane, ActivePane::Sessions);
+    assert_eq!(state.handle_key(KeyCode::Char('r')), None);
+    pool.accounts.remove(0);
+    state.update_snapshot(pool);
+    assert_eq!(state.handle_mouse(selected), None);
+    assert_eq!(state.active_pane, ActivePane::Sessions);
+}
+
+// spec[verify harness.provider.grouping-everywhere]
+#[test]
+fn side_panel_keeps_personal_and_work_harnesses_distinct_at_52_columns() {
+    let mut pool = sample_snapshot();
+    pool.accounts[1].label = "Claude personal".into();
+    pool.accounts[1].id = AccountId("claude-personal".into());
+    pool.leases[0].account_id = pool.accounts[1].id.clone();
+    let mut work = pool.accounts[1].clone();
+    work.label = "Claude work".into();
+    work.id = AccountId("claude-work".into());
+    pool.accounts.push(work);
+    let mut state = TuiState::new(pool, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    for width in [52, 54, 58, 62] {
+        state.set_terminal_width(width);
+        let mut view = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        view.draw(|frame| draw_frame(frame, &state)).unwrap();
+        let text = buffer_to_string(&view);
+        for name in [
+            "Claude personal",
+            "Claude work",
+            "claude-personal",
+            "LIMITED",
+            "5h",
+            "7d",
+        ] {
+            assert!(
+                text.contains(name),
+                "Missing {name} at {width} columns in {text}"
+            );
+        }
+    }
+}

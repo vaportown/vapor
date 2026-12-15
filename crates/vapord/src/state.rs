@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast};
+use vapor_core::dispatch::panel;
 use vapor_core::{
     DEFAULT_MAX_PANES_PER_WINDOW, NameSignals, PoolLedger, RemoveAccountError, RexSessionInfo,
     RouteOverride, RoutePlacement, RoutePlan, RoutingConfig, RoutingPolicy, apply_route_override,
@@ -267,6 +268,12 @@ pub(crate) const DISPATCH_KEY_CONFLICT: &str =
 pub(crate) const REX_PREFLIGHT_FAILED: &str =
     "Vapor could not read the Rex session list. Check Rex and retry.";
 
+enum LaunchSource<'a> {
+    Direct,
+    Forum(&'a vapor_proto::ForumDispatchRequest),
+    Panel(&'a str),
+}
+
 struct RoutedLaunch {
     choice: vapor_proto::dispatch::ModelChoice,
     receipt: Option<(
@@ -296,6 +303,7 @@ impl std::error::Error for DispatchError {}
 /// Why [`DaemonState::focus_task`] did not show a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FocusError {
+    Changed,
     /// A later request, for another session, arrived before this one's turn. Rex shows
     /// that session, and showing this one after it would undo the later choice.
     Superseded,
@@ -305,6 +313,7 @@ pub enum FocusError {
 impl std::fmt::Display for FocusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Changed => f.write_str("The session changed. Select it again."),
             Self::Superseded => {
                 f.write_str("A later request to open another session in Rex replaced this one.")
             }
@@ -616,7 +625,8 @@ struct DaemonStateInner {
     home_dir: Option<PathBuf>,
     tasks: Arc<StdRwLock<TaskStore>>,
     tasks_path: Option<PathBuf>,
-    dispatch_lock: Arc<Mutex<()>>,
+    // One confirmed overflow tab per open terminal panel. Forget these on restart.
+    dispatch_lock: Arc<Mutex<HashMap<String, String>>>,
     tasks_persist_lock: Arc<Mutex<()>>,
     ledger: Arc<RwLock<PoolLedger>>,
     rex_client: Arc<dyn RexClient>,
@@ -704,7 +714,7 @@ impl DaemonState {
                 host_id: local_host_id(),
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
-                dispatch_lock: Arc::new(Mutex::new(())),
+                dispatch_lock: Arc::new(Mutex::default()),
                 probe_lock: Arc::new(Mutex::new(())),
             }),
         };
@@ -952,7 +962,7 @@ impl DaemonState {
                 host_id,
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
-                dispatch_lock: Arc::new(Mutex::new(())),
+                dispatch_lock: Arc::new(Mutex::default()),
                 probe_lock: Arc::new(Mutex::new(())),
             }),
         };
@@ -2131,45 +2141,61 @@ impl DaemonState {
         .await;
     }
 
-    /// Marks the panes of finished dispatched tasks in `(session_id, base_window)` as free to
-    /// take over, after checking with Rex that their program really ended. Scoping the check
-    /// to the target session and window family ensures exited panes in other projects cannot
-    /// exhaust [`MAX_REUSE_CHECKS`] or add extra `rex` calls.
+    /// A regular launch may draw from its bucket family. A panel may draw
+    /// only from its exact tab, and never from a shell or a moved pane.
     async fn mark_reusable_slots(
         &self,
         sessions: &mut [RexSessionInfo],
         session_id: &str,
-        base_window: &str,
+        window_key: &str,
+        panel: Option<&str>,
+        owners_before_split: &mut HashMap<String, TaskRecord>,
     ) -> bool {
-        let finished: Vec<String> = self
-            .list_tasks()
-            .into_iter()
-            .filter(|task| {
-                task.state == TaskState::Exited
-                    && task.origin == TaskOrigin::Dispatch
-                    && task
-                        .host_id
-                        .as_ref()
-                        .is_none_or(|h| h == &self.inner.host_id)
-            })
-            .filter_map(|task| task.rex_block)
-            .collect();
+        let tasks = self.list_tasks();
         let mut candidates = Vec::new();
         for (si, session) in sessions.iter().enumerate() {
             if session.id != session_id {
                 continue;
             }
             for (wi, window) in session.windows.iter().enumerate() {
-                if !window_in_bucket_family(window, base_window) {
+                let matches = if panel.is_some() {
+                    window.id == window_key && panel::valid_layout(window)
+                } else {
+                    window_in_bucket_family(window, window_key)
+                };
+                if !matches {
                     continue;
                 }
                 for (bi, slot) in window.slots.iter().enumerate() {
-                    if !slot.reusable
-                        && finished.contains(&slot.block_id)
-                        && candidates.len() < MAX_REUSE_CHECKS
+                    if slot.reusable
+                        || panel == Some(&slot.block_id)
+                        || (panel.is_none() && candidates.len() >= MAX_REUSE_CHECKS)
                     {
-                        candidates.push((si, wi, bi, session.id.clone(), slot.block_id.clone()));
+                        continue;
                     }
+                    let mut owners = tasks
+                        .iter()
+                        .filter(|task| task.rex_block.as_ref() == Some(&slot.block_id));
+                    let Some(task) = owners.next() else { continue };
+                    if owners.next().is_some()
+                        || task.state != TaskState::Exited
+                        || task.origin != TaskOrigin::Dispatch
+                        || task.host_id.as_ref().is_some_and(|h| h != self.host_id())
+                        || (panel.is_some()
+                            && (task.host_id.as_ref() != Some(self.host_id())
+                                || task.rex_session != session.id
+                                || task.rex_window.as_ref() != Some(&window.id)))
+                    {
+                        continue;
+                    }
+                    candidates.push((
+                        si,
+                        wi,
+                        bi,
+                        session.id.clone(),
+                        slot.block_id.clone(),
+                        task.clone(),
+                    ));
                 }
             }
         }
@@ -2177,24 +2203,56 @@ impl DaemonState {
             return false;
         }
         let rex = Arc::clone(&self.inner.rex_client);
+        let one = panel.is_some();
         let ended = crate::blocking::run(move || {
             candidates
                 .into_iter()
-                .filter(|(_, _, _, session, block)| {
+                .filter(|(_, _, _, session, block, _)| {
                     matches!(
                         rex.block_process(session, block),
                         Ok(Some(BlockProcess::Exited))
                     )
                 })
-                .map(|(si, wi, bi, _, _)| (si, wi, bi))
+                .take(if one { 1 } else { MAX_REUSE_CHECKS })
                 .collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
-        for &(si, wi, bi) in &ended {
+        let available = !ended.is_empty();
+        for (si, wi, bi, _, block, task) in ended {
             sessions[si].windows[wi].slots[bi].reusable = true;
+            owners_before_split.insert(block, task);
         }
-        !ended.is_empty()
+        available
+    }
+
+    // spec[impl session.archive.close-owned-pane]
+    // The split may have raced a new registration, a restart, or a second
+    // control request. Keep both panes if any of those checks is uncertain.
+    fn retire_replaced_pane(&self, plan: &RoutePlan, owners: &HashMap<String, TaskRecord>) {
+        let RoutePlacement::SplitBlock {
+            session_id,
+            anchor_block_id,
+            replaces_anchor: true,
+            ..
+        } = &plan.placement
+        else {
+            return;
+        };
+        let Some(owner) = owners.get(anchor_block_id) else {
+            return;
+        };
+        let Ok(_guard) = self.reserve_pane_control(owner, false, |t| t.state == TaskState::Exited)
+        else {
+            return;
+        };
+        let rex = &self.inner.rex_client;
+        if matches!(
+            rex.block_process(session_id, anchor_block_id),
+            Ok(Some(BlockProcess::Exited))
+        ) {
+            let _ = rex.close_block(session_id, anchor_block_id);
+        }
     }
 
     /// Scans the plugins folder again and returns the plugins now loaded.
@@ -2332,6 +2390,15 @@ impl DaemonState {
         self.dispatch_with_run(req, None).await
     }
 
+    pub(crate) async fn dispatch_beside(
+        &self,
+        req: DispatchRequest,
+        block: &str,
+    ) -> Result<DispatchResponse, DispatchError> {
+        self.dispatch_checked(req, None, None, LaunchSource::Panel(block), None)
+            .await
+    }
+
     pub(crate) async fn dispatch_routed(
         &self,
         req: vapor_proto::dispatch::RoutedDispatchRequest,
@@ -2352,7 +2419,7 @@ impl DaemonState {
             provider: req.provider,
         };
         let response = self
-            .dispatch_checked(dispatch, None, None, None, Some(route))
+            .dispatch_checked(dispatch, None, None, LaunchSource::Direct, Some(route))
             .await?;
         // A wrapper can attach while Rex loses its reply. Before reporting success,
         // require the same durable local receipt that a reconnecting client would see.
@@ -2393,7 +2460,7 @@ impl DaemonState {
             project: Some(confirmed.project.clone()),
             provider: None,
         };
-        self.dispatch_checked(req, None, None, Some(&confirmed), None)
+        self.dispatch_checked(req, None, None, LaunchSource::Forum(&confirmed), None)
             .await
     }
 
@@ -2422,7 +2489,8 @@ impl DaemonState {
         )>,
         keyed: Option<&Keyed>,
     ) -> Result<DispatchResponse, DispatchError> {
-        self.dispatch_checked(req, mission, keyed, None, None).await
+        self.dispatch_checked(req, mission, keyed, LaunchSource::Direct, None)
+            .await
     }
 
     async fn dispatch_checked(
@@ -2434,7 +2502,7 @@ impl DaemonState {
             Option<&crate::scoped_settings::Snapshot>,
         )>,
         keyed: Option<&Keyed>,
-        forum: Option<&vapor_proto::ForumDispatchRequest>,
+        source: LaunchSource<'_>,
         route: Option<RoutedLaunch>,
     ) -> Result<DispatchResponse, DispatchError> {
         let start = !matches!(
@@ -2451,7 +2519,7 @@ impl DaemonState {
             .dispatch(mission.map(|(run, _, _)| run.mission_id.as_str()), start)
             .await;
         let result = self
-            .dispatch_observed(req, mission, keyed, forum, route, &mut observe)
+            .dispatch_observed(req, mission, keyed, source, route, &mut observe)
             .await;
         observe.returned(result.as_ref().err()).await;
         result
@@ -2466,7 +2534,7 @@ impl DaemonState {
             Option<&crate::scoped_settings::Snapshot>,
         )>,
         keyed: Option<&Keyed>,
-        forum: Option<&vapor_proto::ForumDispatchRequest>,
+        source: LaunchSource<'_>,
         route: Option<RoutedLaunch>,
         observe: &mut health::Dispatch<'_>,
     ) -> Result<DispatchResponse, DispatchError> {
@@ -2489,9 +2557,17 @@ impl DaemonState {
             ));
         }
 
+        let (forum, mut beside) = match source {
+            LaunchSource::Direct => (None, None),
+            LaunchSource::Forum(request) => (Some(request), None),
+            LaunchSource::Panel(block) => (None, Some(block)),
+        };
+
+        let from_panel = beside.is_some();
+
         // Serialize the receipt check, first reservation, and launch with pane placement.
         // spec[ref writing.send.once-per-request]
-        let _dispatch_guard = self.inner.dispatch_lock.lock().await;
+        let mut overflow_tabs = self.inner.dispatch_lock.lock().await;
         let (selection, receipt, attached_file) = match route {
             Some(r) => (
                 (r.choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(r.choice),
@@ -2546,7 +2622,7 @@ impl DaemonState {
             }
             match rex_for_list.list_sessions() {
                 Err(why) if crate::rex_client::rex_not_running_error(&why) => Ok(Vec::new()),
-                Err(_) if receipted => Err(REX_PREFLIGHT_FAILED.into()),
+                Err(_) if receipted || from_panel => Err(REX_PREFLIGHT_FAILED.into()),
                 // Without the list, a project that has a session would get a second one.
                 Err(why) if crate::rex_client::rex_no_answer_error(&why) => Err(
                     "Rex did not answer in time, so nothing was opened. Send the prompt again."
@@ -2630,14 +2706,20 @@ impl DaemonState {
             DEFAULT_MAX_PANES_PER_WINDOW,
             &routing_config,
         );
+        let mut owners_before_split = HashMap::new();
+        beside = beside
+            .filter(|id| !resolved.placement_pinned && panel::locate(&rex_sessions, id).is_some());
         // Every group is full. Before opening another, see whether a finished task's pane
         // can give up its place.
-        if let RoutePlacement::NewWindow { ref session_id } = resolved.plan.placement.clone()
+        if beside.is_none()
+            && let RoutePlacement::NewWindow { ref session_id } = resolved.plan.placement.clone()
             && self
                 .mark_reusable_slots(
                     &mut rex_sessions,
                     session_id,
                     resolved.intent.window_label(),
+                    None,
+                    &mut owners_before_split,
                 )
                 .await
         {
@@ -2712,6 +2794,9 @@ impl DaemonState {
                                 .map_err(|error| DispatchError::Failed(error.to_string()))?,
                         );
                     }
+                    if resp.pins_placement() {
+                        beside = None;
+                    }
                     let base_intent = resolved.intent.clone();
                     let target_bucket = resp
                         .window_label
@@ -2725,9 +2810,16 @@ impl DaemonState {
                         &rex_sessions,
                         resolved.max_panes_per_window,
                     );
-                    if let RoutePlacement::NewWindow { ref session_id } = plan.placement.clone()
+                    if beside.is_none()
+                        && let RoutePlacement::NewWindow { ref session_id } = plan.placement.clone()
                         && self
-                            .mark_reusable_slots(&mut rex_sessions, session_id, &target_bucket)
+                            .mark_reusable_slots(
+                                &mut rex_sessions,
+                                session_id,
+                                &target_bucket,
+                                None,
+                                &mut owners_before_split,
+                            )
                             .await
                     {
                         plan = apply_route_override(
@@ -2750,6 +2842,31 @@ impl DaemonState {
                     );
                 }
                 None => {}
+            }
+        }
+        let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));
+        if let Some(block) = beside
+            && let Some((session, window)) = panel::place(&mut plan, &rex_sessions, block, overflow)
+        {
+            // Try the panel's tab first. Only probe its confirmed overflow tab
+            // if there is no room there either and we would open another tab.
+            let full_overflow = overflow.filter(|id| {
+                *id != window && matches!(plan.placement, RoutePlacement::NewWindow { .. })
+            });
+            for tab in std::iter::once(window.as_str()).chain(full_overflow) {
+                if self
+                    .mark_reusable_slots(
+                        &mut rex_sessions,
+                        &session,
+                        tab,
+                        Some(block),
+                        &mut owners_before_split,
+                    )
+                    .await
+                {
+                    let _ = panel::place(&mut plan, &rex_sessions, block, overflow);
+                    break;
+                }
             }
         }
         if let Some(confirmed) = forum {
@@ -2942,10 +3059,14 @@ impl DaemonState {
         let plan_for_spawn = plan.clone();
         let task_id_for_spawn = task_id.clone();
         let native_resume = initial_record.resumes_native_conversation();
+        if beside.is_some() && matches!(plan.placement, RoutePlacement::NewWindow { .. }) {
+            overflow_tabs.retain(|id, _| panel::locate(&rex_sessions, id).is_some());
+        }
+        let owner = self.clone();
         let spawn_result = crate::blocking::run(move || {
-            if native_resume {
+            let launched = if native_resume {
                 rex_for_spawn.spawn_resumed_task(&plan_for_spawn, &task_id_for_spawn)
-            } else if receipted {
+            } else if receipted || from_panel {
                 rex_for_spawn.spawn_receipted_task(&plan_for_spawn, &task_id_for_spawn, provider)
             } else {
                 crate::rex_client::spawn_task(
@@ -2954,19 +3075,39 @@ impl DaemonState {
                     &task_id_for_spawn,
                     provider,
                 )
+            }?;
+            let replacing = matches!(
+                plan_for_spawn.placement,
+                RoutePlacement::SplitBlock {
+                    replaces_anchor: true,
+                    ..
+                }
+            );
+            if (from_panel || replacing)
+                && !launched.confirms_new_pane(&plan_for_spawn, &rex_sessions)
+                || (receipted && !launched.confirms(&plan_for_spawn))
+            {
+                return Err(
+                    "Rex did not confirm the launch. Check Sessions before sending again.".into(),
+                );
             }
+            if replacing {
+                owner.retire_replaced_pane(&plan_for_spawn, &owners_before_split);
+            }
+            Ok::<_, String>(launched)
         })
         .await
         .map_err(|e| DispatchError::Failed(format!("rex dispatch task panicked: {e}")))?;
         self.forget_recent_rex_sessions();
 
-        let spawn_result = spawn_result.and_then(|spawned| {
-            if receipted && !spawned.confirms(&plan) {
-                Err("Rex did not confirm a pane.".into())
-            } else {
-                Ok(spawned)
-            }
-        });
+        if let Some(block) = beside
+            && matches!(plan.placement, RoutePlacement::NewWindow { .. })
+            && let Ok(spawned) = &spawn_result
+            && spawned.confirms(&plan)
+            && let Some(window) = spawned.window_id.as_deref().filter(|id| !id.is_empty())
+        {
+            overflow_tabs.insert(block.into(), window.into());
+        }
         observe.rex_reply(&spawn_result, &plan, needs_claim);
         match spawn_result {
             Ok(spawned) => {
@@ -3319,9 +3460,25 @@ impl DaemonState {
     /// The turn belongs to the daemon, not to the request: a client that stops waiting
     /// does not let the next request start while `rex` still runs for this one.
     pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, FocusError> {
+        self.focus_selected(id, None).await
+    }
+
+    pub(crate) async fn focus_selected(
+        &self,
+        id: &str,
+        expected: Option<(&str, Option<&str>)>,
+    ) -> Result<Option<FocusTaskResponse>, FocusError> {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        if let Some((block, wrapper)) = expected
+            && (block.trim().is_empty()
+                || task.rex_block.as_deref() != Some(block)
+                || task.session_id.as_ref().map(|id| id.0.as_str()) != wrapper
+                || matches!(task.state, TaskState::Exited | TaskState::Failed))
+        {
+            return Err(FocusError::Changed);
+        }
         if task.host_id.as_ref().is_some_and(|id| id != self.host_id()) {
             return Err(FocusError::Failed(
                 "focus this session on its owning host".into(),
@@ -3335,7 +3492,8 @@ impl DaemonState {
             + 1;
         let arrived = tokio::time::Instant::now();
         let state = self.clone();
-        tokio::spawn(async move { state.focus_in_turn(task, request, arrived).await })
+        let guarded = expected.is_some();
+        tokio::spawn(async move { state.focus_in_turn(task, request, arrived, guarded).await })
             .await
             .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
             .map(Some)
@@ -3346,11 +3504,23 @@ impl DaemonState {
         task: TaskRecord,
         request: u64,
         arrived: tokio::time::Instant,
+        guarded: bool,
     ) -> Result<FocusTaskResponse, FocusError> {
         let notes = &self.inner.runtime;
         let mut recent = notes.focus_turn.lock().await;
+        if guarded {
+            let store = self.inner.tasks.read().map_err(|_| FocusError::Changed)?;
+            if store
+                .current_pane_owner(&task, self.host_id())
+                .is_none_or(|row| matches!(row.state, TaskState::Exited | TaskState::Failed))
+            {
+                return Err(FocusError::Changed);
+            }
+        }
         if let Some(shown) = recent.as_ref()
             && shown.task == task.id
+            && (!guarded
+                || (shown.response.focused_block && shown.response.rex_block == task.rex_block))
             && shown.at > arrived
         {
             return Ok(shown.response.clone());
@@ -3360,7 +3530,11 @@ impl DaemonState {
         }
         let rex = Arc::clone(&self.inner.rex_client);
         let shown = task.id.clone();
+        let expected_block = task.rex_block.clone();
         let response = crate::blocking::run(move || {
+            if guarded {
+                return rex.focus_exact_block(task.rex_block.as_deref().unwrap_or_default());
+            }
             rex.focus_block(
                 &task.rex_session,
                 task.rex_window.as_deref(),
@@ -3370,6 +3544,9 @@ impl DaemonState {
         .await
         .map_err(|e| FocusError::Failed(format!("focus task panicked: {e}")))?
         .map_err(FocusError::Failed)?;
+        if guarded && (!response.focused_block || response.rex_block != expected_block) {
+            return Err(FocusError::Changed);
+        }
         *recent = Some(RecentFocus {
             task: shown,
             at: tokio::time::Instant::now(),
@@ -4211,6 +4388,9 @@ impl DaemonState {
             )
         };
         let mut snapshot = self.snapshot_with_facets(snapshot).await;
+        snapshot
+            .metadata
+            .insert(panel::SNAPSHOT_KEY.into(), "1".into());
         for account in &mut snapshot.accounts {
             account.facets.remove("vapor-native-login");
             self.claude_logins().present(account);

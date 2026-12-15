@@ -53,6 +53,9 @@ pub enum TuiAction {
     },
     LoadIcons(Vec<String>),
     LoadVisuals(VisibleSessions),
+    /// Read only the visible summaries without waiting on icon or plugin requests.
+    LoadSummaries(VisibleSessions),
+    OpenInRex(Box<TaskRecord>),
     LoadPlugins,
     OpenWorkspacePage(vapor_proto::WorkspacePage),
     Dispatch(String),
@@ -72,6 +75,8 @@ pub struct TuiState {
     pub workspace: WorkspaceTab,
     pub editor: InputMode,
     pub draft: String,
+    pub(crate) sending: Option<u64>,
+    unconfirmed: Option<u64>,
     pub(crate) composer: crate::compose::ComposerEdit,
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
@@ -109,8 +114,10 @@ pub struct TuiState {
     pub page_scroll: std::cell::Cell<usize>,
     pub(crate) tasks: Vec<TaskRecord>,
     // Person-only text stays out of shared task records, slots, and plugin inputs.
+    last_visible: VisibleSessions,
     summaries: Option<SessionSummaries>,
     summary_sources: Vec<SessionSource>,
+    requested_replies: [bool; MAX_SESSION_SUMMARIES],
     summary_generation: u64,
     pub(crate) summary_phase: Option<usize>,
     browser: SessionBrowser,
@@ -126,6 +133,7 @@ pub struct TuiState {
     pub graphics_mode: GraphicsMode,
     pub rex_summary: String,
     pub daemon_label: String,
+    pub rex_focus_available: bool,
     pub status_message: Option<String>,
     pub should_quit: bool,
     /// The run's `/voice` setting and the open recording, if any.
@@ -204,10 +212,43 @@ impl SummaryRead {
     }
 }
 
+// A private response has one row per host and task ID. Reject ambiguous feed rows.
+fn unique_session<'a>(tasks: &'a [TaskRecord], host: &str, id: &str) -> Option<&'a TaskRecord> {
+    let mut found = tasks
+        .iter()
+        .filter(|t| t.id == id && t.host_id.as_ref().is_some_and(|h| h.0 == host));
+    let task = found.next()?;
+    found.next().is_none().then_some(task)
+}
+
 fn belongs_to(host: &str, row: &SessionSummary, task: &TaskRecord) -> bool {
     task.id == row.task_id
         && task.host_id.as_ref().is_some_and(|id| id.0 == host)
         && row.session_id.as_deref() == task.session_id.as_ref().map(|id| id.0.as_str())
+}
+
+fn can_focus(task: &TaskRecord) -> bool {
+    !matches!(
+        task.state,
+        vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
+    ) && task
+        .rex_block
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+}
+
+// A feed update may change a status or a title while the same menu is open.
+fn same_menu_target(shown: &TaskRecord, current: &TaskRecord) -> bool {
+    shown.rex_block == current.rex_block
+        && shown.rex_session == current.rex_session
+        && shown.rex_window == current.rex_window
+        && SessionSource::capture(shown).matches(current)
+}
+
+/// Only the same live conversation in the same pane can receive a focus request.
+// spec[impl ui.action.gesture]
+pub fn same_rex_target(shown: &TaskRecord, current: &TaskRecord) -> bool {
+    can_focus(shown) && can_focus(current) && same_menu_target(shown, current)
 }
 
 impl TuiState {
@@ -228,6 +269,8 @@ impl TuiState {
             workspace: WorkspaceTab::Pool,
             editor: InputMode::Normal,
             draft: String::new(),
+            sending: None,
+            unconfirmed: None,
             composer: Default::default(),
             external_editor_requested: false,
             composer_width: std::cell::Cell::new(70),
@@ -264,8 +307,10 @@ impl TuiState {
             page_selection: 0,
             page_scroll: std::cell::Cell::new(0),
             tasks: Vec::new(),
+            last_visible: VisibleSessions::default(),
             summaries: None,
             summary_sources: Vec::new(),
+            requested_replies: [false; MAX_SESSION_SUMMARIES],
             summary_generation: 0,
             summary_phase: None,
             browser: SessionBrowser::new(),
@@ -281,6 +326,7 @@ impl TuiState {
             graphics_mode,
             rex_summary: rex_summary.into(),
             daemon_label: daemon_label.into(),
+            rex_focus_available: true,
             status_message: None,
             should_quit: false,
             voice: Default::default(),
@@ -294,6 +340,8 @@ impl TuiState {
     /// Apply a snapshot or a live event without retargeting a reset when the ranking changes.
     pub(crate) fn change_pool<T>(&mut self, change: impl FnOnce(&mut PoolSnapshot) -> T) -> T {
         let (harness, session) = if self.workspace == WorkspaceTab::Pool {
+            // The account and session indices are valid only for the painted order.
+            self.frame.borrow_mut().clear();
             let harness = self.selected_account_record().map(|row| {
                 (
                     row.id.clone(),
@@ -330,9 +378,24 @@ impl TuiState {
         result
     }
 
-    /// Returns accounts sorted by `vapor_core::rank_accounts` at the snapshot timestamp.
+    /// Rank within each provider using the same snapshot as the router.
+    // spec[impl harness.provider.grouping-everywhere]
     pub fn ranked_accounts(&self) -> Vec<&AccountRecord> {
-        rank_accounts(&self.snapshot.accounts, self.snapshot.generated_at_secs)
+        let ranked = rank_accounts(&self.snapshot.accounts, self.snapshot.generated_at_secs);
+        // Each provider takes one pass, in order of its best ranked harness.
+        let mut grouped = Vec::with_capacity(ranked.len());
+        let mut seen = Vec::new();
+        for first in &ranked {
+            if !seen.contains(&first.provider) {
+                seen.push(first.provider);
+                for &row in &ranked {
+                    if row.provider == first.provider {
+                        grouped.push(row);
+                    }
+                }
+            }
+        }
+        grouped
     }
 
     /// Returns the currently selected account in ranked display order, if any.
@@ -369,6 +432,7 @@ impl TuiState {
     }
 
     pub(crate) fn tasks_changed(&mut self) {
+        self.frame.borrow_mut().invalidate_rex();
         let menu = self.current_menu();
         self.slots
             .retain(|_, (source, _)| self.tasks.iter().any(|task| source.matches(task)));
@@ -397,10 +461,15 @@ impl TuiState {
                     .title
                     .as_deref()
             });
-        let changed = self
-            .selected_task()
-            .is_none_or(|old| !self.browser.is_selected(old));
+        let changed = self.selected_task().is_none_or(|old| {
+            !self.browser.is_selected(old)
+                || (self.editor == InputMode::ContextMenu
+                    && requested.is_none_or(|new| {
+                        !same_menu_target(old, new) || can_focus(old) != can_focus(new)
+                    }))
+        });
         if changed {
+            self.frame.borrow_mut().invalidate_rex();
             self.detail_reader.clear();
             if self.editor == InputMode::ContextMenu {
                 self.editor = InputMode::Normal;
@@ -447,6 +516,7 @@ impl TuiState {
                 for row in &mut batch.sessions {
                     if row.task_id != selected {
                         row.pending_turn = None;
+                        row.reply_excerpt = None;
                     }
                 }
             }
@@ -465,6 +535,34 @@ impl TuiState {
     pub fn with_local_apps(mut self, directory: std::path::PathBuf) -> Self {
         self.apps_directory = Some(directory);
         self
+    }
+
+    /// Read the initial list and changes in selection or scroll position without
+    /// waiting for the next icon and plugin refresh. Hidden lists need no reads.
+    pub(crate) fn visual_update(
+        &mut self,
+        area: ratatui::layout::Rect,
+        periodic: bool,
+    ) -> Option<TuiAction> {
+        if self.workspace != WorkspaceTab::Sessions || self.apps.is_some() {
+            self.last_visible = VisibleSessions::default();
+            return None;
+        }
+        if self.voice.recording() {
+            return None;
+        }
+        let visible = self.visible_sessions(area);
+        if !periodic && self.last_visible == visible {
+            return None;
+        }
+        self.last_visible = visible.clone();
+        if periodic {
+            Some(TuiAction::LoadVisuals(visible))
+        } else if self.showing_sessions() {
+            Some(TuiAction::LoadSummaries(visible))
+        } else {
+            None
+        }
     }
 
     /// Fetch visuals for the rows on screen, including compact detail.
@@ -544,16 +642,19 @@ impl TuiState {
 
     /// Prioritize the detail pane if the terminal can fit more than one batch.
     pub fn summary_query(&mut self, host_id: &str, visible: &[String]) -> Option<SummaryRead> {
-        if self.editor == InputMode::Composer
-            || (self.detail_open
-                && self.sessions.viewport == ViewportClass::Compact
-                && self
-                    .selected_task()
-                    .and_then(|task| task.host_id.as_ref())
-                    .is_none_or(|owner| owner.0 != host_id))
-        {
+        if self.editor == InputMode::Composer {
             return None;
         }
+        let detail = if self.detail_open && self.sessions.viewport == ViewportClass::Compact {
+            let task = self.selected_task()?;
+            if task.host_id.as_ref()?.0 != host_id {
+                return None;
+            }
+            Some(&task.id)
+        } else {
+            None
+        };
+        let mut replies = [false; MAX_SESSION_SUMMARIES];
         let mut tasks: Vec<SessionSelection> = Vec::new();
         let mut sources = Vec::new();
         let mut observed = Vec::new();
@@ -569,14 +670,10 @@ impl TuiState {
             })
             .map(|source| &source.task_id);
         for id in visible.iter().chain(prior) {
-            if tasks.iter().any(|row| row.task_id == *id) {
+            if detail.is_some_and(|only| only != id) || tasks.iter().any(|row| row.task_id == *id) {
                 continue;
             }
-            if let Some(task) = self
-                .tasks
-                .iter()
-                .find(|t| &t.id == id && t.host_id.as_ref().is_some_and(|host| host.0 == host_id))
-            {
+            if let Some(task) = unique_session(&self.tasks, host_id, id) {
                 let source = SessionSource::capture(task);
                 // Bind the read to the native conversation the task feed actually
                 // showed. An older host can reject this read but cannot supply a
@@ -592,11 +689,19 @@ impl TuiState {
                 } else {
                     None
                 };
+                // A search can retain hidden titles. Only visible rows with
+                // both identities may request the private reply text.
+                let reply_excerpt = self.showing_sessions()
+                    && self.chapters.is_none()
+                    && visible.contains(id)
+                    && trail_session_id.is_some()
+                    && task.session_id.is_some();
+                replies[tasks.len()] = reply_excerpt;
                 tasks.push(SessionSelection {
                     task_id: id.clone(),
                     session_id: task.session_id.as_ref().map(|id| id.0.clone()),
+                    reply_excerpt,
                     trail_session_id,
-                    reply_excerpt: false,
                 });
                 sources.push(source);
                 observed.push((task.state, task.updated_at_secs));
@@ -612,10 +717,14 @@ impl TuiState {
         if !query.valid() {
             return None;
         }
-        if self.summary_sources != sources {
+        // The same titles can stay in a search after its reply rows disappear.
+        if self.summary_sources != sources || self.requested_replies != replies {
+            let menu = self.current_menu();
+            self.requested_replies = replies;
             self.summary_generation = self.summary_generation.wrapping_add(1);
             self.summary_sources = sources;
             self.check_chapters();
+            self.close_replaced_menu(menu);
         }
         Some(SummaryRead {
             query,
@@ -670,15 +779,19 @@ impl TuiState {
     }
 
     pub fn has_pending_turns(&self) -> bool {
-        self.summaries
-            .as_ref()
-            .is_some_and(|batch| batch.sessions.iter().any(|row| row.pending_turn.is_some()))
+        self.summaries.as_ref().is_some_and(|batch| {
+            batch
+                .sessions
+                .iter()
+                .any(|row| row.pending_turn.is_some() || row.reply_excerpt.is_some())
+        })
     }
 
     pub fn clear_pending_turns(&mut self) {
         if let Some(batch) = self.summaries.as_mut() {
             for row in &mut batch.sessions {
                 row.pending_turn = None;
+                row.reply_excerpt = None;
             }
         }
     }
@@ -686,8 +799,10 @@ impl TuiState {
     pub fn clear_session_summaries(&mut self) {
         self.close_chapters();
         if !self.summary_sources.is_empty() {
+            let menu = self.current_menu();
             self.summary_generation = self.summary_generation.wrapping_add(1);
             self.summary_sources.clear();
+            self.close_replaced_menu(menu);
         }
         if self.summaries.take().is_some() && !self.browser.query().is_empty() {
             self.present();
@@ -696,10 +811,16 @@ impl TuiState {
 
     fn drop_stale_summaries(&mut self) {
         let before = self.summary_sources.len();
-        self.summary_sources
-            .retain(|source| self.tasks.iter().any(|task| source.matches(task)));
+        self.summary_sources.retain(|source| {
+            source
+                .host
+                .as_ref()
+                .and_then(|host| unique_session(&self.tasks, &host.0, &source.task_id))
+                .is_some_and(|task| source.matches(task))
+        });
         if before != self.summary_sources.len() {
             // Detect a switch away and back even within one refresh interval.
+            self.last_visible = VisibleSessions::default();
             self.summary_generation = self.summary_generation.wrapping_add(1);
         }
         if let Some(batch) = &mut self.summaries {
@@ -799,6 +920,7 @@ impl TuiState {
         else {
             return false;
         };
+        self.status_message = None;
         self.browser.select_record(&row.task);
         self.present();
         self.selected_task()
@@ -814,11 +936,93 @@ impl TuiState {
             .map(|row| &row.task)
     }
 
+    fn host_supports_panel(&self) -> bool {
+        self.snapshot
+            .metadata
+            .get(vapor_core::dispatch::panel::SNAPSHOT_KEY)
+            .is_some_and(|v| v == "1")
+    }
+
+    pub(crate) fn rex_target(&self) -> Option<&TaskRecord> {
+        self.selected_task()
+            .filter(|row| self.rex_focus_available && self.host_supports_panel() && can_focus(row))
+    }
+
+    fn open_in_rex(&mut self) -> Option<TuiAction> {
+        let task = self.rex_target()?.clone();
+        self.status_message = None;
+        self.editor = InputMode::Normal;
+        self.frame.borrow_mut().invalidate_rex();
+        Some(TuiAction::OpenInRex(Box::new(task)))
+    }
+
+    /// A second Enter may already be waiting in the terminal input queue.
+    // spec[impl ui.action.gesture]
+    pub fn start_dispatch(&mut self) {
+        self.unconfirmed = None;
+        self.sending.get_or_insert(self.composer.revision);
+        self.status_message = Some("Sending".into());
+    }
+
+    /// A connection can close after Rex has started work. Keep the text
+    /// and require a deliberate retry instead of accepting a buffered Enter.
+    pub fn dispatch_unconfirmed(&mut self, sent: &str) {
+        let Some(revision) = self.sending.take() else {
+            return;
+        };
+        if self.editor == InputMode::Composer
+            && self.draft == sent
+            && self.composer.revision == revision
+        {
+            self.unconfirmed = Some(revision);
+        }
+        self.status_message = Some("May have started. Check Rex.".into());
+    }
+
+    pub(crate) fn needs_dispatch_review(&self) -> bool {
+        self.editor == InputMode::Composer && self.unconfirmed == Some(self.composer.revision)
+    }
+
+    /// The feed may have advanced and the person may be writing another prompt.
+    pub fn finish_dispatch(&mut self, sent: &str, result: Result<TaskRecord, String>) {
+        let Some(revision) = self.sending.take() else {
+            return;
+        };
+        self.status_message = Some(match result {
+            Err(reason) => reason,
+            Ok(task) => {
+                if self.editor == InputMode::Composer
+                    && self.composer.revision == revision
+                    && self.draft == sent
+                    && !self.voice.recording()
+                    && !self.reviewing_mission()
+                {
+                    self.activate_task(task, false);
+                }
+                if self.rex_focus_available && !self.host_supports_panel() {
+                    "Started. Host chose the tab.".into()
+                } else {
+                    "Session dispatched".into()
+                }
+            }
+        });
+    }
+
     pub fn accept_task(&mut self, task: TaskRecord) {
+        self.activate_task(task, true);
+    }
+
+    fn activate_task(&mut self, task: TaskRecord, replace: bool) {
         self.browser.select_record(&task);
-        self.tasks
-            .retain(|row| row.id != task.id || row.host_id != task.host_id);
-        self.tasks.push(task);
+        match self
+            .tasks
+            .iter_mut()
+            .find(|row| row.id == task.id && row.host_id == task.host_id)
+        {
+            Some(current) if replace => *current = task,
+            Some(_) => (),
+            None => self.tasks.push(task),
+        }
         self.editor = InputMode::Normal;
         self.draft.clear();
         self.mission_review = None;
@@ -1015,7 +1219,7 @@ impl TuiState {
     }
 
     pub(crate) fn dispatch_draft(&mut self) -> Option<TuiAction> {
-        if self.reviewing_mission() {
+        if self.sending.is_some() || self.reviewing_mission() || self.needs_dispatch_review() {
             return None;
         }
         if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&self.draft) {
@@ -1036,6 +1240,14 @@ impl TuiState {
         }
         if self.reviewing_mission() {
             return self.mission_review_key(key, modifiers);
+        }
+        if self.needs_dispatch_review()
+            && !self.voice.recording()
+            && key == KeyCode::Char('r')
+            && modifiers == KeyModifiers::CONTROL
+        {
+            self.unconfirmed = None;
+            return self.dispatch_draft();
         }
         if self.chapters.is_some() {
             return if modifiers.is_empty() {
@@ -1074,9 +1286,13 @@ impl TuiState {
         if self.workspace == WorkspaceTab::Sessions
             && self.editor == InputMode::Normal
             && modifiers.is_empty()
-            && self.detail_reader.key(key)
         {
-            return None;
+            if key == KeyCode::Char('o') {
+                return self.open_in_rex();
+            }
+            if self.detail_reader.key(key) {
+                return None;
+            }
         }
         if self.editor == InputMode::Normal
             && key == KeyCode::F(12)
@@ -1254,6 +1470,7 @@ impl TuiState {
                             .map(|(id, _)| id.as_str())
                         {
                             Some("session.chapters") => return self.open_chapters(),
+                            Some("session.rex") => return self.open_in_rex(),
                             Some("session.open") => {
                                 self.editor = InputMode::Normal;
                                 self.open_session_detail();
@@ -1371,6 +1588,7 @@ impl TuiState {
                         -1
                     };
                     if self.workspace == WorkspaceTab::Sessions {
+                        self.status_message = None;
                         self.browser.move_in_view(&self.sessions, delta);
                         self.present();
                     } else if self.workspace == WorkspaceTab::Missions {
@@ -1494,6 +1712,9 @@ impl TuiState {
                     if self.workspace == WorkspaceTab::Sessions
                         && self.selected_task().is_some() =>
                 {
+                    // The previous menu's pointer rows expire before another
+                    // session can receive a queued click.
+                    self.frame.borrow_mut().clear();
                     self.menu_selection = 0;
                     self.editor = InputMode::ContextMenu
                 }
@@ -1609,5 +1830,65 @@ fn default_reset_url(provider: ProviderKind) -> &'static str {
         ProviderKind::Claude => "https://claude.ai/settings/usage",
         ProviderKind::Codex => "https://chatgpt.com/codex/settings/usage",
         ProviderKind::Antigravity => "https://aistudio.google.com/usage",
+    }
+}
+
+#[cfg(test)]
+mod side_panel {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    // spec[verify session.grid.activity]
+    #[test]
+    fn summary_reads_follow_rows_without_repeating_on_idle_paints() {
+        let mut state = TuiState::new(
+            PoolSnapshot::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "",
+            "",
+        );
+        state.workspace = WorkspaceTab::Sessions;
+        let area = Rect::new(0, 0, 54, 15);
+        state.set_terminal_width(area.width);
+        assert!(state.visual_update(area, false).is_none());
+        let rows = (1..=8).map(|i| serde_json::from_value(serde_json::json!({
+            "id":i.to_string(), "state":"working", "title":"Review", "project":"Website", "provider":"codex",
+            "prompt":"Review the page.", "cwd":"/demo", "rex_session":"desk", "headline":"Reading files",
+            "created_at_secs":1, "updated_at_secs":3, "host_id":"studio", "session_id":format!("s{i}"),
+        })).unwrap()).collect();
+        state.update_tasks(rows);
+        let Some(TuiAction::LoadSummaries(first)) = state.visual_update(area, false) else {
+            panic!()
+        };
+        // The final line contains a fourth title. Its activity is below the fold.
+        assert_eq!(first.ids_for(Some("studio")), ["1", "2", "3", "4"]);
+        assert!(state.visual_update(area, false).is_none());
+        assert_eq!(
+            state.visual_update(area, true),
+            Some(TuiAction::LoadVisuals(first))
+        );
+        assert!(state.visual_update(area, false).is_none());
+        for _ in 0..4 {
+            state.handle_key(KeyCode::Down);
+        }
+        let Some(TuiAction::LoadSummaries(next)) = state.visual_update(area, false) else {
+            panic!()
+        };
+        assert_eq!(next.ids_for(Some("studio"))[0], "5");
+        state.handle_key(KeyCode::Enter);
+        let Some(TuiAction::LoadSummaries(detail)) = state.visual_update(area, false) else {
+            panic!()
+        };
+        assert_eq!(detail.ids_for(Some("studio")), ["5"]);
+        state.handle_key(KeyCode::Char('n'));
+        assert!(state.visual_update(area, false).is_none());
+        state.handle_key(KeyCode::Esc);
+        assert_eq!(
+            state.visual_update(area, false),
+            Some(TuiAction::LoadSummaries(detail))
+        );
+        state.handle_key(KeyCode::Char('2'));
+        assert!(state.visual_update(area, false).is_none());
+        assert!(state.visual_update(area, true).is_none());
     }
 }

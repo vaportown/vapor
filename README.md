@@ -403,8 +403,17 @@ vapor dispatch "@api audit the websocket backoff"
 vapor tui
 ```
 
+<!-- claim[dispatch.panel] -->
+In a local Rex pane, run `vapor tui` and press **1** for Sessions. Press **n**, type `@api fix the flaky sync test`, and press **Enter**. The new pane opens beside the list. Select a live session and press **o** to open its pane. Press **2** for Pool to compare remaining quota across harnesses.
+
+<!-- watch[dispatch.panel] -->
+If Vapor loses the launch confirmation, it keeps your prompt. Check Rex for the new pane. **Ctrl+R** sends the prompt again, which can start a second session. With an older host, **n** uses the host’s tab selection. **Open in Rex** appears when the local host supports it.
+
+<!-- claim[dispatch.panel] -->
+With default routing, the list and its sessions share a tab with up to six columns and three rows. When the tab fills, Vapor can reuse a pane it opened for a finished session. It opens the replacement first and asks Rex again whether the old program has exited before closing that pane. If every pane is busy, Vapor opens another tab. A matching custom bucket, an explicit tab or session, or a configured pane limit takes precedence.
+
 <!-- claim[dispatch.placement] -->
-Vapor chooses a Rex tab for the repository and work category (`ci`, `ui`, `auth`, or `main`). Each tab holds up to four panes by default. With four running sessions in `main`, a fifth opens `main-2`. If a matching tab has an open slot, Vapor fills it first. When all matching tabs are full, Vapor checks for an exited pane to reuse before opening another tab.
+For `vapor dispatch`, Vapor chooses a Rex tab for the repository and work category (`ci`, `ui`, `auth`, or `main`). Each tab holds up to four panes by default. With four running sessions in `main`, a fifth opens `main-2`. If a matching tab has an open slot, Vapor fills it first. When all matching tabs are full, Vapor checks for an exited pane to reuse before opening another tab.
 
 Use `~/.config/vapor/routing.toml` to change the categories, pane limits, or provider choice.
 

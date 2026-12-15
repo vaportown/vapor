@@ -6,6 +6,7 @@
 mod command;
 mod compat;
 mod mission_panel;
+mod rex_panel;
 mod summary_panel;
 pub use command::run_from_env;
 

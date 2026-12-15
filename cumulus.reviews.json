@@ -29,17 +29,23 @@
     "evidence": "Vapor 062de4a2. Ran the pull request filter on three fixture merges. The formal jobs were empty for vapor-tui, Kani for vapor-vt, and TLC and Lean for vapor-core. Confirmed the local goal in AGENTS.md. Exported agent-loop.json with Vapor Diagrams and compared the 3200 px render with the source drawing.",
     "fingerprint": "01d4325e1252f9967a748c6bf0c1259f9354ec0ff6703b91b4716e0471718571"
   },
+  "dispatch.panel": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "On f814f2dd a private Rex run focused the dispatched pane and filled two tabs of 18. A running process kept its place. At capacity only the finished overflow pane closed, and the other 35 stayed. A four by two layout reached 18, a lost HTTP reply plus three Enter presses produced one launch, and a 0.7.35 host kept ordinary launches without focus. On the dca77253 integration the host skipped a 19-pane tab after a manual split and reused a finished pane in the second tab. Both rejection and lost confirmation journeys passed.",
+    "fingerprint": "6b5ff2b5de1ab84495ca1821f98321a00c05689aa0836f27462fbfd6632367ab"
+  },
   "dispatch.placement": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At 1795959 the core dispatch and rule suite passed 28 tests including the 200-seed placement simulation. Verified the four-pane grid, numeric spill labels, and open slots before reuse. The daemon tests verified Rex exit checks after a plugin redirect and opened release then release-2 with the guide’s one-pane cap. The README’s api rule sets ci and Codex. An explicit Claude choice keeps that bucket. Compared both tables at 0528ec5 with the Rex dispatch fixtures. The custom release bucket takes precedence, the migration rule caps each window at one, and the hook moves the request to release. Replayed the guide TOML and JSON, 28 dispatch and parser tests, and the 200-seed placement simulation. Edits to the bucket header, keyword binding, window key, and both cap assignments reach the guide. The release example carries its section header in the same retrieval passage.",
-    "fingerprint": "872fd69b461c5518b59f01de88a5ef4f596978e3d9e143e464b59aadcc9aeadd"
+    "date": "2026-12-15",
+    "evidence": "On f814f2dd with dca77253 and the manual split fix, 27 dispatch tests including 200 seeded runs passed. Direct dispatch fills the four default slots, respects the configured cap and named bucket, and uses the numbered overflow label. Six daemon cases checked exit confirmation, a failed split, a program restarting, a changed owner, an explicit tab, and the plugin redirect.",
+    "fingerprint": "6cd47c9f83659eb07c243e3cbd2377c805d4ad7e0fa4aefb3df15c0a4ea32f53"
   },
   "dispatch.provider": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On fae22944 with the dispatch fix, the guide fixture and daemon tests confirm the configured default, matching and unmatched rules, and the routing hook with and without --provider. The flag wins while the hook places the pane. Paired dispatch refused a conflicting model before opening Rex. With only a simulated Antigravity harness, the 0.7.34 CLI refused a Codex rule and default, and started Antigravity on Auto. PTY tests confirmed the initial choice and rotation after a limit.",
-    "fingerprint": "eb549ce8b8b3355c90a19f53349d1573027e95523efe1445b21b5a5214eeef34"
+    "evidence": "At base 062de4a2 with the terminal layout change, resolve_route_intent tracks provider and window choices separately. The daemon API tests ran the routing hook with and without a pinned client, kept the requested provider at launch, and accepted the tab override. Failure and invalid route fixtures kept the default or configured limit.",
+    "fingerprint": "1b43eb16ab962777af937f7083719c004d025d99e71a9513d1f6db81d38b3ddf"
   },
   "event.content": {
     "assessment": "supported",

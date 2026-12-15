@@ -186,6 +186,8 @@ enum Seek {
 
 #[derive(Debug, Clone, Default)]
 pub struct ComposerEdit {
+    // An undo or a reopened composer can have the same text as a sent draft.
+    pub(crate) revision: u64,
     cursor: usize,
     known_len: usize,
     rows: RefCell<RowIndex>,
@@ -212,6 +214,7 @@ impl ComposerEdit {
 
     pub fn reset(&mut self, body: &str) {
         *self = Self {
+            revision: self.revision.wrapping_add(1),
             cursor: body.len(),
             known_len: body.len(),
             tokens: decorations(body),
@@ -285,6 +288,7 @@ impl ComposerEdit {
             .invalidate(line_start, body.len() - range.len() + fragment.text.len());
         let old = body[range.clone()].to_owned();
         body.replace_range(range, &fragment.text);
+        self.revision = self.revision.wrapping_add(1);
         self.known_len = body.len();
         self.rows.get_mut().invalidate(range_start, body.len());
         self.preferred_column = None;

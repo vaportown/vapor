@@ -17,6 +17,7 @@ mod local_apps;
 pub mod onboarding;
 pub use local_apps::spaces::{SpaceRequest, SpaceTransport};
 mod pointer;
+mod provider_marks;
 mod session_detail;
 pub mod sessions_view;
 pub mod surface_feed;
@@ -52,6 +53,7 @@ pub struct TuiConfig {
     pub space_transport: Option<SpaceTransport>,
     pub tick_rate: Duration,
     pub rex_summary: String,
+    pub rex_focus_available: bool,
     pub daemon_label: String,
     pub override_graphics: Option<bool>,
     pub initial_snapshot: PoolSnapshot,
@@ -67,6 +69,7 @@ impl Default for TuiConfig {
             initial_snapshot: PoolSnapshot::default(),
             override_graphics: None,
             rex_summary: "rex: local".to_string(),
+            rex_focus_available: true,
             daemon_label: "local".to_string(),
             tick_rate: Duration::from_millis(250),
             refresh_interval: Duration::from_secs(2),
@@ -264,6 +267,7 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    state.rex_focus_available = config.rex_focus_available;
     state.apps_directory = config.local_apps;
     if state.apps_directory.is_some() {
         state.apps_worker.transport = config.space_transport;
@@ -286,8 +290,8 @@ where
                 "iterm.app" | "wezterm" | "ghostty" | "vscode" | "rex"
             )
             || term.contains("kitty"));
-    on_tick_or_action(None, &mut state);
     state.workspace = vapor_app_core::WorkspaceTab::Sessions;
+    on_tick_or_action(None, &mut state);
     let mut last_refresh = Instant::now();
     let animate = (std::env::var_os("NO_COLOR").is_none()
         && std::env::var_os("VAPOR_REDUCE_MOTION").is_none())
@@ -319,12 +323,15 @@ where
                 Err(err) => state.status_message = Some(err.to_string()),
             }
         }
-        render_synchronized_frame(
+        let area = render_synchronized_frame(
             &mut terminal,
             &mut state,
             &mut kitty_overlay,
             &mut previous_link,
         )?;
+        if let Some(action) = state.visual_update(area, false) {
+            on_tick_or_action(Some(action), &mut state);
+        }
 
         // Hold detection without release events needs to wake between ticks.
         let wait = state.voice.deadline().map_or(config.tick_rate, |at| {
@@ -367,9 +374,8 @@ where
             on_tick_or_action(None, &mut state);
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-            if state.workspace == vapor_app_core::WorkspaceTab::Sessions {
-                let visible = state.visible_sessions(area);
-                on_tick_or_action(Some(TuiAction::LoadVisuals(visible)), &mut state);
+            if let Some(action) = state.visual_update(area, true) {
+                on_tick_or_action(Some(action), &mut state);
             }
             if state.workspace == vapor_app_core::WorkspaceTab::Missions {
                 on_tick_or_action(Some(TuiAction::LoadMissions), &mut state);
@@ -458,7 +464,7 @@ fn render_synchronized_frame(
     state: &mut TuiState,
     previous: &mut Option<String>,
     previous_link: &mut Option<(u16, u16)>,
-) -> io::Result<()> {
+) -> io::Result<ratatui::layout::Rect> {
     terminal
         .backend_mut()
         .write_all(graphics::SYNC_BEGIN.as_bytes())?;
@@ -517,5 +523,6 @@ fn render_synchronized_frame(
     terminal
         .backend_mut()
         .write_all(graphics::SYNC_END.as_bytes())?;
-    terminal.backend_mut().flush()
+    terminal.backend_mut().flush()?;
+    Ok(frame_area)
 }

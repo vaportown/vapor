@@ -69,8 +69,8 @@ async fn read_projection(
     if let Ok(rows) = client.session_summaries(&query, home).await {
         return Some(Projection::All(rows));
     }
-    // An old host rejects the new field. Only retry the rows which did
-    // not need it, and only after confirming this host's feature list.
+    // Learn which optional fields this host accepts only after the first read
+    // fails. Never remove a trail binding to get a response for that task.
     if !query.tasks.iter().any(|t| t.trail_session_id.is_some()) {
         return None;
     }
@@ -85,9 +85,22 @@ async fn read_projection(
     if meta.host != query.host_id
         || !meta.has_feature(chapters::FEATURE)
         || !meta.has_feature(chapters::SUMMARIES_FEATURE)
-        || meta.has_feature(chapters::BOUND_SUMMARIES_FEATURE)
+        || meta.has_feature(chapters::REPLY_EXCERPT_FEATURE)
     {
         return None;
+    }
+    if meta.has_feature(chapters::BOUND_SUMMARIES_FEATURE) {
+        if !query.tasks.iter().any(|row| row.reply_excerpt) {
+            return None;
+        }
+        for row in &mut query.tasks {
+            row.reply_excerpt = false;
+        }
+        return client
+            .session_summaries(&query, home)
+            .await
+            .ok()
+            .map(Projection::All);
     }
     query.tasks.retain(|t| t.trail_session_id.is_none());
     let rows = if query.tasks.is_empty() {
@@ -389,6 +402,40 @@ mod tests {
 
     #[tokio::test]
     async fn older_host_only_receives_receipts_on_retry_and_rechecks_the_open_chapter() {
+        let reply = retry_projection("station", &[], None).await;
+        assert!(reply.is_none(), "a denial must discard the open chapter");
+    }
+
+    #[tokio::test]
+    async fn previous_host_keeps_the_exact_trail_binding_and_only_loses_excerpts() {
+        let reply =
+            retry_projection("station", &[chapters::BOUND_SUMMARIES_FEATURE], Some(true)).await;
+        assert!(matches!(reply, Some(Projection::All(_))));
+    }
+
+    #[tokio::test]
+    async fn no_retry_on_different_host_or_host_that_already_knows_the_request() {
+        let features = [
+            chapters::BOUND_SUMMARIES_FEATURE,
+            chapters::REPLY_EXCERPT_FEATURE,
+        ];
+        assert!(
+            retry_projection("other", &features[..1], Some(false))
+                .await
+                .is_none()
+        );
+        assert!(
+            retry_projection("station", &features, Some(false))
+                .await
+                .is_none()
+        );
+    }
+
+    async fn retry_projection(
+        host: &str,
+        features: &[&str],
+        bound_retry: Option<bool>,
+    ) -> Option<Projection> {
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let home = tempfile::tempdir().unwrap();
@@ -399,6 +446,7 @@ mod tests {
         let client =
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let mut query = fixture().1.query;
+        query.tasks[0].reply_excerpt = true;
         let pass =
             json!({"task_id":"other","session_id":"mission-00000000000000000000000000000001"});
         query
@@ -411,22 +459,40 @@ mod tests {
             expand: None,
             completion_only: false,
         };
-        let meta = json!({"host":"station","features":[
+        let mut meta = json!({"host":host,"features":[
             {"name":chapters::FEATURE},{"name":chapters::SUMMARIES_FEATURE}
         ]});
+        for name in features {
+            meta["features"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":name}));
+        }
         let batches = "POST /v1/history/session-summaries ";
-        let responder = async {
-            for (prefix, status, reply, body) in [
-                (batches, 422, json!({}), Some(json!(query))),
-                ("GET /v2/meta ", 200, meta, None),
+        let mut steps = vec![
+            (batches, 422, json!({}), Some(json!(query))),
+            ("GET /v2/meta ", 200, meta, None),
+        ];
+        let empty = json!({"host_id":"station","sessions":[]});
+        match bound_retry {
+            Some(true) => {
+                let mut next = query.clone();
+                next.tasks[0].reply_excerpt = false;
+                steps.push((batches, 200, empty, Some(json!(next))));
+            }
+            Some(false) => {}
+            None => steps.extend([
                 (
                     batches,
                     200,
-                    json!({"host_id":"station","sessions":[]}),
+                    empty,
                     Some(json!({"host_id":"station","tasks":[pass]})),
                 ),
                 ("GET /v1/history/chapters?", 403, json!({}), None),
-            ] {
+            ]),
+        }
+        let responder = async move {
+            for (prefix, status, reply, body) in steps {
                 let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
                     .await
                     .expect("missing request")
@@ -469,7 +535,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(reply.is_none(), "a denial must discard the open chapter");
+        reply
     }
 
     #[test]

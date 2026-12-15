@@ -203,14 +203,7 @@ impl TuiState {
             return None;
         }
         let task = self.selected_task()?;
-        let mut matches = self
-            .tasks
-            .iter()
-            .filter(|t| t.host_id == task.host_id && t.id == task.id);
-        let only = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
+        let only = super::unique_session(&self.tasks, &task.host_id.as_ref()?.0, &task.id)?;
         self.summary_sources
             .iter()
             .find(|s| s.matches(task) && s.matches(only) && s.has_chapter_reference())

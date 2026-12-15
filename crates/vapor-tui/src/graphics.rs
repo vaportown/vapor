@@ -127,12 +127,11 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path
 
 /// Renders an anti-aliased dark-glass rounded pill capacity gauge onto a `tiny_skia::Pixmap`.
 ///
-/// The fill color smoothly interpolates from emerald -> amber -> coral based on `used_bps`
-/// (`0..=10_000`), framed by a subtle `label_accent` border and top glass highlight.
+/// The fill shows available capacity. A full gauge is green.
 pub fn render_capacity_gauge_pixmap(
     width: u32,
     height: u32,
-    used_bps: u16,
+    available_bps: u16,
     label_accent: [u8; 3],
 ) -> Option<Pixmap> {
     if width == 0 || height == 0 {
@@ -178,7 +177,7 @@ pub fn render_capacity_gauge_pixmap(
     }
 
     // 2. Smooth color-interpolated fill bar.
-    let clamped_bps = used_bps.min(10_000);
+    let clamped_bps = available_bps.min(10_000);
     if clamped_bps > 0 {
         let inner_pad = (pad + 1.5).min(h * 0.25);
         let inner_w = (w - inner_pad * 2.0).max(1.0);
@@ -188,8 +187,9 @@ pub fn render_capacity_gauge_pixmap(
             .min(inner_w);
         let fill_radius = inner_h * 0.5;
 
-        let end_rgb = usage_gradient_rgb(clamped_bps);
-        let start_rgb = usage_gradient_rgb(clamped_bps / 3);
+        let pressure = 10_000 - clamped_bps;
+        let end_rgb = usage_gradient_rgb(pressure);
+        let start_rgb = usage_gradient_rgb(pressure / 3);
 
         if let Some(fill_path) =
             rounded_rect_path(inner_pad, inner_pad, fill_w, inner_h, fill_radius)

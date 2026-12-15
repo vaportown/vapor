@@ -46,6 +46,12 @@ if block then
   end
 end
 
+-- A terminal row requests one exact pane. A detached or missing pane must
+-- not make a different tab or session active.
+if args.exact and not block_id then
+  return out
+end
+
 -- Without the pane, the recorded session: by ID, or by a label only one session has.
 -- Two sessions with the same label are not told apart by guessing.
 if session_id then
@@ -85,7 +91,7 @@ if attached then
   if block_id then
     -- Focusing a pane also makes its tab the session's active one.
     local focused, focus_error = rex.call("session.focus_block", { session_id = session_id, block_id = block_id })
-    out.focused_block = focused ~= nil
+    out.focused_block = focused ~= nil and focused ~= false
     out.focus_error = focus_error
   elseif window_id then
     local _, focus_error = rex.call("session.focus_window", { session_id = session_id, window_id = window_id })
@@ -93,6 +99,10 @@ if attached then
   end
 else
   out.focus_error = attach_error
+end
+
+if args.exact and not out.focused_block then
+  return out
 end
 
 -- Ask a Rex app to show the session and tab. An app on this machine (a Unix socket peer)

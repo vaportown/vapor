@@ -1468,8 +1468,16 @@ struct MockRexState {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    process_checks: Vec<String>,
     /// Blocks whose program has ended.
     exited: Vec<String>,
+    split_receipt: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+    unexpected_split: Option<RexSpawnResult>,
+    restart_anchor_on_split: bool,
+    reject_split: bool,
     /// Blocks Rex has, when a test asks for pane presence; `None` answers "cannot say".
     live_blocks: Option<Vec<String>>,
     /// Each key press as (block, key).
@@ -1915,6 +1923,21 @@ impl RexClient for MockRexClient {
         let mut st = self.inner.lock().unwrap();
         st.next_id += 1;
         let blk_id = format!("rex-blk-{}", st.next_id);
+        if st.reject_split {
+            return Err("Split refused".into());
+        }
+        if let Some(receipt) = st.unexpected_split.take() {
+            return Ok(receipt);
+        }
+        if let Some((started, finish)) = st.split_receipt.take() {
+            drop(st);
+            started.send(()).unwrap();
+            finish.recv().unwrap();
+            st = self.inner.lock().unwrap();
+        }
+        if st.restart_anchor_on_split {
+            st.exited.retain(|id| id != anchor_block_id);
+        }
         st.splits.push((anchor_block_id.to_string(), direction));
         let sess = st
             .sessions
@@ -1943,28 +1966,29 @@ impl RexClient for MockRexClient {
             });
         };
         let old = win.slots[at].clone();
+        let keep = |span: u16| span * (100 - direction.added_percent()) / 100;
         let (kept, added) = match direction {
-            SplitDirection::Right => (
+            SplitDirection::Right | SplitDirection::RightTwoThirds => (
                 RexBlockSlot {
-                    w: old.w / 2,
+                    w: keep(old.w),
                     ..old.clone()
                 },
                 RexBlockSlot {
                     block_id: blk_id.clone(),
-                    x: old.x + old.w / 2,
-                    w: old.w / 2,
+                    x: old.x + keep(old.w),
+                    w: old.w - keep(old.w),
                     ..old.clone()
                 },
             ),
-            SplitDirection::Below => (
+            SplitDirection::Below | SplitDirection::BelowTwoThirds => (
                 RexBlockSlot {
-                    h: old.h / 2,
+                    h: keep(old.h),
                     ..old.clone()
                 },
                 RexBlockSlot {
                     block_id: blk_id.clone(),
-                    y: old.y + old.h / 2,
-                    h: old.h / 2,
+                    y: old.y + keep(old.h),
+                    h: old.h - keep(old.h),
                     ..old.clone()
                 },
             ),
@@ -1977,6 +2001,10 @@ impl RexClient for MockRexClient {
             window_id: Some(window_id.to_string()),
             block_id: Some(blk_id),
         })
+    }
+
+    fn focus_exact_block(&self, block: &str) -> Result<FocusTaskResponse, String> {
+        self.focus_block("", None, Some(block))
     }
 
     fn focus_block(
@@ -2011,13 +2039,9 @@ impl RexClient for MockRexClient {
         _session_id: &str,
         block_id: &str,
     ) -> Result<Option<BlockProcess>, String> {
-        let exited = self
-            .inner
-            .lock()
-            .unwrap()
-            .exited
-            .iter()
-            .any(|b| b == block_id);
+        let mut st = self.inner.lock().unwrap();
+        st.process_checks.push(block_id.into());
+        let exited = st.exited.iter().any(|b| b == block_id);
         Ok(Some(if exited {
             BlockProcess::Exited
         } else {
@@ -4195,6 +4219,340 @@ async fn a_group_fills_as_a_grid_of_four_then_the_next_group_opens() {
         .await
         .unwrap();
     assert_eq!(refill.task.rex_window, tasks[0].rex_window);
+}
+
+fn add_panel(mock: &MockRexClient) -> &'static str {
+    let panel = "block:12345678-1234-1234-1234-123456789abc";
+    mock.inner.lock().unwrap().sessions.push(RexSessionInfo {
+        id: "station".into(),
+        label: "mixed".into(),
+        cwd: None,
+        windows: vec![RexWindowInfo {
+            id: "terminal".into(),
+            label: Some("side".into()),
+            block_ids: vec![panel.into()],
+            slots: vec![full_window_slot(panel)],
+        }],
+    });
+    panel
+}
+
+#[tokio::test]
+async fn terminal_dispatch_keeps_the_panel_and_verifies_both_owners_before_reuse() {
+    let mock = Arc::new(MockRexClient::new());
+    let (_dir, state) = state_with_project("panel", &mock);
+    let panel = add_panel(&mock);
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let launch = |prompt: &'static str| async move {
+        let path = format!("/v1/dispatch?beside={panel}");
+        let payload = serde_json::to_string(&dispatch_req(prompt)).unwrap();
+        let (status, body) = http_request(addr, "POST", &path, Some(&payload)).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<DispatchResponse>(&body)
+            .unwrap()
+            .task
+    };
+    let (status, raw) = http_request(addr, "GET", "/v1/snapshot", None).await;
+    assert_eq!(status, 200);
+    let local: vapor_proto::PoolSnapshot = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        local.metadata.get("rex-panel").map(String::as_str),
+        Some("1")
+    );
+    assert!(!state.snapshot().await.metadata.contains_key("rex-panel"));
+    let first = launch("fix ci").await;
+    assert_eq!(first.project, "vapor");
+    assert_eq!(first.rex_session, "station");
+    assert_eq!(first.rex_window.as_deref(), Some("terminal"));
+    attach(&state, &first, "done").await;
+    end_session(&state, "done");
+    assert_eq!(state.get_task(&first.id).unwrap().state, TaskState::Exited);
+    for _ in 0..16 {
+        let task = launch("review ui").await;
+        assert_eq!(task.rex_window, first.rex_window);
+        assert!(mock.inner.lock().unwrap().closed.is_empty());
+    }
+    // An ended wrapper does not prove that the program in its pane stopped.
+    let overflow = launch("fix lint").await;
+    assert_eq!(overflow.rex_session, first.rex_session);
+    assert_ne!(overflow.rex_window, first.rex_window);
+    let second = launch("check documentation").await;
+    assert_eq!(second.rex_window, overflow.rex_window);
+    assert!(mock.inner.lock().unwrap().closed.is_empty());
+    let ended = first.rex_block.clone().unwrap();
+    mock.inner.lock().unwrap().exited.push(ended.clone());
+    // A missing ID, a repeated block, or a different tab does not prove
+    // that a split took place, even when Rex returned a success status.
+    for (block, tab) in [
+        (None, "terminal"),
+        (Some(&*ended), "terminal"),
+        (Some(panel), "terminal"),
+        (Some("block:new"), "elsewhere"),
+    ] {
+        mock.inner.lock().unwrap().unexpected_split = Some(RexSpawnResult {
+            session_id: "station".into(),
+            window_id: Some(tab.into()),
+            block_id: block.map(str::to_owned),
+        });
+        let path = format!("/v1/dispatch?beside={panel}");
+        let payload = serde_json::to_string(&dispatch_req("bad receipt")).unwrap();
+        let (status, body) = http_request(addr, "POST", &path, Some(&payload)).await;
+        assert!(status >= 500, "{status}: {body}");
+        let records = state.list_tasks();
+        let failed: Vec<_> = records
+            .iter()
+            .filter(|r| r.prompt.contains("bad receipt"))
+            .collect();
+        assert!(!failed.is_empty());
+        assert!(
+            failed
+                .iter()
+                .all(|r| r.rex_block.is_none() && r.state == TaskState::Failed)
+        );
+        assert!(mock.inner.lock().unwrap().closed.is_empty());
+    }
+    let replacement = launch("check changes").await;
+    assert_eq!(replacement.rex_window, first.rex_window);
+    assert_ne!(replacement.rex_block, first.rex_block);
+    {
+        let st = mock.inner.lock().unwrap();
+        assert_eq!(st.closed, [ended]);
+        assert_eq!(st.sessions.len(), 1);
+        let window = &st.sessions[0].windows[0];
+        assert_eq!(window.block_ids.len(), 18);
+        assert!(window.block_ids.iter().any(|id| id == panel));
+    }
+
+    // Prefer free space in the confirmed overflow tab. Once both tabs are
+    // full, an exited session in the overflow tab can give up its own place.
+    attach(&state, &overflow, "finished-overflow").await;
+    end_session(&state, "finished-overflow");
+    let spare = overflow.rex_block.clone().unwrap();
+    mock.inner.lock().unwrap().exited.push(spare.clone());
+    for _ in 0..16 {
+        let task = launch("check tests").await;
+        assert_eq!(task.rex_window, overflow.rex_window);
+        assert_eq!(mock.inner.lock().unwrap().closed.len(), 1);
+    }
+    let next = launch("review the last change").await;
+    assert_eq!(next.rex_window, overflow.rex_window);
+    assert_ne!(next.rex_block, overflow.rex_block);
+    {
+        let st = mock.inner.lock().unwrap();
+        assert_eq!(st.closed.len(), 2);
+        assert_eq!(st.closed.last(), Some(&spare));
+        assert_eq!(st.sessions[0].windows.len(), 2);
+        for window in &st.sessions[0].windows {
+            assert_eq!(window.block_ids.len(), 18);
+        }
+    }
+
+    // A manual split can put the first tab over the limit. An exited pane
+    // there must not hide a usable one in the full overflow tab.
+    attach(&state, &replacement, "finished-main").await;
+    end_session(&state, "finished-main");
+    attach(&state, &next, "finished-spare").await;
+    end_session(&state, "finished-spare");
+    let main_block = replacement.rex_block.unwrap();
+    let spare_block = next.rex_block.unwrap();
+    {
+        let mut st = mock.inner.lock().unwrap();
+        st.exited.extend([main_block.clone(), spare_block.clone()]);
+        st.process_checks.clear();
+    }
+    mock.split_block(
+        "station",
+        "terminal",
+        panel,
+        SplitDirection::Right,
+        "",
+        "shell",
+        "",
+        ProviderKind::Codex,
+    )
+    .unwrap();
+    let latest = launch("check after a manual split").await;
+    assert_eq!(latest.rex_window, overflow.rex_window);
+    {
+        let st = mock.inner.lock().unwrap();
+        assert!(!st.process_checks.contains(&main_block));
+        assert_eq!(st.closed.last(), Some(&spare_block));
+        assert_eq!(st.sessions[0].windows.len(), 2);
+        assert_eq!(st.sessions[0].windows[0].block_ids.len(), 19);
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn terminal_dispatch_respects_explicit_windows_and_stale_focus_does_nothing() {
+    let mock = Arc::new(MockRexClient::new());
+    let (dir, state) = state_with_project("panel-rule", &mock);
+    let panel = add_panel(&mock);
+    std::fs::create_dir_all(dir.join("home/.config/vapor")).unwrap();
+    std::fs::write(
+        dir.join("home/.config/vapor/routing.toml"),
+        "max_panes_per_window = 1\n",
+    )
+    .unwrap();
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let path = format!("/v1/dispatch?beside={panel}");
+    let payload = serde_json::to_string(&dispatch_req("review")).unwrap();
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch?beside=block:a&beside=b",
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(mock.inner.lock().unwrap().sessions.len(), 1);
+    let (status, body) = http_request(addr, "POST", &path, Some(&payload)).await;
+    assert_eq!(status, 200, "{body}");
+    let second = serde_json::from_str::<DispatchResponse>(&body)
+        .unwrap()
+        .task;
+    assert_ne!(second.rex_window.as_deref(), Some("terminal"));
+    let stale = format!("/v1/tasks/{}/focus-pane?block=block%3Aold", second.id);
+    let (status, _) = http_request(addr, "POST", &stale, None).await;
+    assert_eq!(status, 409);
+    let target = format!(
+        "/v1/tasks/{}/focus-pane?block={}",
+        second.id,
+        second.rex_block.as_ref().unwrap()
+    );
+    let (status, _) = http_request(addr, "POST", &format!("{target}&wrapper=stale"), None).await;
+    assert_eq!(status, 409);
+    assert!(mock.inner.lock().unwrap().focus_calls.is_empty());
+    let (status, body) = http_request(addr, "POST", &target, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(mock.inner.lock().unwrap().focus_calls.len(), 1);
+    let unscoped = format!("/v1/tasks/{}/focus-pane", second.id);
+    for invalid in [unscoped, format!("{target}&block=other")] {
+        assert_eq!(http_request(addr, "POST", &invalid, None).await.0, 400);
+    }
+    let competing = claim_existing_pane(&state, second.rex_block.as_deref().unwrap());
+    state.adopt_session(competing).await.unwrap();
+    assert_eq!(http_request(addr, "POST", &target, None).await.0, 409);
+    assert_eq!(mock.inner.lock().unwrap().focus_calls.len(), 1);
+    end_session(&state, "successor");
+    // Rex lost the block, but the task and its old tab survived.
+    {
+        let mut live = mock.inner.lock().unwrap();
+        let window = live
+            .sessions
+            .iter_mut()
+            .flat_map(|s| s.windows.iter_mut())
+            .find(|w| Some(&w.id) == second.rex_window.as_ref())
+            .unwrap();
+        window.block_ids = vec!["block:somebody-else".into()];
+        window.slots.clear();
+    }
+    let (status, body) = http_request(addr, "POST", &target, None).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(mock.inner.lock().unwrap().focus_calls.len(), 2);
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/focus", second.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "the app can open a surviving tab");
+    server.abort();
+    let _ = server.await;
+}
+
+fn claim_existing_pane(state: &DaemonState, block: &str) -> AdoptSessionRequest {
+    AdoptSessionRequest {
+        native_session_id: None,
+        pid: std::process::id(),
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("successor".into()),
+        account_id: AccountId("claude:fixture".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/work/fixture".into(),
+        rex_session: Some("rex-sess-1".into()),
+        rex_block: Some(block.into()),
+    }
+}
+
+#[tokio::test]
+async fn terminal_dispatch_leaves_a_pane_claimed_while_rex_was_splitting() {
+    let mock = Arc::new(MockRexClient::new());
+    let (dir, state) = state_with_project("split-ownership", &mock);
+    std::fs::create_dir_all(dir.join("home/.config/vapor")).unwrap();
+    std::fs::write(
+        dir.join("home/.config/vapor/routing.toml"),
+        "max_panes_per_window = 1
+",
+    )
+    .unwrap();
+    let old = state.dispatch_task(dispatch_req("one")).await.unwrap().task;
+    attach(&state, &old, "previous").await;
+    end_session(&state, "previous");
+    let block = old.rex_block.unwrap();
+    let (started, begun) = tokio::sync::oneshot::channel();
+    let (released, finish) = std::sync::mpsc::channel();
+    {
+        let mut rex = mock.inner.lock().unwrap();
+        rex.exited.push(block.clone());
+        rex.split_receipt = Some((started, finish));
+    }
+    let pending = {
+        let state = state.clone();
+        tokio::spawn(async move { state.dispatch_task(dispatch_req("two")).await })
+    };
+    begun.await.unwrap();
+    let adoption = state
+        .adopt_session(claim_existing_pane(&state, &block))
+        .await;
+    released.send(()).unwrap();
+    adoption.unwrap();
+    assert!(pending.await.unwrap().is_ok());
+    assert!(mock.inner.lock().unwrap().closed.is_empty());
+}
+
+#[tokio::test]
+async fn a_finished_task_keeps_its_pane_if_the_split_fails_or_the_command_restarts() {
+    let mock = Arc::new(MockRexClient::new());
+    let (dir, state) = state_with_project("restart", &mock);
+    std::fs::create_dir_all(dir.join("home/.config/vapor")).unwrap();
+    std::fs::write(
+        dir.join("home/.config/vapor/routing.toml"),
+        "max_panes_per_window = 1\n",
+    )
+    .unwrap();
+    let first = state
+        .dispatch_task(dispatch_req("tidy one"))
+        .await
+        .unwrap()
+        .task;
+    attach(&state, &first, "ended").await;
+    end_session(&state, "ended");
+    let pane = first.rex_block.unwrap();
+    {
+        let mut st = mock.inner.lock().unwrap();
+        st.exited.push(pane.clone());
+        st.reject_split = true;
+    }
+    assert!(state.dispatch_task(dispatch_req("tidy two")).await.is_err());
+    {
+        let mut st = mock.inner.lock().unwrap();
+        assert!(st.closed.is_empty());
+        st.reject_split = false;
+        st.restart_anchor_on_split = true;
+    }
+    let fresh = state
+        .dispatch_task(dispatch_req("tidy three"))
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(fresh.rex_window, first.rex_window);
+    let st = mock.inner.lock().unwrap();
+    assert!(st.exited.is_empty());
+    assert_eq!(st.splits.last().unwrap().0, pane);
+    assert!(st.closed.is_empty());
 }
 
 #[tokio::test]

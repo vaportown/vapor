@@ -12,6 +12,7 @@ pub(crate) enum WidgetId {
     Overlay,
     Sessions,
     MenuItem(usize),
+    PoolRow(crate::ActivePane, usize),
     Tab(char),
     AppKey(KeyCode),
     MissionKey(KeyCode),
@@ -22,6 +23,8 @@ pub(crate) enum WidgetId {
     DetailPage(KeyCode),
     Page(String, String),
     NewPrompt,
+    Search,
+    RexPane,
     Back,
     KeepAwake,
     PageBody,
@@ -30,17 +33,25 @@ pub(crate) enum WidgetId {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameCtx {
     regions: Vec<(Rect, WidgetId)>,
+    pub provider_marks: Vec<crate::provider_marks::Mark>,
 }
 
 impl FrameCtx {
     pub fn clear(&mut self) {
         self.regions.clear();
+        self.provider_marks.clear();
     }
 
     pub fn record(&mut self, area: Rect, id: WidgetId) {
         if !area.is_empty() {
             self.regions.push((area, id));
         }
+    }
+
+    // A pane or selection change can arrive after painting and before a click.
+    pub fn invalidate_rex(&mut self) {
+        self.regions
+            .retain(|(_, target)| !matches!(target, WidgetId::RexPane));
     }
 
     fn target(&self, col: u16, row: u16) -> Option<&WidgetId> {
@@ -131,6 +142,26 @@ impl TuiState {
         }
         let target = target?;
         match (&target, event.kind) {
+            (WidgetId::PoolRow(pane, index), kind)
+                if self.workspace == vapor_app_core::WorkspaceTab::Pool =>
+            {
+                let key = match kind {
+                    MouseEventKind::ScrollDown => KeyCode::Down,
+                    MouseEventKind::ScrollUp => KeyCode::Up,
+                    _ if left => {
+                        self.active_pane = *pane;
+                        self.status_message = None;
+                        match pane {
+                            crate::ActivePane::Pool => self.selected_account = *index,
+                            crate::ActivePane::Sessions => self.selected_session = *index,
+                        }
+                        return None;
+                    }
+                    _ => return None,
+                };
+                self.active_pane = *pane;
+                self.handle_key(key)
+            }
             (WidgetId::DetailPage(key), _) if left => self.handle_key(*key),
             (WidgetId::DetailBody, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {
                 self.detail_reader
@@ -180,6 +211,8 @@ impl TuiState {
             }
             (WidgetId::KeepAwake, _) if left => self.handle_key(KeyCode::F(12)),
             (WidgetId::NewPrompt, _) if left => self.handle_key(KeyCode::Char('n')),
+            (WidgetId::Search, _) if left => self.handle_key(KeyCode::Char('/')),
+            (WidgetId::RexPane, _) if left => self.handle_key(KeyCode::Char('o')),
             (WidgetId::Back, _) if left => {
                 self.detail_reader.clear();
                 self.handle_key(KeyCode::Esc)
