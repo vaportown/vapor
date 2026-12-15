@@ -1,6 +1,27 @@
 {
   "version": 1,
   "cases": {
+    "rex.recovery-working": {
+      "path": "crates/vapord/src/tasks.rs",
+      "before": "let working = task.state == TaskState::Working && task.attention.is_none();",
+      "after": "let working = task.attention.is_none();",
+      "expect": ["rex.recovery"],
+      "expectBroken": ["rex.recovery"]
+    },
+    "rex.recovery-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "a client that was working",
+      "after": "every client",
+      "expect": ["rex.recovery"]
+    },
+    "rex.recovery-control": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "## Resume a conversation",
+      "after": "## Reopen a conversation",
+      "expect": []
+    },
     "health.launch-timing-attachment": {
       "path": "crates/vapor/src/health.rs",
       "before": "if dispatches.output > 0 || dispatches.attached > 0 {",

@@ -1,0 +1,434 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Restore a local session in place. The session record keeps its history
+//! and marks. The new wrapper gets a fresh inbox and approval instance.
+
+use super::DaemonState;
+use std::io;
+use vapor_core::{RoutePlacement, RoutePlan};
+use vapor_proto::{LOST_FACET, TaskRecord, TaskState};
+pub(super) use vapor_providers::rex_recovery::eligible;
+use vapor_providers::rex_recovery::{
+    Checkpoint, Claim, Pane, Recovery, Replacement, View, competing, reference,
+};
+
+fn conflict() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "The saved session changed, ended, or has another owner.",
+    )
+}
+
+impl DaemonState {
+    pub(crate) async fn claim_rex_restore(&self, req: Claim) -> io::Result<bool> {
+        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
+        let state = self.clone();
+        let (original, task, allowed) = crate::blocking::run(move || {
+            let files = Recovery::new(&state.effective_home_dir());
+            let item = files.get(&req.reference).ok_or_else(conflict)?;
+            if req.pid == 0
+                || item.host != *state.host_id()
+                || req.digest != item.digest()
+                || !vapor_proto::dispatch::usable_launch_id(&req.session.0)
+                || !vapor_proto::dispatch::usable_launch_id(&req.block)
+                || !item.processes_gone()
+            {
+                return Err(conflict());
+            }
+            let pane = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
+            let db = state.vapor_store()?;
+            let mut tasks = state.inner.tasks.write().map_err(|_| conflict())?;
+            let id = tasks.id_for_session(&item.session.0).ok_or_else(conflict)?;
+            let mut task = tasks.get(&id).ok_or_else(conflict)?;
+            if !eligible(&task, &item)
+                || tasks.archiving_sessions.contains(&id)
+                || tasks.controlling_panes.contains(&item.block)
+                || tasks.id_for_session(&req.session.0).is_some()
+                || tasks
+                    .records()
+                    .any(|other| competing(other, &item, &req.block, &id))
+            {
+                return Err(conflict());
+            }
+            tasks.allow_pane_registration(Some(&req.block), Some(&id))?;
+            let settings = files.consume(&item).map_err(|_| conflict())?;
+            let allowed = settings.continue_work && item.working && interrupted(&task);
+            task.rex_session = pane.session;
+            task.rex_window = pane.window;
+            task.rex_block = Some(req.block);
+            task.session_id = Some(req.session);
+            task.pid = Some(req.pid);
+            task.attention = None;
+            task.state = TaskState::Launching;
+            task.headline = "Reopening in Rex".into();
+            task.facets.remove(LOST_FACET);
+            task.updated_at_secs = Self::now_secs();
+            tasks.upsert(task.clone());
+            tasks.flush(&db, Self::now_secs())?;
+            Ok((item, task, allowed))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.publish_if_present(task);
+        // A quick restart can beat both the PID sweep and lease expiry.
+        // Requests from the dead wrapper cannot carry into the new one.
+        {
+            let _order = self.approval_order();
+            let closed = self.inner.runtime.approvals.settle_open(
+                &original.session.0,
+                Self::now_secs(),
+                vapor_events::Trust::Internal,
+            );
+            self.publish_withdrawals(
+                closed,
+                vapor_events::Origin::INTERNAL,
+                self.event_log()
+                    .session_record(&original.session.0)
+                    .as_deref(),
+            );
+        }
+        let leases = self
+            .inner
+            .ledger
+            .read()
+            .await
+            .snapshot(Self::now_secs())
+            .leases;
+        for lease in leases
+            .into_iter()
+            .filter(|l| l.session_id == original.session)
+        {
+            self.release_lease(lease.token).await?;
+        }
+        Ok(allowed)
+    }
+
+    fn confirm_rex_pane(&self, item: &Checkpoint, req: &Claim) -> Option<Pane> {
+        let view = self.inner.rex_client.recovery_view(&req.block)?;
+        let pane = view.pane?;
+        if pane.foreground != Some(req.pid)
+            || item
+                .server
+                .as_ref()
+                .is_some_and(|s| s.host_id != view.server.host_id)
+        {
+            return None;
+        }
+        let allowed = match &item.replacement {
+            None => req.block == item.block,
+            Some(next) => {
+                req.block != item.block
+                    && pane.root == Some(req.pid)
+                    && next.server == view.server
+                    && next.title == pane.label
+                    && next.session.as_ref().is_none_or(|s| s == &pane.session)
+            }
+        };
+        allowed.then_some(pane)
+    }
+}
+
+type Saved = std::collections::HashMap<String, Checkpoint>;
+type Closed = std::collections::HashSet<String>;
+
+fn interrupted(task: &TaskRecord) -> bool {
+    task.attention.is_none()
+        && match task.state {
+            TaskState::Working => true,
+            TaskState::Failed => task
+                .facets
+                .get(LOST_FACET)
+                .is_some_and(|f| f["working"] == true),
+            _ => false,
+        }
+}
+
+fn pending(task: &TaskRecord) -> bool {
+    task.state == TaskState::Failed
+        && task
+            .facets
+            .get(LOST_FACET)
+            .is_some_and(|f| f["rex_recovery"] == true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Wait,
+    Closed,
+    Open(RoutePlacement),
+}
+
+/// Closing a pane is deliberate when the same server can attest to its
+/// disappearance. A new server gets the first chance to restore its layout.
+fn action(old: Option<&vapor_providers::rex_recovery::Server>, view: &View, now: u64) -> Action {
+    let Some(old) = old else {
+        return Action::Wait;
+    };
+    if view.server.host_id != old.host_id {
+        return Action::Wait;
+    }
+    match (&view.pane, old == &view.server) {
+        (None, true) => Action::Closed,
+        // Measure from Rex's start, not the loss. Rex may have been offline
+        // for hours before it begins to restore the saved layout.
+        (None, false) if view.age(now) >= 5 => Action::Open(RoutePlacement::NewSession),
+        (Some(p), same) if same || (view.age(now) >= 60 && p.idle_shell) => {
+            Action::Open(RoutePlacement::NewWindow {
+                session_id: p.session.clone(),
+            })
+        }
+        _ => Action::Wait,
+    }
+}
+
+fn replacement(
+    task: &TaskRecord,
+    item: &Checkpoint,
+    view: View,
+    placement: RoutePlacement,
+) -> (Replacement, RoutePlan) {
+    let name = task.title.trim();
+    let name = if vapor_proto::session_views::display_label(name) {
+        name.chars().take(36).collect::<String>()
+    } else {
+        task.provider.as_str().to_owned()
+    };
+    let title = format!("Recovered · {name}");
+    let previous = view
+        .pane
+        .as_ref()
+        .filter(|p| p.label == "shell" || p.label == task.title || p.label == "Vapor")
+        .map(|p| p.label.clone());
+    let reservation = Replacement {
+        server: view.server,
+        block: item.block.clone(),
+        session: view.pane.map(|p| p.session),
+        previous,
+        title: title.clone(),
+    };
+    let plan = RoutePlan {
+        project: task.project.clone(),
+        cwd: item.cwd.clone(),
+        session_label: title.clone(),
+        window_label: title.clone(),
+        pane_label: title,
+        placement,
+    };
+    (reservation, plan)
+}
+
+impl DaemonState {
+    pub(super) async fn inspect_lost_sessions(
+        &self,
+        dead: Vec<TaskRecord>,
+        check: bool,
+    ) -> io::Result<(Vec<TaskRecord>, Closed, Saved)> {
+        let state = self.clone();
+        crate::blocking::run(move || {
+            let files = Recovery::new(&state.effective_home_dir());
+            let rex = &state.inner.rex_client;
+            let mut closed = Closed::new();
+            let mut saved = Saved::new();
+            for task in &dead {
+                let Some(block) = task.rex_block.as_deref().filter(|b| !b.trim().is_empty()) else {
+                    continue;
+                };
+                let item = task
+                    .session_id
+                    .as_ref()
+                    .and_then(|s| files.get(&reference(s)))
+                    .filter(|i| eligible(task, i));
+                if let Some(item) = item {
+                    if check
+                        && rex
+                            .recovery_view(block)
+                            .is_some_and(|v| action(item.server.as_ref(), &v, 0) == Action::Closed)
+                    {
+                        closed.insert(block.to_owned());
+                    }
+                    saved.insert(task.id.clone(), item);
+                } else if check && matches!(rex.block_exists(block), Ok(Some(false))) {
+                    closed.insert(block.to_owned());
+                }
+            }
+            (dead, closed, saved)
+        })
+        .await
+        .map_err(io::Error::other)
+    }
+
+    pub(super) async fn discard_closed_recoveries(&self, saved: Saved, closed: Closed) {
+        if closed.is_empty() || saved.is_empty() {
+            return;
+        }
+        let state = self.clone();
+        let _ = crate::blocking::run(move || {
+            let files = Recovery::new(&state.effective_home_dir());
+            for (id, item) in saved {
+                if closed.contains(&item.block)
+                    && state
+                        .inner
+                        .tasks
+                        .read()
+                        .ok()
+                        .and_then(|t| t.get(&id))
+                        .is_some_and(|t| item.matches(&t) && t.state == TaskState::Exited)
+                {
+                    let _ = files.consume(&item);
+                }
+            }
+        })
+        .await;
+    }
+
+    pub(super) fn recover_lost_tabs(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let sessions: Vec<_> = self
+            .inner
+            .tasks
+            .read()
+            .ok()?
+            .records()
+            .filter(|t| t.host_id.as_ref() == Some(self.host_id()) && pending(t))
+            .filter_map(|t| Some((t.id.clone(), t.session_id.clone()?)))
+            .collect();
+        if sessions.is_empty() {
+            return None;
+        }
+        let state = self.clone();
+        Some(crate::spawn_background(async move {
+            for (id, session) in sessions {
+                let state = state.clone();
+                let _ = crate::blocking::run(move || {
+                    let files = Recovery::new(&state.effective_home_dir());
+                    let key = reference(&session);
+                    let Some(item) = files.get(&key) else { return };
+                    if item.host != *state.host_id()
+                        || item.server.is_none()
+                        || item.replacement.is_some()
+                        || !item.processes_gone()
+                    {
+                        return;
+                    }
+                    let Some(view) = state.inner.rex_client.recovery_view(&item.block) else {
+                        return;
+                    };
+                    let action = action(item.server.as_ref(), &view, Self::now_secs());
+                    if action == Action::Wait {
+                        return;
+                    }
+                    // Native restore, manual resume and fallback take turns. Re-read
+                    // both the record and the single-use file after contacting Rex.
+                    let _resume = state.inner.runtime.conversation_resume_lock.blocking_lock();
+                    let task = {
+                        let Ok(tasks) = state.inner.tasks.read() else {
+                            return;
+                        };
+                        let Some(task) = tasks.get(&id) else { return };
+                        if !pending(&task)
+                            || !eligible(&task, &item)
+                            || tasks.archiving_sessions.contains(&id)
+                            || tasks.controlling_panes.contains(&item.block)
+                            || tasks
+                                .records()
+                                .any(|t| competing(t, &item, &item.block, &id))
+                        {
+                            return;
+                        }
+                        task
+                    };
+                    if let Action::Open(placement) = action {
+                        let (next, plan) = replacement(&task, &item, view, placement);
+                        let rex = &state.inner.rex_client;
+                        if rex.check_launch_available().is_err()
+                            || files.reserve_tab(&item, next.clone()).is_err()
+                        {
+                            return;
+                        }
+                        if rex.open_recovery_tab(&plan, &key, &next).is_err() {
+                            eprintln!("vapord: Rex did not confirm the recovery tab.");
+                        }
+                    } else if files.consume(&item).is_ok() {
+                        let Ok(db) = state.vapor_store() else { return };
+                        let Ok(mut tasks) = state.inner.tasks.write() else {
+                            return;
+                        };
+                        if tasks.get(&id).as_ref() != Some(&task) {
+                            return;
+                        }
+                        if let Some(closed) =
+                            tasks.close(&id, super::CLOSED_IN_REX, Self::now_secs())
+                        {
+                            let _ = tasks.flush(&db, Self::now_secs());
+                            drop(tasks);
+                            state.publish_if_present(closed);
+                        }
+                    }
+                })
+                .await;
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use vapor_providers::rex_recovery::Server;
+
+    fn server(host: &str, instance: &str) -> Server {
+        Server {
+            host_id: host.into(),
+            instance_id: instance.into(),
+        }
+    }
+
+    fn view(current: &Server, idle_shell: Option<bool>) -> View {
+        serde_json::from_value(json!({
+            "server":current, "started":"1970-01-01T00:01:40.001Z",
+            "missing":idle_shell.is_none(),
+            "pane":idle_shell.map(|idle| json!({
+                "label":"shell", "session":"project", "idle_shell":idle
+            })),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn deliberate_close_and_crash_have_different_recovery_paths() {
+        let server = server("local", "first");
+        let pending = |pane| action(Some(&server), &view(&server, pane), 100);
+        assert_eq!(pending(None), Action::Closed);
+        for idle in [false, true] {
+            assert_eq!(
+                pending(Some(idle)),
+                Action::Open(RoutePlacement::NewWindow {
+                    session_id: "project".into()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_server_gets_time_to_restore_even_after_a_long_outage() {
+        let old = server("local", "first");
+        let new = server("local", "second");
+        let decide = |pane, now| action(Some(&old), &view(&new, pane), now);
+        assert_eq!(decide(None, 104), Action::Wait);
+        assert_eq!(decide(None, 105), Action::Open(RoutePlacement::NewSession));
+        assert_eq!(decide(Some(true), 159), Action::Wait);
+        assert_eq!(
+            decide(Some(true), 160),
+            Action::Open(RoutePlacement::NewWindow {
+                session_id: "project".into()
+            })
+        );
+        assert_eq!(decide(Some(false), 300), Action::Wait);
+        assert_eq!(action(None, &view(&new, None), 300), Action::Wait);
+        assert_eq!(
+            action(Some(&old), &view(&server("other", "second"), None), 300),
+            Action::Wait
+        );
+    }
+}

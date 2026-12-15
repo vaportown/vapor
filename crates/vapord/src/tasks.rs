@@ -195,6 +195,10 @@ impl TaskStore {
         out
     }
 
+    pub(crate) fn records(&self) -> impl Iterator<Item = &TaskRecord> {
+        self.tasks.values()
+    }
+
     /// The id of the session record a wrapper session belongs to.
     pub fn id_for_session(&self, session_id: &str) -> Option<String> {
         self.tasks
@@ -504,6 +508,15 @@ impl TaskStore {
     /// session is forgotten unless it ran in Rex and can be resumed. Returns the affected
     /// task.
     pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
+        self.lost_with_recovery(session_id, now_secs, None)
+    }
+
+    pub(crate) fn lost_with_recovery(
+        &mut self,
+        session_id: &SessionId,
+        now_secs: u64,
+        saved: Option<&str>,
+    ) -> Option<TaskRecord> {
         let id = self
             .tasks
             .values()
@@ -513,10 +526,18 @@ impl TaskStore {
             })
             .map(|t| t.id.clone())?;
         let task = self.tasks.get_mut(&id)?;
+        let working = task.state == TaskState::Working && task.attention.is_none();
+        if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
+            note_conversation(task, task.provider, &account, Some(id));
+        }
         task.state = TaskState::Failed;
         task.attention = None;
-        task.facets
-            .insert(LOST_FACET.to_owned(), serde_json::json!({"at": now_secs}));
+        task.facets.insert(
+            LOST_FACET.to_owned(),
+            serde_json::json!({
+                "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
+            }),
+        );
         task.headline = lost_headline(task);
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
@@ -533,9 +554,10 @@ impl TaskStore {
             .rex_block
             .as_deref()
             .is_some_and(|b| !b.trim().is_empty());
-        if task.origin == TaskOrigin::Terminal
-            && !(hosted && task.resumable_conversation().is_some())
-        {
+        // Rex recovery also records Codex and Antigravity conversations.
+        // Only Claude accepts the separate manual resume command.
+        let known = saved.is_some() || task.resumable_conversation().is_some();
+        if task.origin == TaskOrigin::Terminal && !(hosted && known) {
             self.tasks.remove(&id);
         }
         Some(task)
@@ -1215,6 +1237,56 @@ mod tests {
                 .is_none(),
             "a finished task is not reported lost twice"
         );
+    }
+
+    #[test]
+    fn lost_session_records_whether_it_was_waiting_before_the_sweep() {
+        let mut store = TaskStore::new();
+        let request = adopt_request("lost-working", "current");
+        let mut task = store.adopt(&request, Some(this_host()), None, 10);
+        for before in [
+            TaskState::Working,
+            TaskState::Waiting,
+            TaskState::Idle,
+            TaskState::Launching,
+        ] {
+            task.state = before;
+            store.upsert(task.clone());
+            let lost = store.session_lost(&request.session_id, 20).unwrap();
+            assert_eq!(
+                lost.facets[LOST_FACET]["working"],
+                before == TaskState::Working
+            );
+        }
+    }
+
+    #[test]
+    fn a_lost_rex_conversation_survives_without_offering_claude_resume() {
+        for provider in [ProviderKind::Codex, ProviderKind::Antigravity] {
+            let mut store = TaskStore::new();
+            let mut request = adopt_request("lost", "current");
+            request.provider = provider;
+            request.native_session_id = Some("11111111-2222-4333-8444-555555555555".into());
+            let task = store.adopt(&request, Some(this_host()), None, 10);
+            store
+                .lost_with_recovery(
+                    &request.session_id,
+                    20,
+                    request.native_session_id.as_deref(),
+                )
+                .unwrap();
+            let lost = store
+                .get(&task.id)
+                .expect("keep the interrupted Rex session");
+            assert_eq!(lost.state, TaskState::Failed);
+            assert_eq!(lost.resumable_conversation(), None);
+            assert_eq!(lost.facets[LOST_FACET]["rex_recovery"], true);
+
+            // Without opt-in the same terminal exit follows its usual lifecycle.
+            store.upsert(task.clone());
+            store.session_lost(&request.session_id, 20).unwrap();
+            assert!(store.get(&task.id).is_none());
+        }
     }
 
     #[test]

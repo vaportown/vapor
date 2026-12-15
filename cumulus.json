@@ -13,6 +13,29 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "rex.recovery": {
+      "maxAgeDays": 120,
+      "statement": "With local opt-in, Rex can reopen a saved conversation. Vapor uses a background tab after a wrapper crash and prompts only interrupted work when the person enables continuation.",
+      "sources": [
+        {"path": "crates/vapor/src/command.rs", "contains": "fn parse_rex_args<I>"},
+        {"path": "crates/vapor/src/rex/recovery.rs"},
+        {"path": "crates/vapor/src/rex/recovery/options.rs"},
+        {"path": "crates/vapor/src/rex/recovery/recorder.rs"},
+        {"path": "crates/vapor-providers/src/rex_recovery.rs"},
+        {"path": "crates/vapor-providers/src/rex_recovery.lua"},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "contains": "pub const CONTINUE_PROMPT:"},
+        {"path": "crates/vapor/src/swap.rs", "contains": "let working = tracker.is_working()"},
+        {"path": "crates/vapord/src/state/rex_recovery.rs"},
+        {"path": "crates/vapord/src/rex_client.rs", "contains": "Launch::Recovery(source) => {"},
+        {"path": "crates/vapord/src/tasks.rs", "line": "let working = task.state == TaskState::Working && task.attention.is_none();"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "the printed rule to Rex's", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Idle sessions reopen without a prompt", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "If the wrapper dies while Rex stays open", "context": "line"}
+      ],
+      "review": "Start working and idle clients on an isolated Rex server. Restart the server and lose the layout. Kill one wrapper and inspect its original draft and the replacement tab. Compare with a deliberate close and the off setting."
+    },
     "health.launch-timing": {
       "maxAgeDays": 120,
       "statement": "The CLI separates timed and untimed attachments, measured launch stages, and client turn timing. First token intervals start at host receipt or a measured CLI submission.",

@@ -1,0 +1,284 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Report a fixed command to Rex. A fresh wrapper verifies its private
+//! checkpoint before asking the original client to open the conversation.
+
+mod options;
+mod recorder;
+
+pub(crate) use recorder::Recorder;
+
+use crate::VaporClient;
+use crate::approvals::ApprovalMode;
+use crate::swap::RunnerConfig;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vapor_os::private_file;
+use vapor_proto::{AccountRecord, ProviderKind};
+use vapor_providers::rex_recovery::{
+    Checkpoint, Claim, Recovery, Replacement, Server, View, reference,
+};
+use vapor_providers::trail::{profile_key, uuid};
+
+const RULE: &str =
+    r#"rex.set("resume.trust.vapor", { command = { "vapor", "rex", "restore", rex.match.uuid } })"#;
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+pub(crate) fn status() -> &'static str {
+    match home().and_then(|p| Recovery::new(&p).settings()) {
+        Some(s) if s.continue_work => "on, continue interrupted turns",
+        Some(_) => "on, reopen only",
+        None => "off",
+    }
+}
+
+pub(crate) fn configure(mode: Option<bool>) -> Result<(), String> {
+    crate::client::require_person_context("Rex recovery")?;
+    let store = Recovery::new(&home().ok_or("Cannot find the local home folder.")?);
+    store
+        .configure(mode)
+        .map_err(|e| format!("Could not save Rex recovery settings: {e}"))?;
+    println!("Session recovery: {}", status());
+    if mode.is_some() {
+        println!("Add this rule to Rex's init.lua and run rex config reload.\n{RULE}");
+        println!("Start new Vapor sessions in Rex to use recovery.");
+    }
+    Ok(())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// A different installation must not treat a missing pane as a restart.
+fn server(block: &str, moved: Option<&Replacement>) -> Option<Server> {
+    let view = View::inspect(&super::find_rex_binary()?, block, moved)?;
+    (view.pane?.foreground == Some(std::process::id())).then_some(view.server)
+}
+
+fn profile(account: &AccountRecord) -> Option<PathBuf> {
+    if account.provider == ProviderKind::Antigravity {
+        let dir = home()?.join(".gemini/antigravity-cli");
+        if let Some(config) = account.config_dir.as_ref()
+            && Path::new(config).canonicalize().ok()? != dir.canonicalize().ok()?
+        {
+            return None;
+        }
+        Some(dir)
+    } else {
+        crate::swap::provider_config_dir(account, account.provider)
+    }
+}
+
+fn file_matches(item: &Checkpoint, root: &Path) -> bool {
+    let rel = &item.relative_file;
+    let id = &item.conversation;
+    if !uuid(id)
+        || !private_file::open_regular_below(root, rel)
+            .and_then(|f| f.metadata())
+            .is_ok_and(|m| m.len() > 0)
+    {
+        return false;
+    }
+    match item.provider {
+        ProviderKind::Claude => {
+            rel == &Path::new("projects")
+                .join(vapor_providers::claude::slug_for_cwd(&item.cwd))
+                .join(format!("{id}.jsonl"))
+        }
+        ProviderKind::Codex => {
+            rel.starts_with("sessions")
+                && rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with("rollout-") && n.ends_with(&format!("-{id}.jsonl"))
+                })
+                && crate::trail::codex_subscription_rollout(&root.join(rel), id, &item.cwd)
+        }
+        ProviderKind::Antigravity => rel == &Path::new("conversations").join(format!("{id}.db")),
+    }
+}
+
+/// Check again after leasing. A concurrent import can change the profile
+/// between inspecting the pool and launching the client.
+pub(crate) fn verify_account(item: &Checkpoint, account: &AccountRecord) -> Result<(), String> {
+    if account.id != item.account
+        || account.provider != item.provider
+        || !profile(account).is_some_and(|p| {
+            profile_key(&p).as_ref() == Some(&item.profile_key) && file_matches(item, &p)
+        })
+    {
+        return Err("Vapor could not confirm the original harness and saved conversation.".into());
+    }
+    Ok(())
+}
+
+fn same_place(item: &Checkpoint, home: &Path, cwd: &Path, block: &str) -> bool {
+    ((item.block == block) == item.replacement.is_none())
+        && vapor_providers::host_identity::load_host_id(home).as_ref() == Some(&item.host)
+        && cwd == Path::new(&item.cwd)
+        && profile_key(cwd).as_ref() == Some(&item.cwd_key)
+}
+
+pub(crate) async fn prepare(id: &str) -> Result<Box<Checkpoint>, String> {
+    crate::client::require_person_context("Rex recovery")?;
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        return Err("Rex can restore a session only in its own terminal.".into());
+    }
+    let block = super::RexEnv::detect()
+        .block
+        .ok_or("Rex could not identify this pane.")?;
+    let home = home().ok_or("Cannot find the local home folder.")?;
+    let store = Recovery::new(&home);
+    let item = store
+        .get(id)
+        .ok_or("This recovery is off, expired, or already used.")?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    if !same_place(&item, &home, &cwd, &block) {
+        return Err("This pane, host, or folder differs from the saved session.".into());
+    }
+    let here = server(&block, None).ok_or("Rex could not confirm this terminal.")?;
+    if item
+        .server
+        .as_ref()
+        .is_some_and(|s| s.host_id != here.host_id)
+        || item.replacement.as_ref().is_some_and(|r| r.server != here)
+    {
+        return Err("This Rex server differs from the saved session.".into());
+    }
+
+    // At login Rex can start before the host service. No standalone pool
+    // fallback may take a second lease while that service starts.
+    let client = VaporClient::local_from_env()?;
+    let ready = async {
+        loop {
+            if item.processes_gone()
+                && let Ok(snapshot) = client.snapshot().await
+            {
+                return snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let pool = tokio::time::timeout(Duration::from_secs(45), ready)
+        .await
+        .map_err(|_| "The previous processes or the local Vapor service could not be verified.")?;
+    let account = pool
+        .accounts
+        .iter()
+        .find(|a| a.id == item.account)
+        .ok_or("The original harness is unavailable.")?;
+    verify_account(&item, account)?;
+    Ok(Box::new(item))
+}
+
+pub(crate) async fn claim(
+    client: &VaporClient,
+    config: &mut RunnerConfig,
+    item: &Checkpoint,
+) -> Result<(), String> {
+    let block = super::RexEnv::detect()
+        .block
+        .ok_or("Rex could not identify this pane.")?;
+    let claim = Claim {
+        reference: reference(&item.session),
+        session: config.session_id.clone(),
+        pid: std::process::id(),
+        block,
+        digest: item.digest(),
+    };
+    let may_continue = match client.claim_rex_restore(&claim, &item.host).await? {
+        Some(allowed) => allowed,
+        // A CLI update can precede the daemon's idle restart. Earlier
+        // daemons can adopt an ordinary session in its original pane.
+        None if item.block == claim.block && item.replacement.is_none() => {
+            restore_with_earlier_host(client, &claim, item).await?
+        }
+        None => return Err("Update the local Vapor service to restore a missing pane.".into()),
+    };
+    if !may_continue {
+        config.initial_prompt = None;
+    }
+    Ok(())
+}
+
+async fn restore_with_earlier_host(
+    client: &VaporClient,
+    claim: &Claim,
+    item: &Checkpoint,
+) -> Result<bool, String> {
+    use vapor_proto::{AttachTaskRequest, TaskState};
+    use vapor_providers::rex_recovery::{competing, eligible};
+
+    // Earlier services can discard a lost terminal record at the next sweep.
+    // If retained, attach before starting the client so its ordinary adoption
+    // keeps the original title, timeline, and marks.
+    let tasks = client.list_tasks().await?;
+    let prior = tasks
+        .iter()
+        .find(|t| t.session_id.as_ref() == Some(&item.session));
+    let owner = prior.map_or("", |t| t.id.as_str());
+    if prior.is_some_and(|t| !eligible(t, item) || t.resumes_native_conversation())
+        || tasks
+            .iter()
+            .any(|other| competing(other, item, &claim.block, owner))
+        || !item.processes_gone()
+    {
+        return Err("Vapor could not confirm the interrupted session.".into());
+    }
+    let store = Recovery::new(&home().ok_or("Cannot find the local home folder.")?);
+    let settings = store
+        .consume(item)
+        .map_err(|_| "This recovery changed or already ran.")?;
+    if prior.is_some() {
+        client
+            .attach_task(
+                owner,
+                &AttachTaskRequest {
+                    session_id: claim.session.clone(),
+                    pid: claim.pid,
+                    host_id: Some(item.host.clone()),
+                    account_id: item.account.clone(),
+                    rex_block: Some(claim.block.clone()),
+                    native_session_id: Some(item.conversation.clone()),
+                },
+            )
+            .await?;
+    }
+    Ok(settings.continue_work
+        && prior.is_none_or(|t| {
+            matches!(t.state, TaskState::Working | TaskState::Failed) && t.attention.is_none()
+        }))
+}
+
+pub(crate) fn apply(config: &mut RunnerConfig, item: &Checkpoint) -> Result<(), String> {
+    let opts = &item.options;
+    config.extra_args = options::arguments(item.provider, opts)
+        .ok_or("Vapor cannot verify the saved client options.")?;
+    config.pin_initial_provider = true;
+    config.native_auto_review &= opts.native_review;
+    config.auto_approve_folder &= opts.launch_questions;
+    config.auto_continue &= opts.retries;
+    config.auto_followup &= opts.followup;
+    config.primer &= opts.primer;
+    config.approvals.mode = match (
+        config.approvals.mode,
+        ApprovalMode::parse(&opts.permissions),
+    ) {
+        (ApprovalMode::Off, _) | (_, None | Some(ApprovalMode::Off)) => ApprovalMode::Off,
+        (ApprovalMode::Review, _) | (_, Some(ApprovalMode::Review)) => ApprovalMode::Review,
+        _ => ApprovalMode::Auto,
+    };
+    if item.working && config.auto_continue {
+        config.initial_prompt = Some(vapor_providers::interrupted::CONTINUE_PROMPT.into());
+    }
+    Ok(())
+}

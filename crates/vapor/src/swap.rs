@@ -1045,6 +1045,9 @@ impl LivePty {
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         cmd.env(SESSION_ID_ENV, &session_id.0);
+        // Only Vapor speaks for this pane. The clients and the programs they
+        // launch run inside its PTY and must not be able to replace its record.
+        cmd.env_remove("OSC7577_TOKEN");
 
         let child = pair
             .slave
@@ -2620,6 +2623,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     session_token: Option<SessionTokenSource>,
     approval_control: SessionApproval,
     checkpoint_reminder: Option<crate::checkpoint_reminder::Reminder>,
+    rex_recovery: bool,
+    restore: Option<Box<vapor_providers::rex_recovery::Checkpoint>>,
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
@@ -2662,6 +2667,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             session_token: None,
             approval_control: SessionApproval::new(true),
             checkpoint_reminder: None,
+            rex_recovery: false,
+            restore: None,
             size_source: None,
             size: Cell::new(size),
             limited: RefCell::new(BTreeMap::new()),
@@ -2991,6 +2998,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         outcome
     }
 
+    pub(crate) fn with_rex_recovery(
+        mut self,
+        enabled: bool,
+        restore: Option<Box<vapor_providers::rex_recovery::Checkpoint>>,
+    ) -> Self {
+        self.rex_recovery = enabled;
+        self.restore = restore;
+        self
+    }
+
     /// Runs the PTY session forwarding all host terminal output (including OSC 7501
     /// and swap banners) into `host_out`.
     pub fn run_with_writer<W: Write>(
@@ -3015,7 +3032,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         mut host_out: W,
         host_in: Option<HostInputQueue>,
     ) -> Result<SessionOutcome, String> {
-        let initial_req = AcquireLeaseRequest {
+        let mut initial_req = AcquireLeaseRequest {
             session_id: self.config.session_id.clone(),
             host_id: self.config.host_id.clone(),
             provider: self.config.provider,
@@ -3032,6 +3049,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             ttl_secs: self.config.lease_ttl_secs,
         };
 
+        if let Some(item) = &self.restore {
+            initial_req.allow_cross_provider = false;
+            initial_req.exclude_accounts = self
+                .transport
+                .list_accounts()?
+                .into_iter()
+                .map(|a| a.id)
+                .filter(|id| id != &item.account)
+                .collect();
+        }
         let initial_lease = self.acquire(initial_req, true)?.ok_or_else(|| {
             let mut accounts = self.transport.list_accounts().unwrap_or_default();
             let signed_out = self.signed_out_claude.borrow();
@@ -3054,6 +3081,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
 
         self.keep_conversation_files();
+
+        let mut recovery = self
+            .rex_recovery
+            .then(|| crate::rex::recovery::Recorder::start(&self.config, self.restore.as_deref()))
+            .flatten();
+        if let Some(recorder) = &mut recovery {
+            recorder.follow(
+                &self.config,
+                &active.account,
+                self.mission_route.borrow().as_ref(),
+                active.child.process_id(),
+                active.native_id.as_deref(),
+                &mut host_out,
+            );
+        }
 
         // Keystrokes go straight from the host to the active child on their own thread.
         let progress = host_in
@@ -3645,6 +3687,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    if let Some(recorder) = &mut recovery {
+                        recorder.follow(
+                            &self.config,
+                            &active.account,
+                            self.mission_route.borrow().as_ref(),
+                            active.child.process_id(),
+                            active.native_id.as_deref(),
+                            &mut host_out,
+                        );
+                    }
                     if let Some(fid) = transcript_failure_id {
                         consumed_transcript_failures.insert(fid);
                     }
@@ -3844,6 +3896,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 false
             };
             if copied || discovered {
+                if copied && let Some(recorder) = &mut recovery {
+                    recorder.follow(
+                        &self.config,
+                        &active.account,
+                        self.mission_route.borrow().as_ref(),
+                        active.child.process_id(),
+                        active.native_id.as_deref(),
+                        &mut host_out,
+                    );
+                }
                 failures.set_native_id(active.native_id.as_deref());
                 if let Some(cb) = &self.on_spawn {
                     cb(
@@ -4317,6 +4379,31 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && !active.codex_dialog()
                     && is_limit_state(view.classification).is_none()
                     && !offers_paid_usage(&active.screen);
+                if let Some(recorder) = &mut recovery {
+                    let working = tracker.is_working()
+                        && !followup_blocked
+                        && idle_non_modal
+                        && !followup.typing()
+                        && !view.at_empty_prompt
+                        && (at_work(view.classification)
+                            || active.native_activity() == SessionActivity::Working);
+                    if let Some(id) = recorder.observe(
+                        &self.config.session_id,
+                        working,
+                        policy.enabled,
+                        &mut host_out,
+                    ) && active.native_id.as_ref() != Some(&id)
+                        && let Some(cb) = &self.on_spawn
+                    {
+                        cb(
+                            std::process::id(),
+                            &self.config.session_id,
+                            &active.account.id,
+                            active.provider,
+                            Some(&id),
+                        );
+                    }
+                }
                 let screen_settled = active.screen.drawn_since_resize()
                     && active.screen.frame_complete()
                     && active.output_current();
@@ -4581,6 +4668,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The client has exited, and Vapor has seen it exit: no key is written from here
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
+        if let Some(recorder) = recovery {
+            recorder.finish(&mut host_out);
+        }
         let last = ScreenView::read(&active);
         let last_screen = LastScreen::of(
             output_ended && active.screen.frame_complete() && active.screen.drawn_since_resize(),
@@ -5394,6 +5484,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         initial: bool,
     ) -> Result<LivePty, String> {
         let account = self.find_account(&lease.account_id)?;
+        if initial && let Some(item) = &self.restore {
+            crate::rex::recovery::verify_account(item, &account)?;
+        }
         if account.provider != lease.provider
             || (initial
                 && self.config.pin_initial_provider
@@ -5746,6 +5839,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let owned_auto_review = self.config.defaults_to_auto_review()
             && crate::approvals::default_native_permissions(account.provider, &mut extra);
+        let restoring = self.restore.as_deref().filter(|_| include_initial_prompt);
+        if let Some(item) = restoring {
+            let command = match account.provider {
+                ProviderKind::Claude => "--resume",
+                ProviderKind::Codex => "resume",
+                ProviderKind::Antigravity => "--conversation",
+            };
+            extra.extend([command.into(), item.conversation.clone()]);
+        }
         if include_initial_prompt
             && let Some(prompt) = self
                 .config
@@ -5802,7 +5904,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
         }
-        if (account.provider == ProviderKind::Claude || self.config.resume.is_some())
+        if restoring.is_none()
+            && (account.provider == ProviderKind::Claude || self.config.resume.is_some())
             && let Some((_, named)) = claude::resumed_conversation(&extra)
         {
             // A conversation resumed by id resumes on whichever harness is leased, and
@@ -7487,7 +7590,10 @@ fn agreed_login(file: Option<String>, client: &StatusLogin) -> Option<String> {
 }
 
 /// The directory a client keeps its conversations under for `account`.
-fn provider_config_dir(account: &AccountRecord, provider: ProviderKind) -> Option<PathBuf> {
+pub(crate) fn provider_config_dir(
+    account: &AccountRecord,
+    provider: ProviderKind,
+) -> Option<PathBuf> {
     if vapor_providers::onboarding::is_retired_managed_codex(account) {
         return None;
     }

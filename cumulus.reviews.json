@@ -455,6 +455,12 @@
     "evidence": "Cumulus 0.16.0 against 90295b9. The comparison found a removed heading after its search term disappeared. The full search found an unchanged heading and a line covered by a different claim. The Field replay caught a split passage. A move out of Markdown failed with identical text and appeared in unregistered after a rewrite. The rollback edit reopened only update.rollback. Both missing and expired price reviews blocked the check.",
     "fingerprint": "5e982c227b6bc2d1e7c4a74bbd97ad2492f5c5c98bc9b608efb226d87d15f9e0"
   },
+  "rex.recovery": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "At 5b2e6388 with the recovery changes (state/rex_recovery.rs blob 3116113e), scripts/test-rex-recovery.py exercised Rex with three synthetic clients. Graceful and forced restarts preserved each conversation. Only active turns got the continuation. The late service left a pending approval alone. A wrapper crash kept the old draft and focus. A missing layout reopened each session once. Normal exit, deliberate close, and off stayed closed.",
+    "fingerprint": "b05bdfc65b9d0f082028de75b0fc09991bc73b0212cde1205bc111a5da354fbe"
+  },
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-14",
