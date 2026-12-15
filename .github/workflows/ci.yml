@@ -90,9 +90,14 @@ jobs:
           # topic head alone also sees independent changes already on the base.
           # Disable rename detection so moving a file out of a governed path
           # still selects the checks for its old name.
+          read -r MERGE_BASE MERGE_HEAD EXTRA <<< "$(git show -s --format=%P HEAD 2>/dev/null || true)"
           if ! checkout=$(git rev-parse HEAD) || [ "$checkout" != "$GITHUB_SHA" ] ||
-             ! parents=$(git show -s --format=%P HEAD) || [ "$parents" != "$PR_BASE $PR_HEAD" ] ||
-             ! DIFF=$(git -c core.quotePath=false diff --no-renames --name-only "$PR_BASE" HEAD) ||
+             [[ ! "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] ||
+             [ "$MERGE_HEAD" != "$PR_HEAD" ] || [ -n "$EXTRA" ] ||
+             ! git cat-file -e "$PR_BASE^{commit}" 2>/dev/null ||
+             ! git cat-file -e "$MERGE_BASE^{commit}" 2>/dev/null ||
+             ! git merge-base --is-ancestor "$PR_BASE" "$MERGE_BASE" ||
+             ! DIFF=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" HEAD) ||
              grep -q '^"' <<< "$DIFF"; then
             # Missing parents, an unexpected integration, or a quoted filename:
             # there is no dependable line-oriented path list.

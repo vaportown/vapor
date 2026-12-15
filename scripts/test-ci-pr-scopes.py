@@ -160,13 +160,28 @@ class IntegrationScopes(unittest.TestCase):
         self.add("docs/two\nlines.md", "valid Git pathname")
         self.assertEqual(self.scopes(*self.integrate()), ALL)
 
+    def test_fast_forwarded_base_branch_uses_first_merge_parent_without_expanding_scopes(self):
+        self.add("docs/note.md", "topic")
+        base, head = self.integrate()
+        self.assertNotEqual(self.original, base)
+        self.assertEqual(self.scopes(self.original, head), set())
+
     def test_unverified_integration_runs_every_pr_gate(self):
         self.add("docs/note.md", "topic")
         base, head = self.integrate()
-        for wrong_base, wrong_head, wrong_tree in [(self.original, head, None), (base, self.original, None),
-                                                   (base, head, self.original)]:
-            self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
         merge = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "divergent", self.original)
+        self.add("docs/divergent.md", "divergent")
+        divergent = self.commit("divergent base")
+        self.git("switch", "-q", "--detach", merge)
+        for wrong_base, wrong_head, wrong_tree in [
+            (divergent, head, None),
+            (head, head, None),
+            ("--not-a-sha", head, None),
+            (base, self.original, None),
+            (base, head, self.original),
+        ]:
+            self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
         self.git("switch", "-q", "--detach", head)
         self.assertEqual(self.scopes(base, head), ALL)
         # Like a depth-one Actions checkout, Git cannot traverse either merge parent.

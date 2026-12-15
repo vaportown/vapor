@@ -225,14 +225,32 @@ mod template {
     use super::{SqliteConn, VaporStore, migrate};
     use std::sync::{Mutex, OnceLock};
 
+    struct SeededFiles {
+        main: Vec<u8>,
+        witness: Vec<u8>,
+        fts5_enabled: bool,
+    }
+
     static TEMPLATE: OnceLock<Result<Mutex<(SqliteConn, bool)>, String>> = OnceLock::new();
+    static DAEMON_TEMPLATE: OnceLock<Result<Mutex<(SqliteConn, bool)>, String>> = OnceLock::new();
+    static FILE_TEMPLATE: OnceLock<Result<SeededFiles, String>> = OnceLock::new();
+    static DAEMON_FILE_TEMPLATE: OnceLock<Result<SeededFiles, String>> = OnceLock::new();
 
     pub(super) fn fill(
         conn: SqliteConn,
         device_id: &str,
         path: Option<&std::path::Path>,
+        with_search_log: bool,
     ) -> Result<VaporStore, String> {
-        let template = TEMPLATE
+        if let Some(path) = path {
+            return fill_file(path, device_id, with_search_log);
+        }
+        let slot = if with_search_log {
+            &DAEMON_TEMPLATE
+        } else {
+            &TEMPLATE
+        };
+        let template = slot
             .get_or_init(|| {
                 let empty = SqliteConn::open_in_memory()?;
                 let fts5_enabled = migrate(&empty)?;
@@ -240,6 +258,14 @@ mod template {
                 // still opens its own witness and initializes a distinct authority.
                 empty.exec_batch(super::session_views::PAIRED_SCHEMA)?;
                 empty.exec_batch(include_str!("notifications/paired/schema.sql"))?;
+                if with_search_log {
+                    let seeded =
+                        VaporStore::with_attached_conn(empty, "0000000000000000", fts5_enabled);
+                    seeded.enable_search_log()?;
+                    let guard = seeded.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let cloned = SqliteConn::open_in_memory()?.copy_from(&guard.conn)?;
+                    return Ok(Mutex::new((cloned, fts5_enabled)));
+                }
                 Ok(Mutex::new((empty, fts5_enabled)))
             })
             .as_ref()
@@ -259,22 +285,145 @@ mod template {
         if updated != 1 {
             return Err("New store template is missing its event log identity".into());
         }
-        // A competing opener may have committed data while we copied the template.
-        // Publish only after the new identity is in place. Migrate the winner in place.
-        let conn = match path {
-            Some(path) if SqliteConn::copy_to_file(path, &conn)? => SqliteConn::open_file(path)?,
-            Some(path) => return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id),
-            None => conn,
+        if with_search_log {
+            conn.execute(
+                "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='search_log_token'",
+                &[],
+            )?;
+        }
+        Ok(VaporStore::with_conn(conn, device_id, fts5_enabled))
+    }
+
+    pub(super) fn fill_file(
+        path: &std::path::Path,
+        device_id: &str,
+        with_search_log: bool,
+    ) -> Result<VaporStore, String> {
+        if path.to_str().is_none() {
+            return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id);
+        }
+        let slot = if with_search_log {
+            &DAEMON_FILE_TEMPLATE
+        } else {
+            &FILE_TEMPLATE
         };
-        let store = VaporStore::with_conn(conn, device_id, fts5_enabled);
-        if path.is_some() {
+        let seeded = slot
+            .get_or_init(|| {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let dir = std::env::temp_dir().join(format!(
+                    "vapor-store-seed-{}-{nanos}-{seq}",
+                    std::process::id()
+                ));
+                let db_path = dir.join("vapor.db");
+                let witness_path =
+                    std::path::PathBuf::from(format!("{}.session-views", db_path.display()));
+                let result = (|| {
+                    let conn = SqliteConn::open_file(&db_path)?;
+                    conn.exec_batch("PRAGMA synchronous=OFF;")?;
+                    let store = VaporStore::from_conn(conn, "0000000000000000")?;
+                    if with_search_log {
+                        store.enable_search_log()?;
+                    }
+                    let fts5_enabled = {
+                        let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .conn
+                            .exec_batch("PRAGMA main.wal_checkpoint(TRUNCATE);")?;
+                        guard.fts5_enabled
+                    };
+                    drop(store);
+                    let main = std::fs::read(&db_path).map_err(|e| e.to_string())?;
+                    let witness = std::fs::read(&witness_path).map_err(|e| e.to_string())?;
+                    Ok(SeededFiles {
+                        main,
+                        witness,
+                        fts5_enabled,
+                    })
+                })();
+                let _ = std::fs::remove_dir_all(&dir);
+                result
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        // A competing opener may have committed data while we prepared the template.
+        // Migrate the winner in place when hard-linking loses the race.
+        if !SqliteConn::seed_bytes_to_file(path, &seeded.main)? {
+            return VaporStore::from_conn(SqliteConn::open_durable(path)?, device_id);
+        }
+        let conn = SqliteConn::open_existing_unsynced(path)?;
+        let database = conn
+            .query("PRAGMA database_list", &[])?
+            .into_iter()
+            .find(|r| r.get_string(1) == "main")
+            .ok_or_else(|| String::from("main database missing"))?
+            .get_string(2);
+        let witness_target = format!("{database}.session-views");
+        let witness_path = std::path::Path::new(&witness_target);
+        if std::fs::symlink_metadata(witness_path).is_ok()
+            || !SqliteConn::seed_bytes_to_file(witness_path, &seeded.witness)?
+        {
+            let updated = conn.execute(
+                "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id'",
+                &[],
+            )?;
+            if updated != 1 {
+                return Err("New store template is missing its event log identity".into());
+            }
+            if with_search_log {
+                conn.execute(
+                    "UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='search_log_token'",
+                    &[],
+                )?;
+            }
+            let store = VaporStore::with_conn(conn, device_id, seeded.fts5_enabled);
             let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.conn.exec_batch("PRAGMA main.synchronous=FULL;")?;
             let _ = guard
                 .conn
                 .exec_batch("PRAGMA view_witness.synchronous=FULL;");
+            drop(guard);
+            return Ok(store);
         }
-        Ok(store)
+        conn.execute(
+            "ATTACH DATABASE ?1 AS view_witness",
+            &[witness_target.into()],
+        )?;
+        conn.exec_batch(if with_search_log {
+            "PRAGMA view_witness.synchronous=OFF;
+             BEGIN IMMEDIATE;
+             UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id';
+             UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='search_log_token';
+             INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
+             INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;
+             COMMIT;
+             CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
+             UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
+          END;
+             PRAGMA main.synchronous=FULL;
+             PRAGMA view_witness.synchronous=FULL;"
+        } else {
+            "PRAGMA view_witness.synchronous=OFF;
+             BEGIN IMMEDIATE;
+             UPDATE _vapor_meta SET value=lower(hex(randomblob(16))) WHERE key='events_log_id';
+             INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));
+             INSERT OR REPLACE INTO view_witness.session_view_witness_v1 SELECT * FROM _vapor_view_epoch;
+             COMMIT;
+             CREATE TEMP TRIGGER vapor_session_view_witness AFTER UPDATE OF stamp ON main._vapor_view_epoch BEGIN
+             UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;
+          END;
+             PRAGMA main.synchronous=FULL;
+             PRAGMA view_witness.synchronous=FULL;"
+        })?;
+        Ok(VaporStore::with_attached_conn(
+            conn,
+            device_id,
+            seeded.fts5_enabled,
+        ))
     }
 
     #[test]
@@ -308,7 +457,13 @@ mod template {
             .unwrap();
         drop(first);
 
-        let second = fill(SqliteConn::open_in_memory().unwrap(), "host", Some(&path)).unwrap();
+        let second = fill(
+            SqliteConn::open_in_memory().unwrap(),
+            "host",
+            Some(&path),
+            false,
+        )
+        .unwrap();
         assert_eq!(second.event_log_id().unwrap(), id);
         {
             let db = second.inner.lock().unwrap();
@@ -469,19 +624,36 @@ impl VaporStore {
     pub fn open_in_memory(device_id: &str) -> Result<Self, String> {
         let conn = SqliteConn::open_in_memory()?;
         #[cfg(any(test, feature = "test-template"))]
-        return template::fill(conn, device_id, None);
+        return template::fill(conn, device_id, None, false);
         #[allow(unreachable_code)]
         Self::from_conn(conn, device_id)
+    }
+
+    #[doc(hidden)]
+    pub fn open_in_memory_with_search_log(device_id: &str) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-template"))]
+        return template::fill(SqliteConn::open_in_memory()?, device_id, None, true);
+        #[allow(unreachable_code)]
+        Self::open_in_memory(device_id)
     }
 
     /// Opens `~/.local/share/vapor/vapor.db` (or a custom path) and runs schema + FTS5 migrations.
     pub fn open(path: &Path, device_id: &str) -> Result<Self, String> {
         #[cfg(any(test, feature = "test-template"))]
-        if !path.exists() {
-            return template::fill(SqliteConn::open_in_memory()?, device_id, Some(path));
+        if std::fs::symlink_metadata(path).is_err() {
+            return template::fill_file(path, device_id, false);
         }
         let conn = SqliteConn::open_durable(path)?;
         Self::from_conn(conn, device_id)
+    }
+
+    #[doc(hidden)]
+    pub fn open_with_search_log(path: &Path, device_id: &str) -> Result<Self, String> {
+        #[cfg(any(test, feature = "test-template"))]
+        if std::fs::symlink_metadata(path).is_err() {
+            return template::fill_file(path, device_id, true);
+        }
+        Self::open(path, device_id)
     }
 
     /// Opens `<home>/.local/share/vapor/vapor.db` and seamlessly imports legacy
@@ -505,6 +677,10 @@ impl VaporStore {
         if session_views::open_authority(&conn).is_err() {
             let _ = conn.exec_batch("DETACH DATABASE view_witness");
         }
+        Self::with_attached_conn(conn, device_id, fts5_enabled)
+    }
+
+    fn with_attached_conn(conn: SqliteConn, device_id: &str, fts5_enabled: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
@@ -3240,7 +3416,7 @@ mod tests {
         for table in tables {
             let name = table.get_string(0);
             let filter = if name == "_vapor_meta" {
-                " WHERE key != 'events_log_id'"
+                " WHERE key NOT IN ('events_log_id', 'search_log_token')"
             } else {
                 ""
             };
@@ -3322,7 +3498,24 @@ mod tests {
         assert!(ids.iter().all(|id| id.len() == 32), "{ids:?}");
         let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
         assert_eq!(distinct.len(), ids.len(), "{ids:?}");
-        drop((migrated_file, copied_file));
+        migrated.enable_search_log().unwrap();
+        migrated_file.enable_search_log().unwrap();
+        let daemon_mem = VaporStore::open_in_memory_with_search_log("h").unwrap();
+        let daemon_file = VaporStore::open_with_search_log(&dir.join("daemon.db"), "h").unwrap();
+        assert_eq!(contents(&daemon_mem), contents(&migrated));
+        assert_eq!(contents(&daemon_file), contents(&migrated_file));
+        let tokens = [&migrated, &migrated_file, &daemon_mem, &daemon_file]
+            .map(|store| store.search_log_bounds(None).unwrap().token);
+        assert!(tokens.iter().all(|t| t.len() == 32), "{tokens:?}");
+        assert_eq!(
+            tokens
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            tokens.len(),
+            "{tokens:?}"
+        );
+        drop((migrated_file, copied_file, daemon_file));
         let _ = std::fs::remove_dir_all(&dir);
     }
     use std::time::Duration;
