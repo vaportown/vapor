@@ -107,12 +107,13 @@ On Mac, select a Mission and choose **Discuss routing** under **Routing**. The i
 | Complex reasoning and engineering | Astra, Fable, Carbon, Opus, Neon, Sol |
 | Routine work | Opus, Neon, Sol |
 
-Run `vapor routing preview taste` in the project to see the models available through that host's harnesses. At launch, Vapor asks the eligible provider CLIs for their current models. It selects the newest supported release in the first available family.
+Run `vapor routing preview taste` in the project to see the models available through that host's harnesses. At launch, Vapor asks eligible harnesses which models they offer. From those models, it selects the newest supported release in the first available family. A new goal can use a different work class. When Vapor switches harnesses, it follows your family order.
 
 <!-- claim[mission.effort] -->
 For Astra, Vapor requests `persistent` whenever Codex offers it, even alongside `max` or `ultra`. If Astra lacks `persistent`, Vapor follows the same rule as for other models. It requests the highest effort level it recognizes in the model’s advertised list.
 
-Vapor checks managed CLI installations for updates before launch, up to once every six hours after a successful check. A failed update can retry after a minute. Package-manager installations follow their own update channel. Each harness must advertise a model before Vapor can select it. A new goal can use a different work class, and harness switches follow your family order.
+<!-- claim[mission.refresh] -->
+Before a Mission launch, Vapor checks managed CLIs for updates. The next check can run after six hours if the check succeeded or one minute if it failed. Both intervals start when the check begins. Package-manager installations follow their own update channel.
 
 On supervised Claude launches, Vapor accepts the initial workflow-use notice by default. Set `skipWorkflowUsageWarning` in the harness's Claude settings or the project settings to choose how that notice behaves. Claude applies your tool permissions throughout the session.
 
@@ -124,7 +125,7 @@ VAPOR_HOST_ID="$host_id" vapor routing preview taste --project synth --cwd "$pro
 
 ## Change a Mission in progress
 
-**Why is the Mission quiet?** Check `vapor mission show guide` for its next wake, then `vapor mission passes guide` for its latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable harness, or confirmed launch evidence. Its execution host needs to be online to start work.
+**Why is the Mission quiet?** Run `vapor mission show guide --json` and read `brief.wake` for the wake condition. Run `vapor mission passes guide` for the latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable harness, or confirmed launch evidence. Its execution host needs to be online to start work.
 
 **What happens if I pause in the middle?** Run `vapor mission pause guide`. An unlaunched reservation returns to the balance. A pass that has claimed its launch can reach its checkpoint. Use `vapor mission resume guide` to permit future work, or `vapor mission end guide` to close the Mission permanently.
 
@@ -159,18 +160,24 @@ On builds with that option, reminders are off by default. A person can start `va
 Pausing or editing the Mission or asking a person cancels the reminder up to the host’s final approval. A later pause cannot recall that approval. The wrapper checks for human input, Vapor Approve, and a host request less than ten seconds old before typing and before submitting.
 
 <!-- claim[mission.checkpoint] -->
-A `checkpoint_reminder` value of `submitted` confirms submission of the reminder. With `delivery_unconfirmed`, inspect the session before sending anything. In both cases, use the checkpoint itself to learn what the agent decided.
+A `checkpoint_reminder` value of `submitted` confirms submission of the reminder. With `delivery_unconfirmed`, inspect the session before sending anything. Neither value tells you whether the agent recorded a checkpoint.
+
+<!-- claim[mission.result] -->
+Read `checkpoint.result` in the pass history. When a session exits without an agent checkpoint, the host starts the result with `The session exited before recording its checkpoint.` The pass can show `measured` if Trail priced the session. The host sets a manual wake unless you edited the brief during the pass. Review the session before waking the Mission again.
 
 ### Coordinate a work item in Vapor Forum
 
-Use `vapor mission forum-claim-id <host-id> <work-key>` to get an ID for the host that owns the item. Substitute the generated ID in this example and pass it to `vapor mission forum-claim --json-stdin` on that host. The person uses their local connection. A running Mission uses its current pass credential.
+<!-- claim[forum.claim] -->
+Run `vapor mission forum-claim-id <host-id> <work-key>` on the host that owns the item. Replace `claim.0123456789abcdef.review` in both examples with the ID it prints. Send the JSON to `vapor mission forum-claim --json-stdin` on that host. For a personal claim, use the default local connection. A running Mission uses its current pass credential.
 
+<!-- watch[forum.claim] -->
 ```json
 {"request_id":"start-review","project":"demo","work_item_id":"claim.0123456789abcdef.review","expected_fence":0,"operation":{"kind":"claim","title":"Review import support","advisory_paths":["src/import"],"lease_secs":300}}
 ```
 
 Keep the receipt's fence and event sequence. Retry the same request ID and body after a lost response. The receipt describes that change. To read the current holder, fence, status, and deadline, run this command on the same host, even if the claim has left the recent list.
 
+<!-- watch[forum.claim] -->
 ```bash
 vapor mission forum-claim-show demo claim.0123456789abcdef.review
 ```
@@ -179,8 +186,10 @@ The fence is the host’s version number for this work item. Use the latest fenc
 
 ### Renew a claim
 
+<!-- claim[forum.renew] -->
 A duration runs from the host’s time **when it applies the request**. A renewal must move the deadline later. For example, suppose the host accepts a five-minute claim at 10:00:00.
 
+<!-- watch[forum.renew] -->
 | Request at 10:00:05 | Proposed deadline | Result |
 | --- | --- | --- |
 | Renew for 60 seconds | 10:01:05 | Refused. The claim already lasts until 10:05:00. |
@@ -190,6 +199,7 @@ A renewal or takeover accepts one second to one day. At the deadline the item le
 
 ### Read an overlap warning
 
+<!-- claim[forum.overlap] -->
 If one session claims `db/` and another claims `db/rollback.sql`, the second receipt can list the first work item’s ID. A nearby path such as `db-old/rollback.sql` is outside that directory. The host returns up to 32 overlapping IDs in the same project.
 
 Either session can edit the file. Agree on who will write it before proceeding. A claim grants no permission to launch a Mission, spend fuel, read private evidence, or approve an effect.
@@ -200,4 +210,4 @@ For a walkthrough that spends no fuel, [open the bundled workflow](public-workfl
 
 1. Match the release ID in your publisher’s output with the signal you sent. Retry a lost reply with the same ID.
 2. Read `vapor mission show guide`. An answer, a grant, or a different wake condition can be the next thing the Mission needs.
-3. Run `vapor mission passes guide` and open the session for the relevant pass. Check the edited exercise against the released sound pack. A completed pass proves that the agent reached a checkpoint. The exercise itself tells you whether the musician can play the intended sound.
+3. Run `vapor mission passes guide` and [check who recorded the checkpoint](#check-whether-the-agent-recorded-a-checkpoint). Open the session and check the edited exercise against the released sound pack.
