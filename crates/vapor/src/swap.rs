@@ -802,6 +802,7 @@ struct ApprovalProgress {
     class: ScreenClassification,
     menu: Option<ApprovalRequest>,
     since: Instant,
+    reread: bool,
     epoch: u64,
     digest: u64,
 }
@@ -1139,6 +1140,21 @@ impl LivePty {
         })
     }
 
+    fn approval_wait(&mut self, approver: &mut Approver, now: Instant) -> Duration {
+        let normal = approver.poll_timeout(now, POLL_INTERVAL);
+        // A new menu can arrive between the settle time and the next
+        // regular poll. Wake once to reread the work or idle screen.
+        // Only a fresh, complete observation can confirm progress.
+        if approver.tracks_menu_input()
+            && let Some(progress) = self.approval_progress.as_mut()
+            && std::mem::take(&mut progress.reread)
+        {
+            let elapsed = now.saturating_duration_since(progress.since);
+            return normal.min(APPROVAL_REDRAW_SETTLE.saturating_sub(elapsed));
+        }
+        normal
+    }
+
     /// Count progress only while it is visible. A synchronized
     /// redraw can leave the grid unchanged for a long time before showing it.
     fn approval_frame<'a>(&mut self, view: &'a ScreenView, now: Instant) -> ApprovalFrame<'a> {
@@ -1186,10 +1202,12 @@ impl LivePty {
                 class: view.classification,
                 menu: view.approval.clone(),
                 since: now,
+                reread: false,
                 epoch: self.screen.screen_epoch(),
                 digest: self.screen_digest,
             });
         let visible_for = now.saturating_duration_since(progress.since);
+        progress.reread = !menu && visible_for < APPROVAL_REDRAW_SETTLE;
         progress.epoch = self.screen.screen_epoch();
         progress.digest = self.screen_digest;
         self.approval_progress = Some(progress);
@@ -3152,9 +3170,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.eof_seen {
                         Ok(PtyEvent::Eof)
                     } else {
-                        active
-                            .rx
-                            .recv_timeout(approver.poll_timeout(Instant::now(), POLL_INTERVAL))
+                        let wait = active.approval_wait(&mut approver, Instant::now());
+                        active.rx.recv_timeout(wait)
                     }
                 },
                 Ok,
@@ -9238,6 +9255,151 @@ mod tests {
                 ANTIGRAVITY_IDLE,
             ),
         ]
+    }
+
+    // spec[verify approval-request.reread]
+    #[test]
+    fn reread_progress_before_a_quick_follow_up_after_input() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, work, idle) in approval_screens() {
+            pty.provider = provider;
+            for status in [work, idle] {
+                let start = Instant::now();
+                let at = |ms| start + Duration::from_millis(ms);
+                let mut approver =
+                    Approver::new(ApprovalMode::Auto, SessionId("follow".into()), pace);
+                pty.draw(menu.as_bytes());
+                ScreenView::read(&pty).track_menu_input(&mut approver, 0);
+                let mut first = terminal_step(&mut approver, &mut pty, start);
+                approver.keep_selection(
+                    start,
+                    1_000,
+                    MenuInput {
+                        menu_start: 0,
+                        before_display: 0,
+                        current: 0,
+                    },
+                    &mut first,
+                );
+                assert!(first.judge.is_some());
+                approver.input_before_display(at(3), 1);
+                pty.draw(status.as_bytes());
+                assert_eq!(
+                    terminal_step(&mut approver, &mut pty, at(5)),
+                    ApproverStep::default()
+                );
+                // Handling input and reporting status took four milliseconds.
+                let wait = pty.approval_wait(&mut approver, at(9));
+                assert_eq!(wait, Duration::from_millis(11));
+                assert_eq!(pty.approval_wait(&mut approver, at(9)), POLL_INTERVAL);
+                assert_eq!(approver.menu_input_start(), Some(0));
+                let step = terminal_step(&mut approver, &mut pty, at(9) + wait);
+                assert_eq!(step.records[0].state, ApprovalState::Answered);
+                assert_eq!(approver.menu_input_start(), None);
+                assert_eq!(pty.approval_wait(&mut approver, at(20)), POLL_INTERVAL);
+                pty.draw(menu.as_bytes());
+                ScreenView::read(&pty).track_menu_input(&mut approver, 1);
+                assert_eq!(approver.menu_input_start(), Some(1));
+                assert!(
+                    terminal_step(&mut approver, &mut pty, at(22))
+                        .judge
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
+    #[test]
+    fn confirmed_progress_between_identical_requests_requires_a_fresh_review() {
+        use crate::approvals::{ApprovalMode, ApproverStep};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        for (provider, menu, work, idle) in approval_screens() {
+            pty.provider = provider;
+            let mut approver = Approver::new(ApprovalMode::Auto, SessionId("again".into()), pace);
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            pty.draw(idle.as_bytes());
+            terminal_step(&mut approver, &mut pty, start);
+            // Ordinary status updates do not schedule extra wakeups.
+            assert_eq!(pty.approval_wait(&mut approver, start), POLL_INTERVAL);
+            pty.draw(menu.as_bytes());
+            let (id, prompt) = terminal_step(&mut approver, &mut pty, at(1)).judge.unwrap();
+            assert!(approver.judged(&id, approves(&prompt), 1_000).is_none());
+            assert!(
+                terminal_step(&mut approver, &mut pty, at(21))
+                    .keys
+                    .is_some()
+            );
+            approver.key_written(at(21));
+            pty.draw(work.as_bytes());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(22)),
+                ApproverStep::default()
+            );
+            let wait = pty.approval_wait(&mut approver, at(22));
+            assert_eq!(wait, APPROVAL_REDRAW_SETTLE);
+            let confirmed = terminal_step(&mut approver, &mut pty, at(22) + wait);
+            assert_eq!(confirmed.records[0].state, ApprovalState::Approved);
+            assert_eq!(confirmed.records[0].approval_id, id);
+            pty.draw(menu.as_bytes());
+            let next = terminal_step(&mut approver, &mut pty, at(39));
+            assert_ne!(next.judge.unwrap().0, id);
+            assert!(next.keys.is_none());
+            assert_eq!(
+                terminal_step(&mut approver, &mut pty, at(59)),
+                ApproverStep::default()
+            );
+        }
+    }
+
+    // spec[verify approval-request.reread] spec[verify health.review.outcomes]
+    #[test]
+    fn a_progress_wake_cannot_confirm_a_flash_or_spin_on_queued_output() {
+        use crate::approvals::ApproverStep;
+        use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL, CLAUDE_WORKING};
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut approver = approved_sample(&mut pty, start, pace);
+        assert!(
+            terminal_step(&mut approver, &mut pty, at(20))
+                .keys
+                .is_some()
+        );
+        approver.key_written(at(20));
+        pty.draw(CLAUDE_WORKING.as_bytes());
+        assert_eq!(
+            terminal_step(&mut approver, &mut pty, at(30)),
+            ApproverStep::default()
+        );
+        assert_eq!(
+            pty.approval_wait(&mut approver, at(30)),
+            APPROVAL_REDRAW_SETTLE
+        );
+        assert_eq!(
+            terminal_step(&mut approver, &mut pty, at(44)),
+            ApproverStep::default()
+        );
+        assert_eq!(pty.approval_wait(&mut approver, at(46)), Duration::ZERO);
+        // Another frame is waiting. A due wake grants no credit for unseen time.
+        pty.reads.fetch_add(1, Ordering::Release);
+        assert_eq!(
+            terminal_step(&mut approver, &mut pty, at(46)),
+            ApproverStep::default()
+        );
+        assert_eq!(pty.approval_wait(&mut approver, at(46)), POLL_INTERVAL);
+        pty.absorb(CLAUDE_COMMAND_APPROVAL.as_bytes(), false);
+        assert_eq!(
+            terminal_step(&mut approver, &mut pty, at(47)),
+            ApproverStep::default()
+        );
+        assert_eq!(
+            terminal_step(&mut approver, &mut pty, at(70)),
+            ApproverStep::default()
+        );
+        assert!(approver.current_record().is_some());
     }
 
     // spec[verify approval-request.reread]
