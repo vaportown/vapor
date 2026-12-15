@@ -515,6 +515,24 @@ impl BatchReceipt {
             && self.preview_current(state)
     }
 
+    // An excerpt never needs to create a history database. Distinguish a
+    // missing file from a damaged database or an unsafe directory.
+    fn current_without_index(
+        &self,
+        state: &DaemonState,
+        row: &SessionSummary,
+        path: &Path,
+    ) -> bool {
+        // A newer reply can share a row with an earlier digest. Without
+        // its index we cannot verify the chapter that accompanies the reply.
+        self.last_revision == 0
+            && row.source == "indexed_activity"
+            && row.reply_excerpt.is_some()
+            && self.binding_current(state, &row.task_id)
+            && completion::permitted_on_disk(path, &state.host_id().0, &self.binding.1) == Ok(true)
+            && matches!(path.try_exists(), Ok(false))
+    }
+
     /// Binding checks and other rows can finish after the inference. Recheck
     /// the exact in-memory preview after the last await on each response path.
     fn preview_current(&self, state: &DaemonState) -> bool {
@@ -875,18 +893,7 @@ pub(super) async fn summaries(
                 .into_iter()
                 .filter(|(row, receipt)| match &index {
                     Some(db) => receipt.current(&state, db, &row.task_id),
-                    // An excerpt never needs to create a history database. Distinguish a
-                    // missing file from a damaged database or an unsafe directory.
-                    None => {
-                        row.reply_excerpt.is_some()
-                            && receipt.binding_current(&state, &row.task_id)
-                            && completion::permitted_on_disk(
-                                &path,
-                                &state.host_id().0,
-                                &receipt.binding.1,
-                            ) == Ok(true)
-                            && matches!(path.try_exists(), Ok(false))
-                    }
+                    None => receipt.current_without_index(&state, row, &path),
                 })
                 .collect()
         })
@@ -1250,6 +1257,26 @@ mod tests {
         local.trail_session_id = Some(sid.clone());
         let mut local_proof = proof.clone();
         local_proof.preview = None;
+        // A slower neighbor can outlive the index. An excerpt after a
+        // supplied digest cannot stand in for the missing chapter.
+        let absent = root.path().join("absent").join("history.db");
+        assert!(local.valid_excerpt());
+        assert!(local_proof.current_without_index(&state, &local, &absent));
+        assert!(!local_proof.current_without_index(&state, &local, &file));
+        let mut mixed = local.clone();
+        mixed.source = "supplied_digests".into();
+        mixed.pending_from = Some(2);
+        mixed.reply_excerpt = Some(Turn {
+            turn: 2,
+            exchange_id: "second".into(),
+            summary: "New reply.".into(),
+        });
+        assert!(mixed.valid_excerpt());
+        let mut prior = local_proof.clone();
+        prior.last_revision = 1;
+        assert!(!prior.current_without_index(&state, &mixed, &absent));
+        assert!(!prior.current_without_index(&state, &local, &absent));
+        assert!(!local_proof.current_without_index(&state, &mixed, &absent));
         let replies = vec![(local, local_proof)];
         assert!(publish_rows(&state, replies.clone()).is_empty());
         let rows = vec![(delayed, proof.clone())];
