@@ -18,6 +18,7 @@ pub mod field_memory;
 pub mod forum_answers;
 mod forum_claims;
 #[cfg(test)]
+#[must_use]
 pub(crate) struct TestDir(std::path::PathBuf);
 
 #[cfg(test)]

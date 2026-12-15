@@ -33,6 +33,7 @@ mod shared_pass;
 pub mod shepherd;
 
 #[cfg(test)]
+#[must_use]
 pub(crate) struct TempDir(std::path::PathBuf);
 
 #[cfg(test)]

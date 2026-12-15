@@ -941,7 +941,6 @@ async fn a_daemon_started_again_repeats_no_message_and_no_merge() {
     assert_eq!(world.phase(&record).0, LandingPhase::Merged);
     assert_eq!(world.forge.merges().len(), 2);
     drop(world);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -1295,8 +1294,13 @@ async fn a_merge_is_recorded_before_the_forge_is_asked_so_a_cancel_recalls_it() 
     let (state, now) = (world.state.clone(), world.now);
     let tick = tokio::spawn(async move { state.landing_tick(now).await });
     began.notified().await;
-    let db = world.state.vapor_store().unwrap();
-    let stored = db.landing(&id).unwrap().unwrap();
+    let stored = world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing(&id)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (stored.phase.as_str(), stored.merge_sha.as_deref()),
         ("checking", Some(SHA_A))

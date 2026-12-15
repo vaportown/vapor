@@ -243,6 +243,7 @@ mod tests {
         }
     }
 
+    #[must_use]
     struct TempDir(PathBuf);
 
     impl std::ops::Deref for TempDir {

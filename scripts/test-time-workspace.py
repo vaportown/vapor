@@ -376,6 +376,58 @@ class WorkspaceTiming(unittest.TestCase):
         self.assertIn("leaked-dir", errors.getvalue())
         self.assertIn("leaked-file.db.session-views", errors.getvalue())
 
+    def test_cleanup_error_still_reports_leaked_entries_and_fails(self):
+        report = self.root / "artifacts"
+        result = self.root / "ms"
+        report.write_text("".join(json.dumps(r) + "\n" for r in [*self.targets, FINISHED]))
+        argv = [str(SCRIPT), str(result), str(report), *CARGO[:-1]]
+        scratch = self.root / "sticky-tmp"
+        scratch.mkdir()
+
+        class FailingTempDir:
+            name = str(scratch)
+
+            def cleanup(self):
+                raise OSError("directory not empty")
+
+        def leak_in_temp(_groups, _pty, *, env=None):
+            (Path(env["TMPDIR"]) / "stuck-dir").mkdir()
+            return [(0, [])]
+
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout"), \
+                patch.object(sys, "stderr", io.StringIO()) as errors, \
+                patch.object(timer, "test_temp_dir", return_value=FailingTempDir()), \
+                patch.object(timer.subprocess, "run", return_value=self.metadata(self.targets)), \
+                patch.object(timer, "run_suites", side_effect=leak_in_temp):
+            self.assertEqual(timer.main(), 1)
+        self.assertFalse(result.exists())
+        self.assertIn("left 1 entries", errors.getvalue())
+        self.assertIn("stuck-dir", errors.getvalue())
+        self.assertIn("could not remove temporary test directory", errors.getvalue())
+
+    def test_test_temp_dir_shortens_long_posix_temp_roots(self):
+        long_root = "/var/folders/aa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/T"
+        with patch.object(timer.os, "name", "posix"), \
+                patch.object(timer.os, "access", return_value=True), \
+                patch.object(timer.tempfile, "gettempdir", return_value=long_root), \
+                patch.object(timer.tempfile, "TemporaryDirectory") as make_dir:
+            timer.test_temp_dir()
+        make_dir.assert_called_once_with(prefix="vws-", dir="/tmp")
+
+        with patch.object(timer.os, "name", "posix"), \
+                patch.object(timer.os, "access", return_value=True), \
+                patch.object(timer.tempfile, "gettempdir", return_value="/tmp"), \
+                patch.object(timer.tempfile, "TemporaryDirectory") as make_dir:
+            timer.test_temp_dir()
+        make_dir.assert_called_once_with(prefix="vws-", dir=None)
+
+        with patch.object(timer.os, "name", "posix"), \
+                patch.object(timer.os, "access", return_value=False), \
+                patch.object(timer.tempfile, "gettempdir", return_value=long_root), \
+                patch.object(timer.tempfile, "TemporaryDirectory") as make_dir:
+            timer.test_temp_dir()
+        make_dir.assert_called_once_with(prefix="vws-", dir=None)
+
     def test_only_a_complete_successful_build_can_start_the_timer(self):
         def read(records):
             return timer.read_targets(map(json.dumps, records))

@@ -4190,6 +4190,7 @@ exit 1
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    #[must_use]
     struct TempPath(PathBuf);
 
     impl std::ops::Deref for TempPath {

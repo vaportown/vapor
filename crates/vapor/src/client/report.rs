@@ -744,6 +744,7 @@ mod tests {
         (ep, seen)
     }
 
+    #[must_use]
     struct TokenFile {
         _dir: tempfile::TempDir,
         path: PathBuf,

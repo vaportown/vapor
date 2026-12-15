@@ -254,13 +254,21 @@ def main():
     with open(targets_path) as reports:
         targets = read_targets(reports)
     expected = workspace_targets(cargo)
-    with test_temp_dir() as tmp_dir:
-        env = temp_env(tmp_dir)
+    tmp = test_temp_dir()
+    leaks = []
+    cleanup_error = None
+    try:
+        env = temp_env(tmp.name)
         start = time.monotonic()
         groups, pty = plan_suites(cargo, targets, expected)
         results = run_suites(groups, pty, env=env)
         elapsed = time.monotonic() - start
-        leaks = sorted(os.listdir(tmp_dir))
+        leaks = sorted(os.listdir(tmp.name))
+    finally:
+        try:
+            tmp.cleanup()
+        except OSError as exc:
+            cleanup_error = exc
     binaries = [entry for _, group in results for entry in group]
     print("Slowest test binaries in this run:")
     for seconds, name in sorted(binaries, reverse=True)[:10]:
@@ -274,7 +282,12 @@ def main():
         )
         for name in shown:
             print(f"  {name}", file=sys.stderr)
-    if any(code for code, _ in results) or leaks:
+    if cleanup_error is not None:
+        print(
+            f"FAIL: could not remove temporary test directory: {cleanup_error}",
+            file=sys.stderr,
+        )
+    if any(code for code, _ in results) or leaks or cleanup_error is not None:
         return 1
     Path(out_path).write_text(str(int(elapsed * 1000)))
     return 0

@@ -625,6 +625,7 @@ mod tests {
     use crate::manifest::tests::{key, sign};
     use sha2::Digest;
 
+    #[must_use]
     pub(crate) struct TempDir(PathBuf);
 
     impl std::ops::Deref for TempDir {

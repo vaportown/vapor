@@ -2758,7 +2758,6 @@ mod tests {
             ))
         );
         assert!(started.try_recv().is_err(), "never run again");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // The count of a firing's failed attempts starts again only when its trouble
@@ -3237,7 +3236,6 @@ mod tests {
             .expect("the firing the error hit never ran");
         second.send(exited(0, "")).unwrap();
         state.runs_settled(0).await;
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A runner whose command panics.
@@ -3377,7 +3375,6 @@ mod tests {
         assert!(reason.contains("could not record"), "{reason}");
         assert!(!reason.contains("daemon stopped"), "{reason}");
         assert!(started.try_recv().is_err());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // R1: a firing waiting to resume after shutdown takes no new events; they wait
@@ -3508,7 +3505,6 @@ mod tests {
         assert!(started.try_recv().is_err(), "the command never started");
         assert!(state.triggers().runs.live().troubled.is_empty());
         *state.triggers().runs.left.lock().unwrap() = None;
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // F1: a firing given up on while its command was in flight is unknown, since
@@ -3560,7 +3556,6 @@ mod tests {
             assert_eq!(count(&state, "trigger.action.failed"), 1);
             assert_eq!(count(&state, "user.after"), 0);
             assert!(state.triggers().runs.live().troubled.is_empty());
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -3600,7 +3595,6 @@ mod tests {
                 .troubled
                 .contains_key(&firing.id)
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // R3: a left firing that cannot be settled is tried again on the same timer,
@@ -3630,7 +3624,6 @@ mod tests {
         assert_eq!(trouble.attempts, 1);
         assert!(trouble.until > Instant::now());
         drop(live);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // R4: a firing this process runs is its task's own: an admission never claims
@@ -3741,7 +3734,6 @@ mod tests {
             prepare_folder(&open).is_ok(),
             "readable by others is the person's choice"
         );
-        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

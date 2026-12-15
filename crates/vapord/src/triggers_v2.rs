@@ -1304,7 +1304,6 @@ pub(crate) mod tests {
         third.run_triggers().await.unwrap();
         assert_eq!(count(&third, "trigger.fired"), 1);
         assert_eq!(count(&third, "user.finished"), 1);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     // The evaluator reads the log after a publish records it and never takes the
@@ -1421,7 +1420,6 @@ pub(crate) mod tests {
             "only the healthy one"
         );
         assert_eq!(count(&second, "user.finished"), 2);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Writes one command for the trigger named `target`, as the person.

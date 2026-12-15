@@ -32,14 +32,18 @@ fn session_ended() -> PoolEvent {
     serde_json::from_value(fixtures["pool_events"]["session_ended"].clone()).unwrap()
 }
 
-async fn serve(state: DaemonState) -> SocketAddr {
+async fn serve_owned(state: DaemonState) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     state.set_local_token(TOKEN.into());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _ = serve_tcp(listener, state).await;
     });
-    addr
+    (addr, handle)
+}
+
+async fn serve(state: DaemonState) -> SocketAddr {
+    serve_owned(state).await.0
 }
 
 async fn raw(addr: SocketAddr, head: &str, body: &str) -> (u16, Value) {
@@ -401,18 +405,20 @@ async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
     let first = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool.clone()), None)
         .unwrap()
         .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
-    let addr = serve(first.clone()).await;
+    let (addr, first_server) = serve_owned(first.clone()).await;
     create(addr, "create-1", on_end_emit()).await;
     first.run_triggers().await.unwrap();
     first.emit_event(session_ended());
     assert_eq!(first.run_triggers().await.unwrap(), 1);
     // A second ending lands while the daemon is stopped, as far as the evaluator knows.
     first.emit_event(session_ended());
+    first_server.abort();
+    let _ = first_server.await;
     drop(first);
     let second = DaemonState::load_or_new(RoutingPolicy::default(), Some(pool), None)
         .unwrap()
         .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
-    let addr = serve(second.clone()).await;
+    let (addr, second_server) = serve_owned(second.clone()).await;
     assert_eq!(
         second.run_triggers().await.unwrap(),
         1,
@@ -421,7 +427,8 @@ async fn the_evaluator_resumes_from_its_cursor_after_a_restart() {
     assert_eq!(second.run_triggers().await.unwrap(), 0);
     assert_eq!(firings(addr, "on-end").await.len(), 2);
     assert_eq!(events_of(addr, "user.session-finished").await.len(), 2);
-    let _ = std::fs::remove_dir_all(dir);
+    second_server.abort();
+    let _ = second_server.await;
 }
 
 #[tokio::test]
@@ -715,7 +722,7 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
         DaemonState::load_or_new(RoutingPolicy::default(), Some(dir.join("pool.json")), None)
             .unwrap()
             .with_rex_client(std::sync::Arc::new(crate::RefusingRex));
-    let addr = serve(state.clone()).await;
+    let (addr, server) = serve_owned(state.clone()).await;
     let trigger = create(
         addr,
         "create-run",
@@ -795,5 +802,6 @@ async fn a_run_action_runs_its_command_in_the_sandbox_with_the_event_on_stdin() 
     assert_eq!(failed[0].data["exit_code"], 3);
     assert!(!failed[0].data.to_string().contains("xxx"));
     assert_eq!(trigger["owner"], "user");
-    let _ = std::fs::remove_dir_all(dir);
+    server.abort();
+    let _ = server.await;
 }
