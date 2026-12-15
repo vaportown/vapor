@@ -248,8 +248,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor fae2294, notification_cli.rs, notifications_v2.rs, request_wait.rs, and the private approval tests. The guide command sent no choices. The host supplied a text request with mailbox delivery. One choice and an invalid date failed. A pause before saving returned 409. Saving while active kept the question through exit, pause, and restart. Only the resumed pass received the reply. History omitted it. The private branch removes the client reason, replaces the summary, and leaves the decision to the person.",
-    "fingerprint": "9f982382c69560d3ecb63c3b7d9a1a63732ce88afd73b62a138278bd292f73e5"
+    "evidence": "Vapor 2414793, approvals.rs and swap.rs. The redraw check borrows the request. The private rule replaces its summary, drops its reason, and leaves the decision to the person in all three modes. Both private approval tests and six mailbox wait tests passed. The guide command accepted text, rejected a single choice and an invalid date, and returned a private wake. Pausing before saving it returned HTTP 409. A saved question survived a paused restart. Only the resumed pass received the answer. Mission history omitted it.",
+    "fingerprint": "7248db17c3cc39648507d6befe6e8126e91930d2d659c329ca7f95db2dc8c3ae"
   },
   "mission.replay": {
     "assessment": "supported",
