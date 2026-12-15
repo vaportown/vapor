@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Only this host's current signed-in pairing can carry a paired Sessions view.
+pub(in crate::relay) mod browser;
 pub(crate) mod notifications;
 
 use super::{CloudConfig, RelayConfig, cloud_config_path, relay_transport};
@@ -102,12 +103,16 @@ pub(super) async fn features(state: &DaemonState, cfg: &RelayConfig) -> Vec<&'st
         .await
         .unwrap_or(false)
     {
-        vec![
+        let mut features = vec![
             PAIRED_READ_FEATURE,
             PAIRED_SUBSCRIPTIONS_FEATURE,
             PAIRED_FUEL_READ_FEATURE,
             notifications::FEATURE,
-        ]
+        ];
+        if vapor_os::browser_channel::supported() {
+            features.push(BROWSER_VIEW_FEATURE);
+        }
+        features
     } else {
         vec![]
     }
