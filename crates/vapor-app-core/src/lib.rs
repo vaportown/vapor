@@ -33,6 +33,8 @@ pub mod pool_projection;
 mod presentation_limits;
 pub mod presenter;
 pub mod project_labels;
+#[cfg(feature = "sealed-files")]
+pub mod sealed_files;
 #[cfg(feature = "plugins")]
 pub mod ts_runtime;
 #[cfg(feature = "plugins")]

@@ -314,8 +314,7 @@ const LOCAL_ML_DECIDE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Timeout for a local `ml.sock` completion call.
 const LOCAL_ML_COMPLETE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Minimum viable budget for one remote judge attempt so having several enrolled
-/// accounts for a provider never slices a 15s provider share into 3s cold-start timeouts.
+/// Target for a cold start before repeated timeouts favor shorter retries.
 const MIN_ATTEMPT_BUDGET: Duration = Duration::from_secs(10);
 
 /// Maximum lifetime of an idle pre-warmed standby judge process.
@@ -880,7 +879,8 @@ fn select_standby(
 
 /// Tries local on-device ML (when enabled and available), then each configured judge in
 /// order. Eligible judges share one timeout plus up to 15 seconds for fallback.
-/// Each gets at most its configured timeout, split across its ready harnesses.
+/// Each gets at most its configured timeout. A quick failure leaves time
+/// for another harness. Slow attempts can use the share before every harness runs.
 /// The session's own harness comes last for each judge.
 ///
 /// # Errors
@@ -1183,6 +1183,35 @@ fn run_judge_with(
     try_judges(config, review, failures, pool, run, Instant::now)
 }
 
+// spec[impl approval-request.judge.any-harness+2]
+fn attempt_budget(
+    share: Duration,
+    remaining: Duration,
+    candidates: u32,
+    first: bool,
+    timeouts: u8,
+) -> Option<Duration> {
+    let floor = MIN_ATTEMPT_BUDGET.min(share);
+    let target = if timeouts >= 2 {
+        // After repeated timeouts, keep a longer turn for a new model
+        // and leave room for another harness on the same model.
+        floor.min(share / if first { 2 } else { 4 })
+    } else if timeouts == 1 && !first {
+        floor
+    } else if !first && floor.saturating_sub(remaining).as_secs() > 0 {
+        // Dispatch and a quick failure can use a fraction of a second.
+        // Count that cost against the deadline without dropping the retry.
+        return None;
+    } else if remaining <= MIN_ATTEMPT_BUDGET * 2 {
+        remaining
+    } else {
+        // Allow a reply at ten seconds to arrive before the cutoff.
+        MIN_ATTEMPT_BUDGET + Duration::from_secs(1)
+    };
+    let budget = (remaining / candidates).max(target.min(remaining));
+    (!budget.is_zero()).then_some(budget)
+}
+
 fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     config: &JudgeConfig,
     review: Review<'_>,
@@ -1203,7 +1232,8 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             eligible = eligible.saturating_add(1);
         }
     }
-    let mut timed_out = false;
+    let mut expired = false;
+    let mut timeouts = 0_u8;
     for choice in &config.judges {
         review.check()?;
         let name = choice.provider.as_str();
@@ -1239,26 +1269,21 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
             let remaining =
                 share.saturating_sub(attempt_started.saturating_duration_since(started));
             if remaining.is_zero() {
-                timed_out = true;
+                expired = true;
                 failures.push(format!("{name}: review budget expired"));
                 break;
             }
-            let floor = MIN_ATTEMPT_BUDGET.min(share);
-            let remaining_candidates = u32::try_from(count - index).unwrap_or(u32::MAX);
-            let budget = if !floor.is_zero() && remaining >= floor {
-                let max_slices = u32::try_from((remaining.as_millis() / floor.as_millis()).max(1))
-                    .unwrap_or(u32::MAX);
-                remaining / remaining_candidates.min(max_slices)
-            } else if index == 0 {
-                remaining
-            } else {
+            let left = u32::try_from(count - index).unwrap_or(u32::MAX);
+            let Some(budget) = attempt_budget(share, remaining, left, index == 0, timeouts) else {
                 failures.push(format!("{name}: remaining budget below attempt floor"));
                 break;
             };
             let result = run(choice, account, budget);
             review.check()?;
             let elapsed = clock().saturating_duration_since(attempt_started);
-            timed_out |= elapsed >= budget;
+            if elapsed >= budget {
+                timeouts = timeouts.saturating_add(1);
+            }
             match result {
                 Err(error @ ReviewFailure::Deadline(_)) => return Err(error),
                 Ok(_) if elapsed >= budget => return Err(ReviewFailure::late_decision()),
@@ -1285,7 +1310,7 @@ fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     } else {
         failures.join("; ")
     };
-    Err(if timed_out {
+    Err(if expired || timeouts != 0 {
         ReviewFailure::Deadline(summary)
     } else {
         ReviewFailure::Unavailable(summary)
@@ -4567,6 +4592,103 @@ mod tests {
         );
         assert!(result.is_ok());
         assert_eq!(attempts, [(codex.id, Duration::from_secs(30))]);
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn a_fast_failure_can_retry_across_a_whole_second_boundary() {
+        let share = Duration::from_secs(25) / 3;
+        let left = share - Duration::from_millis(500);
+        assert_eq!(attempt_budget(share, left, 5, false, 0), Some(left));
+        let left = share - Duration::from_secs(1);
+        assert_eq!(attempt_budget(share, left, 5, false, 0), None);
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn two_timeouts_leave_a_longer_turn_for_the_next_model() {
+        let share = Duration::from_secs(15);
+        let budget = |left, n, first, timeouts| attempt_budget(share, left, n, first, timeouts);
+        assert_eq!(budget(share, 4, true, 1), Some(share));
+        assert_eq!(budget(share, 4, true, 2), Some(share / 2));
+        assert_eq!(budget(share / 2, 3, false, 2), Some(share / 4));
+        assert_eq!(budget(share / 2, 1, false, 2), Some(share / 2));
+    }
+
+    // spec[verify approval-request.judge.any-harness+2]
+    #[test]
+    fn scheduling_time_cannot_cost_a_turn_at_the_attempt_floor() {
+        let ready: Vec<_> = (0..4)
+            .map(|n| account(&n.to_string(), ProviderKind::Claude))
+            .collect();
+        for (seconds, fast_failures, silent, reply_ms) in [
+            (5, 3, 0, 1_650),
+            (30, 0, 0, 10_500),
+            (30, 0, 2, 6_000),
+            (30, 0, 3, 1_000),
+        ] {
+            let mut config = JudgeConfig::default();
+            config.judges.truncate(1);
+            config.timeout = Duration::from_secs(seconds);
+            let start = Instant::now();
+            let at = std::cell::Cell::new(start);
+            let mut attempts = 0;
+            let result = try_judges(
+                &config,
+                Review::ALWAYS,
+                vec![],
+                |_| ready.iter().map(|a| (a, false)),
+                |_, _, budget| {
+                    attempts += 1;
+                    if attempts <= fast_failures {
+                        at.set(at.get() + Duration::from_millis(50));
+                        return Err("offline".into());
+                    }
+                    let reply = Duration::from_millis(reply_ms);
+                    if attempts <= fast_failures + silent || reply >= budget {
+                        at.set(at.get() + budget);
+                        return Err("timeout".into());
+                    }
+                    at.set(at.get() + reply);
+                    Ok(Verdict::Escalate {
+                        rationale: "ask".into(),
+                    })
+                },
+                || {
+                    let sample = at.get();
+                    at.set(sample + Duration::from_micros(1));
+                    sample
+                },
+            );
+            let (_, judge) =
+                result.unwrap_or_else(|e| panic!("{seconds}s, {silent} silent: {e:?}"));
+            assert_eq!(judge.account_id, ready[fast_failures + silent].id);
+            assert_eq!(attempts, fast_failures + silent + 1);
+            assert!(at.get() - start < config.timeout);
+        }
+    }
+
+    // spec[verify approval-request.judge.unavailable]
+    #[test]
+    fn a_sub_millisecond_share_can_expire_without_losing_the_deadline() {
+        let mut config = JudgeConfig::default();
+        config.judges.truncate(1);
+        config.timeout = Duration::from_micros(500);
+        let first = account("a", ProviderKind::Claude);
+        let at = std::cell::Cell::new(Instant::now());
+        let result = try_judges(
+            &config,
+            Review::ALWAYS,
+            vec![],
+            |_| std::iter::once((&first, false)),
+            |_, _, budget| {
+                assert_eq!(budget, config.timeout);
+                at.set(at.get() + budget);
+                Err("timeout".into())
+            },
+            || at.get(),
+        );
+        assert!(matches!(result, Err(ReviewFailure::Deadline(_))));
     }
 
     // spec[verify approval-request.judge.any-harness+2]
