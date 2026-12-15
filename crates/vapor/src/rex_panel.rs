@@ -19,6 +19,25 @@ pub(crate) enum LaunchFailure {
 }
 
 impl LaunchFailure {
+    pub(crate) fn http(status: u16, body: &[u8]) -> Self {
+        let detail = String::from_utf8_lossy(body);
+        let detail = detail.trim();
+        if (400..500).contains(&status) && status != 408 {
+            let mut reason = format!("Send rejected (HTTP {status})");
+            if !detail.is_empty() {
+                reason.push_str(". ");
+                reason.push_str(detail);
+            }
+            return Self::Rejected(reason);
+        }
+        let mut reason = format!("vapord /v1/dispatch returned HTTP {status}");
+        if !detail.is_empty() {
+            reason.push_str(": ");
+            reason.push_str(detail);
+        }
+        Self::Unconfirmed(reason)
+    }
+
     pub(crate) fn message(self) -> String {
         match self {
             Self::Rejected(reason) | Self::Unconfirmed(reason) => reason,
@@ -146,6 +165,27 @@ impl RexPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec[verify ui.action.check-before-repeat]
+    #[test]
+    fn rejection_leads_with_the_result_and_timeout_requires_review() {
+        let error = LaunchFailure::http(400, b"Choose a project.\n");
+        assert!(matches!(error, LaunchFailure::Rejected(_)));
+        assert_eq!(
+            error.message(),
+            "Send rejected (HTTP 400). Choose a project."
+        );
+        assert_eq!(
+            LaunchFailure::http(403, b"").message(),
+            "Send rejected (HTTP 403)"
+        );
+        for status in [408, 502] {
+            assert!(matches!(
+                LaunchFailure::http(status, b""),
+                LaunchFailure::Unconfirmed(_)
+            ));
+        }
+    }
 
     #[test]
     fn status_may_change_but_focus_cannot_follow_a_replaced_target() {

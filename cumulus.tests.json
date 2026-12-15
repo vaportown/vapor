@@ -3319,6 +3319,13 @@
       "after": "+ jitter(120);",
       "expect": []
     },
+    "terminal.stop-at-first-target": {
+      "path": "vlint.journeys.json",
+      "pointer": "/journeys/find-session/run",
+      "value": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"],
+      "expect": ["development.checks", "terminal.replay"],
+      "expectBroken": ["terminal.replay"]
+    },
     "terminal.output-priority": {
       "path": "crates/vapor-tui/tests/support/mod.rs",
       "before": "[\"VLINT_WALK_DIR\", \"RA_WALK_DIR\"]",
@@ -3870,6 +3877,19 @@
       "after": "",
       "expect": ["dispatch.panel"],
       "expectBroken": ["dispatch.panel"]
+    },
+    "panel.reopen": {
+      "path": "crates/vapor-tui/src/app.rs",
+      "before": "self.closed_prompt = Some(std::mem::take(&mut self.draft));",
+      "after": "self.closed_prompt = None;",
+      "expect": ["dispatch.panel"],
+      "expectBroken": ["dispatch.panel"]
+    },
+    "panel.guard": {
+      "path": "crates/vapor-tui/src/app.rs",
+      "before": "self.dispatch = if self.submitted_prompt(revision, sent) {",
+      "after": "self.dispatch = if false {",
+      "expect": ["dispatch.panel"]
     },
     "panel.retry": {
       "path": "crates/vapor-tui/src/ui.rs",

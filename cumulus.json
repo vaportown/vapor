@@ -930,7 +930,7 @@
       "maxAgeDays": 365,
       "statement": "The find-session journey shows a request for approval above a working session. It saves the wide list, compact detail, empty search, and recovered list in the directory supplied by vlint.",
       "sources": [
-        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
+        {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/run", "equals": ["cargo", "test", "--no-fail-fast", "-p", "vapor-tui", "--test", "session_journey", "--test", "tui_render"]},
         {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/0/image", "equals": "regular.svg"},
         {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/1/image", "equals": "compact.svg"},
         {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/2/image", "equals": "empty.svg"},
@@ -1298,7 +1298,8 @@
         {"path": "crates/vapord/src/rex_focus.lua", "line": "if args.exact and not block_id then"},
         {"path": "crates/vapord/src/rex_focus.lua", "line": "if args.exact and not out.focused_block then"},
         {"path": "crates/vapord/src/rex_client.rs", "line": "if (!exact || focused_block)"},
-        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "pub fn dispatch_unconfirmed(&mut self, sent: &str) {", "end": "self.editor == InputMode::Composer && self.unconfirmed == Some(self.composer.revision)"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn open_composer(&mut self) {", "end": "pub fn finish_dispatch(&mut self, sent: &str, result: Result<TaskRecord, String>) {"}},
+        {"path": "crates/vapor-tui/src/app.rs", "line": "self.closed_prompt = Some(std::mem::take(&mut self.draft));"},
         {"path": "crates/vapor-tui/src/ui.rs", "contains": "Ctrl+R retry"}
       ],
       "targets": [

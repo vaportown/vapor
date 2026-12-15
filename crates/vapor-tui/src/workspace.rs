@@ -1012,7 +1012,11 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     if state.sessions.total_matching == 0 {
         state.detail_reader.clear();
         let (message, action, target) = if state.sessions.query.is_empty() {
-            ("No tracked sessions", "n New prompt", WidgetId::NewPrompt)
+            (
+                "No tracked sessions",
+                state.prompt_shortcut(),
+                WidgetId::NewPrompt,
+            )
         } else {
             ("No matching sessions", "Esc clear search", WidgetId::Back)
         };

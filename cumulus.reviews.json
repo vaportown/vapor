@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On 5be2617, Cumulus 0.16.0 located field.evidence at docs/field-memory.md line 118 and the accepted trail rule at behaviour/trail.md line 9. A local checksum passed with a mismatched spec revision. Both trusted checks rejected 96dcc8ce and accepted bafa013e. The agent instructions and justfile select vlint 0.9.4. Its 21 journeys include find-session. The 110-column capture placed Needs you above Working. At 54 columns the search showed the selected session, no matches, and recovery.",
-    "fingerprint": "bad75ea36d84d3974cdfd75164237af7d7a328a3e2bf32fa864da2cce959441c"
+    "evidence": "Cumulus 0.18.0 on the ceb54464 branch found field.evidence at docs/field-memory.md line 118 and the accepted one-trail rule at behaviour/trail.md line 9, in agreement with the pinned index. In a disposable checkout a local check accepted the index paired with 96dcc8ce. Both trusted checks rejected it and accepted bafa013e. The two agent guides and justfile pin vlint 0.9.4. Its find-session walk matched the wide priority order, compact detail, empty search, and recovery instructions.",
+    "fingerprint": "0e8f9c8e1e0a903082bf40627ed7d5b362f92a678a1a1c3b8ed0bb25668f91e5"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -32,8 +32,8 @@
   "dispatch.panel": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On f814f2dd a private Rex run focused the dispatched pane and filled two tabs of 18. A running process kept its place. At capacity only the finished overflow pane closed, and the other 35 stayed. A four by two layout reached 18, a lost HTTP reply plus three Enter presses produced one launch, and a 0.7.35 host kept ordinary launches without focus. On the dca77253 integration the host skipped a 19-pane tab after a manual split and reused a finished pane in the second tab. Both rejection and lost confirmation journeys passed.",
-    "fingerprint": "6b5ff2b5de1ab84495ca1821f98321a00c05689aa0836f27462fbfd6632367ab"
+    "evidence": "On the branch based on ceb54464, the private Rex server focus test passed. Workspace and long tests covered mixed 6 by 3 layouts, active and finished owners, failed replacements, stale pane links, custom buckets, and a lost reply. The pinned find-session walk placed Open draft beside Open in Rex at 30 columns. Losing confirmation before close, during search, or after return kept Enter blocked. Ctrl+R retried once. HTTP 400 allowed Enter. A late success cleared only the submitted revision.",
+    "fingerprint": "4802df419cb2b4a2bd9da2fb8f32ea72d53b6828fcca6e6b8c04762b84da2481"
   },
   "dispatch.placement": {
     "assessment": "supported",
@@ -577,9 +577,9 @@
   },
   "terminal.replay": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "The pinned vlint 0.9.4 walk ran 61 journey tests and 14 render tests. At 110 columns, the list placed Needs you, Search receipts, Working, and Review sidebar in order. At 54 columns, the selected detail showed the headline and prompt. The empty search and restored sessions matched the guide. The four SVGs matched byte for byte across the pinned walk, the just recipe, VLINT_WALK_DIR, and RA_WALK_DIR.",
-    "fingerprint": "1c8d1e944e778f9369362772746cdaae5fde68579d4d402116f8d90dbee030f7"
+    "date": "2026-12-15",
+    "evidence": "On the branch based on ceb54464, the pinned vlint 0.9.4 walk passed 82 session and 25 render tests. At 110 columns Needs you and Search receipts came before Working and Review sidebar. At 54 columns the detail showed the headline and prompt, the empty search offered Escape, and both sessions returned. All four captures matched byte for byte across the pinned and direct walks, VLINT_WALK_DIR, and RA_WALK_DIR. A temporary failing assertion left the command red and both test targets ran.",
+    "fingerprint": "391ae9c4763a3f1dc18451cb0dc23bc414604e2efd0e87d4a3c250717dacd500"
   },
   "trail.approvals": {
     "assessment": "supported",

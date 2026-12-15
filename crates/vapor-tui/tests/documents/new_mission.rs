@@ -45,6 +45,32 @@ fn a_new_mission_copies_a_prompt_instead_of_sending_it() {
     );
 }
 
+// spec[verify ui.action.gesture]
+#[test]
+fn rejected_send_keeps_mission_and_close_visible_at_the_wrap_boundary() {
+    let mut state = composer("Check the release");
+    state.start_dispatch();
+    state.finish_dispatch("Check the release", Err("Send rejected (HTTP 400)".into()));
+    state.set_terminal_width(30);
+    let short = rendered_at(&state, 30, 11);
+    assert!(
+        short.contains("Enter send") && short.contains("Esc close"),
+        "{short}"
+    );
+    assert!(rendered_at(&state, 30, 12).contains("Ctrl+N Mission"));
+    for width in [54, 39, 38, 37, 36, 30, 110] {
+        state.set_terminal_width(width);
+        let view = rendered(&state, width);
+        for label in ["HTTP 400", "Enter send", "Ctrl+N Mission", "Esc close"] {
+            assert!(view.contains(label), "{width} missing {label}: {view}");
+        }
+        assert_eq!(
+            state.clone().handle_mouse(click(&view, "Ctrl+N Mission")),
+            Some(TuiAction::PrepareMission)
+        );
+    }
+}
+
 fn control(state: &mut TuiState, key: char) -> Option<TuiAction> {
     state.handle_modified_key(KeyCode::Char(key), KeyModifiers::CONTROL)
 }
@@ -71,7 +97,11 @@ fn review(mut state: TuiState) -> TuiState {
 }
 
 fn rendered(state: &TuiState, cols: u16) -> String {
-    let mut terminal = super::Terminal::new(super::TestBackend::new(cols, 22)).unwrap();
+    rendered_at(state, cols, 22)
+}
+
+fn rendered_at(state: &TuiState, cols: u16, rows: u16) -> String {
+    let mut terminal = super::Terminal::new(super::TestBackend::new(cols, rows)).unwrap();
     terminal
         .draw(|frame| vapor_tui::ui::draw_frame(frame, state))
         .unwrap();

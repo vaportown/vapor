@@ -63,6 +63,20 @@ pub enum TuiAction {
     OpenResetUrl(String),
 }
 
+// Each result belongs to the submitted revision. Edits, including undo, can
+// produce the same words without being the same submission.
+#[derive(Debug, Clone, Default)]
+enum Dispatch {
+    #[default]
+    Idle,
+    Sending(u64),
+    Unconfirmed(u64),
+    Rejected(u64, String),
+}
+
+const SENDING: &str = "Sending";
+const CHECK_REX: &str = "May have started. Check Rex.";
+
 /// Complete state for the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiState {
@@ -75,8 +89,8 @@ pub struct TuiState {
     pub workspace: WorkspaceTab,
     pub editor: InputMode,
     pub draft: String,
-    pub(crate) sending: Option<u64>,
-    unconfirmed: Option<u64>,
+    dispatch: Dispatch,
+    closed_prompt: Option<String>,
     pub(crate) composer: crate::compose::ComposerEdit,
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
@@ -269,8 +283,8 @@ impl TuiState {
             workspace: WorkspaceTab::Pool,
             editor: InputMode::Normal,
             draft: String::new(),
-            sending: None,
-            unconfirmed: None,
+            dispatch: Dispatch::Idle,
+            closed_prompt: None,
             composer: Default::default(),
             external_editor_requested: false,
             composer_width: std::cell::Cell::new(70),
@@ -956,47 +970,110 @@ impl TuiState {
         Some(TuiAction::OpenInRex(Box::new(task)))
     }
 
+    pub(crate) fn prompt_shortcut(&self) -> &'static str {
+        if self.closed_prompt.is_some() || self.voice.has_kept_draft() {
+            "n Open draft"
+        } else {
+            "n New prompt"
+        }
+    }
+
+    pub(crate) fn discard_prompt(&mut self) {
+        self.draft.clear();
+        self.composer.reset(&self.draft);
+        if matches!(
+            self.dispatch,
+            Dispatch::Rejected(..) | Dispatch::Unconfirmed(_)
+        ) {
+            self.dispatch = Dispatch::Idle;
+            self.status_message = None;
+        }
+    }
+
+    // spec[impl compose.draft.recover]
+    fn open_composer(&mut self) {
+        self.editor = InputMode::Composer;
+        self.clear_session_summaries();
+        // Search borrows the draft string but leaves the prompt's edit history
+        // and revision alone. Resetting here would turn a retry into a new send.
+        if let Some(prompt) = self.closed_prompt.take() {
+            self.draft = prompt;
+        } else {
+            self.draft = self.voice_reopen();
+            self.composer.reset(&self.draft);
+        }
+        self.status_message = self.dispatch_notice().map(str::to_owned);
+    }
+
+    fn dispatch_notice(&self) -> Option<&str> {
+        match &self.dispatch {
+            Dispatch::Sending(_) => Some(SENDING),
+            Dispatch::Unconfirmed(r) if *r == self.composer.revision => Some(CHECK_REX),
+            Dispatch::Rejected(r, reason) if *r == self.composer.revision => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sending(&self) -> bool {
+        matches!(self.dispatch, Dispatch::Sending(_))
+    }
+
     /// A second Enter may already be waiting in the terminal input queue.
     // spec[impl ui.action.gesture]
     pub fn start_dispatch(&mut self) {
-        self.unconfirmed = None;
-        self.sending.get_or_insert(self.composer.revision);
-        self.status_message = Some("Sending".into());
+        if !self.sending() {
+            self.dispatch = Dispatch::Sending(self.composer.revision);
+            self.status_message = Some(SENDING.into());
+        }
+    }
+
+    fn submitted_prompt(&self, revision: u64, sent: &str) -> bool {
+        let prompt = if self.editor == InputMode::Composer {
+            Some(self.draft.as_str())
+        } else {
+            self.closed_prompt.as_deref()
+        };
+        self.composer.revision == revision && prompt == Some(sent)
     }
 
     /// A connection can close after Rex has started work. Keep the text
     /// and require a deliberate retry instead of accepting a buffered Enter.
+    // spec[impl ui.action.check-before-repeat]
     pub fn dispatch_unconfirmed(&mut self, sent: &str) {
-        let Some(revision) = self.sending.take() else {
+        let Dispatch::Sending(revision) = self.dispatch else {
             return;
         };
-        if self.editor == InputMode::Composer
-            && self.draft == sent
-            && self.composer.revision == revision
-        {
-            self.unconfirmed = Some(revision);
-        }
-        self.status_message = Some("May have started. Check Rex.".into());
+        self.dispatch = if self.submitted_prompt(revision, sent) {
+            Dispatch::Unconfirmed(revision)
+        } else {
+            Dispatch::Idle
+        };
+        self.status_message = Some(CHECK_REX.into());
     }
 
     pub(crate) fn needs_dispatch_review(&self) -> bool {
-        self.editor == InputMode::Composer && self.unconfirmed == Some(self.composer.revision)
+        self.editor == InputMode::Composer
+            && matches!(self.dispatch, Dispatch::Unconfirmed(r) if r == self.composer.revision)
     }
 
     /// The feed may have advanced and the person may be writing another prompt.
     pub fn finish_dispatch(&mut self, sent: &str, result: Result<TaskRecord, String>) {
-        let Some(revision) = self.sending.take() else {
+        let Dispatch::Sending(revision) = self.dispatch else {
             return;
         };
+        let submitted = self.submitted_prompt(revision, sent);
+        self.dispatch = Dispatch::Idle;
         self.status_message = Some(match result {
-            Err(reason) => reason,
+            Err(reason) => {
+                if submitted {
+                    self.dispatch = Dispatch::Rejected(revision, reason.clone());
+                }
+                reason
+            }
             Ok(task) => {
-                if self.editor == InputMode::Composer
-                    && self.composer.revision == revision
-                    && self.draft == sent
-                    && !self.voice.recording()
-                    && !self.reviewing_mission()
-                {
+                if submitted && self.editor != InputMode::Composer {
+                    self.closed_prompt = None;
+                } else if submitted && !self.voice.recording() && !self.reviewing_mission() {
                     self.activate_task(task, false);
                 }
                 if self.rex_focus_available && !self.host_supports_panel() {
@@ -1219,7 +1296,7 @@ impl TuiState {
     }
 
     pub(crate) fn dispatch_draft(&mut self) -> Option<TuiAction> {
-        if self.sending.is_some() || self.reviewing_mission() || self.needs_dispatch_review() {
+        if self.sending() || self.reviewing_mission() || self.needs_dispatch_review() {
             return None;
         }
         if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&self.draft) {
@@ -1246,7 +1323,7 @@ impl TuiState {
             && key == KeyCode::Char('r')
             && modifiers == KeyModifiers::CONTROL
         {
-            self.unconfirmed = None;
+            self.dispatch = Dispatch::Idle;
             return self.dispatch_draft();
         }
         if self.chapters.is_some() {
@@ -1448,6 +1525,9 @@ impl TuiState {
                     if self.editor == InputMode::Composer {
                         self.mission_review = None;
                         self.voice_closing();
+                        if self.dispatch_notice().is_some() && !self.draft.is_empty() {
+                            self.closed_prompt = Some(std::mem::take(&mut self.draft));
+                        }
                     }
                     self.editor = InputMode::Normal;
                     self.draft.clear();
@@ -1475,12 +1555,7 @@ impl TuiState {
                                 self.editor = InputMode::Normal;
                                 self.open_session_detail();
                             }
-                            Some("composer.open") => {
-                                self.editor = InputMode::Composer;
-                                self.clear_session_summaries();
-                                self.draft = self.voice_reopen();
-                                self.composer.reset(&self.draft);
-                            }
+                            Some("composer.open") => self.open_composer(),
                             _ => {}
                         }
                     }
@@ -1549,20 +1624,14 @@ impl TuiState {
             KeyIntent::OpenComposer | KeyIntent::OpenSearch => {
                 self.status_message = None;
                 self.workspace = WorkspaceTab::Sessions;
-                self.editor = if intent == KeyIntent::OpenSearch {
+                if intent == KeyIntent::OpenSearch {
                     self.detail_reader.clear();
                     self.detail_open = false;
-                    InputMode::Search
+                    self.editor = InputMode::Search;
+                    self.draft = self.browser.query().to_string();
                 } else {
-                    InputMode::Composer
-                };
-                self.draft = if self.editor == InputMode::Search {
-                    self.browser.query().to_string()
-                } else {
-                    self.clear_session_summaries();
-                    self.voice_reopen()
-                };
-                self.composer.reset(&self.draft);
+                    self.open_composer();
+                }
                 return None;
             }
             _ => {}

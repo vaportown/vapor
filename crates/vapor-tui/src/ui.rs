@@ -93,6 +93,9 @@ fn tab_width(state: &TuiState) -> usize {
 }
 
 fn tab_rows(state: &TuiState, area: Rect) -> u16 {
+    if area.height >= 12 && wrap_composer_controls(state, area.width) {
+        return 2;
+    }
     // Two labeled rows fit from 27 columns. Leave six body rows on short terminals.
     1 + u16::from(
         state.editor == InputMode::Normal
@@ -218,14 +221,15 @@ fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
     let row = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
+    let prompt = state.prompt_shortcut();
     let actions = if state.rex_target().is_some() {
-        &["n New prompt", "o Open in Rex", "/ search"][..]
+        &[prompt, "o Open in Rex", "/ search"][..]
     } else {
-        &["n New prompt", "/ search"][..]
+        &[prompt, "/ search"][..]
     };
     let lines = shortcut_rows_with_targets(row.width, 1, actions, |index, hit| {
         let target = match actions[index] {
-            "n New prompt" => WidgetId::NewPrompt,
+            label if label == prompt => WidgetId::NewPrompt,
             "o Open in Rex" => WidgetId::RexPane,
             _ => WidgetId::Search,
         };
@@ -714,6 +718,54 @@ fn pool_table(
 
 const MANUAL_MISSION: &str = "Ctrl+N Mission";
 
+const SEPARATOR: &str = " · ";
+
+fn composer_controls(state: &TuiState) -> &'static [&'static str] {
+    match state.voice.phase {
+        crate::voice::VoicePhase::Finishing => &[],
+        crate::voice::VoicePhase::Arming => &["F2 cancel"],
+        crate::voice::VoicePhase::Listening if state.sending() || state.needs_dispatch_review() => {
+            &["Esc pause"]
+        }
+        _ if state.needs_dispatch_review() => &["Ctrl+R retry", "Esc close", "Ctrl+G edit"],
+        crate::voice::VoicePhase::Listening => &["Esc pause", "Enter send"],
+        _ if state.sending() => &["Esc close", "Ctrl+G edit"],
+        _ if state.draft.trim().is_empty() && state.voice.host.is_ok() => {
+            &["F2 dictate", "Esc close", "Ctrl+G edit"]
+        }
+        _ if state.draft.trim().is_empty() => &["Esc close", "Ctrl+G edit"],
+        _ if state.manual_missions && state.voice.host.is_err() => {
+            &["Enter send", MANUAL_MISSION, "Esc close", "Ctrl+G edit"]
+        }
+        _ if state.manual_missions => &[
+            "Enter send",
+            MANUAL_MISSION,
+            "Esc close",
+            "F2 dictate",
+            "Ctrl+G edit",
+        ],
+        _ if state.voice.host.is_err() => &["Enter send", "Esc close", "Ctrl+G edit"],
+        _ => &["Enter send", "Esc close", "F2 dictate", "Ctrl+G edit"],
+    }
+}
+
+// The status line takes one of the two rows normally available for these keys.
+fn wrap_composer_controls(state: &TuiState, width: u16) -> bool {
+    use unicode_width::UnicodeWidthStr;
+
+    if state.editor != InputMode::Composer
+        || !state.manual_missions
+        || state.status_message.is_none()
+    {
+        return false;
+    }
+    let [send, MANUAL_MISSION, close, ..] = composer_controls(state) else {
+        return false;
+    };
+    send.width() + MANUAL_MISSION.width() + close.width() + 2 * SEPARATOR.width()
+        > usize::from(width)
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool) {
     let tab_height = tab_rows(state, frame.area());
     let area = if area.height == 2 + tab_height
@@ -752,34 +804,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             }
             InputMode::Search => &["Esc clear", "Enter apply", "↑↓ select"],
             InputMode::ContextMenu => &["Enter choose", "Esc close", "↑↓ select"],
-            InputMode::Composer => match state.voice.phase {
-                crate::voice::VoicePhase::Finishing => &[],
-                crate::voice::VoicePhase::Arming => &["F2 cancel"],
-                crate::voice::VoicePhase::Listening
-                    if state.sending.is_some() || state.needs_dispatch_review() =>
-                {
-                    &["Esc pause"]
-                }
-                _ if state.needs_dispatch_review() => &["Ctrl+R retry", "Esc close", "Ctrl+G edit"],
-                crate::voice::VoicePhase::Listening => &["Esc pause", "Enter send"],
-                _ if state.sending.is_some() => &["Esc close", "Ctrl+G edit"],
-                _ if state.draft.trim().is_empty() && state.voice.host.is_ok() => {
-                    &["F2 dictate", "Esc close", "Ctrl+G edit"]
-                }
-                _ if state.draft.trim().is_empty() => &["Esc close", "Ctrl+G edit"],
-                _ if state.manual_missions && state.voice.host.is_err() => {
-                    &["Enter send", MANUAL_MISSION, "Esc close", "Ctrl+G edit"]
-                }
-                _ if state.manual_missions => &[
-                    "Enter send",
-                    MANUAL_MISSION,
-                    "Esc close",
-                    "F2 dictate",
-                    "Ctrl+G edit",
-                ],
-                _ if state.voice.host.is_err() => &["Enter send", "Esc close", "Ctrl+G edit"],
-                _ => &["Enter send", "Esc close", "F2 dictate", "Ctrl+G edit"],
-            },
+            InputMode::Composer if tab_height == 1 && wrap_composer_controls(state, area.width) => {
+                &["Enter send", "Esc close"]
+            }
+            InputMode::Composer => composer_controls(state),
             InputMode::Normal => &[],
         };
         if let Some(message) = &state.status_message {
@@ -867,7 +895,7 @@ pub(crate) fn shortcut_rows_with_targets(
         if action.width() > width {
             continue;
         }
-        if !spans.is_empty() && action.width() + 3 > remaining {
+        if !spans.is_empty() && action.width() + SEPARATOR.width() > remaining {
             if rows.len() + 1 == max_rows {
                 continue;
             }
@@ -876,8 +904,8 @@ pub(crate) fn shortcut_rows_with_targets(
         }
         remaining -= action.width();
         if !spans.is_empty() {
-            remaining -= 3;
-            spans.push(Span::styled(" · ", Style::new().fg(TEXT_MUTED)));
+            remaining -= SEPARATOR.width();
+            spans.push(Span::styled(SEPARATOR, Style::new().fg(TEXT_MUTED)));
         }
         register(
             index,
