@@ -110,9 +110,9 @@ HEAVY_FAIL=(
 # the heavy ones, with the trace validator), its three CI legs "main-sync"
 # (the fast sync models and guards), "main-sync-guards" (the four deeper
 # sync guard checks), and "main-mission" (the mission models and the trace
-# validator), one heavy set, or "all".
+# validator), "files" or "sealed-sync" alone, one heavy set, or "all".
 TLA_SET="${TLA_SET:-main}"
-SETS="main main-sync main-sync-guards main-mission files all"
+SETS="main main-sync main-sync-guards main-mission files sealed-sync all"
 for entry in "${HEAVY[@]}"; do
     SETS="$SETS ${entry%% *}"
 done
@@ -139,6 +139,10 @@ if [[ "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; the
         exit 1
     fi
     echo "==> The heavy job's matrix matches the heavy sets."
+fi
+
+if [[ "$TLA_SET" == sealed-sync || "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; then
+    python3 "$SCRIPT_DIR/sealed-sync-dst.py"
 fi
 
 if [[ "$TLA_SET" == main || "$TLA_SET" == main-mission || "$TLA_SET" == all ]]; then
@@ -222,6 +226,8 @@ tla_parallel_workers() {
 
 # shellcheck source=specs/file-cases.sh
 source "$SCRIPT_DIR/file-cases.sh"
+# shellcheck source=specs/sealed-cases.sh
+source "$SCRIPT_DIR/sealed-cases.sh"
 
 # Models that must pass: module and configuration.
 PASS=(
@@ -382,7 +388,7 @@ expect_fail() {
     return 0
 }
 
-check_file_case() {
+check_case() {
     local entry="$1" module config property pattern
     if [[ "$entry" == *"|"* ]]; then
         IFS='|' read -r module config property pattern <<<"$entry"
@@ -395,8 +401,9 @@ check_file_case() {
 
 # Each process uses its own TLC working folder. Collect every result so one
 # bad configuration cannot mask a second failure or leave a checker running.
-check_files() {
-    local total="${#FILE_CASES[@]}" workers w i pid failed=0
+check_cases() {
+    local cases=("$@")
+    local total="${#cases[@]}" workers w i pid failed=0
     workers="$(tla_parallel_workers)"
     if [[ "$workers" -gt "$total" ]]; then workers="$total"; fi
     local pids=()
@@ -405,7 +412,7 @@ check_files() {
             set +e
             rc=0
             for ((i=w; i<total; i+=workers)); do
-                check_file_case "${FILE_CASES[$i]}" >"$TMP_META/files-$i.log" 2>&1 || rc=1
+                check_case "${cases[$i]}" >"$TMP_META/case-$i.log" 2>&1 || rc=1
             done
             exit "$rc"
         ) &
@@ -415,8 +422,8 @@ check_files() {
         if ! wait "$pid"; then failed=1; fi
     done
     for ((i=0; i<total; i++)); do
-        cat "$TMP_META/files-$i.log"
-        rm -f "$TMP_META/files-$i.log"
+        cat "$TMP_META/case-$i.log"
+        rm -f "$TMP_META/case-$i.log"
     done
     return "$failed"
 }
@@ -482,8 +489,16 @@ run_fail_guards() {
     return "$failed"
 }
 
+if [[ "$TLA_SET" == sealed-sync || "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; then
+    check_cases "${SEALED_CASES[@]}"
+    if [[ "$TLA_SET" == sealed-sync ]]; then
+        echo "==> The sealed sync checks passed."
+        exit 0
+    fi
+fi
+
 if [[ "$TLA_SET" == files || "$TLA_SET" == main || "$TLA_SET" == main-sync || "$TLA_SET" == all ]]; then
-    check_files
+    check_cases "${FILE_CASES[@]}"
     if [[ "$TLA_SET" == files ]]; then
         echo "==> The file retention checks passed."
         exit 0

@@ -25,6 +25,7 @@ members = [
     "crates/vapor-view-peers",
     "crates/vapor-os",
     "crates/vapor-device",
+    "crates/vapor-relay-verifier",
     "crates/vapor-tls",
     "crates/vapor-telemetry",
     "crates/vapor-update",
@@ -49,6 +50,7 @@ vapor-core = { version = "0.7.35", path = "crates/vapor-core" }
 vapor-vt = { version = "0.7.35", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.7.35", path = "crates/vapor-providers" }
 vapor-store = { version = "0.7.35", path = "crates/vapor-store" }
+vapor-device = { version = "0.7.35", path = "crates/vapor-device" }
 vapor-files = { version = "0.7.35", path = "crates/vapor-files" }
 vapor-search = { version = "0.7.35", path = "crates/vapor-search" }
 vapor-app-core = { version = "0.7.35", path = "crates/vapor-app-core" }

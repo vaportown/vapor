@@ -15,6 +15,8 @@ pub mod manifest;
 mod objects;
 pub use objects::{Audit, Facts, Staged, backup};
 pub mod screening;
+#[cfg(feature = "sealed-files")]
+pub mod sealed;
 
 pub use vapor_os::import_file::{ImportFile, open_for_import};
 
