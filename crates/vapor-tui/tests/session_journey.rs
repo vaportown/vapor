@@ -3507,7 +3507,7 @@ fn side_panel_retains_an_unconfirmed_send_without_repeating_it_on_enter() {
         assert_eq!(state.handle_key(KeyCode::Enter), None);
     }
     assert_eq!(state.draft, "Check the release");
-    let text = session_frame(&state);
+    let text = checkpoint(&state, 54, "side-unconfirmed.svg");
     assert!(
         text.contains("Check Rex") && text.contains("Ctrl+R retry") && !text.contains("Enter send"),
         "{text}"
@@ -3532,17 +3532,18 @@ fn side_panel_retains_an_unconfirmed_send_without_repeating_it_on_enter() {
 
 // spec[verify ui.action.gesture]
 #[test]
-fn side_panel_failed_launch_keeps_the_draft_and_can_retry() {
+fn side_panel_rejected_launch_keeps_the_draft_and_can_retry() {
     let mut state = send_from_side_panel();
-    state.finish_dispatch("Check the release", Err("Rex is unavailable".into()));
+    state.finish_dispatch(
+        "Check the release",
+        Err("vapord /v1/dispatch returned HTTP 400".into()),
+    );
     assert_eq!(state.editor, vapor_app_core::InputMode::Composer);
     assert_eq!(state.draft, "Check the release");
     assert_eq!(state.selected_task().unwrap().id, "old");
     let error = checkpoint(&state, 54, "side-retry.svg");
     assert!(
-        error.contains("Rex is unavailable")
-            && error.contains("Enter send")
-            && error.contains("Esc close"),
+        error.contains("HTTP 400") && error.contains("Enter send") && error.contains("Esc close"),
         "{error}"
     );
     assert_eq!(

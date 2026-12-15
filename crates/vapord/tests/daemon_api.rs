@@ -1468,6 +1468,7 @@ struct MockRexState {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+    process_checks: Vec<String>,
     /// Blocks whose program has ended.
     exited: Vec<String>,
     split_receipt: Option<(
@@ -2038,13 +2039,9 @@ impl RexClient for MockRexClient {
         _session_id: &str,
         block_id: &str,
     ) -> Result<Option<BlockProcess>, String> {
-        let exited = self
-            .inner
-            .lock()
-            .unwrap()
-            .exited
-            .iter()
-            .any(|b| b == block_id);
+        let mut st = self.inner.lock().unwrap();
+        st.process_checks.push(block_id.into());
+        let exited = st.exited.iter().any(|b| b == block_id);
         Ok(Some(if exited {
             BlockProcess::Exited
         } else {
@@ -4312,6 +4309,40 @@ async fn terminal_dispatch_keeps_the_panel_and_verifies_both_owners_before_reuse
         for window in &st.sessions[0].windows {
             assert_eq!(window.block_ids.len(), 18);
         }
+    }
+
+    // A manual split can put the first tab over the limit. An exited pane
+    // there must not hide a usable one in the full overflow tab.
+    attach(&state, &replacement, "finished-main").await;
+    end_session(&state, "finished-main");
+    attach(&state, &next, "finished-spare").await;
+    end_session(&state, "finished-spare");
+    let main_block = replacement.rex_block.unwrap();
+    let spare_block = next.rex_block.unwrap();
+    {
+        let mut st = mock.inner.lock().unwrap();
+        st.exited.extend([main_block.clone(), spare_block.clone()]);
+        st.process_checks.clear();
+    }
+    mock.split_block(
+        "station",
+        "terminal",
+        panel,
+        SplitDirection::Right,
+        "",
+        "shell",
+        "",
+        ProviderKind::Codex,
+    )
+    .unwrap();
+    let latest = launch("check after a manual split").await;
+    assert_eq!(latest.rex_window, overflow.rex_window);
+    {
+        let st = mock.inner.lock().unwrap();
+        assert!(!st.process_checks.contains(&main_block));
+        assert_eq!(st.closed.last(), Some(&spare_block));
+        assert_eq!(st.sessions[0].windows.len(), 2);
+        assert_eq!(st.sessions[0].windows[0].block_ids.len(), 19);
     }
     server.abort();
     let _ = server.await;

@@ -2159,7 +2159,7 @@ impl DaemonState {
             }
             for (wi, window) in session.windows.iter().enumerate() {
                 let matches = if panel.is_some() {
-                    window.id == window_key
+                    window.id == window_key && panel::valid_layout(window)
                 } else {
                     window_in_bucket_family(window, window_key)
                 };

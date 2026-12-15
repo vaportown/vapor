@@ -2053,6 +2053,20 @@
       "after": "and ignores ldd",
       "expect": ["install.glibc", "install.platforms"]
     },
+    "setup.prompt": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Leave out --open.",
+      "after": "Add --open.",
+      "expect": ["install.directory", "install.first-run"]
+    },
+    "setup.heading": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "### Ask your agent",
+      "after": "### Give the request to your agent",
+      "expect": []
+    },
     "install.directory-guide": {
       "kind": "document",
       "path": "README.md",

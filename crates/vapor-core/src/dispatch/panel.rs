@@ -73,16 +73,19 @@ fn room(slots: &[RexBlockSlot], candidate: &RexBlockSlot, right: bool) -> bool {
     })
 }
 
-fn split<'a>(window: &'a RexWindowInfo, block: &str) -> Option<(&'a str, SplitDirection, bool)> {
+/// An oversized or incomplete tab cannot take a split, even if an owner
+/// has exited. The host can skip process checks for the entire tab.
+#[must_use]
+pub fn valid_layout(window: &RexWindowInfo) -> bool {
     let slots = &window.slots;
     // The two sides of a shared edge can round to adjacent thousandths.
     let overlaps = |a: &RexBlockSlot, b: &RexBlockSlot| {
         a.x.max(b.x).saturating_add(1) < a.x.saturating_add(a.w).min(b.x.saturating_add(b.w))
             && a.y.max(b.y).saturating_add(1) < a.y.saturating_add(a.h).min(b.y.saturating_add(b.h))
     };
-    if slots.len() > ROWS * COLUMNS
-        || slots.len() != window.block_ids.len()
-        || slots.iter().enumerate().any(|(i, slot)| {
+    slots.len() <= ROWS * COLUMNS
+        && slots.len() == window.block_ids.len()
+        && !slots.iter().enumerate().any(|(i, slot)| {
             slot.w < 2
                 || slot.h < 2
                 || slot.x.saturating_add(slot.w) > 1001
@@ -93,9 +96,13 @@ fn split<'a>(window: &'a RexWindowInfo, block: &str) -> Option<(&'a str, SplitDi
                     .iter()
                     .any(|s| s.block_id == slot.block_id || overlaps(slot, s))
         })
-    {
+}
+
+fn split<'a>(window: &'a RexWindowInfo, block: &str) -> Option<(&'a str, SplitDirection, bool)> {
+    if !valid_layout(window) {
         return None;
     }
+    let slots = &window.slots;
     if slots.len() < ROWS * COLUMNS {
         let direction = |slot: &RexBlockSlot| {
             let wide = slot.w >= slot.h || slot.w >= 600;
