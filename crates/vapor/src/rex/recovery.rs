@@ -177,7 +177,7 @@ pub(crate) async fn prepare(id: &str) -> Result<Box<Checkpoint>, String> {
 
 pub(crate) async fn claim(
     client: &VaporClient,
-    config: &RunnerConfig,
+    config: &mut RunnerConfig,
     item: &Checkpoint,
 ) -> Result<bool, String> {
     let block = super::RexEnv::detect()
@@ -195,7 +195,7 @@ pub(crate) async fn claim(
         // A CLI update can precede the daemon's idle restart. Earlier
         // daemons can adopt an ordinary session in its original pane.
         None if item.block == claim.block && item.replacement.is_none() => {
-            restore_with_earlier_host(client, &claim, item).await?
+            restore_with_earlier_host(client, &claim, item, config).await?
         }
         None => return Err("Update the local Vapor service to restore a missing pane.".into()),
     };
@@ -206,6 +206,7 @@ async fn restore_with_earlier_host(
     client: &VaporClient,
     claim: &Claim,
     item: &Checkpoint,
+    config: &mut RunnerConfig,
 ) -> Result<bool, String> {
     use vapor_proto::{AttachTaskRequest, TaskState};
     use vapor_providers::rex_recovery::{competing, eligible};
@@ -241,23 +242,30 @@ async fn restore_with_earlier_host(
     let settings = store
         .consume(item)
         .map_err(|_| "This recovery changed or already ran.")?;
-    if prior.is_some() {
-        client
-            .attach_task(
-                owner,
-                &AttachTaskRequest {
-                    session_id: claim.session.clone(),
-                    pid: claim.pid,
-                    host_id: Some(item.host.clone()),
-                    account_id: item.account.clone(),
-                    rex_block: Some(claim.block.clone()),
-                    native_session_id: Some(item.conversation.clone()),
-                },
-            )
-            .await?;
-    }
-    Ok(settings.continue_work
-        && prior.is_some_and(|t| t.state == TaskState::Working && t.attention.is_none()))
+    let Some(task) = prior else {
+        // An older service cannot carry a late Off decision to a fresh
+        // registration. Cap this launch before it can install a review hook.
+        config.approvals.mode = ApprovalMode::Off;
+        config.native_auto_review = false;
+        config.auto_approve_folder = false;
+        config.auto_continue = false;
+        config.auto_followup = false;
+        return Ok(false);
+    };
+    client
+        .attach_task(
+            owner,
+            &AttachTaskRequest {
+                session_id: claim.session.clone(),
+                pid: claim.pid,
+                host_id: Some(item.host.clone()),
+                account_id: item.account.clone(),
+                rex_block: Some(claim.block.clone()),
+                native_session_id: Some(item.conversation.clone()),
+            },
+        )
+        .await?;
+    Ok(settings.continue_work && task.state == TaskState::Working && task.attention.is_none())
 }
 
 pub(crate) fn apply(config: &mut RunnerConfig, item: &Checkpoint) -> Result<(), String> {

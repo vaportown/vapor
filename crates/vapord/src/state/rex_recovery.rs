@@ -44,12 +44,13 @@ impl DaemonState {
                 .or_else(|| item.earlier_terminal.clone())
                 .ok_or_else(conflict)?;
             let prior = tasks.get(&id);
+            let fresh_id = format!("session-{}", req.session.0);
             if !prior.as_ref().map_or(after_upgrade, |t| eligible(t, &item))
                 || tasks.archiving_sessions.contains(&id)
                 || tasks.controlling_panes.contains(&item.block)
                 || req.session == item.session
                 || tasks.id_for_session(&req.session.0).is_some()
-                || tasks.get(&format!("session-{}", req.session.0)).is_some()
+                || tasks.get(&fresh_id).is_some()
                 || tasks
                     .records()
                     .any(|other| competing(other, &item, &req.block, &id))
@@ -64,7 +65,25 @@ impl DaemonState {
             // The earlier service can discard a terminal while Rex is closed.
             // Reserve the conversation under a new registration before releasing
             // the lock. Never resurrect the deleted row or infer work from it.
-            let mut task = prior.unwrap_or_else(|| {
+            let mut task = if let Some(task) = prior {
+                task
+            } else {
+                // Off could have arrived after the last checkpoint. The new
+                // registration has no verified setting. Start it with Off
+                // before any wrapper or approval hook can use the new ID.
+                let created_at_secs = Self::now_secs();
+                let subject = vapor_proto::session_approval::Subject {
+                    host_id: item.host.0.clone(),
+                    task_id: fresh_id,
+                    created_at_secs,
+                    session_id: req.session.0.clone(),
+                };
+                if !matches!(
+                    db.change_session_approval(&subject, 1, false),
+                    Ok(Some((_, false)))
+                ) {
+                    return Err(conflict());
+                }
                 tasks.adopt_with_title(
                     &AdoptSessionRequest {
                         pid: req.pid,
@@ -79,10 +98,10 @@ impl DaemonState {
                     },
                     Some(item.host.clone()),
                     None,
-                    Self::now_secs(),
+                    created_at_secs,
                     item.provider.as_str().to_owned(),
                 )
-            });
+            };
             reopen(&mut task, req, pane, &item.account, &item.conversation);
             tasks.upsert(task.clone());
             tasks.flush(&db, Self::now_secs())?;

@@ -440,8 +440,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At 2a15e774 with sizes from CI run 49611259759, scripts/runtime-sizes.py accepted the GNU, both musl, and Apple silicon packages at each updated limit, and rejected one byte above each runtime, combined, or 6 MiB Trail cap. Synthetic commands shared one inode and the plugin host used another. Both scripts/test-release-archive.py paths run the same check before package_only. cargo test --workspace --test release_limits passed both tests and the guide table matches jq output. Historical measurements are unchanged.",
-    "fingerprint": "81b8e5fe4de28b5e7c00b9a75d85904ca2374a203c3184607d305b20d648b28d"
+    "evidence": "At abccabee with sizes from CI run 49621229120, scripts/runtime-sizes.py accepted the GNU, both musl, and Apple silicon packages at each updated limit, and rejected one byte above each runtime, combined, or 6 MiB Trail cap. Synthetic commands shared one inode and the plugin host used another. Both scripts/test-release-archive.py paths run the same check before package_only. Both release_limits tests passed in cargo test --workspace and the guide table matches jq output. The GNU runtime and plugin host measured 25,845,840 bytes, within 24.75 MiB. Historical measurements are unchanged.",
+    "fingerprint": "bd8dc0f30e85b316e1aee39bc5f8bcdef3e74c278c40cd3007066b64d626fada"
   },
   "release.shares": {
     "assessment": "supported",
@@ -476,8 +476,8 @@
   "rex.recovery": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "On 34c8e1a2 with state/rex_recovery.rs blob abd8ea5b, scripts/test-rex-recovery.py reopened three synthetic conversations on an isolated Rex server after graceful and forced restarts, a late service, an interrupted tab launch, and loss of the layout. The wrapper crash left focus and a draft in the old shell. Only working clients received a continuation. Approval wait, normal exit, pane close, and opt-out stayed idle or closed. The daemon unit test vetoed a stale working checkpoint after Vapor Approve was turned off. With 0.7.35, the test quit Rex twice and upgraded while it was closed. All three saved conversations reopened in place, two with fresh registrations. None received a prompt. Both services refused a missing registration without enrollment evidence and a different Rex host.",
-    "fingerprint": "9e3451042c6a8c5f36e4cba5b087e760dc44f8247ec6c545f6583bf2622c83e1"
+    "evidence": "At abccabee with registration changes (client/session_approval.rs 58dd86f3, state/rex_recovery.rs daeb15f6), the managed and stale reply regression failed before the fix and passed with all ten subscription tests. The isolated scripts/test-rex-recovery.py kept the three conversations through quits, forced restarts, lost layout, late service, and a wrapper crash. The old shell kept its draft and focus. Only working clients received a prompt. Idle, approval wait, normal exit, deliberate close, and opt-out stayed idle or closed. After two Rex quits with 0.7.35 and an upgrade, Auto had been enabled but both new registrations had Vapor Approve off in the store. The same loss on 0.7.35 suppressed automatic answers. Neither path prompted or replayed a prior request. Missing enrollment and a different host were refused.",
+    "fingerprint": "8ac750e77b6b1ebd6d83947fb3b17cd19ac92b8a7939362207f3f31b76503149"
   },
   "rotation.handoff": {
     "assessment": "supported",

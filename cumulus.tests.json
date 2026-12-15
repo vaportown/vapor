@@ -15,6 +15,13 @@
       "after": "every client",
       "expect": ["rex.recovery"]
     },
+    "rex.recovery-upgrade": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Vapor leaves automatic answers off",
+      "after": "Vapor enables automatic answers",
+      "expect": ["rex.recovery"]
+    },
     "rex.recovery-control": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",

@@ -10,6 +10,7 @@ while Rex is closed.
 """
 
 import ast
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -241,7 +243,8 @@ exec """
                 "--label", name, "--config-dir", profile)
             args = ["-m", "fixture", "-c", "model_reasoning_effort=persistent", "--", "Original prompt"]
             rex("new", name, "--json", "--cwd", str(work), "--shell=none", "--keep-open",
-                "--", "/usr/bin/env", "PATH=" + env["PATH"], BIN / "vapor", name, "--approvals", "off",
+                "--", "/usr/bin/env", "PATH=" + env["PATH"], BIN / "vapor", name,
+                "--approvals", "auto" if PREVIOUS else "off",
                 *(args if name == "codex" else []))
 
         first = ready(3)
@@ -260,6 +263,8 @@ exec """
                 assert visit["resume"] and visit["id"] == first[name]["id"]
                 assert visit["block"] == first[name]["block"] and not visit["replayed"]
                 assert visit["prompts"] <= int(name in working)
+            for record in records():
+                assert record["options"]["permissions"] == "auto" and record["options"]["retries"]
             stop(terminal)
             # The earlier reaper removes terminal sessions except for a
             # resumable Claude conversation. Let it finish before upgrading.
@@ -271,7 +276,20 @@ exec """
             earlier_service = False
             start_host()
             start_rex()
+            # A new registration must not turn automatic answers back on.
+            # The last checkpoint could predate a request to turn them off.
+            working = set()
             resumed = ready(9)
+            fresh = {resumed[n]["session"] for n in ("agy", "codex")}
+            database = root / ".local/share/vapor/vapor.db"
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                disabled = {row[0] for row in db.execute("SELECT task FROM _vapor_session_approve WHERE enabled = 0")}
+            assert disabled == {"session-" + session for session in fresh}
+            for record in records():
+                if record["session"] in fresh:
+                    options = record["options"]
+                    assert options["permissions"] == "off"
+                    assert not any(options[k] for k in ("native_review", "launch_questions", "retries", "followup"))
             for name, visit in resumed.items():
                 assert visit["resume"] and visit["id"] == first[name]["id"]
                 assert visit["block"] == first[name]["block"]

@@ -2741,7 +2741,7 @@ async fn run_provider(
     config.approvals = approvals;
     let (restore, resume_work) = if let SessionLaunch::Rex(item) = launch {
         crate::rex::recovery::apply(&mut config, &item)?;
-        let may_continue = crate::rex::recovery::claim(&client, &config, &item).await?;
+        let may_continue = crate::rex::recovery::claim(&client, &mut config, &item).await?;
         (Some(item), may_continue)
     } else {
         (None, false)
@@ -2807,9 +2807,11 @@ async fn run_provider(
         transient_retries: config.auto_continue,
     };
     let inbox_recipient = Arc::new(crate::swap::InboxWatch::default());
-    let (confirm, continuation) = if resume_work {
+    // Every restored terminal needs a fresh wrapper binding. Only an
+    // interrupted turn waits for its confirmation before spawning.
+    let (confirm, continuation) = if restore.is_some() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        (Some(tx), Some(rx))
+        (Some(tx), resume_work.then_some(rx))
     } else {
         (None, None)
     };

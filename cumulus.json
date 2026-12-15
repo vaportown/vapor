@@ -27,7 +27,8 @@
         {"path": "crates/vapor/src/swap.rs", "contains": "let working = tracker.is_working()"},
         {"path": "crates/vapor/src/swap.rs", "contains": "let prompt = vapor_providers::interrupted::CONTINUE_PROMPT;"},
         {"path": "crates/vapor/src/client/session_approval.rs", "contains": "ready.try_send(gate.current())"},
-        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "earlier_host && sub.first_terminal(current, &status.subject)"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "sub.first_terminal(current, &status.subject) && earlier_host"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "contains": "synchronize(&client, &endpoint, &sub, initial.is_some())"},
         {"path": "crates/vapord/src/state/rex_recovery.rs"},
         {"path": "crates/vapord/src/rex_client.rs", "contains": "Launch::Recovery(_) => {"},
         {"path": "crates/vapord/src/tasks.rs", "line": "let working = task.state == TaskState::Working && task.attention.is_none();"}
@@ -1888,7 +1889,7 @@
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.375},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.625},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 19.625},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.125},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.875},
