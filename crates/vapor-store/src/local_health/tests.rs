@@ -526,6 +526,106 @@ fn concurrent_starts_share_one_opt_in_without_losing_a_permit_on_last_close() {
     assert!(permits.iter().all(|p| !p.active()));
 }
 
+// spec[verify health.review.outcomes]
+// spec[verify health.development.local]
+#[test]
+fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let other = fixture.health().writer().unwrap().unwrap();
+    let record = |outcome| Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome,
+        reached_person: false,
+        cause: None,
+        review_ms: (outcome == ReviewOutcome::Approved).then_some(17),
+        person_ms: None,
+        timing: None,
+    };
+    let send = |outcome| writer.append(context(), &record(outcome), Some("request"), "v", 10);
+    assert!(send(ReviewOutcome::Reviewing).unwrap());
+    other.db.exec_batch("BEGIN IMMEDIATE").unwrap();
+    observer::write_queued(
+        || send(ReviewOutcome::Approved),
+        || Duration::ZERO,
+        |_| other.db.exec_batch("ROLLBACK").unwrap(),
+    );
+    let stats = host.read(context(), "v", 11).unwrap().current.approvals;
+    assert_eq!((stats.auto, stats.approved, stats.reviewing), (1, 1, 0));
+    assert_eq!(stats.review_ms.p95, Some(17));
+
+    other.db.exec_batch("BEGIN IMMEDIATE").unwrap();
+    observer::write_queued(
+        || {
+            writer.append(
+                context(),
+                &record(ReviewOutcome::Approved),
+                Some("late"),
+                "v",
+                12,
+            )
+        },
+        || Duration::ZERO,
+        |_| {
+            other.db.exec_batch("ROLLBACK").unwrap();
+            host.configure(false).unwrap();
+            host.configure(true).unwrap();
+        },
+    );
+    assert_eq!(
+        host.read(context(), "v", 13).unwrap().current.observations,
+        0
+    );
+}
+
+#[test]
+fn session_writer_shares_one_lock_wait_across_a_backlog_and_skips_other_errors() {
+    use std::cell::Cell;
+    use std::time::Duration;
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let other = host.writer().unwrap().unwrap();
+    other.db.exec_batch("BEGIN IMMEDIATE").unwrap();
+    let elapsed = Cell::new(Duration::ZERO);
+    let send = || {
+        writer.append(
+            context(),
+            &switch(SwitchOutcome::Continued, 8),
+            None,
+            "v",
+            10,
+        )
+    };
+    for _ in 0..64 {
+        observer::write_queued(
+            send,
+            || elapsed.get(),
+            |step| {
+                assert!(!step.is_zero());
+                elapsed.set(elapsed.get() + step);
+                assert!(elapsed.get() <= Duration::from_millis(150));
+            },
+        );
+    }
+    assert_eq!(elapsed.get(), Duration::from_millis(150));
+    other.db.exec_batch("ROLLBACK").unwrap();
+    observer::write_queued(send, || elapsed.get(), |_| panic!("expired"));
+    assert_eq!(
+        host.read(context(), "v", 11).unwrap().current.observations,
+        1
+    );
+    observer::write_queued(
+        || Err("database is locked".into()),
+        || Duration::ZERO,
+        |_| panic!("a message cannot identify a SQLite error"),
+    );
+}
+
 #[test]
 fn observers_do_not_wait_for_a_busy_writer() {
     let fixture = Fixture::new();
