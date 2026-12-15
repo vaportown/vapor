@@ -299,6 +299,16 @@ impl DaemonState {
     }
 
     /// Loads summarized health metrics for every harness in `accounts` from `vapor-store`.
+    fn overlay_probe_diagnostic(&self, summary: &mut HarnessHealthSummary) {
+        if let Some(diag) = self.probe_diagnostic(&summary.account_id) {
+            summary.last_probe_attempt_secs = Some(diag.last_attempt_secs);
+            if diag.consecutive_failures > 0 {
+                summary.probe_consecutive_failures = Some(diag.consecutive_failures);
+                summary.last_probe_error = diag.last_error;
+            }
+        }
+    }
+
     pub(crate) fn load_health_summaries(
         &self,
         accounts: &[AccountRecord],
@@ -312,13 +322,7 @@ impl DaemonState {
         let mut map = BTreeMap::new();
         for acc in accounts {
             let mut summary = summarize_harness_health(acc, &events, now_secs);
-            if let Some(diag) = self.probe_diagnostic(&acc.id) {
-                summary.last_probe_attempt_secs = Some(diag.last_attempt_secs);
-                if diag.consecutive_failures > 0 {
-                    summary.probe_consecutive_failures = Some(diag.consecutive_failures);
-                    summary.last_probe_error = diag.last_error;
-                }
-            }
+            self.overlay_probe_diagnostic(&mut summary);
             map.insert(acc.id.clone(), summary);
         }
         map
@@ -373,7 +377,9 @@ impl DaemonState {
         let events = db
             .load_harness_health_events_for(&account.id, since)
             .map_err(io::Error::other)?;
-        Ok(Some(summarize_harness_health(&account, &events, now)))
+        let mut summary = summarize_harness_health(&account, &events, now);
+        self.overlay_probe_diagnostic(&mut summary);
+        Ok(Some(summary))
     }
 
     /// Best-effort helper to record an internal health observation without failing callers.

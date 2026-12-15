@@ -510,20 +510,98 @@ pub(crate) struct ProbeDiagnostic {
     pub last_error: Option<String>,
 }
 
-fn sanitize_probe_error(raw: &str) -> String {
-    let collapsed = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>();
-    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
-    const MAX_CHARS: usize = 160;
-    if trimmed.chars().count() <= MAX_CHARS {
-        trimmed
-    } else {
-        let mut out: String = trimmed.chars().take(MAX_CHARS - 1).collect();
-        out.push('…');
-        out
+/// Maps raw subprocess or RPC probe errors into bounded, secret-free diagnostic categories.
+/// Never echoes raw subprocess stderr, JSON-RPC error bodies, paths, or credentials.
+pub(crate) fn classify_probe_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("claude auth status") {
+        return "claude auth status unavailable or timed out".into();
     }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        if let Some(secs) = extract_timeout_secs(&lower) {
+            return format!("usage probe timed out after {secs}s");
+        }
+        return "usage probe timed out".into();
+    }
+    if lower.contains("failed to spawn")
+        || lower.contains("no such file or directory")
+        || lower.contains("program not found")
+        || lower.contains("binary not found")
+    {
+        return "CLI binary unavailable or failed to start".into();
+    }
+    if lower.contains("failed with status") || lower.contains("exited with") {
+        if let Some(code) = extract_exit_code(&lower) {
+            return format!("CLI exited with status {code}");
+        }
+        return "CLI exited with non-zero status".into();
+    }
+    if lower.contains("json-rpc") || lower.contains("app-server") && lower.contains("error") {
+        if let Some(code) = extract_signed_code(&lower) {
+            return format!("app-server returned JSON-RPC error ({code})");
+        }
+        return "app-server returned JSON-RPC error".into();
+    }
+    if lower.contains("not logged in")
+        || lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        return "authentication check failed".into();
+    }
+    if lower.contains("parse")
+        || lower.contains("invalid json")
+        || lower.contains("unexpected eof")
+        || lower.contains("closed")
+        || lower.contains("empty")
+        || lower.contains("missing")
+    {
+        return "unexpected or malformed usage response".into();
+    }
+    "usage probe failed".into()
+}
+
+fn extract_timeout_secs(lower: &str) -> Option<u64> {
+    let after = lower.split("after ").nth(1)?;
+    let token = after.split_whitespace().next()?;
+    if let Some(ms) = token.strip_suffix("ms") {
+        return ms.parse::<u64>().ok().map(|v| v.div_ceil(1000).max(1));
+    }
+    if let Some(s) = token.strip_suffix('s') {
+        return s.parse::<u64>().ok().filter(|&v| v > 0);
+    }
+    None
+}
+
+fn extract_exit_code(lower: &str) -> Option<i32> {
+    for marker in ["exit status: ", "exit code: ", "with status ", "status: "] {
+        if let Some(tail) = lower.split(marker).nth(1) {
+            let token: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = token.parse::<i32>() {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn extract_signed_code(lower: &str) -> Option<i64> {
+    for marker in ["code ", "code=", "code:", "("] {
+        if let Some(tail) = lower.split(marker).nth(1) {
+            let num: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if let Ok(code) = num.parse::<i64>() {
+                return Some(code);
+            }
+        }
+    }
+    None
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -4544,7 +4622,6 @@ impl DaemonState {
             for stored in lifted {
                 self.emit_event(PoolEvent::AccountUpdated(stored));
             }
-            self.request_background_probe();
         }
         Ok(())
     }
@@ -4734,10 +4811,11 @@ impl DaemonState {
         self.inner.runtime.probe_wake.notify_one();
     }
 
-    fn record_probe_outcomes(&self, outcomes: Vec<crate::probe::ProbeOutcome>) {
-        if outcomes.is_empty() {
-            return;
-        }
+    fn record_probe_outcomes(
+        &self,
+        outcomes: Vec<crate::probe::ProbeOutcome>,
+        live_ids: &std::collections::HashSet<AccountId>,
+    ) {
         let now = Self::now_secs();
         self.inner
             .runtime
@@ -4746,7 +4824,11 @@ impl DaemonState {
         let Ok(mut guard) = self.inner.runtime.probe_diagnostics.lock() else {
             return;
         };
+        guard.retain(|id, _| live_ids.contains(id));
         for outcome in outcomes {
+            if !live_ids.contains(&outcome.account_id) {
+                continue;
+            }
             match outcome.error {
                 None => {
                     let prev_failures = guard
@@ -4769,7 +4851,7 @@ impl DaemonState {
                     );
                 }
                 Some(raw_err) => {
-                    let error = sanitize_probe_error(&raw_err);
+                    let error = classify_probe_error(&raw_err);
                     let entry =
                         guard
                             .entry(outcome.account_id.clone())
@@ -4837,9 +4919,9 @@ impl DaemonState {
             if current {
                 continue;
             }
-            let (row, home, bin) = (row.clone(), home.to_owned(), bin.to_owned());
+            let (row, bin) = (row.clone(), bin.to_owned());
             let observed =
-                crate::blocking::run(move || NativeCodexDisplay::observe(&row, &home, &bin, now))
+                crate::blocking::run(move || NativeCodexDisplay::observe(&row, &bin, now))
                     .await
                     .ok()
                     .flatten();
@@ -5008,7 +5090,11 @@ impl DaemonState {
             .collect();
         self.refresh_native_codex_display(&fallback_codex, codex_bin, home_dir, now)
             .await;
-        self.record_probe_outcomes(pass.outcomes);
+        let live_ids: std::collections::HashSet<AccountId> = {
+            let ledger = self.inner.ledger.read().await;
+            ledger.accounts().map(|a| a.id.clone()).collect()
+        };
+        self.record_probe_outcomes(pass.outcomes, &live_ids);
         let updated = pass.updated;
         let logins = pass.logins;
         let mut native_codex = Vec::new();
@@ -5768,6 +5854,7 @@ impl DaemonState {
             for account in lifted {
                 self.emit_event(PoolEvent::AccountUpdated(account));
             }
+            self.request_background_probe();
         }
         if let Some(ref lease) = lease {
             self.emit_event(PoolEvent::LeaseAcquired(lease.clone()));
@@ -6101,21 +6188,21 @@ impl DaemonState {
         })
     }
 
-    /// Spawns the background usage prober task that probes on startup, on schedule,
-    /// on wall-clock wake jumps, and early when limits expire or a session hits a limit.
+    /// Spawns the background usage prober task that runs an initial startup pass through
+    /// `SharedPass`, polls on schedule, detects wall-clock sleep-wake jumps, and wakes
+    /// early (debounced) when limits expire during routing or a session hits a limit.
     pub fn spawn_prober(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
         spawn_background(async move {
-            let startup_delay = interval.min(Duration::from_secs(2));
+            let interval = interval.max(Duration::from_millis(100));
             let debounce_secs = interval.min(Duration::from_secs(10)).as_secs();
-            let poll_step = interval.min(Duration::from_secs(15));
+            let poll_step = interval
+                .min(Duration::from_secs(15))
+                .max(Duration::from_millis(50));
             let pass_wait = interval.max(Duration::from_secs(60));
 
-            // Initial startup pass so fresh readings appear within seconds of daemon launch.
-            tokio::select! {
-                _ = tokio::time::sleep(startup_delay) => {}
-                _ = state.inner.runtime.probe_wake.notified() => {}
-            }
+            // Run the single startup pass immediately via `SharedPass` so concurrent
+            // startup `POST /v1/probe` callers coalesce instead of probing twice.
             if let Err(err) = state.probe_local_usage_shared(pass_wait).await {
                 eprintln!("vapord: startup usage probe failed: {err}");
             }
@@ -6155,7 +6242,8 @@ impl DaemonState {
                     .runtime
                     .last_probe_wall_secs
                     .load(Ordering::Relaxed);
-                let due_interval = mono_elapsed >= interval || wall_elapsed >= interval.as_secs();
+                let due_interval =
+                    mono_elapsed >= interval || Duration::from_secs(wall_elapsed) >= interval;
                 let due_event = pending_wake && now_wall.saturating_sub(last_done) >= debounce_secs;
                 if due_interval || wake_jump || due_event {
                     pending_wake = false;

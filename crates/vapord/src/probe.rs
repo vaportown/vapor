@@ -3,14 +3,14 @@
 
 //! Local best-effort usage prober for `vapord` (`POST /v1/probe`).
 //!
-//! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 10-second timeout
+//! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 15-second timeout
 //!   and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, parsing output via
 //!   [`vapor_providers::antigravity::parse_agy_usage_json`].
 //! - For [`ProviderKind::Claude`]: runs native zero-turn `/usage` probing via
-//!   [`vapor_providers::claude_usage::probe_claude_usage_sync`] (10s timeout), falling
+//!   [`vapor_providers::claude_usage::probe_claude_usage_sync`] (15s timeout), falling
 //!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
 //! - For [`ProviderKind::Codex`]: runs native `app-server` JSON-RPC probing via
-//!   [`vapor_providers::codex_rpc::probe_codex_usage_sync`] (10s timeout), falling
+//!   [`vapor_providers::codex_rpc::probe_codex_usage_sync`] (15s timeout), falling
 //!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
 
 use crate::trail::Identity;
@@ -353,7 +353,7 @@ pub(crate) async fn probe_observations(
                             ProbeOutcome {
                                 account_id: account.id.clone(),
                                 observed_at_secs: now_secs,
-                                error: None,
+                                error: if discard { None } else { probe_error },
                             },
                         );
                         return (readiness_changed || had_usage)
@@ -362,14 +362,19 @@ pub(crate) async fn probe_observations(
                     usage.map(|u| (u, identity))
                 }
                 ProviderKind::Codex => {
+                    let pre_stamp = profile
+                        .and_then(vapor_providers::native_codex_display::ProfileStamp::read);
                     match probe_codex_usage_native(&bin, account.config_dir.as_deref(), now_secs)
                         .await
                     {
-                        Ok(r) => {
-                            if let Some(email) = r.email.clone()
+                        Ok(mut r) => {
+                            if r.verified_chatgpt
+                                && let Some(stamp) = pre_stamp
+                                && let Some(email) = r.email.clone()
                                 && let Some(display) =
                                     vapor_providers::native_codex_display::NativeCodexDisplay::capture_from_probe(
                                         &account,
+                                        stamp,
                                         email,
                                         r.plan.clone(),
                                         now_secs,
@@ -400,6 +405,18 @@ pub(crate) async fn probe_observations(
                             {
                                 account.readiness = vapor_proto::AccountReadiness::Ready;
                                 readiness_changed = true;
+                            } else if matches!(
+                                &account.readiness,
+                                vapor_proto::AccountReadiness::Limited {
+                                    resets_at_secs: Some(until),
+                                    reason,
+                                } if reason == vapor_core::ranking::LIMIT_SEEN && *until > now_secs
+                            ) {
+                                preserve_unreplaced_limit_windows(
+                                    account.usage.as_ref(),
+                                    &mut r.usage,
+                                    now_secs,
+                                );
                             }
                             Some((r.usage, identity))
                         }
@@ -560,7 +577,8 @@ fn stale_codex_session_limit(
         return false;
     }
 
-    // An ordinary meter cannot lift a separate model limit.
+    // An ordinary meter cannot lift a separate model limit, and a partial reading that
+    // drops an unexpired primary/weekly window or capped group cannot lift an active cap.
     let capped = |w: &QuotaWindow| {
         w.used >= BasisPoints::FULL && w.resets_at_secs.is_none_or(|at| at > now_secs)
     };
@@ -572,13 +590,23 @@ fn stale_codex_session_limit(
     {
         return false;
     }
-    let preserved_primary = previous_usage
-        .is_none_or(|previous| previous.five_hour.is_none() || fresh_usage.five_hour.is_some());
+    let has_capped_previous = previous_usage.is_some_and(|prev| {
+        prev.five_hour.iter().chain(&prev.weekly).any(capped)
+            || prev
+                .groups
+                .iter()
+                .any(|g| g.five_hour.iter().chain(&g.weekly).any(capped))
+    });
+    let preserved_windows = previous_usage.is_none_or(|prev| {
+        (prev.five_hour.is_none() || fresh_usage.five_hour.is_some())
+            && (prev.weekly.is_none() || fresh_usage.weekly.is_some())
+    });
     // When Codex confirms a brand-new 0%-used cycle resetting strictly after a long
-    // cooldown (>1h fallback), lift the stale limit even if the prior meter was <100%
-    // or already overwritten by an earlier probe.
+    // cooldown (>1h fallback) and no previous meter was capped or dropped, lift the stale
+    // limit even if the prior reading was <100%, already updated to 0%, or absent.
     if all_fresh_zero_past_limit
-        && preserved_primary
+        && !has_capped_previous
+        && preserved_windows
         && *limit_until > now_secs.saturating_add(FALLBACK_COOLDOWN_SECS)
     {
         return true;
@@ -607,6 +635,37 @@ fn stale_codex_session_limit(
         }
     }
     matched
+}
+
+/// While a `LIMIT_SEEN` cooldown stays active, carry forward any still-unexpired
+/// primary/weekly window or capped model group that a partial probe omitted so a
+/// subsequent probe cannot bypass the missing-window or model-group guards.
+fn preserve_unreplaced_limit_windows(
+    previous_usage: Option<&UsageSnapshot>,
+    fresh_usage: &mut UsageSnapshot,
+    now_secs: u64,
+) {
+    let Some(previous) = previous_usage else {
+        return;
+    };
+    let unexpired = |w: &QuotaWindow| w.resets_at_secs.is_none_or(|at| at > now_secs);
+    let capped = |w: &QuotaWindow| w.used >= BasisPoints::FULL && unexpired(w);
+    if fresh_usage.five_hour.is_none()
+        && let Some(prev_five) = previous.five_hour.as_ref().filter(|w| unexpired(w))
+    {
+        fresh_usage.five_hour = Some(prev_five.clone());
+    }
+    if fresh_usage.weekly.is_none()
+        && let Some(prev_week) = previous.weekly.as_ref().filter(|w| unexpired(w))
+    {
+        fresh_usage.weekly = Some(prev_week.clone());
+    }
+    for group in &previous.groups {
+        let group_capped = group.five_hour.iter().chain(&group.weekly).any(capped);
+        if group_capped && !fresh_usage.groups.iter().any(|g| g.name == group.name) {
+            fresh_usage.groups.push(group.clone());
+        }
+    }
 }
 
 async fn probe_claude_usage_native(
@@ -2427,7 +2486,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             &fresh_zero_cycle,
             now
         ));
-        // Still refuses to clear a <=1h fallback cooldown, a dropped primary window,
+        // Still refuses to clear a <=1h fallback cooldown, a dropped primary/weekly window,
         // a capped model group, or an operator timed hold.
         assert!(!stale_codex_session_limit(
             &one_hour_fallback,
@@ -2453,6 +2512,67 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             &fresh_zero_cycle,
             now
         ));
+
+        // Dropping a capped weekly window while returning an open five-hour window
+        // must never clear an active weekly cooldown.
+        let weekly_capped_with_open_five = UsageSnapshot {
+            observed_at_secs: now - 60,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::ZERO,
+                resets_at_secs: Some(now + 18_000),
+                window_secs: FIVE_HOUR_WINDOW_SECS,
+            }),
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 7_200),
+                window_secs: 604_800,
+            }),
+            groups: Vec::new(),
+            earned_reset_available: false,
+        };
+        let weekly_limit = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 7_200),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        let partial_five_only = UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::ZERO,
+                resets_at_secs: Some(now + 18_000),
+                window_secs: FIVE_HOUR_WINDOW_SECS,
+            }),
+            weekly: None,
+            groups: Vec::new(),
+            earned_reset_available: false,
+        };
+        assert!(!stale_codex_session_limit(
+            &weekly_limit,
+            Some(&weekly_capped_with_open_five),
+            &partial_five_only,
+            now
+        ));
+
+        // Across consecutive partial probes that drop five_hour or capped model groups,
+        // carrying forward unreplaced limit windows keeps Probe 2 from bypassing the guard.
+        for prior in [&both, &both_capped] {
+            assert!(!stale_codex_session_limit(
+                &limit_seen,
+                Some(prior),
+                &fresh_zero_cycle,
+                now
+            ));
+            let mut after_probe1 = fresh_zero_cycle.clone();
+            preserve_unreplaced_limit_windows(Some(prior), &mut after_probe1, now);
+            assert!(
+                !stale_codex_session_limit(
+                    &limit_seen,
+                    Some(&after_probe1),
+                    &fresh_zero_cycle,
+                    now + 120
+                ),
+                "Probe 2 must still see the carried-forward capped window or group"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2518,7 +2638,33 @@ done
             .find(|h| h.account_id == account.id)
             .unwrap();
         assert_eq!(row.probe_consecutive_failures, Some(1));
-        assert!(row.last_probe_error.is_some());
+        assert_eq!(
+            row.last_probe_error.as_deref(),
+            Some("CLI binary unavailable or failed to start")
+        );
+
+        // Classify probe errors without leaking secrets, stderr bodies, or ANSI/bidi sequences.
+        let leaky_stderr = "claude /usage probe failed with status exit status: 2: \
+            Authorization: Bearer sk-ant-api03-SECRETTOKEN \x1b[31mred\x1b[0m \u{202E}eyJhbGciOiJIUzI1NiJ9";
+        let classified_exit = crate::state::classify_probe_error(leaky_stderr);
+        assert_eq!(classified_exit, "CLI exited with status 2");
+        assert!(!classified_exit.contains("SECRETTOKEN"));
+        assert!(!classified_exit.contains("eyJ"));
+        assert!(!classified_exit.contains('\x1b'));
+        assert!(!classified_exit.contains('\u{202E}'));
+
+        let leaky_rpc = "codex app-server JSON-RPC error code -32603: Bearer top-secret-jwt";
+        let classified_rpc = crate::state::classify_probe_error(leaky_rpc);
+        assert_eq!(
+            classified_rpc,
+            "app-server returned JSON-RPC error (-32603)"
+        );
+        assert!(!classified_rpc.contains("top-secret-jwt"));
+
+        assert_eq!(
+            crate::state::classify_probe_error("claude /usage probe timed out after 15000ms"),
+            "usage probe timed out after 15s"
+        );
 
         // Successful probe clears diagnostics, clears the stale 0%-used cooldown,
         // and populates email + plan on the Vapor-created profile in a single app-server call.
