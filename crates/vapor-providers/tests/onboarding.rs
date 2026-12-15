@@ -479,3 +479,147 @@ fn early_native_recovery_preserves_hold_on_shared_seat_and_releases_distinct_sea
         first.id
     );
 }
+
+fn restore_retired_leases(ledger: &mut PoolLedger) -> AccountRecord {
+    use vapor_proto::{HostId, Lease, LeaseToken, ModelTier, SessionId};
+
+    let retired = AccountRecord {
+        id: AccountId(format!("codex:managed:{}", "a".repeat(64))),
+        config_dir: None,
+        readiness: AccountReadiness::SignedOut,
+        ..local()
+    };
+    ledger.upsert_account(retired.clone());
+    let lease = |i| Lease {
+        token: LeaseToken(i),
+        session_id: SessionId(format!("running-{i}")),
+        host_id: HostId("local".into()),
+        account_id: retired.id.clone(),
+        provider: ProviderKind::Codex,
+        tier: ModelTier::Standard,
+        acquired_at_secs: 1,
+        expires_at_secs: 300,
+    };
+    ledger.restore_leases(vec![lease(1), lease(2)], 2);
+    retired
+}
+
+#[test]
+fn codex_recovery_waits_for_the_last_retired_lease() {
+    use vapor_proto::LeaseToken;
+
+    let mut ledger = PoolLedger::new();
+    let blocked = AccountRecord {
+        readiness: AccountReadiness::Limited {
+            reason: "Duplicate provider seat".into(),
+            resets_at_secs: None,
+        },
+        ..local()
+    };
+    ledger.upsert_account(blocked.clone());
+    let scan = || {
+        let mut inventory = LocalAccountInventory::default();
+        inventory.add_native(local(), Some("b".repeat(64)), false);
+        inventory
+    };
+    // Even a comparison started before lease restoration must check the current ledger.
+    let delayed = scan();
+    let retired = restore_retired_leases(&mut ledger);
+    assert!(delayed.apply(&mut ledger, 3).changed.is_empty());
+    ledger.release(LeaseToken(1)).unwrap();
+    assert!(ledger.renew(LeaseToken(2), 4, 300));
+    assert!(scan().apply(&mut ledger, 5).changed.is_empty());
+    assert_eq!(ledger.get_account(&blocked.id), Some(&blocked));
+    ledger.release(LeaseToken(2)).unwrap();
+    assert_eq!(scan().apply(&mut ledger, 6).changed, [local()]);
+    assert_eq!(ledger.get_account(&retired.id), Some(&retired));
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_recovery_proves_a_single_blocked_profile_only_when_needed() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    use vapor_providers::onboarding::EnrollmentScan;
+
+    const CHILD: &str = "VAPOR_FIXTURE_CODEX_RECOVERY";
+    let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
+        let home = env::temp_dir().join(format!(
+            "vapor-codex-recovery-{:032x}",
+            rand::random::<u128>()
+        ));
+        let dir = home.join(".codex");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "").unwrap();
+        let bin = home.join("mock-codex");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) out='{}' ;;
+    *'"method":"account/read","params":{"refreshToken":false}}')
+        printf 'read ' >> calls
+        out='{"account":{"type":"chatgpt","email":"test@example.test","accountId":"seat"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        printf 'meter ' >> calls
+        out='{}'
+        [ -f verified ] && out='{"accountId":"seat"}' ;;
+    *) exit 1 ;;
+    esac
+    echo "{\"id\":$id,\"result\":$out}"
+done
+"#,
+            0o700,
+        );
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_recovery_proves_a_single_blocked_profile_only_when_needed",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env(CHILD, &home)
+            .env("VAPOR_CODEX_BIN", bin)
+            .status()
+            .unwrap();
+        let ran = dir.join("calls").is_file();
+        fs::remove_dir_all(home).unwrap();
+        assert!(result.success() && ran);
+        return;
+    };
+    let dir = home.join(".codex");
+    let mut ledger = PoolLedger::new();
+    let scan = |ledger: &mut PoolLedger, expected: &str| {
+        let calls = dir.join("calls");
+        fs::write(&calls, "").unwrap();
+        let result = EnrollmentScan::new(ledger).discover(&home).apply(ledger, 0);
+        assert_eq!(fs::read_to_string(calls).unwrap().trim(), expected);
+        result
+    };
+    let row = scan(&mut ledger, "read").response.imported.pop().unwrap();
+    assert_eq!(row.readiness, AccountReadiness::Ready);
+    for reason in ["Duplicate provider seat", "Local seat identity unavailable"] {
+        let blocked = AccountReadiness::Limited {
+            reason: reason.into(),
+            resets_at_secs: None,
+        };
+        ledger.set_account_readiness(&row.id, blocked.clone());
+        let mut active = ledger.clone();
+        restore_retired_leases(&mut active);
+        assert!(scan(&mut active, "read").changed.is_empty());
+        assert!(scan(&mut ledger, "read meter read").changed.is_empty());
+        assert_eq!(ledger.get_account(&row.id).unwrap().readiness, blocked);
+        fs::write(dir.join("verified"), "").unwrap();
+        assert_eq!(
+            scan(&mut ledger, "read meter read").changed,
+            std::slice::from_ref(&row)
+        );
+        assert!(scan(&mut ledger, "read").changed.is_empty());
+        fs::remove_file(dir.join("verified")).unwrap();
+    }
+}

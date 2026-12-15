@@ -73,7 +73,7 @@ pub fn discover_local_inventory(
     use std::time::{Duration, Instant};
     let mut out = LocalAccountInventory::default();
     let accounts = crate::import::discover_local_accounts(home);
-    let compare = accounts
+    let multiple_codex = accounts
         .iter()
         .filter(|r| r.provider == ProviderKind::Codex)
         .count()
@@ -119,6 +119,16 @@ pub fn discover_local_inventory(
             // report the candidate without attributing the current user's login to it.
             let stamp = ProfileStamp::read(path);
             let login = if same_user && !remaining.is_zero() {
+                // A former alias can be the last profile on disk. Its email alone
+                // cannot clear the block, even when there is no peer left to scan.
+                let compare = multiple_codex
+                    || (existing.iter().any(|row| {
+                        row.provider == ProviderKind::Codex
+                            && row.config_dir == record.config_dir
+                            && needs_verified_seat(&provider_readiness(row))
+                    }) && !existing.iter().any(|row| {
+                        row.host_id.is_none() && row.pinned_host.is_none() && retired_in_use(row)
+                    }));
                 codex_rpc::onboarding_login(&bin, path, compare, remaining)
             } else {
                 None
@@ -160,6 +170,11 @@ const RECHECK_SEAT: &str = "Checking local login";
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
+}
+
+fn needs_verified_seat(state: &AccountReadiness) -> bool {
+    duplicate_readiness(state)
+        || matches!(state, AccountReadiness::Limited { reason, .. } if reason == UNVERIFIED_SEAT)
 }
 
 fn blocked_until(row: &AccountRecord, now: u64) -> Option<u64> {
@@ -212,6 +227,10 @@ pub fn is_retired_managed_codex(account: &AccountRecord) -> bool {
     account.provider == ProviderKind::Codex
         && account.config_dir.is_none()
         && account.id.0.starts_with("codex:managed:")
+}
+
+fn retired_in_use(account: &AccountRecord) -> bool {
+    account.active_sessions > 0 && is_retired_managed_codex(account)
 }
 
 impl LocalAccountInventory {
@@ -278,6 +297,11 @@ impl LocalAccountInventory {
         // have been accounted for. A timed-out or undiscovered canonical login is unknown.
         let mut checked = std::collections::BTreeSet::new();
         let mut uncertain = BTreeMap::new();
+        // Retired rows have no native identity to compare. Recheck the ledger
+        // before releasing any alias, since discovery ran outside its lock.
+        let retired_lease_active = ledger
+            .accounts()
+            .any(|row| retired_in_use(row) && local(row));
         for c in &self.candidates {
             if c.record.provider == ProviderKind::Codex
                 && let Some(id) = existing(ledger, &c.record)
@@ -468,15 +492,14 @@ impl LocalAccountInventory {
                         // A missing or inconclusive comparison cannot clear a prior block.
                         let rechecking = matches!(readiness.as_ref(),
                             AccountReadiness::Limited { reason, .. } if reason == RECHECK_SEAT);
-                        let needs_identity = rechecking
-                            || duplicate_readiness(&readiness)
-                            || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == UNVERIFIED_SEAT);
+                        let needs_identity = rechecking || needs_verified_seat(&readiness);
                         // Only a previously eligible login can reuse the initial
                         // distinct-email check. Duplicate seats need a verified key.
                         let distinct_native = rechecking
                             && login.is_some()
                             && record.readiness == AccountReadiness::Ready;
                         let recovered = needs_identity
+                            && (rechecking || !retired_lease_active)
                             && complete_comparison
                             && (identity.is_some() || distinct_native);
                         if reason.is_none() && needs_identity && !recovered {
