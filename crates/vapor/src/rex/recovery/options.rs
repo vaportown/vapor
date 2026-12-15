@@ -1,0 +1,246 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Save the client's model and permission choices without saving an argv.
+
+use crate::swap::RunnerConfig;
+use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
+use vapor_providers::rex_recovery::Options;
+use vapor_providers::trail::{model_id, uuid};
+
+pub(super) fn capture(
+    config: &RunnerConfig,
+    kind: ProviderKind,
+    route: Option<&vapor_providers::mission_routing::ModelRoute>,
+) -> Option<Options> {
+    let mut opts = Options {
+        model: None,
+        effort: None,
+        sandbox: None,
+        approval: None,
+        mode: None,
+        permissions: config.approvals.mode.as_str().into(),
+        native_review: config.native_auto_review,
+        launch_questions: config.auto_approve_folder,
+        retries: config.auto_continue,
+        followup: config.auto_followup,
+        primer: config.primer,
+    };
+    if let Some(r) = route {
+        opts.model = Some(r.model.clone());
+        opts.effort = Some(r.effort.clone());
+        arguments(kind, &opts)?;
+        return Some(opts);
+    }
+    if kind != config.provider {
+        return Some(opts);
+    }
+    opts.model.clone_from(&config.model);
+    let mut args = config.extra_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let (key, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(key, v)| (key, Some(v)));
+        let mut value = || value.or_else(|| args.next());
+        match (kind, key) {
+            (_, "--model") | (Codex, "-m") => opts.model = Some(value()?.into()),
+            (Claude | Antigravity, "--effort") => opts.effort = Some(value()?.into()),
+            (Codex, "-c" | "--config") => {
+                let (setting, val) = value()?.split_once('=')?;
+                if setting != "model_reasoning_effort" {
+                    return None;
+                }
+                opts.effort = Some(val.trim_matches('"').to_owned());
+            }
+            (Codex, "-s" | "--sandbox") => opts.sandbox = Some(value()?.into()),
+            (Codex, "-a" | "--ask-for-approval") => opts.approval = Some(value()?.into()),
+            (Claude, "--permission-mode") | (Antigravity, "--mode") => {
+                opts.mode = Some(value()?.into())
+            }
+            (Claude, "--resume" | "--session-id" | "-r")
+            | (Antigravity, "--conversation" | "--resume" | "-r")
+            | (Codex, "resume") => {
+                if !uuid(value()?) {
+                    return None;
+                }
+            }
+            (Antigravity, "--prompt-interactive" | "-i") => {
+                value()?;
+            }
+            (_, word) if !word.starts_with('-') => {}
+            // Unknown flags can change the workspace or permission policy.
+            _ => return None,
+        }
+    }
+    arguments(kind, &opts)?;
+    Some(opts)
+}
+
+pub(super) fn arguments(kind: ProviderKind, opts: &Options) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    if let Some(model) = &opts.model {
+        if !model_id(model)
+            && !(kind == Antigravity && model.len() <= 160 && model.split(' ').all(model_id))
+        {
+            return None;
+        }
+        args.extend(["--model".into(), model.clone()]);
+    }
+    if let Some(effort) = &opts.effort {
+        if effort != "none" && !vapor_providers::mission_routing::supported_effort(effort) {
+            return None;
+        }
+        if kind == Codex {
+            args.extend(["-c".into(), format!("model_reasoning_effort={effort}")]);
+        } else {
+            args.extend(["--effort".into(), effort.clone()]);
+        }
+    }
+    if let Some(sandbox) = &opts.sandbox {
+        if kind != Codex || !matches!(sandbox.as_str(), "read-only" | "workspace-write") {
+            return None;
+        }
+        args.extend(["--sandbox".into(), sandbox.clone()]);
+    }
+    if let Some(approval) = &opts.approval {
+        if kind != Codex
+            || !matches!(
+                approval.as_str(),
+                "untrusted" | "on-request" | "on-failure" | "never"
+            )
+        {
+            return None;
+        }
+        args.extend(["--ask-for-approval".into(), approval.clone()]);
+    }
+    if let Some(mode) = &opts.mode {
+        let name = match (kind, mode.as_str()) {
+            (Claude, "default" | "plan" | "manual" | "acceptEdits" | "auto") => "--permission-mode",
+            (Antigravity, "plan" | "accept-edits" | "auto") => "--mode",
+            _ => return None,
+        };
+        args.extend([name.into(), mode.clone()]);
+    }
+    Some(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(kind: ProviderKind, args: &[&str]) -> Option<Options> {
+        let mut config = RunnerConfig::new(kind, "/work");
+        config.initial_prompt = Some("private turn".into());
+        config.extra_args = args.iter().map(|s| s.to_string()).collect();
+        capture(&config, kind, None)
+    }
+
+    #[test]
+    fn restore_preserves_policy_and_effort_without_replaying_a_prompt() {
+        let options = saved(
+            Codex,
+            &[
+                "-m",
+                "model-v1",
+                "-c",
+                r#"model_reasoning_effort="persistent""#,
+                "private turn",
+                "--sandbox=read-only",
+                "--ask-for-approval",
+                "on-request",
+                "--",
+                "--model",
+                "private turn",
+            ],
+        )
+        .unwrap();
+        assert!(
+            !serde_json::to_string(&options)
+                .unwrap()
+                .contains("private turn")
+        );
+        assert_eq!(
+            arguments(Codex, &options).unwrap(),
+            [
+                "--model",
+                "model-v1",
+                "-c",
+                "model_reasoning_effort=persistent",
+                "--sandbox",
+                "read-only",
+                "--ask-for-approval",
+                "on-request",
+            ]
+        );
+        let agy = saved(
+            Antigravity,
+            &[
+                "--conversation",
+                "12345678-aaaa-4bbb-8ccc-0123456789ab",
+                "--mode=plan",
+                "--model",
+                "Example 4 Medium",
+                "--prompt-interactive=private turn",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            arguments(Antigravity, &agy).unwrap(),
+            ["--model", "Example 4 Medium", "--mode", "plan"]
+        );
+        let claude = saved(
+            Claude,
+            &[
+                "--permission-mode",
+                "manual",
+                "--resume",
+                "12345678-aaaa-4bbb-8ccc-0123456789ab",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            arguments(Claude, &claude).unwrap(),
+            ["--permission-mode", "manual"]
+        );
+    }
+
+    #[test]
+    fn rex_saves_routed_ultra_and_claude_default_permissions() {
+        let opts = saved(Codex, &["-c", "model_reasoning_effort=ultra"]).unwrap();
+        assert_eq!(
+            arguments(Codex, &opts).unwrap(),
+            ["-c", "model_reasoning_effort=ultra"]
+        );
+        let opts = saved(Claude, &["--permission-mode", "default"]).unwrap();
+        assert_eq!(
+            arguments(Claude, &opts).unwrap(),
+            ["--permission-mode", "default"]
+        );
+    }
+
+    #[test]
+    fn unsupported_and_ambiguous_options_fail_closed_on_save_and_restore() {
+        for args in [
+            &["--model", "--unexpected"][..],
+            &["-c", "some.other.setting=value"],
+            &["-c", "model_reasoning_effort=high\nother=1"],
+            &["--profile", "other"],
+            &["--sandbox", "danger-full-access"],
+            &["resume", "--last"],
+            &["--ask-for-approval"],
+        ] {
+            assert!(saved(Codex, args).is_none(), "{args:?}");
+        }
+        let mut options = saved(Claude, &[]).unwrap();
+        options.model = Some("--settings".into());
+        assert!(arguments(Claude, &options).is_none());
+        options.model = None;
+        options.mode = Some("bypassPermissions".into());
+        assert!(arguments(Claude, &options).is_none());
+        options.mode = Some("plan".into());
+        assert!(arguments(Codex, &options).is_none());
+    }
+}
