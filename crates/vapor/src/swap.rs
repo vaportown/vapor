@@ -6076,14 +6076,19 @@ enum AdmissionResult {
 /// resume another profile's conversation ID.
 // spec[impl session.rotation.at-limit]
 fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CodexSubcommand {
+        Resume,
+        Fork,
+    }
+
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let delimited_prompt = end + 1 < args.len();
     let args = &args[..end];
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
     let mut removed_positionals: usize = 0;
-    let mut codex_subcommand = false;
-    let mut codex_subcommand_last = false;
+    let mut codex_subcommand: Option<CodexSubcommand> = None;
     while i < args.len() {
         let arg = &args[i];
         if provider == ProviderKind::Antigravity {
@@ -6126,19 +6131,17 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
                 i += 2;
                 continue;
             }
-            if codex_subcommand
-                && (matches!(arg.as_str(), "--last" | "--all")
+            if let Some(subcommand) = codex_subcommand {
+                let subcommand_only = matches!(arg.as_str(), "--last" | "--all")
                     || arg.starts_with("--last=")
-                    || arg.starts_with("--all="))
-            {
-                if arg == "--last" || arg.starts_with("--last=") {
-                    if removed_positionals > 1 {
-                        return None;
-                    }
-                    codex_subcommand_last = true;
+                    || arg.starts_with("--all=")
+                    || (subcommand == CodexSubcommand::Resume
+                        && (arg == "--include-non-interactive"
+                            || arg.starts_with("--include-non-interactive=")));
+                if subcommand_only {
+                    i += 1;
+                    continue;
                 }
-                i += 1;
-                continue;
             }
             if (arg.starts_with("--") && arg.contains('='))
                 || (arg.len() > 2
@@ -6153,6 +6156,7 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
                         | "--dangerously-bypass-approvals-and-sandbox"
                         | "--dangerously-bypass-hook-trust"
                         | "--approve-for-me"
+                        | "--yolo"
                         | "--not-so-yolo"
                         | "--search"
                         | "--oss"
@@ -6169,19 +6173,22 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
             // Codex accepts a single positional prompt before or after options, or an
             // interactive `resume`/`fork` subcommand with optional session ID and prompt.
             if !arg.starts_with('-') {
-                if !codex_subcommand
-                    && removed_positionals == 0
-                    && matches!(arg.as_str(), "resume" | "fork")
-                {
-                    codex_subcommand = true;
-                    i += 1;
-                    continue;
+                if codex_subcommand.is_none() && removed_positionals == 0 {
+                    match arg.as_str() {
+                        "resume" => {
+                            codex_subcommand = Some(CodexSubcommand::Resume);
+                            i += 1;
+                            continue;
+                        }
+                        "fork" => {
+                            codex_subcommand = Some(CodexSubcommand::Fork);
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-                let max_positionals = if codex_subcommand && !codex_subcommand_last {
-                    2
-                } else {
-                    1
-                };
+                let max_positionals = if codex_subcommand.is_some() { 2 } else { 1 };
                 if removed_positionals >= max_positionals {
                     return None;
                 }
@@ -6189,13 +6196,17 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
                 i += 1;
                 continue;
             }
-            // A word after an unfamiliar switch may be its value or a positional.
-            // Copy the switch and its value only when all possible positionals are accounted for.
+            // A word after an unfamiliar switch may be its value, a subcommand, or a positional.
+            // Copy the switch and its value only when all possible positionals are accounted for
+            // and no later `resume`/`fork` subcommand could own the `--` delimiter.
             if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
-                let positionals_known = if codex_subcommand && !codex_subcommand_last {
+                let positionals_known = if codex_subcommand.is_some() {
                     removed_positionals >= 2 || (delimited_prompt && removed_positionals >= 1)
                 } else {
-                    removed_positionals >= 1 || delimited_prompt
+                    !args[i + 1..]
+                        .iter()
+                        .any(|w| matches!(w.as_str(), "resume" | "fork"))
+                        && (removed_positionals >= 1 || delimited_prompt)
                 };
                 if !positionals_known {
                     return None;
@@ -12172,6 +12183,18 @@ mod tests {
             build(&["resume", "conversation-id"], ApprovalMode::Review, false);
         assert_eq!(initial, ["resume", "conversation-id"]);
         assert_eq!(replacement.unwrap(), Vec::<String>::new());
+        let (initial, replacement) =
+            build(&["resume", "conversation-id"], ApprovalMode::Auto, true);
+        let expected_initial = [permissions.as_slice(), &["resume", "conversation-id"]].concat();
+        assert_eq!(initial, expected_initial);
+        assert_eq!(replacement.unwrap(), permissions);
+        let (initial, replacement) = build(
+            &["resume", "-s", "read-only", "conversation-id"],
+            ApprovalMode::Auto,
+            true,
+        );
+        assert_eq!(initial, ["resume", "-s", "read-only", "conversation-id"]);
+        assert_eq!(replacement.unwrap(), ["-s", "read-only"]);
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
     }
@@ -13892,7 +13915,7 @@ esac
                     "-m",
                     "gpt-6.3-astra",
                     "01a279d3-f01c-70c3-b379-18f73d546c51",
-                    "continue the task",
+                    "continue the session",
                 ],
                 Some(&["-m", "gpt-6.3-astra"]),
             ),
@@ -13901,6 +13924,7 @@ esac
                     "resume",
                     "--last",
                     "--all",
+                    "--include-non-interactive",
                     "-c",
                     "model_reasoning_effort=persistent",
                     "continue",
@@ -13908,8 +13932,39 @@ esac
                 Some(&["-c", "model_reasoning_effort=persistent"]),
             ),
             (
-                &["resume", "--last=true", "--all=true", "--search"],
+                &[
+                    "resume",
+                    "--include-non-interactive",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                Some(&[]),
+            ),
+            (
+                &[
+                    "resume",
+                    "--last=true",
+                    "--all=true",
+                    "--include-non-interactive=true",
+                    "--search",
+                ],
                 Some(&["--search"]),
+            ),
+            (
+                &[
+                    "resume",
+                    "--last",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "continue",
+                ],
+                Some(&[]),
+            ),
+            (
+                &["--yolo", "resume", "--last", "--", "continue"],
+                Some(&["--yolo"]),
+            ),
+            (
+                &["--yolo", "fork", "--last", "--", "continue"],
+                Some(&["--yolo"]),
             ),
             (
                 &[
@@ -13936,13 +13991,13 @@ esac
             (
                 &[
                     "resume",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "continue",
                     "--unknown-flag",
                     "value",
-                    "--last",
-                    "--",
-                    "continue",
+                    "--all",
                 ],
-                None,
+                Some(&["--unknown-flag", "value"]),
             ),
             (
                 &[
@@ -13954,23 +14009,57 @@ esac
                     "--",
                     "continue",
                 ],
-                Some(&["--unknown-flag", "value"]),
+                None,
             ),
+            (
+                &["resume", "--last", "first", "--future-bool", "second"],
+                None,
+            ),
+            (
+                &[
+                    "resume",
+                    "--unknown-flag",
+                    "value",
+                    "--last",
+                    "--",
+                    "continue",
+                ],
+                None,
+            ),
+            (
+                &[
+                    "fork",
+                    "--include-non-interactive",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                None,
+            ),
+            (
+                &[
+                    "--future-bool",
+                    "resume",
+                    "--",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                None,
+            ),
+            (
+                &[
+                    "--future-bool",
+                    "my prompt",
+                    "resume",
+                    "--",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                None,
+            ),
+            (&["--future-bool", "fork", "--last", "--", "continue"], None),
             (
                 &[
                     "resume",
                     "01a279d3-f01c-70c3-b379-18f73d546c51",
                     "continue",
                     "extra",
-                ],
-                None,
-            ),
-            (
-                &[
-                    "resume",
-                    "--last",
-                    "01a279d3-f01c-70c3-b379-18f73d546c51",
-                    "continue",
                 ],
                 None,
             ),
