@@ -593,6 +593,41 @@ fn antigravity_state(lines: &[String], columns: Option<usize>) -> AntigravitySta
 mod tests {
     use super::*;
 
+    #[test]
+    fn working_composer_must_drop_the_draft_to_confirm_enter() {
+        use crate::samples::*;
+        for (provider, working, marker, drafted, question) in [
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_WORKING,
+                "❯ ",
+                "❯ Later",
+                CLAUDE_COMMAND_APPROVAL,
+            ),
+            (
+                ProviderKind::Codex,
+                CODEX_WORKING,
+                "› Ask Codex to do anything",
+                "› Later",
+                CODEX_FOLDER_QUESTION,
+            ),
+            (
+                ProviderKind::Antigravity,
+                ANTIGRAVITY_WORKING,
+                "\r\n>\r\n",
+                "\r\n> Later\r\n",
+                ANTIGRAVITY_COMMAND_APPROVAL,
+            ),
+        ] {
+            let cleared =
+                |frame: &str| has_empty_working_composer(provider, &feed_screen(24, 80, frame));
+            assert!(cleared(working), "{provider:?}");
+            assert!(!cleared(&working.replace(marker, drafted)), "{provider:?}");
+            assert!(!cleared(question), "{provider:?}");
+            assert!(!cleared(&format!("{working}\x1b[")));
+        }
+    }
+
     const RULE: &str = "────────────────────────────────────────────────────────────";
 
     fn feed_screen(rows: usize, cols: usize, content: &str) -> VtScreen {

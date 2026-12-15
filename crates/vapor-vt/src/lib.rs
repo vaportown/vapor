@@ -31,7 +31,7 @@ pub use classify::{
     has_empty_working_composer_lines, offers_paid_usage, offers_paid_usage_lines, prompt_echo,
     prompt_echo_while_working, read_claude_limit_menu, shows_draft, shows_draft_lines,
 };
-pub use codex_screen::codex_dialog_visible;
+pub use codex_screen::{codex_dialog_visible, codex_reply_ambiguous};
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
 };

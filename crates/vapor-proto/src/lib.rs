@@ -20,6 +20,7 @@ pub mod portable_app;
 pub mod search;
 pub mod selection_effects;
 pub mod session_approval;
+pub mod session_input;
 pub mod session_views;
 
 pub mod surface;

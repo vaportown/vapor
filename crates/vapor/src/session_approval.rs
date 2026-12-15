@@ -174,6 +174,105 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+const INPUT_HELP: &str = "vapor sessions input read|send|status|cancel --stdin
+Read takes host_id, task_id, created_at_secs, and session_id. It returns a target,
+prompt_revision, and idle flag. Send takes that target and prompt_revision, a fresh
+32-character lowercase hex request_id, timing (reply or queue),
+and one line of text up to 500 bytes. Reply requires an idle session. A queue entry expires
+after one hour. Status and cancel take the original subject and request_id. If you lose
+the response, check status. An unknown outcome may mean the client received the turn.";
+
+fn checked_input(operation: &str, body: &[u8], reply: &[u8]) -> Result<String, String> {
+    use vapor_proto::{selection_effects::request_id, session_approval::Subject, session_input::*};
+    let invalid = "The host did not confirm this session request";
+    if reply.len() > 4096 {
+        return Err(invalid.into());
+    }
+    let id = match operation {
+        "read" => {
+            let s: Subject = serde_json::from_slice(body).map_err(|_| invalid)?;
+            let offer: Availability = serde_json::from_slice(reply).map_err(|_| invalid)?;
+            if offer.target.subject != s
+                || !s.valid()
+                || !request_id(&offer.target.generation)
+                || !request_id(&offer.target.instance)
+            {
+                return Err(invalid.into());
+            }
+            return serde_json::to_string(&offer).map_err(|_| invalid.into());
+        }
+        "send" => {
+            serde_json::from_slice::<SendInput>(body)
+                .map_err(|_| invalid)?
+                .request_id
+        }
+        "cancel" | "status" => {
+            serde_json::from_slice::<InputKey>(body)
+                .map_err(|_| invalid)?
+                .request_id
+        }
+        _ => return Err(invalid.into()),
+    };
+    let receipt: Receipt = serde_json::from_slice(reply).map_err(|_| invalid)?;
+    if !request_id(&id) || id != receipt.request_id {
+        return Err(invalid.into());
+    }
+    serde_json::to_string(&receipt).map_err(|_| invalid.into())
+}
+
+pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
+    use std::io::Read;
+    if args.is_empty() || matches!(args,[flag] if flag=="--help" || flag=="-h") {
+        println!("{INPUT_HELP}");
+        return Ok(0);
+    }
+    let [operation, stdin] = args else {
+        return Err(INPUT_HELP.into());
+    };
+    if stdin != "--stdin" || !matches!(operation.as_str(), "read" | "send" | "status" | "cancel") {
+        return Err(INPUT_HELP.into());
+    }
+    let mut body = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(4097)
+        .read_to_end(&mut body)
+        .map_err(|_| "Cannot read the session request")?;
+    if body.len() > 4096 {
+        return Err("The session request exceeds 4096 bytes".into());
+    }
+    let reply =
+        crate::sessions_view::person_view_bytes(&format!("/v2/session-input/{operation}"), &body)
+            .await?;
+    println!("{}", checked_input(operation, &body, &reply)?);
+    Ok(0)
+}
+
+#[cfg(test)]
+#[test]
+fn session_input_rejects_a_different_session_or_a_stale_receipt() {
+    use serde_json::json;
+    let subject =
+        json!({"host_id":"host","task_id":"task","created_at_secs":1,"session_id":"wrapper"});
+    let offer = json!({"target":{"subject":subject,"instance":"a".repeat(32),"generation":"b".repeat(32)},"idle":true,"prompt_revision":9});
+    let bytes = |v: &serde_json::Value| serde_json::to_vec(v).unwrap();
+    assert!(checked_input("read", &bytes(&subject), &bytes(&offer)).is_ok());
+    let mut unbound = offer.clone();
+    unbound.as_object_mut().unwrap().remove("prompt_revision");
+    assert!(checked_input("read", &bytes(&subject), &bytes(&unbound)).is_err());
+    let mut other = subject.clone();
+    other["created_at_secs"] = json!(2);
+    assert!(checked_input("read", &bytes(&other), &bytes(&offer)).is_err());
+    let key = json!({"subject":subject,"request_id":"a".repeat(32)});
+    for (id, ok) in [("a", true), ("c", false)] {
+        let receipt = json!({"phase":"submitted","request_id":id.repeat(32)});
+        assert_eq!(
+            checked_input("status", &bytes(&key), &bytes(&receipt)).is_ok(),
+            ok
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2359,6 +2359,55 @@ impl VaporClient {
             .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
     }
 
+    /// A person's reply is claimed once by the enrolled wrapper. Never ask
+    /// for it with a session, cloud or person token, even after a restart.
+    pub(crate) async fn receive_input(
+        &self,
+        presence: &vapor_proto::session_input::ReceiveInput,
+    ) -> Option<vapor_proto::InboxMessage> {
+        use vapor_proto::{selection_effects::request_id, session_input};
+        if !self
+            .endpoint
+            .as_ref()
+            .is_some_and(|ep| ep.is_local() && !ep.is_tls())
+        {
+            return None;
+        }
+        let generation = self.reports.wrapper_generation();
+        let token = self.reports.input_token(&presence.session_id).await?;
+        let body = serde_json::to_vec(presence).ok()?;
+        let (status, bytes) = self
+            .v2_send(
+                "POST",
+                "/v2/session-input/receive",
+                Some(&body),
+                Some(&token),
+                IO_TIMEOUT,
+            )
+            .await
+            .ok()?;
+        if status != 200
+            || !presence.idle
+            || bytes.len() > 4096
+            || self.reports.wrapper_generation() != generation
+        {
+            return None;
+        }
+        let answer = serde_json::from_slice::<session_input::ClaimedInput>(&bytes).ok()?;
+        if !request_id(&answer.request_id)
+            || answer.instance != presence.instance
+            || answer.binding != presence.binding
+        {
+            return None;
+        }
+        let mut message = vapor_proto::InboxMessage::simple(
+            format!("{}{}", session_input::INBOX_REF, answer.request_id),
+            answer.text,
+        );
+        message.selection_binding = Some(answer.binding);
+        Some(message)
+    }
+
     pub(crate) async fn receive_selection(
         &self,
         session: &str,
@@ -2559,13 +2608,22 @@ impl VaporClient {
         let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
             return Ok(());
         };
-        if let Some(id) = message.strip_prefix(vapor_proto::selection_effects::INBOX_REF) {
-            use vapor_proto::selection_effects::{SettleSelection, WrapperObservation};
-            let token = self
-                .reports
-                .wrapper_token_for(session)
-                .await
-                .ok_or("no current wrapper enrollment")?;
+        use vapor_proto::{selection_effects, session_input};
+        let person = message.strip_prefix(session_input::INBOX_REF);
+        if let Some(id) = person.or_else(|| message.strip_prefix(selection_effects::INBOX_REF)) {
+            use selection_effects::{SettleSelection, WrapperObservation};
+            let (path, token) = if person.is_some() {
+                (
+                    "/v2/session-input/settle",
+                    self.reports.input_token(session).await,
+                )
+            } else {
+                (
+                    "/v2/selection-effects/settle",
+                    self.reports.wrapper_token_for(session).await,
+                )
+            };
+            let token = token.ok_or("no current wrapper enrollment")?;
             let observation = match outcome {
                 vapor_proto::InboxSettle::SENT => WrapperObservation::Submitted,
                 crate::autopilot::INBOX_REFUSED
@@ -2577,23 +2635,20 @@ impl VaporClient {
                 request_id: id.to_owned(),
                 observation,
             })
-            .map_err(|_| "invalid selection settlement")?;
-            let (status, _) = self
-                .v2_send(
-                    "POST",
-                    "/v2/selection-effects/settle",
-                    Some(&body),
-                    Some(&token),
-                    IO_TIMEOUT,
-                )
+            .map_err(|_| "invalid inbox settlement")?;
+            let (status, answer) = self
+                .v2_send("POST", path, Some(&body), Some(&token), IO_TIMEOUT)
                 .await?;
-            return if status == 200 {
-                Ok(())
-            } else {
-                Err(format!(
-                    "vapord selection settlement returned HTTP {status}"
-                ))
-            };
+            if status != 200 {
+                return Err(format!("vapord {path} returned HTTP {status}"));
+            }
+            if person.is_some()
+                && !serde_json::from_slice::<session_input::Receipt>(&answer)
+                    .is_ok_and(|r| r.request_id == id)
+            {
+                return Err("The host returned a different reply receipt.".into());
+            }
+            return Ok(());
         }
         let body = serde_json::to_vec(&vapor_proto::InboxSettle {
             outcome: outcome.to_owned(),
@@ -3573,6 +3628,7 @@ where
         || raw_req.starts_with(b"POST /v2/dispatch ")
         || raw_req.starts_with(b"GET /v2/meta ")
         || raw_req.starts_with(b"POST /v2/session-approval/")
+        || raw_req.starts_with(b"POST /v2/session-input/")
         || raw_req.starts_with(b"POST /v2/selection-effects/")
         || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
         || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
@@ -4515,6 +4571,7 @@ exit 1
             ("POST", "/v2/dispatch"),
             ("GET", "/v2/meta"),
             ("POST", "/v2/session-approval/sync"),
+            ("POST", "/v2/session-input/receive"),
             ("POST", "/v2/session-approval/launch-choice"),
             ("POST", "/v2/selection-effects/confirm"),
             ("POST", "/v2/field/fuel-marks/prepare"),

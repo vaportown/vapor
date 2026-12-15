@@ -125,6 +125,7 @@ struct State {
     /// The wrapper token, and the session it was issued for.
     wrapper: Option<(String, String)>,
     selection_actions: bool,
+    session_input: bool,
     /// Reasons already given for sending a report through v1, at most [`MAX_TOLD`].
     told: Vec<String>,
     /// Until when a timed-out `/v2/meta` probe is not repeated.
@@ -231,6 +232,7 @@ impl Reports {
                 route: Route::Unknown,
                 wrapper: None,
                 selection_actions: false,
+                session_input: false,
                 told: Vec::new(),
                 quiet_until: None,
                 types: None,
@@ -279,6 +281,14 @@ impl Reports {
     pub(crate) async fn wrapper_token_for(&self, session: &str) -> Option<String> {
         let state = self.state.lock().await;
         if !state.selection_actions {
+            return None;
+        }
+        state.wrapper_for(session)
+    }
+
+    pub(super) async fn input_token(&self, session: &str) -> Option<String> {
+        let state = self.state.lock().await;
+        if !state.session_input || state.route != Route::Reports {
             return None;
         }
         state.wrapper_for(session)
@@ -396,11 +406,13 @@ impl Reports {
                                 .iter()
                                 .any(|f| f["name"] == vapor_events::REPORTS_FEATURE)
                         });
-                        state.selection_actions = meta["features"].as_array().is_some_and(|f| {
-                            f.iter().any(|entry| {
-                                entry["name"] == vapor_proto::selection_effects::FEATURE
-                            })
-                        });
+                        let supports = |name: &str| {
+                            meta["features"]
+                                .as_array()
+                                .is_some_and(|f| f.iter().any(|entry| entry["name"] == name))
+                        };
+                        state.selection_actions = supports(vapor_proto::selection_effects::FEATURE);
+                        state.session_input = supports(vapor_proto::session_input::FEATURE);
                         state.types = meta["event_types"].as_array().map(|types| {
                             types
                                 .iter()

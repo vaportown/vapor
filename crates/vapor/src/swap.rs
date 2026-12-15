@@ -2095,10 +2095,76 @@ struct CopyTakenBack {
     to_id: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct InboxWatch {
+    recipient: Mutex<InboxRecipient>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
+}
+
+impl InboxWatch {
+    pub(crate) fn accept_claim(&self, seen: &InboxRecipient, id: &str) -> bool {
+        let mut current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
+        if !current.idle || *current != *seen || current.claim.is_some() {
+            return false;
+        }
+        current.claim = Some(id.to_owned());
+        true
+    }
+
+    fn take_claim(&self, id: &str) -> bool {
+        let mut current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
+        current
+            .claim
+            .take_if(|claim| claim.as_str() == id)
+            .is_some()
+    }
+
+    pub(crate) fn snapshot(&self) -> InboxRecipient {
+        self.recipient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// A claim can spend only the uninterrupted idle opportunity that requested it.
+/// A busy frame followed by the same empty prompt invalidates a late response.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct InboxRecipient {
+    pub(crate) binding: Option<vapor_proto::selection_effects::SelectionBinding>,
+    pub(crate) idle: bool,
+    pub(crate) revision: u64,
+    // The serial poller may have one reply in transit to the terminal.
+    claim: Option<String>,
+}
+
+impl InboxRecipient {
+    fn observe(&mut self, child: u32, provider: ProviderKind, payer: &str, idle: bool) -> bool {
+        let idle = idle && child != 0;
+        let changed = self.binding.as_ref().map_or(child != 0, |b| {
+            b.child_pid != child || b.provider != provider || b.payer != payer
+        });
+        if changed {
+            self.binding = (child != 0).then(|| vapor_proto::selection_effects::SelectionBinding {
+                pid: std::process::id(),
+                child_pid: child,
+                provider,
+                payer: payer.to_owned(),
+            });
+        }
+        if changed || idle != self.idle {
+            self.claim = None;
+            self.revision = self.revision.wrapping_add(1);
+            self.idle = idle;
+            return true;
+        }
+        false
+    }
+}
+
 /// Where the session gets the daemon's messages for it, and reports what became of them.
 struct InboxLink {
-    selection_recipient:
-        Option<Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>>,
+    inbox_recipient: Option<Arc<InboxWatch>>,
     messages: mpsc::Receiver<InboxMessage>,
     settle: Box<dyn Fn(String, &'static str) + Send + Sync>,
     /// Set while the session would take a message.
@@ -2107,6 +2173,27 @@ struct InboxLink {
     readiness: Option<Arc<AtomicU8>>,
     /// Whether the currently active provider harness supports `/btw` side-chat.
     supports_btw: Option<Arc<AtomicBool>>,
+}
+
+impl InboxLink {
+    fn receive(&self, inbox: &mut Inbox) {
+        while let Ok(message) = self.messages.try_recv() {
+            // A busy frame can retire the prompt after the poller hands off a reply.
+            if message
+                .id
+                .starts_with(vapor_proto::session_input::INBOX_REF)
+                && (!self
+                    .inbox_recipient
+                    .as_ref()
+                    .is_some_and(|watch| watch.take_claim(&message.id))
+                    || inbox.holding())
+            {
+                (self.settle)(message.id, crate::autopilot::INBOX_REFUSED);
+                continue;
+            }
+            inbox.offer(message);
+        }
+    }
 }
 
 /// Computes the inbox observation and courteous delivery state from the wrapper's
@@ -2693,7 +2780,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
-            selection_recipient: None,
+            inbox_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
@@ -2718,7 +2805,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(String, &'static str) + Send + Sync + 'static,
     {
         self.inbox = Some(InboxLink {
-            selection_recipient: None,
+            inbox_recipient: None,
             messages,
             settle: Box::new(settle),
             idle,
@@ -2728,12 +2815,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
-    pub(crate) fn with_selection_recipient(
-        mut self,
-        recipient: Arc<Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>>,
-    ) -> Self {
+    pub(crate) fn with_inbox_recipient(mut self, recipient: Arc<InboxWatch>) -> Self {
         if let Some(link) = &mut self.inbox {
-            link.selection_recipient = Some(recipient)
+            link.inbox_recipient = Some(recipient)
         }
         self
     }
@@ -3911,9 +3995,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             // A message accepted for this wrapper always takes priority over a checkpoint reminder.
             if let Some(link) = inbox_link {
-                while let Ok(message) = link.messages.try_recv() {
-                    inbox.offer(message);
-                }
+                link.receive(&mut inbox);
             }
             let mut reminder_owns_frame = false;
             if let Some(reminder) = self.checkpoint_reminder.as_mut() {
@@ -4027,7 +4109,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && !continuation.typing()
                     && !reminder_owns_frame
                     && !exit_requested;
-                let (inbox_seen, _, _) = compute_inbox_readiness(
+                let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
                     view.at_empty_working_composer,
@@ -4039,22 +4121,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     link.readiness.is_some(),
                 );
                 let child = active.child.process_id().unwrap_or(0);
-                if let Some(slot) = &link.selection_recipient {
-                    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.as_ref().is_none_or(|b| {
-                        b.child_pid != child
-                            || b.provider != active.provider
-                            || b.payer != active.account.id.0
-                    }) {
-                        *slot = Some(vapor_proto::selection_effects::SelectionBinding {
-                            pid: std::process::id(),
-                            child_pid: child,
-                            provider: active.provider,
-                            payer: active.account.id.0.clone(),
-                        });
-                    }
-                }
+                let child = if rotation.active_lease().is_some_and(|lease| {
+                    lease.session_id == self.config.session_id
+                        && lease.provider == active.provider
+                        && lease.account_id == active.account.id
+                }) {
+                    child
+                } else {
+                    0
+                };
                 inbox.verify_selection_recipient(child, active.provider, &active.account.id.0);
+                if inbox.confirming_reply() {
+                    inbox_seen.at_empty_prompt &= active.output_current();
+                }
                 let allow_working_draft = inbox.typing_allows_working();
                 let mut inbox_draft_shown = |text: &str| {
                     let echo = if allow_working_draft {
@@ -4096,8 +4175,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         readiness.store(encoded, Ordering::Relaxed);
                     }
                 }
+                // A busy wrapper can advertise queueing. Only an idle one can claim a reply.
+                let poll_ready = poll_ready || (link.inbox_recipient.is_some() && !inbox.holding());
                 if link.idle.load(Ordering::Relaxed) != poll_ready {
                     link.idle.store(poll_ready, Ordering::Relaxed);
+                }
+                if let Some(slot) = &link.inbox_recipient {
+                    let idle = delivery_state == SessionDeliveryState::IdlePrompt
+                        && tracker.is_idle()
+                        && !router.has_draft()
+                        && router.input_current(input_at_detection)
+                        && active.output_current();
+                    let changed = slot
+                        .recipient
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(child, active.provider, &active.account.id.0, idle);
+                    if changed && poll_ready && child != 0 {
+                        slot.wake.notify_one();
+                    }
                 }
             }
 
@@ -11983,6 +12079,99 @@ esac
         let lease = runner.acquire_provider_default(req).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:room".into()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn person_reply_cannot_cross_a_busy_frame_in_the_pty_channel() {
+        let watch = Arc::new(InboxWatch::default());
+        let (tx, messages) = mpsc::channel();
+        let (settle, outcomes) = mpsc::channel();
+        let link = InboxLink {
+            inbox_recipient: Some(watch.clone()),
+            messages,
+            settle: Box::new(move |id, outcome| settle.send((id, outcome)).unwrap()),
+            idle: Arc::new(AtomicBool::new(false)),
+            readiness: None,
+            supports_btw: None,
+        };
+        let observe = |idle| {
+            watch
+                .recipient
+                .lock()
+                .unwrap()
+                .observe(41, ProviderKind::Claude, "same", idle);
+        };
+        let mut inbox = Inbox::new(Pace::default());
+        observe(true);
+        let offer = |id: &str| {
+            let previous = watch.snapshot();
+            let mut item = InboxMessage::simple(id, "Check the fixtures.");
+            item.selection_binding = previous.binding.clone();
+            assert!(watch.accept_claim(&previous, id));
+            tx.send(item).unwrap();
+        };
+
+        // The poll completed after this frame's drain and before its busy observation.
+        link.receive(&mut inbox);
+        let stale = "person/0123456789abcdef0123456789abcdef";
+        offer(stale);
+        observe(false);
+        observe(true);
+        link.receive(&mut inbox);
+        assert!(
+            !inbox.holding(),
+            "the interrupted claim could reach another prompt"
+        );
+        assert_eq!(
+            outcomes.try_recv().unwrap(),
+            (stale.to_owned(), crate::autopilot::INBOX_REFUSED)
+        );
+
+        // Do not carry a reply past another message that took the same prompt.
+        let raced = "person/2123456789abcdef0123456789abcdef";
+        tx.send(InboxMessage::simple("agent/1", "Review.")).unwrap();
+        offer(raced);
+        link.receive(&mut inbox);
+        assert_eq!(
+            outcomes.try_recv().unwrap(),
+            (raced.to_owned(), crate::autopilot::INBOX_REFUSED)
+        );
+        assert_eq!(
+            inbox.session_ended(),
+            vec![("agent/1".to_owned(), crate::autopilot::INBOX_SESSION_ENDED)]
+        );
+
+        // A new claim for the same child and payer can use the fresh prompt.
+        offer("person/1123456789abcdef0123456789abcdef");
+        observe(true);
+        link.receive(&mut inbox);
+        assert!(inbox.holding());
+        assert!(outcomes.try_recv().is_err());
+    }
+
+    #[test]
+    fn person_reply_requires_an_uninterrupted_idle_child_and_payer() {
+        let mut recipient = InboxRecipient::default();
+        let provider = ProviderKind::Claude;
+        recipient.observe(42, provider, "first", true);
+        let offered = recipient.clone();
+        recipient.observe(42, provider, "first", true);
+        assert!(offered == recipient);
+        recipient.observe(42, provider, "first", false);
+        assert!(!recipient.idle);
+        recipient.observe(42, provider, "first", true);
+        assert!(
+            offered != recipient,
+            "a late claim cannot outlive a busy frame"
+        );
+        recipient.observe(42, provider, "second", false);
+        assert_eq!(recipient.binding.as_ref().unwrap().payer, "second");
+        assert!(!recipient.idle);
+        recipient.observe(43, provider, "second", true);
+        assert_eq!(recipient.binding.as_ref().unwrap().child_pid, 43);
+        recipient.observe(0, provider, "second", true);
+        assert!(recipient.binding.is_none() && !recipient.idle);
     }
 
     #[test]

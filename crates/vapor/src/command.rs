@@ -40,6 +40,7 @@ enum Command {
     Sync(Vec<String>),
     SessionsView(Vec<String>),
     SessionApproval(Vec<String>),
+    SessionInput(Vec<String>),
     FuelView(Vec<String>),
     Workflow(Vec<String>),
     Event(Vec<String>),
@@ -303,6 +304,7 @@ where
             None => Ok(Command::Tasks),
             Some("view") => Ok(Command::SessionsView(iter.collect())),
             Some("approve") => Ok(Command::SessionApproval(iter.collect())),
+            Some("input") => Ok(Command::SessionInput(iter.collect())),
             Some("-h" | "--help") => Ok(Command::Help),
             Some("resume") => parse_session_resume_args(iter),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor sessions`")),
@@ -1425,6 +1427,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::LocalFacts
                 | Command::SessionsView(_)
                 | Command::SessionApproval(_)
+                | Command::SessionInput(_)
                 | Command::FuelView(_)
                 | Command::Workflow(_)
                 | Command::Health(_)
@@ -1510,6 +1513,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::FuelView(args) => crate::fuel_view::run(&args).await,
         Command::SessionsView(args) => crate::sessions_view::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
+        Command::SessionInput(args) => crate::session_approval::input(&args).await,
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Backup(args) => crate::backup_cli::run(&args),
@@ -2693,6 +2697,8 @@ async fn run_provider(
     let event_client = client.clone();
     let inbox_session = config.session_id.0.clone();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
+    let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
+    let settling = Arc::clone(&input);
     let event_sender = tokio::spawn(async move {
         while let Some(message) = event_rx.recv().await {
             match message {
@@ -2718,16 +2724,41 @@ async fn run_provider(
                     let _ = event_client
                         .settle_inbox(&inbox_session, &id, outcome)
                         .await;
+                    if id.starts_with(vapor_proto::session_input::INBOX_REF) {
+                        settling
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .finished(&id);
+                    }
                 }
             }
         }
     });
-    // Messages the daemon holds for this session are asked for only while it sits idle
-    // at an empty prompt. A Mission pass takes none, and neither does a session whose
-    // daemon is on another machine.
-    let selection_recipient: Arc<
-        std::sync::Mutex<Option<vapor_proto::selection_effects::SelectionBinding>>,
-    > = Default::default();
+    let attach_task_id = task_id.map(str::to_owned);
+    let limits = vapor_proto::session_approval::Limits {
+        permissions: match config.approvals.mode {
+            crate::approvals::ApprovalMode::Auto => {
+                vapor_proto::session_approval::PermissionMode::Auto
+            }
+            crate::approvals::ApprovalMode::Review => {
+                vapor_proto::session_approval::PermissionMode::Review
+            }
+            crate::approvals::ApprovalMode::Off => {
+                vapor_proto::session_approval::PermissionMode::Off
+            }
+        },
+        launch_questions: config.auto_approve_folder,
+        transient_retries: config.auto_continue,
+    };
+    let inbox_recipient = Arc::new(crate::swap::InboxWatch::default());
+    let (approval_control, approval_watcher) = client.watch_session_approval(
+        config.session_id.0.clone(),
+        attach_task_id.clone(),
+        limits,
+        inbox_recipient.wake.clone(),
+    );
+
+    // Mission passes and remote daemons do not accept inbox messages.
     let inbox = has_inbox(mission_run, &client).then(|| {
         let idle = Arc::new(AtomicBool::new(false));
         let readiness = Arc::new(AtomicU8::new(
@@ -2740,42 +2771,66 @@ async fn run_provider(
         let session = config.session_id.0.clone();
         let poll_readiness = Arc::clone(&readiness);
         let poll_btw = Arc::clone(&supports_btw);
-        let recipient = Arc::clone(&selection_recipient);
+        let recipient = Arc::clone(&inbox_recipient);
         let record = task_id.map(str::to_owned);
-        let fetch = move || {
+        let instance = approval_control.instance().map(str::to_owned);
+        let fetch = move |signalled| {
             let (client, session) = (client.clone(), session.clone());
             let state =
                 vapor_proto::SessionDeliveryState::from_u8(poll_readiness.load(Ordering::Relaxed));
             let btw = poll_btw.load(Ordering::Relaxed);
-            let presence = record.as_ref().and_then(|id| {
-                recipient
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-                    .map(
-                        |binding| vapor_proto::selection_effects::SelectionPresence {
-                            session_id: id.clone(),
-                            binding,
-                        },
-                    )
-            });
+            let receiver = Arc::clone(&recipient);
+            let seen = receiver.snapshot();
+            let input = Arc::clone(&input);
+            let instance = instance.clone();
+            let record = record.clone();
             async move {
-                if state == vapor_proto::SessionDeliveryState::HumanActive {
+                if let (Some(instance), Some(binding)) = (instance, seen.binding.clone()) {
+                    let Some(poll) = input.lock().unwrap_or_else(|e| e.into_inner()).next() else {
+                        return Ok(None);
+                    };
+                    let claim = vapor_proto::session_input::ReceiveInput {
+                        poll,
+                        prompt_revision: seen.revision,
+                        session_id: session.clone(),
+                        instance,
+                        binding,
+                        idle: seen.idle && state == vapor_proto::SessionDeliveryState::IdlePrompt,
+                    };
+                    if let Some(m) = client.receive_input(&claim).await {
+                        if receiver.accept_claim(&seen, &m.id) {
+                            input.lock().unwrap_or_else(|e| e.into_inner()).pending =
+                                Some(m.id.clone());
+                            return Ok(Some(m));
+                        }
+                        let _ = client
+                            .settle_inbox(&session, &m.id, crate::autopilot::INBOX_REFUSED)
+                            .await;
+                        return Ok(None);
+                    }
+                }
+                if signalled || state == vapor_proto::SessionDeliveryState::HumanActive {
                     return Ok(None);
                 }
                 let ordinary = client
                     .session_inbox_with_readiness(&session, state, btw)
                     .await?;
                 if let Some(mut m) = ordinary {
-                    if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF) {
+                    if m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
+                        || m.id.starts_with(vapor_proto::session_input::INBOX_REF)
+                    {
                         return Ok(None);
                     }
                     m.selection_binding = None;
                     return Ok(Some(m));
                 }
                 if state == vapor_proto::SessionDeliveryState::IdlePrompt
-                    && let Some(p) = presence
+                    && let (Some(session_id), Some(binding)) = (record, seen.binding)
                 {
+                    let p = vapor_proto::selection_effects::SelectionPresence {
+                        session_id,
+                        binding,
+                    };
                     return client.receive_selection(&session, &p).await;
                 }
                 Ok(None)
@@ -2792,6 +2847,7 @@ async fn run_provider(
         let poller = tokio::spawn(poll_inbox(
             fetch,
             Arc::clone(&idle),
+            inbox_recipient.wake.clone(),
             messages,
             stopped,
             lost,
@@ -2820,25 +2876,6 @@ async fn run_provider(
     let reset_handle = handle.clone();
     let token_client = client.clone();
     let token_session = config.session_id.0.clone();
-    let attach_task_id = task_id.map(str::to_owned);
-    let limits = vapor_proto::session_approval::Limits {
-        permissions: match config.approvals.mode {
-            crate::approvals::ApprovalMode::Auto => {
-                vapor_proto::session_approval::PermissionMode::Auto
-            }
-            crate::approvals::ApprovalMode::Review => {
-                vapor_proto::session_approval::PermissionMode::Review
-            }
-            crate::approvals::ApprovalMode::Off => {
-                vapor_proto::session_approval::PermissionMode::Off
-            }
-        },
-        launch_questions: config.auto_approve_folder,
-        transient_retries: config.auto_continue,
-    };
-    let (approval_control, approval_watcher) =
-        client.watch_session_approval(config.session_id.0.clone(), attach_task_id.clone(), limits);
-
     let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)
         .zip(approval_control.instance().map(str::to_owned))
         .map(|(run, instance)| {
@@ -2911,7 +2948,7 @@ async fn run_provider(
                     readiness,
                     supports_btw,
                 )
-                .with_selection_recipient(selection_recipient);
+                .with_inbox_recipient(inbox_recipient);
         }
         if let Some(tid) = attach_task_id {
             runner = runner.with_spawn_callback(move |pid, session_id, account_id, native| {
@@ -3054,6 +3091,31 @@ fn has_inbox(mission_run: Option<&str>, client: &VaporClient) -> bool {
             .is_some_and(crate::client::DaemonEndpoint::is_local)
 }
 
+/// One serial poller owns the terminal. Its next poll proves that the
+/// previous response, even if lost, cannot lead to any more keystrokes.
+/// Losing the receipt keeps the result unknown without blocking the queue.
+#[derive(Default)]
+struct InputPoll {
+    sequence: u64,
+    pending: Option<String>,
+}
+
+impl InputPoll {
+    fn next(&mut self) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        Some(self.sequence)
+    }
+
+    fn finished(&mut self, id: &str) {
+        if self.pending.as_deref() == Some(id) {
+            self.pending = None;
+        }
+    }
+}
+
 /// Hands the messages `fetch` gets from the daemon to the session's runner, asking only
 /// while `idle` is set. Failures are silent: the session runs the same without an inbox.
 ///
@@ -3062,32 +3124,51 @@ fn has_inbox(mission_run: Option<&str>, client: &VaporClient) -> bool {
 async fn poll_inbox<F, Fut>(
     mut fetch: F,
     idle: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
     messages: std::sync::mpsc::Sender<vapor_proto::InboxMessage>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
     lost: impl Fn(String),
 ) where
-    F: FnMut() -> Fut,
+    F: FnMut(bool) -> Fut,
     Fut: Future<Output = Result<Option<vapor_proto::InboxMessage>, String>>,
 {
+    use tokio::time::{Duration, Instant, sleep_until};
     let mut failures = 0u32;
+    let mut earliest = Instant::now();
+    let mut next = earliest + INBOX_POLL;
     loop {
-        tokio::select! {
+        // Coalesce hints and keep them separate from the legacy inbox's polling
+        // and backoff schedule. The timer covers an interrupted long poll.
+        let signalled = tokio::select! {
+            biased;
             _ = &mut stop => return,
-            () = tokio::time::sleep(inbox_poll_delay(failures)) => {}
-        }
-        if !idle.load(Ordering::Relaxed) {
-            continue;
-        }
-        match fetch().await {
-            Ok(Some(message)) => {
-                failures = 0;
-                if let Err(std::sync::mpsc::SendError(message)) = messages.send(message) {
-                    lost(message.id);
-                    return;
+            () = sleep_until(next) => false,
+            () = async {
+                if Instant::now() < earliest {
+                    sleep_until(earliest).await;
                 }
+                wake.notified().await;
+            } => true,
+        };
+        if idle.load(Ordering::Relaxed) {
+            let result = fetch(signalled).await;
+            earliest = Instant::now() + Duration::from_millis(250);
+            if !signalled {
+                failures = if result.is_err() {
+                    failures.saturating_add(1)
+                } else {
+                    0
+                };
             }
-            Ok(None) => failures = 0,
-            Err(_) => failures = failures.saturating_add(1),
+            if let Ok(Some(message)) = result
+                && let Err(std::sync::mpsc::SendError(message)) = messages.send(message)
+            {
+                lost(message.id);
+                return;
+            }
+        }
+        if !signalled {
+            next = Instant::now() + inbox_poll_delay(failures);
         }
     }
 }
@@ -3515,6 +3596,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn person_reply_wakes_coalesce_without_delaying_the_regular_inbox() {
+        use std::sync::atomic::AtomicU32;
+        use std::time::Duration;
+        let idle = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        let fetch = move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            async { Ok(None) }
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let poller = tokio::spawn(poll_inbox(
+            fetch,
+            idle.clone(),
+            wake.clone(),
+            tx,
+            stopped,
+            |_| unreachable!(),
+        ));
+        tokio::task::yield_now().await;
+        for _ in 0..1_000 {
+            wake.notify_one();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        for _ in 0..1_000 {
+            wake.notify_one();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        tokio::time::sleep(Duration::from_millis(4700)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        idle.store(false, Ordering::Relaxed);
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        drop(stop);
+        poller.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_inbox_is_asked_only_while_the_session_is_idle() {
         use std::sync::atomic::AtomicU32;
         use std::time::Duration;
@@ -3525,7 +3651,7 @@ mod tests {
         let counter = Arc::clone(&asked);
         // The third and fourth asks fail, as an older or absent daemon's do; the sixth
         // has a message.
-        let fetch = move || {
+        let fetch = move |_| {
             let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
             async move {
                 match n {
@@ -3540,7 +3666,14 @@ mod tests {
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let lost = |id| panic!("{id} was handed on while the runner lived");
-        let poller = tokio::spawn(poll_inbox(fetch, Arc::clone(&idle), tx, stopped, lost));
+        let poller = tokio::spawn(poll_inbox(
+            fetch,
+            Arc::clone(&idle),
+            Default::default(),
+            tx,
+            stopped,
+            lost,
+        ));
         let asked_after = async |wait: Duration| {
             tokio::time::sleep(wait).await;
             asked.load(Ordering::Relaxed)
@@ -3577,14 +3710,14 @@ mod tests {
         let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let lost = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = Arc::clone(&lost);
-        let fetch = || async {
+        let fetch = |_| async {
             Ok(Some(vapor_proto::InboxMessage::simple(
                 "landing/7/merged",
                 "Merged.",
             )))
         };
         drop(rx);
-        poll_inbox(fetch, idle, tx, stopped, move |id| {
+        poll_inbox(fetch, idle, Default::default(), tx, stopped, move |id| {
             sink.lock().unwrap().push(id);
         })
         .await;
@@ -3608,6 +3741,30 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn a_lost_response_cannot_release_input_held_by_the_terminal() {
+        let mut poll = InputPoll::default();
+        assert_eq!(poll.next(), Some(1));
+        // An interrupted receive returned no text. There is nothing in hand.
+        assert_eq!(poll.next(), Some(2));
+        poll.pending = Some("person/b".into());
+        assert_eq!(poll.next(), None);
+        poll.finished("person/a");
+        assert_eq!(poll.next(), None);
+        poll.finished("person/b");
+        assert_eq!(poll.next(), Some(3));
+    }
+
+    #[test]
+    fn person_reply_actions_reach_the_session_input_bridge() {
+        for action in ["read", "send", "status", "cancel"] {
+            assert_eq!(
+                parse_args(vec_s(&["sessions", "input", action, "--stdin"])).unwrap(),
+                Command::SessionInput(vec_s(&[action, "--stdin"])),
+            );
+        }
     }
 
     #[test]
