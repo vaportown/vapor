@@ -1359,6 +1359,140 @@ fn a_withdrawal_records_the_last_observed_stage_once_without_inventing_a_decisio
     );
 }
 
+// spec[verify health.review.outcomes]
+#[test]
+fn unreadable_requests_without_a_display_reason_are_unmeasured() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let sample = Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome: ReviewOutcome::Escalated,
+        reached_person: true,
+        cause: Some(ReviewCause::Unreadable),
+        review_ms: Some(1),
+        person_ms: None,
+        timing: None,
+    };
+    let writer = host.writer().unwrap().unwrap();
+    writer
+        .append(context(), &sample, Some("prior"), "v", 1)
+        .unwrap();
+    let report = host.read(context(), "v", 10).unwrap().current.approvals;
+    let json = serde_json::to_value(report).unwrap();
+    assert_eq!(json["causes"]["unreadable"], 1);
+    assert_eq!(
+        json["unreadable_by_reason"],
+        serde_json::json!({"unmeasured": 1})
+    );
+}
+
+// spec[verify health.sample.evidence]
+// spec[verify health.development.local]
+// spec[verify health.review.outcomes]
+#[test]
+fn unreadable_requests_keep_one_reason_across_upgrade_and_withdrawal() {
+    use UnreadableReason::{HiddenLines, Other, Unmeasured, WrapLimit};
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let sample = |cause, outcome, unreadable_reason| Sample::Approval {
+        mode: ReviewMode::Auto,
+        outcome,
+        reached_person: true,
+        cause: Some(cause),
+        review_ms: Some(0),
+        person_ms: None,
+        timing: Some(ReviewTiming {
+            unreadable_reason,
+            ..ReviewTiming::default()
+        }),
+    };
+    let writer = host.writer().unwrap().unwrap();
+    let prior = sample(ReviewCause::Unreadable, ReviewOutcome::Escalated, None);
+    writer
+        .append(context(), &prior, Some("prior"), "v", 1)
+        .unwrap();
+    writer
+        .db
+        .exec_batch("ALTER TABLE samples DROP COLUMN review_display;")
+        .unwrap();
+    drop(writer);
+
+    let writer = host.writer().unwrap().unwrap();
+    let append = |id, cause, outcome, reason| {
+        writer
+            .append(
+                context(),
+                &sample(cause, outcome, Some(reason)),
+                Some(id),
+                "v",
+                2,
+            )
+            .unwrap()
+    };
+    for (key, reason) in [("a", WrapLimit), ("b", HiddenLines), ("c", Other)] {
+        assert!(append(
+            key,
+            ReviewCause::Unreadable,
+            ReviewOutcome::Escalated,
+            reason
+        ));
+    }
+    let rows = writer
+        .db
+        .query("SELECT data, review_timing FROM samples ORDER BY seq", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in &rows[1..] {
+        for column in 0..2 {
+            assert_eq!(rows[0].get_string(column), row.get_string(column));
+        }
+        assert!(row.json::<Sample>(0).is_ok());
+        assert_eq!(row.json::<ReviewTiming>(1).unwrap().unreadable_reason, None);
+    }
+    assert!(append(
+        "a",
+        ReviewCause::Unreadable,
+        ReviewOutcome::Withdrawn,
+        WrapLimit
+    ));
+    assert!(!append(
+        "a",
+        ReviewCause::Unreadable,
+        ReviewOutcome::Escalated,
+        HiddenLines
+    ));
+    assert!(append(
+        "b",
+        ReviewCause::Unreadable,
+        ReviewOutcome::Answered,
+        HiddenLines
+    ));
+    assert!(append(
+        "d",
+        ReviewCause::JudgeAsked,
+        ReviewOutcome::Answered,
+        HiddenLines
+    ));
+    let report = || host.read(context(), "v", 10).unwrap().current.approvals;
+    let a = report();
+    assert_eq!(a.causes[&ReviewCause::Unreadable], 4);
+    assert_eq!(a.unreadable_by_reason.values().sum::<u64>(), 4);
+    for reason in [WrapLimit, HiddenLines, Other, Unmeasured] {
+        assert_eq!(a.unreadable_by_reason[&reason], 1);
+    }
+    assert_eq!((a.withdrawn, a.answered, a.waiting), (1, 2, 2));
+    assert_eq!(a.failed, 0);
+    writer
+        .db
+        .exec_batch(r#"UPDATE samples SET review_display='"future"'"#)
+        .unwrap();
+    assert_eq!(report().unreadable_by_reason[&Unmeasured], 4);
+    host.configure(false).unwrap();
+    assert!(report().unreadable_by_reason.is_empty());
+}
+
 // spec[verify health.sample.evidence]
 // spec[verify health.development.local]
 // spec[verify health.review.outcomes]

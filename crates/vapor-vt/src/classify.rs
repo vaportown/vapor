@@ -368,8 +368,8 @@ fn prompt_echo_inner(
             {
                 return None;
             }
-            let (state, rows, width) = antigravity_screen::composer_rows(&lines)?;
-            let draft_ok = match state {
+            let composer = antigravity_screen::composer_rows(&lines)?;
+            let draft_ok = match composer.state {
                 antigravity_screen::Composer::Draft => true,
                 antigravity_screen::Composer::WorkingDraft => allow_working,
                 antigravity_screen::Composer::Empty
@@ -378,7 +378,7 @@ fn prompt_echo_inner(
             if !draft_ok {
                 return None;
             }
-            (rows, width, &['>'])
+            (composer.input, composer.width, &['>'])
         }
     };
     let (line, rest) = rows.split_first()?;
@@ -1056,6 +1056,57 @@ mod tests {
             HINT,
         ]));
         assert!(offers_paid_usage_lines(&long));
+    }
+
+    // spec[verify approval-request.detected]
+    #[test]
+    fn antigravity_tray_stays_visible_above_the_last_readable_draft_row() {
+        let provider = ProviderKind::Antigravity;
+        const WIDTH: usize = 24;
+        let rule = "─".repeat(WIDTH);
+        for height in 43..=46 {
+            let mut draft = String::from("/btw Vapor: ");
+            let mut rows = vec![rule.clone()];
+            for i in 0..height {
+                let prefix = if i == 0 { "> /btw Vapor: " } else { "  " };
+                let count = if i + 1 == height {
+                    1
+                } else {
+                    (WIDTH - prefix.len()) / 2
+                };
+                let word = "文".repeat(count);
+                draft.push_str(&word);
+                rows.push(format!("{prefix}{word}"));
+            }
+            rows.extend([rule.clone(), "esc to cancel".to_string()]);
+            let composer = rows.join("\r\n");
+            for distance in 0..=3 {
+                let mut frame = String::new();
+                if distance > 0 {
+                    frame.push_str("needs approval · ctrl+k\r\n");
+                    frame.push_str(&"worker\r\n".repeat(distance - 1));
+                }
+                frame.push_str(&composer);
+                let screen = feed_screen(55, WIDTH, &frame);
+                let echo = prompt_echo_while_working(provider, &screen, &draft);
+                let request = crate::read_approval_request(provider, &screen);
+                if height <= 45 && (1..=2).contains(&distance) {
+                    assert_eq!(echo, None, "draft {height}, tray row {distance}");
+                    let cue = request.expect("visible approval above the composer");
+                    assert!(
+                        cue.unclear.is_some(),
+                        "a cue alone cannot confirm an action"
+                    );
+                } else {
+                    assert!(request.is_none(), "draft {height}, row {distance}");
+                    assert_eq!(
+                        echo,
+                        (height <= 45).then_some(PromptEcho::Complete),
+                        "draft {height}, row {distance}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

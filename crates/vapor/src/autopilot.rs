@@ -19,6 +19,7 @@
 //! A fourth, [`Inbox`], types the one-line messages the daemon holds for the session,
 //! under the same rules as [`Continuation`].
 
+use crate::approvals::ApprovalNotice;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -908,6 +909,10 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
     LiveActivity::Working
 }
 
+/// A request closed without a new report from the client. The session
+/// remains active, but this does not establish work or a successful switch.
+pub(crate) const AWAITING_CLIENT: &str = "Waiting for client status";
+
 /// Decides when a change of status is worth telling the daemon.
 #[derive(Debug)]
 pub struct StatusTracker {
@@ -921,6 +926,8 @@ pub struct StatusTracker {
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
     /// and must be reported on the same tick without waiting out `needs_you_hold`.
     hold_immediate: bool,
+    /// The last request until a different status reaches the daemon.
+    last_approval: Option<ApprovalNotice>,
     desired: Option<Status>,
     desired_since: Instant,
     desired_since_secs: u64,
@@ -936,6 +943,7 @@ impl StatusTracker {
             base: None,
             hold: None,
             hold_immediate: false,
+            last_approval: None,
             desired: None,
             desired_since: now,
             desired_since_secs: 0,
@@ -962,6 +970,64 @@ impl StatusTracker {
     pub fn set_hold_immediate(&mut self, status: Option<Status>) {
         self.hold_immediate = status.is_some();
         self.hold = status;
+    }
+
+    /// One permission menu can replace another without an idle frame between
+    /// them. A confirmed handoff takes effect even during the folder delay.
+    // spec[impl approval-request.left-needs-you]
+    pub(crate) fn sync_permission(
+        &mut self,
+        question: Option<&'static str>,
+        approval: Option<ApprovalNotice>,
+        drawn: bool,
+    ) {
+        if !matches!(self.hold_kind(), None | Some(AttentionKind::Permission)) {
+            return;
+        }
+        if let Some(notice) = approval {
+            let ApprovalNotice::Waiting { sequence, message } = notice else {
+                // A review replaces the previous wait even when the client
+                // hasn't reported an activity. Keep the client's own status
+                // for when the review ends.
+                // spec[impl approval-request.review-not-needs-you]
+                self.set_hold(Some(Status::working()));
+                return;
+            };
+            if self.hold_immediate && self.last_approval == Some(notice) {
+                return;
+            }
+            // The daemon folds identical permission messages into one wait.
+            // Distinguish consecutive requests even within the same second.
+            let text = match self.last_approval {
+                Some(ApprovalNotice::Waiting {
+                    sequence: prior,
+                    message: reason,
+                }) if prior != sequence && reason == message => {
+                    format!("Request {sequence}. {message}")
+                }
+                _ => message.to_owned(),
+            };
+            self.set_hold_immediate(Some(Status::needs_you(AttentionKind::Permission, text)));
+            self.last_approval = Some(notice);
+            return;
+        }
+        let Some(message) = question else {
+            // Preserve the question until the first complete redraw after a resize.
+            if drawn && self.hold.is_some() {
+                self.set_hold(None);
+            }
+            return;
+        };
+        if !self.hold_immediate
+            && self
+                .hold
+                .as_ref()
+                .and_then(|s| s.attention.as_ref())
+                .is_some_and(|(_, held)| held == message)
+        {
+            return;
+        }
+        self.set_hold(Some(Status::needs_you(AttentionKind::Permission, message)));
     }
 
     /// The hold's kind, if one is set.
@@ -1001,35 +1067,63 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
-        let desired = self.hold.clone().or_else(|| self.base.clone());
-        if desired != self.desired {
-            self.desired = desired;
+        let desired = self.hold.as_ref().or(self.base.as_ref());
+        if desired != self.desired.as_ref() {
+            self.desired = desired.cloned();
             self.desired_since = now;
             self.desired_since_secs = now_secs;
         }
-        let desired = self.desired.clone()?;
-        if self.sent.as_ref() == Some(&desired) {
+        let Some(desired) = desired else {
+            // A withdrawal can be the last thing a quiet client shows.
+            // Clear a published permission once, without inferring that
+            // the client accepted an answer or has an empty prompt.
+            // spec[impl notification.needs-you.withdrawn]
+            // A clipped question has no approval record. Retire the wait
+            // we published even in that case.
+            if !matches!(
+                self.sent.as_ref()?.attention,
+                Some((AttentionKind::Permission, _))
+            ) {
+                return None;
+            }
+            self.last_approval = None;
+            self.sent = None;
+            return Some(PoolEvent::SessionStatus {
+                session_id: self.session_id.clone(),
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(AWAITING_CLIENT.into()),
+            });
+        };
+        if self.sent.as_ref() == Some(desired) {
             return None;
         }
-        if desired.activity == SessionActivity::NeedsYou {
+        // A confirmed approval handoff must not wait on an unrelated
+        // launch answerer's grace period.
+        if desired.activity == SessionActivity::NeedsYou && !self.hold_immediate {
             if answering {
                 self.desired_since = now;
                 return None;
             }
-            let immediate = self.hold.is_some() && self.hold_immediate;
-            if !immediate && now.duration_since(self.desired_since) < self.needs_you_hold {
+            if now.duration_since(self.desired_since) < self.needs_you_hold {
                 return None;
             }
+        }
+        if !self.hold_immediate {
+            self.last_approval = None;
         }
         self.sent = Some(desired.clone());
         Some(PoolEvent::SessionStatus {
             session_id: self.session_id.clone(),
             activity: desired.activity,
-            attention: desired.attention.map(|(kind, message)| TaskAttention {
-                kind,
-                message,
-                since_secs: self.desired_since_secs,
-            }),
+            attention: desired
+                .attention
+                .clone()
+                .map(|(kind, message)| TaskAttention {
+                    kind,
+                    message,
+                    since_secs: self.desired_since_secs,
+                }),
             detail: desired.detail.map(|activity| activity.label().to_owned()),
         })
     }
@@ -1642,12 +1736,9 @@ impl Inbox {
                             return InboxAction::Type(b"\r".to_vec());
                         }
                         InboxSettle::LEFT_IN_EDITOR
-                    } else if (at_empty_prompt || allows_while_working)
-                        && clear_to_submit
-                        && !person_typed_since
-                    {
-                        // The client took the message and its turn was over before it
-                        // was seen, or handled a /btw side-chat while working.
+                    } else if at_empty_prompt && clear_to_submit && !person_typed_since {
+                        // A turn already running before the paste proves nothing
+                        // about delivery. Confirm an empty composer after Enter.
                         InboxSettle::SENT
                     } else {
                         INBOX_UNCONFIRMED
@@ -2353,6 +2444,147 @@ mod tests {
         tracker.set_base(Status::working());
         let t5 = t4 + Duration::from_secs(5);
         assert_eq!(tracker.poll(t5, 109, false), None, "still working, as sent");
+    }
+
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn approval_notice_is_immediate_during_another_answerers_grace_period() {
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        tracker.sync_permission(
+            None,
+            Some(ApprovalNotice::Waiting {
+                sequence: 1,
+                message: "Review timed out",
+            }),
+            true,
+        );
+        let (_, attention) = status_event(tracker.poll(start, 1, true)).unwrap();
+        assert_eq!(attention.unwrap().message, "Review timed out");
+        assert!(tracker.poll(start, 2, false).is_none());
+        tracker.sync_permission(Some("Folder question"), None, true);
+        assert!(tracker.poll(start, 3, false).is_none());
+        let later = start + NEEDS_YOU_HOLD;
+        let (_, attention) = status_event(tracker.poll(later, 4, false)).unwrap();
+        assert_eq!(attention.unwrap().message, "Folder question");
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_clears_once_when_a_full_redraw_supplies_no_activity() {
+        let now = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
+        tracker.sync_permission(
+            None,
+            Some(ApprovalNotice::Waiting {
+                sequence: 1,
+                message: "Review timed out",
+            }),
+            true,
+        );
+        assert!(matches!(
+            tracker.poll(now, 1, false),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                ..
+            })
+        ));
+        tracker.forget_base();
+        tracker.sync_permission(None, None, false);
+        assert!(tracker.poll(now, 1, false).is_none());
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Permission));
+        tracker.sync_permission(None, None, true);
+        assert!(
+            matches!(tracker.poll(now,2,false),
+                Some(PoolEvent::SessionStatus {activity:SessionActivity::Working,attention:None,detail:Some(detail),..})
+                if detail=="Waiting for client status"
+            ),
+            "the last request left an open notification"
+        );
+        assert!(tracker.poll(now, 3, false).is_none());
+        assert!(!tracker.is_idle() && !tracker.is_working());
+        assert_eq!(tracker.working_detail(), None);
+        tracker.set_base(Status::working());
+        assert!(matches!(tracker.poll(now,4,false),
+            Some(PoolEvent::SessionStatus {activity:SessionActivity::Working,attention:None,detail:Some(detail),..})
+            if detail=="Working"
+        ));
+    }
+
+    // spec[verify approval-request.review-not-needs-you]
+    #[test]
+    fn approval_notice_during_review_preserves_unrelated_holds_and_the_client_status() {
+        let now = Instant::now();
+        for kind in [AttentionKind::Error, AttentionKind::Limit] {
+            let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
+            tracker.set_base(Status::idle());
+            tracker.set_hold(Some(Status::needs_you(kind, "Other hold")));
+            tracker.sync_permission(None, Some(ApprovalNotice::Reviewing), true);
+            assert_eq!(tracker.hold_kind(), Some(kind));
+            tracker.set_hold(None);
+            tracker.sync_permission(None, Some(ApprovalNotice::Reviewing), true);
+            assert_eq!(
+                status_event(tracker.poll(now, 1, true)),
+                Some((SessionActivity::Working, None))
+            );
+            assert!(
+                !tracker.is_idle() && !tracker.is_working(),
+                "review isn't client activity"
+            );
+            tracker.sync_permission(None, None, true);
+            assert!(tracker.is_idle());
+            assert_eq!(
+                status_event(tracker.poll(now, 2, false)),
+                Some((SessionActivity::Idle, None))
+            );
+        }
+    }
+
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn approval_notice_tracks_the_question_on_screen_without_an_idle_gap() {
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        tracker.set_base(Status::idle());
+        tracker.sync_permission(Some("Folder question"), None, true);
+        assert!(tracker.poll(start, 1, false).is_none());
+
+        let mut t = start + Duration::from_millis(1);
+        for (time, message) in [(2, "Review timed out"), (3, "Command wraps")] {
+            let notice = Some(ApprovalNotice::Waiting {
+                sequence: time,
+                message,
+            });
+            tracker.sync_permission(None, notice, true);
+            let (activity, attention) = status_event(tracker.poll(t, time, false)).unwrap();
+            assert_eq!(activity, SessionActivity::NeedsYou);
+            let reported = attention.unwrap();
+            assert_eq!(reported.kind, AttentionKind::Permission);
+            assert_eq!(reported.message, message);
+            assert_eq!(reported.since_secs, time);
+            tracker.sync_permission(None, notice, true);
+            assert!(tracker.poll(t, time, false).is_none());
+            tracker.sync_permission(None, None, false);
+            assert_eq!(tracker.hold_kind(), Some(AttentionKind::Permission));
+            t += Duration::from_secs(1);
+        }
+        tracker.sync_permission(None, None, true);
+        assert_eq!(
+            status_event(tracker.poll(t, 4, false)),
+            Some((SessionActivity::Idle, None))
+        );
+
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, "Limit")));
+        tracker.sync_permission(
+            None,
+            Some(ApprovalNotice::Waiting {
+                sequence: 4,
+                message: "Command wraps",
+            }),
+            true,
+        );
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Limit));
     }
 
     #[test]
@@ -3768,6 +4000,59 @@ mod tests {
             blind(&mut inbox, quiet(start, entered + Duration::from_secs(60))),
             InboxAction::Nothing
         );
+    }
+
+    #[test]
+    fn working_delivery_needs_an_empty_composer_to_confirm_the_message() {
+        use vapor_proto::MessageDeliveryMode::{BtwSideChat, UrgentInterrupt};
+        for mode in [BtwSideChat, UrgentInterrupt] {
+            for bracketed_paste in [false, true] {
+                for empty in [false, true] {
+                    let start = Instant::now();
+                    let mut inbox = Inbox::new(Pace::default());
+                    let mut msg = message(INBOX_ID, "Progress?");
+                    msg.delivery_mode = mode;
+                    inbox.offer(msg);
+                    let modes = TermModes {
+                        bracketed_paste,
+                        ..TermModes::default()
+                    };
+                    let working = |after, at_empty_prompt| Observed {
+                        working: true,
+                        at_empty_prompt,
+                        ..quiet(start, after)
+                    };
+                    assert_eq!(
+                        blind(&mut inbox, working(Duration::ZERO, true)),
+                        InboxAction::Nothing
+                    );
+                    assert!(matches!(
+                        inbox.tick(working(IDLE_SETTLE, true), &modes, &mut |_| unreachable!()),
+                        InboxAction::Type(_)
+                    ));
+                    let entered = IDLE_SETTLE + ENTER_DELAY;
+
+                    assert_eq!(
+                        inbox.tick(working(entered, false), &modes, &mut |_| true),
+                        enter()
+                    );
+                    // An incomplete frame can show neither the draft nor an empty composer.
+                    let after = working(entered + ANSWER_GRACE, empty);
+                    assert_eq!(
+                        inbox.tick(after, &modes, &mut |_| false),
+                        settled(
+                            INBOX_ID,
+                            if empty {
+                                InboxSettle::SENT
+                            } else {
+                                INBOX_UNCONFIRMED
+                            }
+                        ),
+                        "{mode:?}, paste={bracketed_paste}, empty={empty}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

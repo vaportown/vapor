@@ -49,8 +49,8 @@ use vapor_vt::{
 };
 
 use crate::approvals::{
-    APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalSettings, Approver, LastScreen, MenuInput,
-    SessionFacts,
+    APPROVAL_REDRAW_SETTLE, ApprovalFrame, ApprovalNotice, ApprovalSettings, Approver, LastScreen,
+    MenuInput, SessionFacts,
 };
 use crate::autopilot::{
     AccountCopier, Continuation, ContinueAction, FolderAnswerer, INBOX_PERSON_QUIET_MS, Inbox,
@@ -1464,6 +1464,66 @@ impl LivePty {
         })
     }
 
+    fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<&'static str> {
+        // A launch question nobody is going to answer waits on the person, whatever
+        // else the client reports.
+        if self.blocked_handoff.is_some() || answering {
+            None
+        } else if view.folder_question.is_some() {
+            Some("Asking whether to work in this folder")
+        } else if view.account_copy.is_some() {
+            Some("Asking whether to copy this conversation from another account")
+        } else if !self.native_status && view.command_prompt() && view.approval.is_none() {
+            // A clipped menu can identify the question without establishing
+            // the action. Keep its wait out of the client's cached activity.
+            Some("Waiting to approve a command")
+        } else {
+            None
+        }
+    }
+
+    // spec[impl notification.needs-you.withdrawn]
+    // spec[impl approval-request.review-not-needs-you]
+    fn sync_permission<W: Write>(
+        &self,
+        tracker: &mut StatusTracker,
+        question: Option<&'static str>,
+        approval: Option<ApprovalNotice>,
+        host_out: &mut W,
+        last: &mut Option<TerminalNotice>,
+    ) -> Result<(), String> {
+        if self.blocked_handoff.is_some() {
+            // Supervision owns this wait until the replacement shows progress.
+            // A menu cannot resolve an unsent handoff.
+            tracker.sync_permission(None, None, true);
+            return Ok(());
+        }
+        let drawn = self.screen.frame_complete() && self.screen.drawn_since_resize();
+        tracker.sync_permission(question, approval, drawn);
+        if self.native_status {
+            return Ok(());
+        }
+        if let Some(question) = question
+            && approval.is_none()
+        {
+            let notice = TerminalNotice::Question(question);
+            if *last != Some(notice) && tracker.hold_kind() == Some(AttentionKind::Permission) {
+                emit_osc_force(host_out, ProgramStatus::Blocked, question, last)?;
+                *last = Some(notice);
+            }
+        } else if matches!(
+            last,
+            Some(TerminalNotice::Approval | TerminalNotice::Question(_))
+        ) && tracker.hold_kind().is_none()
+            && (drawn || approval == Some(ApprovalNotice::Reviewing))
+        {
+            // A replacement can be under review before the client draws any
+            // activity. Close our old notice once on the terminal as well.
+            emit_osc(host_out, ProgramStatus::Working, "", last)?;
+        }
+        Ok(())
+    }
+
     /// Sends keys on the person's behalf, unless the client's screen offers a choice that
     /// would move the account onto paid usage ([`offers_paid_usage`]): then nothing is sent
     /// and the answer is `false`. Every automated key goes through here.
@@ -2141,26 +2201,35 @@ impl ApproverAtExit {
         record: vapor_proto::ApprovalRecord,
         active: &LivePty,
         host_out: &mut W,
-        last_osc_status: &mut Option<ProgramStatus>,
+        last_osc_status: &mut Option<TerminalNotice>,
     ) -> Result<(), String> {
         // The daemon is told first: a host terminal that is gone must not keep the record
         // from it.
         self.emit(record.clone());
-        if !active.native_status {
-            let summary: String = record.summary.chars().take(120).collect();
+        if !active.native_status && active.blocked_handoff.is_none() {
             match record.state {
-                ApprovalState::Approved => emit_osc_force(
-                    host_out,
-                    ProgramStatus::Working,
-                    &format!("Vapor approved: {summary}"),
-                    last_osc_status,
-                )?,
-                ApprovalState::Escalated => emit_osc_force(
-                    host_out,
-                    ProgramStatus::Blocked,
-                    &format!("Needs you: approve {summary}"),
-                    last_osc_status,
-                )?,
+                ApprovalState::Approved => {
+                    let summary: String = record.summary.chars().take(120).collect();
+                    emit_osc_force(
+                        host_out,
+                        ProgramStatus::Working,
+                        &format!("Vapor approved: {summary}"),
+                        last_osc_status,
+                    )?;
+                }
+                ApprovalState::Escalated => {
+                    let notice = self
+                        .current_record()
+                        .filter(|current| current.approval_id == record.approval_id)
+                        .and_then(|_| self.waiting_message());
+                    emit_osc_force(
+                        host_out,
+                        ProgramStatus::Blocked,
+                        notice.unwrap_or("Review the request in the session."),
+                        last_osc_status,
+                    )?;
+                    *last_osc_status = Some(TerminalNotice::Approval);
+                }
                 _ => {}
             }
         }
@@ -2861,7 +2930,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         let mut pending_pty: Option<LivePty> = None;
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
-        let mut last_osc_status: Option<ProgramStatus> = None;
+        let mut last_osc_status = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
         let mut parked_transcript_failure: Option<String> = None;
         let mut consumed_transcript_failures: std::collections::HashSet<String> =
@@ -3110,13 +3179,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // needs nobody. Supervision reports it once it is left to the person.
                     if !active.native_status
                         && active.blocked_handoff.is_none()
-                        && let Some(status) = osc_status_for_screen(cls)
-                        && last_osc_status != Some(status)
+                        && let Some(status) = view.terminal_status(approver.handles_requests())
+                        && last_osc_status != Some(TerminalNotice::Status(status))
                         && !(limit.redeemed && status == ProgramStatus::Blocked)
-                        && !(view.folder_question.is_some() && status == ProgramStatus::Blocked)
-                        && !(view.approval.is_some()
-                            && status == ProgramStatus::Blocked
-                            && approver.handles_requests())
                     {
                         let msg = if status == ProgramStatus::Blocked {
                             limit_reason.unwrap_or("Blocked")
@@ -3371,6 +3436,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.trail_source.clone(),
                 );
                 if outcome == WalkOutcome::Withdrawn {
+                    // The last check can consume EOF. Let the normal exit path
+                    // settle the last frame before supervising another request.
+                    if active.eof_seen {
+                        continue;
+                    }
                     // Progress is different from exhaustion. Never park a
                     // recovered client at a limit that it already left.
                     park = None;
@@ -3781,56 +3851,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 tracker.set_base(status);
             }
-            // A launch question nobody is going to answer waits on the person, whatever
-            // else the client reports.
-            let question_waits = if active.blocked_handoff.is_some() || answering {
-                None
-            } else if view.folder_question.is_some() {
-                Some("Asking whether to work in this folder")
-            } else if view.account_copy.is_some() {
-                Some("Asking whether to copy this conversation from another account")
-            } else {
-                None
-            };
-            let approval_waits = approver.waiting_on_person();
-            if let Some(question) = question_waits
-                && !active.native_status
-                && last_osc_status != Some(ProgramStatus::Blocked)
+            active.sync_permission(
+                &mut tracker,
+                active.pending_question(&view, answering),
+                approver.notice(),
+                &mut host_out,
+                &mut last_osc_status,
+            )?;
+            // A person who is typing, or a turn that is running, has taken it from here.
+            if tracker.hold_kind() == Some(AttentionKind::Error)
+                && (tracker.is_working()
+                    || typed_ago.is_some_and(|ago| ago < Duration::from_secs(2)))
             {
-                emit_osc(
-                    &mut host_out,
-                    ProgramStatus::Blocked,
-                    question,
-                    &mut last_osc_status,
-                )?;
-            }
-            match tracker.hold_kind() {
-                None if let Some(question) = question_waits => {
-                    tracker.set_hold(Some(Status::needs_you(AttentionKind::Permission, question)))
-                }
-                None if approval_waits.is_some() => {
-                    tracker.set_hold_immediate(Some(Status::needs_you(
-                        AttentionKind::Permission,
-                        approval_waits.clone().unwrap_or_default(),
-                    )))
-                }
-                // Not while the screen is waiting to be redrawn at a new width: the
-                // question is unreadable then, not gone.
-                Some(AttentionKind::Permission)
-                    if question_waits.is_none()
-                        && approval_waits.is_none()
-                        && active.screen.drawn_since_resize() =>
-                {
-                    tracker.set_hold(None);
-                }
-                // A person who is typing, or a turn that is running, has taken it from here.
-                Some(AttentionKind::Error)
-                    if tracker.is_working()
-                        || typed_ago.is_some_and(|ago| ago < Duration::from_secs(2)) =>
-                {
-                    tracker.set_hold(None);
-                }
-                _ => {}
+                tracker.set_hold(None);
             }
 
             let at_empty_prompt = view.at_empty_prompt
@@ -4068,7 +4101,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
-            if let Some(event) = tracker.poll(now, now_secs(), answering) {
+            if let Some(event) = tracker.poll(
+                now,
+                now_secs(),
+                answering && active.blocked_handoff.is_none(),
+            ) {
                 refresh_work = false;
                 if self.health.enabled()
                     && active.provider == ProviderKind::Codex
@@ -4180,7 +4217,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         active: &mut LivePty,
         pending_pty: &mut Option<LivePty>,
         host_out: &mut W,
-        last_osc_status: &mut Option<ProgramStatus>,
+        last_osc_status: &mut Option<TerminalNotice>,
         handoff_receipts: &mut Vec<HandoffReceipt>,
         router: &InputRouter,
         evidence: WalkEvidence<'_>,
@@ -4193,6 +4230,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         while let Some(effect) = queue.pop_front() {
             match effect {
+                // A canceled switch can reflect a terminal that closed during
+                // admission. Keep the cleanup effects and leave its status to
+                // the exit path. A closed client cannot resume work.
+                // spec[impl session.rotation.at-limit]
+                RotationEffect::EmitOsc7501 { .. } | RotationEffect::ShowInlineNotice { .. }
+                    if outcome == WalkOutcome::Withdrawn && active.eof_seen => {}
                 RotationEffect::EmitOsc7501 { status, message } => {
                     emit_osc_force(
                         host_out,
@@ -5445,6 +5488,21 @@ impl Default for ScreenView {
 }
 
 impl ScreenView {
+    fn command_prompt(&self) -> bool {
+        matches!(
+            self.classification,
+            ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt)
+        )
+    }
+
+    fn terminal_status(&self, handles_requests: bool) -> Option<ProgramStatus> {
+        let status = osc_status_for_screen(self.classification)?;
+        let permission = self.folder_question.is_some()
+            || self.command_prompt()
+            || (self.approval.is_some() && handles_requests);
+        (!(permission && status == ProgramStatus::Blocked)).then_some(status)
+    }
+
     fn read(pty: &LivePty) -> Self {
         let provider = to_vt_provider(pty.provider);
         let unknown = || {
@@ -5505,9 +5563,6 @@ fn screen_status(cls: ScreenClassification) -> Option<Status> {
         | ScreenClassification::Antigravity(AntigravityState::EmptyInputBox) => {
             Some(Status::idle())
         }
-        ScreenClassification::Antigravity(AntigravityState::CommandApprovalPrompt) => Some(
-            Status::needs_you(AttentionKind::Permission, "Waiting to approve a command"),
-        ),
         _ => None,
     }
 }
@@ -6412,13 +6467,22 @@ fn osc_status_for_screen(cls: ScreenClassification) -> Option<ProgramStatus> {
     }
 }
 
+/// The terminal also uses Blocked for limits and handoffs. Only withdraw
+/// permission notices when a menu leaves the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalNotice {
+    Status(ProgramStatus),
+    Question(&'static str),
+    Approval,
+}
+
 fn emit_osc<W: Write>(
     out: &mut W,
     status: ProgramStatus,
     message: &str,
-    last: &mut Option<ProgramStatus>,
+    last: &mut Option<TerminalNotice>,
 ) -> Result<(), String> {
-    if *last == Some(status) {
+    if *last == Some(TerminalNotice::Status(status)) {
         return Ok(());
     }
     emit_osc_force(out, status, message, last)
@@ -6428,13 +6492,13 @@ fn emit_osc_force<W: Write>(
     out: &mut W,
     status: ProgramStatus,
     message: &str,
-    last: &mut Option<ProgramStatus>,
+    last: &mut Option<TerminalNotice>,
 ) -> Result<(), String> {
     let seq = encode_osc_7501(status, message);
     out.write_all(seq.as_bytes())
         .and_then(|()| out.flush())
         .map_err(|e| format!("failed to write OSC 7501 sequence: {e}"))?;
-    *last = Some(status);
+    *last = Some(TerminalNotice::Status(status));
     Ok(())
 }
 
@@ -8502,6 +8566,297 @@ mod tests {
         }
     }
 
+    // spec[verify approval-request.left-needs-you]
+    #[test]
+    fn approval_notice_in_the_terminal_carries_only_the_fixed_reason() {
+        use crate::approvals::ApprovalMode;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        pty.draw(vapor_vt::samples::CLAUDE_COMMAND_APPROVAL.as_bytes());
+        let mut approver = Approver::new(
+            ApprovalMode::Auto,
+            SessionId("fixture".into()),
+            Pace::default(),
+        )
+        .with_judge_deadline(Duration::from_secs(5));
+        let first = sample_step(&mut approver, &pty, start);
+        assert!(first.judge.is_some());
+        let mut end = sample_step(&mut approver, &pty, start + Duration::from_secs(5));
+        assert!(end.keys.is_none());
+        let record = end.records.pop().unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        let config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let guard = runner.guard_approver(approver);
+        let mut notice = Vec::new();
+        guard
+            .report_approval(record, &pty, &mut notice, &mut None)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(notice).unwrap(),
+            encode_osc_7501(
+                ProgramStatus::Blocked,
+                "Review timed out. Decide in the session."
+            )
+        );
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify approval-request.review-not-needs-you]
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_tracks_the_terminal_across_a_replacement() {
+        approval_redraw(true);
+    }
+
+    #[test]
+    fn approval_notice_cannot_return_after_the_menu_was_erased() {
+        approval_redraw(false);
+    }
+
+    fn approval_redraw(replace: bool) {
+        use crate::approvals::ApprovalMode;
+        use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Antigravity;
+        let start = Instant::now();
+        let session = SessionId("fixture".into());
+        let mut tracker = StatusTracker::new(session.clone(), start, Pace::default());
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(pty.provider, "/work"),
+            LocalPoolStore::in_memory(),
+        );
+        let mut guard = runner.guard_approver(
+            Approver::new(ApprovalMode::Auto, session, Pace::default())
+                .with_judge_deadline(Duration::from_secs(5)),
+        );
+        let mut output = Vec::new();
+        let mut last = None;
+        let mut poll = |pty: &mut LivePty, seconds, output: &mut Vec<u8>| {
+            let now = start + Duration::from_secs(seconds);
+            let step = sample_step(&mut guard, pty, now);
+            assert!(step.keys.is_none());
+            for record in step.records {
+                guard
+                    .report_approval(record, pty, output, &mut last)
+                    .unwrap();
+            }
+            if let Some(base) = pty.supervision_status(&ScreenView::read(pty)) {
+                tracker.set_base(base);
+            }
+            pty.sync_permission(&mut tracker, None, guard.notice(), output, &mut last)
+                .unwrap();
+            tracker.poll(now, seconds, guard.engaged())
+        };
+        pty.draw(MENU.as_bytes());
+        let _ = poll(&mut pty, 0, &mut output);
+        assert!(matches!(
+            poll(&mut pty, 5, &mut output),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                ..
+            })
+        ));
+        assert!(
+            String::from_utf8(std::mem::take(&mut output))
+                .unwrap()
+                .contains(&encode_osc_7501(
+                    ProgramStatus::Blocked,
+                    "Review timed out. Decide in the session."
+                ))
+        );
+        let next = if replace {
+            MENU.replace("ls", "pwd")
+        } else {
+            "\x1b[2J\x1b[HWaiting for next turn".into()
+        };
+        pty.draw(next.as_bytes());
+        let events = [6, 7, 8].map(|at| poll(&mut pty, at, &mut output));
+        let statuses: Vec<_> = events
+            .iter()
+            .flatten()
+            .filter_map(|e| match e {
+                PoolEvent::SessionStatus { activity, .. } => Some(*activity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses, [SessionActivity::Working]);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            encode_osc_7501(ProgramStatus::Working, "")
+        );
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        let mut output = Vec::new();
+        let mut last = Some(TerminalNotice::Approval);
+        let review = Some(ApprovalNotice::Reviewing);
+
+        pty.draw(b"\x1b[?2026h\x1b[2J");
+        pty.sync_permission(&mut tracker, None, None, &mut output, &mut last)
+            .unwrap();
+        assert!(output.is_empty());
+        pty.draw(b"\x1b[?2026l");
+
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, "Limit")));
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Limit));
+        assert!(output.is_empty());
+        tracker.set_hold(None);
+        pty.sync_permission(&mut tracker, Some("Folder"), None, &mut output, &mut last)
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut output),
+            encode_osc_7501(ProgramStatus::Blocked, "Folder").as_bytes()
+        );
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert_eq!(
+            std::mem::take(&mut output),
+            encode_osc_7501(ProgramStatus::Working, "").as_bytes()
+        );
+
+        last = Some(TerminalNotice::Status(ProgramStatus::Blocked));
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert!(output.is_empty());
+        last = Some(TerminalNotice::Approval);
+        pty.native_status = true;
+        pty.sync_permission(&mut tracker, None, review, &mut output, &mut last)
+            .unwrap();
+        assert!(output.is_empty());
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify approval-request.review-not-needs-you]
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
+        use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Antigravity;
+        let incomplete = MENU.replace(
+            "Requesting permission for:",
+            "────────────────────────────────────────\r\nRequesting permission for:",
+        );
+        for replace in [false, true] {
+            let start = Instant::now();
+            let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+            let mut last = None;
+            let mut output = Vec::new();
+            let mut poll = |pty: &mut LivePty, seconds, output: &mut Vec<u8>| {
+                let view = ScreenView::read(pty);
+                let reviewing = view.approval.is_some();
+                if let Some(status) = view.terminal_status(true) {
+                    emit_osc(output, status, "Blocked", &mut last).unwrap();
+                }
+                if let Some(base) = pty.supervision_status(&view) {
+                    tracker.set_base(base);
+                }
+                pty.sync_permission(
+                    &mut tracker,
+                    pty.pending_question(&view, reviewing),
+                    reviewing.then_some(ApprovalNotice::Reviewing),
+                    output,
+                    &mut last,
+                )
+                .unwrap();
+                tracker
+                    .poll(start + Duration::from_secs(seconds), seconds, reviewing)
+                    .map(|event| match event {
+                        PoolEvent::SessionStatus { activity, .. } => activity,
+                        _ => panic!("expected session status"),
+                    })
+            };
+            pty.draw(incomplete.as_bytes());
+            assert!(ScreenView::read(&pty).approval.is_none());
+            assert_eq!(poll(&mut pty, 0, &mut output), None);
+            assert_eq!(
+                poll(&mut pty, 1, &mut output),
+                Some(SessionActivity::NeedsYou)
+            );
+            assert!(
+                String::from_utf8(std::mem::take(&mut output))
+                    .unwrap()
+                    .contains("state=blocked")
+            );
+            pty.draw(b"\x1b[?2026h\x1b[2J");
+            assert_eq!(poll(&mut pty, 2, &mut output), None);
+            assert!(output.is_empty());
+            if replace {
+                pty.draw(MENU.as_bytes());
+            }
+            pty.draw(b"\x1b[?2026l");
+            assert_eq!(
+                poll(&mut pty, 3, &mut output),
+                Some(SessionActivity::Working)
+            );
+            assert_eq!(
+                std::mem::take(&mut output),
+                encode_osc_7501(ProgramStatus::Working, "").as_bytes()
+            );
+            pty.draw(b"\x1b[2J\x1b[H");
+            assert_eq!(poll(&mut pty, 4, &mut output), None);
+            assert_eq!(poll(&mut pty, 5, &mut output), None);
+            assert!(output.is_empty());
+        }
+        assert!(written.text().is_empty());
+    }
+
+    // spec[verify notification.needs-you.withdrawn]
+    #[test]
+    fn approval_notice_cannot_replace_an_unresolved_handoff() {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let start = Instant::now();
+        pty.blocked_handoff = Some(BlockedHandoff {
+            since: start,
+            kind: AttentionKind::Question,
+            message: "Review the handoff".into(),
+        });
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        let mut last = Some(TerminalNotice::Status(ProgramStatus::Blocked));
+        let mut output = Vec::new();
+        for (second, notice) in [
+            (0, None),
+            (1, None),
+            (2, Some(ApprovalNotice::Reviewing)),
+            (
+                3,
+                Some(ApprovalNotice::Waiting {
+                    sequence: 1,
+                    message: "Review this request",
+                }),
+            ),
+            (4, None),
+        ] {
+            let view = ScreenView::read(&pty);
+            tracker.set_base(pty.supervision_status(&view).unwrap());
+            pty.sync_permission(&mut tracker, None, notice, &mut output, &mut last)
+                .unwrap();
+            let update = tracker.poll(
+                start + Duration::from_secs(second),
+                second,
+                notice == Some(ApprovalNotice::Reviewing),
+            );
+            if second == 1 {
+                assert!(matches!(update,Some(PoolEvent::SessionStatus{
+                    activity:SessionActivity::NeedsYou,attention:Some(a),..
+                }) if a.kind==AttentionKind::Question&&a.message=="Review the handoff"));
+            } else {
+                assert!(update.is_none(), "{notice:?} hid the unresolved handoff");
+            }
+        }
+        assert!(output.is_empty());
+        assert!(written.text().is_empty());
+    }
+
     #[test]
     fn health_reports_an_expired_answer_without_a_write_latency() {
         // spec[verify health.review.outcomes]
@@ -9406,6 +9761,7 @@ mod tests {
         for progress in [
             "none",
             "before enqueue",
+            "end of output",
             "host input",
             "host input before detection",
             "screen",
@@ -9440,7 +9796,9 @@ mod tests {
                 if progress == "before enqueue" {
                     redraw.reads.fetch_add(1, Ordering::Release);
                 }
-                if progress == "native working" {
+                if progress == "end of output" {
+                    redraw.send(PtyEvent::Eof).unwrap();
+                } else if progress == "native working" {
                     redraw
                         .send(PtyEvent::Output(b"\x1b]7501;state=working\x07".to_vec()))
                         .unwrap();
@@ -9511,14 +9869,16 @@ mod tests {
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             let mut receipts = Vec::new();
             let before = active.account.id.clone();
+            let mut host = Vec::new();
+            let mut last_status = None;
             let outcome = runner
                 .drive_rotation_effects(
                     effects,
                     &mut rotation,
                     &mut active,
                     &mut Some(rep),
-                    &mut io::sink(),
-                    &mut None,
+                    &mut host,
+                    &mut last_status,
                     &mut receipts,
                     &router,
                     WalkEvidence {
@@ -9543,6 +9903,19 @@ mod tests {
                 continue;
             }
             assert!(outcome == WalkOutcome::Withdrawn, "{progress}");
+            // The caller reports the exit code. The switch must not first
+            // announce a recovery or a working terminal after output ended.
+            if progress == "end of output" {
+                assert!(active.eof_seen);
+                assert_eq!(last_status, None);
+                assert!(host.is_empty());
+            } else {
+                assert_eq!(
+                    last_status,
+                    Some(TerminalNotice::Status(ProgramStatus::Working)),
+                    "{progress}"
+                );
+            }
             if progress.starts_with("native") {
                 assert!(is_limit_state(ScreenView::read(&active).classification).is_none());
                 assert!(

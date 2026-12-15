@@ -98,7 +98,24 @@ pub struct ApprovalRequest {
     pub shortcut: Option<&'static [u8]>,
 }
 
+/// A display limit that kept Vapor from reading the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayLimit {
+    WrappedCommand,
+    HiddenLines,
+}
+
 impl ApprovalRequest {
+    /// Only the type of limit can travel in a notification.
+    #[must_use]
+    pub fn display_limit(&self) -> Option<DisplayLimit> {
+        match self.unclear? {
+            TOO_MANY_BREAKS => Some(DisplayLimit::WrappedCommand),
+            CLIPPED => Some(DisplayLimit::HiddenLines),
+            _ => None,
+        }
+    }
+
     /// The next key toward allowing the request once. One key at a time: read the redrawn
     /// screen before asking again.
     #[must_use]
@@ -3808,6 +3825,34 @@ mod tests {
         assert!(a.same_request(&b));
         b.summary.push('x');
         assert!(!a.same_request(&b));
+    }
+
+    // spec[verify approval-request.detected]
+    #[test]
+    fn antigravity_tray_counts_blank_rows_between_a_cue_and_the_composer() {
+        let cue = "worker needs approval for command cargo test · ctrl+k approve";
+        let rule = "─".repeat(80);
+        for height in [1, 44, 45, 46] {
+            for separator in ["", "   ", "reply"] {
+                for gap in [0, 1, 2, 12] {
+                    let mut rows = vec![cue.to_owned()];
+                    rows.extend(std::iter::repeat_n(separator.to_owned(), gap));
+                    rows.extend([rule.clone(), "> draft".into()]);
+                    rows.extend(std::iter::repeat_n("  wrapped".into(), height - 1));
+                    rows.extend([rule.clone(), "esc to cancel".into(), String::new()]);
+                    let request = read_approval_request_lines(ProviderKind::Antigravity, &rows, 80);
+                    assert_eq!(
+                        request.is_some(),
+                        gap < 2 && height <= 45,
+                        "{height} draft rows, {gap} separators {separator:?}"
+                    );
+                    if let Some(request) = request {
+                        assert!(request.unclear.is_none());
+                        assert_eq!(request.shortcut, Some(&b"\x0b"[..]));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
