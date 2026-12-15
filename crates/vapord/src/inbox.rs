@@ -43,7 +43,7 @@ use vapor_proto::{
     InboxMessage, InboxSettle, MessageDeliveryMode, ReplySessionMessageRequest,
     SendSessionMessageRequest, SendSessionMessageResponse, SessionDeliveryState, TaskState,
 };
-use vapor_store::landings::{InboxPut, InboxRow};
+use vapor_store::landings::InboxPut;
 use vapor_store::shepherd::InboxMessageMeta;
 
 use crate::DaemonState;
@@ -55,8 +55,6 @@ fn next_correlation_id(now_secs: u64) -> String {
     format!("m-{now_secs:x}-{seq}")
 }
 
-/// The longest text a message keeps, in characters.
-const MAX_TEXT: usize = 1_000;
 /// The longest key, in bytes.
 const MAX_KEY: usize = 200;
 /// The longest outcome a wrapper reports, in bytes.
@@ -74,42 +72,13 @@ pub enum Queued {
     NoSession,
 }
 
-/// `text` as one line that is safe to type: line breaks join lines, tabs become
-/// spaces, runs of whitespace collapse, any control or layout-spoofing character
-/// refuses the whole message, and the rest is cut at [`MAX_TEXT`] characters.
-// spec[impl typed-prompt.refuse-control]
-fn one_line(text: &str) -> Result<String, vapor_core::typed_input::TypedTextRefused> {
-    let line = vapor_core::typed_input::typed_line(text, false)?;
-    let mut out = String::new();
-    let mut count = 0;
-    for word in line.split_whitespace() {
-        if !out.is_empty() {
-            if count + 1 > MAX_TEXT {
-                break;
-            }
-            out.push(' ');
-            count += 1;
-        }
-        for c in word.chars() {
-            if count >= MAX_TEXT {
-                vapor_core::typed_input::check(&out)?;
-                return Ok(out);
-            }
-            out.push(c);
-            count += 1;
-        }
-    }
-    vapor_core::typed_input::check(&out)?;
-    Ok(out)
-}
-
 fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY && !key.chars().any(char::is_control)
 }
 
-/// Ensures an inbox payload with delivery etiquette fits within the wrapper's
-/// inline typing budget without silent truncation, returning the sanitized line
-/// so `one_line` never truncates it afterwards.
+/// Refuse the whole line if it cannot be typed with its prefix.
+// spec[impl typed-prompt.refuse-control]
+// spec[impl typed-prompt.length]
 fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<String, io::Error> {
     let checked = vapor_core::typed_input::typed_line(raw, false)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
@@ -149,8 +118,7 @@ impl DaemonState {
         key: &str,
         text: &str,
     ) -> io::Result<Queued> {
-        let text = one_line(text)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.reason()))?;
+        let text = validate_exact_inline_line(text, MessageDeliveryMode::MainTurn)?;
         if !valid_key(key) || text.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -291,13 +259,10 @@ impl DaemonState {
             source: key.split('/').next().unwrap_or(key),
         };
         let db = self.vapor_store()?;
-        let added = db.inbox_put(&put, now).map_err(io::Error::other)?;
+        let added = db
+            .inbox_put_with_meta(&put, Some(&meta), now)
+            .map_err(io::Error::other)?;
         if added {
-            let mut stored_meta = meta;
-            stored_meta.message_id = key.to_owned();
-            stored_meta.created = now;
-            db.inbox_meta_put(&stored_meta, now)
-                .map_err(io::Error::other)?;
             Ok(Queued::Queued)
         } else {
             Ok(Queued::AlreadyQueued)
@@ -429,59 +394,41 @@ impl DaemonState {
     ) -> io::Result<Option<InboxMessage>> {
         self.note_inbox_reader(wrapper_session);
         let db = self.vapor_store()?;
-        // Preload modes before entering `inbox_claim_with` so the planner closure
-        // never re-locks the SQLite mutex.
-        let modes = db
-            .inbox_meta_modes_for_wrapper(wrapper_session)
-            .map_err(io::Error::other)?;
+        // An idle wrapper without side chat receives a main prompt. Use the
+        // prefix that it will actually type and preserve urgent delivery.
+        let effective_mode = |mode| match mode {
+            MessageDeliveryMode::BtwSideChat if !supports_btw => MessageDeliveryMode::MainTurn,
+            mode => mode,
+        };
         let claimed = db
-            .inbox_claim_with(wrapper_session, Self::now_secs(), |waiting, landing| {
-                // Keep only messages whose delivery mode is courteous for the wrapper's
-                // current readiness state; deferred messages remain safely queued.
-                let mut deliverable: Vec<InboxRow> = Vec::with_capacity(waiting.len());
+            .inbox_claim_message(wrapper_session, Self::now_secs(), |waiting, landing| {
+                // A queue and its wrappers can both outlive an upgrade. Older
+                // wrappers type a prefix of an oversized line. Refuse it here
+                // and let the next deliverable message through in this poll.
+                // spec[impl typed-prompt.length]
+                let mut deliverable = Vec::with_capacity(waiting.len());
+                let mut refused = Vec::new();
                 for row in waiting {
-                    let mode = modes
-                        .get(&row.id)
-                        .copied()
-                        .unwrap_or(MessageDeliveryMode::MainTurn);
-                    if can_deliver(mode, readiness, supports_btw) != DeliveryDecision::Defer {
+                    if can_deliver(row.delivery_mode, readiness, supports_btw)
+                        == DeliveryDecision::Defer
+                    {
+                        continue;
+                    }
+                    let limit = max_inbox_text_chars(effective_mode(row.delivery_mode));
+                    if vapor_proto::selection_effects::inbox_line_exact(&row.text, limit).is_err() {
+                        refused.push((row.id.clone(), InboxSettle::TOO_LONG.to_owned()));
+                    } else {
                         deliverable.push(row.clone());
                     }
                 }
-                if deliverable.is_empty() {
-                    return Ok(Default::default());
-                }
-                crate::landing::plan_inbox(&deliverable, landing)
+                let mut plan = crate::landing::plan_inbox(&deliverable, landing)?;
+                plan.drop.extend(refused);
+                Ok(plan)
             })
             .map_err(io::Error::other)?;
-        let Some((id, text)) = claimed else {
-            return Ok(None);
-        };
-        let meta = db
-            .inbox_meta_get(&id)
-            .map_err(io::Error::other)?
-            .unwrap_or_default();
-        // When the wrapper does not support `/btw`, downgrade `BtwSideChat` to `MainTurn`
-        // so the wrapper types a standard `Vapor: ` prompt instead of prefixing `/btw `.
-        // Preserve `UrgentInterrupt` so urgent alerts still deliver while working.
-        let effective_mode = match (
-            meta.delivery_mode,
-            can_deliver(meta.delivery_mode, readiness, supports_btw),
-        ) {
-            (MessageDeliveryMode::BtwSideChat, DeliveryDecision::DeliverMain) => {
-                MessageDeliveryMode::MainTurn
-            }
-            _ => meta.delivery_mode,
-        };
-        Ok(Some(InboxMessage {
-            id,
-            text,
-            selection_binding: None,
-            from_session: meta.from_session,
-            correlation_id: meta.correlation_id,
-            delivery_mode: effective_mode,
-            expects_reply: meta.expects_reply,
-            reply_to_id: meta.reply_to_id,
+        Ok(claimed.map(|mut message| {
+            message.delivery_mode = effective_mode(message.delivery_mode);
+            message
         }))
     }
 
@@ -696,24 +643,41 @@ mod tests {
     #[test]
     fn text_is_stored_as_one_line_and_refuses_control_characters() {
         use vapor_core::typed_input::TypedTextRefused;
-        assert_eq!(
-            one_line("  a check\tfailed \n"),
-            Ok("a check failed".into())
-        );
-        assert_eq!(one_line("rm\u{0}-rf"), Err(TypedTextRefused::Control));
-        assert_eq!(
-            one_line("build\u{1b}[31m failed\r\nrun: rm\u{0}-rf\u{2028}x\u{7f}y"),
-            Err(TypedTextRefused::Control)
-        );
-        assert_eq!(one_line("\n\u{1b}\t "), Err(TypedTextRefused::Control));
-        assert_eq!(one_line("x\u{2028}y"), Err(TypedTextRefused::Layout));
-        assert_eq!(one_line("x\u{202e}y"), Err(TypedTextRefused::Layout));
-        assert_eq!(one_line("\n\t "), Ok(String::new()));
-        let long = one_line(&"é ".repeat(2_000)).unwrap();
-        assert_eq!(long.chars().count(), MAX_TEXT);
-        assert!(!long.contains("  "));
+        let line = |s: &str| validate_exact_inline_line(s, MessageDeliveryMode::MainTurn);
+        assert_eq!(line("  a check\tfailed \n").unwrap(), "a check failed");
+        for (bad, reason) in [
+            ("rm\u{0}-rf", TypedTextRefused::Control),
+            (
+                "build\u{1b}[31m failed\r\nrun: rm\u{0}-rf\u{2028}x\u{7f}y",
+                TypedTextRefused::Control,
+            ),
+            ("\n\u{1b}\t ", TypedTextRefused::Control),
+            ("x\u{2028}y", TypedTextRefused::Layout),
+            ("x\u{202e}y", TypedTextRefused::Layout),
+        ] {
+            assert_eq!(line(bad).unwrap_err().to_string(), reason.reason());
+        }
+        assert!(line("\n\t ").is_err());
+        assert!(line(&"é ".repeat(2_000)).is_err());
         assert!(valid_key(KEY));
         assert!(!valid_key("") && !valid_key("a\nb") && !valid_key(&"k".repeat(MAX_KEY + 1)));
+    }
+
+    // spec[verify typed-prompt.length]
+    #[tokio::test]
+    async fn a_plain_notice_must_fit_before_the_host_promises_delivery() {
+        let (state, record) = adopted("wrapper-1").await;
+        let too_long = "é".repeat(max_inbox_text_chars(MessageDeliveryMode::MainTurn) + 1);
+        let result = state.queue_session_message(&record, KEY, &too_long);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .inbox(&record)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -869,6 +833,94 @@ mod tests {
                 .inbox(&record)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    fn legacy_side_messages(state: &DaemonState, record: &str, messages: &[(&str, usize)]) {
+        let db = state.vapor_store().unwrap();
+        let now = DaemonState::now_secs();
+        // An earlier daemon accepted up to 1,000 characters. Its queue and
+        // attached wrappers can both outlive a daemon upgrade.
+        for &(id, size) in messages {
+            let put = InboxPut {
+                id,
+                session: record,
+                wrapper_session: "wrapper-1",
+                text: &"é".repeat(size),
+                source: "msg",
+            };
+            db.inbox_put_with_meta(
+                &put,
+                Some(&InboxMessageMeta {
+                    delivery_mode: MessageDeliveryMode::BtwSideChat,
+                    ..Default::default()
+                }),
+                now,
+            )
+            .unwrap();
+        }
+    }
+
+    // spec[verify typed-prompt.length]
+    // spec[verify typed-prompt.refusal-shown]
+    #[tokio::test]
+    async fn a_wrapper_that_would_clip_an_old_side_message_gets_the_next_whole_line() {
+        let (state, record) = adopted("wrapper-1").await;
+        let db = state.vapor_store().unwrap();
+        legacy_side_messages(
+            &state,
+            &record,
+            &[("msg/old", 737), ("msg/over", 489), ("msg/fits", 488)],
+        );
+        let router = crate::http::router(state);
+        let (status, body) = call(
+            &router,
+            get("/v1/sessions/wrapper-1/inbox?readiness=actively_working&supports_btw=true"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let message: InboxMessage = serde_json::from_str(&body).unwrap();
+        assert_eq!(message.id, "msg/fits");
+        assert_eq!(message.text, "é".repeat(488));
+        assert_eq!(message.delivery_mode, MessageDeliveryMode::BtwSideChat);
+        let rows = db.inbox(&record).unwrap();
+        for row in &rows[..2] {
+            assert_eq!(row.state, "failed");
+            assert_eq!(row.outcome.as_deref(), Some("too_long"));
+            assert_eq!(row.claimed_at, None);
+        }
+        assert_eq!(rows[2].state, "claimed");
+    }
+
+    #[tokio::test]
+    async fn a_legacy_question_waits_for_an_idle_main_turn_without_side_chat() {
+        use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
+        let (state, record) = adopted("wrapper-1").await;
+        legacy_side_messages(&state, &record, &[("msg/fits", 493), ("msg/over", 494)]);
+        let db = state.vapor_store().unwrap();
+        for (readiness, supports_btw) in [(HumanActive, true), (ActivelyWorking, false)] {
+            assert_eq!(
+                state
+                    .claim_session_message("wrapper-1", readiness, supports_btw)
+                    .unwrap(),
+                None
+            );
+        }
+        assert!(
+            db.inbox(&record)
+                .unwrap()
+                .iter()
+                .all(|row| row.state == "queued")
+        );
+        let msg = state
+            .claim_session_message("wrapper-1", IdlePrompt, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.text, "é".repeat(493));
+        assert_eq!(msg.delivery_mode, MessageDeliveryMode::MainTurn);
+        assert_eq!(
+            db.inbox(&record).unwrap()[1].outcome.as_deref(),
+            Some("too_long")
         );
     }
 

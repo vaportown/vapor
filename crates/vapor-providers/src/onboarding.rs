@@ -221,6 +221,9 @@ pub fn defer_early_recovery(
     true
 }
 
+/// A retired harness cannot start a client or claim a reset. Its sessions can finish.
+pub const RETIRED_CODEX_NOTICE: &str = "This retired Codex harness has no local profile. Use `vapor harness rm` after its sessions finish. Add a local Codex profile for new work.";
+
 /// Retired `codex:managed:*` enrollments without a `config_dir` came from a removed
 /// external profile manager and must never fall back to `~/.codex`.
 pub fn is_retired_managed_codex(account: &AccountRecord) -> bool {

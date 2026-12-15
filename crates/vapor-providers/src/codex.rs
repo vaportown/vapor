@@ -416,10 +416,7 @@ impl ProviderAdapter for CodexAdapter {
         }
         argv.extend(extra_args.iter().cloned());
         if crate::onboarding::is_retired_managed_codex(account) {
-            return Err(
-                "Retired managed Codex harness has no local config_dir; remove it with `vapor harness rm`."
-                    .into(),
-            );
+            return Err(crate::onboarding::RETIRED_CODEX_NOTICE.into());
         }
         let mut env = Vec::new();
         if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
@@ -534,11 +531,10 @@ mod tests {
             &format!("codex:managed:{}", "a".repeat(64)),
             None,
         );
-        assert!(
-            adapter
-                .build_spawn_spec(&retired, "/Users/dev/src/vapor", None, &[])
-                .is_err()
-        );
+        let refusal = adapter
+            .build_spawn_spec(&retired, "/work", None, &[])
+            .unwrap_err();
+        assert!(refusal.contains("after its sessions finish"));
     }
 
     #[test]

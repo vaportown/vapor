@@ -3227,9 +3227,14 @@ fn format_readiness(readiness: &AccountReadiness) -> &'static str {
     }
 }
 
-/// "sign-in expires in 2d" for a Claude harness whose sign-in expires within 7 days.
+/// A harness can have running sessions even after it stops accepting new ones.
 fn sign_in_note(account: &AccountRecord, now: u64) -> Option<String> {
     use vapor_providers::claude_login::{SHOW_WITHIN_SECS, remaining};
+    if account.active_sessions > 0 && account.readiness == AccountReadiness::SignedOut {
+        return Some(
+            "Leave active sessions running during cleanup. Check `vapor sessions`.".into(),
+        );
+    }
     let at = account.facets.get("vapor-claude-login")?["expires_at_secs"].as_u64()?;
     if at > now.saturating_add(SHOW_WITHIN_SECS) {
         return None;
@@ -4854,6 +4859,31 @@ mod tests {
         ] {
             assert!(help.contains(current), "help lacks `{current}`");
         }
+    }
+
+    #[test]
+    fn sign_in_cleanup_distinguishes_a_live_session_from_an_unused_login() {
+        let mut row = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("codex:work".into()),
+            label: "Work".into(),
+            provider: ProviderKind::Codex,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::SignedOut,
+            usage: None,
+            active_sessions: 1,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let note = sign_in_note(&row, 1_000).expect("a signed-out harness can have live sessions");
+        assert!(note.contains("vapor sessions"));
+        row.active_sessions = 0;
+        assert_eq!(sign_in_note(&row, 1_000), None);
+        row.active_sessions = 1;
+        row.readiness = AccountReadiness::Ready;
+        assert_eq!(sign_in_note(&row, 1_000), None);
     }
 
     #[test]
