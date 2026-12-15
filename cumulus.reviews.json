@@ -149,6 +149,18 @@
     "evidence": "Vapor 29062c1a with source patch da0c16b8. Three tests reproduced the wrong route before the change. Nine focused tests passed after it, including late offers, lost enrollment, and delivery to the person without a local connection. Across 1080 synthetic requests, Claude Code and Antigravity used terminal review with hosts 0.7.33, 0.7.35, and 5ff9c0a8. Each request had one answer. Both clients used native hooks on a matching host. An explicit flag preserved the selected mode.",
     "fingerprint": "b8983ef2b6808aad6e52617eb13e93ac926092fe4e1f9c9a9b5307f7e46ad0d4"
   },
+  "health.dispatch-rate": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "On 7fb441ff with the dispatch filter fix, cargo test -p vapor-store --lib local_health passed 43 tests. Two builds retained 20 and 40 matching attachments and wrapper timings. Health withheld the filtered failure rate and comparison, kept 50% and 0% for the Mission, and compared 40 launches per build across the installation. Each session, harness, model, and client filter preserved observed output in both arrival orders.",
+    "fingerprint": "8e1b75a1a98fa6a54d4c43936e404a7b4a6f257429544e6f8667774af4e4dc50"
+  },
+  "health.launch-timing": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "On 7fb441ff with the Health updates, both CLI regressions failed before the display change and all 29 Health tests passed after it. A temporary store paired one of three attached sessions with first token timing. The host interval was 510 to 680 ms and the CLI interval was 520 to 690 ms. An unrelated 480 ms client turn left launch timing unavailable while the 280 ms wrapper reading remained visible.",
+    "fingerprint": "ec925ffd4afc20938f713b94fde1e73fea674609c2987b61f205bcd9acc3c146"
+  },
   "health.native-approval": {
     "assessment": "supported",
     "date": "2026-12-15",

@@ -1,6 +1,46 @@
 {
   "version": 1,
   "cases": {
+    "health.launch-timing-attachment": {
+      "path": "crates/vapor/src/health.rs",
+      "before": "if dispatches.output > 0 || dispatches.attached > 0 {",
+      "after": "if dispatches.output > 0 {",
+      "expect": ["health.launch-timing"],
+      "expectBroken": ["health.launch-timing"]
+    },
+    "health.launch-timing-control": {
+      "path": "crates/vapor/src/health.rs",
+      "before": "Time to continue  {}",
+      "after": "Time to resume  {}",
+      "expect": []
+    },
+    "health.launch-timing-qualifier": {
+      "kind": "document",
+      "path": "docs/health.md",
+      "before": "can include later turns",
+      "after": "only includes the launch",
+      "expect": ["health.launch-timing"]
+    },
+    "health.dispatch-rate-filter": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "if scope.covers_dispatch_failures() {",
+      "after": "if true {",
+      "expect": ["health.dispatch-rate"],
+      "expectBroken": ["health.dispatch-rate"]
+    },
+    "health.dispatch-rate-pane": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "d.pane_ms = Distribution::summarize(series.pane);",
+      "after": "d.pane_ms = Distribution::default();",
+      "expect": []
+    },
+    "health.dispatch-rate-qualifier": {
+      "kind": "document",
+      "path": "docs/health.md",
+      "before": "filter only by Mission",
+      "after": "filter by session",
+      "expect": ["health.dispatch-rate"]
+    },
     "health.hook-offer": {
       "path": "crates/vapor/src/swap.rs",
       "before": "self.approval_control.hook_route()",

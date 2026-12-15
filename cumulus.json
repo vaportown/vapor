@@ -13,6 +13,29 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "health.launch-timing": {
+      "maxAgeDays": 120,
+      "statement": "The CLI separates timed and untimed attachments, measured launch stages, and client turn timing. First token intervals start at host receipt or a measured CLI submission.",
+      "sources": [
+        {"path": "crates/vapor/src/health.rs", "range": {"start": "if dispatches.output > 0 || dispatches.attached > 0 {", "end": "latency(&current.output.first_token_ms)"}},
+        {"path": "crates/vapor/src/health.rs", "range": {"start": "fn bounded_latency(lower: &Distribution, upper: &Distribution) -> String {", "end": "lower.count"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "let dispatches = &mut self.dispatches;", "end": "series.first_output_upper.push(bounds.upper);"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "line": "series.first_token.extend(first_token_ms);"},
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "range": {"start": "fn with_native_output(mut event: Sample, timing: Option<Sample>) -> Sample {", "end": "upper: latest,"}}
+      ],
+      "review": "Compare an attachment without a launch clock to a timed launch. Check stage counts, both first token intervals, and a separate client turn without a matched launch."
+    },
+    "health.dispatch-rate": {
+      "maxAgeDays": 120,
+      "statement": "Health omits the dispatch failure rate and its comparison when a session, harness, model, or client filter can hide early failures. A Mission filter alone keeps the rate.",
+      "sources": [
+        {"path": "crates/vapord/src/state/health.rs", "range": {"start": "let attachment = self.attached.as_ref();", "end": "harness: attachment.and_then(|a| a.harness.as_deref()),"}},
+        {"path": "crates/vapor-store/src/local_health/observations.rs", "range": {"start": "pub(super) fn covers_dispatch_failures(self) -> bool {", "end": "&& self.client.is_none()"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "if scope.covers_dispatch_failures() {", "end": "d.failure = Fraction::of(d.failed, d.attached + d.output + d.failed);"}},
+        {"path": "crates/vapor-store/src/local_health/compare.rs", "line": "if metric == Metric::DispatchFailure && !scope.covers_dispatch_failures() {"}
+      ],
+      "review": "Mix attachments and early failures across two builds. Check each filter, a Mission alone, and the full report. Verify matching counts and timings in both windows."
+    },
     "health.approval-route": {
       "maxAgeDays": 120,
       "statement": "With default permissions in Auto, a local session uses the current connection's native review offer to choose between a hook and terminal review at launch. Without a local approval connection or after a hook hands off a request, the person decides.",

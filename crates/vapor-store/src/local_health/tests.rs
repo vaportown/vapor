@@ -1163,6 +1163,7 @@ fn a_late_unconfirmed_response_cannot_erase_a_wrapper_attachment() {
     assert_eq!(result.dispatches.wrapper_ms.count, 1);
 }
 
+// spec[verify health.delivery.outcomes] spec[verify health.sample.evidence]
 #[test]
 fn launch_failures_count_even_when_only_an_attachment_can_name_the_harness() {
     let fixture = Fixture::new();
@@ -1178,16 +1179,20 @@ fn launch_failures_count_even_when_only_an_attachment_can_name_the_harness() {
         wrapper_ms: None,
         first_model_output_ms: None,
     };
+    let mission = Scope {
+        mission: Some("weekly-review"),
+        ..Scope::default()
+    };
     let harness = Scope {
         harness: Some("profile"),
-        ..Scope::default()
+        ..mission
     };
     for (build, successes) in [("a", 40), ("b", 20)] {
         for i in 0..40 {
             let (scope, sample) = if i < successes {
                 (harness, attached(100))
             } else {
-                (Scope::default(), failed)
+                (mission, failed)
             };
             writer.append(scope, &sample, None, build, 10).unwrap();
         }
@@ -1203,7 +1208,23 @@ fn launch_failures_count_even_when_only_an_attachment_can_name_the_harness() {
         (40, 0., 50.)
     );
     assert_eq!(failure.signal, Signal::Review);
+    let by_mission = health.read(mission, "b", 11).unwrap();
+    assert_eq!(by_mission.current.dispatches.failure.percent, Some(50.0));
+    assert_eq!(
+        by_mission.previous.unwrap().dispatches.failure.percent,
+        Some(0.0)
+    );
     let filtered = health.read(harness, "b", 11).unwrap();
+    for (window, count) in [
+        (&filtered.current, 20),
+        (filtered.previous.as_ref().unwrap(), 40),
+    ] {
+        let d = &window.dispatches;
+        assert_eq!(d.attached, count);
+        assert_eq!(d.wrapper_ms.count, count as usize);
+        assert_eq!(d.failure.percent, None);
+        assert_eq!(d.failure.denominator, 0);
+    }
     assert!(
         !filtered
             .comparisons
@@ -1276,7 +1297,33 @@ fn arrival_to_output_is_a_bounded_join_even_when_the_wrapper_reports_first() {
             window.dispatches.first_model_output_upper_ms.p50,
             Some(1462)
         );
-        assert_eq!(window.dispatches.failure.denominator, 1);
+        assert_eq!(window.dispatches.failure.percent, None);
+        let unfiltered = health.report(Scope::default()).unwrap().current.dispatches;
+        assert_eq!(unfiltered.failure.denominator, 1);
+        assert_eq!(unfiltered.failure.percent, Some(0.0));
+        for filter in [
+            Scope {
+                session: scope.session,
+                ..Scope::default()
+            },
+            Scope {
+                harness: scope.harness,
+                ..Scope::default()
+            },
+            Scope {
+                model: scope.model,
+                ..Scope::default()
+            },
+            Scope {
+                client: scope.client,
+                ..Scope::default()
+            },
+        ] {
+            let d = health.report(filter).unwrap().current.dispatches;
+            assert_eq!(d.output, 1);
+            assert_eq!(d.failure.percent, None);
+            assert_eq!(d.failure.denominator, 0);
+        }
         let json = serde_json::to_string(&window).unwrap();
         assert!(!json.contains("private-") && !json.contains("personal-"));
         assert!(!json.contains("10213") && !json.contains("11162"));

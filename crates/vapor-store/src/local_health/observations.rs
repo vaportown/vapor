@@ -16,6 +16,18 @@ pub struct Scope<'a> {
     pub client: Option<&'a str>,
 }
 
+impl Scope<'_> {
+    // spec[impl health.sample.evidence]
+    // The Mission is known at submission. Other filters can exclude failures
+    // that happened before a wrapper attached or a client reported output.
+    pub(super) fn covers_dispatch_failures(self) -> bool {
+        self.session.is_none()
+            && self.harness.is_none()
+            && self.model.is_none()
+            && self.client.is_none()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountOutcome {

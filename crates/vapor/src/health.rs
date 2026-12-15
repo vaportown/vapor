@@ -208,10 +208,19 @@ fn latency(value: &Distribution) -> String {
 
 fn bounded_latency(lower: &Distribution, upper: &Distribution) -> String {
     match (lower.p50, upper.p50, lower.p95, upper.p95) {
-        (Some(a), Some(b), Some(c), Some(d)) if lower.count == upper.count => format!(
-            "{a} to {b} ms median, {c} to {d} ms p95 ({} samples)",
-            lower.count
-        ),
+        (Some(a), Some(b), Some(c), Some(d))
+            if lower.count > 0 && lower.count == upper.count && a <= b && c <= d =>
+        {
+            let unit = if lower.count == 1 {
+                "sample"
+            } else {
+                "samples"
+            };
+            format!(
+                "{a} to {b} ms median, {c} to {d} ms p95 ({} {unit})",
+                lower.count
+            )
+        }
         _ => "unavailable".to_owned(),
     }
 }
@@ -541,6 +550,24 @@ impl Snapshot {
             dispatches.unconfirmed,
             dispatches.rejected
         );
+        // spec[impl health.delivery.outcomes] spec[impl health.sample.evidence]
+        if dispatches.output > 0 || dispatches.attached > 0 {
+            let _ = writeln!(
+                text,
+                "Attached sessions  {} with first token timing, {} without",
+                dispatches.output, dispatches.attached
+            );
+        }
+        for (label, stage) in [
+            ("CLI submission to host", &dispatches.client_to_host_ms),
+            ("Dispatch admission", &dispatches.admission_ms),
+            ("Pane startup", &dispatches.pane_ms),
+            ("Host receipt to wrapper", &dispatches.wrapper_ms),
+        ] {
+            if stage.count > 0 {
+                let _ = writeln!(text, "{label}  {}", latency(stage));
+            }
+        }
         let _ = writeln!(
             text,
             "Host receipt to first token  {}",
@@ -549,6 +576,24 @@ impl Snapshot {
                 &dispatches.first_model_output_upper_ms
             )
         );
+        if dispatches.submit_to_output_lower_ms.count > 0 {
+            let _ = writeln!(
+                text,
+                "CLI submission to first token  {}",
+                bounded_latency(
+                    &dispatches.submit_to_output_lower_ms,
+                    &dispatches.submit_to_output_upper_ms
+                )
+            );
+        }
+        // A later turn can carry a native clock without timing the launch.
+        if current.output.first_token_ms.count > 0 {
+            let _ = writeln!(
+                text,
+                "Client turn to first token  {}",
+                latency(&current.output.first_token_ms)
+            );
+        }
         for (name, rate) in [
             ("Message output", &current.output.tokens_per_second),
             (
@@ -889,6 +934,100 @@ mod tests {
         report.development.enabled = false;
         report.development.current = Default::default();
         assert!(!report.text().contains("No matching approval measurements."));
+    }
+
+    fn measured(ms: u64) -> Distribution {
+        Distribution {
+            count: 1,
+            p50: Some(ms),
+            p95: Some(ms),
+            ..Distribution::default()
+        }
+    }
+
+    // spec[verify health.delivery.outcomes] spec[verify health.sample.evidence]
+    #[test]
+    fn a_wrapper_and_an_unrelated_client_turn_do_not_supply_launch_timing() {
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 3;
+        current.dispatches.attached = 1;
+        current.dispatches.unconfirmed = 1;
+        current.dispatches.wrapper_ms = measured(280);
+        current.output.first_token_ms = measured(480);
+        let text = report.text();
+        for row in [
+            "Attached sessions  0 with first token timing, 1 without",
+            "Host receipt to wrapper  280 ms median, 280 ms p95 (1 sample)",
+            "Host receipt to first token  unavailable",
+            "Client turn to first token  480 ms median, 480 ms p95 (1 sample)",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
+        assert!(!text.contains("CLI submission"));
+        assert!(!text.contains("Pane startup"));
+    }
+
+    // spec[verify health.delivery.outcomes] spec[verify health.sample.evidence]
+    #[test]
+    fn launch_stages_preserve_each_origin_and_both_first_token_bounds() {
+        use vapor_store::local_health::{DispatchOutcome, Interval, Sample};
+        let root = tempfile::tempdir().unwrap();
+        let health = Development::in_state(root.path());
+        health.configure(true).unwrap();
+        let permit = health.permit().unwrap();
+        for session in ["first", "second", "third"] {
+            permit.record(
+                Scope {
+                    session: Some(session),
+                    harness: Some("profile"),
+                    ..Scope::default()
+                },
+                Sample::Dispatch {
+                    outcome: DispatchOutcome::Attached,
+                    received_at_ms: Some(10_000),
+                    client_to_host_ms: None,
+                    admission_ms: Some(0),
+                    pane_ms: Some(40),
+                    wrapper_ms: Some(280),
+                    first_model_output_ms: None,
+                },
+                Some(session),
+            );
+        }
+        permit.record_submission("first", 9_990);
+        permit.record_native(
+            Scope {
+                session: Some("first"),
+                harness: Some("profile"),
+                ..Scope::default()
+            },
+            "first-turn",
+            480,
+            Some((
+                "first",
+                Interval {
+                    lower: 10_510,
+                    upper: 10_680,
+                },
+            )),
+        );
+        let mut report = snapshot();
+        report.development = health.report(Scope::default()).unwrap();
+        let text = report.text();
+        for row in [
+            "Attached sessions  1 with first token timing, 2 without",
+            "CLI submission to host  10 ms median",
+            "Dispatch admission  0 ms median",
+            "Pane startup  40 ms median",
+            "Host receipt to wrapper  280 ms median, 280 ms p95 (3 samples)",
+            "Client turn to first token  480 ms median",
+            "Host receipt to first token  510 to 680 ms median, 510 to 680 ms p95 (1 sample)",
+            "CLI submission to first token  520 to 690 ms median, 520 to 690 ms p95 (1 sample)",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
+        assert!(!text.contains("profile") && !text.contains("first-turn"));
     }
 
     #[test]
