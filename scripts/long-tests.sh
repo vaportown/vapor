@@ -77,7 +77,7 @@ VAPORD_LONG_RUN=(
 run_step() {
   local -a pkg_args=()
   if [[ -n "${VAPOR_LONG_TEST_PACKAGES:-}" ]]; then
-    read -r -a pkg_args <<< "$VAPOR_LONG_TEST_PACKAGES"
+    read -r -a pkg_args <<< "${VAPOR_LONG_TEST_PACKAGES//$'\n'/ }"
   fi
   case "$1" in
     pty)

@@ -93,9 +93,11 @@ jobs:
           read -r MERGE_BASE MERGE_HEAD EXTRA <<< "$(git show -s --format=%P HEAD 2>/dev/null || true)"
           if ! checkout=$(git rev-parse HEAD) || [ "$checkout" != "$GITHUB_SHA" ] ||
              [[ ! "$PR_BASE" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$MERGE_BASE" =~ ^[0-9a-f]{40}$ ]] ||
+             [[ ! "$MERGE_HEAD" =~ ^[0-9a-f]{40}$ ]] ||
              [ "$MERGE_HEAD" != "$PR_HEAD" ] || [ -n "$EXTRA" ] ||
              ! git cat-file -e "$PR_BASE^{commit}" 2>/dev/null ||
              ! git cat-file -e "$MERGE_BASE^{commit}" 2>/dev/null ||
+             ! git cat-file -e "$MERGE_HEAD^{commit}" 2>/dev/null ||
              ! git merge-base --is-ancestor "$PR_BASE" "$MERGE_BASE" ||
              ! DIFF=$(git -c core.quotePath=false diff --no-renames --name-only "$MERGE_BASE" HEAD) ||
              grep -q '^"' <<< "$DIFF"; then

@@ -184,6 +184,7 @@ class IntegrationScopes(unittest.TestCase):
             self.assertEqual(self.scopes(wrong_base, wrong_head, integration=wrong_tree), ALL)
         self.git("switch", "-q", "--detach", head)
         self.assertEqual(self.scopes(base, head), ALL)
+        self.assertEqual(self.scopes(self.original, ""), ALL)
         # Like a depth-one Actions checkout, Git cannot traverse either merge parent.
         self.git("switch", "-q", "--detach", merge)
         (self.root / ".git/shallow").write_text(merge + "\n")
