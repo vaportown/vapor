@@ -1325,7 +1325,11 @@ fn join_continuations(text: &str) -> Cow<'_, str> {
 /// `then` and `!` are too many to list. It scans every word instead. Payloads of `sh -c`,
 /// `bash -c` and `eval` are read as command lines of their own, and a `cd` out of the
 /// working folder makes every later delete in the line count as outside it.
-fn command_floor(line: &str, facts: &FloorFacts<'_>, depth: usize) -> Option<&'static str> {
+pub(crate) fn command_floor(
+    line: &str,
+    facts: &FloorFacts<'_>,
+    depth: usize,
+) -> Option<&'static str> {
     if depth > MAX_NESTING {
         return Some("It nests commands too deeply to read.");
     }
@@ -2677,7 +2681,7 @@ fn reads_secrets(words: &[String]) -> Option<&'static str> {
 /// resolved against the working folder, so `tests/fixtures/../../.env` is the project's
 /// `.env`. Fixtures inside the working folder's tests are made up, whatever their names,
 /// unless they sit in a folder of secrets.
-fn names_secret_file(request: &str, facts: &FloorFacts<'_>) -> bool {
+pub(crate) fn names_secret_file(request: &str, facts: &FloorFacts<'_>) -> bool {
     request
         .split(path_separator)
         .map(|t| t.trim_end_matches(':'))
@@ -2820,7 +2824,7 @@ fn pays(words: &[String]) -> bool {
 
 /// Whether `url`, lower-case, is a payment service's charge or checkout endpoint. Pages
 /// named `/checkout` elsewhere, such as a local app or documentation, are not.
-fn payment_url(url: &str) -> bool {
+pub(crate) fn payment_url(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = host.rsplit('@').next().unwrap_or(host);
@@ -2863,7 +2867,7 @@ pub(crate) const KEY_PREFIXES: [&str; 13] = [
 
 /// A credential written into the request itself: a key with a well-known prefix, or, in
 /// a command, an `Authorization` or API-key header or a user and password.
-fn carries_credential(kind: ApprovalActionKind, request: &str) -> bool {
+pub(crate) fn carries_credential(kind: ApprovalActionKind, request: &str) -> bool {
     let keyed = request
         .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
         .any(|word| {

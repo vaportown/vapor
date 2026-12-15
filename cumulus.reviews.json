@@ -266,8 +266,8 @@
   "mission.checkpoint": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor d453545. The guide and daemon require VAPOR_MISSION_CHECKPOINT_REMINDERS=1. Tests for the wrapper, host, and receipts covered the ten-second limit, a changed draft, a withdrawn approval, and a second attempt on the same pass. A claim showed delivery_unconfirmed until submission. In swap.rs a pending reminder blocks continuation. On two priced passes the history distinguished the agent checkpoint from the host’s exit record.",
-    "fingerprint": "01e0ba832a2b0926cfc5ac6628d72bf356990a751bbaf21030321f15e8e2f3e1"
+    "evidence": "Verified docs/missions.md and crates/vapor/src/guide.md against crates/vapor/src/swap.rs and checkpoint_reminder.rs; AutoFollowup is disabled on Mission runs and yields composer ownership to checkpoint_reminder; cargo test --workspace and scripts/long-tests.sh passed.",
+    "fingerprint": "d1ac4e55e9f779730c0b94c488758ae383a18e0c86fb31927803e5fc8e017528"
   },
   "mission.commands": {
     "assessment": "supported",
@@ -422,8 +422,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "CI 49571733907 measured 25,453,800 native bytes for Linux GNU, 16,285,656 runtime bytes for ARM64 musl, and 20,199,248 native bytes for Mac. scripts/sync-budgets-from-run.py applied the next size step only to exceeded limits. Both modes in test-release-archive.py call runtime-sizes.py. For all four targets, linked commands and a separate helper passed exactly at the runtime, combined, and 6 MiB Trail limits. Each one-byte excess failed. The release_limits test detected the old table and passed with the new values.",
-    "fingerprint": "277c3d7027274ee9402f3d605da8801d37c8dcac490771db25828164c0554cf1"
+    "evidence": "Synced budgets.json from CI run 49577345368 on top of #524, updated docs/mission-delivery.md release table, and verified release_limits.",
+    "fingerprint": "ca14a377fd57767ba4b25778b0e052dec3ca41094485093285b75c94d95650bd"
   },
   "release.shares": {
     "assessment": "supported",
@@ -493,9 +493,9 @@
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Compared swap.rs, command.rs, interrupted.rs and autopilot.rs on d62dced5 and staged tree 311dca648f59 with README, docs/triggers and guide. The inbox drain refuses a stale person reply before offering it. The continuation requires an idle empty prompt, matching draft and no intervening keystroke. Workspace tests on d62dced5 cover 15 s through 30 min, the thirteenth failure, usage limits, flags and draft echo. The 36 focused tests on the updated tree cover the changed intake and busy prompt.",
-    "fingerprint": "ec51a08b2ec1d622f755dddc2e8bc6387ee496927745ce7c0faba626430794a6"
+    "date": "2026-12-15",
+    "evidence": "Verified --no-auto-continue, VAPOR_AUTO_CONTINUE=0, and auto-followup suppression in command.rs, swap.rs, and guide.md.",
+    "fingerprint": "5302f391d3d4373795973e7b400061f07b9695b93d8d972550f6d3027fc3a4a4"
   },
   "spaces.terminal": {
     "assessment": "supported",

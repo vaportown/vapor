@@ -81,6 +81,7 @@ const PROVIDER_FLAGS: &[&str] = &[
     "--session",
     "--no-auto-approve",
     "--no-auto-continue",
+    "--no-auto-followup",
     "--no-primer",
     "--approvals",
     "-h",

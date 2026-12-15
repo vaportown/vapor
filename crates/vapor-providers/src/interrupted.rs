@@ -85,7 +85,7 @@ pub struct TurnFailure {
 }
 
 /// A record's time in epoch milliseconds, from its RFC 3339 timestamp.
-fn record_ms(timestamp: &Value) -> Option<u64> {
+pub(crate) fn record_ms(timestamp: &Value) -> Option<u64> {
     let timestamp = timestamp.as_str().filter(|stamp| stamp.is_ascii())?;
     let secs = parse_rfc3339_to_unix_secs(timestamp)?;
     let mut ms = 0;

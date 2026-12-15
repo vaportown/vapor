@@ -28,6 +28,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vapor_core::approval::{OversightLevel, VERDICT_SCHEMA, Verdict, parse_verdict};
+use vapor_core::followup::{
+    DEFAULT_MAX_CONSECUTIVE_FOLLOWUPS, FOLLOWUP_PROMPT_MARKER, FOLLOWUP_SCHEMA, FollowupVerdict,
+    MAX_CONSECUTIVE_FOLLOWUPS_CAP, parse_followup_verdict,
+};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ProviderKind};
 
 use crate::adapter_for;
@@ -88,6 +92,11 @@ pub struct ApprovalSettings {
     pub judges: JudgeConfig,
     /// Approve clearly benign workspace operations locally in < 1 ms without calling a model.
     pub fast_allow: bool,
+    /// Automatically inspect finished turns under [`ApprovalMode::Auto`] and follow up when
+    /// concrete, reasonable work from the person's request remains.
+    pub auto_followup: bool,
+    /// Maximum consecutive automatic follow-up turns without a person's turn in between.
+    pub max_auto_followups: u8,
 }
 
 impl Default for ApprovalSettings {
@@ -96,6 +105,8 @@ impl Default for ApprovalSettings {
             mode: DEFAULT_MODE,
             judges: JudgeConfig::default(),
             fast_allow: true,
+            auto_followup: true,
+            max_auto_followups: DEFAULT_MAX_CONSECUTIVE_FOLLOWUPS,
         }
     }
 }
@@ -110,6 +121,8 @@ struct SettingsFile {
     timeout_secs: Option<u64>,
     fast_allow: Option<bool>,
     local_ml: Option<bool>,
+    auto_followup: Option<bool>,
+    max_auto_followups: Option<u8>,
 }
 
 impl ApprovalSettings {
@@ -157,6 +170,13 @@ impl ApprovalSettings {
                     }
                     if let Some(local_ml) = file.local_ml {
                         settings.judges.local_ml = local_ml;
+                    }
+                    if let Some(auto_followup) = file.auto_followup {
+                        settings.auto_followup = auto_followup;
+                    }
+                    if let Some(max_auto_followups) = file.max_auto_followups {
+                        settings.max_auto_followups =
+                            max_auto_followups.min(MAX_CONSECUTIVE_FOLLOWUPS_CAP);
                     }
                 }
                 Err(e) => {
@@ -658,7 +678,7 @@ fn cleanup_agy_brain_dir(brain_root: &Path, session_id: &str, spawned_at: System
         {
             Ok(bytes) => {
                 let head = String::from_utf8_lossy(&bytes);
-                if head.contains(JUDGE_PROMPT_MARKER) {
+                if head.contains(JUDGE_PROMPT_MARKER) || head.contains(FOLLOWUP_PROMPT_MARKER) {
                     true
                 } else if bytes.len() >= 64 * 1024 {
                     false
@@ -933,7 +953,69 @@ impl ReviewFailure {
 }
 
 pub type ReviewResult = Result<(Verdict, ApprovalJudge), ReviewFailure>;
+pub type FollowupReviewResult = Result<(FollowupVerdict, ApprovalJudge), ReviewFailure>;
 type Attempt<T = Verdict> = Result<T, ReviewFailure>;
+
+/// Runs the configured mid-tier judges in order to decide whether Vapor should follow up
+/// after a completed turn.
+///
+/// Uses the same isolated, tool-free harness execution, quota routing, and live cancellation
+/// as permission-approval judging, with [`FOLLOWUP_SCHEMA`] and [`parse_followup_verdict`],
+/// without disturbing the permission-approval standby worker or hitting local ML classifiers.
+///
+/// # Errors
+/// Returns [`ReviewFailure`] if cancelled, timed out, or no eligible judge produced a valid
+/// [`FollowupVerdict`].
+pub fn run_followup_judge_while(
+    config: &JudgeConfig,
+    accounts: &[AccountRecord],
+    session: Option<&AccountId>,
+    prompt: &str,
+    deadline: Option<Instant>,
+    current: impl Fn() -> bool,
+) -> FollowupReviewResult {
+    let active = || deadline.is_none_or(|end| Instant::now() < end) && current();
+    let review = Review {
+        current: &active,
+        deadline,
+    };
+    review.check()?;
+    let installation = std::env::var_os("HOME")
+        .and_then(|home| crate::host_identity::load_host_id(Path::new(&home)));
+    let hostname = crate::host_identity::local_hostname();
+    let local = |account: &AccountRecord| {
+        crate::host_identity::local_enrollment(account, installation.as_ref(), &hostname)
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let pool = |choice: &JudgeChoice| {
+        let family = judge_family(&choice.model);
+        judge_harnesses(choice.provider, accounts, session, &local).map(move |account| {
+            let limited = vapor_core::ranking::account_limit(account, now)
+                || family.is_some_and(|f| crate::claude_usage::model_limit(account, Some(f), now));
+            (account, limited)
+        })
+    };
+    try_judges_for(
+        config,
+        review,
+        Vec::new(),
+        pool,
+        |choice, account, timeout| {
+            run_one_followup(
+                choice,
+                account,
+                prompt,
+                timeout,
+                config.allow_model_fallback,
+                review,
+            )
+        },
+        Instant::now,
+    )
+}
 
 impl StandbyTicket {
     /// Limit this request to the time left on its caller's clock. The next
@@ -1243,11 +1325,22 @@ fn attempt_budget(
 fn try_judges<'a, I: Iterator<Item = (&'a AccountRecord, bool)>>(
     config: &JudgeConfig,
     review: Review<'_>,
-    mut failures: Vec<String>,
+    failures: Vec<String>,
     pool: impl Fn(&JudgeChoice) -> I,
-    mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Attempt,
+    run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Attempt,
     clock: impl Fn() -> Instant,
 ) -> ReviewResult {
+    try_judges_for(config, review, failures, pool, run, clock)
+}
+
+fn try_judges_for<'a, T, I: Iterator<Item = (&'a AccountRecord, bool)>>(
+    config: &JudgeConfig,
+    review: Review<'_>,
+    mut failures: Vec<String>,
+    pool: impl Fn(&JudgeChoice) -> I,
+    mut run: impl FnMut(&JudgeChoice, &AccountRecord, Duration) -> Attempt<T>,
+    clock: impl Fn() -> Instant,
+) -> Result<(T, ApprovalJudge), ReviewFailure> {
     // spec[impl approval-request.judge.unavailable]
     // Both passes use the same pool snapshot and quota timestamp. Count
     // only runnable choices, without retaining every choice's harness list.
@@ -1558,6 +1651,63 @@ fn try_local_ml_judge_at(
 // Layer 2: Warm single-use standby workers & isolated provider fallbacks
 // ---------------------------------------------------------------------------
 
+fn parse_approval_answer(text: &str) -> Result<Verdict, String> {
+    parse_verdict(text).map_err(|_| INVALID_VERDICT.into())
+}
+
+fn parse_followup_answer(text: &str) -> Result<FollowupVerdict, String> {
+    parse_followup_verdict(text).map_err(|_| INVALID_VERDICT.into())
+}
+
+fn run_one_followup(
+    choice: &JudgeChoice,
+    account: &AccountRecord,
+    prompt: &str,
+    timeout: Duration,
+    allow_model_fallback: bool,
+    review: Review<'_>,
+) -> Attempt<FollowupVerdict> {
+    review.check()?;
+    match choice.provider {
+        ProviderKind::Claude => {
+            let (command, _dir) = isolated_command(
+                choice.provider,
+                account,
+                None,
+                &judge_argv_with_schema(&choice.model, FOLLOWUP_SCHEMA),
+            )?;
+            run_decoded_with(
+                command,
+                prompt,
+                timeout,
+                review,
+                Purpose::Single,
+                parse_followup_answer,
+                |bytes| review_answer(bytes, parse_followup_answer),
+            )
+        }
+        ProviderKind::Antigravity => {
+            let deadline = Instant::now() + timeout;
+            let mut worker = spawn_standby(choice, account)?;
+            let payload = serde_json::json!({
+                "event": "user",
+                "message": { "content": prompt },
+            });
+            worker.send_with(&payload, deadline, review, parse_followup_answer)
+        }
+        ProviderKind::Codex => run_codex_isolated_with(
+            choice,
+            account,
+            prompt,
+            FOLLOWUP_SCHEMA,
+            timeout,
+            allow_model_fallback,
+            review,
+            parse_followup_answer,
+        ),
+    }
+}
+
 fn run_one(
     standby: &StandbyTicket,
     choice: &JudgeChoice,
@@ -1743,14 +1893,20 @@ impl StandbyReader<'_> {
         }
     }
 
+    #[cfg(test)]
     fn verdict(&mut self) -> Attempt {
+        self.answer_with(parse_approval_answer)
+    }
+
+    fn answer_with<T: PartialEq>(&mut self, parse: fn(&str) -> Result<T, String>) -> Attempt<T> {
         let provider = self.provider;
         let agy_session = self.agy_session;
-        let answer = read_standby_with_session(
+        let answer = read_standby_with_session_and_parser(
             (&mut *self).take(MAX_OUTPUT_BYTES as u64 + 1),
             provider,
             |pipe| pipe.startup_bytes,
             agy_session,
+            parse,
         )
         .map_err(|e| self.failure.take().unwrap_or(e))?;
         // A decision, unlike a failure, needs the writer's receipt.
@@ -1827,12 +1983,29 @@ fn read_standby<R: Read>(
     read_standby_with_session(stdout, provider, startup_bytes, None)
 }
 
+#[cfg(test)]
 fn read_standby_with_session<R: Read>(
     stdout: io::Take<R>,
     provider: ProviderKind,
     startup_bytes: impl Fn(&R) -> u64,
     agy_session: Option<&Mutex<Option<String>>>,
 ) -> Result<Verdict, String> {
+    read_standby_with_session_and_parser(
+        stdout,
+        provider,
+        startup_bytes,
+        agy_session,
+        parse_approval_answer,
+    )
+}
+
+fn read_standby_with_session_and_parser<R: Read, T: PartialEq>(
+    stdout: io::Take<R>,
+    provider: ProviderKind,
+    startup_bytes: impl Fn(&R) -> u64,
+    agy_session: Option<&Mutex<Option<String>>>,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
     let limit = stdout.limit();
     let mut reader = BufReader::new(stdout.into_inner()).take(limit);
     let mut response = AgyReply::default();
@@ -1869,10 +2042,10 @@ fn read_standby_with_session<R: Read>(
         }
         let answer = match provider {
             ProviderKind::Claude => match standby_event(provider, &frame)? {
-                Some("result") => Some(result_verdict(&frame)?),
+                Some("result") => Some(result_answer(&frame, parse)?),
                 _ => None,
             },
-            ProviderKind::Antigravity => agy_response(frame, &mut response)?,
+            ProviderKind::Antigravity => agy_response_with(frame, &mut response, parse)?,
             ProviderKind::Codex => return Err(INVALID_VERDICT.into()),
         };
         finish_event(&mut reader)?;
@@ -1884,6 +2057,16 @@ fn read_standby_with_session<R: Read>(
 
 impl StandbyWorker {
     fn send(&mut self, payload: &Value, deadline: Instant, review: Review<'_>) -> Attempt {
+        self.send_with(payload, deadline, review, parse_approval_answer)
+    }
+
+    fn send_with<T: PartialEq>(
+        &mut self,
+        payload: &Value,
+        deadline: Instant,
+        review: Review<'_>,
+        parse: fn(&str) -> Result<T, String>,
+    ) -> Attempt<T> {
         let stdin = self
             .stdin
             .take()
@@ -1913,7 +2096,7 @@ impl StandbyWorker {
             startup_bytes: 0,
             failure: None,
         }
-        .verdict()
+        .answer_with(parse)
     }
 
     fn matches(&self, choice: &JudgeChoice, account: &AccountRecord) -> bool {
@@ -2116,7 +2299,16 @@ fn step_identity(frame: &Value) -> Result<[Option<Value>; 2], &'static str> {
 // spec[impl approval-request.judge.unavailable]
 // The first finished response can supply the verdict without waiting for
 // a redundant schema turn. Only deltas from that step belong to it.
+#[cfg(test)]
 fn agy_response(envelope: Value, reply: &mut AgyReply) -> Result<Option<Verdict>, String> {
+    agy_response_with(envelope, reply, parse_approval_answer)
+}
+
+fn agy_response_with<T: PartialEq>(
+    envelope: Value,
+    reply: &mut AgyReply,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<Option<T>, String> {
     match standby_event(ProviderKind::Antigravity, &envelope)? {
         Some("result") => {
             // A final result owns its answer, even after a parseable draft.
@@ -2128,9 +2320,9 @@ fn agy_response(envelope: Value, reply: &mut AgyReply) -> Result<Option<Verdict>
                 {
                     return Err(INVALID_VERDICT.into());
                 }
-                return result_verdict(result).map(Some);
+                return result_answer(result, parse).map(Some);
             }
-            return result_verdict(&envelope).map(Some);
+            return result_answer(&envelope, parse).map(Some);
         }
         Some("step_update") => {}
         _ if reply.step.is_some() => return Err(INCOMPLETE_MESSAGE.into()),
@@ -2168,7 +2360,7 @@ fn agy_response(envelope: Value, reply: &mut AgyReply) -> Result<Option<Verdict>
         return Ok(None);
     }
     let finished = std::mem::take(reply);
-    Ok(parse_verdict(&finished.text).ok())
+    Ok(parse(&finished.text).ok())
 }
 
 fn run_codex_isolated(
@@ -2179,22 +2371,45 @@ fn run_codex_isolated(
     allow_model_fallback: bool,
     review: Review<'_>,
 ) -> Attempt {
+    run_codex_isolated_with(
+        choice,
+        account,
+        prompt,
+        VERDICT_SCHEMA,
+        timeout,
+        allow_model_fallback,
+        review,
+        parse_approval_answer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_codex_isolated_with<T: PartialEq + Send + 'static>(
+    choice: &JudgeChoice,
+    account: &AccountRecord,
+    prompt: &str,
+    schema: &str,
+    timeout: Duration,
+    allow_model_fallback: bool,
+    review: Review<'_>,
+    parse: fn(&str) -> Result<T, String>,
+) -> Attempt<T> {
     let dir = PrivateTempDir::create()?;
     let schema_path = dir.path().join("verdict-schema.json");
-    fs::write(&schema_path, VERDICT_SCHEMA)
-        .map_err(|e| format!("cannot write verdict schema: {e}"))?;
+    fs::write(&schema_path, schema).map_err(|e| format!("cannot write verdict schema: {e}"))?;
     let model = (!choice.model.trim().is_empty()).then_some(choice.model.as_str());
-    let attempt = |model: Option<&str>, budget: Duration| -> Attempt {
+    let attempt = |model: Option<&str>, budget: Duration| -> Attempt<T> {
         let args = codex_judge_argv(model, &schema_path);
         review.check()?;
         let (command, _dir) = isolated_command(choice.provider, account, None, &args)?;
-        run_decoded(
+        run_decoded_with(
             command,
             prompt,
             budget,
             review,
             Purpose::Review,
-            parse_codex_jsonl,
+            parse,
+            |bytes| parse_codex_jsonl_with(bytes, parse),
         )
     };
     let started = Instant::now();
@@ -2216,19 +2431,19 @@ fn run_codex_isolated(
 // A new message supersedes the prior decision. A completed turn or a
 // standalone result closes the stream. An initial warning can only
 // explain the absence of an answer.
-enum CodexReply {
+enum CodexReply<T> {
     Waiting(Option<&'static str>),
     Open(Option<String>),
     Complete(String),
-    Finished(Verdict),
+    Finished(T),
 }
 
 const INCOMPLETE_EVENT: &str = "the reviewer returned an incomplete event";
 const INCOMPLETE_MESSAGE: &str = "the reviewer returned an incomplete message";
 const INVALID_VERDICT: &str = "the reviewer did not return a valid verdict";
 
-impl CodexReply {
-    fn line(self, line: &str) -> Result<Self, String> {
+impl<T: PartialEq> CodexReply<T> {
+    fn line(self, line: &str, parse: fn(&str) -> Result<T, String>) -> Result<Self, String> {
         let line = line.trim();
         if line.is_empty() {
             return Ok(self);
@@ -2243,10 +2458,10 @@ impl CodexReply {
             }
             return Err(INCOMPLETE_EVENT.into());
         };
-        self.event(event)
+        self.event(event, parse)
     }
 
-    fn event(self, event: Value) -> Result<Self, String> {
+    fn event(self, event: Value, parse: fn(&str) -> Result<T, String>) -> Result<Self, String> {
         if matches!(self, Self::Finished(_)) {
             return Err(INCOMPLETE_MESSAGE.into());
         }
@@ -2261,7 +2476,7 @@ impl CodexReply {
                 let Self::Complete(text) = self else {
                     return Err(INCOMPLETE_MESSAGE.into());
                 };
-                Ok(Self::Finished(message_verdict(&text)?))
+                Ok(Self::Finished(parse(&text)?))
             }
             Some("turn.started" | "thread.started") if matches!(self, Self::Waiting(_)) => {
                 Ok(Self::Waiting(None))
@@ -2275,7 +2490,7 @@ impl CodexReply {
                 if kind.is_none() && event.get("type").is_some() {
                     return Err(INVALID_VERDICT.into());
                 }
-                Ok(Self::Finished(result_verdict(&event)?))
+                Ok(Self::Finished(result_answer(&event, parse)?))
             }
             Some(other)
                 if ["tool", "mcp", "command", "web_search", "patch"]
@@ -2326,20 +2541,25 @@ impl CodexReply {
     }
 }
 
-fn message_verdict(text: &str) -> Result<Verdict, String> {
-    parse_verdict(text).map_err(|_| INVALID_VERDICT.into())
+#[cfg(test)]
+fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
+    parse_codex_jsonl_with(stdout, parse_approval_answer)
 }
 
-fn parse_codex_jsonl(stdout: &[u8]) -> Result<Verdict, String> {
+fn parse_codex_jsonl_with<T: PartialEq>(
+    stdout: &[u8],
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
     match text
         .lines()
-        .try_fold(CodexReply::Waiting(None), CodexReply::line)?
-    {
+        .try_fold(CodexReply::Waiting(None), |reply, line| {
+            reply.line(line, parse)
+        })? {
         CodexReply::Waiting(Some(reason)) => Err(reason.into()),
-        CodexReply::Waiting(None) => review_verdict(stdout),
+        CodexReply::Waiting(None) => review_answer(stdout, parse),
         CodexReply::Open(_) => Err(INCOMPLETE_MESSAGE.into()),
-        CodexReply::Complete(message) => message_verdict(&message),
+        CodexReply::Complete(message) => parse(&message),
         CodexReply::Finished(verdict) => Ok(verdict),
     }
 }
@@ -2378,11 +2598,13 @@ fn reported_failure(frame: &Value) -> &'static str {
         .unwrap_or("the reviewer reported an error")
 }
 
-fn result_verdict(result: &Value) -> Result<Verdict, String> {
+fn result_answer<T: PartialEq>(
+    result: &Value,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
     review_status(result)?;
-    let parse = |text: &str| parse_verdict(text).map_err(|_| INVALID_VERDICT);
     if result.get("decision").is_some() {
-        return Ok(parse(&result.to_string())?);
+        return parse(&result.to_string());
     }
     let mut verdict = match result.get("structured_output") {
         Some(value @ Value::Object(_)) => Some(parse(&value.to_string())?),
@@ -2408,16 +2630,23 @@ fn result_verdict(result: &Value) -> Result<Verdict, String> {
     verdict.ok_or_else(|| INVALID_VERDICT.into())
 }
 
-fn review_verdict(stdout: &[u8]) -> Result<Verdict, String> {
+fn review_answer<T: PartialEq>(
+    stdout: &[u8],
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "the reviewer returned invalid UTF-8")?;
     if text.trim_start().starts_with('{') {
         let frame = reply::decode(stdout).map_err(|_| INVALID_VERDICT)?;
         if frame.get("type").is_some_and(|kind| kind != "result") {
             return Err(INVALID_VERDICT.into());
         }
-        return result_verdict(&frame);
+        return result_answer(&frame, parse);
     }
-    parse_verdict(text).map_err(|_| INVALID_VERDICT.into())
+    parse(text)
+}
+
+fn review_verdict(stdout: &[u8]) -> Result<Verdict, String> {
+    review_answer(stdout, parse_approval_answer)
 }
 
 /// Run one host-selected client without exposing the prompt in argv or stderr.
@@ -2605,10 +2834,19 @@ fn review_object(
 // A single-shot client can report a final failure and stall while exiting.
 // Only a failure can end the wait early. A verdict needs the complete
 // output, a successful exit, and the input receipt.
+#[cfg(test)]
 fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, String> {
+    read_final_output_with(stdout, purpose, parse_approval_answer)
+}
+
+fn read_final_output_with<T: PartialEq>(
+    stdout: impl Read,
+    purpose: Purpose,
+    parse: fn(&str) -> Result<T, String>,
+) -> Result<Vec<u8>, String> {
     let mut reader = BufReader::new(stdout).take(MAX_OUTPUT_BYTES as u64 + 1);
     let mut bytes = Vec::new();
-    let mut reply = CodexReply::Waiting(None);
+    let mut reply: CodexReply<T> = CodexReply::Waiting(None);
     loop {
         let previous_end = bytes.len();
         let next = match (purpose, previous_end) {
@@ -2639,7 +2877,7 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
                 return Err(INVALID_VERDICT.into());
             }
             let event = review_object(&mut reader, &mut bytes, single)?;
-            reply = reply.event(event)?;
+            reply = reply.event(event, parse)?;
             if bare {
                 if !matches!(reply, CodexReply::Finished(_))
                     || next_nonspace(&mut reader, &mut bytes, Padding::Json)?.is_some()
@@ -2662,7 +2900,7 @@ fn read_final_output(stdout: impl Read, purpose: Purpose) -> Result<Vec<u8>, Str
         if matches!(purpose, Purpose::Review) {
             let line = std::str::from_utf8(&bytes[previous_end..])
                 .map_err(|_| "the reviewer returned invalid UTF-8")?;
-            reply = reply.line(line)?;
+            reply = reply.line(line, parse)?;
         }
     }
 }
@@ -2686,12 +2924,32 @@ fn run_process(
 /// the wait. Only return an answer after a successful exit. Dropping the
 /// process stops the entire group on cancellation, failure, or timeout.
 fn run_decoded<T>(
-    mut command: Command,
+    command: Command,
     prompt: &str,
     timeout: Duration,
     review: Review<'_>,
     purpose: Purpose,
     decode: fn(&[u8]) -> Result<T, String>,
+) -> Attempt<T> {
+    run_decoded_with(
+        command,
+        prompt,
+        timeout,
+        review,
+        purpose,
+        parse_approval_answer,
+        decode,
+    )
+}
+
+fn run_decoded_with<T, P: PartialEq + Send + 'static>(
+    mut command: Command,
+    prompt: &str,
+    timeout: Duration,
+    review: Review<'_>,
+    purpose: Purpose,
+    parse: fn(&str) -> Result<P, String>,
+    decode: impl Fn(&[u8]) -> Result<T, String>,
 ) -> Attempt<T> {
     review.check()?;
     let deadline = Instant::now() + timeout;
@@ -2721,7 +2979,7 @@ fn run_decoded<T>(
     });
     let (sent, output) = mpsc::channel();
     thread::spawn(move || {
-        let _ = sent.send(read_final_output(stdout, purpose));
+        let _ = sent.send(read_final_output_with(stdout, purpose, parse));
     });
 
     // An exited client can leave its input pipe open in another process.
@@ -2901,6 +3159,12 @@ fn failure_reason(output: &str) -> Option<&'static str> {
 /// The prompt is read from stdin.
 #[must_use]
 pub fn judge_argv(model: &str) -> Vec<String> {
+    judge_argv_with_schema(model, VERDICT_SCHEMA)
+}
+
+/// Like [`judge_argv`], enforcing an explicit JSON schema string.
+#[must_use]
+pub fn judge_argv_with_schema(model: &str, schema: &str) -> Vec<String> {
     let mut argv: Vec<String> = CLAUDE_USAGE_FLAGS
         .iter()
         .map(|s| (*s).to_string())
@@ -2918,7 +3182,7 @@ pub fn judge_argv(model: &str) -> Vec<String> {
             "--max-turns",
             "1",
             "--json-schema",
-            VERDICT_SCHEMA,
+            schema,
             "-p",
         ]
         .map(str::to_string),
@@ -6477,5 +6741,88 @@ mod tests {
         );
         assert_eq!(calls_zero.get(), 2);
         assert!(second_wins.is_ok(), "{second_wins:?}");
+    }
+
+    #[test]
+    fn followup_settings_and_multi_provider_decoders_work_without_local_ml() {
+        let (settings, problems) = ApprovalSettings::resolve(
+            Some(Ok(
+                r#"{"mode":"auto","auto_followup":false,"max_auto_followups":99}"#,
+            )),
+            None,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(!settings.auto_followup);
+        assert_eq!(settings.max_auto_followups, MAX_CONSECUTIVE_FOLLOWUPS_CAP);
+
+        let claude_out = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "structured_output": {
+                "decision": "followup",
+                "rationale": "Step 2 was listed as remaining.",
+                "prompt": "Continue with step 2 and run the test suite."
+            }
+        });
+        assert_eq!(
+            review_answer(claude_out.to_string().as_bytes(), parse_followup_answer).unwrap(),
+            FollowupVerdict::Followup {
+                prompt: "Continue with step 2 and run the test suite.".into(),
+                rationale: "Step 2 was listed as remaining.".into(),
+            }
+        );
+
+        let codex_out = concat!(
+            r#"{"type":"thread.started"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"decision\":\"done\",\"rationale\":\"All requested changes are finished.\",\"prompt\":\"\"}"}}"#,
+            "\n",
+            r#"{"type":"turn.completed","status":"completed"}"#,
+            "\n"
+        );
+        assert_eq!(
+            parse_codex_jsonl_with(codex_out.as_bytes(), parse_followup_answer).unwrap(),
+            FollowupVerdict::Done {
+                rationale: "All requested changes are finished.".into(),
+            }
+        );
+
+        let mut agy_reply = AgyReply::default();
+        let agy_step = serde_json::json!({
+            "event": "step_update",
+            "step_index": 2,
+            "step_update": {
+                "step_type": "agent_response",
+                "state": "DONE",
+                "text_delta": r#"{"decision":"needs_person","rationale":"Needs a choice between v1 and v2.","prompt":""}"#
+            }
+        });
+        assert_eq!(
+            agy_response_with(agy_step, &mut agy_reply, parse_followup_answer).unwrap(),
+            Some(FollowupVerdict::NeedsPerson {
+                rationale: "Needs a choice between v1 and v2.".into(),
+            })
+        );
+
+        // Ephemeral Antigravity brain dir created by a follow-up judge is cleaned up on drop.
+        let root = PrivateTempDir::create().unwrap();
+        let brain = root.path().join("brain");
+        let id = "11111111-2222-3333-4444-555555555555";
+        let dir = brain.join(id);
+        let logs = dir.join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            serde_json::json!({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": format!("{FOLLOWUP_PROMPT_MARKER} when idle.")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        cleanup_agy_brain_dir(&brain, id, SystemTime::now());
+        assert!(!dir.exists(), "followup judge brain dir must be removed");
     }
 }
