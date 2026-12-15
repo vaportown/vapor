@@ -71,6 +71,9 @@ Use `vapor health --session ID --json` to inspect `development.current.approvals
 
 For a terminal menu, `review_ms` starts when Vapor recognizes a request. It ends when Vapor hands the choice to you or sees the client accept its answer. An immediate handoff can take less than 1 ms. `untimed` counts requests without both observations. Each stage reports its own sample count, median (`p50`), and 95th percentile (`p95`). Some intervals overlap.
 
+<!-- claim[health.approval-route] -->
+In Auto, when Vapor chooses the permission mode for Claude Code or Antigravity, it checks the local host for native review support before launch. If the local host lacks that support, Vapor reads the terminal menu. If Vapor cannot start a local approval connection, you decide in the terminal. A replacement client uses the current connection. If a native hook hands a request to you, Vapor leaves that menu for you to answer.
+
 <!-- claim[health.native-approval] -->
 Claude Code and Antigravity can ask Vapor for a decision through a [native hook](../crates/vapord/src/approvals.rs). When Vapor approves through a hook, `review_ms` runs from the time the host receives the request until it decides. `judge_ms` covers the judge call if Vapor made one. The hook replies directly to the client. An approval can therefore raise `approved` without adding a sample for `request_to_write_ms` or `acceptance_ms`.
 

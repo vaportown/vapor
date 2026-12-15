@@ -143,11 +143,17 @@
     "evidence": "Vapor d453545. Set a 300-second claim at 10:00:00 in memory. At 10:00:05 the host refused 60 and 295 seconds and accepted 300, moving expiry to 10:05:05. A takeover at that second succeeded. Durations 1 and 86,400 worked. Zero and 86,401 failed. Store tests covered the brief and the unconfirmed replica. The host kept the holder and fence at expiry. Changing the applied duration, stored deadline, or returned holder reopened review.",
     "fingerprint": "28ffcf43acf44f797d663462071333e2e6b458474611244c3fa95e64e5d76b79"
   },
+  "health.approval-route": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor 29062c1a with source patch da0c16b8. Three tests reproduced the wrong route before the change. Nine focused tests passed after it, including late offers, lost enrollment, and delivery to the person without a local connection. Across 1080 synthetic requests, Claude Code and Antigravity used terminal review with hosts 0.7.33, 0.7.35, and 5ff9c0a8. Each request had one answer. Both clients used native hooks on a matching host. An explicit flag preserved the selected mode.",
+    "fingerprint": "b8983ef2b6808aad6e52617eb13e93ac926092fe4e1f9c9a9b5307f7e46ad0d4"
+  },
   "health.native-approval": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor tree 3cbedfde. I compared both passages with 13 source selections and 42 native hook calls. With two silent judges and a timeout of 80 seconds, Claude Code and Antigravity reached the third judge and received answers in 40.72 and 40.71 seconds. With one silent judge, the host returned the choice in 55.01 and 55.01 seconds. A cancellation stopped the reviewer. After switching to Review during a call, neither client received an approval. Both could proceed after switching back to Auto. Health counted local and judged approvals without terminal writes. Both terminal menus closed once after a redraw and handoff, without a recorded cause.",
-    "fingerprint": "acfbfe7af69d8a26d70f968bfc630fd440a6f34afd8c785ebed45b54d234018f"
+    "evidence": "Vapor 29062c1a with source patch da0c16b8. The host deadline and timing code match the reviewed implementation in 3cbedfde for this change. Tests covered a silent reviewer, a late reply, cancellation, and a disabled session. Each client used the native route for an approval, a handoff, and another approval. After a cancellation each received the next approval. The terminal test tracked the native handoff through an answer from the person without sending a key or assigning a cause.",
+    "fingerprint": "5314b986ba4cbab3014ec0b51bfac0f2a20d6e1d9c9ce4ac2dc4abae7277e72e"
   },
   "history.import": {
     "assessment": "supported",
@@ -290,8 +296,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Vapor tree fd87b7b0. In 864 private approval cases, the wrapper hid the request and reason and left the answer to the person in each mode, including a handoff from a native hook. The guide command accepted text, rejected a single choice, and delivered the reply after a paused restart. The first run reached the second pass and timed out during fuel accounting. The same test passed on retry. All six mailbox tests passed. I compared six passages and 42 source selections. Reversing the escalation condition broke support. Editing the hook message left support intact.",
-    "fingerprint": "d7ebb43544f361b386c56790eebf7fa134971d764d24443db00aa11c6820b12d"
+    "evidence": "Vapor 29062c1a with source patch da0c16b8. The private mailbox branch runs before either review route. The CLI tests verified that Auto, Review, and Off left the choice to the person and withheld private reply text from the records. Turning review back on preserved those limits. The prewarm, context shape, and daemon mailbox claim tests passed. Removing the fixed rule or reversing the escalation condition broke support. The other mailbox paths from fd87b7b0 were outside this patch.",
+    "fingerprint": "d6b06eba594b4df4825785f9651a94388900fddd44f0feec9fe607b6a8d0d408"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -428,8 +434,8 @@
   "review.passages": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "Cumulus 0.16.0 on 5be2617. Eight edits gave the same verdicts with the summary and the comparison against the base. The latter identified the source of each code edit. The rollback qualifier reopened only update.rollback with no source finding. A heading edit stayed quiet. Missing and expired pricing reviews blocked the check. The Field replay caught a split passage and both sides of an unmarked edit. An unchanged move out of Markdown failed. A rewritten move appeared in unregistered. The scope tests kept the checks on the integration commit.",
-    "fingerprint": "23ea5e31da58becf457bf1e5c86f0b38022363d03ac5f2cb7125f819c6c7133c"
+    "evidence": "Cumulus 0.16.0 against 90295b9. The comparison found a removed heading after its search term disappeared. The full search found an unchanged heading and a line covered by a different claim. The Field replay caught a split passage. A move out of Markdown failed with identical text and appeared in unregistered after a rewrite. The rollback edit reopened only update.rollback. Both missing and expired price reviews blocked the check.",
+    "fingerprint": "5e982c227b6bc2d1e7c4a74bbd97ad2492f5c5c98bc9b608efb226d87d15f9e0"
   },
   "rotation.handoff": {
     "assessment": "supported",
@@ -442,6 +448,12 @@
     "date": "2026-12-15",
     "evidence": "At c24d9b72 with the Codex notice fix, traced admission and the terminal, input, and transcript checks before the original stops. A model question on the replacement preserved the original in a two-login PTY replay. The original-progress PTY test and all seven rotation tests passed, including arbitrary event sequences.",
     "fingerprint": "25eec765425dc473fa624e8df5ffedf25818eb55e3a5addaa287f900039e8130"
+  },
+  "rotation.pane": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "At f473eb6, all three providers set the session directory in their launch settings. Both mock clients ran there. The original printed another line after a repeated offer and the wait test switched after a reset. Substituting each launch directory failed its provider test. Ending the session on the repeated offer failed the terminal test.",
+    "fingerprint": "f4f574a8b4976177b2d465a4a4d81161e0b5143612e87b229ed50aab3871a04c"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -544,6 +556,12 @@
     "date": "2026-12-13",
     "evidence": "At c38f5c6 the CLI checks service identity and both counts. The restart guard test with signed Vapor 0.7.27 and a simulated service accepted idle counts, refused busy, unknown, and changed service responses, and warned on force. The restart logic matches that release.",
     "fingerprint": "b95bee5740fc6382d0d67c5a398af1ace710e279dc933993654a94e04b5c152c"
+  },
+  "update.request": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "At f473eb6, the update tests matched the host and six fields and accepted a local override. Offline, the signed GitHub fixture supplied a newer version. Without trusted keys the check returned the endpoint error. The test failed when either URL check denied the latest manifest. It also failed with the version comparison reversed.",
+    "fingerprint": "a8bcc62e282908136f1997730011aab423d113c4c7ec2c974bb0b908067e77cd"
   },
   "update.restart": {
     "assessment": "supported",

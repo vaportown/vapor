@@ -1000,7 +1000,10 @@ async fn meta(
         ] {
             // spec[impl naming.compat.features]
             let levels = if name == vapor_proto::session_approval::FEATURE {
-                vec![vapor_events::registry::LAUNCH_CHOICE_LEVEL.into()]
+                vec![
+                    vapor_events::registry::LAUNCH_CHOICE_LEVEL.into(),
+                    vapor_events::registry::NATIVE_HOOK_LEVEL.into(),
+                ]
             } else {
                 Vec::new()
             };

@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! One authenticated POST to one pinned origin. No redirect handler,
-//! proxy discovery, credential lookup, or unbounded response buffering.
+//! Serial POSTs to one pinned origin. A connection belongs to one client.
+//! No redirects, proxy discovery, automatic retries, or unbounded buffering.
 
 use super::super::sync::{MAX_BODY, PULL, PUSH};
 use super::{Error, MAX_BYTES, PREFIX, Reader, RelayHttp, Reply, Result, decode, generation};
@@ -23,12 +23,16 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     runtime::Runtime,
+    sync::Semaphore,
+    time::Instant,
 };
 use vapor_store::VaporStore;
 use zeroize::Zeroizing;
 
 const CAP: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_ACTIVE: usize = 12;
+static RETAINED: Semaphore = Semaphore::const_new(MAX_ACTIVE);
 
 #[derive(Clone)]
 struct Endpoint {
@@ -70,14 +74,14 @@ impl Endpoint {
         })
     }
 
-    async fn send(&self, request: Request<Full<Bytes>>, max_reply: usize) -> Result<Reply> {
+    async fn connect(&self) -> Result<Connection> {
         let socket = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|_| Error::Transport)?;
         if !self.tls {
             #[cfg(test)]
             if self.host == "127.0.0.1" {
-                return exchange(socket, request, max_reply).await;
+                return handshake(socket, &RETAINED).await;
             }
             return Err(Error::Denied);
         }
@@ -92,7 +96,28 @@ impl Endpoint {
             .connect(name, socket)
             .await
             .map_err(|_| Error::Transport)?;
-        exchange(stream, request, max_reply).await
+        handshake(stream, &RETAINED).await
+    }
+
+    async fn send(
+        &self,
+        idle: Option<Connection>,
+        request: Request<Full<Bytes>>,
+        max_reply: usize,
+    ) -> Result<(Reply, Option<Connection>)> {
+        // Only reconnect before handing the request to Hyper. After that the
+        // peer may have committed it. The sync protocol owns reconciliation.
+        let mut connection = if let Some(mut prior) = idle
+            && prior.available(Instant::now())
+            && prior.sender.ready().await.is_ok()
+        {
+            prior
+        } else {
+            self.connect().await?
+        };
+        let reply = exchange(&mut connection.sender, request, max_reply).await?;
+        let retain = (200..300).contains(&reply.status) && connection.available(Instant::now());
+        Ok((reply, retain.then_some(connection)))
     }
 }
 
@@ -115,19 +140,53 @@ impl<T> Drop for Driver<T> {
     }
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+struct Connection {
+    sender: Sender,
+    _driver: Driver<()>,
+    reuse_until: Option<Instant>,
+}
+
+impl Connection {
+    fn available(&self, now: Instant) -> bool {
+        self.reuse_until.is_some_and(|deadline| now < deadline) && !self.sender.is_closed()
+    }
+}
+
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
-    request: Request<Full<Bytes>>,
-    limit: usize,
-) -> Result<Reply> {
-    let binary = request.uri().path() == "/api/relay/v2/sealed/files/get";
-    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+    retained: &'static Semaphore,
+) -> Result<Connection> {
+    let (sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_headers(64)
         .max_buf_size(32 * 1024)
         .handshake(TokioIo::new(stream))
         .await
         .map_err(|_| Error::Transport)?;
-    let _driver = Driver(tokio::spawn(connection));
+    // Limit retained sockets separately from active requests. At capacity,
+    // use a one-shot connection. The driver releases its slot even if the
+    // client stays idle. Allow a full request timeout after the last start.
+    let slot = retained.try_acquire().ok();
+    let deadline = Instant::now() + TIMEOUT;
+    let reuse_until = slot.is_some().then_some(deadline);
+    let driver = Driver(tokio::spawn(async move {
+        let _slot = slot;
+        let _ = tokio::time::timeout_at(deadline + TIMEOUT, connection).await;
+    }));
+    Ok(Connection {
+        sender,
+        _driver: driver,
+        reuse_until,
+    })
+}
+
+async fn exchange(
+    sender: &mut Sender,
+    request: Request<Full<Bytes>>,
+    limit: usize,
+) -> Result<Reply> {
+    let binary = request.uri().path() == "/api/relay/v2/sealed/files/get";
     let response = sender
         .send_request(request)
         .await
@@ -213,6 +272,7 @@ pub struct AuthenticatedHttp<'a> {
     origin: String,
     account: String,
     endpoint: Endpoint,
+    idle: Option<Connection>,
     bearer: Zeroizing<String>,
     author: String,
     group: String,
@@ -245,6 +305,7 @@ impl<'a> AuthenticatedHttp<'a> {
             origin: origin.to_owned(),
             account: account.to_owned(),
             endpoint,
+            idle: None,
             bearer: Zeroizing::new(format!("Bearer {credential}")),
             author: reader.author(),
             group: reader.group_id(),
@@ -281,12 +342,13 @@ impl<'a> AuthenticatedHttp<'a> {
     }
 
     fn send(
-        &self,
+        &mut self,
         path: &str,
         body: &[u8],
         max_reply: usize,
         block: Option<(&str, &str)>,
     ) -> Result<Reply> {
+        let idle = self.idle.take();
         self.bound()?;
         let action = path
             .strip_prefix("/api/relay/v2/sealed/")
@@ -312,7 +374,7 @@ impl<'a> AuthenticatedHttp<'a> {
         if body.len() > cap || max_reply > cap || max_reply == 0 {
             return Err(Error::Limit);
         }
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+        static SLOTS: Semaphore = Semaphore::const_new(MAX_ACTIVE);
         static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
         let _permit = SLOTS.try_acquire().map_err(|_| Error::Limit)?;
         let runtime = RUNTIME
@@ -349,7 +411,7 @@ impl<'a> AuthenticatedHttp<'a> {
         let endpoint = self.endpoint.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let _guard = Driver(runtime.spawn(async move {
-            let result = tokio::time::timeout(TIMEOUT, endpoint.send(request, max_reply))
+            let result = tokio::time::timeout(TIMEOUT, endpoint.send(idle, request, max_reply))
                 .await
                 .unwrap_or(Err(Error::Transport));
             let _ = tx.send(result);
@@ -358,7 +420,9 @@ impl<'a> AuthenticatedHttp<'a> {
             .recv_timeout(TIMEOUT + Duration::from_secs(1))
             .map_err(|_| Error::Transport)?;
         self.bound()?;
-        reply
+        let (reply, idle) = reply?;
+        self.idle = idle;
+        Ok(reply)
     }
 }
 
@@ -431,9 +495,86 @@ mod tests {
                     .await
                     .unwrap();
             };
-            let (actual, ()) = tokio::join!(exchange(client, request, 8), reply);
+            let mut connection = handshake(client, &RETAINED).await.unwrap();
+            let (actual, ()) = tokio::join!(exchange(&mut connection.sender, request, 8), reply);
             assert_eq!(actual.err(), Some(expected));
         }
+    }
+
+    #[tokio::test]
+    async fn reuse_is_bounded_and_a_closed_driver_frees_its_slot() {
+        static LIMIT: Semaphore = Semaphore::const_new(1);
+        let (a, peer) = tokio::io::duplex(1024);
+        let (b, _second_peer) = tokio::io::duplex(1024);
+        let mut first = handshake(a, &LIMIT).await.unwrap();
+        let deadline = first.reuse_until.unwrap();
+        assert!(first.available(deadline - TIMEOUT));
+        assert!(!first.available(deadline));
+        let single_use = handshake(b, &LIMIT).await.unwrap();
+        assert!(single_use.reuse_until.is_none());
+        drop(peer);
+        (&mut first._driver.0).await.unwrap();
+        assert!(!first.available(deadline - TIMEOUT));
+        assert_eq!(LIMIT.available_permits(), 1);
+    }
+
+    #[test]
+    fn reuses_a_completed_exchange_but_never_replays_a_partial_one() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut sockets = Vec::new();
+            for (id, socket) in listener.incoming().enumerate() {
+                let mut input = BufReader::new(socket.unwrap());
+                // Each fixture POST has an empty body.
+                while input.skip_until(b'\n').unwrap() > 0 {
+                    while input.skip_until(b'\n').unwrap() > 2 {}
+                    sockets.push(id);
+                    let status = if sockets.len() == 5 {
+                        "429 Busy"
+                    } else {
+                        "200 OK"
+                    };
+                    let close = if sockets.len() == 2 {
+                        "Connection: close\r\n"
+                    } else {
+                        ""
+                    };
+                    let body = if sockets.len() == 4 { "{" } else { "{}" };
+                    write!(
+                        input.get_mut(),
+                        "HTTP/1.1 {status}\r\n{close}Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{body}"
+                    )
+                    .unwrap();
+                    match sockets.len() {
+                        2 | 4 => break,
+                        6 => return sockets,
+                        _ => {}
+                    }
+                }
+            }
+            unreachable!()
+        });
+        let (chain, keys, _) = fixture::cutover_pair();
+        let reader = Reader::new(&chain, &keys).unwrap();
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        db.bind_sync_account(&format!("https://127.0.0.1:{port}"), "fixture")
+            .unwrap();
+        db.pin_sealed_head(&reader, None).unwrap();
+        let mut client =
+            AuthenticatedHttp::fixture(&db, port, &format!("vpt_{}", "0".repeat(64)), &reader)
+                .unwrap();
+        let mut post = || client.post("/api/relay/v2/sealed/files/missing", &[], 8);
+        assert_eq!(post().unwrap().body, b"{}");
+        assert_eq!(post().unwrap().body, b"{}");
+        assert_eq!(post().unwrap().body, b"{}");
+        assert!(matches!(post(), Err(Error::Transport)));
+        assert_eq!(post().unwrap().status, 429);
+        assert_eq!(post().unwrap().body, b"{}");
+        assert_eq!(server.join().unwrap(), [0, 0, 1, 1, 2, 3]);
     }
 
     #[test]

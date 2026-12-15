@@ -4,7 +4,17 @@
 //! The wrapper's commit boundary for automatic answers. A host acknowledgment is sent
 //! only after the write lock has excluded every previously admitted PTY write.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
+
+/// Permission prompts have one owner for the lifetime of each client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewRoute {
+    Terminal,
+    Native,
+    Person,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
@@ -17,6 +27,9 @@ pub(crate) struct Policy {
 pub struct SessionApproval {
     policy: Arc<RwLock<Policy>>,
     pub(crate) audit: Option<crate::launch_choice::Audit>,
+    // Hook support belongs to one connection. The person's setting is separate.
+    generation: Arc<AtomicU64>,
+    hook: watch::Sender<(u64, ReviewRoute)>,
     instance: Option<Arc<str>>,
 }
 
@@ -24,20 +37,52 @@ impl SessionApproval {
     /// The previous behavior of a standalone wrapper without a local control channel.
     #[must_use]
     pub fn new(enabled: bool) -> Self {
+        Self::with_route(enabled, ReviewRoute::Native, Arc::default())
+    }
+
+    pub(crate) fn unavailable(enabled: bool) -> Self {
+        Self::with_route(enabled, ReviewRoute::Person, Arc::default())
+    }
+
+    fn with_route(enabled: bool, route: ReviewRoute, generation: Arc<AtomicU64>) -> Self {
         Self {
             policy: Arc::new(RwLock::new(Policy {
                 enabled,
                 revision: 0,
             })),
             audit: None,
+            hook: watch::Sender::new((0, route)),
+            generation,
             instance: None,
         }
     }
 
-    pub(crate) fn watched(instance: &str) -> Self {
+    pub(crate) fn watched(instance: &str, generation: Arc<AtomicU64>) -> Self {
         Self {
             instance: Some(Arc::from(instance)),
-            ..Self::new(false)
+            ..Self::with_route(false, ReviewRoute::Terminal, generation)
+        }
+    }
+
+    pub(crate) fn hook_offers(&self) -> watch::Receiver<(u64, ReviewRoute)> {
+        self.hook.subscribe()
+    }
+
+    pub(crate) fn offer_hook(&self, generation: u64, supported: bool) {
+        let route = if supported {
+            ReviewRoute::Native
+        } else {
+            ReviewRoute::Terminal
+        };
+        self.hook.send_replace((generation, route));
+    }
+
+    pub(crate) fn hook_route(&self) -> ReviewRoute {
+        let &(generation, route) = &*self.hook.borrow();
+        if generation == self.generation.load(Ordering::Acquire) {
+            route
+        } else {
+            ReviewRoute::Terminal
         }
     }
 

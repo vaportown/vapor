@@ -506,7 +506,7 @@ mod tests {
 
     // spec[verify naming.compat.features]
     #[tokio::test]
-    async fn hybrid_capability_is_advertised_on_the_local_transport_only() {
+    async fn hook_capability_and_history_are_advertised_on_the_local_transport_only() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         for (router, expected) in [
             (crate::http::router(state.clone()), true),
@@ -557,6 +557,13 @@ mod tests {
                             .levels
                             .iter()
                             .any(|level| level == "launch-choice-v1")
+                }),
+                expected
+            );
+            assert_eq!(
+                meta.features.iter().any(|feature| {
+                    feature.name == vapor_proto::session_approval::FEATURE
+                        && feature.levels.iter().any(|level| level == "native-hook-v1")
                 }),
                 expected
             );

@@ -159,7 +159,6 @@ Use [Cumulus](https://github.com/vaportown/cumulus) 0.16 or later to compare the
 cumulus affected --since origin/main --selectors
 cumulus test
 cumulus coverage --since origin/main --fail-on-loss --fail-on-exclusion --candidates
-cumulus candidates --uncovered
 cumulus check --require-reviews --since origin/main --summary
 ```
 
@@ -171,6 +170,9 @@ Stage new Markdown files before comparing coverage. The `*.md` pattern includes 
 
 <!-- watch[review.passages] -->
 Read `added` candidates in the new file and `removed` candidates in the old one. A heading can make a promise outside a marked paragraph, even when the strict export stays the same. Compare both sides of the diff, check the product, and mark the heading if it needs review. A candidate alone leaves the exit code unchanged.
+
+<!-- watch[review.passages] -->
+When you change search terms or passage selectors, run `cumulus candidates --uncovered` to find matches in unchanged text. A line covered by one claim can appear as a candidate for another.
 
 Try narrowing the rollback warning in memory.
 

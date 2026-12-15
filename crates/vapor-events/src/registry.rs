@@ -416,6 +416,9 @@ pub const REPORTS_FEATURE: &str = "reports";
 /// The local session approval level that accepts launch-choice receipts.
 pub const LAUNCH_CHOICE_LEVEL: &str = "launch-choice-v1";
 
+/// The local session approval level that accepts native permission requests.
+pub const NATIVE_HOOK_LEVEL: &str = "native-hook-v1";
+
 /// One entry of the feature list: a name with optional levels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Feature {
