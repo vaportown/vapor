@@ -37,15 +37,56 @@ type Error = StatusCode;
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Presence>>);
 
+/// A launch can request a decision before it starts polling the host.
+/// The process identity must survive the review even in that interval.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HookPolicy {
+    pub(crate) revision: u32,
+    pub(crate) birth: String,
+    pub(crate) instance: Option<String>,
+}
+
 impl Sessions {
-    /// Returns the live wrapper's reported permission limits for `session_id` if a fresh
-    /// presence record exists on this daemon.
-    pub(crate) fn permission_limits(&self, session_id: &str) -> Option<Limits> {
-        let sessions = self.0.lock().ok()?;
-        sessions
-            .get(session_id)
-            .filter(|presence| presence.seen.elapsed() < FRESH)
-            .map(|presence| presence.limits)
+    /// A hook can precede first enrollment. A stale or restricted enrollment
+    /// must never be mistaken for an unregistered launch.
+    pub(crate) fn hook_policy(
+        &self,
+        db: &vapor_store::VaporStore,
+        subject: &Subject,
+        pid: Option<u32>,
+    ) -> Result<HookPolicy, Error> {
+        // Use the same lock order as person_setting. A change cannot commit
+        // between reading the revision and checking the live wrapper.
+        let sessions = self.0.lock().map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+        let (revision, enabled) = db
+            .session_approval(subject)
+            .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+        if !enabled {
+            return Err(Error::FORBIDDEN);
+        }
+        let birth = pid
+            .and_then(vapor_os::peer::process_birth)
+            .ok_or(Error::CONFLICT)?;
+        let Some(live) = sessions.get(&subject.session_id) else {
+            return Ok(HookPolicy {
+                revision,
+                birth,
+                instance: None,
+            });
+        };
+        if live.subject != *subject
+            || Some(live.pid) != pid
+            || live.process_birth.as_ref() != Some(&birth)
+            || live.seen.elapsed() >= FRESH
+            || live.limits.permissions != vapor_proto::session_approval::PermissionMode::Auto
+        {
+            return Err(Error::CONFLICT);
+        }
+        Ok(HookPolicy {
+            revision,
+            birth,
+            instance: Some(live.instance.clone()),
+        })
     }
 }
 struct Presence {
@@ -533,19 +574,44 @@ mod tests {
             },
             applied_revision: None,
         };
+        let store = state.vapor_store().unwrap();
+        // Before first enrollment, an absent or dead process cannot own a decision.
+        for missing in [None, Some(u32::MAX)] {
+            assert!(
+                state
+                    .approval_controls()
+                    .hook_policy(&store, &subject, missing)
+                    .is_err()
+            );
+        }
+        assert!(
+            state
+                .approval_controls()
+                .hook_policy(&store, &subject, task.pid)
+                .is_ok()
+        );
         let peer = Some(Peer::Process(pid));
         let first = synchronize(&state, peer, &req, true).unwrap().0;
         req.sequence += 1;
         req.applied_revision = Some(first.revision);
         let confirmed = synchronize(&state, peer, &req, true).unwrap().0;
         assert!(confirmed.applied && confirmed.enabled);
+        assert_eq!(
+            state
+                .approval_controls()
+                .hook_policy(&store, &subject, task.pid),
+            Ok(HookPolicy {
+                revision: confirmed.revision,
+                birth: vapor_os::peer::process_birth(pid).unwrap(),
+                instance: Some(req.instance.clone())
+            })
+        );
         let change = Change {
             subject: subject.clone(),
             instance: req.instance.clone(),
             seen_revision: confirmed.revision,
             enabled: false,
         };
-        let store = state.vapor_store().unwrap();
         // Model stale host state while every client-supplied field and the PID match.
         for birth in [Some("earlier process".to_string()), None] {
             state
@@ -556,6 +622,12 @@ mod tests {
                 .get_mut(&subject.session_id)
                 .unwrap()
                 .process_birth = birth;
+            assert!(
+                state
+                    .approval_controls()
+                    .hook_policy(&store, &subject, task.pid)
+                    .is_err()
+            );
             assert_eq!(
                 person_setting(&state, &subject, None),
                 Err(Error::NOT_FOUND)
