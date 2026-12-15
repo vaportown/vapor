@@ -23,6 +23,12 @@
     "evidence": "Compared both README SVG files byte for byte with the render from vapor-diagrams 3c1dcfa. The light and dark versions contain the doctor and sessions commands, the three plugin actions in state.rs, and the same card IDs. Changing a visible label to a retired term failed the language check. The revised caption describes the same lease, harness selection, and plugin paths in both diagrams.",
     "fingerprint": "8b2d371d1607e10e5a75d991d31ec4a21ab5474b7bb4760ed52ae924b63924b3"
   },
+  "development.loop": {
+    "assessment": "supported",
+    "date": "2026-12-15",
+    "evidence": "Vapor 062de4a2. Ran the pull request filter on three fixture merges. The formal jobs were empty for vapor-tui, Kani for vapor-vt, and TLC and Lean for vapor-core. Confirmed the local goal in AGENTS.md. Exported agent-loop.json with Vapor Diagrams and compared the 3200 px render with the source drawing.",
+    "fingerprint": "01d4325e1252f9967a748c6bf0c1259f9354ec0ff6703b91b4716e0471718571"
+  },
   "dispatch.placement": {
     "assessment": "supported",
     "date": "2026-12-13",
