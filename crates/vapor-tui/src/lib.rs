@@ -14,6 +14,7 @@ mod forum_thread;
 pub mod graphics;
 mod keep_awake;
 mod local_apps;
+pub mod onboarding;
 pub use local_apps::spaces::{SpaceRequest, SpaceTransport};
 mod pointer;
 mod session_detail;
@@ -44,6 +45,8 @@ pub use graphics::GraphicsMode;
 /// Configuration for launching the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
+    /// Only bare Vapor in a personal terminal offers first-run setup.
+    pub first_run: Option<onboarding::Request>,
     /// Only a person using a local terminal can open the device's Apps library.
     pub local_apps: Option<std::path::PathBuf>,
     pub space_transport: Option<SpaceTransport>,
@@ -58,6 +61,7 @@ pub struct TuiConfig {
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
+            first_run: None,
             local_apps: None,
             space_transport: None,
             initial_snapshot: PoolSnapshot::default(),
@@ -247,6 +251,11 @@ where
     let mut guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
+    if let Some(request) = config.first_run
+        && !onboarding::run(&mut terminal, signals, request)?
+    {
+        return Ok(());
+    }
 
     let graphics_mode = graphics::detect_graphics_mode(config.override_graphics);
     let mut state = TuiState::new(

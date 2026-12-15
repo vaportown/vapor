@@ -802,6 +802,10 @@ impl VaporClient {
             .and_then(|store| store.snapshot().ok())
     }
 
+    pub(crate) fn standalone_path(&self) -> Option<&Path> {
+        self.fallback.as_ref()?.path()
+    }
+
     async fn surface_read(
         &self,
         ep: &DaemonEndpoint,
@@ -855,6 +859,36 @@ impl VaporClient {
     /// Checks whether `vapord` is reachable and healthy (`GET /v1/health`).
     pub async fn health(&self) -> Result<bool, String> {
         Ok(self.health_info().await?.is_some())
+    }
+
+    /// Setup needs a live snapshot. A refusal can offer service setup, but a
+    /// timeout, denial, or malformed response cannot establish that it's stopped.
+    pub(crate) async fn setup_snapshot(&self) -> Result<Option<PoolSnapshot>, &'static str> {
+        let endpoint = self
+            .endpoint()
+            .filter(|ep| ep.is_local())
+            .ok_or("Open Vapor on the host that runs your coding client.")?;
+        let reply = dispatch_http(
+            endpoint,
+            "GET",
+            "/v1/snapshot",
+            None,
+            self.bearer_token(),
+            CONNECT_TIMEOUT,
+            IO_TIMEOUT,
+        )
+        .await;
+        match reply {
+            Err(RequestFailure::Connect(e)) if e.kind() == io::ErrorKind::ConnectionRefused => Ok(None),
+            Err(_) => Err("The service did not answer. Wait for it to start, then retry."),
+            Ok(response) if response.status == 200 => serde_json::from_slice(&response.body)
+                .map(Some)
+                .map_err(|_| "The service returned an unreadable list of harnesses. Check the local Vapor version and retry."),
+            Ok(response) if matches!(response.status, 401 | 403) => {
+                Err("The service denied access. Check the local service settings and retry.")
+            }
+            Ok(_) => Err("The service could not list harnesses. Check the local service and retry."),
+        }
     }
 
     /// Fetches `GET /v1/health` from `vapord`, returning `Ok(None)` if unreachable or non-2xx.

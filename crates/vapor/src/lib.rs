@@ -38,6 +38,7 @@ pub mod mission;
 pub mod mission_checkpoint;
 pub mod msg_cli;
 pub mod notification_cli;
+mod onboarding;
 pub mod plugin_scaffold;
 pub mod prs_cli;
 pub mod rex;
