@@ -217,8 +217,19 @@ async fn restore_with_earlier_host(
     let prior = tasks
         .iter()
         .find(|t| t.session_id.as_ref() == Some(&item.session));
-    let owner = prior.map_or("", |t| t.id.as_str());
-    if prior.is_some_and(|t| !eligible(t, item) || t.resumes_native_conversation())
+    let owner = prior
+        .map(|t| t.id.as_str())
+        .or(item.earlier_terminal.as_deref())
+        .ok_or("Vapor could not confirm the interrupted session.")?;
+    let can_restore = match prior {
+        Some(task) => eligible(task, item) && !task.resumes_native_conversation(),
+        None => {
+            !tasks.iter().any(|t| t.id == owner)
+                && server(&claim.block, None)
+                    .is_some_and(|here| item.after_upgrade(&claim.block, &here))
+        }
+    };
+    if !can_restore
         || tasks
             .iter()
             .any(|other| competing(other, item, &claim.block, owner))

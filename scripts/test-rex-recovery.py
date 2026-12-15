@@ -5,6 +5,8 @@
 
 Use a private Rex socket, a temporary home, and three synthetic clients. The
 test never sends input to, interrupts, or restarts the person's Rex server.
+Pass a second bin directory with the 0.7.35 service to test an upgrade
+while Rex is closed.
 """
 
 import ast
@@ -22,6 +24,7 @@ import time
 import uuid
 
 BIN = Path(sys.argv[1]).resolve()
+PREVIOUS = Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else None
 REX = shutil.which("rex")
 SAMPLES = (Path(__file__).resolve().parents[1] / "crates/vapor-vt/src/samples.rs").read_text()
 CLIENTS = ("codex", "agy", "claude")
@@ -155,9 +158,9 @@ exec """
         wait_for(lambda: (rex("server", "status", "--json", optional=True) or {}).get("pid") == terminal.pid,
                  "private Rex server did not start")
 
-    def start_host():
+    def start_host(directory=BIN):
         nonlocal host
-        host = subprocess.Popen([BIN / "vapord", "--socket", sock, "--state", home / "pool.json",
+        host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
                                  "--plugins-dir", root / "plugins", "--probe-interval-secs", "0"],
                                 env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for(lambda: sock.exists() and host.poll() is None, "private Vapor service did not start")
@@ -177,9 +180,16 @@ exec """
             return []  # A wrapper consumed a reference during the scan.
 
     working = {"codex", "agy"}
+    earlier_service = PREVIOUS is not None
     def recorded(batch):
-        saved = {(r["session"], r["working"]) for r in records() if r.get("server")}
-        return saved == {(v["session"], v["name"] in working) for v in batch}
+        saved = {(r["session"], r["working"], bool(r.get("earlier_terminal")))
+                 for r in records() if r.get("server")}
+        return saved == {(v["session"], v["name"] in working, earlier_service) for v in batch}
+
+    def trusted(visit):
+        reports = rex("block", "call", "-b", visit["block"], "program_resume_records")
+        return any(r["chosen"] and r["trusted"] and r["command"][:3] == ["vapor", "rex", "restore"]
+                   and len(r["command"]) == 4 and uuid.UUID(r["command"][3]) for r in reports["records"])
 
     def ready(count):
         wait_for(lambda: len(visits()) >= count, "missing client launch")
@@ -208,7 +218,7 @@ exec """
 
     host = terminal = None
     try:
-        start_host()
+        start_host(PREVIOUS or BIN)
         setup = cli("rex", "recovery", "on", "--continue")
         rule, = [line for line in setup.splitlines() if line.startswith("rex.set(")]
         init.write_text(rule + "\n")
@@ -237,13 +247,38 @@ exec """
         first = ready(3)
         original = rows()
         assert len(original) == 3
-        for v in first.values():
-            def trusted():
-                reports = rex("block", "call", "-b", v["block"], "program_resume_records")
-                return any(r["chosen"] and r["trusted"] and r["command"][:3] == ["vapor", "rex", "restore"]
-                           and len(r["command"]) == 4 and uuid.UUID(r["command"][3]) for r in reports["records"])
-            wait_for(trusted, "Rex did not choose the fixed restore command")
+        wait_for(lambda: all(map(trusted, first.values())), "Rex did not choose the fixed restore command")
         stop(terminal)
+        if PREVIOUS:
+            # A quick reopen can keep the registration while the wrapper ID changes.
+            start_rex()
+            quick = ready(6)
+            wait_for(lambda: all(map(trusted, quick.values())), "missing second restore command")
+            original = rows()
+            assert len(original) == 3 and set(original) == {r["earlier_terminal"] for r in records()}
+            for name, visit in quick.items():
+                assert visit["resume"] and visit["id"] == first[name]["id"]
+                assert visit["block"] == first[name]["block"] and not visit["replayed"]
+                assert visit["prompts"] <= int(name in working)
+            stop(terminal)
+            # The earlier reaper removes terminal sessions except for a
+            # resumable Claude conversation. Let it finish before upgrading.
+            wait_for(lambda: len(rows()) == 1 and "working" not in cli("sessions"),
+                     "the earlier host did not discard the two registrations")
+            retained = set(rows())
+            assert len(records()) == 3
+            stop(host)
+            earlier_service = False
+            start_host()
+            start_rex()
+            resumed = ready(9)
+            for name, visit in resumed.items():
+                assert visit["resume"] and visit["id"] == first[name]["id"]
+                assert visit["block"] == first[name]["block"]
+                assert not visit["prompts"] and not visit["replayed"]
+            assert len(set(rows())) == 3 and set(rows()).intersection(original) == retained
+            print("Upgrade while Rex was closed reopened all three conversations without a prompt.")
+            return
         start_rex()
         current = verify(6, same=True)
         # Change who is working. An approval belongs to the person.

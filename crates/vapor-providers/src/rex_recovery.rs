@@ -140,6 +140,9 @@ pub struct Checkpoint {
     pub conversation: String,
     pub relative_file: PathBuf,
     pub working: bool,
+    /// An enrolled terminal on a service that discards its lost session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_terminal: Option<String>,
     pub options: Options,
 }
 
@@ -220,6 +223,21 @@ pub fn competing(other: &TaskRecord, item: &Checkpoint, block: &str, owner: &str
 }
 
 impl Checkpoint {
+    /// Only Rex restoring the original pane on a new instance can supply a
+    /// missing registration. A replacement tab always needs a retained row.
+    pub fn after_upgrade(&self, block: &str, server: &Server) -> bool {
+        self.earlier_terminal
+            .as_deref()
+            .and_then(|id| id.strip_prefix("session-"))
+            .is_some_and(vapor_proto::dispatch::usable_launch_id)
+            && self.replacement.is_none()
+            && self.block == block
+            && self
+                .server
+                .as_ref()
+                .is_some_and(|old| server.restarted_from(old))
+    }
+
     /// A reservation belongs to one Rex process. If it died before the
     /// command claimed the record, the next process can restore the original
     /// pane or reserve a replacement. Either operation fences the old launch.
@@ -465,8 +483,45 @@ mod tests {
             conversation: ID.into(),
             relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
             working: true,
+            earlier_terminal: None,
             options: Options::default(),
         }
+    }
+
+    #[test]
+    fn a_missing_registration_needs_the_earlier_host_and_the_same_restored_pane() {
+        let dir = test_dir();
+        let mut item = example(&Recovery::new(&dir));
+        let old = item.server.clone().unwrap();
+        let next = Server {
+            host_id: old.host_id.clone(),
+            instance_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        };
+        assert!(!item.after_upgrade("pane", &next));
+        item.earlier_terminal = Some("dispatch-fixture".into());
+        assert!(!item.after_upgrade("pane", &next));
+        item.earlier_terminal = Some("session-fixture".into());
+        assert!(item.after_upgrade("pane", &next));
+        assert!(!item.after_upgrade("other", &next));
+        assert!(!item.after_upgrade("pane", &old));
+        assert!(!item.after_upgrade(
+            "pane",
+            &Server {
+                host_id: "other".into(),
+                ..next.clone()
+            }
+        ));
+        item.replacement = Some(Replacement {
+            server: old,
+            block: item.block.clone(),
+            session: None,
+            previous: None,
+            title: "recovered".into(),
+        });
+        assert!(!item.after_upgrade("pane", &next));
+        item.replacement = None;
+        item.server = None;
+        assert!(!item.after_upgrade("pane", &next));
     }
 
     #[test]

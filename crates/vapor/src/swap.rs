@@ -4402,6 +4402,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &self.config.session_id,
                         working,
                         policy.enabled,
+                        self.approval_control.earlier_terminal.get(),
                         &mut host_out,
                     ) && active.native_id.as_ref() != Some(&id)
                         && let Some(cb) = &self.on_spawn

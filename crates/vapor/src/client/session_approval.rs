@@ -112,6 +112,7 @@ async fn watch(
     wake: Arc<tokio::sync::Notify>,
     mut initial: Option<std::sync::mpsc::SyncSender<Policy>>,
 ) {
+    let mut earlier_host = false;
     loop {
         let generation = client.reports.wrapper_generation();
         if sub.needs_offer(&gate, generation) {
@@ -124,6 +125,9 @@ async fn watch(
             if generation != client.reports.wrapper_generation() {
                 continue;
             }
+            earlier_host = meta.as_ref().is_some_and(|m| {
+                m.has_feature(FEATURE) && !m.has_feature(vapor_providers::rex_recovery::FEATURE)
+            });
             match sub.apply_offer(&gate, meta) {
                 Offer::Legacy => {
                     // A positively identified older host cannot offer a live switch.
@@ -155,10 +159,13 @@ async fn watch(
                 {
                     gate.set_enabled(false);
                 }
-                sub.confirm_audit(
-                    &gate,
-                    (generation == client.reports.wrapper_generation()).then_some(role),
-                );
+                let current = (generation == client.reports.wrapper_generation()).then_some(role);
+                sub.confirm_audit(&gate, current);
+                // Only the first confirmed wrapper binding can attest to a
+                // terminal registration on a host predating Rex recovery.
+                if earlier_host && sub.first_terminal(current, &status.subject) {
+                    let _ = gate.earlier_terminal.set(status.subject.clone());
+                }
                 gate.set_enabled(status.enabled);
                 sub.subject = Some(status.subject);
                 sub.observed = Some((status.revision, status.enabled));
@@ -316,6 +323,17 @@ impl VaporClient {
 }
 
 impl Subscription {
+    fn first_terminal(&self, role: Option<Role>, subject: &Subject) -> bool {
+        role == Some(Role::Wrapper)
+            && self.subject.is_none()
+            && self.task_id.is_none()
+            && subject.session_id == self.session
+            && subject
+                .task_id
+                .strip_prefix("session-")
+                .is_some_and(vapor_proto::dispatch::usable_launch_id)
+    }
+
     fn needs_offer(&mut self, gate: &SessionApproval, generation: u64) -> bool {
         if self.offered_on.load(Ordering::Acquire) != generation {
             self.confirm_audit(gate, None);
@@ -568,6 +586,34 @@ mod tests {
                 assert_eq!(gate.hook_route(), ReviewRoute::Person);
             }
         }
+    }
+
+    #[test]
+    fn only_a_first_enrolled_terminal_can_outlive_an_older_service() {
+        let mut sub = subscription();
+        let mut subject = Subject {
+            host_id: "here".into(),
+            task_id: "session-wrapper".into(),
+            session_id: sub.session.clone(),
+            created_at_secs: 10,
+        };
+        let wrapper = Some(Role::Wrapper);
+        assert!(sub.first_terminal(wrapper, &subject));
+        assert!(!sub.first_terminal(None, &subject));
+        assert!(!sub.first_terminal(Some(Role::Managed), &subject));
+        sub.task_id = Some(subject.task_id.clone());
+        assert!(!sub.first_terminal(wrapper, &subject));
+        sub.task_id = None;
+        sub.subject = Some(subject.clone());
+        assert!(!sub.first_terminal(wrapper, &subject));
+        sub.subject = None;
+        subject.task_id = "session-other".into();
+        assert!(sub.first_terminal(wrapper, &subject));
+        subject.task_id = "dispatch-other".into();
+        assert!(!sub.first_terminal(wrapper, &subject));
+        subject.task_id = "session-wrapper".into();
+        subject.session_id = "other".into();
+        assert!(!sub.first_terminal(wrapper, &subject));
     }
 
     fn native_offer() -> Option<vapor_events::Meta> {

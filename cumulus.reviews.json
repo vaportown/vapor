@@ -476,8 +476,8 @@
   "rex.recovery": {
     "assessment": "supported",
     "date": "2026-12-15",
-    "evidence": "At 062de4a2 with recovery changes (state/rex_recovery.rs blob a83ad0db), scripts/test-rex-recovery.py reopened three synthetic conversations on an isolated Rex server after graceful and forced restarts, a late service, an interrupted tab launch, and loss of the layout. The wrapper crash left focus and a draft in the old shell. Only working clients received a continuation. Approval wait, normal exit, pane close, and opt-out stayed idle or closed. The daemon unit test vetoed a stale working checkpoint after Vapor Approve was turned off. An earlier service restored the three original records in place.",
-    "fingerprint": "19c403d9cb5be9c7b6b649a254b5b3658b07188fa72a50d017a8e57478d2058f"
+    "evidence": "On 34c8e1a2 with state/rex_recovery.rs blob abd8ea5b, scripts/test-rex-recovery.py reopened three synthetic conversations on an isolated Rex server after graceful and forced restarts, a late service, an interrupted tab launch, and loss of the layout. The wrapper crash left focus and a draft in the old shell. Only working clients received a continuation. Approval wait, normal exit, pane close, and opt-out stayed idle or closed. The daemon unit test vetoed a stale working checkpoint after Vapor Approve was turned off. With 0.7.35, the test quit Rex twice and upgraded while it was closed. All three saved conversations reopened in place, two with fresh registrations. None received a prompt. Both services refused a missing registration without enrollment evidence and a different Rex host.",
+    "fingerprint": "9e3451042c6a8c5f36e4cba5b087e760dc44f8247ec6c545f6583bf2622c83e1"
   },
   "rotation.handoff": {
     "assessment": "supported",

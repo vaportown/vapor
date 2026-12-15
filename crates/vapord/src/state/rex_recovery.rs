@@ -7,7 +7,7 @@
 use super::DaemonState;
 use std::io;
 use vapor_core::{RoutePlacement, RoutePlan};
-use vapor_proto::{LOST_FACET, TaskRecord, TaskState};
+use vapor_proto::{AdoptSessionRequest, LOST_FACET, TaskRecord, TaskState};
 pub(super) use vapor_providers::rex_recovery::eligible;
 use vapor_providers::rex_recovery::{
     Checkpoint, Claim, Pane, Recovery, Replacement, View, competing, reference,
@@ -36,15 +36,20 @@ impl DaemonState {
             {
                 return Err(conflict());
             }
-            let pane = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
+            let (pane, after_upgrade) = state.confirm_rex_pane(&item, &req).ok_or_else(conflict)?;
             let db = state.vapor_store()?;
             let mut tasks = state.inner.tasks.write().map_err(|_| conflict())?;
-            let id = tasks.id_for_session(&item.session.0).ok_or_else(conflict)?;
-            let mut task = tasks.get(&id).ok_or_else(conflict)?;
-            if !eligible(&task, &item)
+            let id = tasks
+                .id_for_session(&item.session.0)
+                .or_else(|| item.earlier_terminal.clone())
+                .ok_or_else(conflict)?;
+            let prior = tasks.get(&id);
+            if !prior.as_ref().map_or(after_upgrade, |t| eligible(t, &item))
                 || tasks.archiving_sessions.contains(&id)
                 || tasks.controlling_panes.contains(&item.block)
+                || req.session == item.session
                 || tasks.id_for_session(&req.session.0).is_some()
+                || tasks.get(&format!("session-{}", req.session.0)).is_some()
                 || tasks
                     .records()
                     .any(|other| competing(other, &item, &req.block, &id))
@@ -53,7 +58,31 @@ impl DaemonState {
             }
             tasks.allow_pane_registration(Some(&req.block), Some(&id))?;
             let settings = files.consume(&item).map_err(|_| conflict())?;
-            let allowed = settings.continue_work && item.working && interrupted(&task, &db);
+            let allowed = settings.continue_work
+                && item.working
+                && prior.as_ref().is_some_and(|task| interrupted(task, &db));
+            // The earlier service can discard a terminal while Rex is closed.
+            // Reserve the conversation under a new registration before releasing
+            // the lock. Never resurrect the deleted row or infer work from it.
+            let mut task = prior.unwrap_or_else(|| {
+                tasks.adopt_with_title(
+                    &AdoptSessionRequest {
+                        pid: req.pid,
+                        host_id: Some(item.host.clone()),
+                        session_id: req.session.clone(),
+                        account_id: item.account.clone(),
+                        provider: item.provider,
+                        cwd: item.cwd.clone(),
+                        rex_session: Some(pane.session.clone()),
+                        rex_block: Some(req.block.clone()),
+                        native_session_id: Some(item.conversation.clone()),
+                    },
+                    Some(item.host.clone()),
+                    None,
+                    Self::now_secs(),
+                    item.provider.as_str().to_owned(),
+                )
+            });
             reopen(&mut task, req, pane, &item.account, &item.conversation);
             tasks.upsert(task.clone());
             tasks.flush(&db, Self::now_secs())?;
@@ -95,7 +124,7 @@ impl DaemonState {
         Ok(allowed)
     }
 
-    fn confirm_rex_pane(&self, item: &Checkpoint, req: &Claim) -> Option<Pane> {
+    fn confirm_rex_pane(&self, item: &Checkpoint, req: &Claim) -> Option<(Pane, bool)> {
         let view = self.inner.rex_client.recovery_view(&req.block)?;
         let pane = view.pane?;
         if pane.foreground != Some(req.pid) || !item.admits(&req.block, &view.server) {
@@ -110,7 +139,7 @@ impl DaemonState {
                 return None;
             }
         }
-        Some(pane)
+        Some((pane, item.after_upgrade(&req.block, &view.server)))
     }
 }
 

@@ -56,6 +56,7 @@ struct Owner {
     cwd_key: String,
     server: Option<Server>,
     moved: Option<(String, Replacement)>,
+    earlier_terminal: Option<String>,
 }
 
 struct Client {
@@ -76,9 +77,12 @@ struct Activity {
 enum Change {
     Client(Option<Box<Client>>),
     Activity(Activity),
+    Registered(vapor_proto::session_approval::Subject),
 }
 
 pub(crate) struct Recorder {
+    previous_terminal: Option<String>,
+    registered: bool,
     tx: mpsc::Sender<Change>,
     ready: mpsc::Receiver<(u32, Option<String>)>,
     worker: std::thread::JoinHandle<()>,
@@ -111,6 +115,7 @@ impl Recorder {
             cwd_key: profile_key(Path::new(&config.cwd))?,
             server: None,
             moved: restored.and_then(|c| Some((c.conversation.clone(), c.replacement.clone()?))),
+            earlier_terminal: None,
         };
         let (tx, rx) = mpsc::channel();
         let (notify, ready) = mpsc::channel();
@@ -122,6 +127,8 @@ impl Recorder {
             })
             .ok()?;
         Some(Self {
+            previous_terminal: restored.and_then(|item| item.earlier_terminal.clone()),
+            registered: false,
             tx,
             ready,
             worker,
@@ -164,8 +171,21 @@ impl Recorder {
         session: &SessionId,
         working: bool,
         approved: bool,
+        registration: Option<&vapor_proto::session_approval::Subject>,
         out: &mut impl Write,
     ) -> Option<String> {
+        // A quick reopen can keep the terminal's first record across
+        // several wrappers. Only carry that ID after a fresh enrollment.
+        if !self.registered
+            && let Some(binding) = registration
+        {
+            self.registered = true;
+            if binding.task_id.strip_prefix("session-") == Some(session.0.as_str())
+                || self.previous_terminal.as_ref() == Some(&binding.task_id)
+            {
+                let _ = self.tx.send(Change::Registered(binding.clone()));
+            }
+        }
         let change = Activity { working, approved };
         if self.activity != change {
             self.activity = change;
@@ -211,6 +231,11 @@ fn record(
                 state = Activity::default();
             }
             Ok(Change::Activity(activity)) => state = activity,
+            Ok(Change::Registered(binding)) => {
+                if binding.host_id == owner.host.0 && binding.session_id == owner.session.0 {
+                    owner.earlier_terminal = Some(binding.task_id);
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -302,6 +327,7 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
         conversation,
         relative_file: path.strip_prefix(&root).ok()?.to_owned(),
         working: state.working && owner.settings.continue_work && options.retries,
+        earlier_terminal: owner.earlier_terminal.clone(),
         options,
     };
     file_matches(&item, &root).then_some(item)
