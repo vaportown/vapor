@@ -907,6 +907,71 @@ impl Status {
     }
 }
 
+/// Identify the activity from a bounded prefix, but check the entire timer
+/// even when a long command pushes it past the prefix. With two panes the
+/// working conversation may be on either side.
+fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
+    if !matches!(row, ['◦' | '•', ' ', ..]) {
+        return false;
+    }
+    // Work back from the first interrupt hint. A command may contain
+    // parentheses and a second hint cannot repair a malformed first one.
+    let Some(hint) = row
+        .windows(6)
+        .position(|part| part == ['e', 's', 'c', ' ', 't', 'o'])
+    else {
+        // Bare tool rows also use a solid bullet. A cut-off clock is ambiguous.
+        return !require_timer
+            && !row
+                .windows(3)
+                .any(|part| matches!(part, [' ', '(', '0'..='9']));
+    };
+    let Some(start) = row[..hint].windows(2).rposition(|pair| pair == [' ', '(']) else {
+        return false;
+    };
+    let Some(end) = row.iter().rposition(|c| !c.is_whitespace()) else {
+        return false;
+    };
+    let suffix = &row[start..=end];
+    if suffix.len() > 96 {
+        return false;
+    }
+    let suffix: String = suffix.iter().collect();
+    let Some((status, hint)) = suffix.split_once("esc to interrupt)") else {
+        return false;
+    };
+    if !hint.is_empty() && hint != " · 1 background terminal running" {
+        let Some(count) = hint
+            .strip_prefix(" · ")
+            .and_then(|s| s.strip_suffix(" background terminals running"))
+        else {
+            return false;
+        };
+        if !matches!(count.as_bytes().first(), Some(b'1'..=b'9'))
+            || !matches!(count.parse::<u32>(), Ok(2..))
+        {
+            return false;
+        }
+    }
+    let Some(timer) = status
+        .strip_suffix(" • ")
+        .or_else(|| status.strip_suffix(" · "))
+        .and_then(|s| s.strip_prefix(" ("))
+    else {
+        return false;
+    };
+    let mut parts = timer.split(' ').peekable();
+    for unit in ['h', 'm', 's'] {
+        if let Some(amount) = parts.peek().and_then(|s| s.strip_suffix(unit)) {
+            if amount.is_empty() || !amount.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            parts.next();
+        }
+    }
+    parts.next().is_none()
+}
+
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
     use vapor_core::activity::{Client, ToolKind, kind_of};
     use vapor_proto::ProviderKind;
@@ -915,26 +980,44 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
         ProviderKind::Codex => Client::Codex,
         ProviderKind::Antigravity => Client::Antigravity,
     };
+    let mut above_queue = false;
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
         let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');
+        if provider == ProviderKind::Codex {
+            if row.contains(&'│') && row.iter().any(|c| matches!(c, '•' | '◦')) {
+                return LiveActivity::Working;
+            }
+            if !above_queue {
+                // Codex indents the content of queued prompts and tool output.
+                if label.starts_with(char::is_whitespace) {
+                    continue;
+                }
+                if label.trim_end() == "• Queued follow-up inputs"
+                    && row.iter().skip(96).all(|c| c.is_whitespace())
+                {
+                    above_queue = true;
+                    continue;
+                }
+            }
+            // Only a complete timer directly above the queue identifies its
+            // current activity. Never fall through to an older tool call.
+            let require_timer = above_queue || open_circle;
+            if (require_timer || label.starts_with('•')) && !codex_activity_row(row, require_timer)
+            {
+                return LiveActivity::Working;
+            }
+        }
         let mut label = label.trim();
         let Some(marker) = label.chars().next() else {
             continue;
         };
-        if open_circle {
-            // Codex alternates markers at the margin. A clipped or ambiguous
-            // row supersedes older activity without identifying a tool.
-            if !label.starts_with("◦ ")
-                || !label.contains(" (")
-                || !label.ends_with("esc to interrupt)")
-            {
-                return LiveActivity::Working;
-            }
-        } else if !matches!(
-            marker,
-            '⏺' | '•' | '●' | '✽' | '✻' | '✶' | '✳' | '✢' | '✷' | '✦' | '⠁'..='⣿'
-        ) {
+        if !open_circle
+            && !matches!(
+                marker,
+                '⏺' | '•' | '●' | '✽' | '✻' | '✶' | '✳' | '✢' | '✷' | '✦' | '⠁'..='⣿'
+            )
+        {
             continue;
         }
         label = label[marker.len_utf8()..].trim_start();
@@ -2644,6 +2727,170 @@ mod tests {
             activity(Claude, "◦ Running cargo test (2s • esc to interrupt)"),
             Some(LiveActivity::Working)
         );
+    }
+
+    // spec[verify session.activity.no-model] spec[verify session.activity.no-arguments]
+    #[test]
+    fn codex_activity_stays_the_same_across_spinners_and_queue_updates() {
+        use vapor_proto::ProviderKind::Codex;
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        let status = |rows: &str| {
+            let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
+            Status::working().with_working_frame(Codex, &grid)
+        };
+        for (index, rows) in [
+            "• Running private argument (1s • esc to interrupt)",
+            "◦ Running private argument (2s • esc to interrupt) · 1 background terminal running",
+            "• Running private argument (1m · esc to interrupt) · 2 background terminals running",
+            "◦ Running private argument (1m 2s • esc to interrupt)\n• Queued follow-up inputs\n  • Editing queued text\n› Ask Codex to do anything",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let frame = status(rows);
+            assert_eq!(frame.detail, Some(LiveActivity::RunningCommands), "{rows}");
+            tracker.set_base(frame);
+            let event = tracker.poll(start, 100, false);
+            if index == 0 {
+                assert!(matches!(event, Some(PoolEvent::SessionStatus {
+                    detail: Some(label), ..}) if label == "Running commands"));
+            } else {
+                assert_eq!(event, None);
+            }
+        }
+        for marker in ['•', '◦'] {
+            let rows = format!(
+                "{marker} Searching private (1h 38m 22s • esc to interrupt)\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer"
+            );
+            assert_eq!(
+                status(&rows).detail,
+                Some(LiveActivity::Searching),
+                "{rows}"
+            );
+        }
+    }
+
+    // spec[verify session.activity.no-model]
+    #[test]
+    fn codex_activity_does_not_infer_work_from_history_or_an_incomplete_status() {
+        use vapor_proto::ProviderKind::{Claude, Codex};
+        let queue = "• Queued follow-up inputs";
+        for rows in [
+            "• Running old",
+            "• Running old\n◦ Working (3s • esc to interrupt)",
+            "• Running old (2s • esc to interrupt)\nA later message",
+            "  • Running indented (2s • esc to interrupt)",
+            "◦ Running prose (press esc to interrupt)",
+            "◦ Running clipped (3s • esc to inter",
+            "◦ Running example (1s • esc to interrupt) · 0 background terminals running",
+            "◦ Running example (1s • esc to interrupt) · 2 background terminal running",
+            "◦ Running example (1s • esc to interrupt) · 1 background terminal running later",
+        ] {
+            let rows = format!("{rows}\n{queue}\n  ? 1 question");
+            let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
+            assert_eq!(working_label(Codex, &grid), LiveActivity::Working, "{rows}");
+        }
+        let grid = [
+            "• Searching private (3s • esc to interrupt)"
+                .chars()
+                .collect(),
+            queue.chars().collect(),
+        ];
+        assert_eq!(working_label(Claude, &grid), LiveActivity::Working);
+    }
+
+    #[test]
+    fn codex_activity_checks_the_whole_background_hint_for_both_markers() {
+        use vapor_proto::ProviderKind::Codex;
+        for marker in ['•', '◦'] {
+            for fragment in [
+                "a delay • esc to interrupt) · 1 background terminal running",
+                "2s • esc to interrupt) · 01 background terminal running",
+                "2s • esc to interrupt) · 02 background terminals running",
+                "2s • esc to interrupt) · 3 background terminals run",
+                "2s • esc to interrupt) · 1 background terminal running again",
+                "2s • esc to interrupt) · 1 background terminal running (1s • esc to interrupt)",
+                "2s • esc to interrupt) · ３ background terminals running",
+            ] {
+                let row = format!("{marker} Running example ({fragment}");
+                let grid = [row.chars().collect()];
+                assert_eq!(working_label(Codex, &grid), LiveActivity::Working, "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_activity_checks_the_timer_beyond_the_label_prefix() {
+        use vapor_proto::ProviderKind::Codex;
+        for marker in ['•', '◦'] {
+            let timer = "(1m 30s • esc to interrupt) · 2 background terminals running";
+            for width in [95, 96, 97, 107, 172, 260] {
+                let start = format!("{marker} Running ");
+                let command = "x".repeat(width - start.chars().count() - timer.chars().count() - 1);
+                let row = format!("{start}{command} {timer}");
+                assert_eq!(row.chars().count(), width);
+                for (extra, expected) in [
+                    ("", LiveActivity::RunningCommands),
+                    (" again", LiveActivity::Working),
+                    ("x", LiveActivity::Working),
+                ] {
+                    let grid = [format!("{row}{extra:<40}").chars().collect()];
+                    assert_eq!(
+                        working_label(Codex, &grid),
+                        expected,
+                        "{marker} {width} {extra}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_activity_does_not_attribute_clipped_or_split_rows() {
+        use vapor_proto::ProviderKind::Codex;
+        for marker in ['•', '◦'] {
+            for width in [72, 97, 140] {
+                let running = format!("{marker} Running tests (3s • esc to interrupt)");
+                let old = "• Reading old";
+                for row in [
+                    format!("{marker} Running clipped (3s • esc to inter"),
+                    format!("{marker} Running prose (press esc to interrupt)"),
+                    format!("{marker} Thinking (esc to interrupt)"),
+                    format!(
+                        "{marker} Reading {} (later esc to interrupt)",
+                        "x".repeat(width)
+                    ),
+                    format!("{running:<width$}│"),
+                    format!("{old:<width$}│{running}"),
+                ] {
+                    let grid = [row.chars().collect()];
+                    assert_eq!(working_label(Codex, &grid), LiveActivity::Working, "{row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_activity_finds_the_timer_after_parentheses_and_ignores_side_work() {
+        use vapor_proto::ProviderKind::Codex;
+        let long = format!(
+            "◦ Running (example) {} (1s • esc to interrupt)",
+            "x".repeat(112)
+        );
+        for row in ["• Running a command (debug)", long.as_str()] {
+            assert_eq!(
+                working_label(Codex, &[row.chars().collect()]),
+                LiveActivity::RunningCommands
+            );
+        }
+        let grid = [
+            "• Reading old".chars().collect(),
+            format!("{:110}│◦ Running example (2s • esc to interrupt)", "")
+                .chars()
+                .collect(),
+        ];
+        assert_eq!(working_label(Codex, &grid), LiveActivity::Working);
     }
 
     #[test]
