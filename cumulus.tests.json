@@ -7680,8 +7680,15 @@
     },
     "wait.failed": {
       "path": "crates/vapord/src/landing.rs",
-      "before": "The check {check_name} failed on pull request",
-      "after": "The check {check_name} succeeded on pull request",
+      "before": "The check {current} failed on pull request",
+      "after": "The check {current} succeeded on pull request",
+      "expect": ["land.wait"],
+      "expectBroken": []
+    },
+    "wait.rerun-log": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": "The original failure was in {check_name}.",
+      "after": "The latest failure was in {check_name}.",
       "expect": ["land.wait"],
       "expectBroken": []
     },

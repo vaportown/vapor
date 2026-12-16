@@ -481,6 +481,10 @@ pub struct LandingState {
     /// The check the last failure message names.
     #[serde(default)]
     pub failed_check: Option<Check>,
+    /// Name for a later failed job on this head. The saved log and URL
+    /// remain with `failed_check`. Older stored rows have only that job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_failure_name: Option<String>,
     /// Every name the forge called required on `head_sha`.
     #[serde(default)]
     required_seen: BTreeSet<String>,
@@ -532,6 +536,7 @@ impl LandingState {
             checks_total: 0,
             detail: String::new(),
             failed_check: None,
+            rerun_failure_name: None,
             required_seen: BTreeSet::new(),
             required_ready: false,
             seen_heads: BTreeSet::new(),
@@ -685,6 +690,7 @@ impl LandingState {
         self.stable = None;
         self.unconfirmed_failure = false;
         self.failed_check = None;
+        self.rerun_failure_name = None;
         self.merge_attempts = 0;
         self.merge_blocked = false;
         self.detail.clear();
@@ -729,6 +735,9 @@ impl LandingState {
             // Refresh the explanation alongside the counts. A new commit alone
             // can reopen the landing. Keep the original notification and log.
             self.required_ready = false;
+            self.rerun_failure_name = failure
+                .filter(|check| self.failed_check.as_ref() != Some(*check))
+                .map(|check| sanitize_check_name(&check.name));
             self.detail = match failure {
                 Some(check) => failure_detail(check, checks),
                 None => self.rerun_detail(checks).to_owned(),
@@ -1656,6 +1665,10 @@ mod tests {
         let next = [pass, check("lint", Bucket::Fail)];
         assert!(go(&mut state, poll(open(A), &next, &[]), 1_090).is_empty());
         assert_eq!(facet(&state).detail, "lint failed");
+        assert_eq!(state.rerun_failure_name.as_deref(), Some("lint"));
+        let mut replay = state.clone();
+        assert!(go(&mut replay, poll(open(A), &passed, &[]), 1_100).is_empty());
+        assert_eq!(replay.rerun_failure_name, None);
         assert_eq!(state.failed_check.as_ref(), Some(&fail));
         assert_eq!(state.phase, Failed);
         assert!(!state.required_ready);
@@ -1664,6 +1677,7 @@ mod tests {
             [queue(B)]
         );
         assert!(facet(&state).detail.is_empty());
+        assert_eq!(state.rerun_failure_name, None);
     }
 
     #[test]

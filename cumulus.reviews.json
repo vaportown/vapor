@@ -248,8 +248,8 @@
   "land.checks": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At ddd407bd with the rerun change, landing.rs poll, rerun_detail, and ready agree with the list and session responses. Tests covered pending, skipped, cancelled, missing, and status-only jobs, a changed workflow, late arrivals, head changes, the 299 and 300 second boundary, and conflicts. A successful rerun kept one notice and queued no merge. Property and seeded simulation tests passed.",
-    "fingerprint": "c2e16d3c34e8a64b20f05000b908d47615534ebdd48bef55bc2b0a246b49a4d3"
+    "evidence": "On d7cd7d47 with the follow-up, 31 reducer, 4 property, 32 API, 27 daemon, and 2 simulation tests passed. Verified missed, pending, skipped, cancelled, and status-only jobs, different workflows, a new head, and the 299 and 300 second boundary with and without conflict. Same-head reruns refreshed the session and list without queuing another merge or sending another notice.",
+    "fingerprint": "295645788e4dc1bc1bf7c84b9604077d8aa9635a3bf5f38d8e55d3694c97b606"
   },
   "land.duration": {
     "assessment": "supported",
@@ -272,8 +272,8 @@
   "land.wait": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On ddd407bd plus the rerun change, register_waiting_landing and landing_join preserve a joined watch. evaluate_wait keeps the failed exit code and original log until a new head or terminal result. The CLI loopback and all daemon wait cases passed, including a draft, a concurrent merge, failure then success on the same commit, a new head, conflict, cancellation, and disconnect.",
-    "fingerprint": "04a42ecd2f7d716baa1b1a90c21e01512c923f944a9065354be113b1880ca1dd"
+    "evidence": "At d7cd7d47 with the follow-up, register_waiting_landing and landing_join preserve a joined watch. The CLI and daemon loopback tests covered both exit codes, draft, concurrent merge, conflict, cancelled watch, disconnect, and a new head. On the same commit evaluate_wait kept exit 1 through a pass and a different failure. Only the first job owned the saved log and URL.",
+    "fingerprint": "30fb427c092abd09eeafaad0a414264039e55c570bd920118bcb4eec24c2b78b"
   },
   "land.watch": {
     "assessment": "supported",

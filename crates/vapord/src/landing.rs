@@ -2646,9 +2646,13 @@ impl DaemonState {
                 .failed_check
                 .as_ref()
                 .map_or_else(|| "check".to_owned(), |c| sanitize_check_name(&c.name));
-            let mut summary = format!(
-                "The check {check_name} failed on pull request {repo}#{pr} at commit {sha}."
-            );
+            let latest = state.rerun_failure_name.as_deref().map(sanitize_check_name);
+            let current = latest.as_ref().unwrap_or(&check_name);
+            let mut summary =
+                format!("The check {current} failed on pull request {repo}#{pr} at commit {sha}.");
+            if latest.is_some() {
+                summary.push_str(&format!("\nThe original failure was in {check_name}."));
+            }
             if let Some(link) = state
                 .failed_check
                 .as_ref()
@@ -5553,5 +5557,34 @@ mod tests {
         );
         assert!(summary.contains("new commit"), "{summary}");
         assert!(!summary.contains("Fix the failure"), "{summary}");
+
+        // The latest failure has a different name and URL. Its name is
+        // untrusted. The only saved log belongs to the original job.
+        h.forge.update(|f| {
+            let mut lint = f.checks[0].clone();
+            lint.name = "Lint\n`$shell`".into();
+            lint.bucket = Bucket::Fail;
+            lint.link = "https://github.com/vaportown/vapor/actions/runs/7002/job/9002".into();
+            f.checks.push(lint);
+        });
+        h.state.landing_tick(step_at + 42).await.unwrap();
+        let (outcome, _) = h
+            .state
+            .evaluate_wait(&db, &landing_id, None, false)
+            .unwrap();
+        let (code, summary) = outcome.unwrap();
+        assert_eq!(code, 1);
+        assert!(summary.contains("The check Lint-shell failed"), "{summary}");
+        assert!(!summary.contains("$shell"), "{summary}");
+        assert!(
+            summary.contains("The original failure was in Required."),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!("Check URL: {JOB_URL}")),
+            "{summary}"
+        );
+        assert!(summary.contains("Saved log tail: "), "{summary}");
+        assert!(!summary.contains("job/9002"), "{summary}");
     }
 }
