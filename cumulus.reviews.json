@@ -506,7 +506,7 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At 24d12b44 with the Claude limit-dialog OSC 7501 fix, traced replacement admission, CheckOriginalBeforeStop, and final swap in crates/vapor/src/swap.rs. Only Claude Code's untyped blocked 'dialog open' report is allowed alongside a visible ClaudeCodeState::LimitDialog; working, typed blocked kinds, unrelated blocked messages, non-LimitDialog dialog-open reports, host input, and transcript progress still withdraw the switch. All 7 vapor-core rotation tests, all 165 swap:: unit tests, and all 39 long PTY tests including real_pty_original_progress_during_admission_cancels_the_rotation and real_pty_rotates_claude_limit_dialog_with_native_dialog_open passed.",
+    "evidence": "At 24d12b44 with the Claude limit-dialog OSC 7501 fix, traced replacement admission, CheckOriginalBeforeStop, and final swap in crates/vapor/src/swap.rs. Only Claude Code's top-level untyped blocked 'dialog open' report (app=claude-code, no id, kind, or title) is allowed alongside a visible ClaudeCodeState::LimitDialog; working, typed blocked kinds, scoped or foreign-app or titled blocked reports, unrelated blocked messages, non-LimitDialog dialog-open reports, host input, and transcript progress still withdraw the switch. All 7 vapor-core rotation tests, all 165 swap:: unit tests, and all 39 long PTY tests including real_pty_original_progress_during_admission_cancels_the_rotation and real_pty_rotates_claude_limit_dialog_with_native_dialog_open passed.",
     "fingerprint": "468a2886311cbb5bbf42cba3d5cb42d28411112db8ec56350215937117027ad5"
   },
   "rotation.pane": {

@@ -6,11 +6,15 @@ use std::collections::VecDeque;
 use vapor_proto::SessionActivity;
 use vapor_vt::{ProgramStatus, StatusReport};
 
-/// Whether `report` is Claude Code's generic `blocked` notice for an open modal dialog
-/// (`state=blocked` with no specific `kind` and message `"dialog open"`).
+/// Whether `report` is Claude Code's top-level untyped `blocked` notice for an open modal
+/// dialog (`state=blocked`, `app=claude-code`, no `id`, no `kind`, no `title`, and message
+/// `"dialog open"`).
 pub(super) fn is_modal_dialog_report(report: &StatusReport) -> bool {
     report.state == ProgramStatus::Blocked
+        && report.app == "claude-code"
+        && report.id.is_none()
         && report.kind.is_none()
+        && report.title.is_none()
         && report
             .message
             .as_deref()
@@ -195,7 +199,8 @@ mod tests {
         pane.clear(Some("bg"));
         assert!(pane.allows_limit_dialog());
 
-        // Any typed blocked kind or unrelated blocked message is rejected.
+        // Any typed blocked kind, scoped id, foreign/empty app, title, or unrelated blocked
+        // message is rejected.
         for kind in [
             Some(BlockedKind::Permission),
             Some(BlockedKind::Question),
@@ -206,6 +211,26 @@ mod tests {
             pane.update(typed);
             assert!(!pane.allows_limit_dialog());
         }
+        let mut scoped = dialog.clone();
+        scoped.id = Some("worker/1".into());
+        pane.update(dialog.clone());
+        pane.update(scoped);
+        assert!(!pane.allows_limit_dialog());
+        pane.clear(Some("worker/1"));
+        assert!(pane.allows_limit_dialog());
+
+        for app in ["", "codex", "other-tool"] {
+            let mut foreign = dialog.clone();
+            foreign.app = app.into();
+            pane.update(foreign);
+            assert!(!pane.allows_limit_dialog(), "app={app:?}");
+        }
+
+        let mut titled = dialog.clone();
+        titled.title = Some("Confirm delete".into());
+        pane.update(titled);
+        assert!(!pane.allows_limit_dialog());
+
         pane.update(StatusReport::from_vapor(
             ProgramStatus::Blocked,
             "sandbox request",

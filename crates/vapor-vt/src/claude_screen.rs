@@ -458,21 +458,17 @@ fn matches_inline_limit_words(first: &str, cont: &[String]) -> bool {
         && (has("resets") || has("/upgrade") || has("/usage-credits") || has("/extra-usage"))
 }
 
-/// Right-aligned single-line status chrome Claude Code draws on the row touching the
-/// composer's top rule (for example, installed-update notices, clipboard hints, or effort
-/// badges).
+/// Single-line status chrome Claude Code draws on the row touching the composer's top rule
+/// (installed-update notices, clipboard hints, or effort badges).
 fn is_composer_top_banner(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷'])
     {
         return false;
     }
-    let lead = indent(line);
-    lead >= 8
-        || (lead >= 2
-            && ((trimmed.starts_with(['✔', '✓']) && contains_ci(trimmed, "/restart"))
-                || contains_ci(trimmed, "image in clipboard")
-                || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))))
+    (trimmed.starts_with(['✔', '✓']) && contains_ci(trimmed, "/restart"))
+        || (contains_ci(trimmed, "image in clipboard") && contains_ci(trimmed, "to paste"))
+        || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))
 }
 
 fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
@@ -486,7 +482,8 @@ fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
                 !trimmed.is_empty()
                     && row_indent >= lead + 2
                     && row_indent <= lead + 6
-                    && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷'])
+                    && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷', '…'])
+                    && !contains_ci(trimmed, "ctrl+o to expand")
             });
             return cont_valid && matches_inline_limit_words(body, cont);
         }
@@ -1977,7 +1974,7 @@ mod tests {
         // as installed-update or clipboard hints) do not hide an inline limit notice.
         for banner in [
             "               ✔ Update installed · /restart to apply",
-            "  ✔ Update installed · /restart to apply",
+            " ✔ Update installed · /restart to apply",
             "                       Image in clipboard · ctrl+v to paste",
             "                                           ● high · /effort",
         ] {
@@ -2017,21 +2014,54 @@ mod tests {
             );
         }
 
-        // A subsequent reply ending in deeply indented text still supersedes an earlier
-        // inline limit notice.
-        let superseded_indented = screen(&[
-            "❯ ship the patch",
-            "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm",
-            "⏺ Resumed with an indented snippet:",
-            "          let ok = true;",
-            RULE,
-            "❯ ",
-            RULE,
-            "  ? for shortcuts",
-        ]);
-        assert_eq!(
-            crate::classify_claude_code_lines(&superseded_indented),
-            crate::ClaudeCodeState::EmptyInputBox
-        );
+        // Arbitrary deeply indented lines or collapsed tool output must not be stripped as
+        // chrome banners or treated as inline limit notices.
+        for non_limit in [
+            vec![
+                "❯ ship the patch",
+                "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm",
+                "⏺ Resumed with an indented snippet:",
+                "          let ok = true;",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ],
+            vec![
+                "⏺ Bash(cargo test)",
+                "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm",
+                "         ^ assertion failed: expected EmptyInputBox",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ],
+            vec![
+                "❯ ship the patch",
+                "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm",
+                "",
+                "        Total: 42 passed",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ],
+            vec![
+                "⏺ Bash(cat fixture.txt)",
+                "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm",
+                "     … +12 lines (ctrl+o to expand)",
+                "",
+                RULE,
+                "❯ ",
+                RULE,
+                "  ? for shortcuts",
+            ],
+        ] {
+            assert_eq!(
+                crate::classify_claude_code_lines(&screen(&non_limit)),
+                crate::ClaudeCodeState::EmptyInputBox,
+                "{non_limit:?}"
+            );
+        }
     }
 }
