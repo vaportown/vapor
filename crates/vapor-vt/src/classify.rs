@@ -638,7 +638,7 @@ pub fn antigravity_retry_interrupted(screen: &VtScreen, original: &str) -> bool 
         | AntigravityState::EmptyInputBox => true,
         AntigravityState::UsageLimitRefusal | AntigravityState::Unknown => {
             antigravity_screen::subagent_approval_cue(&lines).is_some()
-                || antigravity_screen::gemini_editor(&lines).is_some_and(|id| id != original)
+                || antigravity_screen::editor_refusal(&lines).is_some_and(|id| id != original)
         }
     }
 }
@@ -1097,6 +1097,40 @@ mod tests {
                 assert!(
                     antigravity_gemini_editor(&feed_screen(14, 80, &other)).is_none(),
                     "{other:?}"
+                );
+            }
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_new_refusal_stops_a_retry_even_when_the_model_label_changes_or_disappears() {
+        let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
+        let original = "11111111-2222-4333-8444-555555555555-1234";
+        let body = frame.split_once("? for shortcuts").unwrap().0;
+        for footer in [
+            "? for shortcuts     auto · Claude Opus · high",
+            "? for shortcuts",
+            "",
+        ] {
+            for editor in [">", "> /model claude-opus-5-5-high continue"] {
+                let shown =
+                    format!("{body}{footer}").replace("\r\n>\r\n", &format!("\r\n{editor}\r\n"));
+                let fresh = shown.replace("-1234", "-1235");
+                let changed = feed_screen(14, 80, &fresh);
+                assert!(antigravity_gemini_editor(&changed).is_none());
+                assert!(
+                    antigravity_retry_interrupted(&changed, original),
+                    "{fresh:?}"
+                );
+                let same = feed_screen(14, 80, &shown);
+                assert!(!antigravity_retry_interrupted(&same, original));
+                let quote = fresh.replace("⚠", "copied ⚠");
+                assert!(
+                    antigravity_screen::editor_refusal(
+                        &feed_screen(14, 80, &quote).visible_lines()
+                    )
+                    .is_none()
                 );
             }
         }

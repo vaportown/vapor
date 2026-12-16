@@ -9,7 +9,7 @@
 //! and `ProviderAdapter` spawn/handoff construction.
 
 mod opus;
-pub use opus::{opus_for_gemini_limit, opus_still_available};
+pub use opus::OpusAllowance;
 
 use crate::stage::{
     HandoffAction, HandoffSource, generate_handoff_id, handoff_json_path, write_handoff_json,

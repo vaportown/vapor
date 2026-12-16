@@ -89,17 +89,25 @@ fn footer_model(row: &str) -> Option<(&str, bool)> {
 pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
     let footer = lines.iter().rev().find(|line| !line.trim().is_empty())?;
     let (model, native) = footer_model(footer)?;
-    let rows = composer_rows(lines)?;
     if !native
         || !starts_with_ci(model, "Gemini ")
-        || !matches!(rows.state, Composer::UsageLimit | Composer::Draft)
-        || !quota_refusal(rows.before)
         || command_approval(lines)
         || subagent_approval_cue(lines).is_some()
     {
         return None;
     }
-    quota_id(rows.before)
+    editor_refusal(lines)
+}
+
+/// A changed refusal can cancel a pending retry before the footer is drawn.
+/// Only a visible Gemini footer can authorize typing or submitting a retry.
+pub(crate) fn editor_refusal(lines: &[String]) -> Option<String> {
+    let rows = read_composer_rows(lines, false)?;
+    match rows.state {
+        Composer::UsageLimit => quota_id(rows.before),
+        Composer::Draft if quota_refusal(rows.before) => quota_id(rows.before),
+        _ => None,
+    }
 }
 
 /// The folder question as `agy` draws it.
@@ -400,6 +408,10 @@ pub(crate) struct ComposerRows<'a> {
 /// and, for an empty one, the client's footer. Messages rendered in the scrollback cannot
 /// be the last composer on the current screen.
 pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
+    read_composer_rows(lines, true)
+}
+
+fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let start = end.saturating_sub(COMPOSER_TAIL_ROWS);
     let rows = &lines[start..end];
@@ -448,7 +460,7 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
     if !is_empty {
         return Some(with_rows(Composer::Draft));
     }
-    shown_footer.then(|| {
+    (shown_footer || !require_idle_footer).then(|| {
         with_rows(if quota_refusal(&lines[..top]) {
             Composer::UsageLimit
         } else {

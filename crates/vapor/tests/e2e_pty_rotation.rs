@@ -1288,6 +1288,7 @@ printf x >> attempts"#,
         LookupRepaint,
         EchoRepaint,
         EchoChangedID,
+        EchoNewRefusal(&'static str),
         EchoApproval,
         SameRepaint,
         LookupFull,
@@ -1354,6 +1355,17 @@ printf x >> attempts"#,
 
     fn real_pty_gemini_limit_withholds_enter_when_the_refusal_id_changes() {
         gemini_case(GeminiCase::EchoChangedID);
+    }
+
+    fn real_pty_gemini_limit_stops_on_a_new_claude_refusal_before_the_original_echo() {
+        gemini_case(GeminiCase::EchoNewRefusal(
+            "? for shortcuts           auto · Claude Opus · xhigh",
+        ));
+    }
+
+    fn real_pty_gemini_limit_stops_on_a_new_refusal_without_a_model_label_before_the_original_echo()
+    {
+        gemini_case(GeminiCase::EchoNewRefusal("? for shortcuts"));
     }
 
     fn real_pty_gemini_limit_withholds_enter_after_an_approval_screen() {
@@ -1496,6 +1508,10 @@ printf x >> attempts"#,
             EchoRepaint => format!("{}{draft}", samples::ANTIGRAVITY_WORKING),
             EchoApproval => format!("{}{draft}", samples::ANTIGRAVITY_COMMAND_APPROVAL),
             EchoChangedID => draft.replace("-1234", "-1235"),
+            EchoNewRefusal(footer) => {
+                let (body, _) = warning.split_once("? for shortcuts").unwrap();
+                format!("{}{footer}{draft}", body.replace("-1234", "-1235"))
+            }
             SameRepaint => format!("{warning}{draft}"),
             _ => draft,
         };
@@ -1553,7 +1569,7 @@ printf x >> attempts"#,
             Available | Narrow | Refused | SameRepaint => format!(
                 "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
                  dd bs=1 count=1 >> retry 2>/dev/null\n{finally}",expected.len()),
-            ChangedDraft | EchoChangedID | EchoRepaint | EchoApproval | EchoFull => format!(
+            ChangedDraft | EchoChangedID | EchoNewRefusal(_) | EchoRepaint | EchoApproval | EchoFull => format!(
                 "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
                  stty raw -echo min 0 time 12\ndd bs=1 count=1 > extra 2>/dev/null",expected.len()),
             LookupRepaint => format!(
@@ -1654,6 +1670,7 @@ printf x >> attempts"#,
                     | EchoRepaint
                     | EchoApproval
                     | EchoChangedID
+                    | EchoNewRefusal(_)
                     | LookupFull
                     | LookupProfile
                     | EchoFull
@@ -1663,7 +1680,13 @@ printf x >> attempts"#,
         let typed = fs::read_to_string(dir.join("retry")).unwrap_or_default();
         if matches!(
             case,
-            PersonTyped | ChangedDraft | EchoRepaint | EchoChangedID | EchoApproval | EchoFull
+            PersonTyped
+                | ChangedDraft
+                | EchoRepaint
+                | EchoChangedID
+                | EchoNewRefusal(_)
+                | EchoApproval
+                | EchoFull
         ) {
             // Keep a timed zero-byte read separate from the exact first read.
             // Some dd implementations truncate an append target on EOF.
@@ -1673,7 +1696,8 @@ printf x >> attempts"#,
             Available | Narrow | Refused | SameRepaint => {
                 assert_eq!(typed, format!("{expected}\r"))
             }
-            ChangedDraft | EchoChangedID | EchoRepaint | EchoApproval | EchoFull => {
+            ChangedDraft | EchoChangedID | EchoNewRefusal(_) | EchoRepaint | EchoApproval
+            | EchoFull => {
                 assert_eq!(typed, expected)
             }
             PersonTyped => assert_eq!(fs::read(dir.join("person")).unwrap(), b"draft"),
@@ -6691,6 +6715,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_gemini_limit_yields_if_work_redraws_during_model_lookup,
         real_pty_gemini_limit_withholds_enter_after_work_and_an_old_echo,
         real_pty_gemini_limit_withholds_enter_when_the_refusal_id_changes,
+        real_pty_gemini_limit_stops_on_a_new_claude_refusal_before_the_original_echo,
+        real_pty_gemini_limit_stops_on_a_new_refusal_without_a_model_label_before_the_original_echo,
         real_pty_gemini_limit_withholds_enter_after_an_approval_screen,
         real_pty_gemini_limit_permits_an_identical_refusal_redraw,
         real_pty_gemini_limit_rechecks_both_windows_after_catalog_lookup,

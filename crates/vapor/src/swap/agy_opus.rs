@@ -178,20 +178,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let Ok(usage) = self.agy_balance(&pty.account) else {
             return Ok(Outcome::Recheck);
         };
-        let model = usage.and_then(|usage| {
-            antigravity::opus_for_gemini_limit(
-                &client.program,
-                &client.cwd,
-                client.home.as_deref(),
-                &usage,
-                now_secs(),
-            )
-        });
+        let allowance = usage
+            .as_ref()
+            .and_then(|u| antigravity::OpusAllowance::read(u, now_secs()));
+        let model = allowance
+            .as_ref()
+            .and_then(|a| a.advertised_model(&client.program, &client.cwd, client.home.as_deref()));
         let eligible = |model: &str, p: &LivePty| {
             self.agy_balance(&p.account).map(|reading| {
-                reading.is_some_and(|usage| {
-                    antigravity::opus_still_available(model, &usage, now_secs())
-                })
+                reading
+                    .as_ref()
+                    .and_then(|u| antigravity::OpusAllowance::read(u, now_secs()))
+                    .is_some_and(|a| a.includes(model))
             })
         };
         let model = match model {
@@ -202,15 +200,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             },
             None => None,
         };
-        // Account and model lookups can take time. Do not act on the old
-        // decision, even a decision to rotate, after the source has changed.
+        // A catalog lookup can take seconds. Recheck the same conversation
+        // even if the command returned no Opus model. With no allowance we
+        // never ran the command. Leave writer verification to the ordinary
+        // handoff so a transient child exit cannot cancel it mid-decision.
         if !pty.drain_before_key(host, self.config.answer_status_query)?
             || !current(pty)
             || self.approval_control.current() != policy
             || vapor_vt::antigravity_gemini_editor(&pty.screen).as_deref() != Some(id)
             || vapor_vt::antigravity_limit_id(&pty.screen).as_deref() != Some(id)
             || !pty.output_current()
-            || !refusal.unchanged()
+            || (allowance.is_some() && !refusal.unchanged())
         {
             return Ok(Outcome::Recheck);
         }

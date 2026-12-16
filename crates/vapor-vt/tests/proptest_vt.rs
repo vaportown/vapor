@@ -144,9 +144,7 @@ proptest! {
         prop_assert_eq!(vapor_vt::antigravity_gemini_editor(&screen).is_some(), !other);
         let original = "11111111-2222-4333-8444-555555555555-1234";
         prop_assert!(!vapor_vt::antigravity_retry_interrupted(&screen, original));
-        if !other {
-            prop_assert!(vapor_vt::antigravity_retry_interrupted(&screen, "different"));
-        }
+        prop_assert!(vapor_vt::antigravity_retry_interrupted(&screen, "different"));
         feed_in_chunks(&mut screen, vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL.as_bytes(), &chunks);
         prop_assert!(vapor_vt::antigravity_retry_interrupted(&screen, original));
     }

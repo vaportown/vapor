@@ -524,8 +524,8 @@
   "rotation.opus": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Antigravity CLI 1.5.32 listed Gemini and Claude with GPT under separate usage groups, both windows, and a Claude Opus release in agy models. The CLI reference documents a one-turn /model override. In the 0.7.44 source, the three opus.rs tests and nineteen Gemini-limit PTY trials passed, including a 54-column prompt, a full window, only Sonnet listed, another refusal, changed input, a restored draft, disabled continuation, a harness or balance change during lookup or after paste, and intervening work or a different notice in a coalesced redraw.",
-    "fingerprint": "d74ef77a0a5654a855adb9e72f523346d4efa49b9426c0d6fc86eb4da2cde329"
+    "evidence": "Antigravity CLI 1.5.32 listed Gemini and Claude with GPT under separate usage groups, both windows, and a Claude Opus release in agy models. The CLI reference documents a one-turn /model override. In the 0.7.44 source, the three opus.rs tests and twenty-one Gemini-limit PTY trials passed, including a 54-column prompt, a full window, only Sonnet listed, another refusal, changed input, a restored draft, disabled continuation, a harness or balance change during lookup or after paste, and intervening work or a different notice in a coalesced redraw. With no room for Opus, 36 of 36 independent terminal runs handed off without a model lookup.",
+    "fingerprint": "10c1ae55d27d0185f83220dfb7555872bb06838a58b7633dde284636e347a862"
   },
   "rotation.order": {
     "assessment": "supported",
@@ -548,8 +548,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On eafc0dfd plus the 0.7.44 changes, classify.rs and antigravity_screen.rs require the full notice, reset time, and error ID above a blank editor. The byte split properties, interrupted log tests, and PTY tests for the 54-column refusal, draft, and new input passed. A log record alone cannot start a switch. All four Kani checks passed with the retry interruption detector.",
-    "fingerprint": "803fb8ea6f39b28f1cd7ef99c15851d4f6c57a7f67eecec81bdf2ce9dec17867"
+    "evidence": "On eafc0dfd plus the 0.7.44 changes, classify.rs and antigravity_screen.rs require the full notice, reset time, and error ID above a blank editor. The byte split properties, interrupted log tests, and PTY tests for the 54-column refusal, draft, and new input passed. A log record alone cannot start a switch. A new notice above either a draft or blank prompt cancels the retry even when the footer changes or disappears. All four Kani checks passed.",
+    "fingerprint": "d431117a03ea981f05f363e56771529419732785b0d875b49c62764478aa52f1"
   },
   "routing.threshold": {
     "assessment": "supported",

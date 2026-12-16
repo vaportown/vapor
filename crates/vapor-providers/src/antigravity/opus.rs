@@ -70,34 +70,35 @@ fn select(group: &QuotaGroup, catalog: &str) -> Option<String> {
         .map(|(_, id)| id)
 }
 
-/// Recheck one catalog entry against the latest usage without running the CLI again.
-pub fn opus_still_available(model: &str, usage: &UsageSnapshot, now: u64) -> bool {
-    available_group(usage, now)
-        .and_then(|group| opus_rank(group, model))
-        .is_some()
-}
+/// A current reading with room in both of Antigravity's Claude windows.
+/// Without this reading the caller can go straight to the ordinary handoff.
+pub struct OpusAllowance<'a>(&'a QuotaGroup);
 
-/// Pick from the active client's catalog without changing its preferred model.
-// spec[impl session.rotation.at-limit]
-pub fn opus_for_gemini_limit(
-    program: &str,
-    cwd: &str,
-    home: Option<&str>,
-    usage: &UsageSnapshot,
-    now: u64,
-) -> Option<String> {
-    let group = available_group(usage, now)?;
-    let mut command = Command::new(program);
-    command
-        .current_dir(cwd)
-        .arg("models")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .env("AGY_CLI_HIDE_ACCOUNT_INFO", "true");
-    if let Some(home) = home {
-        command.env("HOME", home);
+impl<'a> OpusAllowance<'a> {
+    pub fn read(usage: &'a UsageSnapshot, now: u64) -> Option<Self> {
+        available_group(usage, now).map(Self)
     }
-    let catalog = capture(&mut command, None, Instant::now() + Duration::from_secs(2)).ok()?;
-    select(group, &catalog)
+
+    /// Recheck a catalog entry without launching the CLI again.
+    pub fn includes(&self, model: &str) -> bool {
+        opus_rank(self.0, model).is_some()
+    }
+
+    /// Pick from the active client's catalog without changing its preferred model.
+    // spec[impl session.rotation.at-limit]
+    pub fn advertised_model(&self, program: &str, cwd: &str, home: Option<&str>) -> Option<String> {
+        let mut command = Command::new(program);
+        command
+            .current_dir(cwd)
+            .arg("models")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("AGY_CLI_HIDE_ACCOUNT_INFO", "true");
+        if let Some(home) = home {
+            command.env("HOME", home);
+        }
+        let catalog = capture(&mut command, None, Instant::now() + Duration::from_secs(2)).ok()?;
+        select(self.0, &catalog)
+    }
 }
 
 #[cfg(test)]
@@ -119,7 +120,9 @@ mod tests {
     fn opus_requires_a_current_independent_balance_in_both_windows() {
         let mut reading = usage();
         assert_eq!(reading.weekly.as_ref().unwrap().used, BasisPoints::FULL);
-        assert!(available_group(&reading, 1200).is_some());
+        let allowance = OpusAllowance::read(&reading, 1200).unwrap();
+        assert!(allowance.includes("claude-opus-5-5-high"));
+        assert!(!allowance.includes("claude-sonnet-5-5-high"));
         assert!(available_group(&reading, 1199).is_none());
         assert!(available_group(&reading, 2101).is_none());
         for weekly in [true, false] {
@@ -131,7 +134,7 @@ mod tests {
                 &mut group.five_hour
             };
             w.as_mut().unwrap().used = BasisPoints::FULL;
-            assert!(available_group(&copy, 1200).is_none());
+            assert!(OpusAllowance::read(&copy, 1200).is_none());
         }
         let third = reading.groups.iter_mut().find(|g| g.name == "3p").unwrap();
         third.weekly.as_mut().unwrap().resets_at_secs = Some(1200);
