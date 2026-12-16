@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(test)]
 use vapor_proto::SyncPushRequest;
 use vapor_store::VaporStore;
-use vapor_store::replication::exchange as cycle;
+use vapor_store::replication::exchange_reviewed as cycle;
 #[cfg(test)]
 use vapord::DaemonState;
 #[cfg(test)]
@@ -170,6 +170,34 @@ impl vapor_store::replication::ReplicaTransport for Transport {
     }
 }
 
+// A previously returned device ID is only a consistency check. Bind the
+// freshly authenticated destination before touching any outbound data.
+async fn verified_device(
+    client: &Transport,
+    db: &VaporStore,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let raw = client
+        .call(
+            "GET",
+            "/api/device/current",
+            Bytes::new(),
+            "application/json",
+        )
+        .await?;
+    let identity: Identity = serde_json::from_slice(&raw).map_err(|_| "invalid relay identity")?;
+    let valid =
+        |id: &str| !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control);
+    if !valid(&identity.user.id)
+        || !valid(&identity.device.id)
+        || expected.is_some_and(|id| id != identity.device.id)
+    {
+        return Err("Check the linked device and sync account.".into());
+    }
+    db.bind_sync_account(&client.uri.to_string(), &identity.user.id)?;
+    Ok(identity.device.id)
+}
+
 pub fn execute(input: &[u8]) -> Result<(), String> {
     let job: Job = serde_json::from_slice(input).map_err(|_| "invalid sync job")?;
     let io = tokio::runtime::Builder::new_current_thread()
@@ -179,25 +207,7 @@ pub fn execute(input: &[u8]) -> Result<(), String> {
     let result = io.block_on(async {
         let client = Transport::new(&job.origin, &job.token)?;
         let db = VaporStore::open(&job.path, &job.host)?;
-        let device = match job.device {
-            Some(id) => id,
-            None => {
-                let raw = client
-                    .call(
-                        "GET",
-                        "/api/device/current",
-                        Bytes::new(),
-                        "application/json",
-                    )
-                    .await?;
-                let identity: Identity = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-                if identity.user.id.is_empty() || identity.device.id.is_empty() {
-                    return Err("missing relay identity".into());
-                }
-                db.bind_sync_account(&client.uri.to_string(), &identity.user.id)?;
-                identity.device.id
-            }
-        };
+        let device = verified_device(&client, &db, job.device.as_deref()).await?;
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("VAPOR_LOCAL_PLUGIN_DIR") {
             // Invalid drafts remain editable. A source error must not block unrelated sync.
@@ -225,6 +235,42 @@ mod tests {
             host_id: "fixture".into(),
             host_name: "fixture".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn cached_device_cannot_redirect_a_reviewed_upload() {
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        let change = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let version = change.clone();
+        let routes = Router::new().route(
+            "/api/device/current",
+            get(move || {
+                let v = version.load(Ordering::SeqCst);
+                async move {
+                    let (user, device) = match v {
+                        0 => ("owner", "one"),
+                        1 => ("other", "one"),
+                        2 => ("owner", "two"),
+                        3 => ("owner", ""),
+                        _ => ("owner\n", "one"),
+                    };
+                    Json(json!({"device":{"id": device},"user":{"id":user}}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = Transport::new(&origin, "synthetic").unwrap();
+        let id = verified_device(&client, &db, None).await.unwrap();
+        let reviewed = db.sync_upload_preview().unwrap();
+        assert_eq!(reviewed.account.as_deref(), Some("owner"));
+        for v in 1..=4 {
+            change.store(v, Ordering::SeqCst);
+            assert!(verified_device(&client, &db, Some(&id)).await.is_err());
+            assert_eq!(reviewed, db.sync_upload_preview().unwrap());
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -262,6 +308,19 @@ mod tests {
             "test",
             "synthetic fixture",
             1,
+        )
+        .unwrap();
+        // Pulls may proceed while the person is reviewing the queue.
+        // Neither a previous account pin nor --sync grants an upload.
+        let initial = cycle(&client, &db, "device-1", true, true).await.unwrap();
+        assert!(!initial.changes.is_empty());
+        assert!(quota.load(Ordering::SeqCst));
+        assert_eq!(db.outbox_len().unwrap(), 2);
+        let view = db.sync_upload_preview().unwrap();
+        db.set_sync_uploads(
+            &view.revision,
+            &[vapor_store::replication::UploadKind::Forum],
+            &[],
         )
         .unwrap();
         let page = cycle(&client, &db, "device-1", true, true).await.unwrap();

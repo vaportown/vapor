@@ -49,6 +49,7 @@ fn problem(error: &str) -> &'static str {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
     pub origin: String,
     pub token: String,
@@ -56,6 +57,9 @@ pub struct Job {
     pub path: std::path::PathBuf,
     pub device: Option<String>,
     pub pull: bool,
+    // Both the daemon and helper must understand reviewed uploads. An
+    // older helper requires "push" and must refuse this job before network I/O.
+    #[serde(rename = "reviewed_push")]
     pub push: bool,
 }
 pub async fn run(
@@ -91,7 +95,7 @@ pub async fn run(
         job.pull = tokio::time::Instant::now() >= next_pull;
         job.push = tokio::time::Instant::now() >= next_push;
         let cycle = async {
-            if !job.pull && (!job.push || !db.has_sendable_ops()?) {
+            if !job.pull && (!job.push || !db.has_approved_ops()?) {
                 return Ok(());
             }
             let input = serde_json::to_string(&job).map_err(|e| e.to_string())?;
@@ -160,6 +164,27 @@ pub async fn run(
             _ = tokio::time::sleep(backoff) => {}
         }
     }
+}
+
+#[test]
+fn a_mismatched_helper_cannot_resume_plaintext_desktop_uploads() {
+    let legacy = serde_json::json!({
+        "origin":"https://relay.invalid","token":"synthetic","host":"fixture",
+        "path":"vapor.db", "device":"cached", "pull":false,"push":true
+    });
+    assert!(serde_json::from_value::<Job>(legacy).is_err());
+    let new_job = Job {
+        origin: "https://relay.invalid".into(),
+        token: "synthetic".into(),
+        host: "fixture".into(),
+        path: "vapor.db".into(),
+        device: None,
+        pull: false,
+        push: true,
+    };
+    let wire = serde_json::to_value(&new_job).unwrap();
+    assert!(wire.get("push").is_none());
+    assert!(serde_json::from_value::<Job>(wire).unwrap().push);
 }
 
 #[test]

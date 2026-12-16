@@ -441,6 +441,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_survives_reopen_without_retrying_private_mobile_edits() {
+        use vapor_store::replication::ReplicaTransport;
+        struct ReadOnly;
+        impl ReplicaTransport for ReadOnly {
+            async fn call(
+                &self,
+                method: &str,
+                path: &str,
+                body: Vec<u8>,
+                _: &str,
+            ) -> Result<Vec<u8>, String> {
+                assert_eq!(method, "GET");
+                assert!(body.is_empty());
+                match path {
+                    "/api/device/current" => {
+                        Ok(br#"{"user":{"id":"owner"},"device":{"id":"phone"}}"#.to_vec())
+                    }
+                    "/api/relay/v1/sync/pull?sinceSeq=0&limit=40" => {
+                        Ok(br#"{"headSeq":0,"watermarkSeq":0,"changes":[]}"#.to_vec())
+                    }
+                    _ => panic!("unexpected route"),
+                }
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("paired.db").to_str().unwrap().to_owned();
+        let origin = "https://relay.invalid";
+        let replica = SurfaceReplica::open("phone".into(), path.clone()).unwrap();
+        replica.sync_with(origin, &ReadOnly).await.unwrap();
+        replica
+            .post("p".into(), None, "Discussion".into(), "offline".into())
+            .unwrap();
+        let queued = replica.db.pending_outbox_ops(40).unwrap();
+        assert_eq!(queued.len(), 2);
+        replica.db.pause_sync_uploads().unwrap();
+        drop(replica);
+        let phone = SurfaceReplica::open("phone".into(), path).unwrap();
+        let page = phone.sync_with(origin, &ReadOnly).await.unwrap();
+        assert_eq!(page.status, 200);
+        assert!(page.write_error.is_none());
+        assert!(!page.more);
+        assert_eq!(phone.status().unwrap().pending, 2);
+        assert_eq!(phone.db.pending_outbox_ops(40).unwrap(), queued);
+    }
+
+    #[tokio::test]
     async fn lost_commit_ack_retries_the_same_sqlite_mutations_and_keeps_other_accounts_out() {
         use std::sync::{
             Mutex,

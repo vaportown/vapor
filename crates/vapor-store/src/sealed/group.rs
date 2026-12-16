@@ -39,6 +39,32 @@ pub(super) fn replica(member: &Member) -> bool {
     member.caps.contains(&Cap::FullReplica) || member.caps.contains(&Cap::PartialReplica)
 }
 
+pub(super) fn freezes(chain: &Chain) -> BTreeMap<String, (u64, String)> {
+    let mut freezes = BTreeMap::new();
+    for verified in chain.versions() {
+        let version = verified.version();
+        if let Change::Remove { freeze, .. }
+        | Change::Replace { freeze, .. }
+        | Change::Refound { freeze, .. } = &version.change
+        {
+            for f in freeze {
+                freezes.insert(f.device.as_str().into(), (f.ictr, hex(f.ihash)));
+            }
+        }
+        for device in verified.frozen_at_zero() {
+            freezes.insert(device.as_str().into(), (0, hex(Hash::EMPTY)));
+        }
+    }
+    freezes
+}
+
+pub(super) fn legacy_ended(chain: &Chain) -> bool {
+    chain
+        .versions()
+        .iter()
+        .any(|v| matches!(v.version().change, Change::LegacyOff))
+}
+
 impl<'a> Reader<'a> {
     pub fn new(chain: &'a Chain, device: &'a DeviceKeys) -> Result<Self, String> {
         let id = device.device();
@@ -49,22 +75,11 @@ impl<'a> Reader<'a> {
         {
             return Err(INVALID.into());
         }
-        let mut freezes = BTreeMap::new();
+        let freezes = freezes(chain);
         let mut secrets = BTreeMap::new();
         for verified in chain.versions() {
             let version = verified.version();
             let epoch = &version.epoch;
-            if let Change::Remove { freeze, .. }
-            | Change::Replace { freeze, .. }
-            | Change::Refound { freeze, .. } = &version.change
-            {
-                for f in freeze {
-                    freezes.insert(f.device.as_str().into(), (f.ictr, hex(f.ihash)));
-                }
-            }
-            for device in verified.frozen_at_zero() {
-                freezes.insert(device.as_str().into(), (0, hex(Hash::EMPTY)));
-            }
             for (name, sealed) in &epoch.boxes {
                 if matches!(name, BoxName::Device(recipient) if *recipient == id) {
                     let group = if version.parent.is_none() {
@@ -122,10 +137,7 @@ impl<'a> Reader<'a> {
 
     // spec[impl sync.sealed.companion-cutover]
     pub fn legacy_ended(&self) -> bool {
-        self.chain
-            .versions()
-            .iter()
-            .any(|v| matches!(v.version().change, Change::LegacyOff))
+        legacy_ended(self.chain)
     }
 
     pub fn freeze(&self, author: &str) -> Option<(u64, String)> {

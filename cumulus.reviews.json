@@ -451,9 +451,9 @@
   },
   "recovery.queue": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Compared the guide with the built sync help. The CLI parser and private export tests passed, including an occupied file. Both vapord management tests rejected scoped access and a stale answer choice. The queue test showed a scrubbed export, a retry, and disabled sync. Status omits answer text. The status test for malformed edits and packages held for review showed manual review without an export action. Two devices choosing the same answer unblocked one Mission after receipt and pull in either order. A second choice could not replace the pending base.",
-    "fingerprint": "8264460f7e7157a0abab241ecf904b4e92b25a6a54527f3ff4f26d87c5553646"
+    "date": "2026-12-16",
+    "evidence": "Worktree of feat/personal-sync-privacy on c6317f50, 2026-12-15. 'vapor sync --help' lists the flags the guide names for status, export, retry, answers, and select-answer. cargo test -p vapord --lib sync::management passed 3 of 3: queue_is_local_private_and_disabled_by_default (scoped caller refused, occupied export destination, retry, status without answer text, sync off), a_private_answer_choice_requires_a_current_version_and_local_authority (stale choice), and upload_review_is_private_and_rejects_a_changed_queue. cargo test -p vapor unavailable_exports passed with the added 'invalid queued key' reason.",
+    "fingerprint": "1266dd7f820f009adfdbdcb941079c8fe0fecc7a0fc373a3b7087270349f56d4"
   },
   "release.archive": {
     "assessment": "supported",

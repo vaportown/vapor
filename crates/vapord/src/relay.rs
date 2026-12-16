@@ -9,6 +9,7 @@
 //! directly against `vapord`'s in-process Axum `Router`.
 
 pub(crate) mod paired;
+mod privacy;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, Method, Request, header};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +33,7 @@ use vapor_proto::{AccountRecord, Lease, PoolEvent, ProjectInfo, TaskRecord};
 
 use crate::http::relay_router;
 use crate::state::DaemonState;
+use privacy::Access;
 
 /// Default Cloud Relay base URL when `--relay` is enabled without `--relay-url`.
 pub const DEFAULT_RELAY_URL: &str = "https://vapor.town";
@@ -94,11 +96,18 @@ impl std::fmt::Debug for RelayConfig {
 impl RelayConfig {
     /// Advertise that this host can refresh its projection when the relay wakes.
     pub fn agent_ws_url(&self) -> Result<String, String> {
+        self.agent_ws_url_for(Access {
+            host: &self.host_id,
+            content: false,
+        })
+    }
+
+    fn agent_ws_url_for(&self, access: Access<'_>) -> Result<String, String> {
         let ws_origin = http_to_ws_origin(&self.relay_url)?;
         Ok(format!(
             "{ws_origin}/api/relay/agent/ws?hostId={}&hostName={}&snapshotRefresh=1",
             percent_encode_query(&self.host_id),
-            percent_encode_query(&self.host_name),
+            percent_encode_query(&access.host_name(self)),
         ))
     }
 }
@@ -286,6 +295,9 @@ async fn run_relay_agent_with(
                 // rather than retry the one vapor.town just refused.
                 if let Some(token) = cloud_json.as_deref().and_then(|p| reloaded_token(&cfg, p)) {
                     eprintln!("vapord relay: using the device token from a newer sign-in");
+                    // A different sign-in can belong to a different person.
+                    // Only an explicit new launch can enable content again.
+                    state.sync_activity().relay_content = false;
                     cfg.token = token;
                     backoff_secs = INITIAL_BACKOFF_SECS;
                     continue;
@@ -370,7 +382,14 @@ pub async fn run_relay_session(
     state: &DaemonState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> RelaySessionOutcome {
-    let ws_url = match cfg.agent_ws_url() {
+    let mut access = Access {
+        host: &cfg.host_id,
+        content: state.sync_activity().relay_content,
+    };
+    if access.check(state).await.is_err() {
+        access.content = false;
+    }
+    let ws_url = match cfg.agent_ws_url_for(access) {
         Ok(u) => u,
         Err(err) => return RelaySessionOutcome::Disconnected(err),
     };
@@ -394,6 +413,10 @@ pub async fn run_relay_session(
 
     let connect = async {
         let (io, worker) = relay_transport(&cfg.relay_url)
+            .await
+            .map_err(|s| WsError::Io(std::io::Error::other(s)))?;
+        access
+            .check(state)
             .await
             .map_err(|s| WsError::Io(std::io::Error::other(s)))?;
         let (ws, _) = client_async(request, io).await?;
@@ -426,7 +449,8 @@ pub async fn run_relay_session(
 
     // Subscribe before taking the initial snapshot so no live PoolEvent is dropped.
     let mut event_rx = state.subscribe();
-    let hello_json = match encode_host_hello(cfg, state).await {
+    let mut projection = HostRefresh::default();
+    let hello_json = match encode_host_hello(cfg, state, access, &mut projection).await {
         Ok(s) => s,
         Err(err) => {
             return RelaySessionOutcome::Disconnected(format!(
@@ -435,7 +459,7 @@ pub async fn run_relay_session(
         }
     };
 
-    if let Err(err) = ws_tx.send(Message::Text(hello_json.into())).await {
+    if let Err(err) = send_live(&mut ws_tx, state, access, hello_json).await {
         return RelaySessionOutcome::Disconnected(format!("failed to send host_hello: {err}"));
     }
 
@@ -462,8 +486,8 @@ pub async fn run_relay_session(
             }
             _ = refresh.tick() => {
                 // Refresh discovery and keep the outbound connection alive while idle.
-                if let Ok(payload) = encode_host_hello(cfg, state).await
-                    && let Err(err) = ws_tx.send(Message::Text(payload.into())).await
+                if let Ok(payload) = encode_host_hello(cfg, state, access, &mut projection).await
+                    && let Err(err) = send_live(&mut ws_tx, state, access, payload).await
                 {
                     return RelaySessionOutcome::Disconnected(format!("send refreshed host state failed: {err}"));
                 }
@@ -477,10 +501,15 @@ pub async fn run_relay_session(
             ev = event_rx.recv() => {
                 match ev {
                     Ok(event) => {
-                        let Some(mut event) = relayed(event) else {
+                        let Some(mut event) = access.event(event) else {
                             continue;
                         };
-                        state.populate_event_facets(&mut event).await;
+                        // A relayed event can change the remote view even if
+                        // local state returns to the previous snapshot.
+                        projection.invalidate();
+                        if access.content {
+                            state.populate_event_facets(&mut event).await;
+                        }
                         let msg = PoolEventMessage {
                             kind: "pool_event",
                             host_id: &cfg.host_id,
@@ -488,7 +517,7 @@ pub async fn run_relay_session(
                         };
                         match serialize_remote_message(&msg) {
                             Ok(payload) => {
-                                if let Err(err) = ws_tx.send(Message::Text(payload.into())).await {
+                                if let Err(err) = send_live(&mut ws_tx, state, access, payload).await {
                                     return RelaySessionOutcome::Disconnected(format!("send pool_event failed: {err}"));
                                 }
                             }
@@ -498,8 +527,9 @@ pub async fn run_relay_session(
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        if let Ok(payload) = encode_host_hello(cfg, state).await
-                            && let Err(err) = ws_tx.send(Message::Text(payload.into())).await
+                        projection.invalidate();
+                        if let Ok(payload) = encode_host_hello(cfg, state, access, &mut projection).await
+                            && let Err(err) = send_live(&mut ws_tx, state, access, payload).await
                         {
                             return RelaySessionOutcome::Disconnected(format!("send resync snapshot failed: {err}"));
                         }
@@ -518,10 +548,11 @@ pub async fn run_relay_session(
                         if kind.as_deref() == Some("request_host_hello") {
                             // Rebuild from the same redacted source as initial
                             // discovery. The relay never supplies a target or filter.
-                            let Ok(hello) = encode_host_hello(cfg, state).await else {
+                            projection.invalidate();
+                            let Ok(hello) = encode_host_hello(cfg, state, access, &mut projection).await else {
                                 return RelaySessionOutcome::Disconnected("failed to refresh the host snapshot".into());
                             };
-                            if let Err(err) = ws_tx.send(Message::Text(hello.into())).await {
+                            if let Err(err) = send_live(&mut ws_tx, state, access, hello).await {
                                 return RelaySessionOutcome::Disconnected(format!("host refresh failed: {err}"));
                             }
                             refresh.reset();
@@ -541,7 +572,6 @@ pub async fn run_relay_session(
                         }
                         // Wait for the socket before reading an authorized page for delivery.
                         if let Some(request) = paired::Request::decode(kind.as_deref(), &text) {
-                            use futures_util::Sink;
                             let deadline = Duration::from_secs(2);
                             let ready = std::future::poll_fn(|cx| {
                                 std::pin::Pin::new(&mut ws_tx).poll_ready(cx)
@@ -558,8 +588,7 @@ pub async fn run_relay_session(
                             continue;
                         }
                         if kind.as_deref() == Some("rpc_request")
-                            && let Some(reply) = handle_incoming_text(&rpc_router, &text).await
-                            && let Err(err) = ws_tx.send(Message::Text(reply.into())).await
+                            && let Err(err) = live_rpc(&mut ws_tx, state, access, &rpc_router, &text).await
                         {
                             return RelaySessionOutcome::Disconnected(format!("send rpc_response failed: {err}"));
                         }
@@ -585,26 +614,130 @@ pub async fn run_relay_session(
     }
 }
 
+/// Every v1 frame uses the connection's current authority, including repairs
+/// and RPC results. A paired read has its own grant and delivery checks.
+async fn send_live<S>(
+    socket: &mut S,
+    state: &DaemonState,
+    access: Access<'_>,
+    text: String,
+) -> Result<(), String>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    use std::pin::Pin;
+    let send = async {
+        std::future::poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx))
+            .await
+            .map_err(|err| err.to_string())?;
+        // No socket wait between the final access check and queue admission.
+        access.check(state).await?;
+        Pin::new(&mut *socket)
+            .start_send(Message::Text(text.into()))
+            .map_err(|err| err.to_string())?;
+        socket.flush().await.map_err(|err| err.to_string())
+    };
+    tokio::time::timeout(Duration::from_secs(30), send)
+        .await
+        .map_err(|_| "Live relay reader stalled")?
+}
+
+async fn live_rpc<S>(
+    socket: &mut S,
+    state: &DaemonState,
+    access: Access<'_>,
+    router: &Router,
+    text: &str,
+) -> Result<(), String>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    access.check(state).await?;
+    if let Some(reply) = handle_incoming_text(router, text, access).await {
+        send_live(socket, state, access, reply).await?;
+    }
+    Ok(())
+}
+
+/// Per connection. Keep only a digest of the already redacted wire image.
+#[derive(Default)]
+struct HostRefresh {
+    last: Option<([u8; 32], tokio::time::Instant)>,
+    skipped: u8,
+}
+
+impl HostRefresh {
+    fn invalidate(&mut self) {
+        self.last = None;
+    }
+
+    fn frame(
+        &mut self,
+        payload: String,
+        accounts: &[AccountRecord],
+        now: tokio::time::Instant,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        // The Mac falls back to snapshot time when no account in a host
+        // has a positive usage timestamp. Keep its original cadence then.
+        if !accounts.is_empty()
+            && !accounts
+                .iter()
+                .any(|a| a.usage.as_ref().is_some_and(|u| u.observed_at_secs > 0))
+        {
+            self.invalidate();
+            return payload;
+        }
+        let hash: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
+        // Count normal ticks and cover one delayed past the repair window.
+        if self.skipped < 9
+            && let Some((previous, sent)) = self.last
+            && previous == hash
+            && now.duration_since(sent) < Duration::from_secs(300)
+        {
+            self.skipped += 1;
+            return r#"{"type":"ping"}"#.to_owned();
+        }
+        self.last = Some((hash, now));
+        self.skipped = 0;
+        payload
+    }
+}
+
 async fn encode_host_hello(
     cfg: &RelayConfig,
     state: &DaemonState,
+    access: Access<'_>,
+    projection: &mut HostRefresh,
 ) -> Result<String, serde_json::Error> {
-    let snapshot = state.snapshot().await;
+    let snapshot = access.pool(state.snapshot().await);
+    let host_name = access.host_name(cfg);
     let hello = HostHelloMessage {
         session_view_features: paired::features(state, cfg).await,
         kind: "host_hello",
         host_id: &cfg.host_id,
-        host_name: &cfg.host_name,
+        host_name: &host_name,
         accounts: snapshot.accounts,
         leases: snapshot.leases,
-        tasks: state.list_tasks(),
-        projects: state.list_projects().await,
+        tasks: access.tasks(state.list_tasks()),
+        projects: if access.content {
+            state.list_projects().await
+        } else {
+            Vec::new()
+        },
         version: VERSION,
     };
-    serialize_remote_message(&hello)
+    let payload = serialize_remote_message(&hello)?;
+    Ok(projection.frame(payload, &hello.accounts, tokio::time::Instant::now()))
 }
 
-async fn handle_incoming_text(rpc_router: &Router, text: &str) -> Option<String> {
+async fn handle_incoming_text(
+    rpc_router: &Router,
+    text: &str,
+    access: Access<'_>,
+) -> Option<String> {
     let msg: IncomingRelayMessage = match serde_json::from_str(text) {
         Ok(m) => m,
         Err(_) => return None,
@@ -620,7 +753,7 @@ async fn handle_incoming_text(rpc_router: &Router, text: &str) -> Option<String>
     let method = msg.method.as_deref().unwrap_or("GET");
     let path = msg.path.as_deref().unwrap_or("/");
 
-    let (status, body) = execute_rpc(rpc_router, method, path, msg.body).await;
+    let (status, body) = access.rpc(rpc_router, method, path, msg.body).await;
     let mut resp = RpcResponseMessage {
         kind: "rpc_response",
         request_id,
@@ -692,7 +825,9 @@ fn relayed(event: PoolEvent) -> Option<PoolEvent> {
     })
 }
 
-/// Executes a single RPC request directly against `vapord`'s Axum `Router` using `oneshot`.
+/// Execute one supported request against a host router. This returns the
+/// host's result. The live connection must use `Access::rpc` to authorize
+/// the request and project its response before sending any bytes.
 pub async fn execute_rpc(
     rpc_router: &Router,
     method: &str,
@@ -889,6 +1024,50 @@ mod tests {
     use vapor_core::RoutingPolicy;
     use vapor_proto::{AccountId, AccountReadiness, HostId, ProviderKind};
 
+    const STATUS_ONLY: Access<'_> = Access {
+        host: "studio",
+        content: false,
+    };
+
+    #[tokio::test]
+    async fn content_requires_opt_in_before_rpc_execution_and_errors_stay_local() {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = called.clone();
+        let router = Router::new()
+            .route(
+                "/v1/dispatch",
+                axum::routing::post(move || async move {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    (StatusCode::OK, "private reply")
+                }),
+            )
+            .route(
+                "/v1/tasks",
+                get(|| async { (StatusCode::CONFLICT, "private error") }),
+            )
+            .route(
+                "/v1/snapshot",
+                get(|| async { "private malformed payload" }),
+            );
+        for (method, path, expected) in [
+            ("POST", "/v1/dispatch", 403),
+            ("GET", "/v1/tasks?host_id=studio", 409),
+            ("GET", "/v1/snapshot", 502),
+        ] {
+            let request = serde_json::json!({"type":"rpc_request","request_id":"wire",
+                "method":method,"path":path,"body":null});
+            let wire = handle_incoming_text(&router, &request.to_string(), STATUS_ONLY)
+                .await
+                .unwrap();
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(!wire.contains("private"));
+            assert_eq!(
+                serde_json::from_str::<Value>(&wire).unwrap()["status"],
+                expected
+            );
+        }
+    }
+
     #[tokio::test]
     async fn relay_reads_back_every_mission_share_from_the_host() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None)
@@ -915,7 +1094,7 @@ mod tests {
         ] {
             let request = serde_json::json!({"type":"rpc_request","request_id":"wire",
                 "method":method,"path":path,"body":body});
-            let wire = handle_incoming_text(&router, &request.to_string())
+            let wire = handle_incoming_text(&router, &request.to_string(), STATUS_ONLY)
                 .await
                 .unwrap();
             let response: Value = serde_json::from_str(&wire).unwrap();
@@ -936,7 +1115,9 @@ mod tests {
             }),
         );
         let request = r#"{"type":"rpc_request","request_id":"read","method":"GET","path":"/v1/fuel-pools/guides"}"#;
-        let wire = handle_incoming_text(&router, request).await.unwrap();
+        let wire = handle_incoming_text(&router, request, STATUS_ONLY)
+            .await
+            .unwrap();
         let response: Value = serde_json::from_str(&wire).unwrap();
         assert_eq!(response["status"], 502);
         assert!(!wire.contains("/private/provider"));
@@ -1009,8 +1190,13 @@ mod tests {
             host_id: "mac book".to_string(),
             host_name: "MacBook Pro".to_string(),
         };
+        assert!(!cfg.agent_ws_url().unwrap().contains("MacBook"));
         assert_eq!(
-            cfg.agent_ws_url().unwrap(),
+            cfg.agent_ws_url_for(Access {
+                host: &cfg.host_id,
+                content: true
+            })
+            .unwrap(),
             "wss://vapor.town/api/relay/agent/ws?hostId=mac%20book&hostName=MacBook%20Pro&snapshotRefresh=1"
         );
 
@@ -1021,7 +1207,12 @@ mod tests {
             host_name: "dev".to_string(),
         };
         assert_eq!(
-            local_cfg.agent_ws_url().unwrap(),
+            local_cfg
+                .agent_ws_url_for(Access {
+                    host: &local_cfg.host_id,
+                    content: true
+                })
+                .unwrap(),
             "ws://127.0.0.1:8787/api/relay/agent/ws?hostId=dev&hostName=dev&snapshotRefresh=1"
         );
     }
@@ -1112,15 +1303,108 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_identical_hello_can_wait_for_repair_only_within_the_refresh_window() {
+        let mut refresh = HostRefresh::default();
+        let now = tokio::time::Instant::now();
+        let hello = r#"{"type":"host_hello"}"#;
+        let ping = r#"{"type":"ping"}"#;
+        let at = |s| now + Duration::from_secs(s);
+        assert_eq!(refresh.frame(hello.into(), &[], now), hello);
+        for i in 1..10 {
+            assert_eq!(refresh.frame(hello.into(), &[], at(i * 30)), ping);
+        }
+        assert_eq!(refresh.frame(hello.into(), &[], at(300)), hello);
+        // A delayed tick can span a full window without nine callbacks.
+        assert_eq!(refresh.frame(hello.into(), &[], at(601)), hello);
+        assert_eq!(refresh.frame(hello.into(), &[], at(631)), ping);
+        assert_eq!(refresh.frame("changed".into(), &[], at(661)), "changed");
+        refresh.invalidate();
+        assert_eq!(refresh.frame("changed".into(), &[], at(691)), "changed");
+    }
+
+    #[test]
+    fn preserve_the_snapshot_clock_for_hosts_without_usage_observations() {
+        let mut refresh = HostRefresh::default();
+        let v1: Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
+        let mut pool: vapor_proto::PoolSnapshot =
+            serde_json::from_value(v1["pool_snapshot"].clone()).unwrap();
+        let now = tokio::time::Instant::now();
+        let hello = "payload";
+        assert_eq!(refresh.frame(hello.into(), &pool.accounts, now), hello);
+        assert_eq!(
+            refresh.frame(hello.into(), &pool.accounts, now),
+            r#"{"type":"ping"}"#
+        );
+        for account in &mut pool.accounts {
+            if let Some(usage) = &mut account.usage {
+                usage.observed_at_secs = 0;
+            }
+        }
+        assert_eq!(refresh.frame(hello.into(), &pool.accounts, now), hello);
+        for account in &mut pool.accounts {
+            account.usage = None;
+        }
+        assert_eq!(refresh.frame(hello.into(), &pool.accounts, now), hello);
+        assert_eq!(refresh.frame(hello.into(), &pool.accounts, now), hello);
+    }
+
     #[tokio::test]
     async fn relay_sends_host_hello_forwards_pool_events_and_handles_rpc_requests() {
+        relay_exchange(Launch::Content).await;
+    }
+
+    #[tokio::test]
+    async fn relay_keeps_local_text_out_of_discovery_events_and_rpc_by_default() {
+        relay_exchange(Launch::Status).await;
+    }
+
+    // spec[verify sync.sealed.companion-cutover]
+    #[tokio::test]
+    async fn a_signed_cutover_overrides_a_new_content_launch_before_the_handshake() {
+        relay_exchange(Launch::AfterCutover).await;
+    }
+
+    enum Launch {
+        Status,
+        Content,
+        AfterCutover,
+    }
+
+    async fn relay_exchange(launch: Launch) {
+        let content = matches!(launch, Launch::Content);
         let home = tempfile::tempdir().unwrap();
-        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        std::fs::create_dir_all(home.path().join("src/private-project/.git")).unwrap();
+        let state_path =
+            (!matches!(launch, Launch::Status)).then(|| home.path().join("state.json"));
+        let state = DaemonState::new(RoutingPolicy::default(), state_path, None)
             .with_home_dir(home.path().to_owned())
             .with_rex_client(std::sync::Arc::new(crate::CliRexClient::with_binary(
                 home.path().join("not-installed-rex"),
             )))
             .with_host_id(HostId("mac-relay-test".to_string()));
+        if !matches!(launch, Launch::Status) {
+            state.sync_activity().relay_content = true;
+        }
+        if matches!(launch, Launch::AfterCutover) {
+            cutover(&state);
+        }
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
+        let mut task: TaskRecord = serde_json::from_value(fixture["task_record"].clone()).unwrap();
+        task.host_id = Some(state.host_id().clone());
+        task.prompt = "private session prompt".into();
+        task.attention = Some(vapor_proto::TaskAttention {
+            kind: vapor_proto::AttentionKind::Question,
+            message: "private session question".into(),
+            since_secs: 42,
+        });
+        task.facets.insert(
+            "example".into(),
+            serde_json::json!({"value": "private facet"}),
+        );
+        state.hold_tasks().upsert(task.clone());
         state
             .upsert_account(AccountRecord {
                 facets: Default::default(),
@@ -1131,7 +1415,12 @@ mod tests {
                 pinned_host: None,
                 config_dir: Some("/private/provider-credentials".to_string()),
                 readiness: AccountReadiness::Ready,
-                usage: None,
+                usage: Some(
+                    serde_json::from_value(
+                        fixture["pool_snapshot"]["accounts"][0]["usage"].clone(),
+                    )
+                    .unwrap(),
+                ),
                 active_sessions: 0,
                 active_frontier_sessions: 0,
                 supports_images: true,
@@ -1222,7 +1511,7 @@ mod tests {
             .unwrap();
         assert_eq!(auth_hdr, "Bearer secret-relay-token");
         assert!(query.contains("hostId=mac-relay-test"));
-        assert!(query.contains("hostName=MacBook-Test"));
+        assert_eq!(query.contains("hostName=MacBook-Test"), content);
         assert!(query.contains("snapshotRefresh=1"));
 
         // 2. Verify host_hello frame contains enrolled account and hostId.
@@ -1232,12 +1521,34 @@ mod tests {
             .unwrap();
         assert_eq!(hello["type"], "host_hello");
         assert_eq!(hello["hostId"], "mac-relay-test");
-        assert_eq!(hello["hostName"], "MacBook-Test");
-        assert_eq!(hello["projects"], serde_json::json!([]));
+        assert_eq!(hello["hostName"] == "MacBook-Test", content);
+        assert!(query.contains(&format!(
+            "hostName={}",
+            percent_encode_query(hello["hostName"].as_str().unwrap())
+        )));
+        if content {
+            assert_eq!(hello["projects"][0]["name"], "private-project");
+        } else {
+            assert_eq!(hello["projects"], serde_json::json!([]));
+        }
         assert_eq!(hello["version"], VERSION);
         assert_eq!(hello["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(hello["accounts"][0]["id"], "claude:work");
         assert!(hello["accounts"][0]["config_dir"].is_null());
+        assert_eq!(hello["accounts"][0]["label"] == "work@example.com", content);
+        let sent: TaskRecord = serde_json::from_value(hello["tasks"][0].clone()).unwrap();
+        if content {
+            assert_eq!(sent, task);
+        } else {
+            assert!(!hello.to_string().contains("private"));
+            assert_eq!(sent.id, task.id);
+            assert_eq!(sent.state, task.state);
+            assert_eq!(sent.title, vapor_store::scrub::UNKNOWN_HOST_TITLE);
+            assert_eq!(sent.prompt, "");
+            assert_eq!(sent.cwd, "");
+            assert_eq!(sent.attention.unwrap().message, "");
+            assert!(sent.facets.is_empty());
+        }
 
         // The relay can discard its copy while idle. Refresh uses the same
         // projection and reveals no additional local fields.
@@ -1251,6 +1562,61 @@ mod tests {
         assert_eq!(resumed["type"], "host_hello");
         assert_eq!(resumed["accounts"], hello["accounts"]);
         assert_eq!(resumed["hostId"], hello["hostId"]);
+        assert_eq!(resumed["tasks"], hello["tasks"]);
+        assert_eq!(resumed["projects"], hello["projects"]);
+
+        // A change to text alone must not alter what the timer publishes
+        // to a status-only reader, even through the frame type.
+        let mut changed = task.clone();
+        changed.prompt.push_str(" revised");
+        state.hold_tasks().upsert(changed.clone());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let periodic = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if content {
+            assert_eq!(periodic["type"], "host_hello");
+            assert_eq!(periodic["tasks"][0]["prompt"], changed.prompt);
+        } else {
+            assert_eq!(periodic, serde_json::json!({"type":"ping"}));
+        }
+        state.hold_tasks().upsert(task.clone());
+
+        state.emit_event(PoolEvent::TaskUpdated(task.clone()));
+        let live = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live["event"]["type"], "task_updated");
+        let mut expected = hello["tasks"][0].clone();
+        expected["type"] = "task_updated".into();
+        assert_eq!(live["event"], expected);
+        let request = serde_json::json!({
+            "type": "rpc_request", "request_id": "list", "method": "GET", "path": "/v1/tasks"
+        });
+        server_cmd_tx.send(request.to_string()).unwrap();
+        let tasks = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tasks["request_id"], "list");
+        assert_eq!(tasks["status"], 200);
+        assert_eq!(tasks["body"], hello["tasks"]);
+        assert_eq!(state.get_task(&task.id).unwrap(), task);
+
+        // Repair a relayed event even when the current public snapshot
+        // is identical to the previous one.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let repair = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repair, hello);
 
         // 3. Emit a PoolEvent and verify pool_event forwarding.
         state.emit_event(PoolEvent::TaskRemoved {
@@ -1338,6 +1704,7 @@ mod tests {
         assert_eq!(rpc_resp["status"], 200);
         assert_eq!(rpc_resp["body"]["accounts"].as_array().unwrap().len(), 1);
         assert!(rpc_resp["body"]["accounts"][0]["config_dir"].is_null());
+        assert_eq!(rpc_resp["body"]["accounts"], hello["accounts"]);
 
         // 5. Send rpc_request -> POST /v1/accounts/claude:work/hold with JSON body.
         let rpc_post = serde_json::json!({
@@ -1361,11 +1728,16 @@ mod tests {
                 assert_eq!(msg["status"], 200);
                 assert_eq!(
                     msg["body"]["readiness"]["held"]["reason"],
-                    "relay hold test"
+                    if content { "relay hold test" } else { "" }
                 );
                 saw_rpc_2 = true;
             } else if msg["type"] == "pool_event" && msg["event"]["type"] == "account_updated" {
                 assert!(msg["event"]["config_dir"].is_null());
+                assert_eq!(
+                    msg["event"]["readiness"]["held"]["reason"] == "relay hold test",
+                    content
+                );
+                assert_eq!(msg["event"]["label"], hello["accounts"][0]["label"]);
                 saw_account_updated = true;
             }
             if saw_rpc_2 && saw_account_updated {
@@ -1375,12 +1747,25 @@ mod tests {
         assert!(saw_rpc_2, "expected rpc_response for req-2");
         assert!(saw_account_updated, "expected account_updated pool_event");
 
-        let _ = shutdown_tx.send(true);
+        if content {
+            // A second connection to the same store commits a signed cutover
+            // while this socket is open. The next event stays on the host.
+            cutover(&state);
+            state.emit_event(PoolEvent::TaskUpdated(task));
+        } else {
+            let _ = shutdown_tx.send(true);
+        }
         let outcome = tokio::time::timeout(Duration::from_secs(2), relay_handle)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(outcome, RelaySessionOutcome::Shutdown);
+        if content {
+            assert!(matches!(outcome, RelaySessionOutcome::Disconnected(_)));
+            assert!(observed_rx.try_recv().is_err());
+        } else {
+            assert_eq!(outcome, RelaySessionOutcome::Shutdown);
+        }
+        assert!(!state.sync_activity().relay_content);
         server_handle.abort();
 
         // The relay selects a host before forwarding the path and force flag.
@@ -1394,6 +1779,124 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body["removed"], true);
         assert!(state.snapshot().await.accounts.is_empty());
+    }
+
+    // Exercise the local decision committed by the sealed journal. Signature
+    // validation and the atomic write of this marker are store tests.
+    fn cutover(state: &DaemonState) {
+        let store = state.vapor_store().unwrap();
+        assert!(store.legacy_content_allowed().unwrap());
+        vapor_store::sqlite_ffi::SqliteConn::open_file(&state.database_path().unwrap())
+            .unwrap()
+            .execute(
+                "INSERT INTO _vapor_meta(key,value) VALUES ('sync_legacy_off','1')",
+                &[],
+            )
+            .unwrap();
+        assert!(!store.legacy_content_allowed().unwrap());
+    }
+
+    // spec[verify sync.sealed.companion-cutover]
+    /// Collects the frames a live connection would send.
+    #[derive(Default)]
+    struct Sent(std::collections::VecDeque<Message>);
+
+    impl Sent {
+        fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        fn pop_front(&mut self) -> Option<Message> {
+            self.0.pop_front()
+        }
+    }
+
+    impl Sink<Message> for Sent {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            mut self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            self.0.push_back(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_cutover_cancels_a_pending_content_reply_and_the_next_request() {
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            RoutingPolicy::default(),
+            Some(home.path().join("state.json")),
+            None,
+        );
+        state.sync_activity().relay_content = true;
+        let access = Access {
+            content: true,
+            ..STATUS_ONLY
+        };
+        let handler = state.clone();
+        let router = Router::new().route(
+            "/v1/projects",
+            get(move || {
+                let handler = handler.clone();
+                async move {
+                    // The cutover commits while the request is in flight.
+                    // A second call would fail its precondition.
+                    cutover(&handler);
+                    axum::Json(serde_json::json!([{"name":"private"}]))
+                }
+            }),
+        );
+        let mut socket = Sent::default();
+        let request =
+            r#"{"type":"rpc_request","request_id":"get","method":"GET","path":"/v1/projects"}"#;
+        for _ in 0..2 {
+            assert!(
+                live_rpc(&mut socket, &state, access, &router, request)
+                    .await
+                    .is_err()
+            );
+            assert!(!state.sync_activity().relay_content);
+            assert!(socket.is_empty());
+        }
+        assert!(
+            !state
+                .vapor_store()
+                .unwrap()
+                .legacy_content_allowed()
+                .unwrap()
+        );
+        // A new status-only connection can continue to serve discovery.
+        live_rpc(&mut socket, &state, STATUS_ONLY, &router, request)
+            .await
+            .unwrap();
+        let denied = socket.pop_front().unwrap();
+        let reply: Value = serde_json::from_str(denied.to_text().unwrap()).unwrap();
+        assert_eq!(reply["status"], 403);
+        assert!(!reply.to_string().contains("private"));
     }
 
     #[tokio::test]
@@ -1528,13 +2031,14 @@ mod tests {
         )
         .unwrap();
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        state.sync_activity().relay_content = true;
         let rejected = std::sync::Mutex::new(0);
         let on_rejected = |_: &str| *rejected.lock().unwrap() += 1;
         tokio::time::timeout(
             Duration::from_secs(10),
             run_relay_agent_with(
                 test_cfg(addr, "tok-old"),
-                state,
+                state.clone(),
                 rx,
                 Some(cloud_json),
                 &on_rejected,
@@ -1543,6 +2047,7 @@ mod tests {
         .await
         .expect("the agent stops");
         assert_eq!(*rejected.lock().unwrap(), 0);
+        assert!(!state.sync_activity().relay_content);
         assert_eq!(
             *presented.lock().unwrap(),
             ["Bearer tok-old", "Bearer tok-new"]

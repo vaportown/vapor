@@ -84,7 +84,7 @@ fn keep_conflict(
 
 /// A restored writer can reuse both a sequence and a clock. Compare the bytes
 /// behind each transport reference as well as the operation's identity.
-fn matches_sent(original: &SyncOp, sent: &SyncOp) -> Result<bool, String> {
+pub(super) fn matches_sent(original: &SyncOp, sent: &SyncOp) -> Result<bool, String> {
     if original == sent {
         return Ok(true);
     }

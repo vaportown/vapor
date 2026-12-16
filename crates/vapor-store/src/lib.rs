@@ -990,17 +990,28 @@ impl VaporStore {
 
     /// Reads up to `limit` pending deduplicated [`SyncOp`]s from `_vapor_outbox` ordered by `local_seq ASC`.
     pub fn pending_outbox_ops(&self, limit: usize) -> Result<Vec<SyncOp>, String> {
+        self.pending_ops(limit, false)
+    }
+
+    fn pending_ops(&self, limit: usize, approved_only: bool) -> Result<Vec<SyncOp>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let query = if approved_only {
+            "SELECT q.local_seq, q.namespace, q.table_name, q.pk, q.op, q.hlc, q.fence,
+                    q.changed_cols_json, q.envelope_json
+             FROM _vapor_upload_dispatch r CROSS JOIN _vapor_outbox q ON r.local_seq=q.local_seq
+             WHERE r.local_seq>?2 ORDER BY r.local_seq LIMIT ?1"
+        } else {
+            "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
+             FROM _vapor_outbox WHERE local_seq > ?2 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+             ORDER BY local_seq LIMIT ?1"
+        };
         let mut ops = Vec::new();
         let mut after = 0_i64;
         while ops.len() < limit {
             let remaining = i64::try_from(limit - ops.len()).unwrap_or(i64::MAX);
-            let rows = guard.conn.query(
-                "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
-                 FROM _vapor_outbox WHERE local_seq > ?2 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
-                 ORDER BY local_seq ASC LIMIT ?1",
-                &[remaining.into(), after.into()],
-            )?;
+            let rows = guard
+                .conn
+                .query_cached(query, &[remaining.into(), after.into()])?;
             let Some(last) = rows.last() else { break };
             after = last.get_i64(0);
             let mut deferred = false;
@@ -1029,19 +1040,6 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.execute("INSERT OR IGNORE INTO _vapor_sync_deferred SELECT local_seq,'exceeds relay limit' FROM _vapor_outbox WHERE local_seq=?1",&[SqlVal::from(seq)])?;
         Ok(())
-    }
-
-    /// Cheap scheduling predicate, excluding rows held for a smaller replacement.
-    pub fn has_sendable_ops(&self) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(!guard
-            .conn
-            .query(
-                "SELECT 1 FROM _vapor_outbox q WHERE NOT EXISTS
-            (SELECT 1 FROM _vapor_sync_deferred d WHERE d.local_seq=q.local_seq) LIMIT 1",
-                &[],
-            )?
-            .is_empty())
     }
 
     /// Returns the total number of rows currently buffered in `_vapor_outbox`.
@@ -1091,10 +1089,12 @@ impl VaporStore {
 
     /// Acknowledges pushed outbox entries up to `max_local_seq` (removing only rows that were not
     /// superseded by a newer `local_seq` mutation while the push was in flight).
+    /// Reviewed stores require an exact receipt because a batch can skip rows.
     pub fn ack_pushed_ops(&self, max_local_seq: i64) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.execute(
-            "DELETE FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)",
+            "DELETE FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+             AND NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_review_required')",
             &[SqlVal::from(max_local_seq)],
         )
     }
@@ -1170,7 +1170,8 @@ impl VaporStore {
         loop {
             let n = guard.conn.execute(
                 "DELETE FROM _vapor_outbox WHERE local_seq IN (
-                    SELECT local_seq FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred) LIMIT 128
+                    SELECT local_seq FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+                    AND NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_review_required') LIMIT 128
                  )",
                 &[SqlVal::from(acked_local_seq)],
             )?;

@@ -4,6 +4,16 @@
 
 # Keep counterexamples for each rule, a legal omission, and a successful run.
 SEALED_CASES=(
+    "UploadReview.tla UploadReview.cfg"
+    "UploadReview.tla|UploadReviewStale.cfg|FreshChoice|<ReadPreview.*<Edit.*<Decide"
+    "UploadReview.tla|UploadReviewSkip.cfg|OnlyApproved|<Decide.*<Edit.*<Prepare.*<HandOff"
+    "UploadReview.tla|UploadReviewIdentity.cfg|SameIdentity|<Prepare.*<ChangeIdentity.*<HandOff"
+    "UploadReview.tla|UploadReviewCut.cfg|CutoverStops|<Prepare.*<EndLegacy.*<HandOff"
+    "UploadReview.tla|UploadReviewReplace.cfg|ExactRow|<Prepare.*<Edit.*<HandOff"
+    "UploadReview.tla|UploadReviewGrant.cfg|SameGrant|<Prepare.*<Decide.*<HandOff"
+    "UploadReview.tla|UploadReviewPut.cfg|CutoverStops|<Prepare.*<EndLegacy.*<HandOff"
+    "UploadReview.tla|UploadReviewPost.cfg|CutoverStops|<Prepare.*<HandOff.*<EndLegacy.*<HandOff"
+    "UploadReview.tla|UploadReviewReach.cfg|NeverDelivered|<Decide.*<Prepare.*<HandOff.*<HandOff"
     "SealedSync.tla SealedSync.cfg"
     "SealedSync.tla|SealedSyncSplit.cfg|NoWatermarkSkip|<Offer.*b1.*<Crash"
     "SealedSync.tla|SealedSyncAckAdvances.cfg|NoWatermarkSkip|<Receipt.*cursor.*2"

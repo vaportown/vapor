@@ -1,0 +1,701 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Exercise the upload decision across process boundaries and every write.
+use super::*;
+use crate::replication::UploadKind::{Forum, Plugins, Sessions};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn reviewed(
+    db: &VaporStore,
+    call: impl Fn(&str, &str, Vec<u8>) -> Result<Vec<u8>, String> + Sync,
+) -> ExchangePage {
+    let client = Relay(&call as &Response<'_>);
+    let mut exchange = std::pin::pin!(exchange_reviewed(&client, db, "writer", false, true));
+    let Poll::Ready(page) = exchange
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("fixture transport yielded");
+    };
+    page.unwrap()
+}
+
+fn choose_uploads(db: &VaporStore, queued: &[UploadKind], future: &[UploadKind]) -> UploadPreview {
+    let preview = db.sync_upload_preview().unwrap();
+    db.set_sync_uploads(&preview.revision, queued, future)
+        .unwrap()
+}
+
+fn linked() -> VaporStore {
+    let db = VaporStore::open_in_memory("writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    db
+}
+
+fn category(preview: &UploadPreview, kind: UploadKind) -> &UploadCategory {
+    preview
+        .categories
+        .iter()
+        .find(|c| c.category == kind)
+        .unwrap()
+}
+
+fn denied(method: &str, _: &str, _: Vec<u8>) -> Result<Vec<u8>, String> {
+    panic!("unexpected {method}")
+}
+
+#[test]
+fn a_pause_invalidates_outstanding_reviews_even_before_the_first_edit() {
+    let db = linked();
+    let initial = db.sync_upload_preview().unwrap();
+    assert_eq!(initial.categories.len(), 3);
+    assert_eq!(initial.unclassified, 0);
+    assert!(
+        initial
+            .categories
+            .iter()
+            .all(|c| c.queued == 0 && c.bytes == 0 && c.approved == 0)
+    );
+    let pause = db.pause_sync_uploads().unwrap();
+    assert_ne!(initial.revision, pause.revision);
+    assert!(
+        db.set_sync_uploads(&initial.revision, &[], &[Sessions])
+            .is_err()
+    );
+    assert_ne!(pause.revision, db.pause_sync_uploads().unwrap().revision);
+}
+
+#[test]
+fn a_damaged_pin_cannot_prevent_emergency_pause() {
+    let db = linked();
+    ask(&db, "private");
+    choose_uploads(&db, &[Forum], &[Forum]);
+    let replace = |value: &str| {
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE _vapor_meta SET value=?1 WHERE key='sync_account'",
+                &[value.into()],
+            )
+            .unwrap()
+    };
+    replace("{");
+    let _ = db.pause_sync_uploads();
+    replace(r#"["https://relay.invalid","owner"]"#);
+    assert!(!db.has_approved_ops().unwrap());
+    reviewed(&db, denied);
+}
+
+#[test]
+fn malformed_metadata_cannot_turn_a_paired_store_into_an_unrestricted_writer() {
+    for damage in [
+        "UPDATE _vapor_meta SET value=x'ff' WHERE key='sync_account'",
+        "INSERT INTO _vapor_meta VALUES('sync_legacy_head',x'ff')",
+    ] {
+        let db = linked();
+        ask(&db, "private");
+        assert!(db.has_sendable_ops().unwrap());
+        db.inner.lock().unwrap().conn.exec_batch(damage).unwrap();
+        assert!(!db.has_sendable_ops().unwrap());
+        run(&db, false, true, denied);
+    }
+}
+
+#[test]
+fn a_destination_with_url_credentials_or_a_path_cannot_be_previewed_or_approved() {
+    for origin in [
+        "https://private@relay.invalid",
+        "https://relay.invalid/private",
+        "https://relay.invalid?private",
+    ] {
+        let db = VaporStore::open_in_memory("writer").unwrap();
+        db.bind_sync_account(origin, "owner").unwrap();
+        let before = db.sync_upload_preview().unwrap();
+        assert!(!serde_json::to_string(&before).unwrap().contains("private"));
+        assert!(before.account.is_none() && before.origin.is_none());
+        assert!(
+            db.set_sync_uploads(&before.revision, &[], &[Forum])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn adopted_or_sealed_queues_do_not_spin_a_legacy_scheduler() {
+    let db = linked();
+    ask(&db, "private");
+    assert!(db.has_sendable_ops().unwrap());
+    reviewed(&db, denied);
+    assert!(!db.has_sendable_ops().unwrap());
+    let initial = db.sync_upload_preview().unwrap();
+    let other = linked();
+    ask(&other, "private");
+    assert_ne!(
+        other.sync_upload_preview().unwrap().revision,
+        initial.revision
+    );
+    assert!(
+        other
+            .set_sync_uploads(&initial.revision, &[Forum], &[])
+            .is_err()
+    );
+    choose_uploads(&db, &[Forum], &[]);
+    assert!(db.has_sendable_ops().unwrap());
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch("INSERT INTO _vapor_meta VALUES('sync_legacy_off','not-a-number')")
+        .unwrap();
+    assert!(!db.has_sendable_ops().unwrap());
+}
+
+// The model knows only whether each logical record was reviewed, held, or
+// replaced. It does not use the implementation's sequence cutoff or SQL view.
+#[derive(Default, Clone, Copy)]
+struct Model {
+    queued: bool,
+    deferred: bool,
+    held: bool,
+    approved: bool,
+}
+
+fn check_history(steps: &[(u8, usize, u8)]) {
+    use std::collections::BTreeSet;
+    let db = linked();
+    let id = |i| {
+        db.forum_post("p", None, "thread", "agent", "post", i)
+            .unwrap()
+            .1
+            .id
+    };
+    let (a, b) = (id(1), id(2));
+    db.ack_pushed_ops(i64::MAX).unwrap();
+    db.sync_upload_preview().unwrap();
+    let keys = [
+        ("session", "s"),
+        ("session", "t"),
+        ("forum_post", &a),
+        ("forum_post", &b),
+        ("account", "a"),
+        ("account", "b"),
+    ];
+    let pk = |i: usize| json!([keys[i].0, keys[i].1, "example"]).to_string();
+    let kinds = [Sessions, Forum, Plugins];
+    let mut future = [false; 3];
+    let mut entries = [Model::default(); 6];
+    for (step, &(op, id, choices)) in steps.iter().enumerate() {
+        let mut edit = entries[id];
+        match op {
+            0..=2 => {
+                let (kind, key) = keys[id];
+                db.patch_record_facet(
+                    kind,
+                    key,
+                    "example",
+                    &json!({"revision":step}),
+                    step as u64 + 1,
+                )
+                .unwrap();
+                entries[id] = Model {
+                    queued: true,
+                    deferred: false,
+                    approved: future[id / 2] && !edit.held,
+                    held: edit.held,
+                };
+            }
+            3 | 4 => {
+                let selected = |n: usize| {
+                    kinds
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(i, _)| (choices >> (i + n)) & 1 != 0)
+                        .map(|(_, k)| k)
+                        .collect::<Vec<_>>()
+                };
+                let (q, f) = (selected(0), selected(3));
+                choose_uploads(&db, &q, &f);
+                future = kinds.map(|k| f.contains(&k));
+                for (i, e) in entries.iter_mut().enumerate() {
+                    e.approved = e.queued && q.contains(&kinds[i / 2]);
+                    e.held = e.queued && !e.approved;
+                }
+            }
+            5 if edit.queued => {
+                let seq = db
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .conn
+                    .query(
+                        "SELECT local_seq FROM _vapor_outbox WHERE pk=?1",
+                        &[pk(id).into()],
+                    )
+                    .unwrap()[0]
+                    .get_i64(0);
+                if edit.deferred {
+                    assert!(db.retry_sync_issue(seq).unwrap());
+                } else {
+                    db.defer_oversize_op(seq).unwrap();
+                }
+                edit.deferred = !edit.deferred;
+                entries[id] = edit;
+            }
+            6 => {
+                db.pause_sync_uploads().unwrap();
+                future = [false; 3];
+                for e in &mut entries {
+                    e.approved = false;
+                }
+            }
+            _ => {
+                let expected = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.approved && !e.deferred)
+                    .map(|(i, _)| pk(i))
+                    .collect::<BTreeSet<_>>();
+                let reply = reviewed(&db, |method, _, bytes| {
+                    assert_eq!(method, "POST");
+                    let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(request.ops.len(), expected.len());
+                    assert_eq!(
+                        request
+                            .ops
+                            .into_iter()
+                            .map(|op| op.pk)
+                            .collect::<BTreeSet<_>>(),
+                        expected
+                    );
+                    receipt(&bytes)
+                });
+                assert!(reply.write_error.is_none());
+                for e in &mut entries {
+                    if e.approved && !e.deferred {
+                        *e = Model::default();
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            db.has_approved_ops().unwrap(),
+            entries.iter().any(|e| e.approved && !e.deferred)
+        );
+        let summary = db.sync_upload_preview().unwrap();
+        for (i, k) in kinds.into_iter().enumerate() {
+            let group = category(&summary, k);
+            let pair = &entries[2 * i..2 * i + 2];
+            assert_eq!(
+                group.queued,
+                pair.iter().filter(|e| e.queued).count() as u64
+            );
+            assert_eq!(
+                group.deferred,
+                pair.iter().filter(|e| e.deferred).count() as u64
+            );
+            assert_eq!(
+                group.approved,
+                pair.iter().filter(|e| e.approved).count() as u64
+            );
+            assert_eq!(group.future, future[i]);
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(8))]
+    #[test]
+    fn upload_choices_match_an_independent_model(
+        steps in proptest::collection::vec((0u8..9,0usize..6,0u8..64),5..16)
+    ) {
+        check_history(&steps);
+    }
+}
+
+#[test]
+fn rotating_an_identical_choice_stops_a_split_retry_without_acknowledging_the_batch() {
+    let db = linked();
+    ask(&db, "first");
+    ask(&db, "second");
+    choose_uploads(&db, &[Forum], &[]);
+    let calls = AtomicUsize::new(0);
+    let reply = reviewed(&db, |method, _, _| {
+        assert_eq!(method, "POST");
+        assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+        db.pause_sync_uploads().unwrap();
+        choose_uploads(&db, &[Forum], &[]);
+        Err("relay returned HTTP 413".into())
+    });
+    assert!(reply.write_error.is_some());
+    assert_eq!(db.outbox_len().unwrap(), 2);
+    assert_eq!(db.sync_queue_status().unwrap().deferred, 0);
+    reviewed(&db, |_, _, bytes| receipt(&bytes));
+    assert_eq!(db.outbox_len().unwrap(), 0);
+}
+
+#[test]
+fn changed_repaired_or_unrecognized_rows_stay_here() {
+    let db = linked();
+    ask(&db, "private");
+    choose_uploads(&db, &[Forum], &[Sessions, Forum, Plugins]);
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch(
+            "UPDATE _vapor_outbox SET envelope_json=replace(envelope_json,'private','changed');
+         INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc)
+         VALUES('plugin:local','private-table','private-key','upsert','1'),
+               ('core','core_record_facets','not-json','upsert','2'),
+               ('core','core_record_facets','[\"session\",{},true]','upsert','3'),
+               ('core','core_record_facets','[\"forum_post\",\"orphan\",\"n\"]','upsert','4'),
+               ('core','core_record_facets',x'00ffee','upsert','5'),
+               ('core','core_record_facets',json_array('session',hex(zeroblob(1024)),'example'),'upsert','6')",
+        )
+        .unwrap();
+    let shown = db.sync_upload_preview().unwrap();
+    assert_eq!(shown.unclassified, 6);
+    assert!(!serde_json::to_string(&shown).unwrap().contains("private"));
+    assert_eq!(category(&shown, Forum).approved, 0);
+    reviewed(&db, denied);
+    choose_uploads(&db, &[Sessions, Forum, Plugins], &[]);
+    reviewed(&db, |_, _, bytes| {
+        let req: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(req.ops.len(), 1);
+        assert_eq!(req.ops[0].envelope["question"], "changed");
+        receipt(&bytes)
+    });
+    assert_eq!(db.outbox_len().unwrap(), 6);
+}
+
+#[test]
+fn an_old_composite_key_cannot_export_a_local_path_as_an_identifier() {
+    let db = linked();
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch(
+            "INSERT INTO _vapor_outbox(namespace,table_name,pk,op,hlc) VALUES
+         ('core','core_record_facets',json_array('session','/private/work','example'),'upsert','1'),
+         ('core','core_record_facets',json_array('account','owner','../private'),'upsert','2'),
+         ('core','core_record_facets',json_array('project','private','example'),'upsert','3')",
+        )
+        .unwrap();
+    let view = choose_uploads(&db, &[Sessions, Plugins], &[]);
+    assert!(!serde_json::to_string(&view).unwrap().contains("private"));
+    reviewed(&db, denied);
+    assert!(!db.has_approved_ops().unwrap());
+    assert_eq!(db.sync_queue_status().unwrap().deferred, 3);
+    for issue in db.sync_issues(3).unwrap() {
+        assert!(!issue.retryable);
+        assert!(!db.retry_sync_issue(issue.local_seq).unwrap());
+    }
+}
+
+#[test]
+fn a_session_icon_cannot_upload_a_json_object_with_the_same_digest() {
+    let db = linked();
+    let digest = db.put_blob("application/json", br#""private""#, 1).unwrap();
+    db.patch_record_facet(
+        "session",
+        "s",
+        "session-art",
+        &json!({"icon_sha256":digest}),
+        2,
+    )
+    .unwrap();
+    choose_uploads(&db, &[Sessions], &[]);
+    reviewed(&db, denied);
+    assert_eq!(db.sync_queue_status().unwrap().deferred, 1);
+}
+
+#[test]
+fn a_legacy_pointer_cannot_turn_an_approved_row_into_a_read_of_an_unrelated_object() {
+    let db = linked();
+    let bytes = br#""private""#;
+    let digest = db.put_blob("application/json", bytes, 1).unwrap();
+    ask(&db, "public");
+    let reference =
+        json!({"_vapor_blob": {"sha256":digest,"mime":"application/json","bytes":bytes.len()}});
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE _vapor_outbox SET envelope_json=json_set(envelope_json,'$.question',json(?1))",
+            &[reference.to_string().into()],
+        )
+        .unwrap();
+    choose_uploads(&db, &[Forum], &[]);
+    reviewed(&db, denied);
+    assert_eq!(db.sync_queue_status().unwrap().deferred, 1);
+}
+
+#[test]
+fn future_only_does_not_copy_a_skipped_question_into_a_new_decision_or_publish_a_reply() {
+    let db = linked();
+    let id = ask(&db, "private-title");
+    let (thread, post) = db
+        .forum_post("p", None, "private-thread", "agent", "private-post", 1)
+        .unwrap();
+    db.upsert_task(&crate::tests::sample_task("s", "private-title", 1))
+        .unwrap();
+    choose_uploads(&db, &[], &[Forum, Sessions]);
+    db.forum_answer_question(&id, "author", "new-answer", true, 2)
+        .unwrap();
+    db.forum_post("p", Some(&thread.id), "", "agent", "new-reply", 2)
+        .unwrap();
+    for (kind, key) in [("session", "s"), ("forum_post", &post.id)] {
+        db.patch_record_facet(kind, key, "example", &json!({"v":1}), 12)
+            .unwrap();
+    }
+    assert!(!db.has_approved_ops().unwrap());
+    let view = db.sync_upload_preview().unwrap();
+    assert!(view.categories.iter().all(|g| g.approved == 0));
+    reviewed(&db, denied);
+    let next = ask(&db, "new-question");
+    reviewed(&db, |method, _, bytes| {
+        assert_eq!(method, "POST");
+        let ops = serde_json::from_slice::<SyncPushRequest>(&bytes)
+            .unwrap()
+            .ops;
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].pk, next);
+        receipt(&bytes)
+    });
+    db.pause_sync_uploads().unwrap();
+    choose_uploads(&db, &[], &[Forum]);
+    db.forum_post("p", Some(&thread.id), "", "agent", "another-reply", 3)
+        .unwrap();
+    reviewed(&db, denied);
+    let final_view = choose_uploads(&db, &[Forum], &[]);
+    assert_eq!(
+        category(&final_view, Forum).approved,
+        category(&final_view, Forum).queued
+    );
+    reviewed(&db, |_, _, bytes| receipt(&bytes));
+    let unsent = db.pending_outbox_ops(50).unwrap();
+    assert_eq!(unsent.len(), 2);
+    assert!(unsent.iter().all(|op| op.namespace == "core"));
+}
+
+#[test]
+fn destination_and_queue_versions_are_part_of_the_decision() {
+    let db = VaporStore::open_in_memory("writer").unwrap();
+    ask(&db, "private");
+    let unbound = db.sync_upload_preview().unwrap();
+    assert!(unbound.account.is_none() && unbound.origin.is_none());
+    assert!(
+        db.set_sync_uploads(&unbound.revision, &[Forum], &[])
+            .is_err()
+    );
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    assert!(
+        db.set_sync_uploads(&unbound.revision, &[Forum], &[])
+            .is_err()
+    );
+    let before = db.sync_upload_preview().unwrap();
+    assert_eq!(before.account.as_deref(), Some("owner"));
+    assert_eq!(before.origin.as_deref(), Some("https://relay.invalid"));
+    assert_eq!(before.revision.len(), 64);
+    assert_eq!(before, db.sync_upload_preview().unwrap());
+    assert_eq!(category(&before, Forum).queued, 1);
+    assert_eq!(category(&before, Forum).approved, 0);
+    assert!(category(&before, Forum).bytes > 7);
+    let json = serde_json::to_string(&before).unwrap();
+    assert!(!json.contains("private") && !json.contains("demo"));
+    assert_eq!(
+        serde_json::from_str::<UploadPreview>(&json).unwrap(),
+        before
+    );
+    assert!(!db.has_approved_ops().unwrap());
+    reviewed(&db, denied);
+    run(&db, false, true, denied);
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch(
+            "UPDATE _vapor_outbox SET envelope_json=replace(envelope_json,'private','another')",
+        )
+        .unwrap();
+    assert!(
+        db.set_sync_uploads(&before.revision, &[Forum], &[])
+            .is_err()
+    );
+    let grant = choose_uploads(&db, &[Forum], &[]);
+    assert_eq!(category(&grant, Forum).approved, 1);
+    assert!(db.has_approved_ops().unwrap());
+    let pause = choose_uploads(&db, &[], &[]);
+    assert_ne!(pause.revision, grant.revision);
+    assert!(db.set_sync_uploads(&grant.revision, &[Forum], &[]).is_err());
+    reviewed(&db, denied);
+    assert_eq!(db.outbox_len().unwrap(), 1);
+}
+
+// spec[verify sync.never.prompt]
+// spec[verify sync.facets.readable-blank]
+#[test]
+fn unselected_categories_cannot_publish_objects_or_starve_approved_rows() {
+    let db = linked();
+    let (_, post) = db
+        .forum_post(
+            "private-project",
+            None,
+            "title",
+            "agent",
+            &"private".repeat(2000),
+            1,
+        )
+        .unwrap();
+    for i in 0..47 {
+        ask(&db, &format!("private-{i}"));
+    }
+    for (kind, id) in [
+        ("account", "a"),
+        ("forum_post", post.id.as_str()),
+        ("session", "s"),
+    ] {
+        db.patch_record_facet(kind, id, "example", &json!({"notes":"private"}), 100)
+            .unwrap();
+    }
+    let mut task = crate::tests::sample_task("test", "private-title", 1);
+    task.prompt = "private-prompt".into();
+    db.upsert_task(&task).unwrap();
+    let preview = choose_uploads(&db, &[Sessions], &[]);
+    assert_eq!(category(&preview, Sessions).approved, 2);
+    assert_eq!(category(&preview, Forum).queued, 50);
+    assert_eq!(category(&preview, Plugins).queued, 1);
+    let prior = db.outbox_len().unwrap();
+    reviewed(&db, |method, _, bytes| {
+        assert_eq!(method, "POST");
+        let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.ops.len(), 2);
+        assert!(!String::from_utf8_lossy(&bytes).contains("private"));
+        receipt(&bytes)
+    });
+    assert_eq!(db.outbox_len().unwrap(), prior - 2);
+    assert!(!db.has_approved_ops().unwrap());
+    reviewed(&db, denied);
+}
+
+#[test]
+fn a_skipped_key_stays_local_across_retry_replacement_and_reopen() {
+    let dir = crate::TestDir::new("vapor-uploads");
+    let path = dir.join("writer.db");
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    ask(&db, "private");
+    let first = db.pending_outbox_ops(1).unwrap().remove(0);
+    db.defer_oversize_op(first.local_seq).unwrap();
+    db.patch_record_facet("account", "hidden", "example", &json!({"v":1}), 10)
+        .unwrap();
+    let decision = choose_uploads(&db, &[], &[Forum, Plugins]);
+    assert_eq!(category(&decision, Forum).deferred, 1);
+    assert!(category(&decision, Forum).future);
+    assert!(db.retry_sync_issue(first.local_seq).unwrap());
+    db.patch_record_facet("account", "hidden", "example", &json!({"v":2}), 20)
+        .unwrap();
+    drop(db);
+    let db = VaporStore::open(&path, "writer").unwrap();
+    assert!(!db.has_approved_ops().unwrap());
+    ask(&db, "approved");
+    assert!(db.has_approved_ops().unwrap());
+    run(&db, false, true, |_, _, body| {
+        let req: SyncPushRequest = serde_json::from_slice(&body).unwrap();
+        assert_eq!(req.ops.len(), 1);
+        assert_eq!(req.ops[0].envelope["question"], "approved");
+        receipt(&body)
+    });
+    assert!(!db.has_approved_ops().unwrap());
+    assert_eq!(db.outbox_len().unwrap(), 2);
+    assert_eq!(db.ack_pushed_ops(i64::MAX).unwrap(), 0);
+    assert_eq!(db.outbox_len().unwrap(), 2);
+}
+
+// spec[verify sync.sealed.companion-cutover]
+#[test]
+fn moving_an_open_database_withdraws_its_legacy_permissions() {
+    let dir = crate::TestDir::new("vapor-upload-move");
+    let path = dir.join("writer.db");
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    ask(&db, &"approved".repeat(2000));
+    choose_uploads(&db, &[Forum], &[]);
+    assert!(db.has_approved_ops().unwrap());
+    assert!(db.legacy_content_allowed().unwrap());
+    let moved = dir.join("detached.db");
+    let calls = AtomicUsize::new(0);
+    let reply = reviewed(&db, |method, _, _| {
+        assert_eq!(method, "PUT");
+        assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+        if let Err(e) = std::fs::rename(&path, &moved) {
+            // Windows SQLite excludes delete-sharing while open.
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            return Err("cannot move open database".into());
+        }
+        Ok(vec![])
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(reply.write_error.is_some());
+    if moved.exists() {
+        assert!(!db.legacy_content_allowed().unwrap_or(false));
+        assert!(!db.has_approved_ops().unwrap_or(false));
+        assert!(!db.has_sendable_ops().unwrap_or(false));
+    }
+}
+
+// spec[verify sync.sealed.companion-cutover]
+#[test]
+fn another_handle_can_pause_or_end_legacy_between_object_and_row() {
+    for cutoff in [false, true] {
+        let dir = crate::TestDir::new("vapor-upload-pause");
+        let path = dir.join("writer.db");
+        let db = VaporStore::open(&path, "writer").unwrap();
+        db.bind_sync_account("https://relay.invalid", "owner")
+            .unwrap();
+        let other = VaporStore::open(&path, "writer").unwrap();
+        ask(&db, &"approved".repeat(2000));
+        choose_uploads(&db, &[Forum], &[Forum]);
+        let calls = AtomicUsize::new(0);
+        let reply = reviewed(&db, |method, _, _| {
+            assert_eq!(method, "PUT");
+            assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
+            if cutoff {
+                other
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .conn
+                    .exec_batch("INSERT INTO _vapor_meta(key,value) VALUES('sync_legacy_off','1')")
+                    .unwrap();
+            } else {
+                choose_uploads(&other, &[], &[]);
+            }
+            Ok(vec![])
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(reply.write_error.is_some());
+        assert_eq!(db.outbox_len().unwrap(), 1);
+        assert!(!db.has_approved_ops().unwrap());
+        let preview = db.sync_upload_preview().unwrap();
+        assert_eq!(preview.legacy_off, cutoff);
+        if cutoff {
+            assert!(
+                db.set_sync_uploads(&preview.revision, &[Forum], &[])
+                    .is_err()
+            );
+            choose_uploads(&db, &[], &[]);
+        }
+        run(&db, false, true, denied);
+        reviewed(&db, denied);
+    }
+}

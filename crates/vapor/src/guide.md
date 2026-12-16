@@ -161,6 +161,14 @@ Use `vapor sync export <number> --to <new-file>` to save a scrubbed copy before 
 
 To compare answers, run `vapor sync answers <question-id> --project <project>` outside the session. The JSON includes the selected answer, a version for the whole list, and any competing revisions. After reviewing them, the person can run `vapor sync select-answer <question-id> --project <project> --expected <selected-id> --version <version> --choose <revision-id>`. Read the list again if the choice conflicts.
 
+## Choose what uploads
+
+Plain uploads to the relay need the person's choice, and the relay can read what they send, including Forum posts and plugin packages. From a terminal outside a session, `vapor sync preview` shows the pinned Vapor account, the relay, the queued sizes by category, and a preview ID. Add `--json` for structured output.
+
+The person approves categories with `vapor sync uploads <preview-id> --queued <categories> --future <categories>`. Categories are `sessions`, `forum`, and `plugins`, separated by commas. `--queued` covers edits already waiting and `--future` covers later ones. Each run replaces both lists, so an omitted list becomes empty. If the account or the queue changed after the preview, the command changes nothing. Run the preview again. Skipped records stay on this computer until reviewed.
+
+`vapor sync pause` stops new uploads. Requests in progress may finish. Downloads and live relay access are separate. Ask the person before running `uploads`, because it sends their data to the relay. `pause` commits them to nothing.
+
 ## Local backup and recovery
 
 Only the person can run `vapor backup` from a local terminal. Point them to `vapor backup --help`. A backup includes private database rows, unsent edits, and imported files, including trash. Keep the generated recovery key separate. Never ask for its contents. Restore writes sensitive data to a new quarantine folder. Keep it separate from the live host to avoid replaying sends or launches.

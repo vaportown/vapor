@@ -5,7 +5,7 @@
 //! Receipts bind the two orders but never advance the cursor. Keep losing
 //! ciphertexts so a device removal can change a winner without rewriting data.
 
-use super::{Field, Item, Reader, Writer};
+use super::{Field, Item, Pairing, Reader, Writer, group, hex};
 use crate::{
     SqlVal, SqliteConn, VaporStore,
     sqlite_ffi::SqlRow,
@@ -230,11 +230,21 @@ fn append(
     Ok(item)
 }
 
-fn head_binding(conn: &SqliteConn, group: String, head: String) -> Result<String, String> {
+fn head_binding(conn: &SqliteConn, reader: &Reader<'_>) -> Result<String, String> {
+    // An open handle keeps reading a renamed or unlinked file on Unix. The
+    // pin authorizes the file at this path, never a detached copy of it.
+    if !conn.primary_file_current()? {
+        return Err(BAD_HEAD.into());
+    }
     let rows = conn.query(
         "SELECT binding FROM _vapor_sealed_head WHERE id=1 AND group_id=?1 AND head=?2
-         AND binding=(SELECT value FROM _vapor_meta WHERE key='sync_account')",
-        &[group.into(), head.into()],
+         AND binding=(SELECT value FROM _vapor_meta WHERE key='sync_account')
+         AND NOT EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_sealed_device' AND value<>?3)",
+        &[
+            reader.group_id().into(),
+            reader.head().into(),
+            reader.author().into(),
+        ],
     )?;
     Ok(rows.first().ok_or(BAD_HEAD)?.get_string(0))
 }
@@ -244,24 +254,36 @@ impl VaporStore {
     // can install a removal after this caller constructs a reader or writer.
     fn sealed_tx<T>(
         &self,
-        group: String,
-        head: String,
+        reader: &Reader<'_>,
         apply: impl FnOnce(&SqliteConn) -> Result<T, String>,
     ) -> Result<T, String> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.conn.with_tx(|conn| {
-            head_binding(conn, group, head)?;
+            head_binding(conn, reader)?;
             apply(conn)
         })
     }
 
-    /// On first use bind to this account. Further calls require the exact
-    /// previous head and an authenticated extension of it.
+    /// Local chain fixtures also exercise the legacy path before cutover.
+    /// Production admission uses install_sealed_group with a trusted account.
+    #[cfg(any(test, feature = "test-template"))]
     pub fn pin_sealed_head(
         &self,
         reader: &Reader<'_>,
         expected: Option<&str>,
     ) -> Result<(), String> {
+        self.pin_group(reader.chain, expected, None)
+    }
+
+    pub(super) fn pin_group(
+        &self,
+        chain: &vapor_device::Chain,
+        expected: Option<&str>,
+        pairing: Option<Pairing<'_>>,
+    ) -> Result<(), String> {
+        let group = hex(chain.group_id());
+        let head = hex(chain.head().hash());
+        let freezes = group::freezes(chain);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.conn.with_tx(|conn| {
             conn.exec_batch(include_str!("journal.sql"))?;
@@ -270,6 +292,26 @@ impl VaporStore {
                 &[],
             )?;
             let binding = bound.first().ok_or(BAD_HEAD)?.get_string(0);
+            if let Some(pairing) = pairing {
+                let account = serde_json::to_string(&(pairing.origin, pairing.account))
+                    .map_err(|_| BAD_HEAD)?;
+                if account != binding {
+                    return Err(BAD_HEAD.into());
+                }
+                conn.execute(
+                    "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('sync_sealed_device',?1)",
+                    &[pairing.device.as_str().into()],
+                )?;
+                if conn
+                    .query(
+                        "SELECT 1 FROM _vapor_meta WHERE key='sync_sealed_device' AND value=?1",
+                        &[pairing.device.as_str().into()],
+                    )?
+                    .is_empty()
+                {
+                    return Err(BAD_HEAD.into());
+                }
+            }
             let pin = conn.query(
                 "SELECT binding,group_id,head FROM _vapor_sealed_head WHERE id=1",
                 &[],
@@ -279,32 +321,46 @@ impl VaporStore {
                     conn.execute(
                         "INSERT INTO _vapor_sealed_head(id,binding,group_id,head)
                          VALUES(1,?1,?2,?3)",
-                        &[
-                            binding.into(),
-                            reader.group_id().into(),
-                            reader.head().into(),
-                        ],
+                        &[binding.into(), group.as_str().into(), head.as_str().into()],
                     )?;
                 }
                 (Some(row), Some(old))
                     if binding == row.get_string(0)
-                        && reader.group_id() == row.get_string(1)
+                        && group == row.get_string(1)
                         && row.get_string(2) == old
-                        && reader.extends(old) =>
+                        && chain.versions().iter().any(|v| hex(v.hash()) == old) =>
                 {
                     conn.execute(
                         "UPDATE _vapor_sealed_head SET head=?1 WHERE id=1",
-                        &[reader.head().into()],
+                        &[head.as_str().into()],
                     )?;
                 }
                 _ => return Err(BAD_HEAD.into()),
             }
+            // Keep this decision readable by the v1 sender even in a build
+            // without the group verifier. A crash cannot advance the pin and
+            // leave the previous upload authorization in place.
+            // spec[impl sync.sealed.companion-cutover]
+            if group::legacy_ended(chain) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('sync_legacy_off','1')",
+                    &[],
+                )?;
+                conn.execute("DELETE FROM _vapor_meta WHERE key='sync_legacy_head'", &[])?;
+            } else {
+                conn.execute(
+                    "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('sync_legacy_head',?1)",
+                    &[head.as_str().into()],
+                )?;
+            }
             for row in conn.query("SELECT author,ictr,digest FROM _vapor_sealed_freeze", &[])? {
-                if reader.freeze(&row.get_string(0)) != Some((row.get_u64(1), row.get_string(2))) {
+                if freezes.get(&row.get_string(0)).cloned()
+                    != Some((row.get_u64(1), row.get_string(2)))
+                {
                     return Err(BAD_HEAD.into());
                 }
             }
-            for (author, end, digest) in reader.required_freezes() {
+            for (author, (end, digest)) in freezes {
                 if end > MAX_COUNTER {
                     return Err(BAD_HEAD.into());
                 }
@@ -326,14 +382,12 @@ impl VaporStore {
     }
 
     pub fn sealed_progress(&self, reader: &Reader<'_>) -> Result<SealedProgress, String> {
-        self.sealed_tx(reader.group_id(), reader.head(), progress)
+        self.sealed_tx(reader, progress)
     }
 
     /// Reserve a stamp even if the caller crashes before the subsequent edit.
     pub fn sealed_next_stamp(&self, writer: &Writer<'_>, now_ms: u64) -> Result<String, String> {
-        self.sealed_tx(writer.group_id(), writer.head(), |conn| {
-            reserve_stamp(conn, writer, now_ms)
-        })
+        self.sealed_tx(writer.reader(), |conn| reserve_stamp(conn, writer, now_ms))
     }
 
     pub fn queue_sealed_field(
@@ -357,7 +411,7 @@ impl VaporStore {
         clear: &[u8],
         edit: impl FnOnce(&SqliteConn) -> Result<(), String>,
     ) -> Result<Item, String> {
-        self.sealed_tx(writer.group_id(), writer.head(), |conn| {
+        self.sealed_tx(writer.reader(), |conn| {
             let author = writer.author();
             let prior = conn.query(
                 "SELECT payload,digest FROM _vapor_sealed_item WHERE namespace=?1
@@ -379,9 +433,7 @@ impl VaporStore {
     }
 
     pub fn pending_sealed(&self, writer: &Writer<'_>, limit: usize) -> Result<Vec<Item>, String> {
-        self.sealed_tx(writer.group_id(), writer.head(), |conn| {
-            current_pending(conn, writer, limit)
-        })
+        self.sealed_tx(writer.reader(), |conn| current_pending(conn, writer, limit))
     }
 
     /// Read the original signed bytes for explicit recovery. A relay cannot
@@ -393,9 +445,7 @@ impl VaporStore {
         after_ictr: u64,
         limit: usize,
     ) -> Result<Vec<Item>, String> {
-        self.sealed_tx(reader.group_id(), reader.head(), |conn| {
-            pending(conn, author, after_ictr, limit)
-        })
+        self.sealed_tx(reader, |conn| pending(conn, author, after_ictr, limit))
     }
 
     /// Resolve an exact prior revision, including one that lost to a later
@@ -408,7 +458,7 @@ impl VaporStore {
         if !super::digest(digest) {
             return Err(BAD_CHAIN.into());
         }
-        self.sealed_tx(reader.group_id(), reader.head(), |conn| {
+        self.sealed_tx(reader, |conn| {
             let rows = conn.query(
                 "SELECT payload,digest FROM _vapor_sealed_valid WHERE digest=?1",
                 &[digest.into()],
@@ -436,7 +486,7 @@ impl VaporStore {
         if field.blob_refs.len() != 1 || reviewed.is_some_and(|hash| !super::digest(hash)) {
             return Err(BAD_CHAIN.into());
         }
-        self.sealed_tx(reader.group_id(), reader.head(), |conn| {
+        self.sealed_tx(reader, |conn| {
             let rows = conn.query(
                 "SELECT i.payload,i.digest,r.original FROM _vapor_sealed_valid i
                  LEFT JOIN _vapor_sealed_reissue r ON r.replacement=i.digest
@@ -465,7 +515,60 @@ impl VaporStore {
         reader: &Reader<'_>,
         field: &Field,
     ) -> Result<Option<Item>, String> {
-        self.sealed_field(reader, field, None)
+        self.sealed_field(reader, field, None, false)
+    }
+
+    /// A push reply can arrive before the item or its predecessors. Test
+    /// the exact winner and the contiguous pull cursor in the same snapshot.
+    // spec[impl crypto.sync.column-sealed]
+    pub fn sealed_delivered(&self, reader: &Reader<'_>, item: &Item) -> Result<bool, String> {
+        Ok(self.sealed_field(reader, &item.field, None, true)?.as_ref() == Some(item))
+    }
+
+    /// Return one page of independently retrievable file references. Choose
+    /// the winner before checking delivery so a pending edit hides the old
+    /// reference. The ordering key is a random identifier, never a file name.
+    // spec[impl files.sync.encrypted-blocks+2]
+    pub fn sealed_files_after(
+        &self,
+        reader: &Reader<'_>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Item>, String> {
+        if !(1..=100).contains(&limit) || after.is_some_and(|k| !super::digest(k)) {
+            return Err(BAD_SEQ.into());
+        }
+        self.sealed_tx(reader, |conn| {
+            let rows = conn.query(
+                "SELECT i.payload,i.digest,i.pk,i.col_hlc FROM _vapor_sealed_valid i
+                 WHERE i.namespace='personal' AND i.table_name='file' AND i.col_name='manifest'
+                   AND i.pk>?1
+                   AND json_array_length(i.payload,'$.field.blob_refs')=1
+                   AND i.server_seq BETWEEN 1 AND (SELECT cursor FROM _vapor_sealed_head WHERE id=1)
+                   AND NOT EXISTS (SELECT 1 FROM _vapor_sealed_valid n
+                       WHERE n.namespace=i.namespace AND n.table_name=i.table_name
+                         AND n.pk=i.pk AND n.col_name=i.col_name AND n.col_hlc>i.col_hlc)
+                 ORDER BY i.pk LIMIT ?2",
+                &[after.unwrap_or("").into(), (limit as u64).into()],
+            )?;
+            rows.iter()
+                .map(|row| {
+                    let item = load(row)?;
+                    let field = &item.field;
+                    if field.namespace != "personal"
+                        || field.table_name != "file"
+                        || field.col_name != "manifest"
+                        || field.pk != row.get_string(2)
+                        || field.col_hlc != row.get_string(3)
+                        || field.blob_refs.len() != 1
+                    {
+                        return Err(BAD_CHAIN.into());
+                    }
+                    reader.open(&item)?;
+                    Ok(item)
+                })
+                .collect()
+        })
     }
 
     /// A delayed replacement can arrive between an attachment and its
@@ -476,7 +579,7 @@ impl VaporStore {
         reader: &Reader<'_>,
         item: &Item,
     ) -> Result<Option<Item>, String> {
-        self.sealed_field(reader, &item.field, Some(item))
+        self.sealed_field(reader, &item.field, Some(item), false)
     }
 
     fn sealed_field(
@@ -484,18 +587,26 @@ impl VaporStore {
         reader: &Reader<'_>,
         field: &Field,
         before: Option<&Item>,
+        delivered: bool,
     ) -> Result<Option<Item>, String> {
-        self.sealed_tx(reader.group_id(), reader.head(), |conn| {
+        self.sealed_tx(reader, |conn| {
             let mut params = fields(field);
             params[4] = (1 + u64::from(before.is_some())).into();
             let rows = conn.query(
-                "SELECT payload,digest FROM _vapor_sealed_valid WHERE namespace=?1
+                "SELECT payload,digest,col_hlc,
+                 server_seq BETWEEN 1 AND (SELECT cursor FROM _vapor_sealed_head WHERE id=1)
+                 FROM _vapor_sealed_valid WHERE namespace=?1
                 AND table_name=?2 AND pk=?3 AND col_name=?4 ORDER BY col_hlc DESC LIMIT ?5",
                 &params,
             )?;
+            if delivered && rows.first().is_none_or(|row| row.get_u64(3) != 1) {
+                return Ok(None);
+            }
             let mut versions = rows.iter().map(|row| -> Result<Item, String> {
                 let item = load(row)?;
-                if fields(&item.field)[..4] != params[..4] {
+                if fields(&item.field)[..4] != params[..4]
+                    || item.field.col_hlc != row.get_string(2)
+                {
                     return Err(BAD_CHAIN.into());
                 }
                 reader.open(&item)?;
@@ -583,7 +694,18 @@ impl VaporStore {
     /// A missing pin, an account change, or a storage error denies the read.
     pub fn sealed_head_matches(&self, reader: &Reader<'_>) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        head_binding(&guard.conn, reader.group_id(), reader.head()).is_ok()
+        head_binding(&guard.conn, reader).is_ok()
+    }
+
+    /// A separate library handle must see the same live primary and must
+    /// have released any transaction before the next object request.
+    pub fn sealed_source_matches(
+        &self,
+        reader: &Reader<'_>,
+        source: &vapor_os::rusqlite::Connection,
+    ) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.conn.same_primary(source) && head_binding(&guard.conn, reader).is_ok()
     }
 
     /// Match an outbound request to the origin and account pinned by
@@ -596,8 +718,7 @@ impl VaporStore {
             return false;
         };
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        head_binding(&guard.conn, reader.group_id(), reader.head())
-            .is_ok_and(|binding| binding == expected)
+        head_binding(&guard.conn, reader).is_ok_and(|binding| binding == expected)
     }
 
     /// Pull pages must be contiguous. Reapplying a committed page is safe.
@@ -638,7 +759,7 @@ impl VaporStore {
             .saturating_add(SKEW_BOUND_MS)
             .min(MAX_MS - 1);
         let cap = cap_ms * 10_000 + 9_999;
-        self.sealed_tx(reader.group_id(), reader.head(), |conn| {
+        self.sealed_tx(reader, |conn| {
             conn.execute(
                 "UPDATE _vapor_sealed_item SET held=0 WHERE held=1 AND stamp<=?1",
                 &[cap.into()],

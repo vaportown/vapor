@@ -5,6 +5,116 @@ CREATE TABLE IF NOT EXISTS _vapor_sync_flags (
     deferred_group INTEGER
 );
 
+-- The first desktop exchange adopts review with both sets empty. Each decision
+-- replaces the entire policy. The sequence ceiling separates the queued edits
+-- from future ones, even when the last sent row has left the outbox.
+CREATE TABLE IF NOT EXISTS _vapor_upload_grant (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    binding TEXT,
+    generation TEXT NOT NULL DEFAULT (hex(randomblob(32))),
+    changes INTEGER NOT NULL DEFAULT 0 CHECK(typeof(changes)='integer'),
+    through INTEGER NOT NULL DEFAULT 0 CHECK(through>=0),
+    queued INTEGER NOT NULL DEFAULT 0 CHECK(queued BETWEEN 0 AND 7),
+    future INTEGER NOT NULL DEFAULT 0 CHECK(future BETWEEN 0 AND 7)
+);
+
+-- A replacement carries the full row. Keep a skipped record local across
+-- coalescing, deferred retries, and restarts, until the next decision.
+CREATE TABLE IF NOT EXISTS _vapor_upload_skip (
+    record TEXT PRIMARY KEY
+) WITHOUT ROWID;
+
+-- A scheduling index, never authority. A skipped backlog must not be walked
+-- at every poll. Every read from this index rechecks the current selection.
+CREATE TABLE IF NOT EXISTS _vapor_upload_ready (
+    local_seq INTEGER PRIMARY KEY REFERENCES _vapor_outbox(local_seq) ON DELETE CASCADE
+);
+
+-- The preview includes the sequence high-water and counts. In-place repairs
+-- can change a queued payload without changing either one. Invalidate the
+-- preview and withhold any previously reviewed version of that record.
+CREATE TRIGGER IF NOT EXISTS trg_upload_repair AFTER UPDATE ON _vapor_outbox
+WHEN EXISTS (SELECT 1 FROM _vapor_upload_grant)
+BEGIN
+    UPDATE _vapor_upload_grant SET changes=changes+1;
+    INSERT OR IGNORE INTO _vapor_upload_skip
+        SELECT json_array(NEW.namespace,NEW.table_name,NEW.pk) FROM _vapor_upload_grant
+        WHERE OLD.local_seq<=through OR NEW.local_seq<=through;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_upload_reuse AFTER INSERT ON _vapor_outbox
+WHEN EXISTS (SELECT 1 FROM _vapor_upload_grant)
+BEGIN
+    INSERT OR IGNORE INTO _vapor_upload_skip
+        SELECT json_array(NEW.namespace,NEW.table_name,NEW.pk) FROM _vapor_upload_grant
+        WHERE NEW.local_seq<=through;
+    UPDATE _vapor_upload_grant SET changes=changes+1;
+END;
+
+-- Category bits are UploadKind in replication/uploads.rs. Unknown tables and
+-- malformed facet keys have no bit. Each queue operation has one category.
+CREATE VIEW IF NOT EXISTS _vapor_upload_categories AS
+SELECT local_seq, namespace, table_name, pk, envelope_json,
+    CASE
+    WHEN local_seq<=0 OR typeof(pk)<>'text' OR length(CAST(pk AS BLOB)) NOT BETWEEN 1 AND 1024
+        OR op NOT IN ('upsert','delete') THEN 0
+    WHEN namespace='core' AND table_name='core_tasks' THEN 1
+    WHEN namespace='plugin:forum' AND table_name IN
+        ('threads','posts','tasks','questions','decisions','answer_revisions') THEN 2
+    WHEN namespace='core' AND table_name='core_plugins' THEN 4
+    WHEN namespace='core' AND table_name='core_record_facets'
+        AND length(CAST(pk AS BLOB))<=320 AND json_valid(pk) THEN
+        CASE WHEN json_array_length(pk)=3 AND json_type(pk,'$[1]')='text'
+            AND json_type(pk,'$[2]')='text'
+            AND length(CAST(json_extract(pk,'$[1]') AS BLOB)) BETWEEN 1 AND 192
+            AND length(CAST(json_extract(pk,'$[2]') AS BLOB)) BETWEEN 1 AND 96
+            AND pk=json_array(json_extract(pk,'$[0]'),
+                json_extract(pk,'$[1]'),json_extract(pk,'$[2]')) THEN
+            CASE json_extract(pk,'$[0]') WHEN 'session' THEN 1 WHEN 'forum_post' THEN 2
+                WHEN 'account' THEN 4 WHEN 'project' THEN 4 ELSE 0 END
+        ELSE 0 END
+    ELSE 0 END AS category
+FROM _vapor_outbox;
+
+-- A new decision can repeat the text of a skipped question as its title.
+-- Apply holds to the source record as well as the individual edit. Look
+-- up the immutable answer and post locally. Orphaned children stay local.
+CREATE VIEW IF NOT EXISTS _vapor_upload_sources AS
+SELECT c.local_seq, c.category,
+    CASE WHEN c.category<>0 THEN json_array(c.namespace,c.table_name,c.pk) END AS record,
+    CASE
+    WHEN c.category=0 THEN NULL
+    WHEN c.category=1 AND c.table_name='core_record_facets'
+        THEN json_array('core','core_tasks',json_extract(c.pk,'$[1]'))
+    WHEN c.category=2 AND c.table_name IN ('posts','core_record_facets') THEN
+        (SELECT json_array('plugin:forum','threads',thread_id) FROM plugin_forum__posts
+         WHERE id=CASE c.table_name WHEN 'posts' THEN c.pk ELSE json_extract(c.pk,'$[1]') END)
+    WHEN c.category=2 AND c.table_name='answer_revisions' THEN
+        (SELECT json_array('plugin:forum','questions',question_id)
+         FROM plugin_forum__answer_revisions WHERE id=c.pk)
+    WHEN c.category=2 AND c.table_name='decisions' AND json_valid(c.envelope_json) THEN
+        CASE WHEN json_extract(c.envelope_json,'$.answer_revision_id') IS NOT NULL THEN
+            (SELECT json_array('plugin:forum','questions',question_id)
+             FROM plugin_forum__answer_revisions
+             WHERE id=json_extract(c.envelope_json,'$.answer_revision_id'))
+        ELSE json_array(c.namespace,c.table_name,c.pk) END
+    ELSE json_array(c.namespace,c.table_name,c.pk) END AS source
+FROM _vapor_upload_categories c;
+
+CREATE VIEW IF NOT EXISTS _vapor_upload_selection AS
+SELECT q.local_seq, CASE WHEN q.source IS NULL THEN 0 ELSE q.category END AS category,
+    ((q.category & CASE WHEN q.local_seq<=g.through THEN g.queued ELSE g.future END)<>0
+        AND q.source IS NOT NULL
+        AND q.record NOT IN (SELECT record FROM _vapor_upload_skip)
+        AND q.source NOT IN (SELECT record FROM _vapor_upload_skip)
+        AND (q.local_seq<=g.through OR NOT EXISTS
+            (SELECT 1 FROM _vapor_sync_conflicts WHERE rebase_seq=q.local_seq))) AS approved
+FROM _vapor_upload_sources q JOIN _vapor_upload_grant g ON g.id=1;
+
+CREATE VIEW IF NOT EXISTS _vapor_upload_dispatch AS
+SELECT r.local_seq FROM _vapor_upload_ready r
+CROSS JOIN _vapor_upload_selection s ON s.local_seq=r.local_seq
+WHERE s.approved AND r.local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred);
+
 -- One small receipt per missing icon in this account. Keep neither payloads
 -- nor session identifiers. Repeated pages do not restart the retry timer.
 CREATE TABLE IF NOT EXISTS _vapor_icon_repairs (

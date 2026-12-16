@@ -783,6 +783,14 @@ impl DaemonState {
             .unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Makes the choice of the `--relay-content` launch option: the relay
+    /// connection may carry prompts, paths, and other content until a signed
+    /// cutover withdraws it. Without this call the relay reads status only.
+    pub fn with_relay_content(self) -> Self {
+        self.sync_activity().relay_content = true;
+        self
+    }
+
     pub(crate) fn database_path(&self) -> Option<PathBuf> {
         let legacy = self.inner.tasks_path.as_ref()?;
         let home = default_home_dir();

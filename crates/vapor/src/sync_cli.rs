@@ -13,13 +13,26 @@ use std::{
 use vapor_os::secrets::Zeroizing;
 use vapor_store::replication::{SyncIssue, SyncQueueStatus};
 
+mod uploads;
+
 const HELP: &str = "Inspect sync on this host from your own terminal.
 
   vapor sync status [--json] [--after <number>] [--questions-after <question-id>]
+  vapor sync preview [--json]
+  vapor sync uploads <preview-id> [--queued <categories>] [--future <categories>]
+  vapor sync pause
   vapor sync retry <number>
   vapor sync export <number> --to <new-file>
   vapor sync answers <question-id> --project <project>
   vapor sync select-answer <question-id> --project <project> --expected <selected-id> --version <version> --choose <revision-id>
+
+Preview the pinned Vapor account, relay, and queued sizes before approving
+uploads. The relay can read this data, including Forum posts and plugin
+packages. Use sessions, forum, or plugins, separated by commas. For example,
+'vapor sync uploads <preview-id> --queued sessions --future sessions' selects
+both pending and future session edits. Each choice replaces both lists.
+Skipped records stay local until reviewed. Pause stops new uploads. Requests
+in progress may finish. Downloads and live relay access are separate.
 
 Status lists up to 100 deferred or conflicting edits and 100 questions with
 unresolved answers. Use the number beside an exportable edit to save its scrubbed JSON
@@ -35,6 +48,7 @@ const USAGE: &str = "Run 'vapor sync --help' for usage.";
 #[derive(Debug, PartialEq)]
 enum Action<'a> {
     Help,
+    Uploads(uploads::Command<'a>),
     Status {
         json: bool,
         after: i64,
@@ -55,6 +69,7 @@ fn number(value: &str) -> Result<i64, String> {
 fn parse<'a>(args: &'a [&'a str]) -> Result<Action<'a>, String> {
     Ok(match args {
         [] | ["-h" | "--help" | "help"] => Action::Help,
+        ["preview" | "uploads" | "pause", ..] => Action::Uploads(uploads::parse(args)?),
         ["status", tail @ ..] => {
             let mut after = 0;
             let mut questions_after = None;
@@ -128,6 +143,10 @@ async fn request(path: &str, body: Option<Value>) -> Result<Vec<u8>, String> {
         200 => Ok(response.body),
         401 | 403 => Err("Run this command as the person who owns the local daemon.".into()),
         404 => Err("The local daemon could not find that edit or command.".into()),
+        409 if path == "/v2/sync/uploads" => Err(
+            "Uploads unchanged. Check the account and pending edits with 'vapor sync preview'."
+                .into(),
+        ),
         409 => {
             Err("The edit changed or cannot be retried. Read the latest status or answers.".into())
         }
@@ -141,6 +160,7 @@ async fn request(path: &str, body: Option<Value>) -> Result<Vec<u8>, String> {
 #[derive(Deserialize)]
 struct Report {
     queue: SyncQueueStatus,
+    uploads: Option<vapor_store::replication::UploadPreview>,
     issues: Vec<SyncIssue>,
     activity: Activity,
     next_after: Option<i64>,
@@ -150,6 +170,8 @@ struct Report {
 #[derive(Deserialize)]
 struct Activity {
     enabled: bool,
+    relay_enabled: Option<bool>,
+    relay_content: Option<bool>,
     last_pull_secs: Option<u64>,
     transfer_problem: Option<String>,
     push_problem: Option<String>,
@@ -170,6 +192,7 @@ fn render(report: Report, now: u64) -> String {
     use std::fmt::Write;
     let Report {
         queue,
+        uploads,
         issues,
         activity,
         next_after,
@@ -186,6 +209,22 @@ fn render(report: Report, now: u64) -> String {
     );
     if let Some(pulled) = activity.last_pull_secs {
         let _ = write!(text, "   Last pull {}", age(pulled, now));
+    }
+    let relay = match (activity.relay_enabled, activity.relay_content) {
+        (Some(false), _) => "off",
+        (Some(true), Some(true)) => "content enabled. The relay can read prompts and paths.",
+        (Some(true), Some(false)) => "status and IDs. Paired views have separate permissions.",
+        _ => "unknown on this daemon",
+    };
+    let _ = write!(text, "\nLive relay   {relay}");
+    if let Some(view) = uploads {
+        let _ = write!(
+            text,
+            "\n{}\nReview with 'vapor sync preview'.",
+            uploads::summary(&view)
+        );
+    } else {
+        text.push_str("\nThis daemon does not report upload choices. Check its sync settings.");
     }
     if let Some(ms) = queue.oldest_pending_ms {
         let _ = write!(text, "\nOldest pending edit {}", age(ms / 1000, now));
@@ -208,7 +247,10 @@ fn render(report: Report, now: u64) -> String {
             "retry or export"
         } else if matches!(
             i.reason.as_str(),
-            "package needs review" | "invalid queued envelope" | "invalid queued columns"
+            "package needs review"
+                | "invalid queued envelope"
+                | "invalid queued columns"
+                | "invalid queued key"
         ) {
             "manual review on this host"
         } else {
@@ -272,6 +314,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     match parse(&args)? {
         Action::Help => println!("{HELP}"),
+        Action::Uploads(command) => uploads::run(command).await?,
         Action::Status {
             json,
             after,
@@ -335,11 +378,49 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 mod tests {
     use super::*;
     #[test]
+    fn upload_choices_require_an_exact_preview_and_explicit_categories() {
+        let revision = "1a".repeat(32);
+        assert!(parse(&["preview"]).is_ok());
+        assert!(parse(&["preview", "--json"]).is_ok());
+        assert!(
+            parse(&[
+                "uploads",
+                &revision,
+                "--queued",
+                "sessions,forum",
+                "--future",
+                "sessions"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["uploads", &revision, "--future", "plugins"]).is_ok());
+        assert!(parse(&["pause"]).is_ok());
+        for bad in [
+            &["uploads", "invalid", "--queued", "forum"][..],
+            &["uploads", &revision],
+            &["uploads", &revision, "--queued", "unknown"],
+            &["uploads", &revision, "--queued", ""],
+            &["uploads", &revision, "--future", "forum,"],
+            &["uploads", &revision, "--queued", "forum,forum"],
+            &[
+                "uploads", &revision, "--future", "forum", "--future", "plugins",
+            ],
+            &[
+                "uploads", &revision, "--queued", "plugins", "--queued", "sessions",
+            ],
+            &["pause", "forum"],
+            &["preview", "--all"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
     fn unavailable_exports_require_manual_review() {
         for reason in [
             "package needs review",
             "invalid queued envelope",
             "invalid queued columns",
+            "invalid queued key",
         ] {
             let status = render(
                 serde_json::from_value(json!({

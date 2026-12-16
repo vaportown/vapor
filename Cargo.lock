@@ -4465,8 +4465,10 @@ dependencies = [
 name = "vapor-device"
 version = "0.7.39"
 dependencies = [
+ "base64 0.22.1",
  "proptest",
  "ring",
+ "serde",
  "serde_json",
 ]
 
@@ -4584,11 +4586,7 @@ dependencies = [
 name = "vapor-relay-verifier"
 version = "0.7.39"
 dependencies = [
- "base64 0.22.1",
  "getrandom 0.2.17",
- "ring",
- "serde",
- "serde_json",
  "vapor-device",
 ]
 

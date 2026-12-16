@@ -2,11 +2,32 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Synthetic authors for test builds. Never reuse these public test seeds.
-use super::{DeviceKeys, Writer};
+use super::{Advertisement, DeviceKeys, Writer};
 use vapor_device::{Cap, Chain, Hash, Hlc, HostId, JoinVia, RecoveryKeys, ServedAt};
 
 pub fn clock(n: u64) -> Hlc {
     Hlc::parse(&format!("{n:013}0000-1111111111111111")).unwrap()
+}
+
+/// Wire packets for the client and Wasm verifier. Only the signed legacy
+/// cutoff requires the previous head's capability statements in this fixture.
+pub fn packets(chain: &Chain, cutoff: &[Advertisement]) -> Vec<Vec<u8>> {
+    chain
+        .versions()
+        .iter()
+        .map(|v| {
+            let record = String::from_utf8(v.version().encode()).unwrap();
+            let ads = if matches!(v.version().change, vapor_device::Change::LegacyOff) {
+                cutoff
+            } else {
+                &[]
+            };
+            serde_json::to_vec(&serde_json::json!({
+                "record":record, "advertisements":ads
+            }))
+            .unwrap()
+        })
+        .collect()
 }
 
 pub fn pair() -> (Chain, DeviceKeys, DeviceKeys) {

@@ -1,0 +1,414 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Local upload choices apply to the desktop v1 outbox. A linked account
+//! authorizes reads. Only a reviewed destination and selection allow writes.
+use super::{VaporStore, queue, receipts};
+use crate::{SqliteConn, hex_encode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use vapor_proto::SyncOp;
+
+const CHANGED: &str = "Sync choices changed. Review pending uploads again.";
+const MOVED: &str = "The database file moved while open. Restart Vapor before syncing.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum UploadKind {
+    Sessions = 1,
+    Forum = 2,
+    Plugins = 4,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadCategory {
+    pub category: UploadKind,
+    /// Includes deferred edits, which require a separate retry.
+    pub queued: u64,
+    /// Stored UTF-8 envelope bytes. Excludes detached objects and framing.
+    pub bytes: u64,
+    pub deferred: u64,
+    /// Includes any approved edits waiting for a retry.
+    pub approved: u64,
+    pub future: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPreview {
+    pub origin: Option<String>,
+    pub account: Option<String>,
+    pub legacy_off: bool,
+    /// An opaque, local comparison value. A choice is valid for this view only.
+    pub revision: String,
+    pub categories: Vec<UploadCategory>,
+    pub unclassified: u64,
+}
+
+fn mask(kinds: &[UploadKind]) -> Result<i64, String> {
+    let bits = kinds.iter().fold(0i64, |bits, &kind| bits | kind as i64);
+    if bits.count_ones() as usize != kinds.len() {
+        return Err("Choose each sync category once.".into());
+    }
+    Ok(bits)
+}
+
+// spec[impl sync.sealed.companion-cutover]
+// Also runs in binaries without sealed-sync. An older pin has no verified
+// legacy decision. A signed head must permit legacy writes before resuming.
+fn legacy(conn: &SqliteConn) -> Result<(bool, Option<String>), String> {
+    // An open handle keeps reading a renamed or unlinked file on Unix. The
+    // person's choices and the signed cutover follow the file at this path.
+    if !conn.primary_file_current()? {
+        return Err(MOVED.into());
+    }
+    // A value of any other storage class reads as absent. Count it as a
+    // decision that cannot be verified, which ends legacy writes.
+    let state = conn.query_cached(
+        "SELECT EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_legacy_off'
+                    OR (key='sync_legacy_head' AND typeof(value)<>'text')),
+                (SELECT value FROM _vapor_meta WHERE key='sync_legacy_head'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_vapor_sealed_head')",
+        &[],
+    )?;
+    let state = &state[0];
+    let verified = state.get_opt_string(1);
+    let head = if state.get_i64(2) == 1 {
+        conn.query_cached("SELECT head FROM _vapor_sealed_head WHERE id=1", &[])?
+            .first()
+            .map(|r| r.get_string(0))
+    } else {
+        None
+    };
+    let valid = head.as_ref().is_none_or(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    });
+    Ok((state.get_i64(0) == 1 || !valid || verified != head, head))
+}
+
+/// Display only a pinned transport origin and an account identifier. Treat a
+/// malformed or obsolete pin as unbound, even when its text parses as JSON.
+fn destination(raw: &str) -> Option<(String, String)> {
+    let (origin, account): (String, String) = serde_json::from_str(raw).ok()?;
+    let uri: http::Uri = origin.parse().ok()?;
+    let host = uri.host()?;
+    let secure = uri.scheme_str() == Some("https")
+        || (uri.scheme_str() == Some("http")
+            && host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()));
+    (secure
+        && !uri.authority()?.as_str().contains('@')
+        && matches!(uri.path(), "/" | "")
+        && uri.query().is_none()
+        && !origin.contains('#')
+        && origin.len() <= 2048
+        && !host.is_empty()
+        && (1..=256).contains(&account.len())
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:@+".contains(&b)))
+    .then_some((origin, account))
+}
+
+/// Snapshot held across network waits. A pause followed by reapproval of
+/// identical choices must invalidate an outstanding batch.
+#[derive(PartialEq, Eq)]
+pub(super) struct Permit {
+    destination: Option<(String, String)>,
+    generation: Option<String>,
+    head: Option<String>,
+    legacy_off: bool,
+    active: bool,
+    future: i64,
+}
+
+impl Permit {
+    fn load(conn: &SqliteConn) -> Result<Self, String> {
+        let (legacy_off, head) = legacy(conn)?;
+        let state = conn.query_cached(
+            "SELECT (SELECT value FROM _vapor_meta WHERE key='sync_account'),
+                (SELECT generation FROM _vapor_upload_grant),
+                (SELECT binding FROM _vapor_upload_grant),
+                (SELECT future FROM _vapor_upload_grant),
+                EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_review_required'),
+                EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_account')",
+            &[],
+        )?;
+        let row = &state[0];
+        let account = row.get_opt_string(0);
+        let destination = account.as_deref().and_then(destination);
+        let generation = row.get_opt_string(1);
+        // Only a store with no pin at all is unbound. A pin stored as a
+        // blob or number has no text to read and no destination to trust.
+        let active = !legacy_off
+            && (row.get_i64(5) == 0 || destination.is_some())
+            && match &generation {
+                Some(_) => account.is_some() && account == row.get_opt_string(2),
+                None => row.get_i64(4) == 0,
+            };
+        Ok(Self {
+            destination,
+            generation,
+            head,
+            legacy_off,
+            active,
+            future: row.get_i64(3),
+        })
+    }
+
+    pub(super) fn begin(db: &VaporStore) -> Result<Option<Self>, String> {
+        let guard = db.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _snapshot = guard.conn.read_snapshot()?;
+        let current = Self::load(&guard.conn)?;
+        Ok(current.active.then_some(current))
+    }
+
+    pub(super) fn reviewed(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    /// Check the grant, row identity, and exact bytes immediately before
+    /// handing a PUT or POST to the transport. Never await with SQLite locked.
+    pub(super) fn check(&self, db: &VaporStore, ops: &[SyncOp]) -> Result<(), String> {
+        let guard = db.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let conn = &guard.conn;
+        let _snapshot = conn.read_snapshot()?;
+        if Self::load(conn)? != *self {
+            return Err(CHANGED.into());
+        }
+        if self.reviewed() {
+            for op in ops {
+                if conn
+                    .query_cached(
+                        "SELECT 1 FROM _vapor_upload_dispatch WHERE local_seq=?1",
+                        &[op.local_seq.into()],
+                    )?
+                    .is_empty()
+                {
+                    return Err(CHANGED.into());
+                }
+                let current = queue::read_op(conn, op.local_seq)?.ok_or(CHANGED)?;
+                if !receipts::matches_sent(&current, op)? {
+                    return Err(CHANGED.into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn initialize(conn: &SqliteConn) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('sync_review_required','1')",
+        &[],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO _vapor_upload_grant(id) VALUES(1)",
+        &[],
+    )?;
+    Ok(())
+}
+
+fn preview(conn: &SqliteConn) -> Result<(UploadPreview, i64), String> {
+    let permit = Permit::load(conn)?;
+    let (origin, account) = permit.destination.unzip();
+    let mut view = UploadPreview {
+        origin,
+        account,
+        legacy_off: permit.legacy_off,
+        revision: String::new(),
+        unclassified: 0,
+        categories: [UploadKind::Sessions, UploadKind::Forum, UploadKind::Plugins]
+            .into_iter()
+            .map(|category| UploadCategory {
+                category,
+                queued: 0,
+                bytes: 0,
+                deferred: 0,
+                approved: 0,
+                future: permit.active && permit.future & category as i64 != 0,
+            })
+            .collect(),
+    };
+    for row in conn.query_cached(
+        "SELECT category, count(*), sum(length(CAST(q.envelope_json AS BLOB))),
+                count(d.local_seq), sum(approved)
+         FROM _vapor_upload_selection s JOIN _vapor_outbox q USING(local_seq)
+         LEFT JOIN _vapor_sync_deferred d USING(local_seq) GROUP BY category",
+        &[],
+    )? {
+        if let Some(group) = view
+            .categories
+            .iter_mut()
+            .find(|g| g.category as i64 == row.get_i64(0))
+        {
+            group.queued = row.get_u64(1);
+            group.bytes = row.get_u64(2);
+            group.deferred = row.get_u64(3);
+            if permit.active {
+                group.approved = row.get_u64(4);
+            }
+        } else {
+            view.unclassified += row.get_u64(1);
+        }
+    }
+    let high = conn.query_cached(
+        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='_vapor_outbox'),0), changes
+         FROM _vapor_upload_grant WHERE id=1",
+        &[],
+    )?;
+    let counters = high.first().ok_or(CHANGED)?;
+    let through = counters.get_i64(0);
+    // Never hash private content into the view. A grant nonce, account,
+    // high-water, and mutation counter distinguish equal-sized revisions.
+    let raw = serde_json::to_vec(&(
+        &view,
+        through,
+        counters.get_i64(1),
+        permit.generation,
+        permit.head,
+    ))
+    .map_err(|_| CHANGED)?;
+    view.revision = hex_encode(&Sha256::digest(raw));
+    Ok((view, through))
+}
+
+impl VaporStore {
+    /// The live and durable senders share a one-way cutover. A build without
+    /// the optional verifier must honor the last verified decision too.
+    // spec[impl sync.sealed.companion-cutover]
+    pub fn legacy_content_allowed(&self) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _snapshot = guard.conn.read_snapshot()?;
+        Ok(!legacy(&guard.conn)?.0)
+    }
+
+    /// Adopt once, including on a read-only first cycle. The ordinary paired
+    /// exchange cannot bypass an adopted desktop's choices.
+    pub(super) fn require_upload_review(&self) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .conn
+            .query_cached(
+                "SELECT 1 FROM _vapor_upload_grant WHERE id=1
+             AND EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_review_required')",
+                &[],
+            )?
+            .is_empty()
+        {
+            guard.conn.with_tx(initialize)?;
+        }
+        Ok(())
+    }
+
+    /// Count pending records locally without disclosing keys or their contents.
+    pub fn sync_upload_preview(&self) -> Result<UploadPreview, String> {
+        self.require_upload_review()?;
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _snapshot = guard.conn.read_snapshot()?;
+        preview(&guard.conn).map(|p| p.0)
+    }
+
+    /// Replace both sets in the same transaction that checks the preview.
+    pub fn set_sync_uploads(
+        &self,
+        revision: &str,
+        queued: &[UploadKind],
+        future: &[UploadKind],
+    ) -> Result<UploadPreview, String> {
+        let (queued, future) = (mask(queued)?, mask(future)?);
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.conn.with_tx(|conn| {
+            let (prior, through) = preview(conn)?;
+            if prior.revision != revision || ((queued | future) != 0 && (prior.legacy_off || prior.account.is_none())) {
+                return Err(CHANGED.into());
+            }
+            conn.execute("DELETE FROM _vapor_upload_skip", &[])?;
+            if future & !queued != 0 {
+                conn.execute(
+                    "INSERT OR IGNORE INTO _vapor_upload_skip(record)
+                     SELECT record FROM _vapor_upload_sources WHERE (category & ?1)<>0
+                     UNION ALL SELECT source FROM _vapor_upload_sources
+                     WHERE source IS NOT NULL AND (category & ?1)<>0",
+                    &[(future & !queued).into()],
+                )?;
+            }
+            conn.execute(
+                "UPDATE _vapor_upload_grant SET binding=(SELECT value FROM _vapor_meta WHERE key='sync_account'),
+                 generation=hex(randomblob(32)),changes=0,through=?1,queued=?2,future=?3 WHERE id=1",
+                &[through.into(), queued.into(), future.into()],
+            )?;
+            conn.execute("DELETE FROM _vapor_upload_ready", &[])?;
+            if queued != 0 {
+                conn.execute(
+                    "INSERT INTO _vapor_upload_ready SELECT local_seq FROM _vapor_upload_selection WHERE approved",
+                    &[],
+                )?;
+            }
+            // Compiling a trigger that reads the selection costs every writer.
+            // Install it only when the person chooses future edits.
+            if future != 0 {
+                conn.exec_batch(
+                    "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
+                     WHEN EXISTS(SELECT 1 FROM _vapor_upload_grant WHERE NEW.local_seq>through AND future<>0)
+                     BEGIN
+                        INSERT OR IGNORE INTO _vapor_upload_ready
+                            SELECT local_seq FROM _vapor_upload_selection
+                            WHERE local_seq=NEW.local_seq AND approved;
+                     END;",
+                )?;
+            }
+            preview(conn).map(|p| p.0)
+        })
+    }
+
+    /// Withdrawal never depends on a preview that can go stale during a sync.
+    pub fn pause_sync_uploads(&self) -> Result<UploadPreview, String> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.conn.with_tx(|conn| {
+            initialize(conn)?;
+            conn.execute(
+                "UPDATE _vapor_upload_grant SET binding=NULL,generation=hex(randomblob(32)),
+                 changes=0,queued=0,future=0 WHERE id=1 AND (binding IS NOT NULL
+                     OR EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_account'))",
+                &[],
+            )?;
+            conn.execute("DELETE FROM _vapor_upload_skip", &[])?;
+            conn.execute("DELETE FROM _vapor_upload_ready", &[])?;
+            Ok(())
+        })?;
+        // An unreadable destination must not roll back a withdrawal.
+        let _snapshot = guard.conn.read_snapshot()?;
+        preview(&guard.conn).map(|p| p.0)
+    }
+
+    pub fn has_approved_ops(&self) -> Result<bool, String> {
+        self.has_uploads(true)
+    }
+
+    /// A paired subscriber must stop scheduling writes after cutover, even
+    /// with a nonempty v1 outbox. Reviewed stores also exclude skipped rows.
+    pub fn has_sendable_ops(&self) -> Result<bool, String> {
+        self.has_uploads(false)
+    }
+
+    fn has_uploads(&self, require_review: bool) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _snapshot = guard.conn.read_snapshot()?;
+        let permit = Permit::load(&guard.conn)?;
+        if !permit.active || require_review && !permit.reviewed() {
+            return Ok(false);
+        }
+        let sql = if permit.reviewed() {
+            "SELECT 1 FROM _vapor_upload_dispatch LIMIT 1"
+        } else {
+            "SELECT 1 FROM _vapor_outbox WHERE local_seq NOT IN
+             (SELECT local_seq FROM _vapor_sync_deferred) LIMIT 1"
+        };
+        Ok(!guard.conn.query_cached(sql, &[])?.is_empty())
+    }
+}

@@ -6,6 +6,10 @@ use serde_json::json;
 use std::task::{Context, Poll, Waker};
 use vapor_proto::{ForumQuestionAudience, HlcStamp, SyncOp};
 
+mod uploads;
+
+type Response<'a> = dyn Fn(&str, &str, Vec<u8>) -> Result<Vec<u8>, String> + Sync + 'a;
+
 struct Relay<F>(F);
 
 impl<F: Fn(&str, &str, Vec<u8>) -> Result<Vec<u8>, String> + Sync> ReplicaTransport for Relay<F> {
@@ -26,7 +30,8 @@ fn run(
     send: bool,
     call: impl Fn(&str, &str, Vec<u8>) -> Result<Vec<u8>, String> + Sync,
 ) -> ExchangePage {
-    let relay = Relay(call);
+    // Compile the async exchange once for all failure schedules.
+    let relay = Relay(&call as &Response<'_>);
     let mut future = std::pin::pin!(exchange(&relay, db, "laptop", pull, send));
     let mut context = Context::from_waker(Waker::noop());
     let Poll::Ready(result) = future.as_mut().poll(&mut context) else {
@@ -40,6 +45,36 @@ fn receipt(body: &[u8]) -> Result<Vec<u8>, String> {
     Ok(json!({"accepted": request.ops.len(), "serverSeq": 42})
         .to_string()
         .into_bytes())
+}
+
+// spec[verify sync.sealed.companion-cutover]
+#[test]
+fn a_legacy_sender_cannot_publish_after_sealed_cutover() {
+    for pin in [
+        "INSERT INTO _vapor_meta(key,value) VALUES('sync_legacy_off','1')",
+        "CREATE TABLE _vapor_sealed_head (id INTEGER PRIMARY KEY, head TEXT NOT NULL);
+         INSERT INTO _vapor_sealed_head VALUES(1,'old-head')",
+    ] {
+        let db = VaporStore::open_in_memory("writer").unwrap();
+        db.bind_sync_account("https://fixture.invalid", "owner")
+            .unwrap();
+        assert!(db.legacy_content_allowed().unwrap());
+        db.forum_post(
+            "project",
+            None,
+            "topic",
+            "author",
+            &"hidden".repeat(3000),
+            1,
+        )
+        .unwrap();
+        db.inner.lock().unwrap().conn.exec_batch(pin).unwrap();
+        assert!(!db.legacy_content_allowed().unwrap());
+        run(&db, false, true, |method, _, _| {
+            panic!("unexpected {method}")
+        });
+        assert_eq!(db.outbox_len().unwrap(), 2);
+    }
 }
 
 fn change(op: &SyncOp, seq: i64) -> SyncChange {

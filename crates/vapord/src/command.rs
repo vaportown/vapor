@@ -39,6 +39,7 @@ struct CliConfig {
     plugins_dir: Option<PathBuf>,
     reset_hook: Option<String>,
     relay: bool,
+    relay_content: bool,
     relay_url: Option<String>,
     show_help: bool,
     sync: bool,
@@ -109,6 +110,7 @@ where
             "--relay" => {
                 cfg.relay = true;
             }
+            "--relay-content" if !cfg.relay_content => cfg.relay_content = true,
             "--relay-url" => {
                 let val = iter
                     .next()
@@ -126,7 +128,23 @@ where
             }
         }
     }
+    if cfg.relay_content && !cfg.relay {
+        return Err("Use --relay-content only with --relay or --sync.".into());
+    }
     Ok(cfg)
+}
+
+#[test]
+fn relay_content_requires_a_separate_explicit_choice() {
+    let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+    assert!(parse(&["--relay-content"]).is_err());
+    assert!(parse(&["--relay-url", "https://relay.invalid", "--relay-content"]).is_err());
+    for mode in ["--relay", "--sync"] {
+        assert!(!parse(&[mode]).unwrap().relay_content);
+        assert!(parse(&[mode, "--relay-content"]).unwrap().relay_content);
+        assert!(parse(&["--relay-content", mode]).is_ok());
+        assert!(parse(&[mode, "--relay-content", "--relay-content"]).is_err());
+    }
 }
 
 fn print_help() {
@@ -142,8 +160,9 @@ fn print_help() {
              --plugins-dir <path>          Directory containing lifecycle plugin manifests\n    \
              --probe-interval-secs <secs>  Background usage probe interval in seconds (default: {DEFAULT_PROBE_INTERVAL_SECS}, 0 disables)\n    \
              --auth-token <token>          Require Authorization: Bearer <token> on /v1/* endpoints (env: VAPOR_AUTH_TOKEN)\n    \
-             --relay                       Connect outbound to Vapor Cloud Relay (auto-reads ~/.config/vapor/cloud.json)\n    \
-             --sync                        Replicate local tasks and Forum data to your linked Pro account\n    \
+             --relay                       Share host and session IDs, status, and usage through Vapor Cloud Relay\n    \
+             --relay-content               Allow the relay to read live prompts, paths, and other content with --relay or --sync\n    \
+             --sync                        Connect to the relay and pull account edits. Review uploads with vapor sync preview\n    \
              --relay-url <url>             Cloud Relay base URL (env: VAPOR_RELAY_URL, default: {DEFAULT_RELAY_URL})\n    \
              --relay-token <token>         Cloud Relay Bearer token (env: VAPOR_RELAY_TOKEN)\n    \
              -h, --help                    Print help\n    \
@@ -353,6 +372,14 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
 
     if let Some(ref relay) = relay_config {
         state = state.with_host_id(HostId(relay.host_id.clone()));
+        let mut activity = state.sync_activity();
+        activity.relay_enabled = true;
+        activity.relay_content = cfg.relay_content;
+        if cfg.relay_content {
+            eprintln!(
+                "vapord: --relay-content lets the relay read live prompts, paths, and other content. Restart without it to share status only."
+            );
+        }
     }
     let plugins_dir = cfg
         .plugins_dir

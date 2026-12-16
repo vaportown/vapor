@@ -5,6 +5,8 @@
 //! field identifies an immutable root. The transport sees encrypted objects.
 //! No native binding or background service enables this route.
 
+mod delivery;
+mod direct;
 pub mod http;
 mod journal;
 mod preview;
@@ -12,6 +14,8 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 
+pub use delivery::{Delivery, StagedFile};
+pub use direct::{DirectRequest, DirectSource, Route};
 pub use journal::Retirement;
 pub use preview::{PreviewRange, PreviewReader, PreviewTransport};
 use std::io::Write;
@@ -34,6 +38,11 @@ pub trait Policy {
     fn qualified(&self, reader: &Reader<'_>) -> bool;
     fn role(&self) -> Role;
     fn may_publish(&self, id: &FileId) -> bool;
+    /// Opt in to an authenticated channel with this peer for this exact
+    /// reference. Check current pairing and user policy on both ends.
+    fn may_transfer_direct(&self, _peer_sign_key: &Digest, _anchor: &Anchor) -> bool {
+        false
+    }
     /// The person or enabled retention rule authorized this exact cycle.
     /// Reject a stale notice, mass pause, or unobserved competing reference.
     fn retirement_authorized(&self, _anchor: &Anchor, _cycle: i64) -> bool {
@@ -41,7 +50,8 @@ pub trait Policy {
     }
 }
 
-/// Two handles to the admitted local library and its primary database.
+/// The admitted local library and a companion connection to this account's
+/// primary file. An open transaction can retain stale placement information.
 #[derive(Clone, Copy)]
 pub struct Origin<'a> {
     pub library: &'a Library,
@@ -84,7 +94,7 @@ struct Review<'a> {
 }
 impl Authority for Sender<'_> {
     fn current(&self) -> Option<(Epoch, &Digest)> {
-        let active = self.client.current()?;
+        let active = self.client.origin_current(self.origin)?;
         if let Some(review) = &self.review {
             self.client
                 .db
@@ -195,6 +205,12 @@ impl<'a> Client<'a> {
     fn current(&self) -> Option<(Epoch, &Digest)> {
         (self.policy.qualified(self.reader) && self.db.sealed_head_matches(self.reader))
             .then_some((self.epoch, &self.key))
+    }
+
+    fn origin_current(&self, origin: Origin<'_>) -> Option<(Epoch, &Digest)> {
+        (self.policy.qualified(self.reader)
+            && self.db.sealed_source_matches(self.reader, origin.source))
+        .then_some((self.epoch, &self.key))
     }
 
     fn grant<'b>(&'b self, reference: &'b Reference) -> Result<Grant<'b>> {

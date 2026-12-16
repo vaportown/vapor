@@ -14,10 +14,13 @@ use axum::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use vapor_store::VaporStore;
+use vapor_store::replication::{UploadKind, UploadPreview};
 
 #[derive(Default, Clone, Serialize)]
 pub(crate) struct Activity {
     pub enabled: bool,
+    pub relay_enabled: bool,
+    pub relay_content: bool,
     pub last_pull_secs: Option<u64>,
     pub transfer_problem: Option<&'static str>,
     pub push_problem: Option<&'static str>,
@@ -26,6 +29,8 @@ pub(crate) struct Activity {
 pub(crate) fn management(state: DaemonState) -> Router<DaemonState> {
     Router::new()
         .route("/sync/status", get(status))
+        .route("/sync/uploads", get(preview).post(choose))
+        .route("/sync/uploads/pause", post(pause))
         .route("/sync/issues/{seq}", get(export))
         .route("/sync/issues/{seq}/retry", post(retry))
         .route("/sync/answers", post(answers))
@@ -45,6 +50,67 @@ async fn with_store<T: Send + 'static>(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadChoice {
+    revision: String,
+    queued: Vec<UploadKind>,
+    future: Vec<UploadKind>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+async fn preview(State(state): State<DaemonState>) -> Result<Json<UploadPreview>, StatusCode> {
+    with_store(state, VaporStore::sync_upload_preview)
+        .await
+        .map(Json)
+}
+
+// An approval replaces the entire choice for this account. An old queue
+// view cannot grant access to records that arrived in the meantime.
+async fn choose(
+    State(state): State<DaemonState>,
+    Json(choice): Json<UploadChoice>,
+) -> Result<Json<UploadPreview>, StatusCode> {
+    let unique = |items: &[UploadKind]| {
+        items.len() <= 3
+            && items
+                .iter()
+                .enumerate()
+                .all(|(i, kind)| !items[..i].contains(kind))
+    };
+    if !unique(&choice.queued)
+        || !unique(&choice.future)
+        || choice.revision.len() != 64
+        || !choice
+            .revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let saved = with_store(state.clone(), move |store| {
+        Ok(store.set_sync_uploads(&choice.revision, &choice.queued, &choice.future))
+    })
+    .await?
+    .map_err(|_| StatusCode::CONFLICT)?;
+    state.sync_wake().notify_one();
+    Ok(Json(saved))
+}
+
+// Pausing must work even when edits arrive faster than the person can
+// review them. An already submitted request may finish.
+async fn pause(
+    State(state): State<DaemonState>,
+    Json(_): Json<Empty>,
+) -> Result<Json<UploadPreview>, StatusCode> {
+    with_store(state, VaporStore::pause_sync_uploads)
+        .await
+        .map(Json)
 }
 
 #[derive(serde::Deserialize)]
@@ -70,6 +136,7 @@ async fn status(
     let activity = state.sync_activity().clone();
     with_store(state, move |store| {
         let queue = store.sync_queue_status()?;
+        let uploads = store.sync_upload_preview()?;
         let mut issues = store.sync_issues_after(page.after, 101)?;
         let next_after = (issues.len() > 100).then(|| issues[99].local_seq);
         issues.truncate(100);
@@ -78,7 +145,7 @@ async fn status(
             (questions.len() > 100).then(|| questions[99].question_id.clone());
         questions.truncate(100);
         Ok(Json(json!({
-            "activity": activity, "queue": queue,
+            "activity": activity, "queue": queue, "uploads": uploads,
             "issues": issues, "next_after": next_after,
             "unresolved_answers": questions, "next_question_after": next_question_after
         })))
@@ -326,6 +393,171 @@ mod tests {
 
     // spec[verify ui.local.origin-check+2]
     #[tokio::test]
+    async fn upload_review_is_private_and_rejects_a_changed_queue() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let app = crate::http::router_with_auth(state.clone(), Some("person".into()));
+        let relay = crate::http::relay_router(state.clone());
+        let db = state.vapor_store().unwrap();
+        let post = |n| {
+            db.forum_post(
+                "private-folder",
+                None,
+                "private-title",
+                "author",
+                "private-body",
+                n,
+            )
+            .unwrap()
+        };
+        post(1);
+        let request = |token: &str, data: Option<&Value>| {
+            let req = if data.is_some() {
+                Request::post("/v2/sync/uploads")
+            } else {
+                Request::get("/v2/sync/uploads")
+            };
+            req.header("host", "localhost")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(data.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                .unwrap()
+        };
+        async fn read(r: axum::response::Response) -> Value {
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            let data: Value =
+                serde_json::from_slice(&to_bytes(r.into_body(), 8192).await.unwrap()).unwrap();
+            assert!(!data.to_string().contains("private-"));
+            data
+        }
+        let before = read(app.clone().oneshot(request("person", None)).await.unwrap()).await;
+        assert!(before["account"].is_null());
+        db.bind_sync_account("https://relay.invalid/", "owner")
+            .unwrap();
+        let preview = read(app.clone().oneshot(request("person", None)).await.unwrap()).await;
+        assert_eq!(preview["account"], "owner");
+        assert_ne!(before["revision"], preview["revision"]);
+        let mut choice = json!({"revision":preview["revision"],"queued":["forum"],"future":[]});
+        for body in [None, Some(&choice)] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(request("wrong", body))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let mut browser = request("person", body);
+            browser
+                .headers_mut()
+                .insert("origin", "http://localhost".parse().unwrap());
+            assert_eq!(
+                app.clone().oneshot(browser).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+            assert!(
+                !relay
+                    .clone()
+                    .oneshot(request("person", body))
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+        }
+        post(2);
+        assert_eq!(
+            app.clone()
+                .oneshot(request("person", Some(&choice)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let fresh = read(app.clone().oneshot(request("person", None)).await.unwrap()).await;
+        choice["revision"] = fresh["revision"].clone();
+        let updated = read(
+            app.clone()
+                .oneshot(request("person", Some(&choice)))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let forum = updated["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["category"] == "forum")
+            .unwrap();
+        assert_eq!(forum["queued"], 4);
+        assert_eq!(forum["approved"], 4);
+        assert_eq!(forum["future"], false);
+        let bad = json!({"revision":updated["revision"],"queued":["forum"],"future":["unknown"]});
+        assert!(
+            app.clone()
+                .oneshot(request("person", Some(&bad)))
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+        let pause = |token: &str, body: Value| {
+            let mut req = request(token, Some(&body));
+            *req.uri_mut() = "/v2/sync/uploads/pause".parse().unwrap();
+            req
+        };
+        let mut browser = pause("person", json!({}));
+        browser
+            .headers_mut()
+            .insert("origin", "http://localhost".parse().unwrap());
+        for req in [browser, pause("wrong", json!({})), pause("person", choice)] {
+            assert!(
+                app.clone()
+                    .oneshot(req)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_client_error()
+            );
+        }
+        assert!(
+            !relay
+                .oneshot(pause("person", json!({})))
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(db.has_approved_ops().unwrap());
+        // A pending pause always wins, even when the preview went stale.
+        post(3);
+        let stopped = read(
+            app.clone()
+                .oneshot(pause("person", json!({})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!db.has_approved_ops().unwrap());
+        let stale = json!({"revision":updated["revision"],"queued":["forum"],"future":["forum"]});
+        assert_eq!(
+            app.oneshot(request("person", Some(&stale)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert!(
+            stopped["categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["approved"] == 0 && row["future"] == false)
+        );
+    }
+
+    // spec[verify ui.local.origin-check+2]
+    #[tokio::test]
     async fn queue_is_local_private_and_disabled_by_default() {
         let state = DaemonState::new(Default::default(), None, None);
         let app = crate::http::router_with_auth(state.clone(), Some("person".into()));
@@ -347,6 +579,9 @@ mod tests {
         let body = to_bytes(response.into_body(), 16384).await.unwrap();
         let result: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(result["activity"]["enabled"], false);
+        assert_eq!(result["activity"]["relay_enabled"], false);
+        assert_eq!(result["activity"]["relay_content"], false);
+        assert!(result["uploads"]["account"].is_null());
         assert_eq!(result["queue"]["pending"], 2);
         assert!(!result.to_string().contains("private text"));
         for path in [path, "/v2/sync/issues/1"] {
