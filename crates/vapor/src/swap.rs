@@ -4,6 +4,7 @@
 //! In-place PTY swap engine (`PtySessionRunner`) driving `portable-pty`,
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
+mod agy_opus;
 mod health;
 mod program_status;
 use program_status::ReportedStatuses;
@@ -1042,6 +1043,7 @@ struct NativeProgress {
 }
 
 struct LivePty {
+    agy: Option<agy_opus::Client>,
     session_access: Option<crate::client::session_access::Active>,
     trail_source: Option<crate::trail::NativeSource>,
     /// Lightweight Codex rollout watcher active even for resumed or default-profile sessions.
@@ -1361,6 +1363,7 @@ impl LivePty {
             })
             .flatten();
         Ok(Self {
+            agy: (provider == ProviderKind::Antigravity).then(|| agy_opus::Client::new(spec)),
             session_access: None,
             native_id,
             trail_source,
@@ -4176,6 +4179,45 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // Use completion to choose a recap locally. Never forward
                     // private Antigravity log text to a follow-up reviewer.
                     completed = None;
+                }
+
+                if active.provider == ProviderKind::Antigravity
+                    && action == stage::HandoffAction::Resume
+                    && self.config.auto_continue
+                    && prior.is_none()
+                    && pending_handoff.is_none()
+                    && active.blocked_handoff.is_none()
+                {
+                    let result = self.retry_with_opus(
+                        &mut active,
+                        &mut host_out,
+                        agy_opus::Refusal {
+                            router: &router,
+                            input: input_at_detection,
+                            reader: &failures,
+                            source: active_conversation.as_deref(),
+                            watermark: source_watermark.as_ref(),
+                        },
+                    )?;
+                    if !matches!(result, agy_opus::Outcome::Rotate) {
+                        // A redraw of this refusal must never authorize a second paste.
+                        agy_limit.generation = None;
+                        view = ScreenView::read(&active);
+                        suppressed_limit_epoch = Some(screen_epoch);
+                        match result {
+                            agy_opus::Outcome::Submitted => emit_osc_force(
+                                &mut host_out, ProgramStatus::Working,
+                                "Retrying the interrupted turn with Claude Opus in Antigravity",
+                                &mut last_osc_status,
+                            )?,
+                            agy_opus::Outcome::Withheld => tracker.set_hold(Some(Status::needs_you(
+                                AttentionKind::Question,
+                                "Check the Antigravity draft. Vapor withheld Enter for the Opus retry.",
+                            ))),
+                            _ => {}
+                        }
+                        continue;
+                    }
                 }
 
                 // Inline Codex earned-reset redemption: try claiming before rotating.
@@ -10701,6 +10743,7 @@ mod tests {
         let written = BufWriter::default();
         let now = Instant::now();
         let mut pty = LivePty {
+            agy: None,
             session_access: None,
             native_id: vapor_providers::trail::new_claude_id(&[]),
             trail_source: None,

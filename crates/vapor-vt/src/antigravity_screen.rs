@@ -56,17 +56,17 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
 /// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
 /// the footer row.
 pub(crate) fn model_footer(row: &str) -> bool {
-    let Some((prefix, last)) = rsplit_once_hint_sep(row) else {
-        return false;
-    };
+    footer_model(row).is_some()
+}
+
+fn footer_model(row: &str) -> Option<(&str, bool)> {
+    let (prefix, last) = rsplit_once_hint_sep(row)?;
     let (prefix, last) = (prefix.trim(), last.trim());
     let (mode, model) = if EFFORTS
         .iter()
         .any(|effort| last.eq_ignore_ascii_case(effort))
     {
-        let Some((mode, model)) = rsplit_once_hint_sep(prefix) else {
-            return false;
-        };
+        let (mode, model) = rsplit_once_hint_sep(prefix)?;
         (mode.trim(), model.trim())
     } else {
         (prefix, last)
@@ -76,11 +76,26 @@ pub(crate) fn model_footer(row: &str) -> bool {
             || word.eq_ignore_ascii_case("plan")
             || word.eq_ignore_ascii_case("accept-edits")
     });
-    !model.is_empty()
+    (!model.is_empty()
         && (native_mode
             || starts_with_ci(model, "Gemini ")
             || starts_with_ci(model, "Claude ")
-            || starts_with_ci(model, "GPT "))
+            || starts_with_ci(model, "GPT ")))
+    .then_some((model, native_mode))
+}
+
+/// A missing status label cannot tell us which allowance the CLI used.
+pub(crate) fn gemini_editor(lines: &[String]) -> bool {
+    let Some(footer) = lines.iter().rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    footer_model(footer).is_some_and(|(model, native)| native && starts_with_ci(model, "Gemini "))
+        && matches!(
+            composer(lines),
+            Some(Composer::UsageLimit | Composer::Draft)
+        )
+        && !command_approval(lines)
+        && subagent_approval_cue(lines).is_none()
 }
 
 /// The folder question as `agy` draws it.

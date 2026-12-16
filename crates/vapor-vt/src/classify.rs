@@ -605,6 +605,14 @@ pub fn antigravity_limit_id(screen: &VtScreen) -> Option<String> {
         .then(|| antigravity_screen::quota_id(&lines))?
 }
 
+/// The visible Gemini editor where a one-turn model command can be entered.
+/// A hidden model label, working composer, or approval cannot identify it.
+// spec[impl session.rotation.at-limit]
+#[must_use]
+pub fn antigravity_gemini_editor(screen: &VtScreen) -> bool {
+    settled(screen) && antigravity_screen::gemini_editor(&screen.visible_lines())
+}
+
 /// Classifies Antigravity (`agy`) screen lines directly: the whole of a terminal's screen,
 /// top to bottom, of unknown width.
 #[must_use]
@@ -1030,6 +1038,33 @@ mod tests {
                 classify_antigravity(&screen),
                 AntigravityState::UsageLimitRefusal
             );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn only_a_visible_gemini_footer_can_select_the_other_allowance() {
+        let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
+        let draft = frame.replace(
+            "\r\n>\r\n",
+            "\r\n> /model claude-opus-5-5-high continue\r\n",
+        );
+        for shown in [frame, draft.as_str()] {
+            assert!(antigravity_gemini_editor(&feed_screen(14, 54, shown)));
+            for other in [
+                shown.replace("Gemini 4 Neon", "Claude Opus"),
+                shown.replace("Gemini 4 Neon", "GPT Astra"),
+                shown.replace("Gemini 4 Neon", "Other Gemini"),
+                shown.replace("auto · Gemini", "note · Gemini"),
+                shown.replace("? for shortcuts", "esc to cancel"),
+                shown.split_once("auto ·").unwrap().0.to_owned(),
+                format!("\x1b[?2026h{shown}"),
+            ] {
+                assert!(
+                    !antigravity_gemini_editor(&feed_screen(14, 80, &other)),
+                    "{other:?}"
+                );
+            }
         }
     }
 

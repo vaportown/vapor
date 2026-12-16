@@ -125,6 +125,25 @@ fn assert_bounds(screen: &VtScreen, rows: usize, cols: usize, max_scrollback: us
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn gemini_model_comes_from_the_settled_footer_across_byte_splits(
+        cols in 54usize..=142,
+        chunks in prop::collection::vec(1usize..=29, 1..=21),
+        other in prop::bool::ANY,
+    ) {
+        let mut frame = vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT.to_string();
+        if other {
+            frame = frame.replace("Gemini 4 Neon", "Claude Opus");
+        }
+        let mut screen = VtScreen::new(18, cols, 0);
+        screen.feed(b"\x1b[?2026h");
+        feed_in_chunks(&mut screen, frame.as_bytes(), &chunks);
+        prop_assert!(!vapor_vt::antigravity_gemini_editor(&screen));
+        screen.feed(b"\x1b[?2026l");
+        prop_assert_eq!(vapor_vt::antigravity_gemini_editor(&screen), !other);
+    }
+
     #[test]
     fn chunk_boundary_invariance_structured_vt_stream(
         rows in 1usize..=12,

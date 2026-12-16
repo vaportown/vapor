@@ -1277,6 +1277,295 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GeminiCase {
+        Available,
+        Narrow,
+        Resumed,
+        OtherModel,
+        Refused,
+        ChangedDraft,
+        PersonTyped,
+        Exhausted,
+        Sonnet,
+        Recap,
+        NoFallback,
+    }
+
+    fn real_pty_gemini_limit_tries_available_opus_in_the_same_conversation() {
+        gemini_case(GeminiCase::Available);
+    }
+
+    fn real_pty_gemini_limit_wraps_the_full_opus_command_in_54_columns() {
+        gemini_case(GeminiCase::Narrow);
+    }
+
+    fn real_pty_gemini_limit_yields_when_the_original_logs_work_during_the_lookup() {
+        gemini_case(GeminiCase::Resumed);
+    }
+
+    fn real_pty_gemini_limit_does_not_override_a_claude_footer() {
+        gemini_case(GeminiCase::OtherModel);
+    }
+
+    fn real_pty_gemini_limit_moves_on_when_opus_is_also_refused() {
+        gemini_case(GeminiCase::Refused);
+    }
+
+    fn real_pty_gemini_limit_leaves_a_changed_draft_without_enter() {
+        gemini_case(GeminiCase::ChangedDraft);
+    }
+
+    fn real_pty_gemini_limit_leaves_the_keyboard_with_the_person() {
+        gemini_case(GeminiCase::PersonTyped);
+    }
+
+    fn real_pty_gemini_limit_with_an_exhausted_claude_window_rotates() {
+        gemini_case(GeminiCase::Exhausted);
+    }
+
+    fn real_pty_gemini_limit_with_only_sonnet_rotates() {
+        gemini_case(GeminiCase::Sonnet);
+    }
+
+    fn real_pty_gemini_limit_respects_disabled_auto_continue() {
+        gemini_case(GeminiCase::Recap);
+    }
+
+    fn real_pty_gemini_limit_respects_disabled_model_fallback() {
+        gemini_case(GeminiCase::NoFallback);
+    }
+
+    fn gemini_case(case: GeminiCase) {
+        use GeminiCase::*;
+        let dir = unique_temp_dir("agy-opus");
+        let store = LocalPoolStore::in_memory();
+        let profile = dir.join(".gemini/antigravity-cli");
+        let logs =
+            profile.join("brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut agy = make_claude_account("antigravity:local", "agy", &profile);
+        agy.provider = ProviderKind::Antigravity;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        agy.usage = Some(vapor_providers::antigravity::parse_agy_usage_json(
+            r#"{"groups":[
+                {"name":"Gemini Models","buckets":[{"id":"gemini-weekly","remaining_fraction":0}]},
+                {"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5","buckets":[
+                    {"id":"3p-weekly","remaining_fraction":0.52},{"id":"3p-5h","remaining_fraction":0.9}]}
+            ]}"#, now).unwrap());
+        // The last probe predates the refusal. Keep this login eligible at
+        // launch, including when the separate Claude balance is empty.
+        if matches!(case, Exhausted | NoFallback) {
+            let usage = agy.usage.as_mut().unwrap();
+            let used = vapor_proto::BasisPoints(1000);
+            usage.weekly.as_mut().unwrap().used = used;
+            usage
+                .groups
+                .iter_mut()
+                .find(|g| g.name == "gemini")
+                .unwrap()
+                .weekly
+                .as_mut()
+                .unwrap()
+                .used = used;
+        }
+        if case == Exhausted {
+            let group = agy
+                .usage
+                .as_mut()
+                .unwrap()
+                .groups
+                .iter_mut()
+                .find(|g| g.name == "3p")
+                .unwrap();
+            group.weekly.as_mut().unwrap().used = vapor_proto::BasisPoints::FULL;
+        }
+        store.upsert_account(agy).unwrap();
+        let mut codex = make_claude_account("codex:a", "codex", &dir);
+        codex.provider = ProviderKind::Codex;
+        store.upsert_account(codex).unwrap();
+        let expected = format!("/model claude-opus-5-5-high {CONTINUE_PROMPT}");
+        let first = dir.join("agy");
+        let second = dir.join("codex");
+        let mut echo = expected.clone();
+        if case == ChangedDraft {
+            echo.push_str(" user text");
+        }
+        let draft =
+            samples::ANTIGRAVITY_USAGE_LIMIT.replace("\r\n>\r\n", &format!("\r\n> {echo}\r\n"));
+        let warning = match case {
+            Narrow => format!("\x1b[?2004h{}", samples::ANTIGRAVITY_USAGE_LIMIT),
+            OtherModel => {
+                samples::ANTIGRAVITY_USAGE_LIMIT.replace("Gemini 4 Neon", "Claude Opus 5.5")
+            }
+            _ => samples::ANTIGRAVITY_USAGE_LIMIT.to_owned(),
+        };
+        let expected = if case == Narrow {
+            format!("\x1b[200~{expected}\x1b[201~")
+        } else {
+            expected
+        };
+        let refusal = frame_file(&dir, "refusal", &warning);
+        let echo = frame_file(&dir, "echo", &draft);
+        let working = frame_file(
+            &dir,
+            "working",
+            &samples::ANTIGRAVITY_WORKING.replace("Gemini 4 Carbon", "Claude Opus 5.5"),
+        );
+        let next = frame_file(
+            &dir,
+            "next",
+            &samples::ANTIGRAVITY_USAGE_LIMIT.replace("-1234", "-1235"),
+        );
+        let redraw = frame_file(
+            &dir,
+            "redraw",
+            &samples::ANTIGRAVITY_USAGE_LIMIT.replace("32s.", "29s."),
+        );
+        let models = if case == Sonnet {
+            ""
+        } else {
+            "claude-opus-5-5-low\\tClaude Opus 5.5 (Low)\\nclaude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n"
+        };
+        let log = logs.join("transcript.jsonl");
+        let (init, gate) = match case {
+            PersonTyped => (
+                ":".to_owned(),
+                "while [ ! -s person ]; do sleep 0.01; done".to_owned(),
+            ),
+            Resumed => (
+                format!(
+                    "exec 3>>'{}'\nprintf '{{\"type\":\"USER_INPUT\",\"content\":\"Run a test\"}}\\n' >&3",
+                    log.display()
+                ),
+                format!(
+                    "printf '{{\"type\":\"GENERIC\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"test finished\"}}\\n' >>'{}'",
+                    log.display()
+                ),
+            ),
+            _ => (":".to_owned(), ":".to_owned()),
+        };
+        let finally = match case {
+            Available | Narrow => format!("cat '{redraw}'\nsleep 0.12\ncat '{working}'"),
+            Refused => format!("cat '{next}'\ncat > more"),
+            _ => String::new(),
+        };
+        let read = match case {
+            Available | Narrow | Refused => format!(
+                "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
+                 dd bs=1 count=1 >> retry 2>/dev/null\n{finally}",expected.len()),
+            ChangedDraft => format!(
+                "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
+                 stty raw -echo min 0 time 12\ndd bs=1 count=1 >> retry 2>/dev/null",expected.len()),
+            Resumed => "stty raw -echo min 0 time 12\ndd bs=1 count=1 > retry 2>/dev/null".to_owned(),
+            PersonTyped => "dd bs=1 count=5 > person 2>/dev/null\nstty raw -echo min 0 time 10\ndd bs=1 count=1 >> person 2>/dev/null".to_owned(),
+            _ => "cat > retry".to_owned(),
+        };
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n\
+             models) printf . >> probes\n{gate}\nprintf 'claude-sonnet-5-5-high\\tClaude Sonnet 5.5 (High)\\n{models}'\nexit 0;;\n\
+             esac\n{WATCHDOG}\nstty raw -echo\n{init}\nprintf . >> starts\ncat '{refusal}'\n{read}\n"
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+             perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > moved\ncat '{}'\n",
+                frame_file(&dir, "editor", samples::CODEX_IDLE),
+                frame_file(&dir, "codex-working", samples::CODEX_WORKING)
+            ),
+        );
+        let mut config =
+            RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.cols = if case == Narrow { 54 } else { 200 };
+        config.auto_continue = case != Recap;
+        config.allow_model_fallback = case != NoFallback;
+        config.pin_initial_provider = true;
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let output = SharedBuf::default();
+        let (tx, rx) = mpsc::channel();
+        let input = (case == PersonTyped).then(|| {
+            let probe = dir.join("probes");
+            let person = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                while !probe.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = tx.send(b"draft".to_vec());
+            });
+            (rx, person)
+        });
+        let (input, person) = input.map_or((None, None), |(rx, p)| (Some(rx), Some(p)));
+        let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.provider == ProviderKind::Codex {
+                    &second
+                } else {
+                    &first
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(output.clone(), input)
+            .unwrap();
+        if let Some(p) = person {
+            p.join().unwrap();
+        }
+        let transcript = output.as_string();
+        assert_eq!(outcome.exit_code, 0, "{transcript}");
+        let rotating = matches!(
+            case,
+            OtherModel | Refused | Exhausted | Sonnet | Recap | NoFallback
+        );
+        let target = if rotating {
+            ProviderKind::Codex
+        } else {
+            ProviderKind::Antigravity
+        };
+        assert_eq!(outcome.active_provider, target, "{transcript}");
+        assert_eq!(outcome.handoff_receipts.len(), usize::from(rotating));
+        assert_eq!(fs::read(dir.join("starts")).unwrap(), b".");
+        let probes = fs::read(dir.join("probes")).unwrap_or_default();
+        assert_eq!(
+            probes.len(),
+            usize::from(matches!(
+                case,
+                Available | Narrow | Resumed | Refused | ChangedDraft | PersonTyped | Sonnet
+            ))
+        );
+        let typed = fs::read_to_string(dir.join("retry")).unwrap_or_default();
+        match case {
+            Available | Narrow | Refused => assert_eq!(typed, format!("{expected}\r")),
+            ChangedDraft => assert_eq!(typed, expected),
+            PersonTyped => assert_eq!(fs::read(dir.join("person")).unwrap(), b"draft"),
+            _ => assert!(typed.is_empty(), "{typed}"),
+        }
+        assert_eq!(dir.join("moved").exists(), rotating);
+        if case == Recap {
+            let prompt = fs::read_to_string(dir.join("moved")).unwrap();
+            assert!(prompt.contains("recap"), "{prompt}");
+        }
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, PoolEvent::LimitHit { .. }))
+                .count(),
+            usize::from(rotating)
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_rotates_claude_limit_dialog_with_native_dialog_open() {
         let dir = unique_temp_dir("claude-dialog-open");
         let cfg_a = dir.join("cfg-a");
@@ -6259,6 +6548,17 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_redraw_after_log_progress_cannot_retry_the_old_refusal,
         real_pty_antigravity_quota_late_writer_with_new_work_keeps_the_original,
         real_pty_antigravity_quota_late_writer_with_older_work_can_switch,
+        real_pty_gemini_limit_tries_available_opus_in_the_same_conversation,
+        real_pty_gemini_limit_wraps_the_full_opus_command_in_54_columns,
+        real_pty_gemini_limit_yields_when_the_original_logs_work_during_the_lookup,
+        real_pty_gemini_limit_does_not_override_a_claude_footer,
+        real_pty_gemini_limit_moves_on_when_opus_is_also_refused,
+        real_pty_gemini_limit_leaves_a_changed_draft_without_enter,
+        real_pty_gemini_limit_leaves_the_keyboard_with_the_person,
+        real_pty_gemini_limit_with_an_exhausted_claude_window_rotates,
+        real_pty_gemini_limit_with_only_sonnet_rotates,
+        real_pty_gemini_limit_respects_disabled_auto_continue,
+        real_pty_gemini_limit_respects_disabled_model_fallback,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,

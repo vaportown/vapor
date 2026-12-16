@@ -530,7 +530,7 @@
         {"path": "crates/vapor/src/swap.rs", "line": "Some(route) => route.extra_args(),"},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let mut spec = adapter.build_spawn_spec(", "end": "r.bind_spawn(&mut spec)?;"}},
         {"path": "crates/vapor/src/swap.rs", "line": "assert!(second.contains(\"--effort\\nhigh\"));"},
-        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "const EFFORTS: [&str; 8] = [", "end": "\"ultra\","}},
+        {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "pub(crate) const EFFORTS: [&str; 8] = [", "end": "\"ultra\","}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn highest(levels: impl Iterator<Item = impl AsRef<str>>) -> Option<&'static str> {", "end": ".map(|i| EFFORTS[i])"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "fn codex_default_effort(", "end": "offer(ProviderKind::Codex, id, effort, id)"}},
         {"path": "crates/vapor-providers/src/mission_routing.rs", "range": {"start": "let effort = highest(", "end": "let o = offer(ProviderKind::Claude, id, effort, id)?;"}},
@@ -1368,6 +1368,23 @@
       ],
       "terms": ["in-band limit signal", "Individual quota reached"],
       "review": "Run the Antigravity failure parser, screen readers, and quota PTY tests. Compare a wrapped refusal above an empty editor with quoted text, a draft, and a log entry alone."
+    },
+    "rotation.opus": {
+      "maxAgeDays": 90,
+      "statement": "After a Gemini refusal, Vapor can try one interrupted turn with a listed Claude Opus model on the same Antigravity sign-in. Both independent windows must have room. Disabling automatic continuation skips the retry.",
+      "sources": [
+        {"path": "crates/vapor-providers/src/antigravity/opus.rs", "range": {"start": "fn available_group(usage: &UsageSnapshot, now: u64) -> Option<&QuotaGroup> {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor/src/swap/agy_opus.rs"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "&& action == stage::HandoffAction::Resume", "end": "// Inline Codex earned-reset redemption: try claiming before rotating."}},
+        {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "fn footer_model(row: &str) -> Option<(&str, bool)> {", "end": "/// The folder question as `agy` draws it."}},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "contains": "Continue the interrupted turn from the last confirmed result."}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "**When Gemini reaches a limit.**", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "**After a Gemini limit in Antigravity.**", "context": "line"}
+      ],
+      "terms": ["Gemini limit", "retry with Opus", "Claude and GPT group"],
+      "review": "Compare the Antigravity usage and model commands with the group parser and the Gemini PTY trials. Try a full Claude window, no Opus offer, another refusal, a draft, and disabled automatic continuation."
     },
     "rotation.reset": {
       "maxAgeDays": 365,
