@@ -8,6 +8,13 @@ CREATE TABLE IF NOT EXISTS _vapor_sealed_head (
     clock INTEGER NOT NULL DEFAULT -1
 );
 
+-- Retain the public head hash separately. Replaying a database backup
+-- alone cannot undo a removal that this replica already accepted.
+CREATE TABLE IF NOT EXISTS view_witness.sealed_head_v1 (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    head TEXT NOT NULL
+);
+
 -- Keep every candidate. A removal can change the winner of an older field.
 -- A missing server_seq means a local item whose receipt has not arrived.
 CREATE TABLE IF NOT EXISTS _vapor_sealed_item (

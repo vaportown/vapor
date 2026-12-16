@@ -248,11 +248,12 @@ impl Client<'_> {
     }
 
     pub(super) fn upload_target(&self, origin: Origin<'_>, anchor: &Anchor) -> Result<Field> {
+        self.file_target(origin, anchor)?.ok_or(Error::Invalid)
+    }
+
+    pub(super) fn file_target(&self, origin: Origin<'_>, anchor: &Anchor) -> Result<Option<Field>> {
         let field = self.attachment_target(origin, anchor)?;
-        if field.table_name != "file" || field.col_name != "manifest" {
-            return Err(Error::Invalid);
-        }
-        Ok(field)
+        Ok((field.table_name == "file" && field.col_name == "manifest").then_some(field))
     }
 
     pub(super) fn attachment_target(&self, origin: Origin<'_>, anchor: &Anchor) -> Result<Field> {

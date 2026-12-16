@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+
+#[cfg(feature = "sealed-http")]
+mod paired;
 use crate::sealed_files::http::{RelayHttp, Reply};
 use proptest::{prelude::*, test_runner::TestRunner};
 use vapor_files::sealed::MAX_MANIFEST_BYTES;

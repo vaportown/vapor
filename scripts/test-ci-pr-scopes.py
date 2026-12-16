@@ -156,6 +156,23 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapor-app-core/src/sealed_files/http.rs", "protocol")
         self.assertIn("local_files", self.scopes(*self.integrate()))
 
+    def test_paired_workspace_selects_the_file_access_tests(self):
+        self.add("crates/vapor-app-core/src/mobile_replica.rs", "paired sign-in")
+        self.assertIn("local_files", self.scopes(*self.integrate()))
+
+    def test_paired_generation_selects_the_file_access_tests(self):
+        self.add("crates/vapor-store/src/replication.rs", "suspension")
+        self.assertIn("local_files", self.scopes(*self.integrate()))
+
+    def test_paired_witness_selects_the_file_access_tests(self):
+        self.add("crates/vapor-store/src/session_views.rs", "restore")
+        self.assertIn("local_files", self.scopes(*self.integrate()))
+
+    def test_paired_scope_stops_at_the_file_boundary(self):
+        self.add("crates/vapor-store/src/replication/queue.rs", "icon count")
+        self.add("crates/vapor-app-core/src/mobile_replica_view.rs", "presentation")
+        self.assertNotIn("local_files", self.scopes(*self.integrate()))
+
     def test_verifier_selects_the_wasm_build(self):
         self.add("crates/vapor-relay-verifier/src/lib.rs", "profile")
         self.assertIn("local_files", self.scopes(*self.integrate()))

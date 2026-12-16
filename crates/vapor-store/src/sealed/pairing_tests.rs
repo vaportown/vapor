@@ -105,6 +105,62 @@ fn import_needs_the_exact_paired_history_and_signed_capabilities() {
 
 // spec[verify sync.sealed.companion-cutover]
 #[test]
+fn suspension_retires_cached_file_access_even_after_another_sign_in() {
+    let (prior, a, b) = pair();
+    let owner = Writer::new(&prior, &a).unwrap();
+    let peer = Writer::new(&prior, &b).unwrap();
+    let approvals = [owner.advertise(), peer.advertise()];
+    let chain = owner.end_legacy(&approvals, clock(3), ServedAt(3)).unwrap();
+    let device = a.device();
+    let local = Writer::new(&chain, &a).unwrap();
+    let current = [
+        local.advertise(),
+        Writer::new(&chain, &b).unwrap().advertise(),
+    ];
+    let group = local.group_id();
+    let head = local.head();
+    let expected = Pairing {
+        origin: ORIGIN,
+        account: ACCOUNT,
+        group_id: &group,
+        head: &head,
+        device: &device,
+    };
+    let wire = packets(&chain, &approvals);
+    let full = refs(&wire);
+    let dir = crate::TestDir::new("vapor-file-access");
+    let path = dir.join("replica.db");
+    let db = VaporStore::open(&path, "personal").unwrap();
+    let other = VaporStore::open(&path, "personal").unwrap();
+    db.bind_sync_account(ORIGIN, ACCOUNT).unwrap();
+    db.confirm_paired_sync(0, 123).unwrap();
+    let member = db.install_sealed_group(expected, None, &full).unwrap();
+    let opened = member.writer(&a, &current).unwrap();
+    assert!(db.sealed_origin_matches(opened.reader(), ORIGIN, ACCOUNT));
+    assert!(db.sealed_progress(opened.reader()).is_ok());
+    other.suspend_paired_sync().unwrap();
+    assert!(!db.sealed_head_matches(opened.reader()));
+    assert!(db.sealed_progress(opened.reader()).is_err());
+    assert!(db.sealed_next_stamp(&opened, 456).is_err());
+    let suspended = db
+        .install_sealed_group(expected, Some(&head), &full)
+        .unwrap();
+    other
+        .confirm_paired_sync(other.paired_generation().unwrap(), 789)
+        .unwrap();
+    assert!(!db.sealed_head_matches(opened.reader()));
+    assert!(!db.sealed_head_matches(local.reader()));
+    assert!(suspended.writer(&a, &current).is_err());
+    let reopened = db
+        .install_sealed_group(expected, Some(&head), &full)
+        .unwrap();
+    let fresh = reopened.writer(&a, &current).unwrap();
+    assert!(db.sealed_origin_matches(fresh.reader(), ORIGIN, ACCOUNT));
+    assert!(db.sealed_next_stamp(&fresh, 999).is_ok());
+}
+
+// spec[verify sync.sealed.companion-cutover]
+#[test]
 fn removal_retires_a_cached_reader_without_the_new_epoch_key() {
     let (prior, a, b) = pair();
     let owner = Writer::new(&prior, &a).unwrap();
@@ -114,7 +170,9 @@ fn removal_retires_a_cached_reader_without_the_new_epoch_key() {
     let signer = Writer::new(&chain, &a).unwrap();
     let peer = Writer::new(&chain, &b).unwrap();
     let ads = [signer.advertise(), peer.advertise()];
-    let db = VaporStore::open_in_memory("phone").unwrap();
+    let dir = crate::TestDir::new("vapor-sealed-removal");
+    let path = dir.join("phone.db");
+    let db = VaporStore::open(&path, "phone").unwrap();
     db.bind_sync_account(ORIGIN, ACCOUNT).unwrap();
     let (group, old, device) = (peer.group_id(), peer.head(), b.device());
     let expected = Pairing {
@@ -130,6 +188,9 @@ fn removal_retires_a_cached_reader_without_the_new_epoch_key() {
         .unwrap();
     let cached = paired.writer(&b, &ads).unwrap();
     assert!(db.sealed_head_matches(cached.reader()));
+    drop(db);
+    let prior_db = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, "phone").unwrap();
     let removed = signer
         .remove(
             b.device(),
@@ -165,4 +226,21 @@ fn removal_retires_a_cached_reader_without_the_new_epoch_key() {
             .is_err()
     );
     assert!(!db.legacy_content_allowed().unwrap());
+
+    // Restoring only the primary must not reinstate the removed device.
+    drop(db);
+    std::fs::write(&path, prior_db).unwrap();
+    let db = VaporStore::open(&path, "phone").unwrap();
+    assert!(!db.sealed_head_matches(cached.reader()));
+    assert!(db.sealed_next_stamp(&cached, 11).is_err());
+    assert!(
+        db.install_sealed_group(expected, Some(&old), &refs(&wire))
+            .is_err()
+    );
+    // A signed history that covers both surviving pins can repair the store.
+    let repaired = db
+        .install_sealed_group(next, Some(&old), &refs(&packets))
+        .unwrap();
+    assert!(repaired.writer(&b, &[survivor.advertise()]).is_err());
+    assert!(!db.sealed_head_matches(cached.reader()));
 }

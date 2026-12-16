@@ -5,7 +5,7 @@
 //! Receipts bind the two orders but never advance the cursor. Keep losing
 //! ciphertexts so a device removal can change a winner without rewriting data.
 
-use super::{Field, Item, Pairing, Reader, Writer, group, hex};
+use super::{Field, Item, Pairing, Reader, Writer, group, hex, pairing::Access};
 use crate::{
     SqlVal, SqliteConn, VaporStore,
     sqlite_ffi::SqlRow,
@@ -230,23 +230,56 @@ fn append(
     Ok(item)
 }
 
+/// Resolve activation and the pin in the same SQLite snapshot. A device can
+/// install a signed removal while suspended, but cannot use that installation
+/// to read a file if it signs in again.
+fn account(conn: &SqliteConn, reader: Option<&Reader<'_>>) -> Result<(String, Access), String> {
+    let rows = conn.query_cached(
+        "SELECT a.value, s.value, g.value FROM _vapor_meta a
+         LEFT JOIN _vapor_meta s ON s.key='paired_last_sync'
+         LEFT JOIN _vapor_meta g ON g.key='paired_generation'
+         WHERE a.key='sync_account' AND (?1 IS NULL OR (
+            EXISTS(SELECT 1 FROM _vapor_sealed_head WHERE id=1
+                   AND group_id=?1 AND head=?2 AND binding=a.value)
+            AND EXISTS(SELECT 1 FROM view_witness.sealed_head_v1 WHERE id=1 AND head=?2)
+            AND NOT EXISTS(SELECT 1 FROM _vapor_meta
+                           WHERE key='sync_sealed_device' AND value<>?3)))",
+        &[
+            reader.map(Reader::group_id).into(),
+            reader.map(Reader::head).into(),
+            reader.map(Reader::author).into(),
+        ],
+    )?;
+    let row = rows.first().ok_or(BAD_HEAD)?;
+    let access = match (&row.0[1], &row.0[2]) {
+        (SqlVal::Null, SqlVal::Null) => Access::Local,
+        (SqlVal::Text(last), generation) if last.parse::<u64>().is_ok_and(|t| t > 0) => {
+            match generation {
+                SqlVal::Null => Access::Paired(0),
+                SqlVal::Text(value) => value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n >= 0)
+                    .map_or(Access::Suspended, Access::Paired),
+                _ => Access::Suspended,
+            }
+        }
+        _ => Access::Suspended,
+    };
+    Ok((row.get_string(0), access))
+}
+
 fn head_binding(conn: &SqliteConn, reader: &Reader<'_>) -> Result<String, String> {
     // An open handle keeps reading a renamed or unlinked file on Unix. The
     // pin authorizes the file at this path, never a detached copy of it.
-    if !conn.primary_file_current()? {
+    if !crate::session_views::checked_epoch(conn)? {
         return Err(BAD_HEAD.into());
     }
-    let rows = conn.query(
-        "SELECT binding FROM _vapor_sealed_head WHERE id=1 AND group_id=?1 AND head=?2
-         AND binding=(SELECT value FROM _vapor_meta WHERE key='sync_account')
-         AND NOT EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_sealed_device' AND value<>?3)",
-        &[
-            reader.group_id().into(),
-            reader.head().into(),
-            reader.author().into(),
-        ],
-    )?;
-    Ok(rows.first().ok_or(BAD_HEAD)?.get_string(0))
+    let (binding, access) = account(conn, Some(reader))?;
+    if access == Access::Suspended || access != reader.access {
+        return Err(BAD_HEAD.into());
+    }
+    Ok(binding)
 }
 
 impl VaporStore {
@@ -272,7 +305,7 @@ impl VaporStore {
         reader: &Reader<'_>,
         expected: Option<&str>,
     ) -> Result<(), String> {
-        self.pin_group(reader.chain, expected, None)
+        self.pin_group(reader.chain, expected, None).map(drop)
     }
 
     pub(super) fn pin_group(
@@ -280,18 +313,34 @@ impl VaporStore {
         chain: &vapor_device::Chain,
         expected: Option<&str>,
         pairing: Option<Pairing<'_>>,
-    ) -> Result<(), String> {
+    ) -> Result<Access, String> {
         let group = hex(chain.group_id());
         let head = hex(chain.head().hash());
         let freezes = group::freezes(chain);
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.conn.with_tx(|conn| {
             conn.exec_batch(include_str!("journal.sql"))?;
-            let bound = conn.query(
-                "SELECT value FROM _vapor_meta WHERE key='sync_account'",
+            // Neither an old primary nor an old witness may shorten a signed
+            // history. A chain extending both can repair an interrupted pin.
+            if !crate::session_views::checked_epoch(conn)? {
+                return Err(BAD_HEAD.into());
+            }
+            let witness = conn.query(
+                "SELECT head FROM view_witness.sealed_head_v1 WHERE id=1",
                 &[],
             )?;
-            let binding = bound.first().ok_or(BAD_HEAD)?.get_string(0);
+            if let Some(row) = witness.first() {
+                let accepted = row.get_string(0);
+                if !chain.versions().iter().any(|v| hex(v.hash()) == accepted) {
+                    return Err(BAD_HEAD.into());
+                }
+            }
+            conn.execute(
+                "INSERT INTO view_witness.sealed_head_v1(id,head) VALUES(1,?1)
+                 ON CONFLICT(id) DO UPDATE SET head=excluded.head WHERE head<>excluded.head",
+                &[head.as_str().into()],
+            )?;
+            let (binding, access) = account(conn, None)?;
             if let Some(pairing) = pairing {
                 let account = serde_json::to_string(&(pairing.origin, pairing.account))
                     .map_err(|_| BAD_HEAD)?;
@@ -342,9 +391,6 @@ impl VaporStore {
             // leave the previous upload authorization in place.
             // spec[impl sync.sealed.companion-cutover]
             if group::legacy_ended(chain) {
-                if !crate::session_views::checked_epoch(conn)? {
-                    return Err(BAD_HEAD.into());
-                }
                 conn.exec_batch(
                     "INSERT OR IGNORE INTO view_witness.sync_denials_v1(key)
                                  VALUES('sync_legacy_off');",
@@ -384,7 +430,8 @@ impl VaporStore {
                     &[author.as_str().into(), end.into()],
                 )?;
             }
-            adopt(conn)
+            adopt(conn)?;
+            Ok(access)
         })
     }
 

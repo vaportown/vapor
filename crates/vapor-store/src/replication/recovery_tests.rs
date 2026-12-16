@@ -47,6 +47,62 @@ fn receipt(body: &[u8]) -> Result<Vec<u8>, String> {
         .into_bytes())
 }
 
+#[test]
+fn a_detached_replica_cannot_start_or_confirm_a_paired_sync() {
+    let dir = crate::TestDir::new("vapor-paired-move");
+    let db = VaporStore::open(&dir.join("replica.db"), "phone").unwrap();
+    db.confirm_paired_sync(0, 100).unwrap();
+    if let Err(e) = std::fs::rename(dir.join("replica.db.session-views"), dir.join("moved")) {
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        return;
+    }
+    assert_eq!(db.paired_replica_status().unwrap().0, 0);
+    assert!(db.confirm_paired_sync(0, 101).is_err());
+    assert!(db.paired_generation().is_err());
+    assert!(db.suspend_paired_sync().is_err());
+}
+
+#[test]
+fn restoring_either_file_cannot_restore_a_suspended_sign_in() {
+    for restored in ["replica.db", "replica.db.session-views"] {
+        let dir = crate::TestDir::new("vapor-paired-restore");
+        let path = dir.join("replica.db");
+        let open = || VaporStore::open(&path, "phone").unwrap();
+        let db = open();
+        db.bind_sync_account("https://relay.invalid", "owner")
+            .unwrap();
+        db.confirm_paired_sync(0, 100).unwrap();
+        drop(db);
+        let backup = dir.join(restored);
+        let original = std::fs::read(&backup).unwrap();
+
+        let db = open();
+        assert_eq!(db.paired_replica_status().unwrap().0, 100);
+        db.suspend_paired_sync().unwrap();
+        let first = db.paired_generation().unwrap();
+        db.confirm_paired_sync(first, 200).unwrap();
+        db.suspend_paired_sync().unwrap();
+        let second = db.paired_generation().unwrap();
+        drop(db);
+
+        std::fs::write(&backup, original).unwrap();
+        let db = open();
+        assert_eq!(db.paired_replica_status().unwrap().0, 0);
+        for stale in [0, first, second] {
+            assert!(db.confirm_paired_sync(stale, 300).is_err());
+            assert!(db.suspend_paired_sync_if_current(stale).is_err());
+        }
+        let current = db.paired_generation().unwrap();
+        db.confirm_paired_sync(current, 400).unwrap();
+        drop(db);
+        let db = open();
+        assert!(db.suspend_paired_sync_if_current(second).is_err());
+        assert_eq!(db.paired_replica_status().unwrap().0, 400);
+        db.suspend_paired_sync_if_current(current).unwrap();
+        assert_eq!(db.paired_replica_status().unwrap().0, 0);
+    }
+}
+
 // spec[verify sync.sealed.companion-cutover]
 #[test]
 fn a_legacy_sender_cannot_publish_after_sealed_cutover() {

@@ -165,21 +165,33 @@ impl VaporStore {
             .get_string(0)
             .parse()
             .map_err(|_| "invalid last sync timestamp")?;
-        Ok((confirmed, row.get_i64(1) as usize))
+        let active = confirmed != 0 && crate::session_views::checked_epoch(&guard.conn)?;
+        Ok((if active { confirmed } else { 0 }, row.get_i64(1) as usize))
     }
 
     pub fn paired_generation(&self) -> Result<i64, String> {
         let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        read_generation(&db.conn)
+        let _snapshot = db.conn.read_snapshot()?;
+        current_generation(&db.conn)
     }
 
     pub fn suspend_paired_sync(&self) -> Result<(), String> {
+        self.withdraw_paired(None)
+    }
+
+    /// A delayed account change or denial can only withdraw its own sign-in.
+    pub fn suspend_paired_sync_if_current(&self, generation: i64) -> Result<(), String> {
+        self.withdraw_paired(Some(generation))
+    }
+
+    fn withdraw_paired(&self, expected: Option<i64>) -> Result<(), String> {
         let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         db.conn.with_tx(|conn| {
-            let next = read_generation(conn)?.checked_add(1).ok_or("paired generation exhausted")?;
-            conn.execute("INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('paired_generation',?1),('paired_last_sync','0')",
-                &[crate::SqlVal::from(next.to_string())])?;
-            Ok(())
+            let current = current_generation(conn)?;
+            if expected.is_some_and(|generation| generation != current) {
+                return Err("Paired access changed during sync".into());
+            }
+            suspend_paired(conn)
         })
     }
 
@@ -187,7 +199,7 @@ impl VaporStore {
     pub fn confirm_paired_sync(&self, generation: i64, time: u64) -> Result<(), String> {
         let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         db.conn.with_tx(|conn| {
-            if read_generation(conn)? != generation {
+            if current_generation(conn)? != generation {
                 return Err("Paired access changed during sync".into());
             }
             conn.execute(
@@ -197,6 +209,46 @@ impl VaporStore {
             Ok(())
         })
     }
+}
+
+// A restored primary may contain a positive receipt and an earlier counter.
+// Remember the largest withdrawn generation outside it. A repair must also
+// retire confirmations in flight when the other file was replaced.
+pub(super) fn suspend_paired(conn: &crate::SqliteConn) -> Result<(), String> {
+    conn.exec_batch(
+        "CREATE TABLE IF NOT EXISTS view_witness.paired_generation_v1(
+            slot INTEGER PRIMARY KEY CHECK(slot=1),
+            generation INTEGER NOT NULL CHECK(typeof(generation)='integer' AND generation>0)
+        );",
+    )?;
+    let last = conn
+        .query(
+            "SELECT generation FROM view_witness.paired_generation_v1 WHERE slot=1",
+            &[],
+        )?
+        .first()
+        .map_or(0, |row| row.get_i64(0));
+    let next = read_generation(conn)?
+        .max(last)
+        .checked_add(1)
+        .ok_or("paired generation exhausted")?;
+    conn.execute(
+        "INSERT OR REPLACE INTO view_witness.paired_generation_v1 VALUES(1,?1)",
+        &[next.into()],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO _vapor_meta(key,value)
+         VALUES('paired_generation',?1),('paired_last_sync','0')",
+        &[next.to_string().into()],
+    )?;
+    conn.exec_batch("UPDATE _vapor_view_epoch SET stamp=lower(hex(randomblob(16))) WHERE slot=1;")
+}
+
+fn current_generation(conn: &crate::SqliteConn) -> Result<i64, String> {
+    if !crate::session_views::checked_epoch(conn)? {
+        return Err("Paired access changed during sync".into());
+    }
+    read_generation(conn)
 }
 
 fn read_generation(conn: &crate::SqliteConn) -> Result<i64, String> {
