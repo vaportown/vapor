@@ -218,7 +218,7 @@
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The packaged reader expanded a synthetic 41,617-character reply and fetched its PNG separately. The exact host, task, session, turn and source bindings and attachment digest are checked in chapters/media.rs and chapter_media.rs. The reader tests refused changes, missing or forgotten material and session callers. No prompt or inline payload was in the expanded reply.",
+    "evidence": "The packaged reader expanded a synthetic 41,617-character reply and fetched its PNG separately. The host, session record, wrapper, Trail session, turn number and exchange are bound before checking the revision and attachment ID. Reader tests refused changes, missing or forgotten material and session callers. The expanded reply contained no prompt or inline payload.",
     "fingerprint": "b2033fb292e941f24dbe07ea0d5f36ef65580aa1e2e3ab3bdcbdcf5688582403"
   },
   "install.directory": {
