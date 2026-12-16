@@ -331,6 +331,8 @@ pub(crate) struct MissionReading {
     selected: RefCell<Option<Arc<MissionPage>>>,
     rows: RefCell<MissionRows>,
     pub(crate) source: Cell<bool>,
+    pub(crate) expanded: Cell<bool>,
+    pub(crate) step: Cell<usize>,
 }
 
 #[derive(Debug)]
@@ -343,13 +345,57 @@ pub(crate) struct MissionPage {
     workflow_hint: bool,
     pub(crate) brief: Document,
     pub(crate) latest: Option<Document>,
+    pub(crate) excerpt: Option<String>,
+}
+
+// The host supplies last_result verbatim. Keep this literal preview distinct
+// from generated summaries, including a question even if it comes after a log.
+fn mission_excerpt(doc: &Document) -> Option<String> {
+    let text = doc.text().trim();
+    if text.len() <= 180 && text.lines().count() <= 3 {
+        return None;
+    }
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let mut excerpt: String = first.graphemes(true).take(96).collect();
+    if first != excerpt || text != first {
+        excerpt.push('…');
+    }
+    if let Some(question) = lines.rev().find(|l| l.ends_with('?')) {
+        let start = question
+            .grapheme_indices(true)
+            .rev()
+            .nth(95)
+            .map_or(0, |(i, _)| i);
+        excerpt.push('\n');
+        if start > 0 {
+            excerpt.push('…');
+        }
+        excerpt.push_str(&question[start..]);
+    }
+    Some(excerpt)
 }
 
 impl MissionReading {
+    pub(crate) fn toggle_result(&self, mission: &Mission) -> bool {
+        let matches = self.selected.borrow().as_ref().is_some_and(|page| {
+            page.host == mission.host
+                && page.id == mission.id
+                && page.result == mission.last_result
+                && page.excerpt.is_some()
+        });
+        if matches {
+            self.expanded.set(!self.expanded.get());
+        }
+        matches
+    }
+
     pub(crate) fn clear(&self) {
         self.selected.take();
         self.rows.take();
         self.source.set(false);
+        self.expanded.set(false);
+        self.step.set(0);
     }
 
     // Show the hint for the displayed brief. Pressing W reads the current
@@ -372,7 +418,12 @@ impl MissionReading {
     ) -> (Arc<MissionPage>, Ref<'_, MissionRows>) {
         let page = self.page(mission);
         let width = usize::from(width.max(1));
-        if self.rows.borrow().width != width {
+        let show_result = self.expanded.get() || page.excerpt.is_none();
+        let rows = self.rows.borrow();
+        let reindex =
+            rows.width != width || (show_result && page.latest.is_some() && rows.latest.is_empty());
+        drop(rows);
+        if reindex {
             let wrap = |doc: &Document| {
                 let text = doc.for_width(width).text();
                 row_starts(text.strip_suffix('\n').unwrap_or(text), width)
@@ -380,7 +431,12 @@ impl MissionReading {
             self.rows.replace(MissionRows {
                 width,
                 brief: wrap(&page.brief),
-                latest: page.latest.as_ref().map(wrap).unwrap_or_default(),
+                latest: page
+                    .latest
+                    .as_ref()
+                    .filter(|_| show_result)
+                    .map(wrap)
+                    .unwrap_or_default(),
             });
         }
         (page, self.rows.borrow())
@@ -390,6 +446,12 @@ impl MissionReading {
         let mut selected = self.selected.borrow_mut();
         // A refresh may correct a result or redact text without changing the revision.
         if let Some(page) = selected.as_ref() {
+            if page.host != mission.host
+                || page.id != mission.id
+                || page.result != mission.last_result
+            {
+                self.expanded.set(false);
+            }
             if page.host != mission.host || page.id != mission.id {
                 self.source.set(false);
             } else if page.source == self.source.get()
@@ -411,6 +473,8 @@ impl MissionReading {
                 narrow: None,
             }
         };
+        let latest = mission.last_result.as_deref().map(read);
+        let excerpt = latest.as_ref().and_then(mission_excerpt);
         let page = Arc::new(MissionPage {
             host: mission.host.clone(),
             id: mission.id.clone(),
@@ -419,7 +483,8 @@ impl MissionReading {
             source,
             workflow_hint: !mission_links(mission).is_empty(),
             brief: read(&mission.brief.instructions),
-            latest: mission.last_result.as_deref().map(read),
+            latest,
+            excerpt,
         });
         self.rows.take();
         *selected = Some(Arc::clone(&page));

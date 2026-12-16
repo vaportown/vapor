@@ -11,6 +11,7 @@ pub(super) struct Client {
     cwd: String,
     home: Option<String>,
     attempted: Option<u64>,
+    watch: Option<Watch>,
 }
 
 impl Client {
@@ -25,7 +26,35 @@ impl Client {
                 .find(|(k, _)| k == "HOME")
                 .map(|(_, v)| v.clone()),
             attempted: None,
+            watch: None,
         }
+    }
+}
+
+/// The reader can queue several complete screens while the model command
+/// runs. A later repaint cannot undo a witnessed interruption.
+struct Watch {
+    refusal: String,
+    epoch: u64,
+    remaining: usize,
+    interrupted: bool,
+}
+
+impl Client {
+    pub(super) fn watching(&self) -> bool {
+        self.watch.as_ref().is_some_and(|watch| !watch.interrupted)
+    }
+
+    pub(super) fn observe(&mut self, screen: &VtScreen) {
+        let Some(watch) = &mut self.watch else { return };
+        if watch.interrupted || !screen.frame_complete() || watch.epoch == screen.screen_epoch() {
+            return;
+        }
+        watch.epoch = screen.screen_epoch();
+        // Bound the work for a client flooding the terminal with cursor moves.
+        watch.interrupted =
+            watch.remaining == 0 || vapor_vt::antigravity_retry_interrupted(screen, &watch.refusal);
+        watch.remaining = watch.remaining.saturating_sub(1);
     }
 }
 
@@ -58,6 +87,29 @@ pub(super) enum Outcome {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// An unavailable allowance allows normal rotation. A replaced or
+    /// unverifiable profile invalidates the entire in-flight decision.
+    fn agy_balance(
+        &self,
+        active: &AccountRecord,
+    ) -> Result<Option<vapor_proto::UsageSnapshot>, ()> {
+        let a = self.find_account(&active.id).map_err(|_| ())?;
+        if a.provider != ProviderKind::Antigravity
+            || a.host_id != active.host_id
+            || a.config_dir != active.config_dir
+        {
+            return Err(());
+        }
+        let eligible = vapor_core::ranking::is_account_eligible(
+            &a,
+            &self.config.host_id,
+            &[],
+            false,
+            now_secs(),
+        );
+        Ok(a.usage.filter(|_| eligible))
+    }
+
     // spec[impl session.rotation.at-limit]
     pub(super) fn retry_with_opus<W: Write>(
         &self,
@@ -65,13 +117,36 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         host: &mut W,
         refusal: Refusal<'_>,
     ) -> Result<Outcome, String> {
-        let Some(client) = &pty.agy else {
+        let Some(id) = vapor_vt::antigravity_limit_id(&pty.screen) else {
             return Ok(Outcome::Rotate);
         };
-        if !vapor_vt::antigravity_gemini_editor(&pty.screen) {
+        if vapor_vt::antigravity_gemini_editor(&pty.screen).as_ref() != Some(&id) {
             return Ok(Outcome::Rotate);
         }
-        let Some(id) = vapor_vt::antigravity_limit_id(&pty.screen) else {
+        let Some(client) = &mut pty.agy else {
+            return Ok(Outcome::Rotate);
+        };
+        client.watch = Some(Watch {
+            refusal: id.clone(),
+            epoch: pty.screen.screen_epoch(),
+            remaining: 512,
+            interrupted: false,
+        });
+        let outcome = self.try_armed_retry(pty, host, refusal, &id);
+        if let Some(client) = &mut pty.agy {
+            client.watch = None;
+        }
+        outcome
+    }
+
+    fn try_armed_retry<W: Write>(
+        &self,
+        pty: &mut LivePty,
+        host: &mut W,
+        refusal: Refusal<'_>,
+        id: &str,
+    ) -> Result<Outcome, String> {
+        let Some(client) = &pty.agy else {
             return Ok(Outcome::Rotate);
         };
         let Refusal { router, input, .. } = refusal;
@@ -93,44 +168,47 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let progress = pty.progress_seq;
         let pty_dialog = pty.native_dialog_progress;
         let current = |p: &LivePty| {
-            p.progress_seq == progress
+            p.agy.as_ref().is_some_and(Client::watching)
+                && p.progress_seq == progress
                 && p.native_activity() == SessionActivity::Idle
                 && p.native_dialog_progress == pty_dialog
                 && router.can_leave_limit(p.provider)
                 && router.input_current(input)
         };
-        let model = self
-            .find_account(&pty.account.id)
-            .ok()
-            .filter(|a| {
-                a.provider == ProviderKind::Antigravity
-                    && a.host_id == pty.account.host_id
-                    && a.config_dir == pty.account.config_dir
-                    && vapor_core::ranking::is_account_eligible(
-                        a,
-                        &self.config.host_id,
-                        &[],
-                        false,
-                        now_secs(),
-                    )
+        let Ok(usage) = self.agy_balance(&pty.account) else {
+            return Ok(Outcome::Recheck);
+        };
+        let model = usage.and_then(|usage| {
+            antigravity::opus_for_gemini_limit(
+                &client.program,
+                &client.cwd,
+                client.home.as_deref(),
+                &usage,
+                now_secs(),
+            )
+        });
+        let eligible = |model: &str, p: &LivePty| {
+            self.agy_balance(&p.account).map(|reading| {
+                reading.is_some_and(|usage| {
+                    antigravity::opus_still_available(model, &usage, now_secs())
+                })
             })
-            .and_then(|a| a.usage)
-            .and_then(|usage| {
-                antigravity::opus_for_gemini_limit(
-                    &client.program,
-                    &client.cwd,
-                    client.home.as_deref(),
-                    &usage,
-                    now_secs(),
-                )
-            });
+        };
+        let model = match model {
+            Some(model) => match eligible(&model, pty) {
+                Ok(true) => Some(model),
+                Ok(false) => None,
+                Err(()) => return Ok(Outcome::Recheck),
+            },
+            None => None,
+        };
         // Account and model lookups can take time. Do not act on the old
         // decision, even a decision to rotate, after the source has changed.
         if !pty.drain_before_key(host, self.config.answer_status_query)?
             || !current(pty)
             || self.approval_control.current() != policy
-            || !vapor_vt::antigravity_gemini_editor(&pty.screen)
-            || vapor_vt::antigravity_limit_id(&pty.screen).as_ref() != Some(&id)
+            || vapor_vt::antigravity_gemini_editor(&pty.screen).as_deref() != Some(id)
+            || vapor_vt::antigravity_limit_id(&pty.screen).as_deref() != Some(id)
             || !pty.output_current()
             || !refusal.unchanged()
         {
@@ -161,7 +239,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // From the first byte on, leave an interrupted draft with its owner.
         // No second paste or Enter, even if the original refusal is redrawn.
         let echo = |p: &LivePty| {
-            vapor_vt::antigravity_gemini_editor(&p.screen)
+            vapor_vt::antigravity_gemini_editor(&p.screen).as_deref() == Some(id)
                 && vapor_vt::prompt_echo(to_vt_provider(p.provider), &p.screen, &line)
                     == Some(vapor_vt::PromptEcho::Complete)
         };
@@ -176,7 +254,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || (echo(p) && p.last_output.elapsed() >= step)
             },
         )?;
-        let sent = pty.drain_before_key(host, self.config.answer_status_query)?
+        let sent = current(pty)
+            && echo(pty)
+            && eligible(&model, pty) == Ok(true)
+            && pty.drain_before_key(host, self.config.answer_status_query)?
             && echo(pty)
             && pty.last_output.elapsed() >= step
             && send(pty, b"\r")?;

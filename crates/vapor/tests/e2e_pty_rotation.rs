@@ -1285,6 +1285,14 @@ printf x >> attempts"#,
         OtherModel,
         Refused,
         ChangedDraft,
+        LookupRepaint,
+        EchoRepaint,
+        EchoChangedID,
+        EchoApproval,
+        SameRepaint,
+        LookupFull,
+        LookupProfile,
+        EchoFull,
         PersonTyped,
         Exhausted,
         Sonnet,
@@ -1334,6 +1342,81 @@ printf x >> attempts"#,
 
     fn real_pty_gemini_limit_respects_disabled_model_fallback() {
         gemini_case(GeminiCase::NoFallback);
+    }
+
+    fn real_pty_gemini_limit_yields_if_work_redraws_during_model_lookup() {
+        gemini_case(GeminiCase::LookupRepaint);
+    }
+
+    fn real_pty_gemini_limit_withholds_enter_after_work_and_an_old_echo() {
+        gemini_case(GeminiCase::EchoRepaint);
+    }
+
+    fn real_pty_gemini_limit_withholds_enter_when_the_refusal_id_changes() {
+        gemini_case(GeminiCase::EchoChangedID);
+    }
+
+    fn real_pty_gemini_limit_withholds_enter_after_an_approval_screen() {
+        gemini_case(GeminiCase::EchoApproval);
+    }
+
+    fn real_pty_gemini_limit_permits_an_identical_refusal_redraw() {
+        gemini_case(GeminiCase::SameRepaint);
+    }
+
+    fn real_pty_gemini_limit_rechecks_both_windows_after_catalog_lookup() {
+        gemini_case(GeminiCase::LookupFull);
+    }
+
+    fn real_pty_gemini_limit_leaves_a_changed_account_alone() {
+        gemini_case(GeminiCase::LookupProfile);
+    }
+
+    fn real_pty_gemini_limit_withholds_enter_when_the_other_window_fills() {
+        gemini_case(GeminiCase::EchoFull);
+    }
+
+    /// The client marks when its catalog is open or its retry text has arrived.
+    /// Change the next pool snapshot at that point, without a timing race.
+    struct ChangingGeminiPool {
+        pool: LocalPoolStore,
+        marker: std::path::PathBuf,
+        case: GeminiCase,
+    }
+
+    impl vapor_core::contracts::PoolTransport for ChangingGeminiPool {
+        fn acquire_lease(
+            &self,
+            request: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            self.pool.acquire_lease(request)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            self.pool.renew_lease(token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            self.pool.release_lease(token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            use GeminiCase::*;
+            let mut accounts = self.pool.list_accounts()?;
+            if matches!(self.case, LookupFull | LookupProfile | EchoFull)
+                && self.marker.metadata().is_ok_and(|m| m.len() > 0)
+            {
+                let account = accounts
+                    .iter_mut()
+                    .find(|a| a.provider == ProviderKind::Antigravity)
+                    .unwrap();
+                if self.case == LookupProfile {
+                    account.config_dir = Some("different-profile".into());
+                } else {
+                    let usage = account.usage.as_mut().unwrap();
+                    let group = usage.groups.iter_mut().find(|g| g.name == "3p").unwrap();
+                    group.weekly.as_mut().unwrap().used = vapor_proto::BasisPoints::FULL;
+                }
+            }
+            Ok(accounts)
+        }
     }
 
     fn gemini_case(case: GeminiCase) {
@@ -1409,6 +1492,13 @@ printf x >> attempts"#,
             expected
         };
         let refusal = frame_file(&dir, "refusal", &warning);
+        let draft = match case {
+            EchoRepaint => format!("{}{draft}", samples::ANTIGRAVITY_WORKING),
+            EchoApproval => format!("{}{draft}", samples::ANTIGRAVITY_COMMAND_APPROVAL),
+            EchoChangedID => draft.replace("-1234", "-1235"),
+            SameRepaint => format!("{warning}{draft}"),
+            _ => draft,
+        };
         let echo = frame_file(&dir, "echo", &draft);
         let working = frame_file(
             &dir,
@@ -1432,6 +1522,10 @@ printf x >> attempts"#,
         };
         let log = logs.join("transcript.jsonl");
         let (init, gate) = match case {
+            LookupRepaint => (
+                ":".to_owned(),
+                "while [ ! -s redrawn ]; do sleep 0.01; done".to_owned(),
+            ),
             PersonTyped => (
                 ":".to_owned(),
                 "while [ ! -s person ]; do sleep 0.01; done".to_owned(),
@@ -1449,19 +1543,24 @@ printf x >> attempts"#,
             _ => (":".to_owned(), ":".to_owned()),
         };
         let finally = match case {
-            Available | Narrow => format!("cat '{redraw}'\nsleep 0.12\ncat '{working}'"),
+            Available | Narrow | SameRepaint => {
+                format!("cat '{redraw}'\nsleep 0.12\ncat '{working}'")
+            }
             Refused => format!("cat '{next}'\ncat > more"),
             _ => String::new(),
         };
         let read = match case {
-            Available | Narrow | Refused => format!(
+            Available | Narrow | Refused | SameRepaint => format!(
                 "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
                  dd bs=1 count=1 >> retry 2>/dev/null\n{finally}",expected.len()),
-            ChangedDraft => format!(
+            ChangedDraft | EchoChangedID | EchoRepaint | EchoApproval | EchoFull => format!(
                 "dd bs=1 count={} > retry 2>/dev/null\ncat '{echo}'\n\
-                 stty raw -echo min 0 time 12\ndd bs=1 count=1 >> retry 2>/dev/null",expected.len()),
-            Resumed => "stty raw -echo min 0 time 12\ndd bs=1 count=1 > retry 2>/dev/null".to_owned(),
-            PersonTyped => "dd bs=1 count=5 > person 2>/dev/null\nstty raw -echo min 0 time 10\ndd bs=1 count=1 >> person 2>/dev/null".to_owned(),
+                 stty raw -echo min 0 time 12\ndd bs=1 count=1 > extra 2>/dev/null",expected.len()),
+            LookupRepaint => format!(
+                "while [ ! -s probes ]; do sleep 0.01; done\ncat '{working}' '{refusal}'\nprintf . > redrawn\n\
+                 stty raw -echo min 0 time 12\ndd bs=1 count=1 > retry 2>/dev/null"),
+            LookupProfile | Resumed => "stty raw -echo min 0 time 12\ndd bs=1 count=1 > retry 2>/dev/null".to_owned(),
+            PersonTyped => "dd bs=1 count=5 > person 2>/dev/null\nstty raw -echo min 0 time 10\ndd bs=1 count=1 > extra 2>/dev/null".to_owned(),
             _ => "cat > retry".to_owned(),
         };
         write_executable_script(
@@ -1504,6 +1603,11 @@ printf x >> attempts"#,
             (rx, person)
         });
         let (input, person) = input.map_or((None, None), |(rx, p)| (Some(rx), Some(p)));
+        let store = ChangingGeminiPool {
+            pool: store,
+            marker: dir.join(if case == EchoFull { "retry" } else { "probes" }),
+            case,
+        };
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
@@ -1524,7 +1628,7 @@ printf x >> attempts"#,
         assert_eq!(outcome.exit_code, 0, "{transcript}");
         let rotating = matches!(
             case,
-            OtherModel | Refused | Exhausted | Sonnet | Recap | NoFallback
+            OtherModel | Refused | Exhausted | Sonnet | Recap | NoFallback | LookupFull
         );
         let target = if rotating {
             ProviderKind::Codex
@@ -1539,13 +1643,39 @@ printf x >> attempts"#,
             probes.len(),
             usize::from(matches!(
                 case,
-                Available | Narrow | Resumed | Refused | ChangedDraft | PersonTyped | Sonnet
+                Available
+                    | Narrow
+                    | Resumed
+                    | Refused
+                    | ChangedDraft
+                    | PersonTyped
+                    | Sonnet
+                    | LookupRepaint
+                    | EchoRepaint
+                    | EchoApproval
+                    | EchoChangedID
+                    | LookupFull
+                    | LookupProfile
+                    | EchoFull
+                    | SameRepaint
             ))
         );
         let typed = fs::read_to_string(dir.join("retry")).unwrap_or_default();
+        if matches!(
+            case,
+            PersonTyped | ChangedDraft | EchoRepaint | EchoChangedID | EchoApproval | EchoFull
+        ) {
+            // Keep a timed zero-byte read separate from the exact first read.
+            // Some dd implementations truncate an append target on EOF.
+            assert!(fs::read(dir.join("extra")).unwrap().is_empty());
+        }
         match case {
-            Available | Narrow | Refused => assert_eq!(typed, format!("{expected}\r")),
-            ChangedDraft => assert_eq!(typed, expected),
+            Available | Narrow | Refused | SameRepaint => {
+                assert_eq!(typed, format!("{expected}\r"))
+            }
+            ChangedDraft | EchoChangedID | EchoRepaint | EchoApproval | EchoFull => {
+                assert_eq!(typed, expected)
+            }
             PersonTyped => assert_eq!(fs::read(dir.join("person")).unwrap(), b"draft"),
             _ => assert!(typed.is_empty(), "{typed}"),
         }
@@ -6558,6 +6688,14 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_gemini_limit_with_an_exhausted_claude_window_rotates,
         real_pty_gemini_limit_with_only_sonnet_rotates,
         real_pty_gemini_limit_respects_disabled_auto_continue,
+        real_pty_gemini_limit_yields_if_work_redraws_during_model_lookup,
+        real_pty_gemini_limit_withholds_enter_after_work_and_an_old_echo,
+        real_pty_gemini_limit_withholds_enter_when_the_refusal_id_changes,
+        real_pty_gemini_limit_withholds_enter_after_an_approval_screen,
+        real_pty_gemini_limit_permits_an_identical_refusal_redraw,
+        real_pty_gemini_limit_rechecks_both_windows_after_catalog_lookup,
+        real_pty_gemini_limit_leaves_a_changed_account_alone,
+        real_pty_gemini_limit_withholds_enter_when_the_other_window_fills,
         real_pty_gemini_limit_respects_disabled_model_fallback,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,

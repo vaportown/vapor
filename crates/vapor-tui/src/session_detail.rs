@@ -15,6 +15,14 @@ use std::cell::Cell;
 use vapor_app_core::InputMode;
 use vapor_proto::surface;
 
+// Host failures can publish a local excerpt through the digest channel.
+// Reserve the summary marker for generated text, including a prior chapter.
+pub(crate) fn generated(text: &str) -> bool {
+    !text.starts_with("Excerpt · ")
+        && !text.starts_with("Summary unavailable.")
+        && text != "The first turn has no generated summary."
+}
+
 pub(crate) struct Sections {
     pub pending: bool,
     pub confirmed: Option<[Line<'static>; 2]>,
@@ -97,6 +105,11 @@ impl<'a> Part<'a> {
 // terminals and leave the complete text in the same order for scrolling.
 fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> [Part<'static>; 2] {
     let [mut first, mut second] = lines.map(|(label, line)| {
+        let label = if line.spans.first().is_some_and(|s| !generated(&s.content)) {
+            label.strip_prefix("✦ ").unwrap_or(label)
+        } else {
+            label
+        };
         let mut text = Text::default();
         if space >= 6 {
             text.push_line("");
@@ -128,7 +141,7 @@ fn parts(body: Wrapped<'_>, sections: Option<Sections>, area: Rect) -> Vec<Part<
         // between the header and the request when the reader pages through it.
         let prior = if space >= 8 { space / 2 } else { 0 };
         for part in pair(
-            [("Chapter", chapter), ("Latest turn", latest)],
+            [("✦ Chapter", chapter), ("✦ Latest turn", latest)],
             area.width,
             prior,
         ) {
@@ -194,9 +207,13 @@ pub(crate) fn draw(
         first_step: step.min(contiguous.saturating_sub(1).max(1)),
         step,
     });
+    if last > 0 && state.editor == InputMode::Normal {
+        state.record(area, WidgetId::DetailBody);
+    }
+    let count = parts.len();
     let mut skip = offset;
     let mut y = area.y;
-    for part in parts {
+    for (idx, part) in parts.into_iter().enumerate() {
         if skip >= part.rows {
             skip -= part.rows;
             continue;
@@ -208,8 +225,18 @@ pub(crate) fn draw(
         };
         let visible = available.min(usize::from(area.bottom() - y)) as u16;
         if visible > 0 {
-            part.paragraph
-                .draw(frame, Rect::new(area.x, y, area.width, visible), skip);
+            let rect = Rect::new(area.x, y, area.width, visible);
+            part.paragraph.draw(frame, rect, skip);
+            if idx != 0 && state.editor == InputMode::Normal {
+                if idx + 1 == count && state.current_turn().is_some() {
+                    state.record(rect, WidgetId::DetailPage(KeyCode::Char('x')));
+                } else if idx == 1
+                    && (count == 5 || pending == Some(false))
+                    && state.may_read_chapters()
+                {
+                    state.record(rect, WidgetId::Chapter);
+                }
+            }
             y += visible;
         }
         skip = 0;
@@ -217,7 +244,6 @@ pub(crate) fn draw(
     if last == 0 || state.editor != InputMode::Normal {
         return;
     }
-    state.record(area, WidgetId::DetailBody);
     let mut x = area.x;
     for (enabled, key, hint) in [
         (offset > 0, KeyCode::PageUp, "PgUp previous"),

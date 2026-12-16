@@ -29,6 +29,10 @@ RELEASE_TARGETS = (
 )
 
 PERF_METRIC_RE = re.compile(r"PERF_METRIC\s+([a-z0-9_]+)=([0-9]+(?:\.[0-9]+)?)")
+TRAIL_SIZE_RE = re.compile(
+    r"(?P<target>" + "|".join(re.escape(t) for t in RELEASE_TARGETS)
+    + r"):\s+vapor-trail-[\w.-]+\s+(?P<size>[0-9,]+)\s+bytes"
+)
 ARCHIVE_SIZE_RE = re.compile(
     r"(?P<target>"
     + "|".join(re.escape(t) for t in RELEASE_TARGETS)
@@ -70,11 +74,16 @@ def parse_archive_log(log_text: str) -> dict[str, tuple[int, int]]:
     return found
 
 
+def parse_trail_log(log_text: str) -> dict[str, int]:
+    return {m["target"]: int(m["size"].replace(",", "")) for m in TRAIL_SIZE_RE.finditer(log_text)}
+
+
 def apply_measurements(
     config: dict,
     fast_metrics: dict[str, float],
     archive_sizes: dict[str, tuple[int, int]],
     *,
+    trail_sizes: dict[str, int] | None = None,
     headroom_mib: float = 0.05,
     step_mib: float = 0.25,
     note_suffix: str | None = None,
@@ -100,6 +109,18 @@ def apply_measurements(
                     else f"{suffix} ({actual:.6f} MiB measured)."
                 )
             changes.append(f"budgets.{key}.max: {current} -> {target_max} (measured {actual:.6f} MiB)")
+
+    # Trail is a single ceiling across targets. A partial run can raise it,
+    # but cannot establish the maximum needed to ratchet it down.
+    if trail_sizes:
+        largest = max(trail_sizes.values())
+        actual = largest / (1024 * 1024)
+        current = float(config["trailExecutableMiB"])
+        limit = ceil_mib(actual, headroom_mib=headroom_mib, step_mib=step_mib)
+        complete = all(target in trail_sizes for target in RELEASE_TARGETS)
+        if actual > current or (sync_all and complete and limit != current):
+            config["trailExecutableMiB"] = limit
+            changes.append(f"trailExecutableMiB: {current} -> {limit} (largest measured {largest:,} bytes)")
 
     release_targets = config["releaseTargets"]
     for target in RELEASE_TARGETS:
@@ -175,7 +196,7 @@ def resolve_pr_run_id(repo: str, pr: int) -> int:
     return int(runs[0]["databaseId"])
 
 
-def fetch_run_measurements(repo: str, run_id: int) -> tuple[dict[str, float], dict[str, tuple[int, int]]]:
+def fetch_run_measurements(repo: str, run_id: int) -> tuple[dict[str, float], dict[str, tuple[int, int]], dict[str, int]]:
     jobs_json = run_gh(
         ["api", "--paginate", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"]
     )
@@ -193,6 +214,7 @@ def fetch_run_measurements(repo: str, run_id: int) -> tuple[dict[str, float], di
 
     fast_metrics: dict[str, float] = {}
     archive_sizes: dict[str, tuple[int, int]] = {}
+    trail_sizes: dict[str, int] = {}
     for job in jobs:
         name = str(job.get("name", ""))
         job_id = job.get("id")
@@ -209,7 +231,8 @@ def fetch_run_measurements(repo: str, run_id: int) -> tuple[dict[str, float], di
             fast_metrics.update(parse_fast_log(log_text))
         if is_release:
             archive_sizes.update(parse_archive_log(log_text))
-    return fast_metrics, archive_sizes
+            trail_sizes.update(parse_trail_log(log_text))
+    return fast_metrics, archive_sizes, trail_sizes
 
 
 def main(argv: list[str]) -> int:
@@ -259,8 +282,8 @@ def main(argv: list[str]) -> int:
         parser.error("--step must be finite and > 0")
 
     run_id = args.run if args.run is not None else resolve_pr_run_id(args.repo, args.pr)
-    fast_metrics, archive_sizes = fetch_run_measurements(args.repo, run_id)
-    if not fast_metrics and not archive_sizes:
+    fast_metrics, archive_sizes, trail_sizes = fetch_run_measurements(args.repo, run_id)
+    if not fast_metrics and not archive_sizes and not trail_sizes:
         print(f"No completed Fast or Release / Build size logs found in run {run_id}.", file=sys.stderr)
         return 1
 
@@ -269,6 +292,7 @@ def main(argv: list[str]) -> int:
         config,
         fast_metrics,
         archive_sizes,
+        trail_sizes=trail_sizes,
         headroom_mib=headroom,
         step_mib=step,
         note_suffix=args.note,

@@ -50,10 +50,13 @@ def run(binaries, completion_reader=None):
             meta = api("GET", "/v2/meta")
             assert "history-chapters-v1" in [feature["name"] for feature in meta["features"]]
             assert "history-turn-completion-v1" in [feature["name"] for feature in meta["features"]]
+            assert "history-turn-original-v1" in [feature["name"] for feature in meta["features"]]
             host = meta["host"]
             native = "00000000-0000-4000-8000-000000000001"
             transcript = home / ".claude" / "projects" / "sample" / (native + ".jsonl")
             transcript.parent.mkdir(parents=True)
+            image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            long_reply = "Work report. " * 3200 + "Ready for review?"
             rows = []
             for turn in range(2):
                 for role in ("user", "assistant"):
@@ -62,11 +65,18 @@ def run(binaries, completion_reader=None):
                     if role == "assistant":
                         msg.update(id="reply" + str(i), model="claude-sonnet-4-6",
                                    stop_reason="end_turn", content=[{"type":"text","text":"Synthetic reply."}])
+                        if turn == 1:
+                            msg["content"] = [
+                                {"type": "text", "text": long_reply},
+                                {"type": "image", "alt": "Sample output", "source": {
+                                    "type": "base64", "media_type": "image/png", "data": image
+                                }}
+                            ]
                     rows.append({"type":role, "timestamp":f"2001-01-01T12:00:0{i}.000Z",
                                  "sessionId": native, "uuid":f"r{i}", "message":msg})
             transcript.write_text("".join(json.dumps(row)+"\n" for row in rows))
             subprocess.run([trail,"sync","--claude",transcript],env=env,
-                           stdout=subprocess.DEVNULL,check=True)
+                           stdout=subprocess.DEVNULL,check=True,timeout=15)
             task = api("POST","/v1/sessions/adopt",
                        {"pid": 0, "provider":"claude", "account_id":"example",
                         "host_id":host, "session_id":"synthetic-wrapper",
@@ -88,6 +98,28 @@ def run(binaries, completion_reader=None):
             assert expanded["latest_turn"] is None
             assert all(t["exchange_id"].startswith("e_") for t in turns)
             assert "Synthetic source sentence" not in json.dumps(expanded)
+            selected = {k: expanded[k] for k in ("host_id", "task_id", "session_id", "trail_session_id")}
+            selected.update(turn=2, exchange_id=turns[-1]["exchange_id"])
+
+            def original(**changes):
+                return api("GET", "/v1/history/turn?" + urlencode(selected | changes))
+
+            full = original()
+            assert full["state"] == "ready" and full["response"] == long_reply
+            assert "Synthetic source sentence" not in json.dumps(full) and image not in json.dumps(full)
+            attachment, = full["attachments"]
+            assert attachment["kind"] == "image" and attachment["label"] == "Sample output"
+            captured = selected | {"expected_revision":full["source_revision"], "attachment_id":attachment["id"]}
+
+            def media(**changes):
+                return api("GET", "/v1/history/attachment?" + urlencode(captured | changes))
+
+            assert media() == selected | {"state":"ready", "source_revision":full["source_revision"],
+                "id":attachment["id"], "kind":"image", "media_type":"image/png", "base64":image}
+            assert media(expected_revision="0"*64)["state"] == "unavailable"
+            assert media(attachment_id="0"*64)["state"] == "unavailable"
+            assert original(turn=1)["state"] == "unavailable"
+            assert original(session_id="older")["state"] == "unavailable"
             query = {"completion_only":"true"}
             if completion_reader is None:
                 # A newer packaged helper must provide working receipts. Taking the
@@ -104,6 +136,7 @@ def run(binaries, completion_reader=None):
                          rows[1] | {"uuid":"answer","timestamp":"2001-01-01T12:00:05Z"}]
                 with transcript.open("a") as source:
                     source.writelines(json.dumps(row)+"\n" for row in later)
+                assert media()["state"] == "unavailable"
                 next_receipt = read(**query)["latest_completed"]
                 assert next_receipt["ended_at_ms"] == 978350405000 and next_receipt["exchange_id"] != turns[-1]["exchange_id"]
             else:
@@ -112,6 +145,8 @@ def run(binaries, completion_reader=None):
             assert read(session_id="old", **query) == {"state":"unavailable","reason":"scope_changed"}
             api("POST","/v1/history/forget",{"session_id":expanded["trail_session_id"]})
             assert read() == {"state":"unavailable","reason":"withheld"}
+            assert original() == {"state":"unavailable","reason":"withheld"}
+            assert media() == {"state":"unavailable","reason":"withheld"}
             assert read(**query) == {"state":"unavailable","reason":"withheld"}
             print("Verified person-authenticated live task linkage, compact and expanded chapters, scope changes, and withdrawal.")
         finally:

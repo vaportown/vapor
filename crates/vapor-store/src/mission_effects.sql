@@ -35,18 +35,6 @@ CREATE TABLE IF NOT EXISTS mission_budgets (
     spent INTEGER NOT NULL DEFAULT 0, reserved INTEGER NOT NULL DEFAULT 0,
     debt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner,budget_id)
 );
-CREATE TABLE IF NOT EXISTS mission_digest_calls (
-    identity TEXT PRIMARY KEY, host TEXT NOT NULL, mission TEXT NOT NULL, effect TEXT NOT NULL,
-    model TEXT NOT NULL, begun INTEGER NOT NULL, reserved INTEGER NOT NULL CHECK(reserved>0), amount INTEGER, basis TEXT,
-    UNIQUE(mission,effect)
-);
-CREATE INDEX IF NOT EXISTS mission_digest_unpriced ON mission_digest_calls(host) WHERE amount IS NULL;
-CREATE TABLE IF NOT EXISTS mission_budget_entries (
-    seq INTEGER PRIMARY KEY, owner TEXT NOT NULL, budget_id TEXT NOT NULL, effect TEXT NOT NULL,
-    movement TEXT NOT NULL, amount INTEGER NOT NULL, at INTEGER NOT NULL,
-    UNIQUE(owner,budget_id,effect,movement)
-);
-
 -- Until the actor observes the wrapper's answer, an older ordinary inbox sweep
 -- must leave this request and its late-settle address intact.
 CREATE TRIGGER IF NOT EXISTS mission_inbox_keep_unresolved BEFORE DELETE ON session_inbox

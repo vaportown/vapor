@@ -114,15 +114,21 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
     } else {
         None
     };
+    // A budget stop can report nonzero cost with an all-zero token envelope.
+    // Keep its reservation until usage can be established.
     let usage = usage.filter(|u| {
-        [
-            u.input_tokens,
-            u.output_tokens,
-            u.cache_read_input_tokens,
-            u.cache_creation_input_tokens,
-        ]
-        .iter()
-        .all(|&n| n <= 100_000_000)
+        (u.input_tokens > 0
+            || u.output_tokens > 0
+            || u.cache_read_input_tokens > 0
+            || u.cache_creation_input_tokens > 0)
+            && [
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_input_tokens,
+                u.cache_creation_input_tokens,
+            ]
+            .iter()
+            .all(|&n| n <= 100_000_000)
             && match &u.cache_creation {
                 Some(cache) => {
                     cache
@@ -163,6 +169,10 @@ fn argv(model: &str, reserved_microfuel: u64) -> Vec<String> {
         .copied()
         .chain([
             "--disable-slash-commands",
+            "--system-prompt",
+            "Summarize the supplied conversation data. Output only the requested JSON object, without Markdown.",
+            "--effort",
+            "low",
             "--no-session-persistence",
             "--output-format",
             "json",
@@ -316,11 +326,28 @@ mod tests {
             ["--max-budget-usd", "0.02500000"],
             ["--max-turns", "1"],
             ["--tools", ""],
+            ["--effort", "low"],
             ["--model", model],
         ] {
             assert!(args.windows(2).any(|a| a == pair));
         }
         assert!(args.contains(&"--no-session-persistence".to_owned()));
+        assert!(args.contains(&"--system-prompt".to_owned()));
+    }
+
+    #[test]
+    fn a_budget_stop_cannot_release_a_reservation_with_zero_usage() {
+        let input = Input {
+            turn: 1,
+            previous_chapter: "",
+            current_chapter: "",
+            request: "Check",
+            response: "Done",
+        };
+        let model = "claude-sonnet-4-6";
+        let answer = json!({"subtype":"error_max_budget_usd","is_error":true,"num_turns":1,"total_cost_usd":0.0205251,"modelUsage":{(model):{}},"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}});
+        let result = parse(&serde_json::to_vec(&answer).unwrap(), model, &input);
+        assert!(result.usage.is_none() && result.digest.is_none());
     }
 
     #[test]

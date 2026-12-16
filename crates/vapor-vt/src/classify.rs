@@ -605,12 +605,42 @@ pub fn antigravity_limit_id(screen: &VtScreen) -> Option<String> {
         .then(|| antigravity_screen::quota_id(&lines))?
 }
 
-/// The visible Gemini editor where a one-turn model command can be entered.
+/// The refusal ID above a Gemini editor, with or without the pending command.
 /// A hidden model label, working composer, or approval cannot identify it.
 // spec[impl session.rotation.at-limit]
 #[must_use]
-pub fn antigravity_gemini_editor(screen: &VtScreen) -> bool {
-    settled(screen) && antigravity_screen::gemini_editor(&screen.visible_lines())
+pub fn antigravity_gemini_editor(screen: &VtScreen) -> Option<String> {
+    settled(screen).then(|| antigravity_screen::gemini_editor(&screen.visible_lines()))?
+}
+
+/// A working turn, a dialog, or a different complete refusal invalidates
+/// an earlier retry even if the client later redraws the previous editor.
+#[must_use]
+pub fn antigravity_retry_interrupted(screen: &VtScreen, original: &str) -> bool {
+    if !settled(screen) {
+        return false;
+    }
+    let lines = screen.visible_lines();
+    // A narrow pane can wrap the menu's key row. Its cancel footer alone
+    // suffices to *stop* a retry, even if we cannot identify the choices.
+    if lines
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim_start().starts_with("esc to cancel"))
+    {
+        return true;
+    }
+    match antigravity_state(&lines, Some(screen.cols())) {
+        AntigravityState::Working
+        | AntigravityState::WorkspaceTrustDialog
+        | AntigravityState::CommandApprovalPrompt
+        | AntigravityState::EmptyInputBox => true,
+        AntigravityState::UsageLimitRefusal | AntigravityState::Unknown => {
+            antigravity_screen::subagent_approval_cue(&lines).is_some()
+                || antigravity_screen::gemini_editor(&lines).is_some_and(|id| id != original)
+        }
+    }
 }
 
 /// Classifies Antigravity (`agy`) screen lines directly: the whole of a terminal's screen,
@@ -1050,8 +1080,12 @@ mod tests {
             "\r\n> /model claude-opus-5-5-high continue\r\n",
         );
         for shown in [frame, draft.as_str()] {
-            assert!(antigravity_gemini_editor(&feed_screen(14, 54, shown)));
+            assert_eq!(
+                antigravity_gemini_editor(&feed_screen(14, 54, shown)).as_deref(),
+                Some("11111111-2222-4333-8444-555555555555-1234")
+            );
             for other in [
+                shown.replace("⚠ Individual quota reached.", "Copied notice"),
                 shown.replace("Gemini 4 Neon", "Claude Opus"),
                 shown.replace("Gemini 4 Neon", "GPT Astra"),
                 shown.replace("Gemini 4 Neon", "Other Gemini"),
@@ -1061,7 +1095,7 @@ mod tests {
                 format!("\x1b[?2026h{shown}"),
             ] {
                 assert!(
-                    !antigravity_gemini_editor(&feed_screen(14, 80, &other)),
+                    antigravity_gemini_editor(&feed_screen(14, 80, &other)).is_none(),
                     "{other:?}"
                 );
             }

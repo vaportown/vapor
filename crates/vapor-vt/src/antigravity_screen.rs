@@ -84,18 +84,22 @@ fn footer_model(row: &str) -> Option<(&str, bool)> {
     .then_some((model, native_mode))
 }
 
-/// A missing status label cannot tell us which allowance the CLI used.
-pub(crate) fn gemini_editor(lines: &[String]) -> bool {
-    let Some(footer) = lines.iter().rev().find(|line| !line.trim().is_empty()) else {
-        return false;
-    };
-    footer_model(footer).is_some_and(|(model, native)| native && starts_with_ci(model, "Gemini "))
-        && matches!(
-            composer(lines),
-            Some(Composer::UsageLimit | Composer::Draft)
-        )
-        && !command_approval(lines)
-        && subagent_approval_cue(lines).is_none()
+/// Bind a retry to the complete notice above its editor, even as the draft
+/// replaces the empty prompt. Text in the draft cannot supply the error ID.
+pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
+    let footer = lines.iter().rev().find(|line| !line.trim().is_empty())?;
+    let (model, native) = footer_model(footer)?;
+    let rows = composer_rows(lines)?;
+    if !native
+        || !starts_with_ci(model, "Gemini ")
+        || !matches!(rows.state, Composer::UsageLimit | Composer::Draft)
+        || !quota_refusal(rows.before)
+        || command_approval(lines)
+        || subagent_approval_cue(lines).is_some()
+    {
+        return None;
+    }
+    quota_id(rows.before)
 }
 
 /// The folder question as `agy` draws it.
@@ -388,6 +392,7 @@ pub(crate) struct ComposerRows<'a> {
     pub state: Composer,
     pub input: &'a [String],
     pub width: usize,
+    before: &'a [String],
     tray: &'a [String],
 }
 
@@ -415,6 +420,7 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
         state,
         input,
         width: end.trim_end().chars().count(),
+        before: &lines[..top],
         tray: &lines[top.saturating_sub(2)..top],
     };
     let line = input.first()?.trim().strip_prefix('>')?.trim();

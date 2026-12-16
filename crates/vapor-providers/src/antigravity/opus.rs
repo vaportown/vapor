@@ -36,35 +36,45 @@ fn available_group(usage: &UsageSnapshot, now: u64) -> Option<&QuotaGroup> {
 
 /// Match exact numeric releases and the effort variants the CLI advertised.
 /// Neither a display label nor the name of another model goes into a prompt.
+fn opus_rank(group: &QuotaGroup, model: &str) -> Option<(Vec<u32>, usize)> {
+    let (release, effort) = model
+        .rsplit_once('-')
+        .and_then(|(id, effort)| {
+            EFFORTS
+                .iter()
+                .position(|s| *s == effort)
+                .map(|n| (id, n + 1))
+        })
+        .unwrap_or((model, 0));
+    let (ModelFamily::Opus, version) = ModelFamily::release(release)? else {
+        return None;
+    };
+    let version_label = release.strip_prefix("claude-opus-")?.replace('-', ".");
+    let label = format!("Claude Opus {version_label}");
+    if !group.models.is_empty()
+        && !group
+            .models
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&label) || name == release || name == model)
+    {
+        return None;
+    }
+    Some((version, effort))
+}
+
 fn select(group: &QuotaGroup, catalog: &str) -> Option<String> {
     parse_agy_models(catalog)
         .into_iter()
-        .filter_map(|m| {
-            let (release, effort) =
-                m.id.rsplit_once('-')
-                    .and_then(|(id, effort)| {
-                        EFFORTS
-                            .iter()
-                            .position(|s| *s == effort)
-                            .map(|n| (id, n + 1))
-                    })
-                    .unwrap_or((&m.id, 0));
-            let (ModelFamily::Opus, version) = ModelFamily::release(release)? else {
-                return None;
-            };
-            let version_label = release.strip_prefix("claude-opus-")?.replace('-', ".");
-            let label = format!("Claude Opus {version_label}");
-            if !group.models.is_empty()
-                && !group.models.iter().any(|name| {
-                    name.eq_ignore_ascii_case(&label) || name == release || name == &m.id
-                })
-            {
-                return None;
-            }
-            Some((version, effort, m.id))
-        })
+        .filter_map(|m| Some((opus_rank(group, &m.id)?, m.id)))
         .max()
-        .map(|(_, _, id)| id)
+        .map(|(_, id)| id)
+}
+
+/// Recheck one catalog entry against the latest usage without running the CLI again.
+pub fn opus_still_available(model: &str, usage: &UsageSnapshot, now: u64) -> bool {
+    available_group(usage, now)
+        .and_then(|group| opus_rank(group, model))
+        .is_some()
 }
 
 /// Pick from the active client's catalog without changing its preferred model.

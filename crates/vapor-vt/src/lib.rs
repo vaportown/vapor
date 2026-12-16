@@ -26,11 +26,12 @@ pub use approval::{
 pub use classify::{
     AntigravityState, ClaudeCodeState, CodexState, LimitMenu, LimitedModel, PromptEcho,
     ProviderKind, ScreenClassification, antigravity_gemini_editor, antigravity_limit_id,
-    antigravity_limit_started, classify, classify_antigravity, classify_antigravity_lines,
-    classify_claude_code, classify_claude_code_lines, classify_codex, classify_codex_lines,
-    classify_lines, claude_limited_model, claude_limited_model_lines, has_empty_working_composer,
-    has_empty_working_composer_lines, offers_paid_usage, offers_paid_usage_lines, prompt_echo,
-    prompt_echo_while_working, read_claude_limit_menu, shows_draft, shows_draft_lines,
+    antigravity_limit_started, antigravity_retry_interrupted, classify, classify_antigravity,
+    classify_antigravity_lines, classify_claude_code, classify_claude_code_lines, classify_codex,
+    classify_codex_lines, classify_lines, claude_limited_model, claude_limited_model_lines,
+    has_empty_working_composer, has_empty_working_composer_lines, offers_paid_usage,
+    offers_paid_usage_lines, prompt_echo, prompt_echo_while_working, read_claude_limit_menu,
+    shows_draft, shows_draft_lines,
 };
 pub use codex_screen::{codex_dialog_visible, codex_model_change_lines, codex_reply_ambiguous};
 pub use folder_question::{

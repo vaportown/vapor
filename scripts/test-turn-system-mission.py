@@ -8,7 +8,7 @@ import subprocess
 import time
 
 
-def replay(binaries, home, env, socket, host, profile, seed, eventually, connection):
+def replay(binaries, home, env, socket, host, profile, seed, eventually, connection, automatic=False):
     token=(home/"local-token").read_text().strip()
 
     def api(method,path,payload=None,expected_status=None):
@@ -60,6 +60,9 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     eid=indexed["chapters"][0]["turns"][0]["exchange_id"]
     meta=trail(["summary-input"],{"session_id":sid,"exchange_id":eid,"metadata_only":True})
     assert meta["action"]=="ready",meta
+    if automatic:
+        return verify_automatic(api, home, host, source, native, events, trail, eventually)
+
     mission=api("POST","/v2/missions",{"request_id":"chapter-journey","start":{"prompt":{"text":"Summarize the sample."}}})["mission"]
     commands=f"/v2/missions/{mission}/commands"
     grant={"request_id":"digest","command":"turn.summarize","args":{"session_id":sid,"exchange_id":eid,
@@ -290,3 +293,136 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
             print("Verified future-only local consent, duplicate session reports, zero automatic Fuel, and withdrawal by the person or the source.")
             print("Verified the first preview, two expanded turns, a stale predecessor, and one call that closed a chapter and opened the next.")
     print("Verified idempotent Mission execution, a 0.45 Fuel measured receipt and locally retained source-bound summaries.")
+
+
+# spec[verify summary.turn.automatic]
+def verify_automatic(api, home, host, source, native, events, trail, eventually):
+    """Use a real daemon with default kernel settings and a synthetic subscription."""
+    from datetime import datetime, timezone
+    from urllib.parse import urlencode
+    path = "/v1/history/auto-summaries"
+    assert not api("GET", path)["enabled"]
+    settings = {"action":"on", "source":"claude", "daily_fuel":4, "turn_fuel":1}
+    api("POST", path, settings | {"source":"unspecified"}, expected_status=400)
+    policy = api("POST", path, settings)
+    assert policy["enabled"] and policy["used_microfuel"] == 0
+    assert policy["daily_microfuel"] == 4_000_000 and policy["per_turn_microfuel"] == 1_000_000
+
+    def bind(wrapper, conversation):
+        task = api("POST", "/v1/sessions/adopt", {"pid":0, "host_id":host, "session_id":wrapper,
+            "account_id":"claude:fixture", "provider":"claude", "native_session_id":conversation, "cwd":str(home)})
+        if wrapper == "automatic":
+            verify_panel(api, host, "session", task["id"])
+        return "/v1/history/chapters?" + urlencode({"task_id":task["id"], "host_id":host, "session_id":wrapper})
+
+    def report(wrapper, identifier):
+        event = {"id":identifier, "type":"session.activity.changed", "event":{"type":"session_status",
+            "session_id":wrapper, "activity":"idle", "attention":None, "detail":None}}
+        for _ in range(2):
+            api("POST", "/v2/events/reports", event)
+
+    # A session first seen after enabling can still contain pre-consent work.
+    bind("older", native)
+    report("older", "old-session")
+    calls = home / "digest-operating-calls"
+    later = policy["since"] + 1
+    time.sleep(max(0, later - time.time() + 0.05))
+    assert not calls.exists()
+
+    def fixture(suffix, count):
+        conversation = native[:-2] + suffix
+        copy = source.with_name(conversation + ".jsonl")
+        lines = []
+        for ordinal in range(1, count+1):
+            user, assistant = json.loads(json.dumps(events))
+            for row in (user, assistant):
+                row.update(sessionId=conversation, timestamp=datetime.fromtimestamp(later, timezone.utc).isoformat())
+            user["uuid"] = f"u{ordinal}"
+            assistant["uuid"] = f"a{ordinal}"
+            assistant["message"]["id"] = f"m{ordinal}"
+            if ordinal == 2:
+                assistant["message"]["content"][0]["text"] = "Reviewed the second sample."
+            if ordinal == 3:
+                user["message"]["content"] = "Draft the announcement."
+                assistant["message"]["content"][0]["text"] = "Drafted the news."
+            lines.extend((user, assistant))
+        copy.write_text("".join(json.dumps(row)+"\n" for row in lines))
+        trail(["sync", "--claude", copy])
+        return conversation
+
+    route = bind("automatic", fixture("22", 3))
+    report("automatic", "ready")
+
+    def generated():
+        ready = api("GET", route)
+        return ready if (ready.get("latest_turn") or {}).get("summary") == "Drafted the news." else None
+
+    ready = eventually(generated, "No automatic chapter boundary", 60)
+    assert [c["title"] for c in ready["chapters"]] == ["Sample verified", "Release announcement"], ready
+    assert api("GET", path)["used_microfuel"] == 1_350_000
+    report("automatic", "duplicate")
+    assert calls.read_text().splitlines() == ["1", "2", "3"]
+
+    # An unusable model result must not orphan every subsequent turn.
+    # The excerpt keeps its original exchange ID and consumes no second call.
+    (home / "missing-title").touch()
+    recovery = bind("recovery", fixture("44", 2))
+    report("recovery", "malformed")
+    def recovered():
+        value = api("GET", recovery)
+        return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
+    eventually(recovered, "The invalid first turn stranded the second", 45)
+    rows = api("GET", recovery + "&expand=1")["chapters"][0]["turns"]
+    assert len(rows) == 2 and rows[0]["summary"].startswith("Excerpt · Checked the sample."), rows
+    assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2"]
+    (home / "missing-title").unlink()
+
+    # Stop the provider after dispatch and revoke. Usage is still measured,
+    # but the late answer must never become the title or a generated summary.
+    barrier = home / "observe-first-preview"
+    barrier.touch()
+    late = bind("withdrawn", fixture("33", 1))
+    report("withdrawn", "pending")
+    eventually(lambda: len(calls.read_text().splitlines()) == 6, "No automatic dispatch", 30)
+    assert api("GET", path)["used_microfuel"] == 3_250_000
+    assert not api("POST", path, {"action":"off"})["enabled"]
+    barrier.unlink()
+    eventually(lambda: api("GET", path)["used_microfuel"] == 2_700_000, "Missing late receipt", 30)
+    assert "Sample verification" not in json.dumps(api("GET", late))
+    assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2", "1"]
+    assert api("GET", route)["chapters"] == ready["chapters"]
+    reset = api("POST", path, settings | {"daily_fuel":2})
+    assert reset["used_microfuel"] == 2_700_000
+    api("POST", path, {"action":"off"})
+    brief = {"title":"Panel", "instructions":"Test dashboard", "project":"sample", "cwd":str(home / "src" / "sample"),
+             "work_class":"taste", "daily_microfuel":0, "estimate_microfuel":1_000_000,
+             "capacity_microfuel":2_000_000, "wake":{"kind":"manual"}}
+    api("POST", "/v1/missions/commands", {"host":host, "mission_id":"panel", "request_id":"create-panel",
+        "expected_revision":0, "action":{"kind":"create", "brief":brief}})
+    verify_panel(api, host, "mission", "panel")
+    print("Verified opt-in with the default kernel, pre-consent exclusion, automatic chapter updates, "
+          "duplicate delivery, revocation and settlement of in-flight usage.")
+
+# spec[verify field.agent.tabs+2]
+def verify_panel(api, host, kind, identifier):
+    subject = {"host_id":host, "kind":kind, "id":identifier}
+    read, write = "/v1/panel/read", "/v1/panel/set"
+    first = api("POST", read, subject)
+    assert first["revision"] == 0
+    if kind == "session":
+        assert [tab["app"] for tab in first["tabs"]] == ["forum"]
+    else:
+        assert not first["tabs"]
+    items = [{"app":"forum", "id":"notes", "title":"Test notes", "target":"thread-4"},
+             {"app":"music", "id":"listen", "title":"Take 2", "target":"take-2", "pinned":False}]
+    second = api("POST", write, first | {"tabs":items, "focus":"notes"})
+    assert second["revision"] == 1 and second["tabs"][0]["pinned"]
+    assert api("POST", write, first | {"tabs":items, "focus":"notes"}) == second
+    api("POST", write, first, expected_status=409)
+    api("POST", write, second | {"tabs":[items[0],items[0]]}, expected_status=400)
+    api("POST", write, second | {"tabs":[items[0] | {"target":"file:///x"}]}, expected_status=400)
+    assert api("POST", read, subject) == second
+    third = api("POST", write, second | {"tabs":[items[1],items[0] | {"title":"Latest"}], "focus":"listen"})
+    assert [tab["title"] for tab in third["tabs"]] == ["Take 2","Latest"]
+    empty = api("POST", write, third | {"tabs":[], "focus":None})
+    assert empty["revision"] == 3 and not empty["tabs"] and api("POST", read, subject) == empty

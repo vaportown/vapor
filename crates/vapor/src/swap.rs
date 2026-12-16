@@ -1046,7 +1046,7 @@ struct LivePty {
     agy: Option<agy_opus::Client>,
     session_access: Option<crate::client::session_access::Active>,
     trail_source: Option<crate::trail::NativeSource>,
-    /// Lightweight Codex rollout watcher active even for resumed or default-profile sessions.
+    /// Native conversation tracking and metadata indexing do not require a billing identity.
     conversation_source: Option<crate::trail::NativeSource>,
     /// The client's own conversation id, when it is known at launch.
     native_id: Option<String>,
@@ -1231,7 +1231,8 @@ impl LivePty {
             .map_err(|e| format!("failed to open PTY pair: {e}"))?;
 
         let mut cmd = CommandBuilder::new(&spec.program);
-        let collect = (vapor_providers::trail::executable_path().is_ok()
+        let index_metadata = vapor_providers::trail::executable_path().is_ok();
+        let collect = (index_metadata
             || mission_run_id.is_some()
             || (observe_native && provider == ProviderKind::Codex))
             && (crate::trail::local_subscription(spec, provider)
@@ -1344,20 +1345,26 @@ impl LivePty {
         } else {
             None
         };
-        let conversation_source = (provider == ProviderKind::Codex)
+        let conversation_source = (provider == ProviderKind::Codex || index_metadata)
             .then(|| {
+                let profile = match provider {
+                    ProviderKind::Antigravity => agy_brain_dir(&account)
+                        .and_then(|brain| brain.parent().map(Path::to_path_buf)),
+                    _ => provider_config_dir(&account, provider),
+                };
                 child
                     .process_id()
-                    .zip(provider_config_dir(&account, provider))
+                    .zip(profile)
                     .map(|(pid, profile)| crate::trail::NativeSource {
                         harness: account.id.0.clone(),
                         mission_run_id: mission_run_id.map(str::to_owned),
                         bin: spec.program.clone(),
-                        profile_key: String::new(),
+                        profile_key: vapor_providers::trail::profile_key(&profile)
+                            .unwrap_or_default(),
                         kind: provider,
                         profile,
                         cwd: spec.cwd.clone(),
-                        explicit_id: None,
+                        explicit_id: native_id.clone(),
                         pid,
                     })
             })
@@ -1647,7 +1654,16 @@ impl LivePty {
         self.last_output = Instant::now();
         self.modes.feed(chunk);
         let mut reported = false;
+        let watching = self.agy.as_ref().is_some_and(agy_opus::Client::watching);
         for &byte in chunk {
+            // One PTY read can include the working frame and the subsequent
+            // clear. Observe it before a cursor move can erase the evidence.
+            if watching
+                && matches!(byte, 0x1b | b'\r' | 8)
+                && let Some(client) = &mut self.agy
+            {
+                client.observe(&self.screen);
+            }
             let Some(event) = self.screen.feed_byte_with_status(byte) else {
                 continue;
             };
@@ -1702,6 +1718,9 @@ impl LivePty {
                     }
                 }
             }
+        }
+        if watching && let Some(client) = &mut self.agy {
+            client.observe(&self.screen);
         }
         if reported {
             self.report_epoch = self.report_epoch.wrapping_add(1);
@@ -4627,7 +4646,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if let Some(link) = inbox_link {
                     link.request_reset();
                 }
-                if active.conversation_source.is_some() {
+                if active.provider == ProviderKind::Codex && active.conversation_source.is_some() {
                     check_conversation_at = Some(now + Duration::from_millis(300));
                     check_conversation_retry_at = Some(now + Duration::from_millis(1200));
                 }
@@ -4635,7 +4654,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let current_conv_enters = router.enters();
             if current_conv_enters != seen_conversation_enters {
                 seen_conversation_enters = current_conv_enters;
-                if active.conversation_source.is_some() {
+                if active.provider == ProviderKind::Codex && active.conversation_source.is_some() {
                     check_conversation_at = Some(now + Duration::from_millis(300));
                     check_conversation_retry_at = Some(now + Duration::from_millis(1200));
                 }
@@ -5471,16 +5490,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 checking_limit || (answering && active.blocked_handoff.is_none()),
             ) {
                 refresh_work = false;
-                if self.health.enabled()
-                    && active.provider == ProviderKind::Codex
-                    && matches!(
-                        &event,
-                        PoolEvent::SessionStatus {
-                            activity: vapor_proto::SessionActivity::Idle,
-                            ..
-                        }
-                    )
-                {
+                if matches!(
+                    &event,
+                    PoolEvent::SessionStatus {
+                        activity: vapor_proto::SessionActivity::Idle,
+                        ..
+                    }
+                ) {
                     heartbeat.turn_completed();
                 }
                 self.health
@@ -8098,6 +8114,13 @@ impl HeartbeatState {
             let entry = Some((active, pid, id.to_owned()));
             self.conversation = entry.clone();
             self.delivered = entry;
+            if let Some(source) = self
+                .conversation_source
+                .as_mut()
+                .filter(|s| s.pid == pid && s.kind == ProviderKind::Claude)
+            {
+                source.explicit_id = Some(id.to_owned());
+            }
             self.sync_seq = self.sync_seq.wrapping_add(1);
         }
     }
@@ -8165,6 +8188,7 @@ impl LeaseHeartbeat {
             std::thread::spawn(move || {
                 let (lock, wake) = &*trail_state;
                 let mut sampled = None;
+                let mut metadata = crate::trail::MetadataIndex::default();
                 let Ok(mut state) = lock.lock() else { return };
                 loop {
                     let has_work = |s: &HeartbeatState, has_tracker: bool| {
@@ -8190,6 +8214,9 @@ impl LeaseHeartbeat {
                     let source = state.source.clone();
                     let conv_source = state.conversation_source.clone();
                     drop(state);
+                    let direct_conv = token.zip(conv_source).and_then(|(token, conv)| {
+                        Some((token, conv.pid, metadata.observe(&conv)?))
+                    });
                     let trail_conv = token.zip(source).and_then(|(token, source)| {
                         let first = sampled.replace(token) != Some(token);
                         if source.mission_run_id.is_some()
@@ -8216,9 +8243,6 @@ impl LeaseHeartbeat {
                         let tracker = tracker.as_mut()?;
                         tracker.sample(trail_client.as_ref(), token, &session, &source);
                         Some((token, source.pid, tracker.take_native_conversation()?))
-                    });
-                    let direct_conv = token.zip(conv_source).and_then(|(token, conv)| {
-                        Some((token, conv.pid, conv.codex_conversation_id()?))
                     });
                     let conversation = direct_conv.or(trail_conv);
                     let Ok(mut relocked) = lock.lock() else {
@@ -8265,13 +8289,16 @@ impl LeaseHeartbeat {
                                 &source,
                             );
                         }
-                        let refreshed = if run_conv {
-                            token.zip(conv_source).and_then(|(token, conv)| {
-                                Some((token, conv.pid, conv.codex_conversation_id()?))
-                            })
-                        } else {
-                            None
-                        };
+                        let refreshed = token.zip(conv_source).and_then(|(token, conv)| {
+                            let id = if run_turn {
+                                metadata.observe(&conv)?
+                            } else if run_conv {
+                                conv.codex_conversation_id()?
+                            } else {
+                                return None;
+                            };
+                            Some((token, conv.pid, id))
+                        });
                         let Ok(mut current) = lock.lock() else { return };
                         if current.token == token
                             && current.sync_seq == inner_sync
@@ -8332,7 +8359,7 @@ impl LeaseHeartbeat {
             && !state.stop
             && !state.turn_completed
             && state.token.is_some()
-            && state.source.is_some()
+            && (state.source.is_some() || state.conversation_source.is_some())
         {
             state.turn_completed = true;
             self.shared.1.notify_all();

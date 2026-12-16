@@ -22,4 +22,11 @@ cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --all -- --check
 echo "==> Running scripts/verify-repo.sh (base: ${PLATFORM_LEDGER_BASE:-none})..."
 bash "$ROOT_DIR/scripts/verify-repo.sh"
 
+# Review evidence is checked prose too. Run after recording it, even when
+# the code and the pinned index already passed an earlier comparison.
+if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
+  echo "==> Checking spec names and citations in the final tree..."
+  (cd "$ROOT_DIR" && cumulus spec check --summary --diff-base "$PLATFORM_LEDGER_BASE")
+fi
+
 echo "==> Preflight OK."

@@ -114,7 +114,9 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     match (method, route) {
         // The host may take 15 seconds each to project and verify a chapter prefix.
-        ("GET", "/v1/history/chapters") => Duration::from_secs(40),
+        ("GET", "/v1/history/chapters" | "/v1/history/turn") => Duration::from_secs(40),
+        // Resolve the selected turn, capture one attachment, and check the revision again.
+        ("GET", "/v1/history/attachment") => Duration::from_secs(55),
         ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
         // A cold local model can use the host's whole 60-second inference budget.
         ("POST", "/v1/history/embed") => Duration::from_secs(70),
@@ -3902,6 +3904,7 @@ where
     let bounded = raw_req.starts_with(b"GET /api/native/spaces ")
         || raw_req.starts_with(b"POST /api/native/spaces ")
         || raw_req.starts_with(b"POST /v2/dispatch ")
+        || raw_req.starts_with(b"GET /v1/history/turn?")
         || raw_req.starts_with(b"GET /v2/meta ")
         || raw_req.starts_with(b"POST /v2/session-approval/")
         || raw_req.starts_with(b"POST /v2/session-input/")
@@ -3916,6 +3919,8 @@ where
     let limit: u64 =
         if raw_req.starts_with(b"GET /v2/sync/") || raw_req.starts_with(b"POST /v2/sync/") {
             64 * 1024 * 1024
+        } else if raw_req.starts_with(b"GET /v1/history/attachment?") {
+            17 * 1024 * 1024
         } else if bounded {
             4 * 1024 * 1024
         } else {
@@ -4244,6 +4249,10 @@ exit 1
         assert!(
             actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
                 >= Duration::from_secs(36)
+        );
+        assert!(actor_io_timeout("GET", "/v1/history/turn?turn=1") >= Duration::from_secs(30));
+        assert!(
+            actor_io_timeout("GET", "/v1/history/attachment?turn=1") >= Duration::from_secs(45)
         );
         let cold_load = Duration::from_secs(65);
         assert!(

@@ -1,0 +1,770 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Per-conversation tabs. The host owns the order and titles. Selecting,
+//! resizing or folding a tab is personal and must never overwrite host edits.
+
+pub mod files;
+use super::{SessionSource, TuiAction, TuiState};
+use crate::{forum_panel::clean, forum_thread::ThreadView, pointer::WidgetId, ui::color};
+use crossterm::event::KeyCode as Key;
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::{Modifier, Style},
+    text::Line,
+    widgets::{Paragraph, Wrap},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use vapor_app_core::{InputMode, WorkspaceTab};
+use vapor_proto::{
+    ViewListItem, ViewNode, ViewportClass,
+    panel::{App, Kind, Panel, Subject, Tab},
+    surface,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    Files(files::Request),
+    Read(Subject),
+    Set(Panel),
+    Forum {
+        project: String,
+        thread: Option<String>,
+    },
+}
+
+pub enum Answer {
+    Files(files::Answer),
+    Panel(Panel),
+    Forum(ViewNode),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Control {
+    Add,
+    Toggle,
+    Taller,
+    Shorter,
+    Choose(usize),
+    Switch(String),
+    Thread(String),
+    Docs,
+    Custom,
+    File(String),
+    SaveFile,
+    OpenFile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owner {
+    subject: Subject,
+    session: Option<SessionSource>,
+    project: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shared {
+    owner: Option<Owner>,
+    panel: Option<Panel>,
+    pending: Option<Arc<Request>>,
+    next: Option<Request>,
+    refresh: Option<Instant>,
+    selected: usize,
+    picker: Option<usize>,
+    focused: bool,
+    collapsed: bool,
+    height: Option<u16>,
+    error: Option<&'static str>,
+    forum: Forum,
+    files: files::Files,
+    custom: Option<Box<crate::local_apps::AppsPage>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Forum {
+    rows: Vec<ViewListItem>,
+    selected: usize,
+    thread: Option<ThreadView>,
+    loaded: bool,
+}
+
+const APPS: [(App, &str, &str); 6] = [
+    (App::Forum, "◉", "Forum"),
+    (App::Browser, "◎", "Browser"),
+    (App::Music, "♫", "Music"),
+    (App::Links, "↗", "Links"),
+    (App::Files, "▤", "Files"),
+    (App::Custom, "◇", "Custom apps"),
+];
+
+impl Shared {
+    fn active(&self) -> Option<&Tab> {
+        self.panel.as_ref()?.tabs.get(self.selected)
+    }
+
+    fn load_forum(&mut self, thread: Option<String>) {
+        let Some(owner) = &self.owner else { return };
+        self.forum = Forum::default();
+        if owner.project.is_empty() || owner.project == "*" {
+            self.error = Some("Choose a project for Forum");
+            return;
+        }
+        self.next = Some(Request::Forum {
+            project: owner.project.clone(),
+            thread,
+        });
+    }
+
+    fn show(&mut self, index: usize) {
+        self.picker = None;
+        self.selected = index;
+        self.error = None;
+        self.forum = Forum::default();
+        self.custom = None;
+        self.files = files::Files::default();
+        if matches!(
+            self.pending.as_deref(),
+            Some(Request::Forum { .. } | Request::Files(_))
+        ) {
+            self.pending = None;
+        }
+        if matches!(self.next, Some(Request::Forum { .. } | Request::Files(_))) {
+            self.next = None;
+        }
+        if let Some(tab) = self.active()
+            && tab.app == App::Forum
+        {
+            self.load_forum(tab.target.clone());
+        } else if let Some(tab) = self.active().filter(|tab| tab.app == App::Files) {
+            let req = tab
+                .target
+                .clone()
+                .map_or(files::Request::List { after: None }, |id| {
+                    files::Request::Read {
+                        id,
+                        action: files::Action::Preview,
+                    }
+                });
+            self.request_file(req);
+        }
+    }
+
+    fn receive(&mut self, panel: Panel, after_edit: bool) {
+        let previous = self.active().cloned();
+        let focus = if after_edit || self.panel.as_ref().is_none_or(|p| p.focus != panel.focus) {
+            panel.focus.as_ref()
+        } else {
+            None
+        };
+        let find = |id: &String| panel.tabs.iter().position(|t| t.id == *id);
+        let index = focus
+            .and_then(find)
+            .or_else(|| previous.as_ref().and_then(|tab| find(&tab.id)))
+            .unwrap_or_else(|| self.selected.min(panel.tabs.len().saturating_sub(1)));
+        self.selected = index;
+        self.error = None;
+        self.panel = Some(panel);
+        if after_edit || previous.as_ref() != self.active() {
+            self.show(index);
+        }
+    }
+
+    fn edit(&mut self, change: impl FnOnce(&mut Panel, usize)) {
+        let Some(mut next) = self.panel.clone() else {
+            return;
+        };
+        if matches!(self.pending.as_deref(), Some(Request::Set(_)))
+            || matches!(self.next, Some(Request::Set(_)))
+        {
+            return;
+        }
+        self.pending = None;
+        change(&mut next, self.selected);
+        if next.valid() {
+            self.next = Some(Request::Set(next));
+        } else {
+            self.error = Some("Close a tab before adding another");
+        }
+    }
+
+    fn choose(&mut self, index: usize) {
+        let Some(&(app, _, name)) = APPS.get(index) else {
+            return;
+        };
+        self.edit(|panel, _| {
+            // A tab identity must never be reused for another tab on retry.
+            let id = format!("ui-{}-{}", panel.revision, panel.tabs.len());
+            panel.tabs.push(Tab {
+                id: id.clone(),
+                title: name.into(),
+                app,
+                target: None,
+                pinned: true,
+            });
+            panel.focus = Some(id);
+        });
+    }
+
+    fn adjust(&mut self, delta: i16) {
+        self.collapsed = false;
+        self.height = Some(
+            self.height
+                .unwrap_or(7)
+                .saturating_add_signed(delta)
+                .clamp(4, 128),
+        );
+    }
+}
+
+impl TuiState {
+    fn panel_owner(&self) -> Option<Owner> {
+        if self.editor != InputMode::Normal
+            || self.workflows.is_some()
+            || self.chapters.is_some()
+            || self.apps.is_some()
+        {
+            return None;
+        }
+        let (kind, id, host, session, project) = match self.workspace {
+            WorkspaceTab::Sessions
+                if self.detail_open || self.sessions.viewport == ViewportClass::Regular =>
+            {
+                let task = self.selected_task()?;
+                (
+                    Kind::Session,
+                    &task.id,
+                    &task.host_id.as_ref()?.0,
+                    Some(SessionSource::capture(task)),
+                    &task.project,
+                )
+            }
+            WorkspaceTab::Missions if self.mission_detail => {
+                let m = self.missions.get(self.mission_selection)?;
+                (Kind::Mission, &m.id, &m.host, None, &m.brief.project)
+            }
+            _ => return None,
+        };
+        let subject = Subject {
+            host_id: host.clone(),
+            kind,
+            id: id.clone(),
+        };
+        subject.valid().then(|| Owner {
+            subject,
+            session,
+            project: project.clone(),
+        })
+    }
+
+    fn owns_panel(&self) -> bool {
+        self.panel.owner.is_some() && self.panel.owner == self.panel_owner()
+    }
+
+    pub fn panel_request(&mut self, now: Instant, allowed: bool) -> Option<Arc<Request>> {
+        let owner = allowed.then(|| self.panel_owner()).flatten();
+        let panel = &mut self.panel;
+        if panel.owner != owner {
+            *panel = Shared {
+                owner,
+                ..Default::default()
+            };
+        }
+        if !panel.collapsed
+            && panel.picker.is_none()
+            && let Some(dir) = &self.apps_directory
+            && let Some(tab) = panel.active().filter(|tab| tab.app == App::Custom)
+            && let Some(target) = &tab.target
+        {
+            if panel.custom.is_none() {
+                panel.custom = Some(Box::new(crate::local_apps::AppsPage::from_tab(
+                    dir.clone(),
+                    target.clone(),
+                    &mut self.apps_worker,
+                )));
+            }
+            if let Some(page) = panel.custom.as_mut() {
+                self.apps_worker.collect_page(page, false);
+            }
+        }
+        let owner = panel.owner.as_ref()?;
+        if panel.pending.is_some() {
+            return None;
+        }
+        let request = if let Some(next) = panel.next.take() {
+            next
+        } else if panel.refresh.is_none_or(|at| now >= at) {
+            panel.refresh = Some(now + Duration::from_secs(5));
+            Request::Read(owner.subject.clone())
+        } else {
+            return None;
+        };
+        let request = Arc::new(request);
+        panel.pending = Some(Arc::clone(&request));
+        Some(request)
+    }
+
+    pub fn finish_panel(&mut self, request: &Arc<Request>, response: Option<Answer>) {
+        if !self.owns_panel()
+            || !self
+                .panel
+                .pending
+                .as_ref()
+                .is_some_and(|q| Arc::ptr_eq(q, request))
+        {
+            return;
+        }
+        let panel = &mut self.panel;
+        panel.pending = None;
+        let owner = panel.owner.as_ref().unwrap();
+        match (&**request, response) {
+            (Request::Files(req), answer) => {
+                if !answer.is_some_and(|result| match result {
+                    Answer::Files(data) => panel.files.receive(req, data),
+                    _ => false,
+                }) {
+                    panel.files = files::Files::default();
+                    panel.error = Some("File unavailable · r refresh");
+                }
+            }
+            (Request::Read(_) | Request::Set(_), Some(Answer::Panel(page)))
+                if page.subject == owner.subject
+                    && page.valid()
+                    && panel
+                        .panel
+                        .as_ref()
+                        .is_none_or(|old| page.revision >= old.revision)
+                    && !matches!(&**request,Request::Set(edit) if page.revision<=edit.revision) =>
+            {
+                panel.receive(page, matches!(&**request, Request::Set(_)));
+            }
+            (
+                Request::Forum { thread: None, .. },
+                Some(Answer::Forum(ViewNode::SectionList { sections })),
+            ) => {
+                panel.forum.rows = sections
+                    .into_iter()
+                    .find(|s| s.id == "threads")
+                    .map(|s| s.items)
+                    .unwrap_or_default();
+                panel.forum.loaded = true;
+            }
+            (
+                Request::Forum {
+                    thread: Some(id), ..
+                },
+                Some(Answer::Forum(ViewNode::ThreadView {
+                    thread_id,
+                    title,
+                    posts,
+                    next,
+                    ..
+                })),
+            ) if thread_id == *id => {
+                panel.forum.thread = Some(ThreadView::new(&title, &posts, false, next.is_some()));
+                panel.forum.loaded = true;
+            }
+            (Request::Forum { .. }, _) => {
+                panel.forum = Forum::default();
+                panel.error = Some("Forum unavailable · r refresh");
+            }
+            (_, _) => {
+                panel.error = Some(if matches!(&**request, Request::Set(_)) {
+                    "Edit unconfirmed · r refresh"
+                } else {
+                    "Tabs unavailable · r refresh"
+                });
+                panel.forum = Forum::default();
+                panel.picker = None;
+                panel.panel = None;
+            }
+        }
+    }
+
+    pub(crate) fn panel_focused(&self) -> bool {
+        self.panel.focused && self.owns_panel()
+    }
+
+    pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
+        if !self.owns_panel() {
+            return None;
+        }
+        let panel = &mut self.panel;
+        panel.focused = true;
+        match control {
+            Control::Add => {
+                panel.collapsed = false;
+                if panel.panel.is_none() {
+                    panel.refresh = None;
+                } else {
+                    panel.picker = Some(0);
+                }
+            }
+            Control::Toggle => {
+                panel.collapsed = !panel.collapsed;
+                panel.focused = !panel.collapsed;
+            }
+            Control::Taller => panel.adjust(1),
+            Control::Shorter => panel.adjust(-1),
+            Control::Switch(id) => {
+                let idx = panel.panel.as_ref()?.tabs.iter().position(|t| t.id == id)?;
+                panel.collapsed = false;
+                panel.show(idx);
+            }
+            Control::Choose(idx) if panel.picker.is_some() => panel.choose(idx),
+            Control::Thread(id) if panel.forum.rows.iter().any(|row| row.id == id) => {
+                panel.load_forum(Some(id))
+            }
+            Control::File(id) if panel.active().is_some_and(|t| t.app == App::Files) => {
+                panel.request_file(files::Request::Read {
+                    id,
+                    action: files::Action::Preview,
+                });
+            }
+            Control::OpenFile | Control::SaveFile
+                if panel.active().is_some_and(|t| t.app == App::Files) =>
+            {
+                panel.file_key(Key::Char(if control == Control::OpenFile {
+                    'o'
+                } else {
+                    's'
+                }));
+            }
+            Control::Custom if panel.active().is_some_and(|t| t.app == App::Custom) => {
+                return self.panel_key(Key::Enter);
+            }
+            Control::Docs => return Some(TuiAction::OpenPanelDocs),
+            _ => {}
+        }
+        None
+    }
+
+    pub(crate) fn panel_key(&mut self, key: Key) -> Option<TuiAction> {
+        if !self.owns_panel() {
+            return None;
+        }
+        if key == Key::Char('+') {
+            return self.panel_control(Control::Add);
+        }
+        if key == Key::Char('v') {
+            self.panel.focused = !self.panel.focused;
+            return None;
+        }
+        let panel = &mut self.panel;
+        if !panel.focused {
+            return None;
+        }
+        if panel.picker.is_none()
+            && panel.active().is_some_and(|tab| tab.app == App::Files)
+            && panel.file_key(key)
+        {
+            return None;
+        }
+        match key {
+            Key::Esc if panel.picker.take().is_some() => {}
+            Key::Esc if panel.forum.thread.is_some() => panel.load_forum(None),
+            Key::Esc => panel.focused = false,
+            Key::Char('r') => {
+                panel.refresh = None;
+                if panel
+                    .active()
+                    .is_some_and(|t| matches!(t.app, App::Forum | App::Files | App::Custom))
+                {
+                    panel.show(panel.selected);
+                }
+            }
+            Key::Char('d') if panel.picker.is_some() => return Some(TuiAction::OpenPanelDocs),
+            Key::Char('=') => panel.adjust(1),
+            Key::Char('-') => panel.adjust(-1),
+            Key::Char(' ') => panel.collapsed = !panel.collapsed,
+            Key::Up | Key::Down => {
+                let delta = if key == Key::Down { 1 } else { -1 };
+                if let Some(index) = panel.picker.as_mut() {
+                    *index = index.saturating_add_signed(delta).min(APPS.len() - 1);
+                } else if let Some(view) = &panel.forum.thread {
+                    view.offset
+                        .set(view.offset.get().saturating_add_signed(delta));
+                } else {
+                    panel.forum.selected = panel
+                        .forum
+                        .selected
+                        .saturating_add_signed(delta)
+                        .min(panel.forum.rows.len().saturating_sub(1));
+                }
+            }
+            Key::Left | Key::Right => {
+                let count = panel.panel.as_ref()?.tabs.len();
+                if count > 0 {
+                    panel.show(if key == Key::Left {
+                        (panel.selected + count - 1) % count
+                    } else {
+                        (panel.selected + 1) % count
+                    });
+                }
+            }
+            Key::Enter => {
+                if let Some(index) = panel.picker {
+                    panel.choose(index);
+                } else if let Some(row) = panel.forum.rows.get(panel.forum.selected) {
+                    panel.load_forum(Some(row.id.clone()));
+                } else if panel.active().is_some_and(|t| t.app == App::Custom)
+                    && self.apps_directory.is_some()
+                {
+                    panel.focused = false;
+                    if let Some(page) = panel.custom.take() {
+                        self.apps = Some(*page);
+                        self.frame.borrow_mut().clear();
+                        return None;
+                    }
+                    return self.handle_key(Key::Char('6'));
+                }
+            }
+            Key::Char('p') if panel.picker.is_none() && panel.active().is_some() => {
+                panel.edit(|page, i| {
+                    page.tabs[i].pinned = !page.tabs[i].pinned;
+                    page.focus = Some(page.tabs[i].id.clone());
+                })
+            }
+            Key::Delete if panel.picker.is_none() && panel.active().is_some() => {
+                panel.edit(|page, i| {
+                    page.tabs.remove(i);
+                    page.focus = page
+                        .tabs
+                        .get(i)
+                        .or_else(|| page.tabs.last())
+                        .map(|t| t.id.clone());
+                })
+            }
+            Key::Char('[' | ']') if panel.picker.is_none() && panel.active().is_some() => panel
+                .edit(|page, i| {
+                    let to = i
+                        .saturating_add_signed(if key == Key::Char('[') { -1 } else { 1 })
+                        .min(page.tabs.len() - 1);
+                    page.tabs.swap(i, to);
+                    page.focus = Some(page.tabs[to].id.clone());
+                }),
+            _ => {}
+        }
+        None
+    }
+}
+
+impl TuiState {
+    fn panel_item(
+        &self,
+        frame: &mut Frame,
+        mut rect: Rect,
+        control: Control,
+        label: &str,
+        selected: bool,
+    ) {
+        if rect.is_empty() {
+            return;
+        }
+        rect.height = 1;
+        let id = WidgetId::Panel(control);
+        self.record(rect, id.clone());
+        let mut style = Style::new().fg(color(surface::ACCENT));
+        if selected {
+            style = style
+                .bg(color(surface::SELECTION))
+                .add_modifier(Modifier::BOLD);
+        }
+        if self.hovered(&id) {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        frame.render_widget(Paragraph::new(label).style(style), rect);
+    }
+
+    // spec[impl field.panel.above-title] spec[impl field.panel.height]
+    pub(crate) fn panel_area(&self, frame: &mut Frame, area: Rect) -> Rect {
+        if !self.owns_panel() || area.height < 5 || area.width < 10 {
+            return area;
+        }
+        let panel = &self.panel;
+        let tabs = panel.panel.as_ref().map_or(&[][..], |p| p.tabs.as_slice());
+        let open = panel.picker.is_some() || tabs.iter().any(|t| t.pinned) || panel.focused;
+        let desired = if !open {
+            1
+        } else if panel.collapsed {
+            2
+        } else if panel.picker.is_some() {
+            10
+        } else {
+            panel.height.unwrap_or(7)
+        };
+        let height = desired.min(area.height.saturating_sub(4).max(1));
+        let viewport = Rect::new(area.x, area.y, area.width, height);
+        let add = Rect::new(area.right() - 7, area.y, 7, 1);
+        self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
+        let mut x = area.x;
+        let accent = Style::new().fg(color(surface::ACCENT));
+        let muted = Style::new().fg(color(surface::MUTED));
+        let room = add.x - area.x;
+        if let Some(text) = panel.error {
+            frame.render_widget(Line::styled(text, muted), Rect::new(x, area.y, room, 1));
+        } else if !tabs.is_empty() && open {
+            let width = (room / (tabs.len() as u16).min((room / 11).max(1))).clamp(1, 20);
+            let slots = (room / width).max(1) as usize;
+            let start = panel.selected.saturating_add(1).saturating_sub(slots);
+            for (i, tab) in tabs.iter().enumerate().skip(start).take(slots) {
+                let rect = Rect::new(x, area.y, width, 1);
+                self.panel_item(
+                    frame,
+                    rect,
+                    Control::Switch(tab.id.clone()),
+                    &format!(" {} ", tab.title),
+                    i == panel.selected && panel.picker.is_none(),
+                );
+                x += width;
+            }
+        }
+        if height >= 2 {
+            let y = viewport.bottom() - 1;
+            let hint = if panel.collapsed {
+                "⌄ Expand"
+            } else {
+                "⌃ Collapse"
+            };
+            self.panel_item(
+                frame,
+                Rect::new(area.x, y, 10.min(area.width), 1),
+                Control::Toggle,
+                hint,
+                false,
+            );
+            if area.width >= 16 {
+                self.panel_item(
+                    frame,
+                    Rect::new(area.x + 10, y, 3, 1),
+                    Control::Shorter,
+                    " − ",
+                    false,
+                );
+                self.panel_item(
+                    frame,
+                    Rect::new(area.x + 13, y, 3, 1),
+                    Control::Taller,
+                    " + ",
+                    false,
+                );
+            }
+            if area.width >= 24 {
+                frame.render_widget(
+                    Line::styled(if panel.focused { "Esc back" } else { "v Tabs" }, muted),
+                    Rect::new(area.x + 16, y, area.width - 16, 1),
+                );
+            }
+        }
+        let body = Rect::new(area.x, area.y + 1, area.width, height.saturating_sub(2));
+        if !body.is_empty() {
+            if let Some(index) = panel.picker {
+                let rows = usize::from(body.height.saturating_sub(1).max(1));
+                for (row, (i, (_, icon, name))) in APPS
+                    .iter()
+                    .enumerate()
+                    .skip((index + 1).saturating_sub(rows))
+                    .take(rows)
+                    .enumerate()
+                {
+                    self.panel_item(
+                        frame,
+                        Rect::new(body.x, body.y + row as u16, body.width, 1),
+                        Control::Choose(i),
+                        &format!(" {icon}  {name}"),
+                        i == index,
+                    );
+                }
+                if body.height > 1 {
+                    let label = if body.width >= 46 {
+                        "d Docs · Ask your agent to create a custom app"
+                    } else {
+                        "d Docs · Ask agent for an app"
+                    };
+                    self.panel_item(
+                        frame,
+                        Rect::new(body.x, body.bottom() - 1, body.width, 1),
+                        Control::Docs,
+                        label,
+                        false,
+                    );
+                }
+            } else if let Some(tab) = panel.active() {
+                if tab.app == App::Forum {
+                    if let Some(view) = &panel.forum.thread {
+                        let lines = view
+                            .visible(body.width, body.height)
+                            .into_iter()
+                            .map(|(role, line)| match role {
+                                crate::forum_thread::Role::Title => line.style(accent),
+                                crate::forum_thread::Role::Author => line.style(muted),
+                                _ => line,
+                            })
+                            .collect::<Vec<_>>();
+                        frame.render_widget(Paragraph::new(lines), body);
+                    } else if panel.forum.rows.is_empty() {
+                        let text = if panel.forum.loaded {
+                            "No threads here yet"
+                        } else {
+                            "Opening Forum…"
+                        };
+                        frame.render_widget(Line::styled(text, muted), body);
+                    } else {
+                        let rows = usize::from(body.height);
+                        let start = (panel.forum.selected + 1).saturating_sub(rows);
+                        for (y, (i, row)) in panel
+                            .forum
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .skip(start)
+                            .take(rows)
+                            .enumerate()
+                        {
+                            self.panel_item(
+                                frame,
+                                Rect::new(body.x, body.y + y as u16, body.width, 1),
+                                Control::Thread(row.id.clone()),
+                                &clean(&row.title, false),
+                                panel.forum.selected == i,
+                            );
+                        }
+                    }
+                } else if tab.app == App::Files {
+                    panel.files.draw(self, frame, body);
+                } else if tab.app == App::Custom && self.apps_directory.is_some() {
+                    let lines = panel.custom.as_ref().map_or_else(
+                        || vec!["Enter opens your app library.".into()],
+                        |page| page.tab_lines(usize::from(body.height)),
+                    );
+                    frame.render_widget(
+                        Paragraph::new(lines.into_iter().map(Line::raw).collect::<Vec<_>>()),
+                        body,
+                    );
+                    self.record(body, WidgetId::Panel(Control::Custom));
+                } else {
+                    let hint = match tab.app {
+                        App::Browser => "Browser · Open the shared page in Vapor Browser.",
+                        App::Music => "Music · Open the take in Vapor Music.",
+
+                        App::Links => "Links · Read the saved article in Vapor.",
+                        _ => "Open this app on its host.",
+                    };
+                    let mut lines = vec![Line::styled(hint, muted)];
+                    if let Some(target) = &tab.target {
+                        lines.push(Line::raw(target.as_str()));
+                    }
+                    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+                }
+            }
+        }
+        Rect {
+            y: area.y + height,
+            height: area.height - height,
+            ..area
+        }
+    }
+}

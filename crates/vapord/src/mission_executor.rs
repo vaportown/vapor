@@ -7,7 +7,7 @@
 #[path = "mission_browser.rs"]
 mod browser;
 #[path = "mission_digest.rs"]
-mod digest;
+pub(crate) mod digest;
 enum Read {
     Browser(vapor_store::mission_effects::browser::BrowserDispatch),
     Digest(MissionEffect),

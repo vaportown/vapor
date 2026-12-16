@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Commands for files kept by the local daemon.
+pub(crate) mod panel;
 mod transport;
 
 use std::io::{self, Write};

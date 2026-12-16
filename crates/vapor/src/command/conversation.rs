@@ -1,0 +1,269 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Terminal replies use exactly the person-only sessions input protocol.
+//! A disconnected request is never replayed by this adapter.
+
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    runtime::Handle,
+    sync::oneshot::{self, error::TryRecvError},
+};
+use vapor_tui::{
+    TuiState,
+    app::reply::{InputRequest, InputResponse},
+};
+
+async fn input(request: &InputRequest) -> Option<InputResponse> {
+    let (method, body) = match request {
+        InputRequest::Read(subject) => ("read", serde_json::to_vec(subject)),
+        InputRequest::Send(send) => ("send", serde_json::to_vec(send)),
+        InputRequest::Status(key) => ("status", serde_json::to_vec(key)),
+        InputRequest::Cancel(key) => ("cancel", serde_json::to_vec(key)),
+    };
+    let bytes = crate::sessions_view::person_view_bytes(
+        &format!("/v2/session-input/{method}"),
+        &body.ok()?,
+    )
+    .await
+    .ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    if matches!(request, InputRequest::Read(_)) {
+        serde_json::from_slice(&bytes)
+            .ok()
+            .map(InputResponse::Offer)
+    } else {
+        serde_json::from_slice(&bytes)
+            .ok()
+            .map(InputResponse::Receipt)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Requests {
+    pending: Pending<InputRequest, InputResponse>,
+    turn: Pending<TurnQuery, TurnReport>,
+    media: Pending<AttachmentQuery, Preview>,
+    tabs: Pending<Request, Answer>,
+    chat: Pending<Question, Delivery>,
+}
+
+impl Requests {
+    pub(super) fn start(&mut self, request: Arc<InputRequest>, handle: &Handle) {
+        let (tx, rx) = oneshot::channel();
+        self.pending = Some((Arc::clone(&request), rx));
+        handle.spawn(async move {
+            let result = tokio::time::timeout(Duration::from_secs(10), input(&request))
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.send(result);
+        });
+    }
+
+    pub(super) fn collect(&mut self, state: &mut TuiState) {
+        if let Some((request, result)) = poll(&mut self.chat) {
+            state.finish_mission_chat(&request, result.unwrap_or(Delivery::Unknown));
+        }
+        if let Some((request, result)) = poll(&mut self.pending) {
+            state.finish_session_input(&request, result);
+        }
+        if let Some((query, report)) = poll(&mut self.turn) {
+            state.finish_original(&query, report);
+        }
+        if let Some((query, preview)) = poll(&mut self.media) {
+            state.finish_attachment(&query, preview.unwrap_or(Preview::Missing));
+        }
+    }
+}
+
+use crate::client::{DEFAULT_DAEMON_URL, VaporClient, local_history_home};
+use vapor_proto::chapters::{AttachmentQuery, AttachmentReport, TurnQuery, TurnReport};
+use vapor_tui::app::original::{Preview, preview_png};
+
+async fn history<T: serde::de::DeserializeOwned>(mode: &str, body: serde_json::Value) -> Option<T> {
+    let home = local_history_home("Session original").ok()?;
+    let client = VaporClient::new(DEFAULT_DAEMON_URL, None).ok()?;
+    let row = crate::history_cli::read(&client, &home, mode, body)
+        .await
+        .ok()?;
+    serde_json::from_value(row).ok()
+}
+
+// The attachment's own label and paths never name a file on this machine.
+// Save only after an explicit action and a fresh, revision-bound host read.
+fn save_attachment(report: &AttachmentReport) -> Option<Preview> {
+    use base64::Engine;
+    use std::io::Write;
+    let ext = match report.media_type.as_str() {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/webp" => ".webp",
+        "image/avif" => ".avif",
+        "image/gif" => ".gif",
+        "video/mp4" => ".mp4",
+        "video/webm" => ".webm",
+        "video/quicktime" => ".mov",
+        "audio/mp4" => ".m4a",
+        "audio/mpeg" => ".mp3",
+        "audio/wav" => ".wav",
+        "audio/ogg" => ".ogg",
+        "application/pdf" => ".pdf",
+        "text/vnd.mermaid" => ".mmd",
+        "application/vnd.vapor.diagram+json" => ".json",
+        "image/svg+xml" => ".svg",
+        _ => return None,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&report.base64)
+        .ok()?;
+    let mut file = tempfile::Builder::new()
+        .prefix("vapor-")
+        .suffix(ext)
+        .tempfile_in(".")
+        .ok()?;
+    file.write_all(&bytes).ok()?;
+    file.flush().ok()?;
+    let (_, path) = file.keep().ok()?;
+    Some(Preview::Saved(format!(
+        "Saved ./{}",
+        path.file_name()?.to_str()?
+    )))
+}
+
+async fn attachment(query: &AttachmentQuery, save: bool) -> Option<Preview> {
+    let report: AttachmentReport = history("attachment", serde_json::json!(query)).await?;
+    if !query.accepts(&report) {
+        return None;
+    }
+    let request = query.clone();
+    tokio::task::spawn_blocking(move || {
+        if save {
+            save_attachment(&report)
+        } else {
+            preview_png(&request, &report)
+        }
+    })
+    .await
+    .ok()?
+}
+
+type Pending<T, R> = Option<(Arc<T>, oneshot::Receiver<Option<R>>)>;
+
+fn poll<T, R>(slot: &mut Pending<T, R>) -> Option<(Arc<T>, Option<R>)> {
+    let (_, rx) = slot.as_mut()?;
+    let response = match rx.try_recv() {
+        Ok(r) => r,
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Closed) => None,
+    };
+    let (request, _) = slot.take()?;
+    Some((request, response))
+}
+
+impl Requests {
+    pub(super) fn original(&mut self, request: Arc<TurnQuery>, handle: &Handle) {
+        let (mut tx, rx) = oneshot::channel();
+        self.turn = Some((Arc::clone(&request), rx));
+        handle.spawn(async move{
+            tokio::select! {
+                biased;
+                _ = tx.closed()=>{},
+                answer = tokio::time::timeout(Duration::from_secs(45),history("turn",serde_json::json!(&*request)))=>{
+                    let _=tx.send(answer.ok().flatten());
+                }
+            }
+        });
+    }
+
+    pub(super) fn media(&mut self, request: Arc<AttachmentQuery>, save: bool, handle: &Handle) {
+        let (mut tx, rx) = oneshot::channel();
+        self.media = Some((Arc::clone(&request), rx));
+        handle.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = tx.closed()=>{},
+                answer = tokio::time::timeout(Duration::from_secs(60),attachment(&request,save))=>{
+                    let _=tx.send(answer.ok().flatten());
+                }
+            }
+        });
+    }
+}
+
+use vapor_tui::app::panel::{Answer, Request};
+
+async fn tabs(request: &Request, client: &VaporClient) -> Option<Answer> {
+    let (mode, data) = match request {
+        Request::Files(read) => return crate::file_cli::panel::read(read).await.map(Answer::Files),
+        Request::Read(subject) => ("read", serde_json::to_vec(subject)),
+        Request::Set(panel) => ("set", serde_json::to_vec(panel)),
+        Request::Forum { project, thread } => {
+            return client
+                .forum_page(project, thread.as_deref())
+                .await
+                .ok()
+                .map(Answer::Forum);
+        }
+    };
+    let bytes = crate::sessions_view::person_view_bytes(&format!("/v1/panel/{mode}"), &data.ok()?)
+        .await
+        .ok()?;
+    if bytes.len() > 65536 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok().map(Answer::Panel)
+}
+
+impl Requests {
+    pub(super) fn refresh_tabs(
+        &mut self,
+        state: &mut TuiState,
+        allowed: bool,
+        client: &VaporClient,
+        handle: &Handle,
+    ) {
+        if let Some((query, answer)) = poll(&mut self.tabs)
+            && allowed
+        {
+            state.finish_panel(&query, answer);
+        }
+        if !allowed {
+            self.tabs = None;
+        }
+        if let Some(request) = state.panel_request(std::time::Instant::now(), allowed) {
+            let (mut tx, rx) = oneshot::channel();
+            let client = client.clone();
+            self.tabs = Some((Arc::clone(&request), rx));
+            handle.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed()=>{},
+                    answer = tokio::time::timeout(Duration::from_secs(8),tabs(&request,&client))=>{
+                        let _=tx.send(answer.ok().flatten());
+                    }
+                }
+            });
+        }
+    }
+}
+use vapor_tui::app::mission_chat::{Delivery, Question};
+
+impl Requests {
+    pub(super) fn chat(&mut self, question: Arc<Question>, client: &VaporClient, handle: &Handle) {
+        let client = client.clone();
+        let (tx, rx) = oneshot::channel();
+        self.chat = Some((Arc::clone(&question), rx));
+        handle.spawn(async move {
+            let answer = tokio::time::timeout(
+                Duration::from_secs(30),
+                crate::mission::chat(&client, &question),
+            )
+            .await
+            .ok();
+            let _ = tx.send(answer);
+        });
+    }
+}

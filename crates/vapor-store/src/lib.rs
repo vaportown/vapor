@@ -85,6 +85,7 @@ pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_pac
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod fuel_field;
 pub mod fuel_views;
+pub mod panel;
 pub mod plugins;
 mod schema;
 pub mod scrub;

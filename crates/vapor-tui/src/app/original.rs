@@ -1,0 +1,416 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Only the selected conversation can reveal a private result. Bind responses
+//! to both the current turn and this opening of the reader.
+
+use super::{SessionSource, TuiAction, TuiState};
+use crate::{
+    GraphicsMode,
+    document::{Document, row_starts},
+    pointer::WidgetId,
+    ui::color,
+};
+use crossterm::event::KeyCode as Key;
+use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
+use std::{cell::RefCell, sync::Arc};
+use vapor_app_core::{InputMode, WorkspaceTab};
+use vapor_proto::{
+    ViewportClass,
+    chapters::{AttachmentQuery, AttachmentReport, TurnQuery, TurnReport},
+    surface,
+};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Reading {
+    width: usize,
+    starts: Vec<usize>,
+    offset: usize,
+    last: usize,
+    step: usize,
+}
+
+impl Reading {
+    pub(crate) fn key(&mut self, key: Key) -> bool {
+        self.offset = match key {
+            Key::Home => 0,
+            Key::End => self.last,
+            Key::PageDown => self.offset.saturating_add(self.step).min(self.last),
+            Key::PageUp => self.offset.saturating_sub(self.step),
+            Key::Down => self.offset.saturating_add(1).min(self.last),
+            Key::Up => self.offset.saturating_sub(1),
+            _ => return false,
+        };
+        true
+    }
+
+    pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect, body: &Document) {
+        if area.is_empty() {
+            return;
+        }
+        let width = usize::from(area.width);
+        let body = body.for_width(width);
+        let bottom = self.offset > 0 && self.offset == self.last;
+        if self.width != width {
+            let byte = self.starts.get(self.offset).copied().unwrap_or_default();
+            let text = body.text();
+            self.width = width;
+            self.starts = row_starts(text.strip_suffix('\n').unwrap_or(text), width);
+            self.offset = self
+                .starts
+                .partition_point(|n| *n <= byte)
+                .saturating_sub(1);
+        }
+        let visible = usize::from(area.height);
+        self.step = visible.saturating_sub(1).max(1);
+        self.last = self.starts.len().saturating_sub(visible);
+        self.offset = if bottom {
+            self.last
+        } else {
+            self.offset.min(self.last)
+        };
+        let lines = (self.offset..(self.offset + visible).min(self.starts.len()))
+            .map(|idx| body.row(&self.starts, idx))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Original {
+    source: SessionSource,
+    query: Arc<TurnQuery>,
+    loading: bool,
+    report: Option<Arc<TurnReport>>,
+    body: Option<Arc<Document>>,
+    reading: RefCell<Reading>,
+    index: usize,
+    media: Option<Arc<AttachmentQuery>>,
+    preview: Option<Arc<Preview>>,
+}
+
+impl std::fmt::Debug for Original {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Original").finish_non_exhaustive()
+    }
+}
+
+pub enum Preview {
+    Image {
+        encoded: String,
+        width: u32,
+        height: u32,
+    },
+    Saved(String),
+    Missing,
+}
+
+/// Decode outside the terminal loop. Only bounded, freshly encoded pixels
+/// reach the terminal, never the original byte stream or an untrusted URI.
+pub fn preview_png(query: &AttachmentQuery, report: &AttachmentReport) -> Option<Preview> {
+    use base64::Engine;
+
+    if report.media_type != "image/png" || !query.accepts(report) {
+        return None;
+    }
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(&report.base64)
+        .ok()?;
+    decode_preview(&data, 0x56415052)
+}
+
+pub fn file_png(data: &[u8]) -> Option<Preview> {
+    decode_preview(data, 0x56415046)
+}
+
+fn decode_preview(data: &[u8], image_id: u32) -> Option<Preview> {
+    use tiny_skia::{Pixmap, PixmapPaint, Transform};
+    let dimension = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let (w, h) = (dimension(16)?, dimension(20)?);
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 16_000_000 {
+        return None;
+    }
+    let pixmap = Pixmap::decode_png(data).ok()?;
+    let scale = (960.0 / w.max(h) as f32).min(1.0);
+    let width = ((w as f32 * scale) as u32).max(1);
+    let height = ((h as f32 * scale) as u32).max(1);
+    let mut thumbnail = Pixmap::new(width, height)?;
+    thumbnail.draw_pixmap(
+        0,
+        0,
+        pixmap.as_ref(),
+        &PixmapPaint::default(),
+        Transform::from_scale(scale, scale),
+        None,
+    );
+    let encoded = crate::graphics::encode_kitty_png(image_id, &thumbnail, 1, 1).ok()?;
+    Some(Preview::Image {
+        encoded,
+        width,
+        height,
+    })
+}
+
+impl Original {
+    fn fetch(&mut self, save: bool) -> Option<TuiAction> {
+        let report = self.report.as_ref()?;
+        let item = report.attachments.get(self.index)?;
+        let request = Arc::new(
+            self.query
+                .attachment(report.source_revision.clone(), item.id.clone()),
+        );
+        self.media = Some(Arc::clone(&request));
+        self.preview = None;
+        Some(TuiAction::ReadAttachment { request, save })
+    }
+}
+
+impl TuiState {
+    pub(crate) fn current_turn(&self) -> Option<TurnQuery> {
+        if self.workspace != WorkspaceTab::Sessions
+            || self.editor != InputMode::Normal
+            || !(self.detail_open || self.sessions.viewport == ViewportClass::Regular)
+        {
+            return None;
+        }
+        let task = self.selected_task()?;
+        let row = self.session_summary(task)?;
+        let turn = row.reply_excerpt.as_ref().unwrap_or(&row.latest_turn);
+        let (turn, exchange) = row
+            .pending_turn
+            .as_ref()
+            .map(|p| (p.turn, &p.exchange_id))
+            .unwrap_or((turn.turn, &turn.exchange_id));
+        let query = TurnQuery {
+            host_id: task.host_id.as_ref()?.0.clone(),
+            task_id: task.id.clone(),
+            session_id: row.session_id.clone()?,
+            trail_session_id: row.trail_session_id.clone()?,
+            turn,
+            exchange_id: exchange.clone(),
+        };
+        query.valid().then_some(query)
+    }
+
+    fn current_original(&self) -> Option<&Original> {
+        let reading = self.original.as_ref()?;
+        let active = self.current_turn()?;
+        // Keep reading an earlier turn as the same conversation advances.
+        // Replacement, withdrawal, or a correction at the same turn closes it.
+        (reading.source.matches(self.selected_task()?)
+            && (active == *reading.query
+                || (active.turn > reading.query.turn
+                    && active.trail_session_id == reading.query.trail_session_id
+                    && active.host_id == reading.query.host_id
+                    && active.session_id == reading.query.session_id
+                    && active.task_id == reading.query.task_id)))
+            .then_some(reading)
+    }
+
+    pub(super) fn recheck_original(&mut self) {
+        if self.original.is_some() && self.current_original().is_none() {
+            self.original = None;
+        }
+    }
+
+    pub(super) fn toggle_original(&mut self) -> Option<TuiAction> {
+        if self.original.take().is_some() {
+            return None;
+        }
+        let query = Arc::new(self.current_turn()?);
+        self.detail_reader.clear();
+        self.open_session_detail();
+        self.original = Some(Original {
+            source: SessionSource::capture(self.selected_task()?),
+            query: Arc::clone(&query),
+            loading: true,
+            report: None,
+            body: None,
+            reading: Default::default(),
+            index: 0,
+            media: None,
+            preview: None,
+        });
+        Some(TuiAction::ReadOriginal(query))
+    }
+
+    pub(crate) fn original_key(&mut self, key: Key) -> Option<TuiAction> {
+        self.recheck_original();
+        if key == Key::Esc {
+            self.original = None;
+            return None;
+        }
+        let original = self.original.as_mut()?;
+        let n = original.report.as_ref()?.attachments.len();
+        if n > 0 {
+            match key {
+                Key::Char('[' | ']') => {
+                    original.index = if key == Key::Char('[') {
+                        (original.index + n - 1) % n
+                    } else {
+                        (original.index + 1) % n
+                    };
+                    original.media = None;
+                    original.preview = None;
+                    return None;
+                }
+                Key::Char('m') if original.media.is_none() => return original.fetch(false),
+                Key::Char('s') if original.media.is_none() => return original.fetch(true),
+                _ => {}
+            }
+        }
+        original.reading.borrow_mut().key(key);
+        None
+    }
+
+    pub fn finish_original(&mut self, query: &Arc<TurnQuery>, report: Option<TurnReport>) {
+        self.recheck_original();
+        let Some(reading) = self
+            .original
+            .as_mut()
+            .filter(|r| r.loading && Arc::ptr_eq(query, &r.query))
+        else {
+            return;
+        };
+        reading.loading = false;
+        if let Some(report) = report.filter(|r| query.accepts(r)) {
+            reading.body = Some(Arc::new(Document::read(&report.response)));
+            reading.report = Some(Arc::new(report));
+        }
+    }
+
+    pub fn finish_attachment(&mut self, query: &Arc<AttachmentQuery>, preview: Preview) {
+        self.recheck_original();
+        if let Some(reading) = self.original.as_mut()
+            && reading
+                .media
+                .as_ref()
+                .is_some_and(|q| Arc::ptr_eq(q, query))
+        {
+            reading.media = None;
+            reading.preview = Some(Arc::new(preview));
+        }
+    }
+
+    pub(crate) fn original_button(&self, frame: &mut Frame, border: Rect) {
+        if self.current_turn().is_none() {
+            return;
+        }
+        let label = if self.current_original().is_some() {
+            " x Collapse "
+        } else {
+            " x Original "
+        };
+        let width = label.len() as u16;
+        if border.width < width + 13 || border.height < 3 {
+            return;
+        }
+        let rect = Rect::new(border.right() - width - 1, border.y, width, 1);
+        frame.render_widget(
+            Line::styled(label, Style::new().fg(color(surface::ACCENT))),
+            rect,
+        );
+        self.record(rect, WidgetId::DetailPage(Key::Char('x')));
+    }
+
+    pub(crate) fn draw_original(&self, frame: &mut Frame, mut area: Rect, title: &str) -> bool {
+        let Some(reading) = self.current_original() else {
+            return false;
+        };
+        if area.is_empty() {
+            return true;
+        }
+        let accent = Style::new().fg(color(surface::ACCENT));
+        let muted = Style::new().fg(color(surface::MUTED));
+        let title = if self
+            .current_turn()
+            .is_some_and(|q| q.turn > reading.query.turn)
+        {
+            format!("New turn · {title}")
+        } else {
+            title.to_owned()
+        };
+        frame.render_widget(Line::styled(title, accent), area);
+        area.y += 1;
+        area.height -= 1;
+        let Some((report, body)) = reading.report.as_ref().zip(reading.body.as_ref()) else {
+            let text = if reading.loading {
+                "Opening original…"
+            } else {
+                "Original unavailable · x close"
+            };
+            frame.render_widget(Line::styled(text, muted), area);
+            return true;
+        };
+        if let Some(item) = report.attachments.get(reading.index)
+            && area.height >= 4
+        {
+            let count = report.attachments.len();
+            let label = format!(
+                "{}/{} · {} · {}",
+                reading.index + 1,
+                count,
+                item.kind,
+                crate::forum_panel::clean(&item.label, false)
+            );
+            frame.render_widget(Line::styled(label, accent), area);
+            area.y += 1;
+            area.height -= 1;
+            let hint = match reading.preview.as_deref() {
+                Some(Preview::Image { width, height, .. })
+                    if self.graphics_mode == GraphicsMode::KittyGraphics =>
+                {
+                    let rows = (area.height / 2).clamp(1, 9);
+                    let cols =
+                        (rows as u32 * 2 * width / height).clamp(1, u32::from(area.width)) as u16;
+                    let rows =
+                        (u32::from(cols) * height / (width * 2)).clamp(1, u32::from(rows)) as u16;
+                    self.frame.borrow_mut().attachment =
+                        Some(Rect::new(area.x, area.y, cols, rows));
+                    area.y += rows;
+                    area.height -= rows;
+                    "s Save copy"
+                }
+                Some(Preview::Missing) => "Unavailable · s Save copy",
+                Some(Preview::Saved(path)) => path.as_str(),
+                _ if reading.media.is_some() => "Opening attachment…",
+                _ if self.graphics_mode == GraphicsMode::KittyGraphics => "m Preview  s Save copy",
+                _ => "s Save copy",
+            };
+            let controls = if count > 1 {
+                format!("[] Next  {hint}")
+            } else {
+                hint.to_string()
+            };
+            frame.render_widget(Line::styled(controls, muted), area);
+            area.y += 1;
+            area.height -= 1;
+        }
+        self.record(area, WidgetId::Original);
+        reading.reading.borrow_mut().draw(frame, area, body);
+        true
+    }
+
+    pub(crate) fn attachment_overlay(&self) -> Option<String> {
+        let rect = self.frame.borrow().attachment?;
+        self.current_original()?.preview.as_deref()?.overlay(rect)
+    }
+}
+
+impl Preview {
+    pub(crate) fn overlay(&self, rect: Rect) -> Option<String> {
+        let Preview::Image { encoded, .. } = self else {
+            return None;
+        };
+        let payload = encoded.replacen(
+            ",c=1,r=1,",
+            &format!(",c={},r={},", rect.width, rect.height),
+            1,
+        );
+        Some(format!(
+            "\x1b[s\x1b[{};{}H{payload}\x1b[u",
+            rect.y + 1,
+            rect.x + 1
+        ))
+    }
+}

@@ -8,6 +8,8 @@
 | :--- | :--- | :--- |
 | `src/lib.rs` | Terminal lifecycle, DEC 2026 synchronized frame loop, signal handling, and event dispatch | `TuiConfig`, `TerminalGuard`, `ExitSignals`, `run_tui`, `run_tui_with_updates` |
 | `src/app.rs` | Core state model, tab and pane navigation, key intent dispatch, and daemon action emission | `TuiState`, `ActivePane`, `TuiAction`, `VisibleSessions`, `SummaryRead` |
+| `src/app/reply.rs` and `src/app/mission_chat.rs` | Existing session input, delivery receipts and scoped Mission questions | `InputRequest`, `Question`, `Delivery` |
+| `src/app/original.rs` and `src/app/panel.rs` | Private turn disclosure, attachment previews and conversation tabs | `Original`, `Shared`, `Request` |
 | `src/ui.rs` | Root 3-band layout, header, pool split view, footer shortcuts, OSC 8 page links, and Kitty gauge placement | `draw_frame`, `workspace_areas`, `render_kitty_overlay`, `shortcut_rows`, `page_hyperlink` |
 | `src/workspace.rs` | Sessions, Forum, Missions, and Plugins tab renderers, context menu items, and composer draft transforms | `draw`, `DRAFT_ACTIONS`, `draft_action_label`, `menu_items`, `ForumIndexScroll`, `visible_icons` |
 | `src/pointer.rs` | Frame-scoped mouse hit testing and hover/click/scroll dispatch | `WidgetId`, `FrameCtx`, `TuiState::handle_mouse` |
@@ -36,6 +38,8 @@
 5. **OSC 8 hyperlink cleanup.** `render_synchronized_frame` tracks the previous hyperlink cell range (`previous_link`) and repaints those cells when the link moves or disappears, because terminal emulators retain OSC 8 cell attributes across Ratatui diffs.
 6. **Bounded vector surfaces (`canvas.rs`).** `ViewNode::Canvas2D` refuses dimensions outside `1..=1024` or more than 2,048 commands, caps cell placement at 48 columns by 12 rows, caches one `Arc<Pixmap>` per `(node, columns, rows)`, and always draws Unicode half-block (`▀`) cells as both the snapshot representation and the non-Kitty fallback.
 
+7. **Session layout.** `workspace::SessionLayout` places session titles, activity, summaries, hit targets and Kitty icons. Below 100 columns, detail replaces the list. Above the breakpoint, arrow keys follow visible rows and columns while j/k keep reading order. Keep the prompt below the reader and tabs above the title.
+
 ## Keybinding and input conventions
 
 - **Shared intent resolution.** General navigation, tab switches, search, composer entry, and dismissal route through `vapor_app_core::resolve_key_intent(&KeyStroke { ... })` in `TuiState::handle_modified_key`.
@@ -56,7 +60,7 @@
 
 ## Verification and `vlint` walks
 
-Run targeted Rust tests during iteration:
+Run targeted Rust tests during iteration.
 
 ```bash
 cargo test -p vapor-tui
@@ -79,6 +83,9 @@ With `just` 1.29 or later, run every journey that names `vapor-tui` in its repla
 ```bash
 just vlint-walks
 just vlint-walks find-session inspect-pool read-forum
+just vlint-walks find-session terminal-pointer steer-mission
 ```
+
+The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. It uses synthetic data with the terminal renderer and runs headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
 
 The first command includes `first-run` and `native-apps`. For `mission-lifecycle` and `trail-budget`, [build the CLI and daemon and stage Trail](../../AGENTS.md#terminal-session-replays-and-ui-token-generation) before running `vlint walk --all`.

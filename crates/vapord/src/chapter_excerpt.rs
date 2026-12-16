@@ -9,6 +9,7 @@ use super::{DaemonState, Path, Turn, pipe, redact};
 use crate::trail::revisions::verify_turn;
 use serde::Deserialize;
 use serde_json::json;
+use vapor_proto::chapters::AttachmentRef;
 
 #[derive(Deserialize)]
 struct Reply {
@@ -24,6 +25,8 @@ struct Reply {
 #[derive(Deserialize)]
 struct Segment {
     final_reply: Option<String>,
+    #[serde(default)]
+    attachments: Vec<AttachmentRef>,
 }
 
 /// Never serialize this witness. Retain it until the entire batch is ready.
@@ -57,12 +60,30 @@ impl Reply {
         {
             return None;
         }
-        self.segments
-            .into_iter()
+        // A successful native image generation can be the entire final
+        // answer. Keep the result reachable from the compact reader without
+        // fetching any payload or treating a prompt as its caption.
+        let attachments: Vec<_> = self.segments.iter().flat_map(|s| &s.attachments).collect();
+        if attachments.len() > 32 || attachments.iter().any(|a| !a.valid()) {
+            return None;
+        }
+        let line = self
+            .segments
+            .iter()
             .rev()
-            .filter_map(|segment| segment.final_reply)
+            .filter_map(|segment| segment.final_reply.as_ref())
             .find(|reply| !reply.trim().is_empty())
-            .map(|reply| (self.source_revision, reply))
+            .cloned()
+            .or_else(|| match attachments.as_slice() {
+                [] => None,
+                [one] => Some(one.label.clone()),
+                [first, ..] => Some(format!(
+                    "{} attachments · {}",
+                    attachments.len(),
+                    first.label
+                )),
+            })?;
+        Some((self.source_revision, line))
     }
 }
 
@@ -77,7 +98,7 @@ pub(super) async fn read(
     let body = serde_json::to_vec(&selection).ok()?;
     let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("summary-input");
-    let bytes = pipe(cmd, Some(&body), 256 * 1024).await?;
+    let bytes = pipe(cmd, Some(&body), 512 * 1024).await?;
     let selected: Reply = serde_json::from_slice(&bytes).ok()?;
     let (revision, full) = selected.selected(sid, latest)?;
     Some(Candidate {
@@ -93,7 +114,7 @@ pub(super) async fn read(
 pub(super) async fn shorten(state: &DaemonState, mut full: String) -> Option<String> {
     // A registered value may cross the character limit. Check it in full
     // before shortening, then check the words produced by Markdown reduction.
-    if full.len() > 32 * 1024 || !redact(state, &mut full).await {
+    if full.len() > 64 * 1024 || !redact(state, &mut full).await {
         return None;
     }
     let mut line = vapor_core::activity::shorten_message(&full);
@@ -135,6 +156,12 @@ mod tests {
             select(row.clone()),
             Some(("a".repeat(64), "Passed.".to_owned()))
         );
+        let mut media = row.clone();
+        let image = json!({"id":"c".repeat(64),"kind":"image","label":"Garden at dusk"});
+        media["segments"] = json!([{"prompt":"Draw a garden.","attachments":[image]}]);
+        assert_eq!(select(media.clone()).unwrap().1, "Garden at dusk");
+        media["segments"][0]["attachments"][0]["id"] = json!("invalid");
+        assert_eq!(select(media), None);
         for (key, replacement) in [
             ("action", json!("suppress")),
             ("action", json!("unavailable")),
@@ -161,6 +188,6 @@ mod tests {
         assert_eq!(excerpt, "Passed both checks.");
         let many = shorten(&state, "a ".repeat(65)).await.unwrap();
         assert_eq!(many.split_whitespace().count(), 40);
-        assert!(shorten(&state, "a".repeat(32 * 1024 + 1)).await.is_none());
+        assert!(shorten(&state, "a".repeat(64 * 1024 + 1)).await.is_none());
     }
 }
