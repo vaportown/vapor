@@ -517,9 +517,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Cumulus 0.16.0 against 90295b9. The comparison found a removed heading after its search term disappeared. The full search found an unchanged heading and a line covered by a different claim. The Field replay caught a split passage. A move out of Markdown failed with identical text and appeared in unregistered after a rewrite. The rollback edit reopened only update.rollback. Both missing and expired price reviews blocked the check.",
-    "fingerprint": "5e982c227b6bc2d1e7c4a74bbd97ad2492f5c5c98bc9b608efb226d87d15f9e0"
+    "date": "2026-12-16",
+    "evidence": "Cumulus 0.16.0 against 90295b9. The comparison found a removed heading after its search term disappeared. The full search found an unchanged heading and a line covered by a different claim. The Field replay caught a split passage. A move out of Markdown failed with identical text and appeared in unregistered after a rewrite. The rollback edit reopened only update.rollback. Both missing and expired price reviews blocked the check. The paired preview job leaves all passage checks, the checkout and the base revision intact. On 0d5cf949 with the job staged, the pinned CLI passed 1,745 cases and the Field replay. The README probe still selected only update.rollback.",
+    "fingerprint": "b3f090c91f4c85dd9f7afe13a7cac891b9df2445bb110b0e23cd871c03719865"
   },
   "rex.recovery": {
     "assessment": "supported",

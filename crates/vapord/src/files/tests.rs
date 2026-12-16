@@ -5,6 +5,9 @@ use super::*;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+#[cfg(feature = "paired-file-preview")]
+mod paired_files;
+
 static SEEDED_BINDING: std::sync::OnceLock<(Vec<u8>, Vec<u8>)> = std::sync::OnceLock::new();
 
 fn seeded_binding() -> &'static (Vec<u8>, Vec<u8>) {
@@ -37,7 +40,9 @@ struct Fixture {
 }
 impl Fixture {
     fn unopened() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // File previews refuse symlinked ancestors. macOS may spell the
+        // temporary root through /var, a symlink to /private/var.
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let state = DaemonState::new(
             Default::default(),
             Some(dir.path().join("state.json")),

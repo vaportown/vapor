@@ -27,6 +27,8 @@ use vapor_files::{
 };
 pub(crate) mod capture;
 mod journal;
+#[cfg(feature = "paired-file-preview")]
+pub mod paired_preview;
 mod service;
 mod size;
 mod stream;
@@ -95,6 +97,21 @@ enum Caller {
 }
 
 impl Caller {
+    fn live_record(state: &DaemonState, wrapper: &str) -> Option<String> {
+        state
+            .task_id_for_session(wrapper)
+            .and_then(|id| state.get_task(&id))
+            .filter(|task| {
+                task.host_id.as_ref() == Some(state.host_id())
+                    && task.session_id.as_ref().is_some_and(|id| id.0 == wrapper)
+                    && !matches!(
+                        task.state,
+                        vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
+                    )
+            })
+            .map(|task| task.id)
+    }
+
     fn actor(&self) -> String {
         match self {
             Self::Person => "person".into(),
@@ -203,22 +220,11 @@ async fn authorize(State(access): State<Access>, mut req: Request, next: Next) -
             }
         }
         Writer::Session { session } => {
-            let current = state
-                .task_id_for_session(&session)
-                .and_then(|id| state.get_task(&id))
-                .filter(|task| {
-                    task.host_id.as_ref() == Some(state.host_id())
-                        && task.session_id.as_ref().is_some_and(|id| id.0 == session)
-                        && !matches!(
-                            task.state,
-                            vapor_proto::TaskState::Exited | vapor_proto::TaskState::Failed
-                        )
-                });
-            let Some(task) = current else {
+            let Some(record) = Caller::live_record(&state, &session) else {
                 return error(StatusCode::FORBIDDEN, "unknown local session").into_response();
             };
             Caller::Session {
-                record: task.id,
+                record,
                 wrapper: session,
             }
         }

@@ -8,6 +8,10 @@ homepage.workspace = true
 repository.workspace = true
 description = "Local Vapor daemon for coding-agent session supervision, quota routing, and PR shepherding."
 
+[features]
+# Host and viewer integration only. The network router does not expose previews.
+paired-file-preview = ["vapor-files/sealed-files", "vapor-app-core/sealed-files"]
+
 [dependencies]
 aho-corasick = { version = "1", default-features = false, features = ["std"] }
 sha2.workspace = true

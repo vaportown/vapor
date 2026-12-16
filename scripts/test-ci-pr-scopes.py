@@ -12,7 +12,7 @@ import textwrap
 import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
-ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "client", "release", "apple_sdk", "windows"}
+ALL = {"code", "tla", "tlaheavy", "lean", "kani", "tamarin", "macos", "view", "shadow", "vocab", "local_files", "paired_preview", "client", "release", "apple_sdk", "windows"}
 
 
 def run_block(marker):
@@ -195,7 +195,15 @@ class IntegrationScopes(unittest.TestCase):
 
     def test_import_helper_selects_file_qualification(self):
         self.add("crates/vapor-os/src/import_file.rs", "fixture")
-        self.assertIn("local_files", self.scopes(*self.integrate()))
+        self.assertTrue({"local_files", "paired_preview"} <= self.scopes(*self.integrate()))
+
+    def test_paired_preview_selects_the_host_adapter(self):
+        self.add("crates/vapord/src/files/paired_preview.rs", "pairing change")
+        self.assertIn("paired_preview", self.scopes(*self.integrate()))
+
+    def test_other_daemon_work_skips_paired_preview(self):
+        self.add("crates/vapord/src/command.rs", "help change")
+        self.assertNotIn("paired_preview", self.scopes(*self.integrate()))
 
     def test_follower_uses_its_dedicated_conformance_job(self):
         self.add("crates/vapor-client/src/http.rs", "client change")
@@ -273,7 +281,7 @@ class IntegrationScopes(unittest.TestCase):
         self.git("switch", "-q", "--detach", merge)
         (self.root / ".git/shallow").write_text(merge + "\n")
         self.assertEqual(self.scopes(base, head), ALL)
-        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk", "windows"})
+        self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk", "windows", "paired_preview"})
 
 class RequiredWindows(unittest.TestCase):
     def test_only_the_two_explicit_selection_results_pass(self):

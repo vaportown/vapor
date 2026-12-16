@@ -339,6 +339,21 @@ fn previews_check_scope_revision_screening_and_both_expiry_limits() {
     ));
     let text = b"line of text\n".repeat(PREVIEW_BLOCK / 13 + 1);
     std::fs::write(&path, &text).unwrap();
+    assert!(matches!(
+        host.mint_verified(&auth, pair, &path, PreviewKind::Text, [0; 32], 9),
+        Err(Error::Changed)
+    ));
+    let verified = host
+        .mint_verified(
+            &auth,
+            pair,
+            &path,
+            PreviewKind::Text,
+            crypto::sha256(&text),
+            9,
+        )
+        .unwrap();
+    host.validate(&auth, &verified, 9).unwrap();
     let ticket = mint(&mut host, 10).unwrap();
     assert!(ticket.reference().starts_with("p_"));
     let first = host.range(&auth, &ticket, 0, 11).unwrap();
