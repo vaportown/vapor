@@ -1512,6 +1512,22 @@ exit 8
         );
     }
 
+    /// Acknowledgements outside the PTY leave the input history untouched.
+    fn signal_fifo(path: &Path) -> fs::File {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    }
+
     /// A Codex client at its limit gets one earned reset redeemed in place. The client
     /// redraws its refusal in two pieces; that is the same limit, so nothing is claimed
     /// again. Once the person types a turn at the prompt and submits it, and the client
@@ -1520,7 +1536,13 @@ exit 8
     fn real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces() {
         let dir = unique_temp_dir("reset-redrawn");
         let cfg = dir.join("cfg-a");
-        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(cfg.join("sessions")).unwrap();
+        let rollout = cfg.join("sessions/rollout-1.jsonl");
+        let meta = serde_json::json!({"type":"session_meta","payload":{
+            "id":"client", "cwd": &*dir, "source":"cli"
+        }});
+        fs::write(&rollout, format!("{meta}\n")).unwrap();
+        let reset = signal_fifo(&dir.join("reset.fifo"));
         let store = LocalPoolStore::in_memory();
         let mut account = make_claude_account("codex:a", "Codex A", &cfg);
         account.provider = ProviderKind::Codex;
@@ -1531,10 +1553,13 @@ exit 8
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\ncat '{refusal}'\nsleep 0.1\n\
+                "#!/bin/sh\n{WATCHDOG}\nexec 3>>'{}'\ncat '{refusal}'\n\
+                 IFS= read -r ack < reset.fifo || exit 2\n\
                  head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.1\n\
-                 cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line\ncat '{refusal}'\nsleep 0.1\n\
-                 printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n"
+                 cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line || exit 3\ncat '{refusal}'\n\
+                 IFS= read -r ack < reset.fifo || exit 4\n\
+                 printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n",
+                rollout.display()
             ),
         );
 
@@ -1567,6 +1592,7 @@ exit 8
             })
             .with_claim_reset_callback(move |account| {
                 counted.fetch_add(1, Ordering::SeqCst);
+                writeln!(&reset, "restored").unwrap();
                 Some(ClaimResetResponse {
                     account_id: account.id.clone(),
                     provider: account.provider,
@@ -1587,6 +1613,14 @@ exit 8
         assert_eq!(outcome.swap_epoch, SwapEpoch(0), "captured:\n{captured}");
         // One for the first refusal, none for its redraw, one for the refusal of the turn.
         assert_eq!(claims.load(Ordering::SeqCst), 2, "captured:\n{captured}");
+        let (first, second) = captured.split_once("WAITING").unwrap();
+        for turn in [first, second] {
+            assert_eq!(
+                turn.matches("Earned reset redeemed").count(),
+                1,
+                "{captured}"
+            );
+        }
     }
 
     /// A pool that offers `claude:b` again whatever the request excludes.
@@ -4600,19 +4634,37 @@ exit 8
     /// When no Claude harness has room, a Codex harness takes the session: its client gets
     /// the handoff, and none of the Claude client's options or model.
     fn real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room() {
-        check_cross_provider_rotation(false, false);
+        check_cross_provider_rotation(false, CodexStartup::Ready);
     }
 
     fn real_pty_a_provider_pin_applies_only_to_the_first_launch() {
-        check_cross_provider_rotation(true, false);
+        check_cross_provider_rotation(true, CodexStartup::Ready);
     }
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw() {
-        check_cross_provider_rotation(false, true);
+        check_cross_provider_rotation(false, CodexStartup::BeforePaste);
     }
 
-    fn check_cross_provider_rotation(pin_initial_provider: bool, redraw: bool) {
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft() {
+        check_cross_provider_rotation(false, CodexStartup::AfterPaste);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_welcome_without_the_draft_gets_no_enter() {
+        check_cross_provider_rotation(false, CodexStartup::Erased);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CodexStartup {
+        Ready,
+        BeforePaste,
+        AfterPaste,
+        Erased,
+    }
+
+    fn check_cross_provider_rotation(pin_initial_provider: bool, startup: CodexStartup) {
         let dir = unique_temp_dir("cross-provider");
         let store = LocalPoolStore::in_memory();
         let cfg_a = dir.join("cfg-a");
@@ -4627,7 +4679,7 @@ exit 8
         store.upsert_account(codex).unwrap();
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
-        let welcome = if redraw {
+        let input = if startup != CodexStartup::Ready {
             let painted = frame_file(
                 &dir,
                 "painted",
@@ -4639,12 +4691,32 @@ exit 8
                     "  ← for agents     ∞ Persistent · ⚠ 4 warnings · f2 to view"
                 ),
             );
-            format!(
-                "sleep 0.05\nprintf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'\n\
-                 sleep 0.20\ncat '{painted}'\nstty min 0 time 20\n"
-            )
+            // Either the redraw starts before typing, or the client receives
+            // the paste and redraws before showing it. Only a matching draft
+            // can take Enter once the original editor is gone.
+            let welcome = format!(
+                "printf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'\n\
+                 sleep 0.20\ncat '{painted}'"
+            );
+            let echo = "printf '\\033[2J\\033[H› '\n\
+                        printf '%s' \"$handoff\" | perl -pe 's/(.{68})/$1\\r\\n  /g'\n\
+                        printf '\\r\\n\\r\\n  GPT-6.3-Astra persistent · ~/src/demo\\r\\n'";
+            match startup {
+                CodexStartup::BeforePaste => {
+                    format!("sleep 0.05\n{welcome}\n{READ_HANDOFF}\n{echo}\n{READ_ENTER}")
+                }
+                CodexStartup::AfterPaste => {
+                    format!("{READ_HANDOFF}\n{welcome}\nsleep 0.10\n{echo}\n{READ_ENTER}")
+                }
+                CodexStartup::Erased => format!(
+                    "{READ_HANDOFF}\n{welcome}\n\
+                     dd bs=1 count=1 of=unexpected 2>/dev/null\n\
+                     test ! -s unexpected || exit 5"
+                ),
+                CodexStartup::Ready => unreachable!(),
+            }
         } else {
-            String::new()
+            format!("{READ_HANDOFF}\n{READ_ENTER}")
         };
         let argv = dir.join("codex-argv");
         let script_a = dir.join("mock_claude_a.sh");
@@ -4654,8 +4726,8 @@ exit 8
             &script_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > '{argv}'\n\
-                 stty raw -echo\ncat '{idle}'\n{welcome}{READ_HANDOFF}\n{READ_ENTER}\n\
-                 printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n",
+                 stty raw -echo min 0 time 20\ncat '{idle}'\n{input}\n\
+                 printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n\\033]7501;state=working:app=codex\\007'\nexit 0\n",
                 argv = argv.display(),
             ),
         );
@@ -4663,7 +4735,7 @@ exit 8
         config.pin_initial_provider = pin_initial_provider;
         config.session_id = SessionId("e2e-cross-provider-1".to_string());
         config.pace = fast_pace();
-        if redraw {
+        if startup != CodexStartup::Ready {
             config.pace.enter_delay = ANSWER_STEP;
         }
         config.handoff_dir = dir.join("handoffs");
@@ -4694,6 +4766,11 @@ exit 8
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.active_provider, ProviderKind::Codex);
         assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
+        assert_eq!(
+            captured.contains("Resume from the handoff file at"),
+            startup == CodexStartup::Erased,
+            "{captured}"
+        );
         assert!(
             captured.contains("CODEX_RECEIVED_HANDOFF"),
             "captured:\n{captured}"
@@ -4721,11 +4798,71 @@ exit 8
     /// child's open root rollout still rotates the session and stages its turns into the
     /// handoff.
     fn real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized() {
-        check_rollout_limit(false);
+        check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
     fn real_pty_original_progress_during_admission_cancels_the_rotation() {
-        check_rollout_limit(true);
+        check_rollout_limit(RolloutLimit::Resumed);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens() {
+        check_rollout_limit(RolloutLimit::Reopens);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission() {
+        check_rollout_limit(RolloutLimit::DuringAdmission);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::ResumedDuringAdmission);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::WarningResumed);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recaps_the_new_answer_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::WarningCompleted);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_a_command_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::Command);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer() {
+        check_rollout_limit(RolloutLimit::ResumedWhileWaiting);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code() {
+        check_rollout_limit(RolloutLimit::MessageOnly);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
+        check_rollout_limit(RolloutLimit::Person);
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum RolloutLimit {
+        UnknownScreen,
+        Resumed,
+        Reopens,
+        DuringAdmission,
+        ResumedDuringAdmission,
+        WarningResumed,
+        WarningCompleted,
+        Command,
+        ResumedWhileWaiting,
+        MessageOnly,
+        Person,
     }
 
     // Keep the original alive through the last recheck, even on a busy host.
@@ -4755,26 +4892,28 @@ exit 8
         }
     }
 
-    fn check_rollout_limit(resumed: bool) {
-        let dir = unique_temp_dir("rollout-limit-fallback");
-        let fifo = dir.join("retired.fifo");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&fifo)
-                .status()
-                .unwrap()
-                .success()
+    fn check_rollout_limit(case: RolloutLimit) {
+        let resumed = case == RolloutLimit::Resumed;
+        let warning = matches!(
+            case,
+            RolloutLimit::WarningResumed | RolloutLimit::WarningCompleted
         );
-        let signal = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&fifo)
-            .unwrap();
+        let new_turn = matches!(
+            case,
+            RolloutLimit::ResumedDuringAdmission
+                | RolloutLimit::WarningResumed
+                | RolloutLimit::Command
+        );
+        let resumed_early = case == RolloutLimit::ResumedWhileWaiting;
+        let person = case == RolloutLimit::Person;
+        let dir = unique_temp_dir("rollout-limit-fallback");
+        let signal = signal_fifo(&dir.join("retired.fifo"));
         let store = LocalPoolStore::in_memory();
         let profile_a = dir.join("profile-a");
         let sessions_day = profile_a.join("sessions/2026/12/12");
         let cfg_b = dir.join("cfg-b");
         let handoff_dir = dir.join("handoffs");
+        fs::create_dir_all(&handoff_dir).unwrap();
         fs::create_dir_all(&sessions_day).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
 
@@ -4796,9 +4935,77 @@ exit 8
             .join("rollout-2026-12-12T00-00-02-11111111-2222-4333-8444-000000000003.jsonl");
         let cwd_str = dir.to_string_lossy().into_owned();
 
-        // A grandchild holds the main, worker, and side conversation open for writing
-        // while drawing an unfamiliar screen that `vapor-vt` classifies as `Unknown`.
+        // Only the grandchild writes the three logs. A hard refusal can
+        // appear during the gap between closing and reopening the main one.
+        let start_turn = format!(
+            r#"new_turn=$(printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_started","turn_id":"new"}}}}' "$({STAMP})")"#
+        );
+        let finish = "sleep 0.6\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0";
+        let screen = match case {
+            RolloutLimit::DuringAdmission | RolloutLimit::ResumedDuringAdmission
+            | RolloutLimit::MessageOnly | RolloutLimit::WarningResumed
+            | RolloutLimit::WarningCompleted | RolloutLimit::Command => {
+                for file in ["open.fifo", "ready.fifo"] {
+                    drop(signal_fifo(&dir.join(file)));
+                }
+                let progress = match case {
+                    RolloutLimit::Command => format!(
+                        r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"CommandExecution","id":"activity-1"}}}}}}\n' "$({STAMP})" >&3"#
+                    ),
+                    RolloutLimit::WarningCompleted => format!(
+                        r#"{start_turn}
+printf '%s\n' "$new_turn" >&3
+next=$({STAMP})
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"user_message","message":"check latest build"}}}}\n' "$next" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","last_agent_message":"Latest build passed."}}}}\n' "$next" >&3"#
+                    ),
+                    _ if new_turn => format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3"),
+                    _ => String::new(),
+                };
+                let wait = if new_turn {
+                    format!("IFS= read -r ack < retired.fifo || exit 7\n{finish}")
+                } else {
+                    "sleep 12\nexit 9".to_string()
+                };
+                let limit = if warning { samples::CODEX_RATE_WARNING } else { samples::CODEX_USAGE_LIMIT };
+                format!(
+                    "exec 3>&-\ncat '{}'\nIFS= read -r ack < open.fifo || exit 6\n\
+                     exec 3>>'{}'\n{progress}\nprintf 'ready\\n' > ready.fifo\n{wait}",
+                    frame_file(&dir, "limit", limit),
+                    root_rollout.display()
+                )
+            }
+            // Publish the new turn before the writer can be observed. An
+            // append after it opens exercises the admission case above.
+            RolloutLimit::ResumedWhileWaiting => format!(
+                "exec 3>&-\ncat '{}'\nsleep 0.12\n{start_turn}\n\
+                 cp '{root}' resumed.jsonl\nprintf '%s\\n' \"$new_turn\" >> resumed.jsonl\n\
+                 mv resumed.jsonl '{root}'\nexec 3>>'{root}'\n{finish}",
+                frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
+                root = root_rollout.display()
+            ),
+            RolloutLimit::Person => format!(
+                "stty raw -echo\nexec 3>&-\ncat '{refusal}'\n\
+                 dd bs=1 count=1 of=person-input 2>/dev/null\nsleep 0.22\n\
+                 exec 3>>'{}'\ncat '{refusal}'\n{finish}",
+                root_rollout.display(),
+                refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
+            ),
+            RolloutLimit::Reopens => format!(
+                "exec 3>&-\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
+                frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
+                root_rollout.display()
+            ),
+            _ => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
+        };
         let child_client = dir.join("mock_codex_child.sh");
+        let result = if warning {
+            r#""last_agent_message":"Ready to publish.""#
+        } else if case == RolloutLimit::MessageOnly {
+            r#""last_agent_message":null,"error":{"message":"You hit your usage limit."}"#
+        } else {
+            r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
+        };
         write_executable_script(
             &child_client,
             &format!(
@@ -4806,12 +5013,13 @@ exit 8
                  exec 3>>'{root}' 4>>'{sub}' 5>>'{side}'\n\
                  now=$({STAMP})\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"You hit your usage limit.\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
-                 printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'\n\
+                 {screen}\n\
                  IFS= read -r ack < retired.fifo || exit 8\n\
                  printf 'ORIGINAL_FINISHED\\r\\n'\n",
                 root = root_rollout.display(),
@@ -4821,13 +5029,15 @@ exit 8
             ),
         );
         let launcher_a = dir.join("mock_profile_launcher.sh");
-        write_executable_script(
-            &launcher_a,
-            &format!(
+        let launch = if person {
+            format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
+        } else {
+            format!(
                 "#!/bin/sh\n{WATCHDOG}\n'{}' &\nchild=$!\ntrap 'kill -TERM $child 2>/dev/null' TERM INT HUP EXIT\nwait $child\n",
                 child_client.display()
-            ),
-        );
+            )
+        };
+        write_executable_script(&launcher_a, &launch);
 
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         let script_b = dir.join("mock_codex_b.sh");
@@ -4836,7 +5046,10 @@ exit 8
         write_executable_script(
             &script_b,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{idle}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
+                 if test -p open.fifo && test ! -e opened; then\n\
+                    printf 'open\\n' > open.fifo\nIFS= read -r ack < ready.fifo || exit 7\n: > opened\n\
+                 fi\ncat '{idle}'\n\
                  perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\n\
                  printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n"
             ),
@@ -4858,8 +5071,27 @@ exit 8
         let replacement_attempted = Arc::new(AtomicBool::new(false));
         let attempted = replacement_attempted.clone();
         let (events, sink) = event_log();
+        let (tx, rx) = mpsc::channel();
+        let typing = person.then(|| {
+            let out = host_out.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !out.as_string().contains("hit your usage limit") {
+                    assert!(std::time::Instant::now() < deadline, "no refusal");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(90));
+                tx.send(b"x".to_vec()).unwrap();
+            })
+        });
+        let claims = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&claims);
         let outcome = PtySessionRunner::new(config, SignalOnRelease { store, signal })
             .with_event_callback(sink)
+            .with_claim_reset_callback(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                None
+            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
@@ -4879,16 +5111,31 @@ exit 8
                 spec.argv.clear();
                 spec
             })
-            .run_with_writer(host_out.clone(), None)
+            .run_with_writer(host_out.clone(), person.then_some(rx))
             .expect("session should run");
 
         let captured = host_out.as_string();
+        if let Some(typing) = typing {
+            typing.join().unwrap();
+            assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
+        }
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
-        assert!(
+        let attempted = !person && !resumed_early;
+        assert_eq!(
             replacement_attempted.load(Ordering::SeqCst),
+            attempted,
             "captured:\n{captured}"
         );
-        if resumed {
+        let hits = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| matches!(ev, PoolEvent::LimitHit { .. }))
+            .count();
+        let refused = attempted && !warning;
+        assert_eq!(hits, usize::from(refused), "one limit per refusal");
+        assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
+        if resumed || new_turn || person || resumed_early {
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
             assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
@@ -4932,6 +5179,27 @@ exit 8
             )
         );
         assert!(!handoff_json.contains("sentinel from side chat"));
+        let answer = bundle.last_final_answer_index.expect("previous answer");
+        if warning {
+            assert_eq!(bundle.active_prompt.as_deref(), Some("check latest build"));
+            assert_eq!(bundle.recent_turns[answer].text, "Latest build passed.");
+            assert!(
+                bundle
+                    .continuation_prompt
+                    .contains("Recap the last final answer")
+            );
+            return;
+        }
+        assert_eq!(
+            bundle.active_prompt.as_deref(),
+            Some("verify release budgets")
+        );
+        assert_eq!(bundle.recent_turns[answer].text, "First build passed.");
+        assert!(
+            bundle
+                .continuation_prompt
+                .contains("Resume only the interrupted request")
+        );
         assert!(
             handoff_json.contains("verify release budgets"),
             "the active Codex turns should be staged into handoff JSON: {handoff_json}"
@@ -5640,6 +5908,16 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_redirected_stdin_returns_mouse_and_keys_to_the_shell,
         real_pty_a_provider_pin_applies_only_to_the_first_launch,
         real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw,
+        real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft,
+        real_pty_codex_welcome_without_the_draft_gets_no_enter,
+        real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
+        real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
+        real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log,
+        real_pty_codex_warning_recaps_the_new_answer_in_the_reopened_log,
+        real_pty_codex_refusal_yields_to_a_command_in_the_reopened_log,
+        real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer,
+        real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code,
+        real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
@@ -5672,6 +5950,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
         real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
+        real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,

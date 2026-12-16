@@ -282,11 +282,16 @@
         {"action":"Show the picker in the first redraw after a successful handoff.","expect":"The next client receives the new result, even if the terminal never showed the replacement working."},
         {"action":"Press Down while the picker is drawing, then redraw the choices.","expect":"The person keeps control of the picker and Vapor leaves the client in place."},
         {"action":"Draw the Claude limit menu, then redraw the replacement's welcome screen.","expect":"Vapor waits for a complete empty editor and sends the handoff once."},
+        {"action":"Redraw the Codex welcome screen after the paste. Restore the handoff draft, then repeat with a blank editor.","expect":"Vapor sends Enter only for the matching draft. A blank editor keeps the saved handoff available."},
+        {"action":"Close the main log at a Codex refusal. Reopen it while Vapor waits or while the replacement starts. Repeat without an error code.","expect":"The replacement gets the previous final answer and interrupted request from the main conversation. Vapor reports the refusal once."},
+        {"action":"Start another turn or run a command as the log reopens under the refusal or model picker. Repeat by typing into the original editor.","expect":"Vapor keeps the original client and its input. The replacement receives nothing."},
+        {"action":"Let the new turn finish while the picker stays open.","expect":"The replacement recaps the newest completed answer without repeating the work."},
+        {"action":"Redraw a refusal in pieces after a reset, then submit a new turn that also reaches a limit.","expect":"Vapor redeems one reset per refused turn. The redraw does not spend a reset."},
         {"action":"Let Claude redraw an empty editor after a refusal with two conversations in one folder. Repeat with --continue.","expect":"Only a current refusal in the idle client's own conversation can start the switch."},
         {"action":"Replace the admitted editor with a person's draft.","expect":"Vapor leaves the draft alone and shows the saved handoff path."}
       ],
-      "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","welcome_redraw","limit_dialog_with_native","claude_rechecks","retains_an_untyped_handoff"],
-      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/followup.rs","crates/vapor-providers/src/stage.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
+      "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","redeems_one_reset","limit_dialog_with_native","claude_rechecks","retains_an_untyped_handoff"],
+      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/followup.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
     },
     "inspect-pool": {
       "title": "Check harness readiness and the active session",

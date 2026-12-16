@@ -506,8 +506,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced admission through CheckOriginalBeforeStop, the input and output checks, and the final change of terminal. The rotation properties and progress_while_the_replacement_asks_for_capabilities_keeps_the_original passed. A new transcript write canceled the switch without announcing recovery over a refusal.",
-    "fingerprint": "ad265cea554a2a9cb73aa474dd3fd546597977d0968b17f340befc41aa8384a4"
+    "evidence": "I followed the replacement through admission, CheckOriginalBeforeStop, and the final input, output, and watermark checks. In the PTY tests, a writer that appeared during admission caused a fresh handoff with one limit report. Typing during the retry or a new turn in the reopened log kept the original client running.",
+    "fingerprint": "40bcd2ff4f699e1968cdf6c920fc8dbe49ebca3403c98f917b52050eae4acfbb"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -518,14 +518,14 @@
   "rotation.reset": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced command.rs through the usage reread in codex_rpc.rs and the restored branch in swap.rs. The terminal and reset tests kept the confirmed harness, rejected another session and a writer in another profile, and made no reset claim for the Codex warning alone. The redraw test confirmed two distinct short refusals got one reset each, with no extra redemption on the split frame. The replacement kept progress over a 220 ms writer gap in the same test run.",
-    "fingerprint": "f2946e9640aa1c1485065bef84cf2f96c352901ef9fb90917022d084132da360"
+    "evidence": "I traced the claim callback and the second account/rateLimits/read in codex_rpc.rs. A restored reset kept the original client. The PTY tests confirmed one claim per refused turn across split redraws, no second claim when the original log reopened, and no claim from another session or profile.",
+    "fingerprint": "6d141dee982ee0f74656a00a95f33f6e0bacf6dde958e2d48c907017b8bc534a"
   },
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced both terminal readers, fresh_limit and the Antigravity error parser. Antigravity quota alone could not start a switch. The terminal tests recognized the Codex picker and the Claude refusal after a redraw. Claude needed the idle client and a matching launch or live PID receipt. The hidden picker consumed a queued redraw without charging a limit. The public picker yielded to navigation. After a refusal with its own rollout closed for 220 ms, the client-specific process checks recovered the new message. The no-log case stopped at a recap.",
-    "fingerprint": "a92a54ef87a0578234a2138ab783750e2f932218e4f25aa2d25b9ea08ed7560b"
+    "evidence": "I checked is_limit_state, fresh_limit, and the provider error readers. Antigravity quota errors did not start a switch. Claude switched on the dialog and inline refusal. A Codex picker moved a completed answer without spending a reset. An error message without a code needed a visible refusal. New turns and commands in the reopened log canceled a switch, and a newer completed answer replaced the earlier recap.",
+    "fingerprint": "e8be48fcd0f4e8906ae290798e779f215f0a89db1201fe8c2c8363429e3e9163"
   },
   "routing.threshold": {
     "assessment": "supported",

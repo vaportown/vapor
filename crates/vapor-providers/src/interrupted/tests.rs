@@ -96,6 +96,78 @@ fn codex_recent(rows: &[Value]) -> Option<u32> {
 }
 
 #[test]
+fn a_visible_refusal_yields_to_more_recent_codex_work() {
+    let current = |tail: &str| codex_limit_still_current(tail, NOW_MS - 2_000, None);
+    let error = failed(3_000, json!("usage_limit_exceeded"));
+    let metadata = codex(100, json!({"type":"token_count"}));
+    for activity in [
+        started(1_000),
+        codex(1_000, json!({"type":"agent_message"})),
+        codex(1_000, json!({"type":"exec_command_begin"})),
+        codex(
+            1_000,
+            json!({"type":"item_started","item":{"type":"McpToolCall"}}),
+        ),
+        codex(
+            1_000,
+            json!({"type":"item_completed","item":{"type":"CommandExecution"}}),
+        ),
+        codex(
+            1_000,
+            json!({"type":"task_complete","last_agent_message":"done"}),
+        ),
+        json!({"timestamp":stamp(NOW_MS - 1_000),"type":"response_item","payload":{"type":"function_call"}}),
+        json!({"timestamp":stamp(NOW_MS - 1_000),"type":"response_item","payload":{"type":"reasoning"}}),
+        json!({"timestamp":stamp(NOW_MS - 1_000),"type":"response_item","payload":{"type":"agent_message"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started"}}),
+    ] {
+        let tail = lines(&[error.clone(), activity, metadata.clone()]);
+        assert!(!current(&tail), "{tail}");
+        assert!(codex_turn_failure(&tail).is_none(), "{tail}");
+        let unrelated = failed(100, json!("server_overloaded"));
+        assert!(!current(&format!("{tail}{unrelated}\n")));
+        let again = failed(50, json!("usage_limit_exceeded"));
+        assert!(current(&format!("{tail}{again}\n")));
+    }
+    let message = codex(
+        1_000,
+        json!({"type":"task_complete","error":{"message":"usage limit"}}),
+    );
+    let tail = lines(&[started(4_000), message, metadata]);
+    assert!(current(&tail));
+    assert!(codex_turn_failure(&tail).is_none());
+    let request = json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"check the build"}]}});
+    assert!(current(&lines(std::slice::from_ref(&request))));
+    assert!(!current(&lines(&[error, request])));
+    assert!(current(&lines(&[started(4_000)])));
+    assert!(!current(&format!("{tail}{{")));
+}
+
+#[test]
+fn a_picker_can_recap_new_work_only_if_its_completion_is_still_current() {
+    let seen = NOW_MS - 2_000;
+    let completed = NOW_MS - 1_000;
+    let answer = codex(
+        1_000,
+        json!({"type":"task_complete","last_agent_message":"done"}),
+    );
+    let mut rows = vec![started(1_500), answer];
+    assert!(!codex_limit_still_current(&lines(&rows), seen, None));
+    assert!(codex_limit_still_current(
+        &lines(&rows),
+        seen,
+        Some(completed)
+    ));
+    rows.push(started(1_000));
+    assert!(!codex_limit_still_current(
+        &lines(&rows),
+        seen,
+        Some(completed)
+    ));
+}
+
+#[test]
 fn codex_failures_that_asking_again_can_get_past() {
     for info in [
         json!("server_overloaded"),
@@ -240,8 +312,23 @@ fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
     assert_eq!(read(&rows[1..]), Unknown);
     rows[1]["payload"]["item"]["content"][0]["text"] = json!("Some other request");
     assert_eq!(read(&rows), Unknown);
-    rows[1]["payload"]["item"]["type"] = json!("CommandExecution");
-    assert_eq!(read(&rows), Advanced);
+    for kind in [
+        "AgentMessage",
+        "CommandExecution",
+        "FileChange",
+        "McpToolCall",
+        "WebSearch",
+        "ImageView",
+        "SubAgentActivity",
+        "Reasoning",
+        "ContextCompaction",
+    ] {
+        rows[1]["payload"]["item"]["type"] = json!(kind);
+        for event in ["item_started", "item_completed"] {
+            rows[1]["payload"]["type"] = json!(event);
+            assert_eq!(read(&rows), Advanced);
+        }
+    }
 }
 
 #[test]
@@ -1697,7 +1784,9 @@ proptest! {
         };
         for next in ["task_started", "turn_started", "turn_aborted", "user_message"] {
             let next = codex(1_000, json!({"type":next,"message":typed}));
-            prop_assert_eq!(codex_turn_failure(&format!("{codex_text}\n{next}\n")), None);
+            let updated = format!("{codex_text}\n{next}\n");
+            prop_assert_eq!(codex_turn_failure(&updated), None);
+            prop_assert!(!codex_limit_still_current(&updated, NOW_MS - 2_000, None));
         }
 
         let agy_text = if failed_first {
