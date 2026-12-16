@@ -230,13 +230,23 @@ impl PromptDelivery {
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// A Codex refusal can be drawn between closing and reopening the rollout.
-/// Space out fresh process-tree observations without blocking terminal input.
-const WRITER_RECHECKS: [Duration; 3] = [
-    Duration::from_millis(80),
-    Duration::from_millis(160),
-    Duration::from_millis(320),
-];
+/// Both a picker over a final answer and a replacement refusing a handoff
+/// can arrive between closing and reopening the rollout. Allow two extra
+/// observations in those cases. An ordinary hard refusal gets one quiet
+/// interval so a short-lived refusal still has time to redeem a reset.
+fn writer_recheck_delay(
+    attempt: usize,
+    preserving_turn: bool,
+    quiet: Duration,
+) -> Option<Duration> {
+    let floor = match (attempt, preserving_turn) {
+        (0, _) => POLL_INTERVAL,
+        (1, true) => Duration::from_millis(160),
+        (2, true) => Duration::from_millis(320),
+        _ => return None,
+    };
+    Some(quiet.max(floor))
+}
 
 /// How long to wait, once the client has exited, for the reader to deliver the rest of
 /// its output. The reader reaches the end of the output within milliseconds of the exit;
@@ -3931,10 +3941,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && !pending_handoff
                         .as_ref()
                         .is_some_and(|p| p.submission == Submission::BeforeEnter)
-                    && let Some(&pause) = WRITER_RECHECKS.get(attempt)
+                    && let Some(pause) = writer_recheck_delay(
+                        attempt,
+                        warning || pending_handoff.is_some(),
+                        self.config.pace.output_quiet,
+                    )
                 {
-                    let next = Instant::now() + self.config.pace.output_quiet.max(pause);
-                    writer_recheck = Some((next, attempt + 1));
+                    writer_recheck = Some((Instant::now() + pause, attempt + 1));
                     continue;
                 }
                 let source_watermark = active_conversation

@@ -518,7 +518,7 @@
   "rotation.reset": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced command.rs through the usage reread in codex_rpc.rs and the restored branch in swap.rs. The terminal and reset tests kept the confirmed harness, rejected another session and a writer in another profile, and made no reset claim for the Codex warning alone.",
+    "evidence": "For 0.7.42 I traced command.rs through the usage reread in codex_rpc.rs and the restored branch in swap.rs. The terminal and reset tests kept the confirmed harness, rejected another session and a writer in another profile, and made no reset claim for the Codex warning alone. The redraw test confirmed two distinct short refusals got one reset each, with no extra redemption on the split frame. The replacement kept progress over a 220 ms writer gap in the same test run.",
     "fingerprint": "f2946e9640aa1c1485065bef84cf2f96c352901ef9fb90917022d084132da360"
   },
   "rotation.signals": {
