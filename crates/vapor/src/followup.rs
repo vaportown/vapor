@@ -35,9 +35,6 @@ use crate::session_approval::Policy;
 /// How many evaluated turn IDs are remembered so a settled turn is never judged twice.
 const MAX_REMEMBERED_TURNS: usize = 256;
 
-/// Maximum Enter presses for one pasted follow-up draft before leaving it in the editor.
-const FOLLOWUP_ENTER_ATTEMPTS: u32 = 3;
-
 /// Result of querying the wrapper's conversation reader for the latest completed turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TurnRead {
@@ -117,7 +114,7 @@ struct PendingJudge {
 enum PasteStep {
     /// Draft was pasted; waiting for echo on a later screen epoch before sending Enter.
     Enter,
-    /// Enter was sent; waiting for the client to start working or retrying Enter if echoed.
+    /// Wait for the client to acknowledge the one Enter sent for this draft.
     Started { until: Instant },
 }
 
@@ -128,7 +125,6 @@ struct PendingPaste {
     paste_epoch: u64,
     enter_due: Instant,
     enter_by: Instant,
-    enters: u32,
     step: PasteStep,
 }
 
@@ -232,7 +228,7 @@ impl AutoFollowup {
         self.pending_paste = None;
     }
 
-    /// Discards the planned Enter when writing paste/Enter bytes was refused or failed.
+    /// Release the composer after an interrupted write or an unconfirmed submission.
     /// The consecutive attempt remains charged and the turn ID stays marked evaluated.
     pub(crate) fn withheld(&mut self) {
         self.pending_paste = None;
@@ -349,7 +345,7 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
-        // Phase 2: Complete a pasted follow-up draft with verified Enter (+ bounded retries).
+        // Phase 2. Verify the pasted draft before sending its only Enter.
         if let Some(paste) = &mut self.pending_paste {
             let still_valid = !blocked
                 && seen.clear_to_submit
@@ -369,34 +365,17 @@ impl AutoFollowup {
                     {
                         return FollowupAction::Nothing;
                     }
-                    paste.enters = 1;
                     paste.step = PasteStep::Started {
                         until: seen.now + self.pace.answer_grace,
                     };
                     return FollowupAction::Enter;
                 }
                 PasteStep::Started { until } => {
-                    if !still_valid {
+                    // A slow client can accept Enter before clearing the draft.
+                    // A second Enter could reach a different prompt.
+                    if !still_valid || seen.now >= until {
                         self.withheld();
-                        return FollowupAction::Nothing;
                     }
-                    if seen.now < until {
-                        return FollowupAction::Nothing;
-                    }
-                    if screen_settled
-                        && draft_shown(&paste.line)
-                        && paste.enters < FOLLOWUP_ENTER_ATTEMPTS
-                    {
-                        paste.enters += 1;
-                        paste.step = PasteStep::Started {
-                            until: seen.now + self.pace.answer_grace,
-                        };
-                        return FollowupAction::Enter;
-                    }
-                    // Either the composer emptied cleanly or we exhausted Enter retries.
-                    self.pending_paste = None;
-                    self.idle_since = None;
-                    self.next_check = None;
                     return FollowupAction::Nothing;
                 }
             }
@@ -486,7 +465,6 @@ impl AutoFollowup {
                 paste_epoch: screen_epoch,
                 enter_due: seen.now + self.pace.enter_delay,
                 enter_by: seen.now + self.pace.enter_delay + self.pace.answer_grace * 2,
-                enters: 0,
                 step: PasteStep::Enter,
             });
             return FollowupAction::Paste { bytes, line };
@@ -687,8 +665,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn happy_path_judges_pastes_verifies_echo_and_sends_enter_once() {
+    // spec[verify typed-prompt.one-line]
+    fn first_followup_enter() -> (AutoFollowup, FollowupFrame, TurnSnapshot, String) {
         let t0 = Instant::now();
         let mut af = AutoFollowup::new(true, 3, 10_000, fast_pace());
         let modes = TermModes::default();
@@ -753,7 +731,7 @@ mod tests {
         af.set_pending_judge(turn_id, selection_generation, policy, rx);
         tx.send(Ok((
             FollowupVerdict::Followup {
-                prompt: "Write the remaining tests and run cargo test.".into(),
+                prompt: "Write the remaining tests\r\nand run cargo test.".into(),
                 rationale: "Tests were requested and listed as remaining.".into(),
             },
             sample_judge(),
@@ -768,13 +746,14 @@ mod tests {
             TurnRead::Ready(turn.clone()),
             &mut |_| false,
         );
-        let FollowupAction::Paste { line, .. } = paste else {
+        let FollowupAction::Paste { line, bytes } = paste else {
             panic!("expected Paste, got {paste:?}");
         };
         assert_eq!(
             line,
             "Vapor follow-up: Write the remaining tests and run cargo test."
         );
+        assert_eq!(bytes, line.as_bytes());
         assert!(af.typing());
 
         // Same screen epoch cannot send Enter even after enter_delay.
@@ -807,6 +786,22 @@ mod tests {
             FollowupAction::Enter
         );
 
+        (af, f, turn, line)
+    }
+
+    #[test]
+    fn happy_path_judges_pastes_verifies_echo_and_sends_enter_once() {
+        let (af, f, turn, _) = first_followup_enter();
+        assert_followup_acknowledged(af, f, turn);
+    }
+
+    fn assert_followup_acknowledged(
+        mut af: AutoFollowup,
+        mut f: FollowupFrame,
+        turn: TurnSnapshot,
+    ) {
+        let modes = TermModes::default();
+        let facts = sample_facts();
         // Client starts working -> clears typing state and keeps streak = 1.
         f.seen.working = true;
         assert_eq!(
@@ -826,8 +821,8 @@ mod tests {
         // Returning to idle on the same turn-1 NEVER evaluates or pastes it again.
         f.seen.working = false;
         f.seen.at_empty_prompt = true;
-        f.seen.now = t0 + Duration::from_millis(200);
-        f.seen.now_ms = 12_200;
+        f.seen.now += Duration::from_millis(160);
+        f.seen.now_ms += 160;
         assert_eq!(
             tick_turn(
                 &mut af,
@@ -839,6 +834,40 @@ mod tests {
             ),
             FollowupAction::Nothing
         );
+    }
+
+    #[test]
+    fn a_slow_client_never_gets_another_enter_for_the_same_followup() {
+        for repaint in [false, true] {
+            let (mut af, mut f, turn, line) = first_followup_enter();
+            let sent = f.seen.now;
+            // The client can accept the key and leave the exact draft onscreen.
+            // A clock or a spinner can also redraw without changing the draft.
+            for elapsed in [29, 30, 31, 60, 90, 150] {
+                f.seen.now = sent + Duration::from_millis(elapsed);
+                f.seen.now_ms = 12_040 + elapsed;
+                if repaint {
+                    f.screen_epoch += 1;
+                }
+                assert_eq!(
+                    tick_turn(
+                        &mut af,
+                        f,
+                        &sample_facts(),
+                        &TermModes::default(),
+                        TurnRead::Ready(turn.clone()),
+                        &mut |text| text == line,
+                    ),
+                    FollowupAction::Nothing,
+                    "after {elapsed} ms, repaint={repaint}",
+                );
+                assert_eq!(af.typing(), f.seen.now < sent + fast_pace().answer_grace);
+            }
+            // A late acknowledgement keeps the attempt charged.
+            f.seen.now += Duration::from_millis(1);
+            f.seen.now_ms += 1;
+            assert_followup_acknowledged(af, f, turn);
+        }
     }
 
     #[test]
