@@ -56,8 +56,8 @@
   "event.forum": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At fd2b3745. The change to crates/vapor-store/src/forum_answers.rs is confined to the pending-upload check in forum_select_answer: a question row held by the upload review no longer blocks a revision choice. Event recording, the switch, and startup recovery are untouched. cargo test -p vapor-store --lib passed 502 of 502, including the forum event and answer tests, and a_held_answer_choice_counts_as_local_until_forum_uploads_are_approved.",
-    "fingerprint": "45b2cea1b2354d74a3f99f4dc051ca0c4adb1c00e292c02110b9f7616c527a93"
+    "evidence": "crates/vapor-store/src/forum_answers.rs at 9a84d9ad: the answer and its forum.post.changed event are written in one transaction as before; the change adds wake_local, which schedules waiting Missions after an upload choice, and tests approval for a pending choice. cargo test -p vapor-store: 504 passed, 0 failed.",
+    "fingerprint": "02436e2bd1d18de2a0fe6256183c2735e0aad84645de298524c735a556ac2c16"
   },
   "event.log": {
     "assessment": "supported",
@@ -296,8 +296,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At fd2b3745. The _vapor_mission_answers view waits for the relay only while the question's queued edit is approved for upload; a reviewed store that holds Forum uploads reads its local choice, and a store that never adopted review behaves as before. cargo test -p vapor-store --lib -- mission answer passed (121 with forum_events), covering another project, an unrelated question, replayed cursors, concurrent answers, and competing_answers_pause_mission_consumption. The lifecycle replay was not rerun for this change; both wake paths and the single-pass guard are untouched.",
-    "fingerprint": "8d442173e174f1706e8f73a798609663f8735acb5bb35a640b3d725dd25ee385"
+    "evidence": "crates/vapor-store/src/forum_answers.sql and forum_answers.rs at 9a84d9ad: saving a Forum answer marks the waiting Mission due as before; an answer choice approved for upload waits for the relay, a held one counts as local, and a pause or choice schedules the Mission. Test a_reviewed_store_blocks_a_mission_on_an_approved_choice_and_wakes_it_when_held and cargo test -p vapor-store: 504 passed, 0 failed.",
+    "fingerprint": "92d0d361efb654fe99e661feac6d02dda71af79feae9b3d8118669383cfb3525"
   },
   "mission.checkpoint": {
     "assessment": "supported",
