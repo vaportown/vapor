@@ -2822,6 +2822,23 @@ impl VaporClient {
         Ok(())
     }
 
+    /// Retires queued or claimed inbox messages and mutes earlier landings for
+    /// `session` after an in-place conversation reset (`DELETE /v1/sessions/{id}/inbox`).
+    ///
+    /// An older daemon that does not serve `DELETE` on this route returns 404 or 405;
+    /// treat that as a no-op so newer wrappers do not loop against older daemons.
+    pub async fn reset_session_inbox(&self, session: &str) -> Result<(), String> {
+        let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local()) else {
+            return Ok(());
+        };
+        let path = inbox_path(session, None);
+        let resp = self.req_async(ep, "DELETE", &path, None).await?;
+        if matches!(resp.status, 200 | 204 | 404 | 405) {
+            return Ok(());
+        }
+        Err(format!("vapord inbox reset returned HTTP {}", resp.status))
+    }
+
     /// Publishes a lifecycle `PoolEvent` to `vapord`: a wrapper report goes on
     /// `POST /v2/events/reports` when the daemon serves it, and everything else, or
     /// everything on an older daemon, on `POST /v1/events/emit`.
@@ -5288,6 +5305,56 @@ exit 1
             .settle_inbox("wrap-1", "m", "sent")
             .await
             .unwrap();
+        standalone.reset_session_inbox("wrap-1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_session_inbox_sends_delete_and_tolerates_older_daemons() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        match TcpStream::connect(addr).await {
+            Ok(probe) => {
+                drop(probe);
+                let _ = accept_tcp_bounded(&listener).await;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("probe connect failed: {e}"),
+        }
+        let server = tokio::spawn(async move {
+            let answers = [
+                ("204 No Content", ""),
+                ("405 Method Not Allowed", ""),
+                ("500 Internal Server Error", "boom"),
+            ];
+            let mut seen = Vec::new();
+            for (status, body) in answers {
+                let mut sock = accept_tcp_bounded(&listener).await;
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first = req.lines().next().unwrap_or("").to_owned();
+                seen.push(first);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
+        client.reset_session_inbox("wrap-1").await.unwrap();
+        client.reset_session_inbox("wrap-1").await.unwrap();
+        assert!(client.reset_session_inbox("wrap-1").await.is_err());
+
+        let seen = join_bounded(server).await;
+        assert_eq!(seen[0], "DELETE /v1/sessions/wrap-1/inbox HTTP/1.1");
+        assert_eq!(seen[1], "DELETE /v1/sessions/wrap-1/inbox HTTP/1.1");
     }
 
     #[cfg(unix)]

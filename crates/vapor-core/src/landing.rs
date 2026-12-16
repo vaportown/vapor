@@ -285,8 +285,10 @@ pub enum LandingNow<'a> {
 ///
 /// A line is typed only when it is true of the stored state when it is asked
 /// for. A failure names the head commit, and the landing is `failed` on it,
-/// merged with it (the failure is then the one report of a check that failed on
-/// the merged commit), or ended on it when 24 hours passed. A refused merge names
+/// merged with that failure still present on the merged commit (the failure is
+/// then the one report of a check that failed on the merged commit), or ended
+/// on it when 24 hours passed. A pre-merge failure that was rerun and passed
+/// before the merge is stale. A refused merge names
 /// the head commit of a landing that is `checking`, or that ended on it when 24
 /// hours passed. Every other line was sent by a step the state records. Of the
 /// lines that are true, only the newest is typed: a merge says more than a
@@ -329,8 +331,12 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                     let on_head = |sha: &str| state.head_sha == sha;
                     let holds = match Line::parse(key) {
                         Some(Line::Failed { sha }) if on_head(sha) && merged => {
-                            kept = Some(at);
-                            true
+                            if state.merged_with_failure() {
+                                kept = Some(at);
+                                true
+                            } else {
+                                false
+                            }
                         }
                         Some(Line::Failed { sha }) => {
                             on_head(sha) && (state.phase == LandingPhase::Failed || timed_out)
@@ -549,6 +555,18 @@ impl LandingState {
     #[must_use]
     pub fn notified(&self, key: &str) -> bool {
         self.notified.contains(key)
+    }
+
+    /// Whether a pre-merge failure on the head commit stayed failed on the merged commit.
+    ///
+    /// Returns `false` when the check was rerun and passed before merging (including for
+    /// states saved by earlier daemons that kept `failed_check` populated when every live
+    /// check passed), or when a later post-merge `advisory_failed` notification took over.
+    #[must_use]
+    pub fn merged_with_failure(&self) -> bool {
+        self.failed_check.is_some()
+            && !self.notified(ADVISORY_FAILED_KEY)
+            && !(self.checks_total > 0 && self.checks_passed == self.checks_total)
     }
 
     /// Whether the landing was cancelled and waits for [`Observation::Recall`].
@@ -830,15 +848,20 @@ impl LandingState {
             }
         };
         if let Some(check) = worst(checks) {
-            // A failure the session already heard about is not reported again.
+            // A failure the session already heard about is not reported again, unless the
+            // earlier failure on this head cleared before merge and a check failed later.
             let heard = format!("{}/{}", NotifyKind::Failed.as_str(), self.head_sha);
-            let told = !self.notified.contains(&heard)
+            let already_failed = self.failed_check.is_some() && self.notified.contains(&heard);
+            let told = !already_failed
                 && self.notify_failure(
                     ADVISORY_FAILED_KEY.to_owned(),
                     NotifyKind::AdvisoryFailed,
                     check,
                     out,
                 );
+            if !told {
+                self.failed_check = Some(check.clone());
+            }
             let detail = if told {
                 format!("{} failed after the merge", label(&check.name))
             } else {
@@ -846,6 +869,9 @@ impl LandingState {
             };
             return self.finish(LandingPhase::Merged, &detail, out);
         }
+        // No check is failing on the merged commit, so any earlier failure on this head
+        // passed on rerun and must not be reported as a failure on the merged commit.
+        self.failed_check = None;
         let running = checks.iter().any(|c| c.bucket == Bucket::Pending);
         if running && now.saturating_sub(since) < ADVISORY_SECS {
             self.phase = LandingPhase::Advisory;
@@ -2229,7 +2255,7 @@ mod tests {
         };
         go(
             &mut s,
-            poll(merged.clone(), &[check("build", Bucket::Pass)], &[]),
+            poll(merged.clone(), &[check("build", Bucket::Fail)], &[]),
             1_050,
         );
         assert_eq!(s.phase, Merged);
@@ -2475,6 +2501,120 @@ mod tests {
                 1_150
             ),
             [queue(B)]
+        );
+    }
+
+    #[test]
+    fn a_pre_merge_failure_that_passed_on_rerun_is_stale_after_merge() {
+        let mut s = new();
+        let fail_key = format!("failed/{A}");
+        let failing = check("Native CLI, library, and compatibility", Bucket::Fail);
+        let effects = go(&mut s, poll(open(A), &[failing], &["Required"]), 1_020);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Notify { key, kind: NotifyKind::Failed } if key == &fail_key
+        )));
+        assert_eq!(s.phase, Failed);
+        assert!(s.failed_check.is_some());
+
+        // The flaky check is rerun on the same commit, passes, and the PR merges cleanly.
+        let passed = check("Native CLI, library, and compatibility", Bucket::Pass);
+        let mut merged_pr = open(A);
+        merged_pr.state = PrState::Merged;
+        let effects = go(&mut s, poll(merged_pr, &[passed], &["Required"]), 1_100);
+        assert_eq!(
+            effects,
+            [notify(MERGED_KEY, NotifyKind::Merged), Effect::Stop]
+        );
+        assert_eq!(s.phase, Merged);
+        assert_eq!(s.failed_check, None);
+        assert_eq!(
+            judge_lines(&[&fail_key, MERGED_KEY], LandingNow::Stored(&s)),
+            [LineFate::Stale, LineFate::Type]
+        );
+    }
+
+    #[test]
+    fn a_pre_merge_failure_stored_with_all_checks_passed_is_stale_after_merge() {
+        let mut s = new();
+        let fail_key = format!("failed/{A}");
+        let failing = check("Fast", Bucket::Fail);
+        let _ = go(&mut s, poll(open(A), &[failing], &["Required"]), 1_020);
+        // Simulate state_json stored by an older daemon that kept `failed_check` populated
+        // even after every check on the merged commit passed.
+        let mut legacy = s.clone();
+        legacy.phase = Merged;
+        legacy.checks_passed = 9;
+        legacy.checks_total = 9;
+        legacy.merged_at = Some(1_100);
+        legacy.notified.insert(MERGED_KEY.to_owned());
+        assert!(legacy.failed_check.is_some());
+        assert_eq!(
+            judge_lines(&[&fail_key, MERGED_KEY], LandingNow::Stored(&legacy)),
+            [LineFate::Stale, LineFate::Type]
+        );
+    }
+
+    #[test]
+    fn a_post_merge_advisory_failure_after_a_cleared_pre_merge_failure_is_reported() {
+        let mut s = new();
+        let fail_key = format!("failed/{A}");
+        let check_a_fail = check("Required", Bucket::Fail);
+        let check_b_pending = check("Advisory", Bucket::Pending);
+        let _ = go(
+            &mut s,
+            poll(
+                open(A),
+                &[check_a_fail, check_b_pending.clone()],
+                &["Required"],
+            ),
+            1_020,
+        );
+        assert_eq!(s.phase, Failed);
+
+        // Required reruns and passes; PR merges while Advisory is still pending.
+        let check_a_pass = check("Required", Bucket::Pass);
+        let mut merged_pr = open(A);
+        merged_pr.state = PrState::Merged;
+        let effects = go(
+            &mut s,
+            poll(
+                merged_pr.clone(),
+                &[check_a_pass.clone(), check_b_pending],
+                &["Required"],
+            ),
+            1_100,
+        );
+        assert_eq!(effects, [notify(MERGED_KEY, NotifyKind::Merged)]);
+        assert_eq!(s.phase, Advisory);
+        assert_eq!(s.failed_check, None);
+        assert_eq!(
+            judge_lines(&[&fail_key, MERGED_KEY], LandingNow::Stored(&s)),
+            [LineFate::Stale, LineFate::Type]
+        );
+
+        // Advisory then fails after the merge: must emit AdvisoryFailed and supersede Merged,
+        // while keeping the cleared pre-merge failure stale.
+        let check_b_fail = check("Advisory", Bucket::Fail);
+        let effects = go(
+            &mut s,
+            poll(merged_pr, &[check_a_pass, check_b_fail], &["Required"]),
+            1_220,
+        );
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Notify {
+                key,
+                kind: NotifyKind::AdvisoryFailed
+            } if key == ADVISORY_FAILED_KEY
+        )));
+        assert_eq!(s.phase, Merged);
+        assert_eq!(
+            judge_lines(
+                &[&fail_key, MERGED_KEY, ADVISORY_FAILED_KEY],
+                LandingNow::Stored(&s)
+            ),
+            [LineFate::Stale, LineFate::Superseded, LineFate::Type]
         );
     }
 }

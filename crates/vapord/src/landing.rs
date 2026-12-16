@@ -2038,6 +2038,7 @@ impl DaemonState {
         let mut running = row
             .sessions
             .iter()
+            .filter(|session| !session.muted)
             .filter_map(|session| self.session_reads(&session.session))
             .peekable();
         running.peek()?;
@@ -2086,10 +2087,11 @@ impl DaemonState {
     /// Whether a session registered on the landing still runs and can be messaged.
     fn landing_has_live_session(&self, row: &LandingRow) -> bool {
         row.sessions.iter().any(|session| {
-            self.get_task(&session.session).is_some_and(|task| {
-                task.session_id.is_some()
-                    && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-            })
+            !session.muted
+                && self.get_task(&session.session).is_some_and(|task| {
+                    task.session_id.is_some()
+                        && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+                })
         })
     }
 
@@ -2100,7 +2102,7 @@ impl DaemonState {
             return;
         };
         let mut changed = false;
-        for session in &row.sessions {
+        for session in row.sessions.iter().filter(|session| !session.muted) {
             changed |= self.set_task_facet(&session.session, LANDING_FACET, value.clone());
         }
         if changed && let Err(err) = self.persist_tasks().await {
@@ -2997,6 +2999,7 @@ impl DaemonState {
             .sessions
             .iter()
             .rev()
+            .filter(|session| !session.muted)
             .partition(|session| self.session_reads(&session.session) == Some(true));
         readers.into_iter().chain(others).find_map(|session| {
             self.resolve_live_session(&session.session)
@@ -3013,6 +3016,7 @@ impl DaemonState {
             .sessions
             .iter()
             .rev()
+            .filter(|session| !session.muted)
             .partition(|session| self.session_reads(&session.session) == Some(true));
         for session in readers.into_iter().chain(others) {
             match self.queue_session_message(&session.session, key, text) {

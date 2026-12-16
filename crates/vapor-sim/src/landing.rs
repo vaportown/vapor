@@ -555,10 +555,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     }
     // A failure on the final head that stayed true is typed in the end.
     let head_failure = format!("failed/{}", state.head_sha);
-    let true_at_end = matches!(
-        state.phase,
-        LandingPhase::Failed | LandingPhase::Merged | LandingPhase::Advisory
-    ) || state.timed_out();
+    let true_at_end = state.phase == LandingPhase::Failed
+        || (matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory)
+            && state.merged_with_failure())
+        || state.timed_out();
     if state.notified(&head_failure) && true_at_end {
         assert!(
             report.typed.contains(&head_failure),
@@ -606,12 +606,12 @@ fn ask_for_line(
                 match Line::parse(key) {
                     Some(Line::Failed { sha }) => assert!(
                         stored.head_sha == sha
-                            && (matches!(
-                                stored.phase,
-                                LandingPhase::Failed
-                                    | LandingPhase::Merged
-                                    | LandingPhase::Advisory
-                            ) || stored.timed_out()),
+                            && (stored.phase == LandingPhase::Failed
+                                || (matches!(
+                                    stored.phase,
+                                    LandingPhase::Merged | LandingPhase::Advisory
+                                ) && stored.merged_with_failure())
+                                || stored.timed_out()),
                         "seed {seed}: {key} typed in {:?} at {}",
                         stored.phase,
                         stored.head_sha

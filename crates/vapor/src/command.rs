@@ -2838,6 +2838,7 @@ async fn run_provider(
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let client = client.clone();
         let session = config.session_id.0.clone();
+        let poll_idle = Arc::clone(&idle);
         let poll_readiness = Arc::clone(&readiness);
         let poll_btw = Arc::clone(&supports_btw);
         let recipient = Arc::clone(&inbox_recipient);
@@ -2848,12 +2849,23 @@ async fn run_provider(
             let state =
                 vapor_proto::SessionDeliveryState::from_u8(poll_readiness.load(Ordering::Relaxed));
             let btw = poll_btw.load(Ordering::Relaxed);
+            let idle_now = poll_idle.load(Ordering::Relaxed);
             let receiver = Arc::clone(&recipient);
             let seen = receiver.snapshot();
             let input = Arc::clone(&input);
             let instance = instance.clone();
             let record = record.clone();
             async move {
+                if let Some(epoch) = receiver.pending_reset() {
+                    client.reset_session_inbox(&session).await?;
+                    receiver.complete_reset(epoch);
+                    if !idle_now {
+                        return Ok(None);
+                    }
+                }
+                if !idle_now {
+                    return Ok(None);
+                }
                 if let (Some(instance), Some(binding)) = (instance, seen.binding.clone()) {
                     let Some(poll) = input.lock().unwrap_or_else(|e| e.into_inner()).next() else {
                         return Ok(None);
@@ -2913,11 +2925,13 @@ async fn run_provider(
                 crate::autopilot::INBOX_SESSION_ENDED,
             ));
         };
+        let reset_watch = Arc::clone(&inbox_recipient);
         let poller = spawn_session_task(
             &handle,
-            poll_inbox(
+            poll_inbox_with_reset(
                 fetch,
                 Arc::clone(&idle),
+                move || reset_watch.pending_reset().is_some(),
                 inbox_recipient.wake.clone(),
                 messages,
                 stopped,
@@ -3262,9 +3276,28 @@ impl InputPoll {
 ///
 /// It ends when `stop` is dropped or the runner is gone. A message it gets after the
 /// runner is gone goes to `lost`, by id.
+#[cfg(test)]
 async fn poll_inbox<F, Fut>(
+    fetch: F,
+    idle: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+    messages: std::sync::mpsc::Sender<vapor_proto::InboxMessage>,
+    stop: tokio::sync::oneshot::Receiver<()>,
+    lost: impl Fn(String),
+) where
+    F: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<Option<vapor_proto::InboxMessage>, String>>,
+{
+    poll_inbox_with_reset(fetch, idle, || false, wake, messages, stop, lost).await;
+}
+
+/// Like [`poll_inbox`], and also invokes `fetch` when `pending_reset` reports an
+/// in-place conversation reset so stale messages are retired even while the session
+/// is busy.
+async fn poll_inbox_with_reset<F, Fut>(
     mut fetch: F,
     idle: Arc<AtomicBool>,
+    pending_reset: impl Fn() -> bool,
     wake: Arc<tokio::sync::Notify>,
     messages: std::sync::mpsc::Sender<vapor_proto::InboxMessage>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
@@ -3291,7 +3324,7 @@ async fn poll_inbox<F, Fut>(
                 wake.notified().await;
             } => true,
         };
-        if idle.load(Ordering::Relaxed) {
+        if idle.load(Ordering::Relaxed) || pending_reset() {
             let result = fetch(signalled).await;
             earliest = Instant::now() + Duration::from_millis(250);
             if !signalled {
@@ -3857,6 +3890,54 @@ mod tests {
         })
         .await;
         assert_eq!(*lost.lock().unwrap(), ["landing/7/merged"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conversation_reset_flushes_even_while_busy() {
+        use std::sync::atomic::AtomicU32;
+        use std::time::Duration;
+
+        let idle = Arc::new(AtomicBool::new(false));
+        let watch = Arc::new(crate::swap::InboxWatch::default());
+        let resets = Arc::new(AtomicU32::new(0));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+
+        let fetch_watch = Arc::clone(&watch);
+        let fetch_resets = Arc::clone(&resets);
+        let fetch = move |_| {
+            let watch = Arc::clone(&fetch_watch);
+            let resets = Arc::clone(&fetch_resets);
+            async move {
+                if let Some(epoch) = watch.pending_reset() {
+                    resets.fetch_add(1, Ordering::Relaxed);
+                    watch.complete_reset(epoch);
+                }
+                Ok(None)
+            }
+        };
+        let pending_watch = Arc::clone(&watch);
+        let poller = tokio::spawn(poll_inbox_with_reset(
+            fetch,
+            Arc::clone(&idle),
+            move || pending_watch.pending_reset().is_some(),
+            watch.wake.clone(),
+            tx,
+            stopped,
+            |_| {},
+        ));
+
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(resets.load(Ordering::Relaxed), 0);
+
+        // Requesting a reset wakes the poller and flushes even while `idle` is false.
+        watch.request_reset();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
+        assert_eq!(watch.pending_reset(), None);
+
+        drop(stop);
+        poller.await.unwrap();
     }
 
     #[test]

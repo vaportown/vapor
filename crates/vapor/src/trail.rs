@@ -281,7 +281,21 @@ impl NativeSource {
         true
     }
 
+    /// The unique primary Codex conversation UUID currently open by this child,
+    /// without requiring first-party subscription billing checks (so `codex resume`
+    /// and non-default profiles still detect `/new` conversation switches).
+    pub(crate) fn codex_conversation_id(&self) -> Option<String> {
+        if self.kind != ProviderKind::Codex {
+            return None;
+        }
+        self.open_source(false).map(|(id, _)| id)
+    }
+
     pub(crate) fn receipt_source(&self) -> Option<(String, std::path::PathBuf)> {
+        self.open_source(true)
+    }
+
+    fn open_source(&self, require_openai_provider: bool) -> Option<(String, std::path::PathBuf)> {
         use vapor_providers::trail::uuid;
         if self.kind == ProviderKind::Claude
             && let Some(id) = &self.explicit_id
@@ -361,7 +375,7 @@ impl NativeSource {
             };
             if let Some(id) = id.filter(|s| uuid(s)) {
                 if self.kind == ProviderKind::Codex
-                    && !codex_subscription_rollout(&path, id, &self.cwd)
+                    && !codex_rollout_matches(&path, id, &self.cwd, require_openai_provider)
                 {
                     continue;
                 }
@@ -373,6 +387,15 @@ impl NativeSource {
 }
 
 pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {
+    codex_rollout_matches(path, id, cwd, true)
+}
+
+fn codex_rollout_matches(
+    path: &std::path::Path,
+    id: &str,
+    cwd: &str,
+    require_openai_provider: bool,
+) -> bool {
     use std::io::{BufRead, BufReader, Read};
     let Ok(file) = std::fs::File::open(path) else {
         return false;
@@ -390,7 +413,7 @@ pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: 
     };
     vapor_providers::conversation::primary_codex_source(&value, cwd)
         && value["payload"]["id"] == id
-        && value["payload"]["model_provider"] == "openai"
+        && (!require_openai_provider || value["payload"]["model_provider"] == "openai")
 }
 
 type Receipt = (String, std::path::PathBuf);

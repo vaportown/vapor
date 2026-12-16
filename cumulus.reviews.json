@@ -259,9 +259,9 @@
   },
   "land.forges": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Read FORGE_COVERAGE_MATRIX, VaporStore::landing_join_checked, and MultiForgeLanding across vapor-core, vapor-store, and vapord. Verified ten forge families, seven merge-capable adapters, three recall-capable adapters (GitHub, GitLab, and Azure Repos), three watch-only adapters, and the (host, repo, pr) store key. Ran land_cli, vapor-core, vapor-store, and daemon_api landing tests; all passed offline with loopback and synthetic fixtures.",
-    "fingerprint": "b74a15eb7f5f812318446311b5d884a59a8e4925aeaa1bbf36c56152fd0f56ad"
+    "date": "2026-12-16",
+    "evidence": "Verified landing_join_checked in crates/vapor-store/src/landings.rs after adding landing_sessions.muted = 0 on registration/join: the (host, repo, pr) store key, all ten forge families, seven merge-capable adapters, three recall-capable adapters (GitHub, GitLab, and Azure Repos), and three watch-only adapters remain unchanged. Ran full cargo test --workspace including vapor-core, vapor-store, vapor-sim, land_cli, and vapord daemon_api landing tests; all passed.",
+    "fingerprint": "48b6ab738ca2892a27f2dca2dc5001d1290513a281e494f0f01daaf1c2ed87d1"
   },
   "land.head": {
     "assessment": "supported",

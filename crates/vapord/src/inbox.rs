@@ -442,6 +442,13 @@ impl DaemonState {
             .inbox_settle(wrapper_session, message, outcome, Self::now_secs())
             .map_err(io::Error::other)
     }
+
+    pub(crate) fn reset_session_inbox(&self, wrapper_session: &str) -> io::Result<usize> {
+        self.note_inbox_reader(wrapper_session);
+        self.vapor_store()?
+            .inbox_reset(wrapper_session, Self::now_secs())
+            .map_err(io::Error::other)
+    }
 }
 
 fn store_error(err: impl std::fmt::Display) -> (StatusCode, String) {
@@ -564,6 +571,20 @@ pub(crate) async fn settle(
             "this session has no such message waiting".to_owned(),
         ))
     }
+}
+
+/// `DELETE /v1/sessions/{id}/inbox`: retires waiting inbox messages for wrapper
+/// session `id` and mutes its earlier landing registrations after an in-place
+/// conversation reset (`/new` or `/clear`).
+pub(crate) async fn reset(
+    State(state): State<DaemonState>,
+    Path(session): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    crate::blocking::run(move || state.reset_session_inbox(&session))
+        .await
+        .map_err(store_error)?
+        .map_err(store_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -957,6 +978,10 @@ mod tests {
         assert_eq!(claim.0, StatusCode::NOT_FOUND);
         let settle = post("/v1/sessions/wrapper-1/inbox/k", r#"{"outcome":"sent"}"#);
         assert_eq!(call(&relay, settle).await.0, StatusCode::NOT_FOUND);
+        let reset = Request::delete("/v1/sessions/wrapper-1/inbox")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call(&relay, reset).await.0, StatusCode::NOT_FOUND);
         let msg_req = post(
             "/v1/sessions/wrapper-1/messages",
             r#"{"text":"hello","delivery_mode":"btw_side_chat"}"#,
