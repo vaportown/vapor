@@ -198,6 +198,32 @@ impl Previews {
         kind: PreviewKind,
         now: u64,
     ) -> Result<PreviewTicket> {
+        self.snapshot(auth, pair, path, kind, None, now)
+    }
+
+    /// Bind the actual immutable snapshot to a version approved by the host.
+    /// A successful manifest read can precede a change to the underlying file.
+    pub fn mint_verified(
+        &mut self,
+        auth: &impl PreviewAuthority,
+        pair: Pairing,
+        path: &Path,
+        kind: PreviewKind,
+        expected_sha256: Digest,
+        now: u64,
+    ) -> Result<PreviewTicket> {
+        self.snapshot(auth, pair, path, kind, Some(expected_sha256), now)
+    }
+
+    fn snapshot(
+        &mut self,
+        auth: &impl PreviewAuthority,
+        pair: Pairing,
+        path: &Path,
+        kind: PreviewKind,
+        expected_sha256: Option<Digest>,
+        now: u64,
+    ) -> Result<PreviewTicket> {
         if auth.paired_key(&pair).is_none() || !auth.permitted(&pair, path) {
             return Err(Error::Denied);
         }
@@ -221,6 +247,9 @@ impl Previews {
         }
         let mut snapshot = Zeroizing::new(Vec::with_capacity(bytes as usize));
         file.write_to(&mut *snapshot).map_err(|_| Error::Changed)?;
+        if expected_sha256.is_some_and(|expected| sha256(&snapshot) != expected) {
+            return Err(Error::Changed);
+        }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
