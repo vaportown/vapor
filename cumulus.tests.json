@@ -3651,6 +3651,41 @@
       "after": "\"run\": [\"cargo\",\"test\",\"--release\"",
       "expect": ["development.checks", "terminal.replay"]
     },
+    "rotation.opus-balance": {
+      "path": "crates/vapor-providers/src/antigravity/opus.rs",
+      "before": "window.used >= BasisPoints::FULL",
+      "after": "window.used > BasisPoints::FULL",
+      "expect": ["rotation.opus"],
+      "expectBroken": []
+    },
+    "rotation.opus-control": {
+      "path": "crates/vapor-providers/src/antigravity/opus.rs",
+      "before": "fn only_an_advertised_opus_release_can_replace_gemini()",
+      "after": "fn catalog_has_opus()",
+      "expect": [],
+      "expectBroken": []
+    },
+    "rotation.opus-same-turn": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "retry that turn once in the same conversation",
+      "after": "retry that turn on every model",
+      "expect": ["rotation.opus"]
+    },
+    "rotation.opus-unreachable": {
+      "path": "crates/vapor/src/client/session_approval.rs",
+      "before": "Offer::Retry => {",
+      "after": "Offer::Retry => return,",
+      "expect": ["rotation.opus"],
+      "expectBroken": []
+    },
+    "rotation.opus-guide": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "both Claude usage windows have room",
+      "after": "either Claude usage window has room",
+      "expect": ["rotation.opus"]
+    },
     "rotation.pane-repeated": {
       "path": "crates/vapor/src/swap.rs",
       "before": "let _ = self.transport.release_lease(new_lease.token);\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {\n                                now_secs: now_secs(),\n                                reason: \"all eligible harnesses exhausted\".to_string(),\n                            });\n                            queue.extend(next);",
@@ -6909,8 +6944,8 @@
     "docs.continue-usage": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
-      "before": "Vapor never sends this after a usage limit.",
-      "after": "Vapor sends this after a usage limit.",
+      "before": "A usage limit does not start this timed retry.",
+      "after": "A usage limit starts this timed retry.",
       "expect": ["session.continuation"]
     },
     "docs.dispatch-first": {

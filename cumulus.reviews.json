@@ -343,9 +343,9 @@
   },
   "mission.effort": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "The 16 provider routing tests at 6f1b63e selected persistent for Astra over max and ultra, max for Sol over persistent, and ultra for Astra with medium and ultra. The selectors passed 256 subsets in ascending and descending order and with duplicates and unknowns. Launch arguments and preview use the chosen effort. The setup test failed when the prompt asked for the highest supported effort. It passed after the prompt asked for each route’s requested effort. All five Mission CLI tests passed. The routed PTY test observed max on Claude and high on Antigravity. Dropping the route, its extra arguments, or the preview request reopens the effort review. Adjacent prompt and resume edits stay quiet.",
-    "fingerprint": "48d993ff53af2352468d2770ae1ec5b71ad60b7912f57a09cb86e1a1984ce837"
+    "date": "2026-12-16",
+    "evidence": "In the 0.7.44 source, mission_routing.rs exposes the effort order and bounded catalog reader within the crate. The 17 mission_routing tests passed, including Astra with persistent and max, the highest listed fallback, and native launch arguments. routing_setup_reports_requested_effort_from_the_preview and routed_pty_preserves_the_work_class_across_provider_limits passed in the workspace suite.",
+    "fingerprint": "ef7f60c1f0287c06f449b96439e04a7c1df948a5a2ae93e39a94e9e9187732d6"
   },
   "mission.families": {
     "assessment": "supported",
@@ -533,6 +533,12 @@
     "evidence": "I traced the 80-line screen copy, the 20-message Claude Code and Codex filters, and the oversized record guard. At antigravity.rs 85a149877279 the adapter kept the public request and answer only on an exact ongoing handoff, plus the visible edit. A different request inherited neither. The JSON omitted native log text, path, and watermark. Recap and resume prompts matched the saved files.",
     "fingerprint": "cb2668ca194ef64af89bd2f06d0499ff7d778fe29e89817966f3aff02bb9778c"
   },
+  "rotation.opus": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "Antigravity CLI 1.5.32 exposed two usage groups, both windows, and Claude Opus in agy models. The CLI reference describes a single-turn /model command. In the 0.7.44 source, three provider tests and 21 Gemini PTY cases passed, including full windows, a missing offer, redraws, a changed draft, and interrupted lookups. In an isolated CLI with a simulated provider and a temporary vapord, a 54-column refusal sent one Opus turn. A second refusal handed off once. With an unreachable local socket, client/session_approval.rs keeps the switch disabled and the CLI skipped the model lookup in the same fixture.",
+    "fingerprint": "d4f7fb6ae827ebbb56c7a13b13b95e7fad3b5fa7f240fc6570394d03dad6926a"
+  },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
@@ -554,8 +560,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At classify.rs 747f5ae358b0 and swap.rs 5452713df19c the notice and error ID matched at 32, 54, and 120 columns. Typing a draft, starting a paste, or submitting /new during the notice kept the original. After a draft and a working footer below the same error, a different refusal used its own input boundary. A quote and a log entry alone did not switch. I also traced the Claude Code and Codex controls.",
-    "fingerprint": "daeb6e0f0078521e460fdffbfab6e7e86552ae25641533b78b12602c3a76efc6"
+    "evidence": "On eafc0dfd plus the 0.7.44 changes, classify.rs and antigravity_screen.rs require the full notice, reset time, and error ID above a blank editor. The byte split properties, interrupted log tests, and PTY tests for the 54-column refusal, draft, and new input passed. A log record alone cannot start a switch. A new notice above either a draft or blank prompt cancels the retry even when the footer changes or disappears. All four Kani checks passed.",
+    "fingerprint": "d431117a03ea981f05f363e56771529419732785b0d875b49c62764478aa52f1"
   },
   "routing.threshold": {
     "assessment": "supported",
@@ -565,9 +571,9 @@
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Verified --no-auto-continue, VAPOR_AUTO_CONTINUE=0, and auto-followup suppression in command.rs, swap.rs, and guide.md.",
-    "fingerprint": "5302f391d3d4373795973e7b400061f07b9695b93d8d972550f6d3027fc3a4a4"
+    "date": "2026-12-16",
+    "evidence": "In the 0.7.44 tree, interrupted.rs keeps the 15-second first wait, 30-minute cap, and 12 attempts per six hours. The workspace policy tests, 64 autopilot tests, and PTY tests for changed input and disabled automatic continuation passed. The same Antigravity conversation can take one Opus turn on a quota notice outside that timed retry.",
+    "fingerprint": "ba4d0bafdf0ed2f151d42a19ca042f8e3e85be81319d3ef835fc71465d23aaad"
   },
   "spaces.terminal": {
     "assessment": "supported",
