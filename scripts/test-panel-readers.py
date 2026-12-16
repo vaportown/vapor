@@ -47,9 +47,24 @@ def verify(api, host, session):
     assert not notes("list")["notes"]
     request("panel/set",dict(view,tabs=[],focus=None))
 
+    # An allowed UTF-8 byte may become two JSON bytes. Keep the decoded
+    # transcript limit independent of this small metadata envelope.
+    edge = dict(data, id="ce430a09-7ca8-44cf-ab14-576afed7ca80",
+                transcript='"\n' * (512 * 1024))
+    edge_saved = notes("save", **edge)
+    assert edge_saved["transcript"] == edge["transcript"]
+    assert notes("read", id=edge["id"]) == edge_saved
+    assert notes("forget", id=edge["id"])["removed"]
+    request("notes/save", dict(edge, subject=subject, transcript="x" * (1024 * 1024 + 1)), 400)
+    assert not notes("list")["notes"]
+
     item = links("save", url="https://example.org/paper.pdf",title="Observations",
                  format="pdf",markdown="First page\f# Stars\n\nLight from a distant galaxy.")
     assert item["kept"]
+    assert item["summary"] == "Excerpt · Light from a distant galaxy."
+    silent = links("save", url="https://example.org/blank", summary="", markdown=item["summary"])
+    assert silent["summary"] == ""
+    assert links("forget", id=silent["id"], revision=silent["revision"])["removed"]
     assert links("read", id=item["id"])==item
     hit, = links("search", filter={"format":"pdf","q":"galaxy"})["hits"]
     assert hit["page"]==2 and hit["headings"]==["Stars"]

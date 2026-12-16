@@ -4009,7 +4009,7 @@ fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
     );
     state.handle_key(KeyCode::Char('5'));
     let body = format!(
-        "Verified the sources.\n\nEvidence follows.\n{}\nWhich source should we keep?\nEnd of report.",
+        "Verified the sources.\n\nEvidence follows.\n{}Which source should we keep? Please confirm.\nEnd of report.",
         "Detail. ".repeat(5120)
     );
     state.missions.push(serde_json::from_value(serde_json::json!({
@@ -4213,7 +4213,7 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
         "state":"ready","host_id":"studio","task_id":"shared","session_id":"wrapper",
         "trail_session_id":"codex:22635b11502532f4bbc60355","turn":2,"exchange_id":exchange,
         "source_revision":"a".repeat(64),
-        "response":format!("First alternative.\n\n{}\n\nLast alternative.","Evidence. ".repeat(4800)),
+        "response":format!("First alternative.\n\n{}\n\nFile f_0123456789abcdefghjkmnpqrs\nLast alternative.","Evidence. ".repeat(4800)),
         "attachments":[{"id":"f".repeat(64),"kind":"image","label":"First alternative"}]
     })).unwrap()
     };
@@ -4238,6 +4238,82 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
             && top.contains("i Reply"),
         "{top}"
     );
+    // spec[verify files.preview.panel]
+    {
+        use vapor_proto::panel::{App, Panel};
+        use vapor_tui::app::panel::{Answer, Request, files};
+        let mut pin = state.clone();
+        let now = Instant::now();
+        let read = pin.panel_request(now, true).unwrap();
+        let Request::Read(subject) = &*read else {
+            panic!()
+        };
+        pin.finish_panel(
+            &read,
+            Some(Answer::Panel(Panel {
+                subject: subject.clone(),
+                revision: 5,
+                focus: None,
+                tabs: vec![],
+            })),
+        );
+        let before = checkpoint(&pin, 54, "original-file.svg");
+        assert!(before.contains("Pin file"), "{before}");
+        assert!(pin.panel_request(now, true).is_none());
+        click_label(&mut pin, &before, "Pin file");
+        let pending = pin.panel_request(now, true).unwrap();
+        let Request::Set(edit) = &*pending else {
+            panic!()
+        };
+        assert_eq!(edit.tabs[0].app, App::Files);
+        assert_eq!(
+            edit.tabs[0].target.as_deref(),
+            Some("f_0123456789abcdefghjkmnpqrs")
+        );
+        let mut updated = edit.clone();
+        updated.revision += 1;
+        pin.finish_panel(&pending, Some(Answer::Panel(updated)));
+        let fetch = pin.panel_request(now, true).unwrap();
+        assert!(matches!(
+            &*fetch,
+            Request::Files(files::Request::Read {
+                action: files::Action::Preview,
+                ..
+            })
+        ));
+        pin.finish_panel(&fetch, None);
+        let missing = checkpoint(&pin, 54, "original-file-unavailable.svg");
+        assert!(
+            missing.contains("File unavailable")
+                && !missing.contains("Opening Files")
+                && missing.contains("First alternative"),
+            "{missing}"
+        );
+        click_label(&mut pin, &missing, "refresh");
+        let retry = pin.panel_request(now, true).unwrap();
+        let Some(id) = edit.tabs[0].target.clone() else {
+            panic!()
+        };
+        assert!(
+            matches!(&*retry,Request::Files(files::Request::Read{id:selected,action:files::Action::Preview}) if *selected==id)
+        );
+        pin.finish_panel(
+            &retry,
+            Some(Answer::Files(files::Answer::File {
+                id,
+                name: "design.md".into(),
+                bytes: 12,
+                text: Some("Final image.".into()),
+                png: None,
+                can_open: false,
+            })),
+        );
+        let ok = checkpoint(&pin, 54, "original-file-back.svg");
+        assert!(
+            ok.contains("design.md") && ok.contains("Final image.") && !ok.contains("unavailable"),
+            "{ok}"
+        );
+    }
     use base64::Engine;
     use vapor_proto::chapters::AttachmentReport;
     use vapor_tui::app::original::preview_png;
@@ -4261,6 +4337,21 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     .unwrap();
     assert!(preview_png(&request, &media).is_none());
     media.source_revision = request.expected_revision.clone();
+    let mut web = media.clone();
+    web.media_type = "image/webp".into();
+    assert!(preview_png(&request, &web).is_none());
+    web.base64 = "UklGRhwAAABXRUJQVlA4TA8AAAAvAQAAAAcQ/Y/+ByKi/wEA".into();
+    let mut still = state.clone();
+    still.finish_attachment(&request, preview_png(&request, &web).unwrap());
+    still.set_terminal_width(39);
+    let still_view = checkpoint(&still, 39, "original-webp.svg");
+    assert!(
+        still_view.contains("First alternative") && still_view.contains("s Save"),
+        "{still_view}"
+    );
+    let payload =
+        ui::render_kitty_overlay(&still, ratatui::layout::Rect::new(0, 0, 39, 22)).unwrap();
+    assert!(payload.contains("a=T,f=100") && !payload.contains(&web.base64));
     let preview = preview_png(&request, &media).unwrap();
     state.finish_attachment(&request, preview);
     state.set_terminal_width(39);
@@ -4292,16 +4383,33 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     newer.sessions[0].latest_turn.exchange_id = "e_22635b11502532f4bbc60356".into();
     newer.sessions[0].latest_turn.summary = "Third alternative added.".into();
     let refreshed = state.summary_query("studio", &["shared".into()]).unwrap();
-    assert!(state.apply_session_summaries(&refreshed, Some(newer)));
+    let mut interrupted = newer.clone();
+    interrupted.sessions[0].latest_turn.summary = vapor_proto::chapters::INTERRUPTED_TURN.into();
+    assert!(state.apply_session_summaries(&refreshed, Some(interrupted)));
     let current = checkpoint(&state, 100, "original-newer.svg");
     assert!(
         current.contains("Last alternative.") && current.contains("New turn"),
         "{current}"
     );
     click_label(&mut state, &current, "Collapse");
+    let status = checkpoint(&state, 100, "original-interrupted.svg");
+    assert!(
+        status.contains("Turn interrupted.")
+            && !status.contains("x Original")
+            && !status.contains("Evidence.")
+            && status.contains("i Reply"),
+        "{status}"
+    );
+    assert!(state.handle_key(KeyCode::Char('x')).is_none());
+    newer.sessions[0].chapter.last_turn = 4;
+    newer.sessions[0].latest_turn.turn = 4;
+    newer.sessions[0].latest_turn.exchange_id = "e_22635b11502532f4bbc60357".into();
+    assert!(state.apply_session_summaries(&refreshed, Some(newer)));
     let closed = checkpoint(&state, 100, "original-closed.svg");
     assert!(
-        closed.contains("Third alternative added.") && !closed.contains("Evidence."),
+        closed.contains("Third alternative added.")
+            && closed.contains("x Original")
+            && !closed.contains("Evidence."),
         "{closed}"
     );
     let Some(TuiAction::ReadOriginal(last)) = state.handle_key(KeyCode::Char('x')) else {
@@ -4657,6 +4765,71 @@ fn reading_reply(
     body
 }
 
+// spec[verify app.notes.save]
+#[test]
+fn meeting_receipt_requires_the_same_transcript_identity_and_timing() {
+    use crossterm::event::KeyModifiers;
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::Request;
+    let (mut state, now) = reading_panel(App::Notes);
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_reading("Private review");
+    state.handle_key(KeyCode::Enter);
+    state.paste_reading("Synthetic transcript.");
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let request = state.panel_request(now, true).unwrap();
+    let Request::Reader(save) = &*request else {
+        panic!()
+    };
+    let mut receipt: serde_json::Value = serde_json::from_slice(&save.post().unwrap().1).unwrap();
+    receipt["created_at"] = json!(1710000000);
+    let accepts =
+        |value: &serde_json::Value| save.answer(&serde_json::to_vec(value).unwrap()).is_some();
+    assert!(accepts(&receipt));
+    for (key, wrong) in [
+        ("duration_secs", json!(12)),
+        ("started_at", json!(1709999988)),
+        ("created_at", json!(253402300800_u64)),
+        ("created_at", json!(null)),
+        (
+            "subject",
+            json!({"host_id":"studio","kind":"session","id":"other"}),
+        ),
+        ("id", json!("ce430a09-7ca8-44cf-ab14-576afed7ca8f")),
+        ("source", json!("ios")),
+        ("title", json!("Another meeting")),
+        ("transcript", json!("Another transcript.")),
+    ] {
+        let mut changed = receipt.clone();
+        changed[key] = wrong;
+        assert!(!accepts(&changed), "accepted changed {key}");
+    }
+}
+
+#[test]
+fn meeting_canonical_json_fits_a_full_mebibyte_of_escaped_transcript() {
+    use crossterm::event::KeyModifiers;
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    let (mut state, now) = reading_panel(App::Notes);
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_reading(&"📋".repeat(128));
+    state.handle_key(KeyCode::Enter);
+    let text = "\"\n".repeat(512 * 1024);
+    state.paste_reading(&text);
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let sent = reading_reply(&mut state, now, "/v1/notes/save", |_| None);
+    assert_eq!(sent["transcript"].as_str().map(str::len), Some(text.len()));
+    assert!(sent["transcript"] == text);
+}
+
 // spec[verify app.notes.save] spec[verify app.notes.open]
 #[test]
 fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
@@ -4687,6 +4860,21 @@ fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
         "Second topic for today.\n".repeat(4500)
     );
     state.paste_reading(&text);
+    state.handle_key(KeyCode::Esc);
+    // A queued key before the confirmation is visible must not lose the transcript.
+    state.handle_modified_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    let confirm = checkpoint(&state, 39, "notes-protect.svg");
+    assert!(
+        confirm.contains("Discard draft") && confirm.contains("Esc keep"),
+        "{confirm}"
+    );
+    let mut discarded = state.clone();
+    discarded.handle_modified_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+    reading_reply(&mut discarded, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    assert_eq!(discarded.draft, "Keep this prompt");
+    click_label(&mut state, &confirm, "Esc keep");
     let shown = checkpoint(&state, 54, "notes-compose.svg");
     assert!(
         shown.contains("Design review") && shown.contains("Ctrl-S save"),
@@ -4700,7 +4888,23 @@ fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
     assert_eq!(sent["source"], "terminal");
     assert_eq!(sent["id"].as_str().unwrap().len(), 36);
     let lost = checkpoint(&state, 54, "notes-retry.svg");
-    assert!(lost.contains("Save unconfirmed"), "{lost}");
+    assert!(
+        lost.contains("Save unconfirmed")
+            && lost.contains("Ctrl-S retry")
+            && !lost.contains("Tab field")
+            && !lost.contains("Ctrl-S save"),
+        "{lost}"
+    );
+    state.handle_key(KeyCode::Tab);
+    state.paste_reading("Do not replace content.");
+    state.handle_key(KeyCode::Esc);
+    let confirm = checkpoint(&state, 39, "notes-unconfirmed.svg");
+    assert_eq!(confirm.matches("Save unconfirmed").count(), 1);
+    assert!(
+        confirm.contains("Discard draft") && confirm.contains("Esc keep"),
+        "{confirm}"
+    );
+    state.handle_key(KeyCode::Esc);
     state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
     let mut saved = sent.clone();
     saved["created_at"] = json!(1790000000);
@@ -4838,6 +5042,348 @@ fn filtered_links_open_the_matching_pdf_page_and_keep_search_context() {
     assert!(
         saved.contains("Review the draft.") && !saved.contains("example.org/design"),
         "{saved}"
+    );
+}
+
+fn open_suggestion(edit: bool) -> (TuiState, Instant, serde_json::Value) {
+    use serde_json::json;
+    let (mut state, now) = reading_panel(vapor_proto::panel::App::Links);
+    let mut draft = json!({"id":"d".repeat(32),"revision":4,"url":"https://example.org/map",
+        "title":"Coast guide","summary":"Excerpt · Check the tide.","format":"article","markdown":"**Check** [the tide](https://example.org/tide).","kept":false});
+    if edit {
+        draft["proposal_for"] = json!("b".repeat(32));
+        draft["proposal_revision"] = json!(8);
+        draft["summary"] = json!("Check the tide before leaving.");
+    }
+    reading_reply(&mut state, now, "/v1/links/list", |_| {
+        Some(json!({"hits":[{"item":draft}]}))
+    });
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/read", |q| {
+        assert_eq!(q["id"], draft["id"]);
+        Some(draft.clone())
+    });
+    (state, now, draft)
+}
+
+fn kept_version(draft: &serde_json::Value, revision: u64) -> serde_json::Value {
+    let mut saved = draft.clone();
+    if draft["proposal_for"].is_string() {
+        saved["id"] = draft["proposal_for"].clone();
+    }
+    let obj = saved.as_object_mut().unwrap();
+    obj.remove("proposal_for");
+    obj.remove("proposal_revision");
+    saved["kept"] = true.into();
+    saved["revision"] = revision.into();
+    saved
+}
+
+fn refresh_links(state: &mut TuiState, now: Instant, target: Option<String>) {
+    use vapor_proto::panel::{App, Panel, Tab};
+    use vapor_tui::app::panel::{Answer, Request};
+    let read = state.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*read else {
+        panic!()
+    };
+    state.finish_panel(
+        &read,
+        Some(Answer::Panel(Panel {
+            subject: subject.clone(),
+            revision: 2,
+            tabs: vec![Tab {
+                id: "reading".into(),
+                title: "Links".into(),
+                app: App::Links,
+                pinned: true,
+                target,
+            }],
+            focus: None,
+        })),
+    );
+}
+
+#[test]
+fn pinned_links_follow_the_saved_original_or_clear_the_discarded_proposal() {
+    use vapor_tui::app::panel::Request;
+    for accept in [true, false] {
+        let (mut state, now, draft) = open_suggestion(true);
+        let now = now + Duration::from_secs(6);
+        refresh_links(&mut state, now, Some(draft["id"].as_str().unwrap().into()));
+        reading_reply(&mut state, now, "/v1/links/read", |_| Some(draft.clone()));
+        let saved = kept_version(&draft, 9);
+        if accept {
+            state.handle_key(KeyCode::Char('k'));
+            reading_reply(&mut state, now, "/v1/links/read", |_| {
+                Some(kept_version(&draft, 8))
+            });
+            for key in [KeyCode::Char('o'), KeyCode::Char('k')] {
+                state.handle_key(key);
+            }
+            assert!(session_frame(&state).contains("Enter Apply edit"));
+            state.handle_key(KeyCode::Enter);
+            reading_reply(&mut state, now, "/v1/links/keep", |_| Some(saved.clone()));
+        } else {
+            state.handle_key(KeyCode::Char('d'));
+            assert!(session_frame(&state).contains("Enter Reject"));
+            state.handle_key(KeyCode::Enter);
+            reading_reply(&mut state, now, "/v1/links/forget", |_| {
+                Some(serde_json::json!({"removed":true}))
+            });
+        }
+        let update = state.panel_request(now, true).unwrap();
+        let Request::Set(panel) = &*update else {
+            panic!()
+        };
+        assert_eq!(panel.revision, 2);
+        assert_eq!(
+            panel.tabs[0].target.as_deref(),
+            if accept { saved["id"].as_str() } else { None }
+        );
+        assert_eq!(panel.tabs[0].title, "Links");
+        assert!(panel.tabs[0].pinned);
+    }
+}
+
+#[test]
+fn links_recheck_both_revisions_during_review_and_clear_a_withdrawn_original() {
+    let (mut state, now, draft) = open_suggestion(true);
+    state.handle_key(KeyCode::Char('k'));
+    reading_reply(&mut state, now, "/v1/links/read", |_| {
+        Some(kept_version(&draft, 8))
+    });
+    state.handle_key(KeyCode::Char('o'));
+    for (step, saved) in [Some(8), Some(9), None].into_iter().enumerate() {
+        let now = now + Duration::from_secs((step as u64 + 1) * 6);
+        refresh_links(&mut state, now, None);
+        reading_reply(&mut state, now, "/v1/links/read", |q| {
+            assert_eq!(q["id"], draft["id"]);
+            Some(draft.clone())
+        });
+        reading_reply(&mut state, now, "/v1/links/read", |q| {
+            assert_eq!(q["id"], draft["proposal_for"]);
+            saved.map(|r| kept_version(&draft, r))
+        });
+        let view = session_frame(&state);
+        assert_eq!(view.contains("k Apply"), saved == Some(8), "{view}");
+        if saved.is_none() {
+            assert!(
+                !view.contains("Coast guide") && view.contains("r refresh"),
+                "{view}"
+            );
+        }
+    }
+}
+
+#[test]
+fn links_invalid_proposals_never_offer_to_remove_the_saved_version() {
+    for mutation in ["proposal_for", "proposal_revision", "revision", "url"] {
+        let (mut state, now, mut draft) = open_suggestion(true);
+        state.handle_key(KeyCode::Char('r'));
+        draft[mutation] = match mutation {
+            "proposal_for" => draft["id"].clone(),
+            "proposal_revision" => serde_json::Value::Null,
+            "url" => "https://account@example.org/map".into(),
+            _ => 0.into(),
+        };
+        reading_reply(&mut state, now, "/v1/links/read", |_| Some(draft));
+        let view = session_frame(&state);
+        assert!(
+            !view.contains("d Reject") && view.contains("Unavailable"),
+            "{view}"
+        );
+        state.handle_key(KeyCode::Char('d'));
+        state.handle_key(KeyCode::Enter);
+        assert!(state.panel_request(now, true).is_none());
+    }
+}
+
+#[test]
+fn links_resize_or_reopen_requires_a_visible_current_confirmation() {
+    let (mut state, now, _) = open_suggestion(false);
+    for _ in 0..7 {
+        state.handle_key(KeyCode::Char('-'));
+    }
+    assert!(session_frame(&state).contains("Coast guide"));
+    state.handle_key(KeyCode::Char('k'));
+    assert!(session_frame(&state).contains("Enter Save link"));
+    assert!(!chapter_frame_at(&state, 20).contains("Enter Save link"));
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    assert!(session_frame(&state).contains("Enter Save link"));
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('d'));
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    assert!(session_frame(&state).contains("Enter Reject"));
+}
+
+#[test]
+fn links_hidden_confirmation_can_never_consume_enter() {
+    let (mut state, now, _) = open_suggestion(false);
+    state.handle_key(KeyCode::Char('d'));
+    let review = checkpoint(&state, 54, "links-discard.svg");
+    assert!(review.contains("Remove this suggestion?"), "{review}");
+    click_label(&mut state, &review, "⌃ Collapse");
+    let closed = checkpoint(&state, 54, "links-collapse.svg");
+    assert!(
+        closed.contains("Expand") && !closed.contains("Enter Reject"),
+        "{closed}"
+    );
+    click_label(&mut state, &closed, "⌄ Expand");
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    assert!(!session_frame(&state).contains("Enter Reject"));
+}
+
+// spec[verify library.reader.summary]
+#[test]
+fn review_agent_links_and_apply_only_the_version_on_screen() {
+    let (mut state, now, draft) = open_suggestion(false);
+    let open = checkpoint(&state, 54, "links-offer.svg");
+    assert!(
+        open.contains("Excerpt · Check") && !open.contains("✦ Excerpt"),
+        "{open}"
+    );
+    assert!(
+        open.contains("Unsaved") && open.contains("k Keep") && open.contains("d Reject"),
+        "{open}"
+    );
+    click_label(&mut state, &open, "k Keep");
+    let confirm = checkpoint(&state, 39, "links-keep.svg");
+    assert!(
+        confirm.contains("Enter Save link") && confirm.contains("Esc Cancel"),
+        "{confirm}"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('k'));
+    assert!(session_frame(&state).contains("Enter Save link"));
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/keep", |q| {
+        assert_eq!(q["id"], draft["id"]);
+        assert_eq!(q["revision"], 4);
+        Some(kept_version(&draft, 5))
+    });
+    let saved = checkpoint(&state, 54, "links-kept.svg");
+    assert!(
+        saved.contains("Excerpt · Check") && !saved.contains("✦ Excerpt"),
+        "{saved}"
+    );
+    assert!(
+        saved.contains("Saved · Coast guide") && !saved.contains("k Keep"),
+        "{saved}"
+    );
+
+    let (mut state, now, draft) = open_suggestion(true);
+    state.handle_key(KeyCode::Char('k'));
+    reading_reply(&mut state, now, "/v1/links/read", |q| {
+        assert_eq!(q["id"], draft["proposal_for"]);
+        let mut original = kept_version(&draft, 8);
+        original["markdown"] = "Old tide guide".into();
+        original["summary"] = "".into();
+        Some(original)
+    });
+    let original = checkpoint(&state, 54, "links-original.svg");
+    assert!(
+        original.contains("Saved version")
+            && original.contains("o Proposal")
+            && original.contains("Old tide guide")
+            && !original.contains("k Apply"),
+        "{original}"
+    );
+    click_label(&mut state, &original, "o Proposal");
+    let proposed = checkpoint(&state, 54, "links-draft.svg");
+    assert!(
+        proposed.contains("Suggested edit")
+            && proposed.contains("✦ Check the tide")
+            && proposed.contains("**Check** [the tide](https://example.org/tide)")
+            && proposed.contains("k Apply")
+            && proposed.contains("o Saved"),
+        "{proposed}"
+    );
+    state.handle_key(KeyCode::Char('k'));
+    let apply = checkpoint(&state, 54, "links-apply.svg");
+    assert!(
+        apply.contains("Replace saved version?") && apply.contains("Enter Apply edit"),
+        "{apply}"
+    );
+    click_label(&mut state, &apply, "Enter Apply edit");
+    reading_reply(&mut state, now, "/v1/links/keep", |q| {
+        assert_eq!(q["id"], draft["id"]);
+        assert_eq!(q["revision"], 4);
+        Some(kept_version(&draft, 9))
+    });
+    let updated = checkpoint(&state, 54, "links-updated.svg");
+    assert!(
+        updated.contains("Saved · Coast guide")
+            && updated.contains("✦ Check the tide")
+            && !updated.contains("k Apply"),
+        "{updated}"
+    );
+}
+
+#[test]
+fn link_review_declines_stale_edits_and_never_retries_an_unconfirmed_write() {
+    use serde_json::json;
+    let (mut state, now, draft) = open_suggestion(true);
+    state.handle_key(KeyCode::Char('k'));
+    reading_reply(&mut state, now, "/v1/links/read", |_| {
+        Some(kept_version(&draft, 9))
+    });
+    state.handle_key(KeyCode::Char('o'));
+    let stale = checkpoint(&state, 39, "links-stale.svg");
+    assert!(
+        stale.contains("Stale edit") && !stale.contains("k Apply"),
+        "{stale}"
+    );
+    state.handle_key(KeyCode::Char('k'));
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('d'));
+    let reject = checkpoint(&state, 39, "links-reject.svg");
+    assert!(
+        reject.contains("Keep saved version") && reject.contains("Enter Reject"),
+        "{reject}"
+    );
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/forget", |q| {
+        assert_eq!(q["id"], draft["id"]);
+        assert_ne!(q["id"], draft["proposal_for"]);
+        assert_eq!(q["revision"], 4);
+        Some(json!({"removed":true}))
+    });
+    reading_reply(&mut state, now, "/v1/links/list", |_| {
+        Some(json!({"hits":[{"item":kept_version(&draft,9)}]}))
+    });
+    let list = checkpoint(&state, 54, "links-rejected.svg");
+    assert!(
+        list.contains("Coast guide") && !list.contains("Suggested edit"),
+        "{list}"
+    );
+
+    let (mut state, now, draft) = open_suggestion(false);
+    state.handle_key(KeyCode::Char('k'));
+    assert!(session_frame(&state).contains("Enter Save link"));
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/keep", |_| {
+        let mut other = kept_version(&draft, 5);
+        other["markdown"] = "Different receipt".into();
+        Some(other)
+    });
+    let unknown = checkpoint(&state, 54, "links-unconfirmed.svg");
+    assert!(
+        unknown.contains("Unconfirmed") && !unknown.contains("Different receipt"),
+        "{unknown}"
+    );
+    state.handle_key(KeyCode::Char('r'));
+    reading_reply(&mut state, now, "/v1/links/read", |q| {
+        assert_eq!(q["id"], draft["id"]);
+        Some(kept_version(&draft, 5))
+    });
+    let fetched = checkpoint(&state, 54, "links-confirmed.svg");
+    assert!(
+        fetched.contains("Coast guide") && !fetched.contains("Unsaved"),
+        "{fetched}"
     );
 }
 

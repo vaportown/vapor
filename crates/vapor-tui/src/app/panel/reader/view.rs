@@ -53,7 +53,7 @@ impl Reader {
                 Edit::Meeting {
                     note,
                     body: editing_text,
-                    ..
+                    frozen,
                 } => {
                     rows.push(format!(
                         "{} Title  {}",
@@ -75,14 +75,34 @@ impl Reader {
                     } else {
                         tail(&note.transcript[end..], body.width)
                     });
-                    if self.notice.is_none() {
+                    if !*frozen && self.notice.is_none() {
                         rows.push(self.mic.status());
                     }
                     if self.mic.active() {
                         (Key::F(2), "F2 stop", " · Esc stop")
+                    } else if *frozen {
+                        (Key::Char('s'), "Ctrl-S retry", " · Esc cancel")
                     } else {
                         (Key::Char('s'), "Ctrl-S save", " · Tab field · Esc cancel")
                     }
+                }
+                Edit::Discard { draft, token } => {
+                    if body.height < 3 || body.width < 25 {
+                        frame.render_widget(
+                            Line::styled("Esc keep · Enlarge panel", muted),
+                            line(body.y),
+                        );
+                        return;
+                    }
+                    let frozen = matches!(&**draft, Edit::Meeting { frozen: true, .. });
+                    rows.push(if frozen {
+                        "Save unconfirmed".into()
+                    } else {
+                        "Unsaved meeting".into()
+                    });
+                    rows.push("Discard draft?".into());
+                    state.frame.borrow_mut().reader_confirmation = std::sync::Arc::downgrade(token);
+                    (Key::Char('d'), "Ctrl-D discard", " · Esc keep")
                 }
                 Edit::Confirm(url) => {
                     rows.push("Save this link?".to_string());
@@ -93,7 +113,9 @@ impl Reader {
             if self.busy {
                 rows.push("Saving…".into())
             }
-            if let Some(notice) = self.notice {
+            if let Some(notice) = self.notice
+                && !matches!(edit, Edit::Discard { .. })
+            {
                 rows.push(notice.into())
             }
             let count = body.height.saturating_sub(1) as usize;
@@ -111,6 +133,9 @@ impl Reader {
                     line(body.y + i as u16),
                 );
             }
+            if self.busy {
+                return;
+            }
             let mut action = line(body.bottom() - 1);
             action.width = action.width.min(label.width() as u16);
             button(frame, action, key, label);
@@ -119,12 +144,12 @@ impl Reader {
             rest.width -= action.width;
             let remainder = extra;
             frame.render_widget(Line::styled(remainder, muted), rest);
-            if let Some((before, _)) = remainder.split_once("Esc cancel") {
+            if let Some((before, text)) = remainder.split_once("Esc ") {
                 let gap = before.width() as u16;
                 if rest.width > gap {
                     rest.x += gap;
                     rest.width -= gap;
-                    button(frame, rest, Key::Esc, "Esc cancel");
+                    button(frame, rest, Key::Esc, &format!("Esc {text}"));
                 }
             }
             return;
@@ -134,6 +159,10 @@ impl Reader {
             return;
         }
         if let Some(p) = &self.page {
+            if let Some(review) = &p.review {
+                review.draw(self, p, state, frame, body);
+                return;
+            }
             frame.render_widget(Line::styled(p.title.as_str(), accent), line(body.y));
             if body.height < 2 {
                 return;

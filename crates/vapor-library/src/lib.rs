@@ -6,6 +6,7 @@
 
 pub mod capture;
 pub mod chunks;
+pub mod extract;
 mod providers;
 use url::{Host, Url};
 

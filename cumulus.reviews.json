@@ -206,20 +206,20 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Packaged digest and automatic passed on 856eb0d5 using synthetic conversations. Older turns stayed excluded. Duplicate delivery kept one charge. The second chapter appeared without a per-turn grant. Revoking access during a call retained its receipt and withheld its text. These checks cover delivery and consent. Live summary accuracy still needs evaluation.",
-    "fingerprint": "3c12258ef0477cccbcf40dd3bfd3f67a93424972a32baef4aaa5f1b94f995877"
+    "evidence": "Replayed both digest and automatic cases at 292a3afe with synthetic providers and Trail 0.6.11. Pre-consent work stayed excluded. Two chapters appeared automatically. Revocation blocked late text and preserved measured usage. A delayed Mission receipt identified a Codex interruption followed by one completed turn. Only the latter reached the helper, exactly once. An ambiguous source closed the reader. Live prose quality remains untested.",
+    "fingerprint": "f091b8322a6d03a11961d79ea2b5aabea00b3ab5ef208db27bd9837cfdae3504"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Replayed the packaged importer and test-prompt-history-limits.py. The local plan, apply, interrupted replay, duplicate, byte and order checks passed. The packaged command refused the session caller and excluded the assistant reply. Compared the previous 65-prompt and rewrite evidence with the diff. The new document scan leaves the existing import limit and source selection unchanged.",
-    "fingerprint": "17da6e824f3eb62c0e89057fa55c3c0c54232344e9e5931d662b09b1a6b008e2"
+    "evidence": "Trail 0.6.11 import refused a mismatched checksum, version and caller. The 65 escaped prompts split into 32, 32 and one. The interrupted import left 33 for retry and repeating it changed zero. The packaged History request byte, mode, duplicate and ordering tests passed again. Only a Notes save receives the extra JSON allowance.",
+    "fingerprint": "4e5de67211c19e54bad63a48f96588bd452e7d90affc7d1527c372466301a776"
   },
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The packaged reader expanded a synthetic 41,617-character reply and fetched its PNG separately. The host, session record, wrapper, Trail session, turn number and exchange are bound before checking the revision and attachment ID. Reader tests refused changes, missing or forgotten material and session callers. The expanded reply contained no prompt or inline payload.",
-    "fingerprint": "b2033fb292e941f24dbe07ea0d5f36ef65580aa1e2e3ab3bdcbdcf5688582403"
+    "evidence": "At 292a3afe the local reader returned the synthetic long reply without its prompt or image bytes. A separate request returned the matching PNG. Tested each of the six selection fields, a changed revision, a wrong image ID, a missing or appended file, a session caller and withdrawal. Every mismatch or refusal withheld the content.",
+    "fingerprint": "5d1dfa6f542ac71c90899def07e72db9c2e2f19529aa4752062c758baf47309f"
   },
   "install.directory": {
     "assessment": "supported",
@@ -296,8 +296,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On 856eb0d5 the private host stored the confirmed address only. Tested a draft, duplicate, interrupted input and a disabled or replaced capture epoch. The two-page PDF matched its second page and Stars heading. A competing edit was refused. Tested local ranking and lexical fallback. The Browser fixture pinned a 455 kB reading for review in the originating session.",
-    "fingerprint": "137bd69eab7eee95110556adeab77b1371656b34331c989378e8af659b43a27b"
+    "evidence": "The isolated host and Poppler replay kept a blank second page and opened the result on page three. An omitted summary produced ordered source sentences and an explicitly empty one suppressed extraction. The terminal showed unsigned excerpts, compared literal destinations, required visible confirmation after resize and withheld stale edits. Keeping a proposal preserved the original bookmark ID.",
+    "fingerprint": "17114281539fb78e640a5b5c24c4c8a2b61fbd655d2e36461f75408de5dc764c"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -434,14 +434,14 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The packaged host stored a synthetic 7,300-second meeting with distinct opening, middle and closing lines. Retrying returned the same transcript. Another host and a session caller were refused. Listings omitted the transcript and the tab held the opaque note ID. The spoken URL was absent from Links. Removal made the note unavailable.",
-    "fingerprint": "ac2cfbb9753a36348026fc2b940e9e017fcc6652ef1b684d41d9869dd133a32e"
+    "evidence": "The packaged host replayed a 7,300-second meeting and recovered after a lost 829,131-byte answer. The same ID and contents returned the saved note. A different session could not read it. Plain, multibyte and escaped text at 1 MiB reopened. One extra byte failed. The CLI refused agent callers. The terminal rejected timing mismatches, kept a draft through Escape and ignored discard before rendering its confirmation.",
+    "fingerprint": "281e9d980a689b7fd2e1c155139e261aec4cd42fafea0e07aed044b9de90f1b9"
   },
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Packaged wrapper and host checks used the current local session after restart. Concurrent updates, a different session, duplicate writes and a URL as a tab target were tested. The installed Music command pinned one project and audio pair on two saves. The Browser fixture recovered the same Browser and Links tabs on the private host.",
-    "fingerprint": "4e45d45db8732c137532f575e1cbc5b9c9e6c6745668cb60a3f0fdf51f919083"
+    "evidence": "In the automatic replay a person pinned a saved note by ID without sharing its text and cleared the tab after removal. Terminal journeys covered a file unavailable on first read, recovery in the same tab, accepting and rejecting pinned drafts, stale revisions and a host change. The separate Notes save limit leaves panel and Links writes unchanged.",
+    "fingerprint": "5ef6613abd8508a0223cd1cb1b71946335047868aa718f2ac61470a4948f4288"
   },
   "plugin.output": {
     "assessment": "supported",
@@ -626,20 +626,20 @@
   "trail.approvals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Traced the deferred writer through the five-second capability probe, transient retries and unsupported skip. Distinct synthetic approvals omitted summary, client_reason, cwd and rationale by default and kept them with --include-text. An absent escalation and an open wait gave unknown durations. An immediate answer gave zero.",
-    "fingerprint": "f87b4e6fc37c9822b24aeb16a55633ea73f6a2c045fdef8480d2a9bcf4c4a551"
+    "evidence": "Confirmed the daemon probes support before its five-second write, defers transient failures and keeps unsupported records in memory. Separate synthetic approvals on Trail 0.6.11 kept summary, client_reason, cwd and rationale only with --include-text. Missing escalations and open waits gave unknown durations. An immediate answer gave zero.",
+    "fingerprint": "b56277dc78684ac8d452fc17056ef2e73d19e8dfd643dd806cb520aa6dd9431b"
   },
   "trail.bundle": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Compared the 0.6.10 release SHA-256 for all four native assets to scripts/trail-release.sha256. Staged the matching Mac reader beside the CLI. The CLI reported 0.6.10 and rejected a different sibling digest. The archive and installer fixtures exercise the same pin.",
-    "fingerprint": "5a1195667922e9e412cf1892bb02be1ed53fdd895d633d1778990047a8c8f4ec"
+    "evidence": "Verified the immutable Trail 0.6.11 release from 61910bc. All four native binaries and four wheels matched GitHub digests and SHA256SUMS. The stage script fetched identical Mac bytes, the CLI beside them reported 0.6.11 and history import refused a mismatched sibling. The archive test, installer and provider use the same version.",
+    "fingerprint": "687598a5682995a13515377a51c64f0cd80bd464a7fa98a56be61fda5b5dee6c"
   },
   "trail.record": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "A disposable 0.6.10 index stayed text-free after sync and on-demand show. Opt-in text survived a default rebuild. UTC filters returned three turns in one session, two priced and one missing a rate. Two 0.4 fuel calls totaled 0.8. One quota reading gave no runway. The Mission guide defines one fuel as one US cent.",
-    "fingerprint": "7b6b900d110eb3e6cdb7e143cbf22913c220941da4e5584aa706b0f777875eff"
+    "evidence": "A fresh Trail 0.6.11 index stored no text after default sync or on-demand show. A default rebuild preserved previously requested text. The UTC window contained three synthetic calls. Two at 0.4 fuel totaled 0.8 and a missing rate stayed unpriced. One meter observation gave unknown fit. The Mission guide defines one fuel as one US cent at reference rates.",
+    "fingerprint": "c9150abf51ad5dedd19e053f0dbce58b8f7f0ae015548bf82433c570ad508227"
   },
   "trigger.output": {
     "assessment": "supported",

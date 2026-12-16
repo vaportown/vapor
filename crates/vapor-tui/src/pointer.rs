@@ -40,6 +40,7 @@ pub(crate) struct FrameCtx {
     pub grid_columns: usize,
     pub attachment: Option<Rect>,
     pub file: Option<Rect>,
+    pub reader_confirmation: std::sync::Weak<()>,
     regions: Vec<(Rect, WidgetId)>,
     pub provider_marks: Vec<crate::provider_marks::Mark>,
 }
@@ -49,6 +50,7 @@ impl FrameCtx {
         self.grid_columns = 0;
         self.attachment = None;
         self.file = None;
+        self.reader_confirmation = std::sync::Weak::new();
         self.regions.clear();
         self.provider_marks.clear();
     }
@@ -157,10 +159,7 @@ impl TuiState {
         use crate::app::panel::Control as PanelControl;
         let target = target?;
         if self.editing_reader()
-            && !matches!(
-                target,
-                WidgetId::Panel(PanelControl::ReadKey(_) | PanelControl::FindKey(_))
-            )
+            && !matches!(&target, WidgetId::Panel(control) if self.reader_control_allowed(control))
         {
             return None;
         }

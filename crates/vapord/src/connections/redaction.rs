@@ -211,7 +211,11 @@ impl DaemonState {
     /// Panel documents have their own size budget. Scan whole fields and
     /// their wire representation so a match cannot straddle an artificial
     /// chunk boundary. A cancelled caller must not release the permit early.
-    pub(crate) async fn checked_document_data(&self, data: Value) -> std::io::Result<Value> {
+    pub(crate) async fn checked_document_data(
+        &self,
+        data: Value,
+        limit: usize,
+    ) -> std::io::Result<Value> {
         static DOCUMENT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         if !self.connections_on() {
             return Ok(data);
@@ -219,8 +223,7 @@ impl DaemonState {
         let permit = DOCUMENT
             .try_acquire()
             .map_err(|_| std::io::ErrorKind::WouldBlock)?;
-        self.checked_bounded_data(data, 2 * 1024 * 1024, Some(permit))
-            .await
+        self.checked_bounded_data(data, limit, Some(permit)).await
     }
 
     async fn checked_bounded_data(

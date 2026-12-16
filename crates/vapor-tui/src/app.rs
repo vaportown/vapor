@@ -245,49 +245,53 @@ pub struct SummaryRead {
 impl SummaryRead {
     pub const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 
-    fn replies_in(&self, phase: vapor_proto::TaskState) -> impl Iterator<Item = &SessionSelection> {
+    fn replies_in(
+        &self,
+        phases: &[vapor_proto::TaskState],
+    ) -> impl Iterator<Item = &SessionSelection> {
         self.query
             .tasks
             .iter()
             .zip(&self.observed)
             .filter_map(move |(row, &(state, _))| {
-                (row.reply_excerpt && phase == state).then_some(row)
+                (row.reply_excerpt && phases.contains(&state)).then_some(row)
             })
     }
 
     // spec[impl session.timeline.chapter-reader]
     /// A prompt can return before Trail has indexed the reply. Check the
-    /// conversation that became idle, even if the rows moved.
+    /// conversation that stopped working, even if the rows moved.
     pub fn needs_completion_recheck(
         &self,
         previous: &Self,
         state: &TuiState,
         next: &SessionSummaries,
     ) -> bool {
-        use vapor_proto::TaskState::{Idle, Working};
+        use vapor_proto::TaskState::{Exited, Failed, Idle, Waiting, Working};
 
         if self.query.host_id != previous.query.host_id {
             return false;
         }
-        self.replies_in(Idle).any(|task| {
-            if !previous.replies_in(Working).any(|old| old == task) {
-                return false;
-            }
-            let matches = |row: &&SessionSummary| row.task_id == task.task_id;
-            let Some(received) = next.sessions.iter().find(matches) else {
-                return true;
-            };
-            let shown = state
-                .summaries
-                .as_ref()
-                .and_then(|batch| batch.sessions.iter().find(matches));
-            // A chapter or pending range can advance before the reply.
-            // Preview and excerpt refreshes have their own shorter deadline.
-            shown.is_some_and(|old| {
-                old.latest_turn.turn == received.latest_turn.turn
-                    && old.latest_turn.exchange_id == received.latest_turn.exchange_id
+        self.replies_in(&[Idle, Waiting, Exited, Failed])
+            .any(|task| {
+                if !previous.replies_in(&[Working]).any(|old| old == task) {
+                    return false;
+                }
+                let matches = |row: &&SessionSummary| row.task_id == task.task_id;
+                let Some(received) = next.sessions.iter().find(matches) else {
+                    return true;
+                };
+                let shown = state
+                    .summaries
+                    .as_ref()
+                    .and_then(|batch| batch.sessions.iter().find(matches));
+                // A chapter or pending range can advance before the reply.
+                // Preview and excerpt refreshes have their own shorter deadline.
+                shown.is_some_and(|old| {
+                    old.latest_turn.turn == received.latest_turn.turn
+                        && old.latest_turn.exchange_id == received.latest_turn.exchange_id
+                })
             })
-        })
     }
 
     /// A change in public activity leaves the private read in flight.
@@ -1571,7 +1575,8 @@ impl TuiState {
                         | KeyCode::End
                         | KeyCode::PageUp
                         | KeyCode::PageDown
-                        | KeyCode::Char('[' | ']' | 's' | 'm')
+                        | KeyCode::Char('[' | ']' | 's' | 'm' | 'f')
+                        | KeyCode::F(6)
                 )
             {
                 return self.original_key(key);

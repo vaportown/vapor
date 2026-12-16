@@ -17,6 +17,8 @@ use vapor_tui::{
 
 const REFRESH: Duration = SummaryRead::REFRESH_INTERVAL;
 const COMPLETION_RECHECK: Duration = Duration::from_secs(2);
+// A short pass can finish before the wrapper's first 15-second sample.
+const INDEX_WINDOW: Duration = Duration::from_secs(16);
 // Two normal refresh intervals. Recording pauses network reads, but the
 // terminal keeps collecting replies before painting each frame.
 const PREVIEW: Duration = Duration::from_secs(4);
@@ -138,6 +140,7 @@ pub(crate) struct SummaryPanel {
     pending: Option<PendingSummary>,
     // The last accepted read and when an identical query can run again.
     last: Option<(SummaryRead, Instant)>,
+    awaiting_index: Option<(SummaryRead, Instant)>,
     preview_until: Option<Instant>,
     retry_after: Option<Instant>,
 }
@@ -299,13 +302,21 @@ impl SummaryPanel {
                 if let Some((previous, _)) = &self.last
                     && read.needs_completion_recheck(previous, state, &rows)
                 {
+                    self.awaiting_index = Some((previous.clone(), issued + INDEX_WINDOW));
+                }
+                if self.awaiting_index.as_ref().is_some_and(|(working, end)| {
+                    issued < *end && read.needs_completion_recheck(working, state, &rows)
+                }) {
                     due = issued + COMPLETION_RECHECK;
+                } else {
+                    self.awaiting_index = None;
                 }
                 state.apply_session_summaries(&read, Some(rows))
             }
             None => state.apply_session_summaries(&read, None),
         };
         if !applied {
+            self.awaiting_index = None;
             return;
         }
         self.preview_until = None;
@@ -326,6 +337,7 @@ impl SummaryPanel {
         self.pending = None;
         self.preview_until = None;
         self.last = None;
+        self.awaiting_index = None;
         state.clear_session_summaries();
     }
 }
@@ -477,7 +489,7 @@ mod tests {
 
     // spec[verify session.timeline.chapter-reader]
     #[test]
-    fn first_idle_read_rechecks_a_missing_or_unchanged_turn_once() {
+    fn idle_reads_cover_a_late_index_sample_then_return_to_background_cadence() {
         for turn in [Some(1), None] {
             let (mut state, working) = fixture();
             assert!(working.query.tasks[0].reply_excerpt);
@@ -488,10 +500,31 @@ mod tests {
             let idle = next_read(&mut state, vapor_proto::TaskState::Idle, 22);
             complete_read(&mut panel, &mut state, &idle, at(2), turn);
             assert!(panel.request(&idle, at(3)).is_none());
-            complete_read(&mut panel, &mut state, &idle, at(4), turn);
-            assert!(panel.request(&idle, at(6)).is_none());
-            assert!(panel.request(&idle, at(23)).is_none());
-            assert!(panel.request(&idle, at(24)).is_some());
+            for at_second in (4..=18).step_by(2) {
+                complete_read(&mut panel, &mut state, &idle, at(at_second), turn);
+            }
+            assert!(panel.request(&idle, at(20)).is_none());
+            assert!(panel.request(&idle, at(37)).is_none());
+            assert!(panel.request(&idle, at(38)).is_some());
+        }
+    }
+
+    #[test]
+    fn a_late_answer_ends_fast_refresh_for_each_terminal_or_waiting_state() {
+        use vapor_proto::TaskState::{Exited, Failed, Idle, Waiting};
+        for phase in [Idle, Waiting, Exited, Failed] {
+            let (mut state, working) = fixture();
+            let mut panel = SummaryPanel::default();
+            let start = Instant::now();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            complete_read(&mut panel, &mut state, &working, start, Some(1));
+            let stopped = next_read(&mut state, phase, 22);
+            for second in [2, 4, 6] {
+                complete_read(&mut panel, &mut state, &stopped, at(second), Some(1));
+            }
+            complete_read(&mut panel, &mut state, &stopped, at(8), Some(2));
+            assert!(panel.request(&stopped, at(10)).is_none());
+            assert!(panel.request(&stopped, at(28)).is_some());
         }
     }
 

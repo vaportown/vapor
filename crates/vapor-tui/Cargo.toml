@@ -15,6 +15,9 @@ vapor-os.workspace = true
 ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 crossterm = { workspace = true }
 tiny-skia = { workspace = true }
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
+image-webp = "0.2.4"
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 base64 = { workspace = true }
 serde = { workspace = true }
 ring.workspace = true

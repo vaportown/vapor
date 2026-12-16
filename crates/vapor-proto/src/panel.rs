@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 pub const FEATURE: &str = "conversation-panel-v1";
 
+/// A 1 MiB transcript can double when JSON escapes quotes, line endings
+/// and backslashes. Reserve room for the title, subject and timestamps.
+pub const NOTE_SAVE_BYTES: usize = 2 * 1024 * 1024 + 4096;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {

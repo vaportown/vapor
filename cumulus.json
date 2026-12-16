@@ -313,12 +313,13 @@
         {"path": "docs/prompt-history.md", "quote": "vapor history auto-summaries on --source"},
         {"path": "docs/prompt-history.md", "quote": "**Claude Sonnet receives the selected text.**"},
         {"path": "docs/prompt-history.md", "quote": "After a completed turn, the host sends"},
+        {"path": "docs/prompt-history.md", "quote": "When a turn fails or you interrupt it"},
         {"path": "docs/prompt-history.md", "quote": "The example reserves two fuel"},
         {"path": "docs/prompt-history.md", "quote": "Use `vapor history auto-summaries off`"},
         {"path": "docs/prompt-history.md", "quote": "Observation grants stay separate"},
         {"path": "crates/vapor/src/guide.md", "quote": "The person can check `vapor history auto-summaries status`"}
       ],
-      "review": "Run the synthetic automatic and digest cases. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation."
+      "review": "Run the synthetic automatic and digest cases. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation. Confirm an interrupted turn stays local and the next completed turn reaches the helper exactly once."
     },
     "links.saved": {
       "maxAgeDays": 120,
@@ -329,6 +330,12 @@
         },
         {
           "path": "crates/vapor-library/src/chunks.rs"
+        },
+        {
+          "path": "crates/vapor-library/src/extract.rs"
+        },
+        {
+          "path": "crates/vapor/src/panel/pdf.rs"
         },
         {
           "path": "crates/vapor-store/src/reading.rs"
@@ -347,6 +354,14 @@
         {
           "path": "crates/vapor/src/guide.md",
           "quote": "Save articles and PDFs"
+        },
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "Only the extracted pages go to Links."
+        },
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "When saving an article or PDF"
         },
         {
           "path": "crates/vapor/src/guide.md",
@@ -2413,8 +2428,8 @@
       "statement": "Vapor stages a versioned Trail reader beside the CLI. The staging script and history importer use the release checksums for the selected target.",
       "sources": [
         {"path": "scripts/stage-trail.sh", "range": {"start": "name=vapor-trail-$version", "end": "mv -f \"$stage\" \"$dest/$name\""}},
-        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.10\""},
-        {"path": "scripts/stage-trail.sh", "line": "version=0.6.10"},
+        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.11\""},
+        {"path": "scripts/stage-trail.sh", "line": "version=0.6.11"},
         {"path": "scripts/trail-release.sha256"},
         {"path": "crates/vapor-providers/src/trail.rs", "range": {"start": "/// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.", "end": "if !path.is_file() {"}}
       ],

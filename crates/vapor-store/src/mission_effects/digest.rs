@@ -469,7 +469,8 @@ fn opt_in_only_observes_new_local_events_and_revocation_survives_restart() {
     assert!(!db.mission_effects_enabled());
     assert!(db.next_summary("fixture", 101).unwrap().is_none());
     event(&db, "internal", "fixture", "new");
-    db.finish_summary(&job, None).unwrap();
+    db.finish_summary(&job, super::automatic::Progress::Done, 102)
+        .unwrap();
     assert!(db.next_summary("fixture", 103).unwrap().is_some());
     db.set_auto_summary("fixture", "off", 0, 0, 104).unwrap();
     drop(db);

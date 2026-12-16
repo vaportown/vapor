@@ -12,12 +12,12 @@ use axum::{
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use vapor_proto::chapters::ChapterQuery;
+use vapor_proto::chapters::{ChapterQuery, FAILED_TURN, INTERRUPTED_TURN};
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
     VaporStore,
     mission_effects::{
-        automatic::{Approval, Work},
+        automatic::{Approval, Progress, Work},
         digest,
     },
 };
@@ -104,11 +104,24 @@ pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
         && admitted(state, &approval.session).await == Ok(true)
 }
 
-enum Progress {
-    Next,
-    Done,
-    Pending,
-    Capacity,
+/// A failed or interrupted turn occupies a position in Trail, but only
+/// completed turns can reach the helper.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Completed,
+    Local(&'static str),
+}
+
+pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
+    if meta.get("segments").is_some() {
+        return None;
+    }
+    match (meta["action"].as_str()?, meta["status"].as_str()?) {
+        ("ready", "Completed") => Some(Outcome::Completed),
+        ("terminal", "Interrupted") => Some(Outcome::Local(INTERRUPTED_TURN)),
+        ("terminal", "Failed") => Some(Outcome::Local(FAILED_TURN)),
+        _ => None,
+    }
 }
 
 // Read only metadata until both the *first* and the selected turn prove
@@ -150,17 +163,15 @@ async fn advance(state: &DaemonState, db: &VaporStore, w: &Work) -> Option<Progr
     let mut selected = None;
     for r in rows.first().filter(|_| n != 0).into_iter().chain([row]) {
         let meta =
-            metadata(json!({"session_id":sid,"exchange_id":r.exchange_id,"metadata_only":true}))
+            metadata(json!({"session_id":sid,"exchange_id":r.exchange_id,"metadata_only":true,"terminal_status":true}))
                 .await?;
         if meta["action"] == "suppress" {
             return Some(Progress::Done);
         }
-        if meta["action"] != "ready"
-            || meta["session_id"] != sid
+        outcome(&meta)?;
+        if meta["session_id"] != sid
             || meta["exchange_id"] != r.exchange_id
             || meta["turn"] != r.turn
-            || meta["status"] != "Completed"
-            || meta.get("segments").is_some()
         {
             return None;
         }
@@ -173,8 +184,9 @@ async fn advance(state: &DaemonState, db: &VaporStore, w: &Work) -> Option<Progr
         }
         selected = Some(meta);
     }
+    let selected = selected?;
     let grant = digest::request(
-        &json!({"session_id":sid,"exchange_id":row.exchange_id,"source_revision":selected?["source_revision"],
+        &json!({"session_id":sid,"exchange_id":row.exchange_id,"source_revision":selected["source_revision"],
         "context":"session_chapter_summaries","retain":"local_summaries","vendors":["claude"],"max_microfuel":w.policy.per_turn_microfuel}),
     )?;
     let approval = Approval {
@@ -182,9 +194,9 @@ async fn advance(state: &DaemonState, db: &VaporStore, w: &Work) -> Option<Progr
         binding,
         session: sid,
     };
-    match crate::mission_shadow::generate(state, db, approval, grant).await {
+    match crate::mission_shadow::generate(state, db, approval, grant, selected).await {
         Ok(()) if n + 1 < rows.len() => Some(Progress::Next),
-        Ok(()) => Some(Progress::Pending),
+        Ok(()) => Some(Progress::CaughtUp),
         Err("budget" | "capacity") => Some(Progress::Capacity),
         Err("source" | "predecessor") => None,
         Err(_) => Some(Progress::Done),
@@ -204,14 +216,8 @@ pub(crate) async fn worker(state: DaemonState) {
                 .await
                 .unwrap_or(Progress::Pending);
             let now = DaemonState::now_secs();
-            let retry = match progress {
-                Progress::Next => Some(now),
-                Progress::Capacity => Some(now + 60),
-                Progress::Pending if work.attempts < 5 => Some(now + (2 << work.attempts)),
-                _ => None,
-            };
             let store = db.clone();
-            let _ = crate::blocking::run(move || store.finish_summary(&work, retry)).await;
+            let _ = crate::blocking::run(move || store.finish_summary(&work, progress, now)).await;
             continue;
         }
         tokio::select! {
@@ -219,4 +225,25 @@ pub(crate) async fn worker(state: DaemonState) {
             _=tokio::time::sleep(Duration::from_secs(2))=>{}
         }
     }
+}
+
+#[test]
+fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
+    let mut row = json!({"action":"terminal", "status":"Interrupted"});
+    assert!(matches!(outcome(&row), Some(Outcome::Local(s)) if s.contains("interrupted")));
+    row["status"] = json!("Failed");
+    assert!(matches!(outcome(&row), Some(Outcome::Local(s)) if s.contains("failed")));
+    row["status"] = json!("Completed");
+    assert_eq!(outcome(&row), None);
+    row["action"] = json!("ready");
+    assert_eq!(outcome(&row), Some(Outcome::Completed));
+    row["segments"] = json!([]);
+    assert_eq!(outcome(&row), None);
+    for state in ["Failed", "Interrupted", "Working", "Unknown"] {
+        assert_eq!(outcome(&json!({"action":"ready","status":state})), None);
+    }
+    assert_eq!(
+        outcome(&json!({"action":"suppress","status":"Failed"})),
+        None
+    );
 }

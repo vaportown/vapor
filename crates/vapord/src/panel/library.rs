@@ -65,7 +65,7 @@ enum Op {
     RemoveNote(Locate),
     Links(Find),
     Article(Locate),
-    Save(Link),
+    Save(Link, bool),
     Edit(Update),
     Keep(Change),
     Forget(Change),
@@ -78,7 +78,7 @@ impl Op {
             Self::Note(v) | Self::RemoveNote(v) | Self::Article(v) => &v.subject,
             Self::SaveNote(v) => &v.subject,
             Self::Links(v) => &v.subject,
-            Self::Save(v) => &v.subject,
+            Self::Save(v, _) => &v.subject,
             Self::Edit(v) => &v.subject,
             Self::Keep(v) | Self::Forget(v) => &v.subject,
             Self::Policy(_) => return None,
@@ -92,7 +92,10 @@ impl Op {
         Ok(match path {
             "/v1/links/list" | "/v1/links/search" => Self::Links(decode(body)?),
             "/v1/links/read" => Self::Article(decode(body)?),
-            "/v1/links/save" => Self::Save(decode(body)?),
+            "/v1/links/save" => {
+                let extract = body.get("summary").is_none();
+                Self::Save(decode(body)?, extract)
+            }
             "/v1/links/edit" => Self::Edit(decode(body)?),
             _ if !person => return Err(StatusCode::FORBIDDEN),
             "/v1/links/choices" => Self::Choices(decode(body)?),
@@ -164,7 +167,13 @@ impl Op {
             Self::RemoveNote(q) => json!({"removed":db.forget_meeting(&q.subject,&q.id)?}),
             Self::Links(q) => json!({"hits":db.reading_list(&scope,&q.filter)?, "mode":"lexical"}),
             Self::Article(q) => json!(db.reading_read(&scope, &q.id)?.ok_or("missing")?),
-            Self::Save(q) => json!(db.reading_save(&scope, &q.item, session, now)?),
+            Self::Save(mut q, extract) => {
+                if extract {
+                    q.item.summary =
+                        vapor_library::extract::summary(&q.item.title, &q.item.markdown);
+                }
+                json!(db.reading_save(&scope, &q.item, session, now)?)
+            }
             Self::Edit(q) => {
                 json!(db.reading_edit(&scope, &q.id, q.revision, &q.edit, session, now)?)
             }
@@ -198,9 +207,14 @@ pub(super) async fn handle(
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     let request: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let document_limit = if path == "/v1/notes/save" {
+        vapor_proto::panel::NOTE_SAVE_BYTES
+    } else {
+        2 * 1024 * 1024
+    };
     if (path.ends_with("/save") || path.ends_with("/edit"))
         && state
-            .checked_document_data(request.clone())
+            .checked_document_data(request.clone(), document_limit)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             != request

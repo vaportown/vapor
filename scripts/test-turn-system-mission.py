@@ -308,9 +308,9 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually)
     assert policy["enabled"] and policy["used_microfuel"] == 0
     assert policy["daily_microfuel"] == 4_000_000 and policy["per_turn_microfuel"] == 1_000_000
 
-    def bind(wrapper, conversation):
+    def bind(wrapper, conversation, provider="claude"):
         task = api("POST", "/v1/sessions/adopt", {"pid":0, "host_id":host, "session_id":wrapper,
-            "account_id":"claude:fixture", "provider":"claude", "native_session_id":conversation, "cwd":str(home)})
+            "account_id":provider+":fixture", "provider":provider, "native_session_id":conversation, "cwd":str(home)})
         if wrapper == "automatic":
             verify_panel(api, host, "session", task["id"])
             import runpy
@@ -397,6 +397,51 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually)
     reset = api("POST", path, settings | {"daily_fuel":2})
     assert reset["used_microfuel"] == 2_700_000
     api("POST", path, {"action":"off"})
+    # An interrupted native turn occupies a real position. Only the following
+    # completed turn reaches the synthetic helper and consumes its allowance.
+    policy = api("POST", path, settings | {"source":"all","daily_fuel":6})
+    start = policy["since"] + 1
+    time.sleep(max(0, start - time.time() + 0.05))
+    conversation = native[:-2] + "55"
+    copy = home / ".codex" / "sessions" / ("rollout-" + conversation + ".jsonl")
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.fromtimestamp(start, timezone.utc).isoformat()
+    codex_events = [
+        ("session_meta", {"id":conversation}),
+        ("turn_context", {"turn_id":"interrupted"}),
+        ("event_msg", {"type":"user_message","message":"Private aborted prompt."}),
+        ("event_msg", {"type":"turn_aborted","last_agent_message":"Private partial reply."}),
+        ("turn_context", {"turn_id":"resumed"}),
+        ("event_msg", {"type":"user_message","message":"Review the sample."}),
+        ("event_msg", {"type":"task_complete","last_agent_message":"Reviewed the second sample."}),
+    ]
+    copy.write_text("".join(json.dumps({"timestamp":stamp, "type":kind, "payload":payload})+"\n"
+                            for kind, payload in codex_events))
+    trail(["sync","--codex",copy])
+
+    # Simulate a short Mission pass. The wrapper reports idle before its
+    # single native receipt arrives. No extra activity event follows.
+    wrapper = "mission-" + "5"*32
+    resumed = bind(wrapper, None, "codex")
+    report(wrapper, "after-stop")
+    assert api("GET", resumed)["state"] == "unavailable"
+    receipt = home / ".local/state/vapor/mission-runs" / wrapper
+    receipt.mkdir(mode=0o700, parents=True)
+    (receipt / "segment-1").write_text("1")
+    (receipt / "source-1").write_text(json.dumps({"harness":"codex", "id":conversation, "path":str(copy)}))
+    def resumed_turn():
+        value = api("GET", resumed)
+        return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
+    eventually(resumed_turn, "An interruption stranded the next completed turn", 45)
+    view = api("GET", resumed + "&expand=1")
+    rows = view["chapters"][0]["turns"]
+    assert view["source"] == "supplied_digests" and "Private" not in json.dumps(view), view
+    assert [t["turn"] for t in rows] == [1, 2] and rows[0]["summary"] == "Summary unavailable. Turn interrupted.", rows
+    assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2", "1", "2"]
+    assert api("GET", path)["used_microfuel"] == 3_150_000
+    (receipt / "ambiguous").touch()
+    assert api("GET", resumed)["state"] == "unavailable"
+    api("POST", path, {"action":"off"})
     brief = {"title":"Panel", "instructions":"Test dashboard", "project":"sample", "cwd":str(home / "src" / "sample"),
              "work_class":"taste", "daily_microfuel":0, "estimate_microfuel":1_000_000,
              "capacity_microfuel":2_000_000, "wake":{"kind":"manual"}}
@@ -404,7 +449,7 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually)
         "expected_revision":0, "action":{"kind":"create", "brief":brief}})
     verify_panel(api, host, "mission", "panel")
     print("Verified opt-in with the default kernel, pre-consent exclusion, automatic chapter updates, "
-          "duplicate delivery, revocation and settlement of in-flight usage.")
+          "duplicate delivery, interruption recovery, revocation and settlement of in-flight usage.")
 
 # spec[verify field.agent.tabs+2]
 def verify_panel(api, host, kind, identifier):
