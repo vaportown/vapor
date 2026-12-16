@@ -4,12 +4,33 @@
 use crate::autopilot::Status;
 use std::collections::VecDeque;
 use vapor_proto::SessionActivity;
-use vapor_vt::StatusReport;
+use vapor_vt::{ProgramStatus, StatusReport};
+
+/// Whether `report` is Claude Code's top-level untyped `blocked` notice for an open modal
+/// dialog (`state=blocked`, `app=claude-code`, no `id`, no `kind`, no `title`, and message
+/// `"dialog open"`).
+pub(super) fn is_modal_dialog_report(report: &StatusReport) -> bool {
+    report.state == ProgramStatus::Blocked
+        && report.app == "claude-code"
+        && report.id.is_none()
+        && report.kind.is_none()
+        && report.title.is_none()
+        && report
+            .message
+            .as_deref()
+            .is_some_and(|msg| msg.trim().eq_ignore_ascii_case("dialog open"))
+}
+
+struct ReportedRecord {
+    id: Option<String>,
+    status: Status,
+    modal_dialog: bool,
+}
 
 /// OSC 7501 records belong to this PTY. Keep them in update order for bounded eviction.
 #[derive(Default)]
 pub(super) struct ReportedStatuses {
-    records: VecDeque<(Option<String>, Status)>,
+    records: VecDeque<ReportedRecord>,
 }
 
 impl ReportedStatuses {
@@ -17,18 +38,25 @@ impl ReportedStatuses {
 
     pub(super) fn update(&mut self, report: StatusReport) {
         let status = Status::from_report(&report);
-        if let Some(index) = self.records.iter().position(|(id, _)| *id == report.id) {
+        let modal_dialog = is_modal_dialog_report(&report);
+        if let Some(index) = self.records.iter().position(|r| r.id == report.id) {
             self.records.remove(index);
         } else if self.records.len() == Self::MAX_RECORDS {
             self.records.pop_front();
         }
-        self.records.push_back((report.id, status));
+        self.records.push_back(ReportedRecord {
+            id: report.id,
+            status,
+            modal_dialog,
+        });
     }
 
     pub(super) fn clear(&mut self, id: Option<&str>) {
         if let Some(parent) = id {
-            self.records.retain(|(id, _)| {
-                !id.as_deref()
+            self.records.retain(|record| {
+                !record
+                    .id
+                    .as_deref()
                     .and_then(|id| id.strip_prefix(parent))
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             });
@@ -40,7 +68,16 @@ impl ReportedStatuses {
     pub(super) fn shell_prompt(&mut self) {
         // Native done, error and idle records all have idle supervision and survive a prompt.
         self.records
-            .retain(|(_, status)| status.activity == SessionActivity::Idle);
+            .retain(|record| record.status.activity == SessionActivity::Idle);
+    }
+
+    /// Whether every active status record is consistent with Claude Code's visible modal
+    /// limit dialog: either idle or the generic `"dialog open"` report, with no active
+    /// working record or permission/auth/question block.
+    pub(super) fn allows_limit_dialog(&self) -> bool {
+        self.records
+            .iter()
+            .all(|record| record.status.activity == SessionActivity::Idle || record.modal_dialog)
     }
 
     // spec[impl notification.needs-you.detected]
@@ -49,22 +86,22 @@ impl ReportedStatuses {
         // a stable ID order so an identical replay cannot move attention between questions.
         self.records
             .iter()
-            .min_by_key(|(id, status)| {
-                let priority = match status.activity {
+            .min_by_key(|record| {
+                let priority = match record.status.activity {
                     SessionActivity::NeedsYou => 0,
                     SessionActivity::Working => 1,
                     SessionActivity::Idle => 2,
                 };
-                (priority, id.as_deref())
+                (priority, record.id.as_deref())
             })
-            .map_or_else(Status::idle, |(_, status)| status.clone())
+            .map_or_else(Status::idle, |record| record.status.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_vt::ProgramStatus;
+    use vapor_vt::BlockedKind;
 
     #[test]
     fn replay_keeps_the_same_question_visible_until_its_owner_clears_it() {
@@ -108,7 +145,7 @@ mod tests {
         let retained: Vec<_> = pane
             .records
             .iter()
-            .filter_map(|(id, _)| id.as_deref())
+            .filter_map(|record| record.id.as_deref())
             .collect();
         assert_eq!(retained, ["idle", "done", "error"]);
         pane.clear(None);
@@ -129,9 +166,75 @@ mod tests {
         pane.update(waiting);
         pane.update(StatusReport::from_vapor(ProgramStatus::Idle, ""));
         assert_eq!(pane.records.len(), ReportedStatuses::MAX_RECORDS);
-        assert_eq!(pane.records[0].0.as_deref(), Some("1"));
+        assert_eq!(pane.records[0].id.as_deref(), Some("1"));
         assert_eq!(pane.current().activity, SessionActivity::NeedsYou);
         pane.clear(Some("ask"));
         assert_eq!(pane.current().activity, SessionActivity::Working);
+    }
+
+    #[test]
+    fn allows_limit_dialog_only_without_working_or_specific_blocks() {
+        let mut pane = ReportedStatuses::default();
+        assert!(pane.allows_limit_dialog());
+
+        let dialog = StatusReport {
+            state: ProgramStatus::Blocked,
+            app: "claude-code".into(),
+            kind: None,
+            id: None,
+            progress: None,
+            title: None,
+            message: Some("dialog open".into()),
+        };
+        pane.update(dialog.clone());
+        assert!(pane.allows_limit_dialog());
+
+        // A concurrent background-work record blocks rotation even when `current()` prefers
+        // the `NeedsYou` dialog record.
+        let mut bg = StatusReport::from_vapor(ProgramStatus::Working, "");
+        bg.id = Some("bg".into());
+        pane.update(bg);
+        assert_eq!(pane.current().activity, SessionActivity::NeedsYou);
+        assert!(!pane.allows_limit_dialog());
+        pane.clear(Some("bg"));
+        assert!(pane.allows_limit_dialog());
+
+        // Any typed blocked kind, scoped id, foreign/empty app, title, or unrelated blocked
+        // message is rejected.
+        for kind in [
+            Some(BlockedKind::Permission),
+            Some(BlockedKind::Question),
+            Some(BlockedKind::Auth),
+        ] {
+            let mut typed = dialog.clone();
+            typed.kind = kind;
+            pane.update(typed);
+            assert!(!pane.allows_limit_dialog());
+        }
+        let mut scoped = dialog.clone();
+        scoped.id = Some("worker/1".into());
+        pane.update(dialog.clone());
+        pane.update(scoped);
+        assert!(!pane.allows_limit_dialog());
+        pane.clear(Some("worker/1"));
+        assert!(pane.allows_limit_dialog());
+
+        for app in ["", "codex", "other-tool"] {
+            let mut foreign = dialog.clone();
+            foreign.app = app.into();
+            pane.update(foreign);
+            assert!(!pane.allows_limit_dialog(), "app={app:?}");
+        }
+
+        let mut titled = dialog.clone();
+        titled.title = Some("Confirm delete".into());
+        pane.update(titled);
+        assert!(!pane.allows_limit_dialog());
+
+        pane.update(StatusReport::from_vapor(
+            ProgramStatus::Blocked,
+            "sandbox request",
+        ));
+        assert!(!pane.allows_limit_dialog());
     }
 }

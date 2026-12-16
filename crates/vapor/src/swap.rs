@@ -975,6 +975,16 @@ struct ApprovalProgress {
     digest: u64,
 }
 
+/// Snapshot of a native `OSC 7501` progress event: screen epoch, monotonic sequence number,
+/// and wall-clock time. Including `seq` ensures change detection across `CheckOriginalBeforeStop`
+/// cannot collide within a single wall-clock tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeProgress {
+    screen_epoch: u64,
+    seq: u64,
+    at: SystemTime,
+}
+
 struct LivePty {
     session_access: Option<crate::client::session_access::Active>,
     trail_source: Option<crate::trail::NativeSource>,
@@ -1016,9 +1026,15 @@ struct LivePty {
     native_status: bool,
     /// Status frames can arrive without changing a terminal cell.
     report_epoch: u64,
-    /// Screen epoch and time of the last native turn or question. A redraw
-    /// can renew screen evidence, and a later failure can renew a transcript.
-    native_progress: Option<(u64, SystemTime)>,
+    /// Monotonic counter for individual native status reports.
+    progress_seq: u64,
+    /// Screen epoch, sequence, and time of the last native turn or non-modal-dialog block.
+    /// A redraw can renew screen evidence, and a later failure can renew a transcript.
+    native_progress: Option<NativeProgress>,
+    /// Screen epoch, sequence, and time of Claude Code's top-level untyped modal-dialog
+    /// `blocked` (`dialog open`) report, which accompanies Claude's own limit menu without
+    /// invalidating `LimitDialog`.
+    native_dialog_progress: Option<NativeProgress>,
     reported: Option<ReportedStatuses>,
     /// A full reset withdrew screen-based questions since the last supervision pass.
     screen_reset: bool,
@@ -1316,7 +1332,9 @@ impl LivePty {
             digest_epoch: 0,
             native_status: false,
             report_epoch: 0,
+            progress_seq: 0,
             native_progress: None,
+            native_dialog_progress: None,
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
@@ -1581,12 +1599,25 @@ impl LivePty {
                 TerminalStatusEvent::Frame(StatusFrame::Report(report)) => {
                     reported = true;
                     self.native_status = true;
-                    if matches!(
+                    if self.provider == ProviderKind::Claude
+                        && program_status::is_modal_dialog_report(&report)
+                    {
+                        self.progress_seq = self.progress_seq.wrapping_add(1);
+                        self.native_dialog_progress = Some(NativeProgress {
+                            screen_epoch: self.screen.screen_epoch(),
+                            seq: self.progress_seq,
+                            at: SystemTime::now(),
+                        });
+                    } else if matches!(
                         report.state,
                         ProgramStatus::Working | ProgramStatus::Blocked
                     ) {
-                        self.native_progress =
-                            Some((self.screen.screen_epoch(), SystemTime::now()));
+                        self.progress_seq = self.progress_seq.wrapping_add(1);
+                        self.native_progress = Some(NativeProgress {
+                            screen_epoch: self.screen.screen_epoch(),
+                            seq: self.progress_seq,
+                            at: SystemTime::now(),
+                        });
                     }
                     self.reported.get_or_insert_default().update(report);
                 }
@@ -1834,7 +1865,11 @@ impl LivePty {
         router: &InputRouter,
         input_generation: u64,
     ) -> io::Result<Option<vapor_vt::FolderStep>> {
-        if !self.limit_frame_current() {
+        if self.provider != ProviderKind::Claude
+            || !self.limit_frame_current(ScreenClassification::ClaudeCode(
+                ClaudeCodeState::LimitDialog,
+            ))
+        {
             return Ok(None);
         }
         let Some(menu) = vapor_vt::read_claude_limit_menu(&self.screen) else {
@@ -1882,17 +1917,45 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
-    fn limit_frame_current(&self) -> bool {
-        self.native_progress
-            .is_none_or(|(epoch, _)| epoch != self.screen.screen_epoch())
-            && self.native_activity() == SessionActivity::Idle
+    // spec[impl session.rotation.at-limit]
+    fn limit_activity_allows(&self, cls: ScreenClassification) -> bool {
+        if self.provider == ProviderKind::Claude
+            && matches!(
+                cls,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+            )
+        {
+            self.reported
+                .as_ref()
+                .is_none_or(ReportedStatuses::allows_limit_dialog)
+        } else {
+            self.native_activity() == SessionActivity::Idle
+        }
+    }
+
+    fn limit_frame_current(&self, cls: ScreenClassification) -> bool {
+        let epoch = self.screen.screen_epoch();
+        let work_stale = self
+            .native_progress
+            .is_some_and(|p| p.screen_epoch == epoch);
+        let is_claude_limit_dialog = self.provider == ProviderKind::Claude
+            && matches!(
+                cls,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+            );
+        let dialog_stale = !is_claude_limit_dialog
+            && self
+                .native_dialog_progress
+                .is_some_and(|p| p.screen_epoch == epoch);
+        !work_stale && !dialog_stale && self.limit_activity_allows(cls)
     }
 
     fn transcript_limit_current(&self, at_ms: u64) -> bool {
         self.native_activity() == SessionActivity::Idle
+            && self.native_progress.is_none_or(|p| at_ms > unix_ms(p.at))
             && self
-                .native_progress
-                .is_none_or(|(_, at)| at_ms > unix_ms(at))
+                .native_dialog_progress
+                .is_none_or(|p| at_ms > unix_ms(p.at))
     }
 
     fn delivery_refusal(&self, typed: bool, entered: bool) -> Option<PromptDelivery> {
@@ -5120,6 +5183,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut retargeted_at = None;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         let progress = active.native_progress;
+        let dialog_progress = active.native_dialog_progress;
 
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -5362,11 +5426,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let still_limited = caught_up
                         && active.screen.frame_complete()
                         && active.native_progress == progress
-                        && active.native_activity() == SessionActivity::Idle
                         && match evidence.failure_id {
-                            None => is_limit_state(check_view.classification).is_some(),
+                            None => {
+                                let is_dialog = matches!(
+                                    check_view.classification,
+                                    ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+                                );
+                                is_limit_state(check_view.classification).is_some()
+                                    && active.limit_activity_allows(check_view.classification)
+                                    && (is_dialog
+                                        || active.native_dialog_progress == dialog_progress)
+                            }
                             Some(_) => {
-                                transcript_confirmed
+                                active.native_dialog_progress == dialog_progress
+                                    && active.native_activity() == SessionActivity::Idle
+                                    && transcript_confirmed
                                     && !active.codex_dialog()
                                     && active.screen.drawn_since_resize()
                                     && !at_work(check_view.classification)
@@ -6721,7 +6795,7 @@ impl ScreenView {
         let cols = pty.screen.cols();
         let cursor = Some(pty.screen.cursor());
         let classification = classify_lines(provider, &lines, Some(cols), cursor);
-        if is_limit_state(classification).is_some() && !pty.limit_frame_current() {
+        if is_limit_state(classification).is_some() && !pty.limit_frame_current(classification) {
             return unknown();
         }
         Self {
@@ -9595,44 +9669,99 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct FakeChild;
+
+    impl portable_pty::ChildKiller for FakeChild {
+        fn kill(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(FakeChild)
+        }
+    }
+
+    impl Child for FakeChild {
+        fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+        }
+
+        fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
+            Ok(portable_pty::ExitStatus::with_exit_code(0))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
     fn idle_handoff_client() -> (LivePty, ScriptedReader, BufWriter, Pace) {
-        let dir = tempfile::tempdir().unwrap();
-        let account = claude_account("claude:fixture", dir.path(), AccountReadiness::Ready);
-        let spec = SpawnSpec {
-            program: "/usr/bin/true".into(),
-            argv: Vec::new(),
-            env: Vec::new(),
-            cwd: dir.path().to_string_lossy().into_owned(),
-            initial_prompt_via_queue: false,
-        };
-        let mut pty = LivePty::spawn(
-            &spec,
-            account,
-            ProviderKind::Claude,
-            TermSize {
+        let account = claude_account(
+            "claude:fixture",
+            Path::new("/nonexistent/vapor-idle-handoff-fixture"),
+            AccountReadiness::Ready,
+        );
+        let pair = native_pty_system()
+            .openpty(PtySize {
                 rows: 24,
                 cols: 100,
-            },
-            ClientIdentity {
-                session: "pending-menu",
-                ..Default::default()
-            },
-            None,
-            false,
-        )
-        .unwrap();
-        let _ = pty.child.wait().unwrap();
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        drop(pair.slave);
         let (tx, rx) = mpsc::channel();
-        pty.rx = rx;
-        // The script replaces the OS reader. Count each completed read,
-        // including a read whose output has not reached the channel yet.
-        pty.reads = Arc::new(AtomicU64::new(0));
-        let tx = ScriptedReader {
-            reads: Arc::clone(&pty.reads),
-            tx,
-        };
+        let wake_tx = tx.clone();
+        let reads = Arc::new(AtomicU64::new(0));
         let written = BufWriter::default();
-        pty.writer = Arc::new(Mutex::new(Box::new(written.clone())));
+        let now = Instant::now();
+        let mut pty = LivePty {
+            session_access: None,
+            native_id: vapor_providers::trail::new_claude_id(&[]),
+            trail_source: None,
+            conversation_source: None,
+            master: pair.master,
+            writer: Arc::new(Mutex::new(Box::new(written.clone()))),
+            child: Box::new(FakeChild),
+            rx,
+            wake_tx,
+            reads: Arc::clone(&reads),
+            absorbed_reads: 0,
+            eof_seen: false,
+            screen: VtScreen::new(24, 100, SCREEN_SCROLLBACK),
+            account,
+            provider: ProviderKind::Claude,
+            modes: TermModes::default(),
+            started: now,
+            started_at: SystemTime::now(),
+            last_output: now,
+            last_change: now,
+            approval_progress: None,
+            screen_digest: 0,
+            digest_epoch: 0,
+            native_status: false,
+            report_epoch: 0,
+            progress_seq: 0,
+            native_progress: None,
+            native_dialog_progress: None,
+            reported: None,
+            screen_reset: false,
+            blocked_handoff: None,
+            enters_written: Cell::new(0),
+            copier: AccountCopier::new(false, None, now, Pace::default()),
+            copy_watch: None,
+            known_conversations: None,
+            login_lookup: None,
+            placement: None,
+            redraw_restore: None,
+            resumed: None,
+            forks: false,
+            copy_asked_at: None,
+            choice_audit: Default::default(),
+            review_route: ReviewRoute::Terminal,
+        };
+        let tx = ScriptedReader { reads, tx };
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
         let pace = Pace {
             enter_delay: Duration::from_millis(1),
@@ -12143,6 +12272,370 @@ mod tests {
             assert_eq!(rotation.swap_epoch(), SwapEpoch(0));
             assert!(Arc::ptr_eq(&router.target.lock().unwrap(), &active.writer));
         }
+    }
+
+    #[test]
+    fn claude_limit_dialog_with_native_dialog_open_rotates_and_steps_to_wait() {
+        // spec[verify session.rotation.at-limit]
+        // Claude Code emits `OSC 7501 state=blocked:app=claude-code:msg=dialog open`
+        // (base64 `ZGlhbG9nIG9wZW4=`) when its modal limit dialog is visible.
+        const DIALOG_OPEN: &[u8] =
+            b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
+        const WORKING: &[u8] = b"\x1b]7501;state=working:app=claude-code\x07";
+
+        for order in ["after_in_same_chunk", "after_in_next_chunk", "before_menu"] {
+            let (mut pty, _tx, written, _pace) = idle_handoff_client();
+            let router = InputRouter::new(Arc::clone(&pty.writer));
+            pty.draw(vapor_vt::samples::CLAUDE_WORKING.as_bytes());
+            pty.draw(WORKING);
+            match order {
+                "after_in_same_chunk" => {
+                    let mut chunk = vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes().to_vec();
+                    chunk.extend_from_slice(DIALOG_OPEN);
+                    pty.draw(&chunk);
+                }
+                "after_in_next_chunk" => {
+                    pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+                    pty.draw(DIALOG_OPEN);
+                }
+                "before_menu" => {
+                    pty.draw(DIALOG_OPEN);
+                    pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                ScreenView::read(&pty).classification,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
+                "order={order}"
+            );
+            assert_eq!(
+                pty.step_to_limit_wait(&router, router.input_generation())
+                    .unwrap(),
+                Some(vapor_vt::FolderStep::MoveDown),
+                "order={order}"
+            );
+            assert!(!written.text().is_empty(), "order={order}");
+        }
+
+        // Rotation commits through `CheckOriginalBeforeStop` when `dialog open` was
+        // reported before detection, arrives after detection during admission, or repeats
+        // during admission.
+        for mode in [
+            "before",
+            "late_during_admission",
+            "repeated_during_admission",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("original");
+            fs::write(&path, "limit").unwrap();
+            let mark = stage::capture_watermark(&path).unwrap();
+            let (mut active, original, _, pace) = idle_handoff_client();
+            active.draw(vapor_vt::samples::CLAUDE_WORKING.as_bytes());
+            active.draw(WORKING);
+            if mode == "late_during_admission" {
+                active.draw(b"\x1b]7501;state=idle:app=claude-code\x07");
+            }
+            active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+            if mode != "late_during_admission" {
+                active.draw(DIALOG_OPEN);
+            }
+            assert_eq!(
+                ScreenView::read(&active).classification,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
+                "mode={mode}"
+            );
+            let (mut rep, next, _, _) = idle_handoff_client();
+            rep.account.id = AccountId("claude:next".into());
+            let router = InputRouter::new(Arc::clone(&active.writer));
+            if mode != "before" {
+                original
+                    .send(PtyEvent::Output(DIALOG_OPEN.to_vec()))
+                    .unwrap();
+            }
+            let _ = next;
+            let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_str().unwrap());
+            config.handoff_dir = dir.path().join("handoffs");
+            config.pace = pace;
+            let lease = |key, account_id| vapor_proto::Lease {
+                token: LeaseToken(key),
+                session_id: config.session_id.clone(),
+                host_id: vapor_proto::HostId("fixture".into()),
+                account_id,
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                acquired_at_secs: 1,
+                expires_at_secs: 300,
+            };
+            let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+            let _ = rotation.step(RotationInput::LimitDetected {
+                now_secs: 2,
+                watermark: Some(mark.clone()),
+                reason: "limit".into(),
+            });
+            let _ = rotation.step(RotationInput::ReplacementLeased {
+                now_secs: 3,
+                lease: lease(2, rep.account.id.clone()),
+                handoff: vapor_proto::HandoffBundle {
+                    handoff_id: "fixture".into(),
+                    session_id: config.session_id.clone(),
+                    cwd: config.cwd.clone(),
+                    source_provider: active.provider,
+                    target_provider: rep.provider,
+                    source_account: active.account.id.clone(),
+                    target_account: rep.account.id.clone(),
+                    active_prompt: None,
+                    recent_turns: vec![],
+                    redacted_screen_tail: String::new(),
+                    staged_transcript_path: None,
+                    watermark: Some(mark),
+                    continuation_prompt: String::new(),
+                },
+            });
+            let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+            let failures = FailureReader::new(&active, &config.cwd);
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let mut receipts = Vec::new();
+            let mut host = Vec::new();
+            let mut last_status = None;
+            let outcome = runner
+                .drive_rotation_effects(
+                    effects,
+                    &mut rotation,
+                    &mut active,
+                    &mut Some(rep),
+                    &mut host,
+                    &mut last_status,
+                    &mut receipts,
+                    &router,
+                    WalkEvidence {
+                        failure_id: None,
+                        path: None,
+                        reader: &failures,
+                        input_at_detection: router.input_generation(),
+                    },
+                )
+                .unwrap();
+            assert!(outcome == WalkOutcome::Committed, "mode={mode}");
+            assert_eq!(rotation.swap_epoch(), SwapEpoch(1));
+        }
+    }
+
+    #[test]
+    fn claude_dialog_open_still_blocks_idle_composer_limits_and_non_dialog_blocks() {
+        // spec[verify session.rotation.at-limit]
+        const DIALOG_OPEN: &[u8] =
+            b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
+        const WORKING_BG: &[u8] = b"\x1b]7501;state=working:id=bg\x07";
+        const CLEAR_BG: &[u8] = b"\x1b]7501;state=clear:id=bg\x07";
+
+        // On an idle composer limit notice (`ClientResetWait`), `dialog open` means a new
+        // modal dialog opened without redrawing yet, so the limit notice must not fire.
+        let (mut wait_pty, _tx, _, _) = idle_handoff_client();
+        wait_pty.draw(vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes());
+        assert_eq!(
+            ScreenView::read(&wait_pty).classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+        );
+        wait_pty.draw(DIALOG_OPEN);
+        assert!(is_limit_state(ScreenView::read(&wait_pty).classification).is_none());
+
+        // A concurrent working record (such as a running background workflow) still blocks
+        // `LimitDialog` rotation until it clears and the limit menu redraws.
+        let (mut bg_pty, _tx, _, _) = idle_handoff_client();
+        bg_pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        bg_pty.draw(WORKING_BG);
+        bg_pty.draw(DIALOG_OPEN);
+        assert!(is_limit_state(ScreenView::read(&bg_pty).classification).is_none());
+        bg_pty.draw(CLEAR_BG);
+        // Without a redraw after `state=working`, the frame stays stale.
+        assert!(is_limit_state(ScreenView::read(&bg_pty).classification).is_none());
+        bg_pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        assert_eq!(
+            ScreenView::read(&bg_pty).classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+        );
+
+        // Explicit permission, auth, question, scoped, foreign-app, titled, or other
+        // blocked reports still block `LimitDialog`.
+        for blocked in [
+            b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:kind=auth\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:kind=question\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:id=worker/1:msg=ZGlhbG9nIG9wZW4=\x07"
+                .as_slice(),
+            b"\x1b]7501;state=blocked:app=other-tool:msg=ZGlhbG9nIG9wZW4=\x07".as_slice(),
+            b"\x1b]7501;state=blocked:msg=ZGlhbG9nIG9wZW4=\x07".as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:title=Q29uZmlybQ==:msg=ZGlhbG9nIG9wZW4=\x07"
+                .as_slice(),
+            b"\x1b]7501;state=blocked:app=claude-code:msg=c2FuZGJveCByZXF1ZXN0\x07".as_slice(),
+        ] {
+            let (mut pty, _tx, _, _) = idle_handoff_client();
+            pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+            pty.draw(blocked);
+            assert!(
+                is_limit_state(ScreenView::read(&pty).classification).is_none(),
+                "{blocked:?}"
+            );
+        }
+
+        // Non-Claude providers record `dialog open` as ordinary `native_progress` and keep
+        // their limit states blocked.
+        for provider in [ProviderKind::Codex, ProviderKind::Antigravity] {
+            let (mut pty, _tx, _, _) = idle_handoff_client();
+            pty.provider = provider;
+            let before = pty.native_progress;
+            pty.draw(DIALOG_OPEN);
+            assert_ne!(pty.native_progress, before, "{provider:?}");
+            assert!(pty.native_dialog_progress.is_none(), "{provider:?}");
+        }
+
+        // Repainting a parked `LimitDialog` across split chunks with `dialog open` must not
+        // advance `native_progress` (which would wipe `LimitLatch` and `Park`).
+        let (mut parked, _tx, _, _) = idle_handoff_client();
+        parked.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        parked.draw(DIALOG_OPEN);
+        let progress_before = parked.native_progress;
+        parked.draw(b"\x1b[2J\x1b[H");
+        parked.draw(DIALOG_OPEN);
+        parked.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        assert_eq!(parked.native_progress, progress_before);
+        assert_eq!(
+            ScreenView::read(&parked).classification,
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+        );
+
+        // `CheckOriginalBeforeStop` withdraws when `ClientResetWait` receives `dialog open`
+        // (even followed immediately by `state=idle` without a redraw), or when `LimitDialog`
+        // receives a scoped/background/permission report during admission.
+        for (initial_frame, late_output) in [
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
+                DIALOG_OPEN,
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes(),
+                b"\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07\x1b]7501;state=idle:app=claude-code\x07"
+                    .as_slice(),
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+                WORKING_BG,
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+                b"\x1b]7501;state=blocked:app=claude-code:kind=permission\x07".as_slice(),
+            ),
+            (
+                vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+                b"\x1b]7501;state=blocked:app=claude-code:id=worker/1:msg=ZGlhbG9nIG9wZW4=\x07"
+                    .as_slice(),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("original");
+            fs::write(&path, "limit").unwrap();
+            let mark = stage::capture_watermark(&path).unwrap();
+            let (mut active, original, _, pace) = idle_handoff_client();
+            active.draw(initial_frame);
+            assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
+            let (mut rep, _next, _, _) = idle_handoff_client();
+            rep.account.id = AccountId("claude:next".into());
+            let router = InputRouter::new(Arc::clone(&active.writer));
+            original
+                .send(PtyEvent::Output(late_output.to_vec()))
+                .unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_str().unwrap());
+            config.handoff_dir = dir.path().join("handoffs");
+            config.pace = pace;
+            let lease = |key, account_id| vapor_proto::Lease {
+                token: LeaseToken(key),
+                session_id: config.session_id.clone(),
+                host_id: vapor_proto::HostId("fixture".into()),
+                account_id,
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                acquired_at_secs: 1,
+                expires_at_secs: 300,
+            };
+            let mut rotation = InPlaceRotation::new(Some(lease(1, active.account.id.clone())));
+            let _ = rotation.step(RotationInput::LimitDetected {
+                now_secs: 2,
+                watermark: Some(mark.clone()),
+                reason: "limit".into(),
+            });
+            let _ = rotation.step(RotationInput::ReplacementLeased {
+                now_secs: 3,
+                lease: lease(2, rep.account.id.clone()),
+                handoff: vapor_proto::HandoffBundle {
+                    handoff_id: "fixture".into(),
+                    session_id: config.session_id.clone(),
+                    cwd: config.cwd.clone(),
+                    source_provider: active.provider,
+                    target_provider: rep.provider,
+                    source_account: active.account.id.clone(),
+                    target_account: rep.account.id.clone(),
+                    active_prompt: None,
+                    recent_turns: vec![],
+                    redacted_screen_tail: String::new(),
+                    staged_transcript_path: None,
+                    watermark: Some(mark),
+                    continuation_prompt: String::new(),
+                },
+            });
+            let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+            let failures = FailureReader::new(&active, &config.cwd);
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            let mut receipts = Vec::new();
+            let mut host = Vec::new();
+            let mut last_status = None;
+            let outcome = runner
+                .drive_rotation_effects(
+                    effects,
+                    &mut rotation,
+                    &mut active,
+                    &mut Some(rep),
+                    &mut host,
+                    &mut last_status,
+                    &mut receipts,
+                    &router,
+                    WalkEvidence {
+                        failure_id: None,
+                        path: None,
+                        reader: &failures,
+                        input_at_detection: router.input_generation(),
+                    },
+                )
+                .unwrap();
+            assert!(outcome == WalkOutcome::Withdrawn, "{late_output:?}");
+            assert_eq!(rotation.swap_epoch(), SwapEpoch(0));
+        }
+
+        // During replacement admission, a replacement at `CLAUDE_LIMIT_MENU` + `dialog open`
+        // fails fast as `Limited`, while `CLAUDE_IDLE` + `dialog open` is not admitted.
+        let (mut limited_rep, tx, _, _) = idle_handoff_client();
+        let mut frame = vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes().to_vec();
+        frame.extend_from_slice(DIALOG_OPEN);
+        tx.send(PtyEvent::Output(frame)).unwrap();
+        tx.send(PtyEvent::Eof).unwrap();
+        let result = wait_for_replacement_admission(
+            &mut limited_rep,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(matches!(result, AdmissionResult::Limited(_)));
+
+        let (mut modal_idle_rep, tx, _, _) = idle_handoff_client();
+        tx.send(PtyEvent::Output(DIALOG_OPEN.to_vec())).unwrap();
+        tx.send(PtyEvent::Eof).unwrap();
+        let result = wait_for_replacement_admission(
+            &mut modal_idle_rep,
+            Duration::from_secs(1),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert!(matches!(result, AdmissionResult::TimedOut));
     }
 
     #[test]
