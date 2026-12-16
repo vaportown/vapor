@@ -3130,6 +3130,70 @@ fn legacy_recheck_after_local_collapse_honors_withdrawal_without_reopening_turns
     }
 }
 
+// spec[verify session.grid.activity] spec[verify ui.chip.project-label]
+#[test]
+fn session_activity_keeps_whole_labels_as_a_rex_pane_resizes() {
+    use vapor_proto::ProviderKind;
+    let mut row = task("a", "Build", "working");
+    row.project = "App".into();
+    row.headline = "Reading files".into();
+    let mut state = compact_sessions(vec![row.clone()]);
+    let activity = |state: &mut TuiState, width, label: &str| {
+        state.set_terminal_width(width);
+        let mut view = Terminal::new(TestBackend::new(width, 22)).unwrap();
+        view.draw(|f| ui::draw_frame(f, state)).unwrap();
+        view.backend()
+            .buffer()
+            .content()
+            .chunks_exact(usize::from(width))
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>())
+            .find(|line| line.contains(label))
+            .unwrap()
+    };
+    // At 100 columns the detail opens and the list shrinks to 38.
+    for (width, suffix) in [
+        (30, "Codex  app│"),
+        (52, "Reading files · Codex · app"),
+        (100, "Codex  app││"),
+        (132, "Reading files · Codex · app"),
+        (30, "Codex  app│"),
+    ] {
+        let line = activity(&mut state, width, "Reading files");
+        assert!(line.contains(suffix), "{width}: {line}");
+    }
+    let mut column = None;
+    for label in ["Reading files", "Searching", "Running commands", "Thinking"] {
+        row.headline = label.into();
+        state.update_tasks(vec![row.clone()]);
+        let line = activity(&mut state, 30, label);
+        let cells = unicode_width::UnicodeWidthStr::width(line.split_once("app").unwrap().0);
+        assert_eq!(*column.get_or_insert(cells), cells, "{line}");
+    }
+    for provider in [
+        ProviderKind::Codex,
+        ProviderKind::Claude,
+        ProviderKind::Antigravity,
+    ] {
+        row.provider = provider;
+        row.headline = "Running commands".into();
+        row.project = "世界".into();
+        state.update_tasks(vec![row.clone()]);
+        let line = activity(&mut state, 30, "Running commands");
+        // TestBackend leaves a blank continuation cell after each wide glyph.
+        assert!(line.contains("世 界 "), "{line}");
+        row.facets.insert(
+            "vapor.mission".into(),
+            serde_json::json!({"mission_id":"desk","run_id":"work"}),
+        );
+        state.update_tasks(vec![row.clone()]);
+        let line = activity(&mut state, 30, "Running commands");
+        assert!(line.contains("Mission"), "{line}");
+        let wide = activity(&mut state, 62, "Running commands");
+        assert!(wide.contains(" · Mission · 世 界 "), "{wide}");
+        row.facets.clear();
+    }
+}
+
 // spec[verify session.grid.activity] spec[verify ui.action.gesture]
 #[test]
 fn side_panel_shows_activity_and_projects_before_a_prompt() {
