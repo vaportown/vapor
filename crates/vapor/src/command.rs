@@ -5370,7 +5370,7 @@ mod tests {
             }
         }
 
-        // Bare interactive sessions and dispatched tasks preserve existing opt-out rules.
+        // Bare interactive sessions and dispatched tasks preserve prior opt-out rules.
         assert!(resolve_native_auto_review(
             LaunchAutoReviewScope::Interactive,
             false,
