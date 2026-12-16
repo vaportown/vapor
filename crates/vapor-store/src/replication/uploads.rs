@@ -66,8 +66,8 @@ fn mask(kinds: &[UploadKind]) -> Result<i64, String> {
 // legacy decision. A signed head must permit legacy writes before resuming.
 fn legacy(conn: &SqliteConn) -> Result<(bool, Option<String>), String> {
     // An open handle keeps reading a renamed or unlinked file on Unix. The
-    // person's choices and the signed cutover follow the file at this path.
-    if !conn.primary_file_current()? {
+    // person's choices and the signed cutover require both current files.
+    if !crate::session_views::checked_epoch(conn).unwrap_or(false) {
         return Err(MOVED.into());
     }
     // A value of any other storage class reads as absent. Count it as a
@@ -219,38 +219,118 @@ impl Permit {
     }
 }
 
+/// Preserve the exact parent in a preview or an approved batch while its
+/// posts are pending. A new title or status still replaces the queued row.
+pub(crate) fn keep_thread(conn: &SqliteConn, id: &str) -> Result<bool, String> {
+    Ok(!conn
+        .query_cached(
+            "SELECT 1 FROM _vapor_upload_grant g WHERE seen>0 AND (
+            EXISTS (SELECT 1 FROM _vapor_outbox WHERE namespace='plugin:forum'
+                    AND table_name='threads' AND pk=?1 AND local_seq<=g.seen)
+            OR EXISTS (SELECT 1 FROM plugin_forum__posts p
+                JOIN _vapor_outbox o ON o.namespace='plugin:forum'
+                    AND o.table_name='posts' AND o.pk=p.id
+                WHERE p.thread_id=?1 AND o.local_seq<=g.seen))",
+            &[id.into()],
+        )?
+        .is_empty())
+}
+
+/// A copied store can carry both SQLite files. A rollback can put the original
+/// file back in place after a pause. Require the file and the independent
+/// authority stamp to agree before keeping either approvals or preview IDs.
+pub(crate) fn reopen(conn: &SqliteConn, reset: bool) -> Result<(), String> {
+    // A backup from before the first review has no grant to revoke. Copy only
+    // irreversible restrictions in either direction, never an approval, head,
+    // or destination. An interrupted commit can only narrow access.
+    conn.exec_batch(
+        "INSERT OR IGNORE INTO view_witness.sync_denials_v1(key)
+             SELECT key FROM main._vapor_meta WHERE key IN ('sync_review_required','sync_legacy_off');
+         INSERT OR IGNORE INTO main._vapor_meta(key,value)
+             SELECT key,'1' FROM view_witness.sync_denials_v1
+             WHERE key IN ('sync_review_required','sync_legacy_off');",
+    )?;
+    if !conn
+        .query(
+            "SELECT 1 FROM _vapor_meta WHERE key='sync_review_required'
+         AND NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)",
+            &[],
+        )?
+        .is_empty()
+    {
+        initialize(conn)?;
+    }
+    let state = conn.query(
+        "SELECT (SELECT value FROM _vapor_meta WHERE key='sync_upload_file')
+         FROM _vapor_upload_grant WHERE id=1",
+        &[],
+    )?;
+    if let Some(row) = state.first()
+        && (reset
+            || !row
+                .get_opt_string(0)
+                .is_some_and(|key| Some(key) == conn.upload_instance()))
+    {
+        withdraw(conn)?;
+        if !reset {
+            advance_authority(conn)?;
+        }
+    }
+    Ok(())
+}
+
+fn withdraw(conn: &SqliteConn) -> Result<(), String> {
+    conn.exec_batch(
+        "UPDATE _vapor_upload_grant SET binding=NULL,generation=hex(randomblob(32)),
+         changes=0,queued=0,future=0 WHERE id=1;
+         DELETE FROM _vapor_upload_skip;
+         DELETE FROM _vapor_upload_ready;
+         DROP TRIGGER IF EXISTS trg_upload_ready;",
+    )?;
+    remember_file(conn)
+}
+
+fn remember_file(conn: &SqliteConn) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('sync_upload_file',?1)",
+        &[conn
+            .upload_instance()
+            .unwrap_or_else(|| "unavailable".into())
+            .as_str()
+            .into()],
+    )?;
+    Ok(())
+}
+
+/// The same transaction changes the stamp in the primary and its witness.
+/// A torn commit produces a mismatch, which retires the choice on open.
+fn advance_authority(conn: &SqliteConn) -> Result<(), String> {
+    conn.exec_batch("UPDATE _vapor_view_epoch SET stamp=lower(hex(randomblob(16))) WHERE slot=1;")
+}
+
 fn initialize(conn: &SqliteConn) -> Result<(), String> {
     conn.execute(
         "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('sync_review_required','1')",
         &[],
     )?;
-    conn.execute(
+    if conn.execute(
         "INSERT OR IGNORE INTO _vapor_upload_grant(id) VALUES(1)",
         &[],
-    )?;
-    owe_wake(conn)
+    )? != 0
+    {
+        conn.exec_batch(REVIEW)?;
+        remember_file(conn)?;
+        conn.exec_batch(
+            "INSERT OR IGNORE INTO view_witness.sync_denials_v1(key)
+                         VALUES('sync_review_required');",
+        )?;
+    }
+    Ok(())
 }
 
-/// A change to the approved uploads can make a waiting answer choice local.
-/// Schedule its Mission after that change commits: a Forum row that cannot
-/// be read must not undo a withdrawal. The change records that the wake is
-/// owed, and a wake that fails is tried again at the next preview.
-fn wake(conn: &SqliteConn) {
-    let _ = conn.with_tx(|conn| {
-        crate::forum_answers::wake_local(conn)?;
-        conn.execute_cached("DELETE FROM _vapor_meta WHERE key='mission_wake_owed'", &[])
-            .map(drop)
-    });
-}
-
-fn owe_wake(conn: &SqliteConn) -> Result<(), String> {
-    conn.execute_cached(
-        "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('mission_wake_owed','1')",
-        &[],
-    )
-    .map(drop)
-}
-
+// SQLite compiles an outbox trigger for every writer, even when its WHEN
+// clause is false. Install the upload rules when this store adopts review.
+const REVIEW: &str = include_str!("uploads.sql");
 const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
      WHEN EXISTS(SELECT 1 FROM _vapor_upload_grant WHERE NEW.local_seq>through AND future<>0)
      BEGIN
@@ -270,8 +350,11 @@ pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
         include_str!("../forum_answers.sql"),
     ];
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let version = VERSION
-        .get_or_init(|| hex_encode(&Sha256::digest([scripts[0], scripts[1], READY].concat())));
+    let version = VERSION.get_or_init(|| {
+        hex_encode(&Sha256::digest(
+            [scripts[0], scripts[1], REVIEW, READY].concat(),
+        ))
+    });
     let record = |conn: &SqliteConn| {
         conn.execute_cached(
             "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
@@ -291,7 +374,11 @@ pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
     }
     // Every view and trigger the scripts define, so none keeps an earlier body.
     let mut drops = String::new();
-    for line in scripts.iter().chain([&READY]).flat_map(|sql| sql.lines()) {
+    for line in scripts
+        .iter()
+        .chain([&REVIEW, &READY])
+        .flat_map(|sql| sql.lines())
+    {
         let mut words = line.split_whitespace();
         if let (Some("CREATE"), Some(kind @ ("VIEW" | "TRIGGER")), Some(name)) =
             (words.next(), words.next(), words.nth(3))
@@ -315,11 +402,14 @@ pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
     for sql in scripts {
         conn.exec_batch(sql)?;
     }
-    if !conn
-        .query("SELECT 1 FROM _vapor_upload_grant WHERE future<>0", &[])?
-        .is_empty()
+    if let Some(grant) = conn
+        .query("SELECT future FROM _vapor_upload_grant", &[])?
+        .first()
     {
-        conn.exec_batch(READY)?;
+        conn.exec_batch(REVIEW)?;
+        if grant.get_i64(0) != 0 {
+            conn.exec_batch(READY)?;
+        }
     }
     record(conn)
 }
@@ -442,17 +532,6 @@ impl VaporStore {
         {
             guard.conn.with_tx(initialize)?;
         }
-        // Adoption holds every queued edit. An earlier wake may have failed.
-        if !guard
-            .conn
-            .query_cached(
-                "SELECT 1 FROM _vapor_meta WHERE key='mission_wake_owed'",
-                &[],
-            )?
-            .is_empty()
-        {
-            wake(&guard.conn);
-        }
         Ok(())
     }
 
@@ -489,7 +568,7 @@ impl VaporStore {
         let (queued, future) = (mask(queued)?, mask(future)?);
         let upto = previewed(revision).ok_or(CHANGED)?;
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let saved = guard.conn.with_tx(|conn| {
+        guard.conn.with_tx(|conn| {
             let (prior, through) = preview(conn, Some(upto))?;
             if prior.revision != revision {
                 return Err(CHANGED.into());
@@ -500,6 +579,15 @@ impl VaporStore {
             if queued | future != 0 && prior.account.is_none() {
                 return Err(UPLOADS_UNLINKED.into());
             }
+            if queued | future == 0 {
+                withdraw(conn)?;
+                advance_authority(conn)?;
+                return issue(conn);
+            }
+            if conn.upload_instance().is_none() {
+                return Err(MOVED.into());
+            }
+            advance_authority(conn)?;
             conn.execute("DELETE FROM _vapor_upload_skip", &[])?;
             if future & !queued != 0 {
                 conn.execute(
@@ -526,12 +614,11 @@ impl VaporStore {
             // Install it only when the person chooses future edits.
             if future != 0 {
                 conn.exec_batch(READY)?;
+            } else {
+                conn.exec_batch("DROP TRIGGER IF EXISTS trg_upload_ready;")?;
             }
-            owe_wake(conn)?;
             issue(conn)
-        })?;
-        wake(&guard.conn);
-        Ok(saved)
+        })
     }
 
     /// Withdrawal never depends on a preview that can go stale during a sync.
@@ -539,16 +626,14 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.conn.with_tx(|conn| {
             initialize(conn)?;
-            conn.execute(
-                "UPDATE _vapor_upload_grant SET binding=NULL,generation=hex(randomblob(32)),
-                 changes=0,queued=0,future=0 WHERE id=1",
-                &[],
-            )?;
-            conn.execute("DELETE FROM _vapor_upload_skip", &[])?;
-            conn.execute("DELETE FROM _vapor_upload_ready", &[])?;
+            withdraw(conn)?;
+            // A missing witness already prevents sending. Keep a withdrawal
+            // independent of an unreadable secondary file.
+            if crate::session_views::checked_epoch(conn).unwrap_or(false) {
+                advance_authority(conn)?;
+            }
             Ok(())
         })?;
-        wake(&guard.conn);
         // An unreadable destination must not roll back a withdrawal.
         guard.conn.with_tx(issue)
     }

@@ -68,7 +68,7 @@ pub fn render_unit(cfg: &UnitConfig) -> String {
         "--state".into(),
         quote_arg(&cfg.state_path.to_string_lossy()),
     ];
-    exec.extend(cfg.relay.args().iter().map(|arg| (*arg).to_string()));
+    exec.extend(cfg.relay.args());
     format!(
         "[Unit]\nDescription=Vapor pool coordinator (vapord)\n\n\
          [Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=VAPOR_SUPERVISOR=systemd\n\
@@ -80,12 +80,15 @@ pub fn render_unit(cfg: &UnitConfig) -> String {
     )
 }
 
-/// Whether an installed unit starts `vapord` with `--relay-content`.
-pub fn unit_relay_content(unit: &str) -> bool {
+/// The choice in the final ExecStart line. An empty line resets prior commands.
+pub fn unit_relay_content(unit: &str) -> Option<vapor_providers::host_identity::RelayGrant> {
     unit.lines()
         .filter_map(|line| line.trim_start().strip_prefix("ExecStart"))
         .filter_map(|rest| rest.trim_start().strip_prefix('='))
-        .any(|command| crate::daemon::content_flag(arguments(command).iter().map(String::as_str)))
+        .next_back()
+        .and_then(|command| {
+            crate::daemon::content_flag(arguments(command).iter().skip(1).map(String::as_str))
+        })
 }
 
 /// Splits an `ExecStart=` command into arguments, keeping a quoted value whole.
@@ -312,18 +315,31 @@ echo "$*" >> "$HOME/calls"
         let exec = "ExecStart=\"/usr/bin/vapord\" --listen \"127.0.0.1:7845\" --state \"/home/dev/pool.json\"";
         let off = render(RelayMode::Off);
         assert!(off.contains(&format!("{exec}\n")));
-        assert!(!unit_relay_content(&off));
+        assert_eq!(unit_relay_content(&off), None);
         let status = render(RelayMode::StatusOnly);
         assert!(status.contains(&format!("{exec} --relay\n")));
-        assert!(!unit_relay_content(&status));
-        let content = render(RelayMode::Content);
-        assert!(content.contains(&format!("{exec} --relay --relay-content\n")));
-        assert!(unit_relay_content(&content));
+        assert_eq!(unit_relay_content(&status), None);
+        let grant = vapor_providers::host_identity::RelayGrant::for_account(
+            "https://relay.invalid",
+            "host",
+            "user",
+        )
+        .unwrap();
+        let content = render(RelayMode::Content(grant));
+        assert!(content.contains(&format!("{exec} --relay {}\n", grant.argument())));
+        assert_eq!(unit_relay_content(&content), Some(grant));
     }
 
     #[test]
     fn a_reinstall_reads_the_relay_mode_from_the_unit_arguments_alone() {
         use crate::daemon::relay_mode;
+        let grant = vapor_providers::host_identity::RelayGrant::for_account(
+            "https://relay.invalid",
+            "host",
+            "user",
+        )
+        .unwrap();
+        let arg = grant.argument();
         let unit = |relay, state: &str, path_env: &str| {
             render_unit(&UnitConfig {
                 vapord_bin: "/usr/bin/vapord".into(),
@@ -333,45 +349,37 @@ echo "$*" >> "$HOME/calls"
                 relay,
             })
         };
-        let content = unit(RelayMode::Content, "/home/dev/pool.json", "/usr/bin");
-        assert_eq!(
-            relay_mode(true, None, unit_relay_content(&content)),
-            Ok(RelayMode::Content)
-        );
-        let status = unit(RelayMode::StatusOnly, "/home/dev/pool.json", "/usr/bin");
-        assert_eq!(
-            relay_mode(true, None, unit_relay_content(&status)),
-            Ok(RelayMode::StatusOnly)
-        );
-        // A quoted path or variable that spells the flag is not an argument.
+        for mode in [RelayMode::Content(grant), RelayMode::StatusOnly] {
+            let text = unit(mode, "/home/dev/pool.json", "/usr/bin");
+            assert_eq!(
+                relay_mode(true, None, Some(grant), unit_relay_content(&text)),
+                Ok(mode)
+            );
+        }
         let named = unit(
             RelayMode::StatusOnly,
-            "/home/dev/ --relay-content /pool.json",
-            "/usr/bin --relay-content",
+            &format!("/home/dev/ {arg} /pool.json"),
+            &arg,
         );
-        assert!(!unit_relay_content(&named));
-        assert!(!unit_relay_content(
-            "# ExecStart=vapord --relay --relay-content\n"
-        ));
-        // A state path that spells the flag is a value. A flag quoted by hand counts.
-        assert!(!unit_relay_content(
-            "ExecStart=/usr/bin/vapord --listen 127.0.0.1:7845 --state --relay-content --relay\n"
-        ));
-        assert!(unit_relay_content(
-            "ExecStart=/usr/bin/vapord --state '/home/dev/a b' --relay '--relay-content'\n"
-        ));
-        assert!(!unit_relay_content(
-            "ExecStart=/usr/bin/vapord --state '/home/dev/a --relay-content' --relay\n"
-        ));
-        assert!(!unit_relay_content("Description=--relay-content\n"));
-        assert!(!unit_relay_content(""));
-        // A unit edited by hand counts, quoted or not.
-        assert!(unit_relay_content(
-            "ExecStart=/usr/bin/vapord --relay-content --relay\n"
-        ));
-        assert!(unit_relay_content(
-            "  ExecStart = /usr/bin/vapord --relay \"--relay-content\"\n"
-        ));
+        assert_eq!(unit_relay_content(&named), None);
+        for text in [
+            format!("# ExecStart=vapord --relay {arg}"),
+            format!("ExecStart=/usr/bin/vapord --listen 127.0.0.1:7845 --state {arg} --relay"),
+            format!("ExecStart=/usr/bin/vapord --state '/home/dev/a {arg}' --relay"),
+            format!("ExecStart=vapord --relay {arg}\nExecStart=\nExecStart=vapord --relay"),
+            format!("Description={arg}"),
+            String::from("ExecStart=vapord --relay --relay-content"),
+            String::new(),
+        ] {
+            assert_eq!(unit_relay_content(&text), None, "{text}");
+        }
+        for text in [
+            format!("ExecStart=/usr/bin/vapord --state '/home/dev/a b' --relay '{arg}'"),
+            format!("ExecStart=/usr/bin/vapord {arg} --relay"),
+            format!("  ExecStart = /usr/bin/vapord --relay \"{arg}\""),
+        ] {
+            assert_eq!(unit_relay_content(&text), Some(grant), "{text}");
+        }
     }
 
     #[test]

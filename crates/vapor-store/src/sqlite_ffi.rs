@@ -371,8 +371,27 @@ impl SqliteConn {
 
     /// Upload permissions and the sealed head belong to the file at this
     /// path. A moved, replaced, or unlinked primary authorizes nothing.
+    #[cfg(feature = "sealed-sync")]
     pub(crate) fn primary_file_current(&self) -> Result<bool, String> {
         vapor_os::sqlite_files_current(&self.0, &[c"main"]).map_err(text)
+    }
+
+    /// An upload choice is local to this database file, even if its witness
+    /// is copied with lookup tables. Never store the path or file numbers.
+    pub(crate) fn upload_instance(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let path = self.0.path()?;
+        if path.is_empty() {
+            return Some(String::new());
+        }
+        let metadata = std::fs::metadata(path).ok()?;
+        let identity = vapor_os::private_file::file_identity(&metadata);
+        let born = metadata.created().ok();
+        if identity.is_none() && born.is_none() {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&(path, identity, born)).ok()?;
+        Some(crate::hex_encode(&Sha256::digest(bytes)))
     }
 
     /// The library connection and the sync journal must refer to the same

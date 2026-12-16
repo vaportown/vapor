@@ -117,7 +117,7 @@ fn a_damaged_waited_question_cannot_prevent_a_pause_or_an_empty_choice() {
             db.pause_sync_uploads().unwrap();
         }
         assert!(!db.has_approved_ops().unwrap());
-        // The Mission is owed its wake, and the next preview pays it.
+        // A failed wake leaves the question parked. A preview cannot consume it.
         assert!(db.mission_admit("writer", 500).unwrap().is_none());
         db.sync_upload_preview().unwrap();
         assert!(db.mission_admit("writer", 500).unwrap().is_none());
@@ -129,18 +129,7 @@ fn a_damaged_waited_question_cannot_prevent_a_pause_or_an_empty_choice() {
             .unwrap();
         db.sync_upload_preview().unwrap();
         assert!(db.mission_admit("writer", 500).unwrap().is_some());
-        // A paid wake leaves nothing for the next preview to do.
-        let owed = db
-            .inner
-            .lock()
-            .unwrap()
-            .conn
-            .query(
-                "SELECT 1 FROM _vapor_meta WHERE key='mission_wake_owed'",
-                &[],
-            )
-            .unwrap();
-        assert!(owed.is_empty());
+        assert!(!db.mission_waiting_for_answer("writer").unwrap());
     }
 }
 
@@ -719,6 +708,31 @@ fn a_preview_id_cannot_claim_edits_it_never_counted() {
     assert!(!db.has_approved_ops().unwrap());
 }
 
+#[test]
+fn writers_only_compile_upload_rules_when_review_needs_them() {
+    let db = linked();
+    let triggers = || {
+        db.inner.lock().unwrap().conn.query(
+        "SELECT name FROM sqlite_schema WHERE type='trigger' AND name LIKE 'trg_upload_%' ORDER BY name",
+        &[],
+    ).unwrap().iter().map(|r| r.get_string(0)).collect::<Vec<_>>()
+    };
+    assert!(triggers().is_empty());
+    ask(&db, "private");
+    let view = db.sync_upload_preview().unwrap();
+    assert_eq!(triggers(), ["trg_upload_repair", "trg_upload_reuse"]);
+    let approved = db
+        .set_sync_uploads(&view.revision, &[Forum], &[Forum])
+        .unwrap();
+    assert_eq!(triggers().len(), 3);
+    db.set_sync_uploads(&approved.revision, &[Forum], &[])
+        .unwrap();
+    assert_eq!(triggers(), ["trg_upload_repair", "trg_upload_reuse"]);
+    choose_uploads(&db, &[Forum], &[Forum]);
+    db.pause_sync_uploads().unwrap();
+    assert_eq!(triggers(), ["trg_upload_repair", "trg_upload_reuse"]);
+}
+
 // A store that ran an earlier build keeps its table and compiled objects.
 // Each open must replace the views and triggers, and add the column.
 #[test]
@@ -726,9 +740,7 @@ fn an_earlier_upload_schema_is_replaced_at_open() {
     let conn = crate::SqliteConn::open_in_memory().unwrap();
     crate::migrate(&conn).unwrap();
     conn.exec_batch(
-        "DROP TRIGGER trg_upload_repair; DROP TRIGGER trg_upload_reuse;
-         DROP VIEW _vapor_upload_dispatch; DROP VIEW _vapor_upload_selection;
-         DROP VIEW _vapor_mission_answers; DROP TABLE _vapor_upload_grant;
+        "DROP VIEW _vapor_mission_answers; DROP TABLE _vapor_upload_grant;
          DROP VIEW _vapor_resolved_answers; DROP TRIGGER trg_claim_title_base;
          CREATE VIEW _vapor_resolved_answers AS SELECT 1 AS stale;
          CREATE TRIGGER trg_claim_title_base BEFORE UPDATE OF title ON plugin_forum__tasks
@@ -937,6 +949,95 @@ fn a_reviewed_store_blocks_a_mission_on_an_approved_choice_and_wakes_it_when_hel
     }
 }
 
+// spec[verify sync.sealed.companion-cutover]
+#[test]
+fn a_choice_that_cannot_reach_its_relay_releases_the_mission() {
+    for change in [
+        "INSERT INTO _vapor_meta VALUES('sync_legacy_off','1')",
+        r#"UPDATE _vapor_meta SET value='["https://relay.invalid","other"]' WHERE key='sync_account'"#,
+        "DELETE FROM _vapor_meta WHERE key='sync_account'",
+    ] {
+        let (db, id, _) = super::waiting_on_answer_choice(4_000_000_010);
+        let approved = choose_uploads(&db, &[Forum], &[Forum]);
+        assert!(db.has_approved_ops().unwrap());
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
+        db.inner.lock().unwrap().conn.exec_batch(change).unwrap();
+        assert!(!db.has_approved_ops().unwrap());
+        assert!(
+            db.mission_question_answer("demo", &id).unwrap().is_some(),
+            "{change}"
+        );
+        // Neither another preview nor an upload route runs on this path.
+        assert!(
+            db.mission_admit("writer", 501).unwrap().is_some(),
+            "{change}"
+        );
+        assert!(db.mission_admit("writer", 502).unwrap().is_none());
+        assert!(
+            db.set_sync_uploads(&approved.revision, &[Forum], &[])
+                .is_err()
+        );
+        super::choose(&db, &id, "Blue", 4_000_000_011).unwrap();
+        reviewed(&db, denied);
+    }
+}
+
+// spec[verify sync.sealed.companion-cutover]
+#[cfg(feature = "sealed-sync")]
+#[test]
+fn a_signed_cutover_releases_a_waiting_selection_exactly_once() {
+    use crate::sealed::{
+        Reader, Writer,
+        fixture::{clock, pair},
+    };
+    use vapor_device::ServedAt;
+
+    let (chain, a, b) = pair();
+    let first = Writer::new(&chain, &a).unwrap();
+    let second = Writer::new(&chain, &b).unwrap();
+    let ads = [first.advertise(), second.advertise()];
+    let cutoff = first.end_legacy(&ads, clock(3), ServedAt(3)).unwrap();
+    let sealed = Reader::new(&cutoff, &a).unwrap();
+    let (db, _, _) = super::waiting_on_answer_choice(4_000_000_010);
+    db.pin_sealed_head(first.reader(), None).unwrap();
+    choose_uploads(&db, &[Forum], &[Forum]);
+    assert!(db.pin_sealed_head(&sealed, Some("stale")).is_err());
+    assert!(db.mission_admit("writer", 500).unwrap().is_none());
+    db.pin_sealed_head(&sealed, Some(&first.head())).unwrap();
+    assert!(db.mission_admit("writer", 501).unwrap().is_some());
+    assert!(db.mission_admit("writer", 502).unwrap().is_none());
+    assert!(!db.has_approved_ops().unwrap());
+}
+
+#[test]
+fn an_interrupted_wake_recovers_without_another_preview() {
+    let (db, _, _) = super::waiting_on_answer_choice(4_000_000_010);
+    choose_uploads(&db, &[Forum], &[Forum]);
+    assert!(db.mission_admit("writer", 500).unwrap().is_none());
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch(
+            "CREATE TEMP TRIGGER damage BEFORE UPDATE OF due ON mission_records
+         WHEN NEW.due IS NOT OLD.due AND NEW.waiting_question IS NOT NULL
+         BEGIN SELECT raise(ABORT,'damaged'); END;",
+        )
+        .unwrap();
+    db.pause_sync_uploads().unwrap();
+    assert!(!db.has_approved_ops().unwrap());
+    assert!(db.mission_admit("writer", 500).unwrap().is_none());
+    assert!(db.mission_waiting_for_answer("writer").unwrap());
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch("DROP TRIGGER damage")
+        .unwrap();
+    assert!(db.mission_admit("writer", 501).unwrap().is_some());
+    assert!(db.mission_admit("writer", 502).unwrap().is_none());
+}
+
 // A pause retires every preview ID, also on a store with no account.
 #[test]
 fn a_pause_without_an_account_retires_the_preview_id() {
@@ -945,6 +1046,65 @@ fn a_pause_without_an_account_retires_the_preview_id() {
     let before = db.sync_upload_preview().unwrap().revision;
     assert_ne!(db.pause_sync_uploads().unwrap().revision, before);
     assert!(db.set_sync_uploads(&before, &[], &[]).is_err());
+}
+
+// spec[verify forum.compat.v1-routes]
+#[test]
+fn a_later_reply_keeps_the_reviewed_thread_and_posts_sendable() {
+    for late_before_choice in [false, true] {
+        let db = linked();
+        let peer = VaporStore::open_in_memory("reader").unwrap();
+        let (thread, _) = db
+            .forum_post("p", None, "Title", "agent", "first", 1)
+            .unwrap();
+        db.forum_post("p", Some(&thread.id), "", "agent", "reviewed", 2)
+            .unwrap();
+        let view = db.sync_upload_preview().unwrap();
+        let grant = || db.set_sync_uploads(&view.revision, &[Forum], &[]).unwrap();
+        if !late_before_choice {
+            grant();
+        }
+        let late = |text, when| {
+            db.forum_post("p", Some(&thread.id), "", "agent", text, when)
+                .unwrap()
+        };
+        late("private", 3);
+        if late_before_choice {
+            grant();
+        }
+        late("private again", 4);
+        assert_eq!(
+            db.forum_snapshot("p").unwrap().threads[0].updated_at_secs,
+            4
+        );
+        let send = |seq: i64| {
+            let page = reviewed(&db, |_, _, bytes| {
+                let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+                let changes = request
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .map(|(n, op)| change(op, seq + n as i64))
+                    .collect::<Vec<_>>();
+                peer.apply_remote_changes(&changes, 1000).unwrap();
+                receipt(&bytes)
+            });
+            assert_eq!(page.write_error, None);
+        };
+        send(1);
+        let delivered = peer.forum_snapshot("p").unwrap();
+        assert_eq!(delivered.posts.len(), 2);
+        assert_eq!(delivered.threads[0].updated_at_secs, 2);
+        assert_eq!(delivered.posts[1].body, "reviewed");
+        assert!(!db.has_approved_ops().unwrap());
+        reviewed(&db, denied);
+        choose_uploads(&db, &[Forum], &[]);
+        send(10);
+        let delivered = peer.forum_snapshot("p").unwrap();
+        assert_eq!(delivered.posts.len(), 4);
+        assert_eq!(delivered.threads[0].updated_at_secs, 4);
+        assert_eq!(db.outbox_len().unwrap(), 0);
+    }
 }
 
 // A thread replaced after the choice waits with the future set. Its queued
@@ -1029,6 +1189,161 @@ fn unselected_categories_cannot_publish_objects_or_starve_approved_rows() {
     assert_eq!(db.outbox_len().unwrap(), prior - 2);
     assert!(!db.has_approved_ops().unwrap());
     reviewed(&db, denied);
+}
+
+#[test]
+fn a_copy_needs_its_own_review_even_with_the_original_witness() {
+    let dir = crate::TestDir::new("vapor-upload-copy");
+    let original = dir.join("writer.db");
+    let db = VaporStore::open(&original, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    ask(&db, "private");
+    let prior = choose_uploads(&db, &[Forum], &[Forum]);
+    assert!(db.has_approved_ops().unwrap());
+    drop(db);
+    for copied in [false, true] {
+        let name = if copied { "both" } else { "only" };
+        let path = dir.join(name);
+        std::fs::copy(&original, &path).unwrap();
+        if copied {
+            std::fs::copy(
+                dir.join("writer.db.session-views"),
+                dir.join(format!("{name}.session-views")),
+            )
+            .unwrap();
+        }
+        let db = VaporStore::open(&path, "writer").unwrap();
+        assert!(!db.has_sendable_ops().unwrap(), "{name}");
+        let view = db.sync_upload_preview().unwrap();
+        assert_eq!(category(&view, Forum).approved, 0);
+        assert!(!category(&view, Forum).future);
+        assert!(
+            db.set_sync_uploads(&prior.revision, &[Forum], &[Forum])
+                .is_err()
+        );
+        ask(&db, "after copying");
+        reviewed(&db, denied);
+        let fresh = choose_uploads(&db, &[Forum], &[]);
+        assert_eq!(category(&fresh, Forum).approved, 2);
+        assert!(db.has_sendable_ops().unwrap());
+    }
+    let db = VaporStore::open(&original, "writer").unwrap();
+    assert!(db.has_sendable_ops().unwrap());
+    assert_eq!(db.sync_upload_preview().unwrap().revision, prior.revision);
+}
+
+#[test]
+fn a_backup_from_before_review_cannot_resume_automatic_uploads() {
+    let dir = crate::TestDir::new("vapor-review-rollback");
+    let path = dir.join("writer.db");
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    ask(&db, "before review");
+    assert!(db.has_sendable_ops().unwrap());
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.pause_sync_uploads().unwrap();
+    drop(db);
+    std::fs::write(&path, before).unwrap();
+    let db = VaporStore::open(&path, "writer").unwrap();
+    assert!(!db.has_sendable_ops().unwrap());
+    assert_eq!(
+        category(&choose_uploads(&db, &[Forum], &[]), Forum).approved,
+        1
+    );
+}
+
+// spec[verify sync.sealed.companion-cutover]
+#[cfg(feature = "sealed-sync")]
+#[test]
+fn restoring_a_pre_cutover_primary_does_not_restore_live_or_durable_writes() {
+    use crate::sealed::{
+        Reader, Writer,
+        fixture::{clock, pair},
+    };
+    use vapor_device::ServedAt;
+    let (chain, a, b) = pair();
+    let first = Writer::new(&chain, &a).unwrap();
+    let second = Writer::new(&chain, &b).unwrap();
+    let ads = [first.advertise(), second.advertise()];
+    let cutoff = first.end_legacy(&ads, clock(3), ServedAt(3)).unwrap();
+    let sealed = Reader::new(&cutoff, &a).unwrap();
+    let dir = crate::TestDir::new("vapor-cutover-rollback");
+    let path = dir.join("writer.db");
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    db.pin_sealed_head(first.reader(), None).unwrap();
+    ask(&db, "private");
+    choose_uploads(&db, &[Forum], &[Forum]);
+    assert!(db.has_approved_ops().unwrap() && db.legacy_content_allowed().unwrap());
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.pin_sealed_head(&sealed, Some(&first.head())).unwrap();
+    drop(db);
+    std::fs::write(&path, before).unwrap();
+    let db = VaporStore::open(&path, "writer").unwrap();
+    assert!(!db.legacy_content_allowed().unwrap());
+    assert!(!db.has_sendable_ops().unwrap());
+    assert!(db.sync_upload_preview().unwrap().legacy_off);
+    reviewed(&db, denied);
+    db.pin_sealed_head(&sealed, Some(&first.head())).unwrap();
+    assert!(!db.legacy_content_allowed().unwrap());
+}
+
+#[test]
+fn moving_the_witness_blocks_both_senders_and_new_grants() {
+    let dir = crate::TestDir::new("vapor-upload-witness");
+    let path = dir.join("writer.db");
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    ask(&db, "private");
+    let prior = choose_uploads(&db, &[Forum], &[Forum]);
+    assert!(db.has_approved_ops().unwrap() && db.legacy_content_allowed().unwrap());
+    if let Err(e) = std::fs::rename(dir.join("writer.db.session-views"), dir.join("moved")) {
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        return;
+    }
+    assert!(!db.legacy_content_allowed().unwrap_or(false));
+    assert!(!db.has_approved_ops().unwrap_or(false));
+    assert!(
+        db.set_sync_uploads(&prior.revision, &[Forum], &[Forum])
+            .is_err()
+    );
+}
+
+#[test]
+fn restoring_the_primary_in_place_cannot_undo_a_pause() {
+    let dir = crate::TestDir::new("vapor-upload-restore");
+    let path = dir.join("writer.db");
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    ask(&db, "private");
+    let prior = choose_uploads(&db, &[Forum], &[Forum]);
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.pause_sync_uploads().unwrap();
+    drop(db);
+    std::fs::write(&path, before).unwrap();
+    let db = VaporStore::open(&path, "writer").unwrap();
+    assert!(!db.has_approved_ops().unwrap());
+    assert!(
+        db.set_sync_uploads(&prior.revision, &[Forum], &[Forum])
+            .is_err()
+    );
+    ask(&db, "after restoring");
+    reviewed(&db, denied);
+    assert_eq!(
+        category(&choose_uploads(&db, &[Forum], &[]), Forum).approved,
+        2
+    );
 }
 
 #[test]

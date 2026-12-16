@@ -45,28 +45,12 @@ impl From<Refused> for String {
     }
 }
 
-// A wrapper can record "name.local" or a fully qualified name where the
-// daemon reads "name". The first label decides, compared without case. Two
-// names that each carry a domain other than "local" must share that domain.
-// A wrapper on another computer whose name has the same first label and no
-// domain is read as this host, so its lease is published under this host ID.
-fn same_machine(a: &str, b: &str) -> bool {
-    fn split(name: &str) -> (&str, &str) {
-        let name = name.trim_end_matches('.');
-        name.split_once('.').unwrap_or((name, ""))
-    }
-    let open = |domain: &str| domain.is_empty() || domain.eq_ignore_ascii_case("local");
-    let ((label, domain), (other, other_domain)) = (split(a), split(b));
-    !label.is_empty()
-        && label.eq_ignore_ascii_case(other)
-        && (open(domain) || open(other_domain) || domain.eq_ignore_ascii_case(other_domain))
-}
-
 /// A connection's maximum access. Incoming frames cannot opt in. A signed
 /// cutover closes a content connection before the next v1 delivery.
 #[derive(Clone, Copy)]
 pub(super) struct Access<'a> {
     pub(super) host: &'a str,
+    pub(super) leases: Option<&'a crate::state::LocalLeases>,
     pub(super) content: bool,
 }
 
@@ -199,18 +183,13 @@ impl Access<'_> {
         })
     }
 
-    // A wrapper on this computer records the machine's hostname, or "local",
-    // in place of the relay host ID. It can read a different form of that
-    // name than the daemon does. Publish its lease under the connection's
-    // host ID and keep that name on the host. A wrapper on another computer
-    // can lease from this daemon too. Its session runs there, so a lease
-    // that names another host stays out. A remote wrapper with no hostname
-    // also records "local", and release, limit, and handoff events carry no
-    // host, so those cannot be told apart here.
-    fn lease(self, row: Lease, hostname: &str) -> Option<Lease> {
-        let named = row.host_id.0.as_str();
-        let here = [self.host, hostname, "local"].contains(&named) || same_machine(named, hostname);
-        if !here || !routing_id(&row.account_id.0) || !routing_id(&row.session_id.0) {
+    // A wrapper's placement name can be a hostname, a pin, or "local".
+    // Use the actual acquisition path. Never infer locality from a name.
+    fn lease(self, row: Lease) -> Option<Lease> {
+        if !self.leases?.includes(&row)
+            || !routing_id(&row.account_id.0)
+            || !routing_id(&row.session_id.0)
+        {
             return None;
         }
         Some(Lease {
@@ -240,7 +219,7 @@ impl Access<'_> {
             leases: pool
                 .leases
                 .into_iter()
-                .filter_map(|row| self.lease(row, &hostname))
+                .filter_map(|row| self.lease(row))
                 .collect(),
             metadata: Default::default(),
         }
@@ -326,7 +305,7 @@ impl Access<'_> {
             TaskRemoved { task_id } => {
                 return routing_id(&task_id).then_some(TaskRemoved { task_id });
             }
-            LeaseAcquired(row) => LeaseAcquired(self.lease(row, &hostname)?),
+            LeaseAcquired(row) => LeaseAcquired(self.lease(row)?),
             LeaseReleased { token, session_id } => {
                 return routing_id(&session_id.0).then_some(LeaseReleased { token, session_id });
             }

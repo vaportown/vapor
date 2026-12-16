@@ -1436,17 +1436,24 @@ impl VaporStore {
                     created_at_secs: row.get_u64(5),
                     updated_at_secs: now_secs,
                 };
-                let mut env = serde_json::to_value(&t).unwrap_or_default();
-                scrub_secrets(&mut env);
-                guard.conn.execute(
-                "UPDATE plugin_forum__threads SET updated_at_secs = ?2, hlc = ?3, envelope_json = ?4 WHERE id = ?1",
-                &[
-                    SqlVal::from(t.id.as_str()),
-                    SqlVal::from(now_secs),
-                    SqlVal::from(hlc_thread.as_str()),
-                    SqlVal::from(env.to_string()),
-                ],
-            )?;
+                // A reply carries its own activity time. Replacing the reviewed
+                // thread solely for that time would strand its earlier posts.
+                if replication::uploads::keep_thread(&guard.conn, &t.id)? {
+                    guard
+                        .conn
+                        .execute("UPDATE _vapor_sync_suppress SET suppress=1 WHERE id=1", &[])?;
+                    record_reply_time(&guard.conn, &t.id, &t.project, now_secs)?;
+                    guard
+                        .conn
+                        .execute("UPDATE _vapor_sync_suppress SET suppress=0 WHERE id=1", &[])?;
+                } else {
+                    let mut env = serde_json::to_value(&t).unwrap_or_default();
+                    scrub_secrets(&mut env);
+                    guard.conn.execute_cached(
+                        "UPDATE plugin_forum__threads SET updated_at_secs=?2, hlc=?3, envelope_json=?4 WHERE id=?1",
+                        &[t.id.as_str().into(), now_secs.into(), hlc_thread.as_str().into(), env.to_string().into()],
+                    )?;
+                }
                 t
             } else {
                 if thread_id.is_some() {
@@ -2937,7 +2944,9 @@ fn apply_remote_forum_thread(
     }
     conn.execute(
         "INSERT INTO plugin_forum__threads (id, project, title, status, created_by, hlc, envelope_json, created_at_secs, updated_at_secs)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            max(?9,coalesce((SELECT created_at_secs FROM plugin_forum__posts
+                WHERE thread_id=?1 AND project=?2 ORDER BY created_at_secs DESC LIMIT 1),?9)))
          ON CONFLICT(id) DO UPDATE SET
            project = excluded.project,
            title = excluded.title,
@@ -2961,6 +2970,23 @@ fn apply_remote_forum_thread(
     Ok(())
 }
 
+// The activity shown in the list includes only posts this device has.
+// Keep the signed or queued thread envelope and its field clocks intact.
+// Both callers suppress the outbox in the surrounding write transaction.
+fn record_reply_time(
+    conn: &SqliteConn,
+    thread: &str,
+    project: &str,
+    at: u64,
+) -> Result<(), String> {
+    conn.execute_cached(
+        "UPDATE plugin_forum__threads SET updated_at_secs=?3
+         WHERE id=?1 AND project=?2 AND updated_at_secs<?3",
+        &[thread.into(), project.into(), at.into()],
+    )?;
+    Ok(())
+}
+
 fn apply_remote_forum_post(
     conn: &SqliteConn,
     fts5_enabled: bool,
@@ -2972,7 +2998,7 @@ fn apply_remote_forum_post(
     if p.id != ch.pk {
         return Err("Forum key mismatch".into());
     }
-    conn.execute(
+    let inserted = conn.execute_cached(
         "INSERT OR IGNORE INTO plugin_forum__posts (id, thread_id, project, author, body, hlc, envelope_json, created_at_secs)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         &[
@@ -2986,6 +3012,9 @@ fn apply_remote_forum_post(
             SqlVal::from(p.created_at_secs),
         ],
     )?;
+    if inserted == 1 {
+        record_reply_time(conn, &p.thread_id, &p.project, p.created_at_secs)?;
+    }
     index_doc_locked(
         conn,
         fts5_enabled,

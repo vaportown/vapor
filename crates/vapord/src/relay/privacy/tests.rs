@@ -11,6 +11,7 @@ use vapor_proto::{AttentionKind, HostId};
 
 const VIEW: Access<'_> = Access {
     host: "macbook-pro",
+    leases: None,
     content: false,
 };
 
@@ -71,8 +72,13 @@ fn changing_private_text(text: &str) -> (TaskRecord, PoolSnapshot) {
 #[test]
 fn discovery_events_and_command_replies_share_the_same_projection() {
     let (task, pool) = changing_private_text("private-marker");
-    let tasks = VIEW.tasks(vec![task.clone()]);
-    let snapshot = VIEW.pool(pool.clone());
+    let leases = local(&pool);
+    let view = Access {
+        leases: Some(&leases),
+        ..VIEW
+    };
+    let tasks = view.tasks(vec![task.clone()]);
+    let snapshot = view.pool(pool.clone());
     assert_eq!(tasks.len(), 1);
     assert_eq!(snapshot.accounts.len(), 4);
     assert_eq!(snapshot.leases.len(), 1);
@@ -85,20 +91,20 @@ fn discovery_events_and_command_replies_share_the_same_projection() {
             json!(snapshot.accounts[0]),
         ),
     ] {
-        assert_eq!(kind.project(VIEW, source).unwrap(), expected);
+        assert_eq!(kind.project(view, source).unwrap(), expected);
         assert!(!expected.to_string().contains("private-marker"));
     }
     assert_eq!(
-        VIEW.event(PoolEvent::TaskUpdated(task)),
+        view.event(PoolEvent::TaskUpdated(task)),
         Some(PoolEvent::TaskUpdated(tasks[0].clone()))
     );
     assert_eq!(
-        VIEW.event(PoolEvent::Snapshot(pool)),
+        view.event(PoolEvent::Snapshot(pool)),
         Some(PoolEvent::Snapshot(snapshot))
     );
     for (name, raw) in v1()["pool_events"].as_object().unwrap() {
         let event: PoolEvent = serde_json::from_value(raw.clone()).unwrap();
-        let projected = VIEW.event(event);
+        let projected = view.event(event);
         let private = matches!(
             name.as_str(),
             "session_status"
@@ -247,87 +253,118 @@ fn a_session_recorded_under_the_local_hostname_is_published_under_the_host_id() 
     );
 }
 
-#[test]
-fn wrapper_lease_hostnames_stay_local_without_losing_active_leases() {
-    let (_, mut pool) = changing_private_text("");
-    let expected = pool.leases[0].clone();
-    for host in [VIEW.host, "local", "private-laptop.invalid"] {
-        pool.leases[0].host_id = HostId(host.into());
-        assert_eq!(
-            VIEW.lease(pool.leases[0].clone(), "private-laptop.invalid"),
-            Some(expected.clone())
-        );
-    }
-    // The wrapper and the daemon can read different forms of one name.
-    for (wrapper, daemon) in [
-        ("private-laptop.local", "private-laptop"),
-        ("private-laptop", "private-laptop.local"),
-        ("Private-Laptop.local", "private-laptop"),
-        ("private-laptop.corp.example.com", "private-laptop"),
-        ("private-laptop", "private-laptop.corp.example.com"),
-        ("private-laptop.corp.example.com", "private-laptop.local"),
-        (
-            "private-laptop.corp.example.com.",
-            "PRIVATE-LAPTOP.Corp.Example.Com",
-        ),
-    ] {
-        pool.leases[0].host_id = HostId(wrapper.into());
-        assert_eq!(
-            VIEW.lease(pool.leases[0].clone(), daemon),
-            Some(expected.clone()),
-            "{wrapper} on {daemon}"
-        );
-    }
-    pool.leases[0].host_id = HostId(crate::state::local_hostname());
-    assert_eq!(
-        VIEW.pool(pool.clone()).leases,
-        std::slice::from_ref(&expected)
-    );
-    assert_eq!(
-        VIEW.event(PoolEvent::LeaseAcquired(pool.leases[0].clone())),
-        Some(PoolEvent::LeaseAcquired(expected))
-    );
+#[tokio::test]
+async fn the_listener_decides_which_leases_belong_here_even_after_restart() {
+    use crate::http::{relay_router, router};
+    use crate::relay::opening_access;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RelayConfig {
+        host_id: VIEW.host.into(),
+        host_name: "studio".into(),
+        relay_url: "https://relay.invalid".into(),
+        token: "fixture".into(),
+    };
+    let start = || {
+        DaemonState::load_for_host(
+            Default::default(),
+            Some(dir.path().join("pool.json")),
+            None,
+            HostId(cfg.host_id.clone()),
+        )
+        .unwrap()
+    };
+    let state = start();
+    let (_, pool) = changing_private_text("");
+    state
+        .upsert_account(pool.accounts[0].clone())
+        .await
+        .unwrap();
+    // Both wrappers supply the same name. Only one uses a local listener.
+    let acquire =
+        async |route: axum::Router, session: &str| {
+            let request = Request::post("/v1/leases/acquire")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "session_id":session,"host_id":"local","provider":"claude","tier":"frontier",
+                "exclude_accounts":[],"allow_model_fallback":false,"allow_cross_provider":false,
+                "has_queued_images":false,"ttl_secs":300
+            }).to_string())).unwrap();
+            let res = route.oneshot(request).await.unwrap();
+            assert_eq!(res.status(), 200);
+            serde_json::from_slice::<Lease>(&to_bytes(res.into_body(), 1 << 16).await.unwrap())
+                .unwrap()
+        };
+    let away = acquire(relay_router(state.clone()), "other").await;
+    let here = acquire(router(state.clone()), "here").await;
+    let check = async |state: &DaemonState| {
+        let (view, _) = opening_access(&cfg, state).await;
+        let all = state.snapshot().await;
+        assert_eq!(all.leases.len(), 2);
+        let projected = view.pool(all.clone());
+        assert_eq!(projected.leases.len(), 1);
+        assert_eq!(projected.leases[0].session_id, here.session_id);
+        assert_eq!(projected.leases[0].host_id.0, cfg.host_id);
+        assert!(view.event(PoolEvent::LeaseAcquired(away.clone())).is_none());
+        assert!(view.event(PoolEvent::LeaseAcquired(here.clone())).is_some());
+        let reply = Reply::Pool
+            .project(view, serde_json::to_value(all).unwrap())
+            .unwrap();
+        assert_eq!(reply["leases"], json!(projected.leases));
+    };
+    check(&state).await;
+    drop(state);
+    check(&start()).await;
 }
 
-// A wrapper on another computer can lease from this daemon. Its session
-// runs there, so the lease must never appear under this host's ID.
+fn local(pool: &PoolSnapshot) -> crate::state::LocalLeases {
+    let leases = crate::state::LocalLeases::default();
+    let mut saved = pool.clone();
+    saved.metadata.insert(
+        "local_lease_tokens".into(),
+        json!([VIEW.host, [pool.leases[0].token]]).to_string(),
+    );
+    leases.restore(&saved, &HostId(VIEW.host.into()));
+    leases
+}
+
 #[test]
-fn a_lease_that_names_another_host_is_never_published_as_this_hosts() {
+fn only_a_local_receipt_can_publish_a_lease_and_its_hostname_stays_here() {
     let (_, mut pool) = changing_private_text("");
-    for host in ["another-host", "private work station", ""] {
-        pool.leases[0].host_id = HostId(host.into());
-        assert_eq!(
-            VIEW.lease(pool.leases[0].clone(), "private-laptop.invalid"),
-            None
-        );
-        assert!(VIEW.pool(pool.clone()).leases.is_empty());
-        assert!(
-            VIEW.event(PoolEvent::LeaseAcquired(pool.leases[0].clone()))
-                .is_none()
-        );
-    }
-    // A shared prefix, a shared domain, or the same label in another domain
-    // names a different computer.
-    for (wrapper, daemon) in [
-        ("private-laptop2", "private-laptop"),
-        ("private-laptop2.local", "private-laptop.local"),
-        ("private-laptop", "private-laptop2"),
-        ("private", "private-laptop"),
-        ("laptop.invalid", "private-laptop.invalid"),
-        (".local", "private-laptop.local"),
-        (
-            "private-laptop.other.example",
-            "private-laptop.corp.example.com",
-        ),
-        ("private-laptop", ""),
-        ("192.168.1.5", "192.168.1.7"),
+    let expected = pool.leases[0].clone();
+    for wrapper in [
+        VIEW.host,
+        "local",
+        "private-laptop",
+        "private-laptop.local",
+        "PRIVATE-LAPTOP.",
+        "private-laptop.corp.example.com",
+        "another-host",
+        "private work station",
+        "192.168.1.5",
     ] {
         pool.leases[0].host_id = HostId(wrapper.into());
+        let event = PoolEvent::LeaseAcquired(pool.leases[0].clone());
+        assert!(VIEW.pool(pool.clone()).leases.is_empty());
+        assert!(VIEW.event(event.clone()).is_none());
+        let leases = local(&pool);
+        let view = Access {
+            leases: Some(&leases),
+            ..VIEW
+        };
         assert_eq!(
-            VIEW.lease(pool.leases[0].clone(), daemon),
-            None,
-            "{wrapper} on {daemon}"
+            view.pool(pool.clone()).leases,
+            std::slice::from_ref(&expected)
         );
+        assert_eq!(
+            view.event(event),
+            Some(PoolEvent::LeaseAcquired(expected.clone()))
+        );
+        let mut changed = pool.leases[0].clone();
+        changed.session_id.0 = "another-session".into();
+        assert!(view.event(PoolEvent::LeaseAcquired(changed)).is_none());
     }
 }
 

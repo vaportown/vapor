@@ -5642,8 +5642,8 @@
     },
     "field.grant-restore": {
       "path": "crates/vapor-store/src/session_views.rs",
-      "before": "if fresh || tx.query(VALID_EPOCH, &[])?.is_empty()",
-      "after": "if fresh",
+      "before": "let reset = fresh || tx.query(VALID_EPOCH, &[])?.is_empty();",
+      "after": "let reset = fresh;",
       "expect": ["field.management"],
       "expectBroken": ["field.management"]
     },
@@ -8877,6 +8877,48 @@
       "before": "typing or deciding",
       "after": "asleep or deciding",
       "expect": ["messaging.fallback"]
+    },
+    "sync.choices-before-push": {
+      "path": "crates/vapor-store/src/replication/push.rs",
+      "before": "permit.check(db, &request.ops)?;",
+      "after": "drop(&request.ops);",
+      "expect": ["sync.reviewed-uploads"],
+      "expectBroken": ["sync.reviewed-uploads"]
+    },
+    "sync.choice-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "A copied database needs a new review.",
+      "after": "A copied database keeps every approval.",
+      "expect": ["sync.reviewed-uploads"]
+    },
+    "sync.choices-nearby": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "To compare answers, run",
+      "after": "To list the competing answers, run",
+      "expect": ["recovery.queue"]
+    },
+    "sync.account-comparison": {
+      "path": "crates/vapord/src/command.rs",
+      "before": "current == Some(expected)",
+      "after": "current.is_some()",
+      "expect": ["sync.live-relay"],
+      "expectBroken": ["sync.live-relay"]
+    },
+    "sync.account-qualifier": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "for the same Vapor sign-in, relay, and host",
+      "after": "for any account on this host",
+      "expect": ["sync.live-relay"]
+    },
+    "sync.account-nearby": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Its repository, URL, and detail are empty.",
+      "after": "It omits the URL.",
+      "expect": ["sync.session-row"]
     },
     "integration.relay-title": {
       "path": "crates/vapor-store/src/scrub.rs",

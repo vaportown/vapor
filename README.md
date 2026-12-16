@@ -503,7 +503,9 @@ On a linked host, a service installed with `vapor daemon install` shares status 
 vapor daemon install --relay-content
 ```
 
-`vapor daemon install --no-relay-content` returns to status only. An install with neither flag keeps the mode the service already has. On macOS the installer reads it from the LaunchAgent, and on Linux from the systemd unit.
+Run `vapor daemon install --no-relay-content` to return to status only. A reinstall with neither flag keeps content sharing only for the same Vapor sign-in, relay, and host. The service checks that choice at startup. If you sign in as someone else or Vapor can’t identify who approved sharing, the service shares status only.
+
+Upload approval belongs to the database you reviewed. After copying the database or restoring it from a backup, run `vapor sync preview` before approving uploads. Vapor compares the file identity and a separate local record of permission changes. If they disagree, the pending edits stay on the host. Restoring both files in place to matching earlier versions can undo a later pause.
 
 ## Telemetry
 

@@ -310,12 +310,7 @@ struct DevicePollUser {
 /// The user id worth storing: short, and made of identifier characters only.
 fn opaque_user_id(user: Option<&DevicePollUser>) -> Option<String> {
     let id = user?.id.as_deref()?;
-    let ok = !id.is_empty()
-        && id.len() <= 128
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'));
-    ok.then(|| id.to_string())
+    vapor_providers::host_identity::valid_user_id(id).then(|| id.to_string())
 }
 
 #[derive(Debug, Deserialize)]

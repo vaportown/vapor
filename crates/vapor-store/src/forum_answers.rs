@@ -357,12 +357,16 @@ pub(super) fn wake_ready(conn: &SqliteConn, question_id: &str) -> Result<(), Str
 
 /// A change to the approved uploads can turn a choice that waited for the
 /// relay into a local one. Schedule every Mission whose answer became ready.
-pub(crate) fn wake_local(conn: &SqliteConn) -> Result<(), String> {
-    conn.execute(
-        "UPDATE mission_records SET due=affordable_at WHERE waiting_question IS NOT NULL
-         AND EXISTS (SELECT 1 FROM _vapor_mission_answers a
-            WHERE a.id=waiting_question AND a.project=mission_records.project)",
-        &[],
+pub(crate) fn wake_local(conn: &SqliteConn, host: &str) -> Result<(), String> {
+    // Ordinary answers wake through their SQL trigger or the Forum event log.
+    // Only a conditional selection can become ready without another answer.
+    conn.execute_cached(
+        "UPDATE mission_records SET due=affordable_at WHERE host=?1 AND waiting_question IS NOT NULL
+         AND due IS NULL AND affordable_at IS NOT NULL AND EXISTS (
+            SELECT 1 FROM _vapor_mission_answers a JOIN plugin_forum__questions q ON q.id=a.id
+            WHERE a.id=waiting_question AND a.project=mission_records.project
+              AND json_type(q.envelope_json,'$.answer_selection')='object')",
+        &[host.into()],
     )?;
     Ok(())
 }
@@ -453,11 +457,7 @@ impl VaporStore {
             // this question until the person approves Forum uploads.
             if !conn
                 .query_cached(
-                    "SELECT 1 FROM _vapor_outbox WHERE namespace='plugin:forum'
-                 AND table_name='questions' AND pk=?1 AND EXISTS
-                 (SELECT 1 FROM _vapor_meta WHERE key='sync_account')
-                 AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
-                    OR local_seq IN (SELECT local_seq FROM _vapor_upload_ready))",
+                    "SELECT 1 FROM _vapor_pending_questions WHERE pk=?1",
                     &[question_id.into()],
                 )?
                 .is_empty()

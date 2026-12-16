@@ -110,7 +110,7 @@ USAGE:
       On a linked host the service shares status through Cloud Relay. --relay-content
       also lets the relay read live prompts and paths, which remote dispatch, Forum
       answers, and Mission steering need. --no-relay-content returns to status only.
-      An install with neither flag keeps the installed mode.
+      A reinstall keeps content sharing only for the same Vapor sign-in, relay, and host.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
       Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor login [--url https://vapor.town]

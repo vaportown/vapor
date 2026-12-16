@@ -61,6 +61,19 @@ WHERE q.answer IS NOT NULL AND q.requested_decision IS q.promoted_decision_id
       )
   );
 
+-- spec[impl sync.sealed.companion-cutover]
+-- Both a new selection and a waiting Mission need the same answer. A deferred
+-- choice can reach the relay on retry. A choice for another account, or one
+-- made local by a signed cutover, cannot.
+CREATE VIEW IF NOT EXISTS _vapor_pending_questions AS
+SELECT o.pk FROM _vapor_outbox o
+WHERE o.namespace='plugin:forum' AND o.table_name='questions'
+  AND NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_legacy_off')
+  AND EXISTS (SELECT 1 FROM _vapor_meta a WHERE a.key='sync_account'
+      AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
+           OR (o.local_seq IN (SELECT local_seq FROM _vapor_upload_ready)
+               AND a.value=(SELECT binding FROM _vapor_upload_grant))));
+
 -- A user choosing between known alternatives on two devices can race a second
 -- choice of the same revision. Wait for the relay's conditional write before a
 -- bound host uses the local selection. Local-only stores need no receipt.
@@ -74,10 +87,7 @@ JOIN plugin_forum__questions q ON q.id=a.id
 WHERE json_extract(q.envelope_json,'$.answer_selection') IS NULL
    OR NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_account')
    OR (NOT EXISTS (
-        SELECT 1 FROM _vapor_outbox o
-        WHERE o.namespace='plugin:forum' AND o.table_name='questions' AND o.pk=q.id
-          AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
-            OR o.local_seq IN (SELECT local_seq FROM _vapor_upload_ready))
+        SELECT 1 FROM _vapor_pending_questions WHERE pk=q.id
     ) AND NOT EXISTS (
         SELECT 1 FROM _vapor_sync_conflicts c
         WHERE c.namespace='plugin:forum' AND c.table_name='questions' AND c.pk=q.id

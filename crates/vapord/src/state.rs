@@ -8,6 +8,8 @@ mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
 mod health;
+mod lease_origins;
+pub(crate) use lease_origins::LocalLeases;
 mod rex_recovery;
 
 use std::borrow::Cow;
@@ -452,6 +454,7 @@ struct RuntimeNotes {
     claude_logins: crate::claude_login::LoginNotes,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     slot_switches: crate::slot_switch::SlotSwitchNotes,
+    local_leases: LocalLeases,
     trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
@@ -536,6 +539,7 @@ impl Default for RuntimeNotes {
             chapter_reads: Default::default(),
             limit_persist_pending: std::sync::atomic::AtomicBool::new(false),
             applying_reports: tokio::sync::Mutex::new(()),
+            local_leases: LocalLeases::default(),
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
@@ -914,9 +918,11 @@ impl DaemonState {
         host_id: HostId,
     ) -> io::Result<Self> {
         let mut ledger = PoolLedger::new();
+        let local_leases = LocalLeases::default();
         if let Some(ref path) = state_path {
             match load_snapshot(path) {
                 Ok(snapshot) => {
+                    local_leases.restore(&snapshot, &host_id);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
                         let watermark = raw.parse::<u64>().map_err(|_| {
                             io::Error::new(
@@ -963,7 +969,10 @@ impl DaemonState {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let state = Self {
             inner: Arc::new(DaemonStateInner {
-                runtime: Arc::default(),
+                runtime: Arc::new(RuntimeNotes {
+                    local_leases,
+                    ..RuntimeNotes::default()
+                }),
                 ledger: Arc::new(RwLock::new(ledger)),
                 tasks: Arc::new(StdRwLock::new(TaskStore::new())),
                 policy,
@@ -5751,8 +5760,20 @@ impl DaemonState {
         })
     }
 
-    /// Attempts to acquire a lease matching `req`, persisting and broadcasting on success.
+    pub(crate) fn local_leases(&self) -> &LocalLeases {
+        &self.inner.runtime.local_leases
+    }
+
+    /// Attempts to acquire a lease for a caller on this host.
     pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {
+        self.acquire_from(req, true).await
+    }
+
+    pub(crate) async fn acquire_from(
+        &self,
+        req: AcquireLeaseRequest,
+        local: bool,
+    ) -> io::Result<Option<Lease>> {
         let preferred_account = if self
             .inner
             .plugins
@@ -5817,6 +5838,9 @@ impl DaemonState {
                 strategy,
                 horizon.pressure,
             );
+            if let Some(lease) = &acquired {
+                self.local_leases().acquired(&ledger, lease, local);
+            }
             // Keep attribution anchored to the profile and native payer at lease acquisition.
             if let Some(lease) = &acquired
                 && let Some(account) = ledger.get_account(&lease.account_id)
@@ -5862,7 +5886,11 @@ impl DaemonState {
         let now = Self::now_secs();
         let renewed = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.renew(token, now, ttl_secs)
+            let renewed = ledger.renew(token, now, ttl_secs);
+            if renewed && let Some(lease) = ledger.get_lease(token) {
+                self.local_leases().renewed(lease);
+            }
+            renewed
         };
 
         if renewed {
@@ -5876,6 +5904,7 @@ impl DaemonState {
     pub async fn release_lease(&self, token: LeaseToken) -> io::Result<bool> {
         let released = {
             let mut ledger = self.inner.ledger.write().await;
+            self.local_leases().forget(token);
             ledger.release(token)
         };
 
@@ -5909,7 +5938,11 @@ impl DaemonState {
         let now = Self::now_secs();
         let expired = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.expire_stale(now)
+            let expired = ledger.expire_stale(now);
+            for lease in &expired {
+                self.local_leases().forget(lease.token);
+            }
+            expired
         };
 
         if !expired.is_empty() {
@@ -6275,7 +6308,12 @@ impl DaemonState {
         let _guard = self.inner.persist_lock.lock().await;
         // The ledger carries readiness saved under timed restrictions. Plugin facets
         // are saved by their own store and only applied to presentation snapshots.
-        let snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
+        let snapshot = {
+            let ledger = self.inner.ledger.read().await;
+            let mut snapshot = ledger.snapshot(Self::now_secs());
+            self.local_leases().save(&mut snapshot, self.host_id())?;
+            snapshot
+        };
         crate::blocking::run(move || save_snapshot_atomic(&path, &snapshot))
             .await
             .map_err(io::Error::other)?

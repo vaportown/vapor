@@ -342,6 +342,13 @@ impl VaporStore {
             // leave the previous upload authorization in place.
             // spec[impl sync.sealed.companion-cutover]
             if group::legacy_ended(chain) {
+                if !crate::session_views::checked_epoch(conn)? {
+                    return Err(BAD_HEAD.into());
+                }
+                conn.exec_batch(
+                    "INSERT OR IGNORE INTO view_witness.sync_denials_v1(key)
+                                 VALUES('sync_legacy_off');",
+                )?;
                 conn.execute(
                     "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('sync_legacy_off','1')",
                     &[],
