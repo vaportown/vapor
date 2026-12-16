@@ -765,7 +765,8 @@ impl RunnerConfig {
 
     pub(crate) fn wants_approval_hook(&self) -> bool {
         self.defaults_to_auto_review()
-            && crate::approvals::hook_defaults(self.provider, &self.extra_args).is_some()
+            && (crate::approvals::hook_defaults(self.provider, &self.extra_args).is_some()
+                || self.mission_run_id.is_some())
     }
 
     fn permits_judge_prewarm(&self) -> bool {
@@ -1038,10 +1039,11 @@ impl LivePty {
             .then(|| vapor_providers::claude::named_conversation(&spec.argv))
             .flatten();
         let explicit_id = if provider == ProviderKind::Claude && named.is_none() {
-            let options: Vec<_> = vapor_providers::primer::launch_options(provider, &spec.argv)
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let options: Vec<_> =
+                crate::trail::launch_options_without_vapor_flags(provider, &spec.argv)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
             vapor_providers::trail::new_claude_id(&options)
         } else {
             None
@@ -12368,6 +12370,240 @@ mod tests {
             launch(&agy, &["--model", "gemini-4-neon"], ApprovalMode::Off, true),
             vec!["--model", "gemini-4-neon"]
         );
+    }
+
+    #[test]
+    fn mission_passes_use_native_auto_review_and_preserve_metering_unless_private_mailbox() {
+        use crate::approvals::{ApprovalMode, CODEX_AUTO_REVIEW_ARGS};
+
+        let codex = codex_account("codex:local", "Local", Path::new("/fixture/codex"), false);
+        let claude = claude_account(
+            "claude:local",
+            Path::new("/fixture/claude"),
+            AccountReadiness::Ready,
+        );
+        let mut agy = codex_account(
+            "antigravity:local",
+            "Local",
+            Path::new("/fixture/agy"),
+            false,
+        );
+        agy.provider = ProviderKind::Antigravity;
+
+        let build = |account: &AccountRecord,
+                     model: &str,
+                     extra: &[&str],
+                     private_mailbox: bool,
+                     native_auto_review: bool,
+                     primer: bool,
+                     initial: bool| {
+            let mut config = RunnerConfig::new(account.provider, "/fixture/project");
+            config.mission_run_id = Some("run-1".into());
+            config.private_mailbox = private_mailbox;
+            config.approvals.mode = ApprovalMode::Auto;
+            config.native_auto_review = native_auto_review;
+            config.primer = primer;
+            config.initial_prompt = Some("Mission: report".into());
+            config.model = Some(model.into());
+            config.extra_args = extra.iter().map(ToString::to_string).collect();
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            runner.build_spawn_spec_with_hook(account, initial).unwrap()
+        };
+
+        let codex_effort = ["-c", r#"model_reasoning_effort="persistent""#];
+        for initial in [true, false] {
+            let (codex_plain, _) = build(
+                &codex,
+                "gpt-6.3-astra",
+                &codex_effort,
+                false,
+                false,
+                false,
+                initial,
+            );
+            let (codex_auto, _) = build(
+                &codex,
+                "gpt-6.3-astra",
+                &codex_effort,
+                false,
+                true,
+                false,
+                initial,
+            );
+            assert_eq!(&codex_auto.argv[..2], ["--model", "gpt-6.3-astra"]);
+            assert_eq!(&codex_auto.argv[2..8], CODEX_AUTO_REVIEW_ARGS);
+            assert_eq!(&codex_auto.argv[8..10], codex_effort);
+            assert_eq!(
+                crate::trail::local_subscription(&codex_auto, ProviderKind::Codex),
+                crate::trail::local_subscription(&codex_plain, ProviderKind::Codex),
+            );
+            let (codex_private, _) = build(
+                &codex,
+                "gpt-6.3-astra",
+                &codex_effort,
+                true,
+                true,
+                false,
+                initial,
+            );
+            assert_eq!(codex_private.argv, codex_plain.argv);
+        }
+        let (codex_primed, _) = build(
+            &codex,
+            "gpt-6.3-astra",
+            &codex_effort,
+            false,
+            true,
+            true,
+            true,
+        );
+        let (codex_primed_plain, _) = build(
+            &codex,
+            "gpt-6.3-astra",
+            &codex_effort,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(
+            crate::trail::local_subscription(&codex_primed, ProviderKind::Codex),
+            crate::trail::local_subscription(&codex_primed_plain, ProviderKind::Codex),
+        );
+
+        let claude_effort = ["--effort", "high"];
+        for initial in [true, false] {
+            let (claude_plain, _) = build(
+                &claude,
+                "claude-fable-20-1",
+                &claude_effort,
+                false,
+                false,
+                false,
+                initial,
+            );
+            let (claude_auto, claude_route) = build(
+                &claude,
+                "claude-fable-20-1",
+                &claude_effort,
+                false,
+                true,
+                false,
+                initial,
+            );
+            assert_eq!(claude_route, ReviewRoute::Native);
+            assert_eq!(
+                &claude_auto.argv[..6],
+                [
+                    "--model",
+                    "claude-fable-20-1",
+                    "--permission-mode",
+                    "auto",
+                    "--effort",
+                    "high",
+                ]
+            );
+            let settings_idx = claude_auto
+                .argv
+                .iter()
+                .position(|arg| arg == "--settings")
+                .expect("merged Vapor settings");
+            assert!(
+                vapor_providers::approval_hook::is_vapor_claude_settings(
+                    &claude_auto.argv[settings_idx + 1]
+                ),
+                "{:?}",
+                claude_auto.argv
+            );
+            assert_eq!(
+                crate::trail::local_subscription(&claude_auto, ProviderKind::Claude),
+                crate::trail::local_subscription(&claude_plain, ProviderKind::Claude),
+            );
+            let claude_opts: Vec<_> = crate::trail::launch_options_without_vapor_flags(
+                ProviderKind::Claude,
+                &claude_auto.argv,
+            )
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            assert!(
+                vapor_providers::trail::new_claude_id(&claude_opts).is_some(),
+                "Claude Mission pass with native auto-review must keep --session-id: {claude_opts:?}"
+            );
+            let (claude_private, claude_private_route) = build(
+                &claude,
+                "claude-fable-20-1",
+                &claude_effort,
+                true,
+                true,
+                false,
+                initial,
+            );
+            assert_eq!(claude_private_route, ReviewRoute::Terminal);
+            assert_eq!(claude_private.argv, claude_plain.argv);
+        }
+        let (claude_primed, _) = build(
+            &claude,
+            "claude-fable-20-1",
+            &claude_effort,
+            false,
+            true,
+            true,
+            true,
+        );
+        let claude_primed_opts: Vec<_> = crate::trail::launch_options_without_vapor_flags(
+            ProviderKind::Claude,
+            &claude_primed.argv,
+        )
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(
+            vapor_providers::trail::new_claude_id(&claude_primed_opts).is_some(),
+            "primed Claude Mission pass with native auto-review must keep --session-id: {claude_primed_opts:?}"
+        );
+
+        let agy_effort = ["--effort", "high"];
+        let (agy_plain, _) = build(
+            &agy,
+            "gemini-4-neon",
+            &agy_effort,
+            false,
+            false,
+            false,
+            false,
+        );
+        let (agy_auto, agy_route) = build(
+            &agy,
+            "gemini-4-neon",
+            &agy_effort,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(agy_route, ReviewRoute::Native);
+        assert_eq!(agy_auto.argv[0], "--add-dir");
+        assert!(
+            vapor_providers::approval_hook::is_vapor_agy_hook_dir(&agy_auto.argv[1]),
+            "{:?}",
+            agy_auto.argv
+        );
+        assert_eq!(
+            &agy_auto.argv[2..],
+            [
+                "--model",
+                "gemini-4-neon",
+                "--mode",
+                "auto",
+                "--effort",
+                "high"
+            ]
+        );
+        let (agy_private, agy_private_route) =
+            build(&agy, "gemini-4-neon", &agy_effort, true, true, false, false);
+        assert_eq!(agy_private_route, ReviewRoute::Terminal);
+        assert_eq!(agy_private.argv, agy_plain.argv);
     }
 
     #[test]
