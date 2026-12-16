@@ -15,7 +15,9 @@ use vapor_proto::{AccountReadiness, AccountRecord, BasisPoints, ModelTier, Provi
 
 use crate::{
     app::{ActivePane, TuiState, observed_usage},
-    graphics::{GraphicsMode, encode_kitty_png, render_capacity_gauge_pixmap, usage_gradient_rgb},
+    graphics::{
+        GraphicsMode, KittyImage, Overlay, render_capacity_gauge_pixmap, usage_gradient_rgb,
+    },
 };
 
 use vapor_proto::surface;
@@ -39,7 +41,6 @@ const PILL_CLAUDE: Color = color(surface::CLAUDE);
 const PILL_CODEX: Color = color(surface::CODEX);
 const PILL_AGY: Color = color(surface::ANTIGRAVITY);
 
-const KITTY_HEADER_GAUGE_ID: u32 = 1;
 const KITTY_GAUGE_COLS: u16 = 20;
 const MIN_GAUGE_WIDTH: u16 = 58;
 
@@ -159,61 +160,63 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     draw_footer(frame, root[2], state, can_reset);
 }
 
-/// Return the icons and readiness gauge for the frame the terminal just drew.
+/// Return the placements for diagnostics and the headless rendering tests.
 pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
-    if state.reviewing_mission()
+    let commands = kitty_overlay(state, area).changes(&Overlay::default());
+    (!commands.is_empty()).then_some(commands)
+}
+
+pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
+    let mut out = Overlay::default();
+    if state.graphics_mode != GraphicsMode::KittyGraphics
+        || state.editor != InputMode::Normal
+        || state.reviewing_mission()
         || state.workflows.is_some()
         || state.apps.is_some()
         || state.chapters.is_some()
+        || area.height < 6
     {
-        return None;
+        return out;
     }
-    if state.graphics_mode != GraphicsMode::KittyGraphics || area.height < 6 {
-        return None;
-    }
-
-    if state.workspace != WorkspaceTab::Pool {
-        let mut out = state.attachment_overlay().unwrap_or_default();
-        if let Some(file) = state.file_overlay() {
-            out.push_str(&file);
+    if state.workspace == WorkspaceTab::Pool {
+        if area.width >= MIN_GAUGE_WIDTH {
+            pool_gauge(state, area, &mut out);
         }
-        if area.width < 48 {
-            return (!out.is_empty()).then_some(out);
-        }
-        out.push_str(&state.canvas.borrow().overlay().unwrap_or_default());
-        for (col, row, sha) in crate::workspace::visible_icons(state, area) {
-            if let Some(encoded) = state.icons.get(sha) {
-                use std::fmt::Write;
-                let _ = write!(out, "\x1b[s\x1b[{row};{col}H{encoded}\x1b[u");
+    } else {
+        state.attachment_overlay(&mut out);
+        state.file_overlay(&mut out);
+        state.canvas.borrow().overlay(&mut out);
+        let ctx = state.frame.borrow();
+        for (area, sha) in &ctx.session_icons {
+            if let Some(image) = state.icons.get(sha) {
+                out.place(image, *area);
             }
         }
-        return (!out.is_empty()).then_some(out);
-    }
-    let mut out = String::new();
-    if area.width >= MIN_GAUGE_WIDTH
-        && let Some(gauge) = pool_gauge(state, area)
-    {
-        out.push_str(&gauge);
     }
     crate::provider_marks::append(&mut out, &state.frame.borrow().provider_marks);
-    (!out.is_empty()).then_some(out)
+    out
 }
 
-fn pool_gauge(state: &TuiState, area: Rect) -> Option<String> {
+fn pool_gauge(state: &TuiState, area: Rect, out: &mut Overlay) {
     let (_, Some(available)) = readiness(&state.snapshot.accounts) else {
-        return None;
+        return;
     };
-    let pixmap = render_capacity_gauge_pixmap(220, 22, available, surface::ACCENT.rgb)?;
-    let encoded = encode_kitty_png(KITTY_HEADER_GAUGE_ID, &pixmap, KITTY_GAUGE_COLS, 1).ok()?;
-
-    // Place inside the right side of the 3-row header border (1-based ANSI cursor coordinates).
-    let row = area.y.saturating_add(2);
-    let col = area
-        .x
-        .saturating_add(area.width)
-        .saturating_sub(KITTY_GAUGE_COLS + 1);
-
-    Some(format!("\x1b[s\x1b[{row};{col}H{encoded}\x1b[u"))
+    let mut cache = state.gauge.borrow_mut();
+    if cache
+        .as_ref()
+        .is_none_or(|(previous, _)| *previous != available)
+    {
+        let Some(gauge) = render_capacity_gauge_pixmap(220, 22, available, surface::ACCENT.rgb)
+            .and_then(|pixmap| KittyImage::new(1, &pixmap))
+        else {
+            return;
+        };
+        *cache = Some((available, gauge));
+    }
+    if let Some((_, gauge)) = &*cache {
+        let x = area.right().saturating_sub(KITTY_GAUGE_COLS + 2);
+        out.place(gauge, Rect::new(x, area.y + 1, KITTY_GAUGE_COLS, 1));
+    }
 }
 
 // spec[impl ui.action.gesture]
@@ -381,6 +384,11 @@ fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
             .split(area)
     };
 
+    state.record(chunks[0], crate::pointer::WidgetId::Pool(ActivePane::Pool));
+    state.record(
+        chunks[1],
+        crate::pointer::WidgetId::Pool(ActivePane::Sessions),
+    );
     draw_pool_table(frame, chunks[0], state, ranked);
     draw_sessions_table(frame, chunks[1], state);
 }
@@ -709,6 +717,19 @@ fn pool_table(
     }
     let mut cursor = TableState::default().with_selected(selected.min(count - 1));
     frame.render_stateful_widget(table.row_highlight_style(style), area, &mut cursor);
+    let body = Rect::new(
+        area.x,
+        area.y.saturating_add(1),
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    state.document(
+        frame,
+        crate::scroll::Pane::Pool(pane),
+        body,
+        cursor.offset(),
+        count,
+    );
     for (i, index) in (cursor.offset()..count)
         .take(usize::from(area.height.saturating_sub(1)))
         .enumerate()
@@ -1108,7 +1129,13 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
         WorkspaceTab::Plugins if state.workspace_page.is_some() => {
             keys.extend(["Esc pages", "j/k scroll"]);
         }
+        WorkspaceTab::Plugins if state.lifecycle_focused && !state.plugins.is_empty() => {
+            keys.extend(["Tab pages", "j/k scroll"]);
+        }
         WorkspaceTab::Plugins if !state.workspace_pages.is_empty() => {
+            if !state.plugins.is_empty() {
+                keys.push("Tab plugins");
+            }
             keys.extend(["Enter open", "j/k select page"]);
         }
         WorkspaceTab::Plugins => keys.push("4 refresh"),

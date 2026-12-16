@@ -6,8 +6,8 @@
 
 use super::{SessionSource, TuiAction, TuiState};
 use crate::{
-    GraphicsMode,
     document::{Document, row_starts},
+    graphics::{KittyImage, Overlay},
     pointer::WidgetId,
     ui::color,
 };
@@ -31,6 +31,20 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
+    pub(super) fn at_edge(&self, key: Key) -> bool {
+        self.width > 0
+            && match key {
+                Key::Up | Key::PageUp => self.offset == 0,
+                Key::Down | Key::PageDown => self.offset == self.last,
+                _ => false,
+            }
+    }
+
+    pub(super) fn start_at_end(&mut self) {
+        self.offset = usize::MAX;
+        self.last = usize::MAX;
+    }
+
     pub(crate) fn key(&mut self, key: Key) -> bool {
         self.offset = match key {
             Key::Home => 0,
@@ -44,10 +58,7 @@ impl Reading {
         true
     }
 
-    pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect, body: &Document) {
-        if area.is_empty() {
-            return;
-        }
+    pub(super) fn layout(&mut self, area: Rect, body: &Document) {
         let width = usize::from(area.width);
         let body = body.for_width(width);
         let bottom = self.offset > 0 && self.offset == self.last;
@@ -69,6 +80,15 @@ impl Reading {
         } else {
             self.offset.min(self.last)
         };
+    }
+
+    pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect, body: &Document) {
+        if area.is_empty() {
+            return;
+        }
+        self.layout(area, body);
+        let visible = usize::from(area.height);
+        let body = body.for_width(self.width);
         let lines = (self.offset..(self.offset + visible).min(self.starts.len()))
             .map(|idx| body.row(&self.starts, idx))
             .collect::<Vec<_>>();
@@ -99,9 +119,8 @@ impl std::fmt::Debug for Original {
 
 pub enum Preview {
     Image {
-        encoded: String,
-        width: u32,
-        height: u32,
+        pixels: tiny_skia::Pixmap,
+        image: KittyImage,
     },
     Saved(String),
     Missing,
@@ -120,14 +139,14 @@ pub fn preview_png(query: &AttachmentQuery, report: &AttachmentReport) -> Option
     let data = base64::engine::general_purpose::STANDARD
         .decode(&report.base64)
         .ok()?;
-    decode_preview(&data, Some(&report.media_type), 0x56415052)
+    decode_preview(&data, Some(&report.media_type), 9)
 }
 
 pub fn file_png(data: &[u8]) -> Option<Preview> {
-    decode_preview(data, None, 0x56415046)
+    decode_preview(data, None, 10)
 }
 
-fn decode_preview(data: &[u8], mime: Option<&str>, image_id: u32) -> Option<Preview> {
+fn decode_preview(data: &[u8], mime: Option<&str>, slot: u8) -> Option<Preview> {
     use tiny_skia::{Pixmap, PixmapPaint, Transform};
     let pixmap = raster::decode(data, mime)?;
     let (w, h) = (pixmap.width(), pixmap.height());
@@ -143,11 +162,10 @@ fn decode_preview(data: &[u8], mime: Option<&str>, image_id: u32) -> Option<Prev
         Transform::from_scale(scale, scale),
         None,
     );
-    let encoded = crate::graphics::encode_kitty_png(image_id, &thumbnail, 1, 1).ok()?;
+    let image = KittyImage::new(slot, &thumbnail)?;
     Some(Preview::Image {
-        encoded,
-        width,
-        height,
+        pixels: thumbnail,
+        image,
     })
 }
 
@@ -407,33 +425,55 @@ impl TuiState {
             frame.render_widget(Line::styled(label, accent), area);
             area.y += 1;
             area.height -= 1;
-            let hint = match reading.preview.as_deref() {
-                Some(Preview::Image { width, height, .. })
-                    if self.graphics_mode == GraphicsMode::KittyGraphics =>
-                {
-                    let rows = (area.height / 2).clamp(1, 9);
-                    let cols =
-                        (rows as u32 * 2 * width / height).clamp(1, u32::from(area.width)) as u16;
-                    let rows =
-                        (u32::from(cols) * height / (width * 2)).clamp(1, u32::from(rows)) as u16;
-                    self.frame.borrow_mut().attachment =
-                        Some(Rect::new(area.x, area.y, cols, rows));
-                    area.y += rows;
-                    area.height -= rows;
+            let preview = reading.preview.as_deref();
+            let hint = match preview {
+                Some(Preview::Image { pixels, .. }) => {
+                    let room = Rect {
+                        height: (area.height / 2).clamp(1, 9),
+                        ..area
+                    };
+                    let target = crate::canvas::fit(room, pixels.width(), pixels.height());
+                    crate::canvas::draw_pixels(frame, target, pixels);
+                    self.frame.borrow_mut().attachment = Some(target);
+                    area.y += target.height;
+                    area.height -= target.height;
                     "s Save copy"
                 }
                 Some(Preview::Missing) => "Unavailable · s Save copy",
                 Some(Preview::Saved(path)) => path.as_str(),
                 _ if reading.media.is_some() => "Opening attachment…",
-                _ if self.graphics_mode == GraphicsMode::KittyGraphics => "m Preview  s Save copy",
-                _ => "s Save copy",
+                _ => "m Preview  s Save copy",
             };
             let controls = if count > 1 {
                 format!("[] Next  {hint}")
             } else {
                 hint.to_string()
             };
-            frame.render_widget(Line::styled(controls, muted), area);
+            let controls = crate::forum_panel::clean(&controls, false);
+            frame.render_widget(Line::styled(controls.as_str(), muted), area);
+            let mut button = |text: &str, command| {
+                if let Some(start) = controls.find(text) {
+                    use unicode_width::UnicodeWidthStr;
+                    let width = text.width();
+                    let col = controls[..start].width();
+                    if col + width <= usize::from(area.width) {
+                        let target = WidgetId::Attachment(Key::Char(command), item.id.clone());
+                        let rect = Rect::new(area.x + col as u16, area.y, width as u16, 1);
+                        frame.render_widget(
+                            Line::styled(text, if self.hovered(&target) { accent } else { muted }),
+                            rect,
+                        );
+                        self.record(rect, target);
+                    }
+                }
+            };
+            if count > 1 {
+                button("[] Next", ']');
+            }
+            if reading.media.is_none() && !matches!(preview, Some(Preview::Saved(_))) {
+                button("m Preview", 'm');
+                button("s Save copy", 's');
+            }
             area.y += 1;
             area.height -= 1;
         }
@@ -462,31 +502,41 @@ impl TuiState {
             area.height -= 1;
         }
         self.record(area, WidgetId::Original);
-        reading.reading.borrow_mut().draw(frame, area, body);
+        let mut page = reading.reading.borrow_mut();
+        page.draw(frame, area, body);
+        self.document(
+            frame,
+            crate::scroll::Pane::Original,
+            area,
+            page.offset,
+            page.starts.len(),
+        );
         true
     }
 
-    pub(crate) fn attachment_overlay(&self) -> Option<String> {
-        let rect = self.frame.borrow().attachment?;
-        self.current_original()?.preview.as_deref()?.overlay(rect)
+    pub(crate) fn seek_original(&self, offset: usize) {
+        if let Some(reading) = self.current_original() {
+            let mut page = reading.reading.borrow_mut();
+            page.offset = offset.min(page.last);
+        }
     }
-}
 
-impl Preview {
-    pub(crate) fn overlay(&self, rect: Rect) -> Option<String> {
-        let Preview::Image { encoded, .. } = self else {
+    pub(crate) fn attachment_click(&mut self, key: Key, id: &str) -> Option<TuiAction> {
+        let reading = self.current_original()?;
+        let shown = reading.report.as_ref()?.attachments.get(reading.index)?;
+        if shown.id != id {
             return None;
-        };
-        let payload = encoded.replacen(
-            ",c=1,r=1,",
-            &format!(",c={},r={},", rect.width, rect.height),
-            1,
-        );
-        Some(format!(
-            "\x1b[s\x1b[{};{}H{payload}\x1b[u",
-            rect.y + 1,
-            rect.x + 1
-        ))
+        }
+        self.original_key(key)
+    }
+
+    pub(crate) fn attachment_overlay(&self, out: &mut Overlay) {
+        if let Some(rect) = self.frame.borrow().attachment
+            && let Some(Preview::Image { image, .. }) =
+                self.current_original().and_then(|o| o.preview.as_deref())
+        {
+            out.place(image, rect);
+        }
     }
 }
 
@@ -538,14 +588,17 @@ fn preview_common_web_images_in_kitty_and_reject_a_mismatched_type() {
         assert!(first.red() > 220 && first.green() < 30 && first.blue() < 30);
         assert!(raster::decode(&bytes, Some("image/png")).is_none());
         let Some(Preview::Image {
-            encoded,
-            width: w,
-            height: 1,
+            image,
+            pixels: thumbnail,
         }) = file_png(&bytes)
         else {
             panic!("no preview for {mime}")
         };
-        assert_eq!(w, width);
+        assert_eq!((thumbnail.width(), thumbnail.height()), (width, 1));
+        let mut overlay = Overlay::default();
+        overlay.place(&image, Rect::new(0, 0, 1, 1));
+        let encoded = overlay.changes(&Overlay::default());
+        assert!(encoded.contains("f=100"));
         assert!(!encoded.contains(pixels));
         assert!(file_png(&bytes[..bytes.len() / 2]).is_none());
     }

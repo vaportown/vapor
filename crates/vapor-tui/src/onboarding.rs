@@ -59,6 +59,7 @@ pub struct Panel {
     details: bool,
     offset: u16,
     last: u16,
+    visible: u16,
     targets: Vec<(Rect, KeyCode)>,
 }
 
@@ -69,6 +70,7 @@ impl Panel {
             details: false,
             offset: 0,
             last: 0,
+            visible: 0,
             targets: Vec::new(),
         }
     }
@@ -108,12 +110,13 @@ impl Panel {
                 Char('r'),
             ) => Action::Retry,
             (Step::AddHarnesses | Step::SignIn | Step::Unavailable, Char('f')) => Action::Import,
-            (_, Up | PageUp) => {
-                self.offset = self.offset.saturating_sub(1);
-                return None;
-            }
-            (_, Down | PageDown) => {
-                self.offset = self.offset.saturating_add(1).min(self.last);
+            (_, Up | PageUp | Down | PageDown | Home | End) => {
+                self.offset = crate::scroll::position(
+                    key,
+                    self.offset.into(),
+                    self.last.into(),
+                    self.visible.into(),
+                )? as u16;
                 return None;
             }
             _ => return None,
@@ -309,6 +312,7 @@ impl Panel {
             rect.y = rect.y.saturating_add(bottom);
         }
         self.last = rows.saturating_sub(body);
+        self.visible = body;
         self.offset = self.offset.min(self.last);
         frame.render_widget(
             Block::default().style(Style::new().bg(color(surface::PANEL))),

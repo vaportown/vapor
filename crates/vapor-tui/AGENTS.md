@@ -13,6 +13,8 @@
 | `src/ui.rs` | Root 3-band layout, header, pool split view, footer shortcuts, OSC 8 page links, and Kitty gauge placement | `draw_frame`, `workspace_areas`, `render_kitty_overlay`, `shortcut_rows`, `page_hyperlink` |
 | `src/workspace.rs` | Sessions, Forum, Missions, and Plugins tab renderers, context menu items, and composer draft transforms | `draw`, `DRAFT_ACTIONS`, `draft_action_label`, `menu_items`, `ForumIndexScroll`, `visible_icons` |
 | `src/pointer.rs` | Frame-scoped mouse hit testing and hover/click/scroll dispatch | `WidgetId`, `FrameCtx`, `TuiState::handle_mouse` |
+| `src/scroll.rs` | Visible rows, page distances, scrollbar geometry and wheel events | `Pane`, `position`, `track` |
+| `src/app/navigation.rs` | Route scroll gestures and page boundaries to the active workspace | `scroll_workspace`, `session_page`, `seek` |
 | `src/graphics.rs` | `tiny-skia` 2D vector gauges and sparklines, Kitty Graphics PNG chunking, DEC 2026 sync, and OSC 8 links | `GraphicsMode`, `detect_graphics_mode`, `render_capacity_gauge_pixmap`, `encode_kitty_png`, `encode_osc8_link` |
 | `src/canvas.rs` | Bounded raster cache and half-block fallback for `ViewNode::Canvas2D` plugin surfaces | `CanvasCache`, `find`, `draw` |
 | `src/compose.rs` | Byte-offset Markdown draft editor with undo history and cursor wrapping | `ComposerEdit`, `EditorView`, `LineTone` |
@@ -54,7 +56,7 @@
 
 - **No blocking I/O on the terminal thread.** `run_tui_with_updates` polls input at `tick_rate` (default 250 ms) and refreshes snapshots at `refresh_interval` (default 2 s), skipping daemon refreshes while `state.voice.recording()` is true. All network and daemon work happens through `TuiAction` callbacks or background update channels.
 - **Synchronized frames.** `render_synchronized_frame` wraps every draw, OSC 8 write, and Kitty overlay update in DEC Mode 2026 (`graphics::SYNC_BEGIN` / `graphics::SYNC_END`).
-- **Diff Kitty overlays before emitting.** `render_synchronized_frame` compares the newly computed Kitty command string against the previous frame and only writes `encode_kitty_delete_all()` plus new APC chunks (4,096 base64 bytes per chunk) when the overlay changed.
+- **Diff Kitty overlays before emitting.** `Overlay::changes` reuses unchanged images when their placement moves. Free only IDs allocated by this process. Paint labels and cell previews underneath so a terminal that ignores Kitty commands still shows useful content.
 - **Cache wrapped line indices.** `forum_thread::ThreadView`, `document::Document`, and `canvas::CanvasCache` cache width-dependent layout so idle ticks and scroll events visit only visible rows instead of re-wrapping full transcripts.
 - **Terminal restoration on exit and external editor handoff.** `TerminalGuard` restores raw mode, alternate screen, mouse capture, bracketed paste, keyboard enhancement flags, and Kitty graphics on drop. `Ctrl-G` drops `TerminalGuard`, runs `external_editor::edit`, re-enters `TerminalGuard`, clears cached overlays, and forces `terminal.clear()`.
 
@@ -83,9 +85,9 @@ With `just` 1.29 or later, run every journey that names `vapor-tui` in its repla
 ```bash
 just vlint-walks
 just vlint-walks find-session inspect-pool read-forum
-just vlint-walks find-session terminal-pointer steer-mission
+just vlint-walks find-session terminal-pointer steer-mission scroll-terminal
 ```
 
-The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. It uses synthetic data with the terminal renderer and runs headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
+The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. Use `just vlint-walks scroll-terminal` to replay wheel input, page keys, resizing and returning from a later Forum page. These journeys use synthetic data with the terminal renderer and run headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
 
 The first command includes `first-run` and `native-apps`. For `mission-lifecycle` and `trail-budget`, [build the CLI and daemon and stage Trail](../../AGENTS.md#terminal-session-replays-and-ui-token-generation) before running `vlint walk --all`.

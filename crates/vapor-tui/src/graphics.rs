@@ -58,7 +58,19 @@ where
 
     let is_non_empty = |key: &str| get_env(key).is_some_and(|v| !v.trim().is_empty());
 
-    if is_non_empty("REX_SESSION")
+    // TERM describes the receiver. Environment variables from an outer
+    // Kitty or Rex survive inside multiplexers without graphics passthrough.
+    let term = get_env("TERM").unwrap_or_default().to_ascii_lowercase();
+    if is_non_empty("TMUX")
+        || is_non_empty("STY")
+        || term == "dumb"
+        || term.starts_with("screen")
+        || term.starts_with("tmux")
+    {
+        return GraphicsMode::UnicodeTruecolor;
+    }
+    if matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty")
+        || is_non_empty("REX_SESSION")
         || is_non_empty("REX_SERVER")
         || is_non_empty("REX_BLOCK")
         || is_non_empty("KITTY_WINDOW_ID")
@@ -68,7 +80,9 @@ where
 
     if let Some(term_program) = get_env("TERM_PROGRAM")
         && (term_program.eq_ignore_ascii_case("ghostty")
-            || term_program.eq_ignore_ascii_case("wezterm"))
+            || term_program.eq_ignore_ascii_case("wezterm")
+            || term_program.eq_ignore_ascii_case("kitty")
+            || term_program.eq_ignore_ascii_case("rex"))
     {
         return GraphicsMode::KittyGraphics;
     }
@@ -378,41 +392,136 @@ pub fn render_pool_sparkline_pixmap(
     Some(pixmap)
 }
 
-/// Encodes a `tiny_skia::Pixmap` as a chunked Kitty Graphics Protocol PNG sequence.
-///
-/// Splits base64-encoded PNG data into `<= 4096`-byte chunks using
-/// `\x1b_Ga=T,f=100,i={id},c={cols},r={rows},q=2,m={more};{chunk}\x1b\\`.
+/// Base64 bytes from a bounded, locally rendered pixmap. Never splice an
+/// untrusted escape sequence or opaque service response into the terminal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KittyImage {
+    id: u32,
+    data: std::sync::Arc<str>,
+}
+
+impl std::fmt::Debug for KittyImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KittyImage")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KittyImage {
+    /// Reserve disjoint slots for the gauge, canvas, six provider marks,
+    /// attachment, file, and the bounded session icon cache.
+    pub(crate) fn new(slot: u8, pixmap: &Pixmap) -> Option<Self> {
+        let id = 0x4000_0000 | ((std::process::id() & 0x003f_ffff) << 8) | u32::from(slot);
+        Self::encode(id, pixmap).ok()
+    }
+
+    fn encode(id: u32, pixmap: &Pixmap) -> Result<Self, String> {
+        let bytes = pixmap
+            .encode_png()
+            .map_err(|err| format!("failed to encode pixmap to PNG: {err}"))?;
+        Ok(Self {
+            id,
+            data: base64::engine::general_purpose::STANDARD
+                .encode(bytes)
+                .into(),
+        })
+    }
+
+    fn transmit(&self, out: &mut String, cols: u16, rows: u16) {
+        use std::fmt::Write;
+        let mut parts = self.data.as_bytes().chunks(KITTY_CHUNK_SIZE);
+        let _ = write!(
+            out,
+            "\x1b_Ga=T,f=100,i={},c={cols},r={rows},C=1,q=2,",
+            self.id
+        );
+        while let Some(part) = parts.next() {
+            let _ = write!(
+                out,
+                "m={};{}\x1b\\",
+                u8::from(parts.len() > 0),
+                std::str::from_utf8(part).expect("base64 is ASCII")
+            );
+            if parts.len() > 0 {
+                out.push_str("\x1b_G");
+            }
+        }
+    }
+}
+
+/// Encode a PNG in at most 4,096 base64 bytes per command. Suppress cursor
+/// movement and terminal replies so output never becomes editor input.
 pub fn encode_kitty_png(
     image_id: u32,
     pixmap: &Pixmap,
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
-    let png_bytes = pixmap
-        .encode_png()
-        .map_err(|err| format!("failed to encode pixmap to PNG: {err}"))?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-    let chunks: Vec<&str> = b64
-        .as_bytes()
-        .chunks(KITTY_CHUNK_SIZE)
-        .map(|chunk| std::str::from_utf8(chunk).expect("base64 is valid ASCII"))
-        .collect();
+    let image = KittyImage::encode(image_id, pixmap)?;
+    let mut out = String::new();
+    image.transmit(&mut out, cols, rows);
+    Ok(out)
+}
 
-    let mut out = String::with_capacity(b64.len() + chunks.len() * 48);
-    let last_idx = chunks.len().saturating_sub(1);
+/// Keep only the placements Vapor owns on the current alternate screen.
+/// Position-only changes reuse the transmitted pixels. Empty frames never
+/// send graphical commands to a plain terminal, including on panic or exit.
+#[derive(Default)]
+pub(crate) struct Overlay {
+    images: std::collections::BTreeMap<u32, (KittyImage, Vec<ratatui::layout::Rect>)>,
+}
 
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let more = u8::from(idx < last_idx);
-        if idx == 0 {
-            out.push_str(&format!(
-                "\x1b_Ga=T,f=100,i={image_id},c={cols},r={rows},q=2,m={more};{chunk}\x1b\\"
-            ));
-        } else {
-            out.push_str(&format!("\x1b_Gm={more};{chunk}\x1b\\"));
+impl Overlay {
+    pub(crate) fn place(&mut self, image: &KittyImage, rect: ratatui::layout::Rect) {
+        if !rect.is_empty() {
+            self.images
+                .entry(image.id)
+                .or_insert_with(|| (image.clone(), vec![]))
+                .1
+                .push(rect);
         }
     }
 
-    Ok(out)
+    pub(crate) fn changes(&self, previous: &Self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (&id, old) in &previous.images {
+            let next = self.images.get(&id);
+            if next != Some(old) {
+                // Lowercase removes placements. Uppercase also frees image data.
+                let which = if next.is_some_and(|(img, _)| img == &old.0) {
+                    'i'
+                } else {
+                    'I'
+                };
+                let _ = write!(out, "\x1b_Ga=d,d={which},i={id},q=2\x1b\\");
+            }
+        }
+        for (&id, current) in &self.images {
+            let old = previous.images.get(&id);
+            if old == Some(current) {
+                continue;
+            }
+            let (image, rects) = current;
+            let mut sent = old.is_some_and(|(prev, _)| prev == image);
+            for rect in rects {
+                let _ = write!(out, "\x1b[s\x1b[{};{}H", rect.y + 1, rect.x + 1);
+                if sent {
+                    let _ = write!(
+                        out,
+                        "\x1b_Ga=p,i={id},c={},r={},C=1,q=2;\x1b\\",
+                        rect.width, rect.height
+                    );
+                } else {
+                    image.transmit(&mut out, rect.width, rect.height);
+                    sent = true;
+                }
+                out.push_str("\x1b[u");
+            }
+        }
+        out
+    }
 }
 
 /// Returns the Kitty Graphics Protocol command to delete all placed images quietly.
@@ -432,4 +541,36 @@ pub fn encode_osc8_link(url: &str, label: &str) -> String {
     let safe_url = sanitize_osc8_field(url);
     let safe_label = sanitize_osc8_field(label);
     format!("\x1b]8;;{safe_url}\x1b\\{safe_label}\x1b]8;;\x1b\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn overlay_transfers_once_and_cleans_only_our_placements() {
+        let empty = Overlay::default();
+        assert!(empty.changes(&empty).is_empty());
+        let image = KittyImage::new(3, &Pixmap::new(1, 1).unwrap()).unwrap();
+        let id = image.id;
+        let mut initial = Overlay::default();
+        initial.place(&image, Rect::new(0, 0, 2, 1));
+        initial.place(&image, Rect::new(2, 5, 2, 1));
+        let start = initial.changes(&empty);
+        assert_eq!(start.matches("a=T,").count(), 1);
+        assert_eq!(start.matches("a=p,").count(), 1);
+        assert_eq!(start.matches("C=1,q=2").count(), 2);
+        assert!(initial.changes(&initial).is_empty());
+        let mut moved = Overlay::default();
+        moved.place(&image, Rect::new(0, 8, 2, 1));
+        let update = moved.changes(&initial);
+        assert!(update.contains(&format!("a=d,d=i,i={id},")));
+        assert!(update.contains("\x1b[9;1H\x1b_Ga=p,"));
+        assert!(!update.contains("a=T,"));
+        assert_eq!(
+            empty.changes(&moved),
+            format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
+        );
+    }
 }

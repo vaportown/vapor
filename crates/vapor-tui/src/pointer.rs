@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Mouse targets are registered by the widgets that actually drew the current frame.
-use crate::{TuiAction, TuiState};
+use crate::{
+    TuiAction, TuiState,
+    scroll::{self, Pane},
+};
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
-use vapor_app_core::InputMode;
+use vapor_app_core::{InputMode, WorkspaceTab as Tab};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetId {
@@ -13,6 +16,10 @@ pub(crate) enum WidgetId {
     Sessions,
     MenuItem(usize),
     PoolRow(crate::ActivePane, usize),
+    Pool(crate::ActivePane),
+    Mission(String, String, u64),
+    Thread(String),
+    Lifecycle,
     Tab(char),
     AppKey(KeyCode),
     MissionKey(KeyCode),
@@ -24,6 +31,7 @@ pub(crate) enum WidgetId {
     Reply,
     Chat,
     Original,
+    Attachment(KeyCode, String),
     Panel(crate::app::panel::Control),
     DetailPage(KeyCode),
     Page(String, String),
@@ -38,20 +46,26 @@ pub(crate) enum WidgetId {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameCtx {
     pub grid_columns: usize,
+    pub panel: Option<Rect>,
+    pub views: Vec<crate::scroll::Viewport>,
     pub attachment: Option<Rect>,
     pub file: Option<Rect>,
     pub reader_confirmation: std::sync::Weak<()>,
     regions: Vec<(Rect, WidgetId)>,
+    pub session_icons: Vec<(Rect, String)>,
     pub provider_marks: Vec<crate::provider_marks::Mark>,
 }
 
 impl FrameCtx {
     pub fn clear(&mut self) {
         self.grid_columns = 0;
+        self.views.clear();
+        self.panel = None;
         self.attachment = None;
         self.file = None;
         self.reader_confirmation = std::sync::Weak::new();
         self.regions.clear();
+        self.session_icons.clear();
         self.provider_marks.clear();
     }
 
@@ -85,8 +99,156 @@ impl TuiState {
         self.hover.as_ref() == Some(target)
     }
 
+    // spec[impl ui.action.gesture]
+    fn rail(&mut self, event: MouseEvent) -> bool {
+        let grab = match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = self
+                    .frame
+                    .borrow()
+                    .views
+                    .iter()
+                    .rev()
+                    .filter(|view| match self.editor {
+                        InputMode::ContextMenu => view.pane == Pane::Menu,
+                        InputMode::Normal => view.pane != Pane::Menu,
+                        _ => false,
+                    })
+                    .find_map(|v| v.grab(event.column, event.row));
+                self.drag
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag,
+            _ => return false,
+        };
+        let Some(grab) = grab else { return false };
+        if let Some(view) = self.viewport(grab.pane)
+            && let Some(first) = view.seek(grab, event.row)
+        {
+            if first == view.first {
+                return true;
+            }
+            // List widgets reveal the selected row at the bottom. Readers
+            // store a top offset instead.
+            let target = if first > 0
+                && matches!(
+                    view.pane,
+                    Pane::Sessions
+                        | Pane::Missions
+                        | Pane::Catalog
+                        | Pane::Lifecycle
+                        | Pane::Pool(_)
+                        | Pane::Menu
+                ) {
+                first.saturating_add(view.visible.saturating_sub(1))
+            } else {
+                first
+            };
+            self.seek(view.pane, target);
+        } else {
+            self.drag = None;
+        }
+        true
+    }
+
+    fn wheel(
+        &mut self,
+        event: MouseEvent,
+        key: KeyCode,
+        target: Option<WidgetId>,
+    ) -> Option<TuiAction> {
+        if let Some(page) = &mut self.apps
+            && page.wheel_info(event, key)
+        {
+            return None;
+        }
+        if self.reviewing_mission() || self.apps.is_some() || self.chapters.is_some() {
+            return self.handle_key(key);
+        }
+        if self.editing_reader() {
+            self.edit_reading_key(key, crossterm::event::KeyModifiers::empty());
+            return None;
+        }
+        if self.editor == InputMode::Composer {
+            self.composer.wheel(&self.draft, key);
+            return None;
+        }
+        if self.editor == InputMode::ContextMenu {
+            self.menu_selection = scroll::position(
+                key,
+                self.menu_selection,
+                crate::workspace::menu_items(self).len().saturating_sub(1),
+                self.visible(Pane::Menu),
+            )?;
+            return None;
+        }
+        if self.editor == InputMode::Search {
+            self.session_page(key);
+            return None;
+        }
+        if self.replying() && matches!(target, Some(WidgetId::Reply | WidgetId::Chat)) {
+            self.scroll_reply(key);
+            return None;
+        }
+        if !self.replying()
+            && self
+                .frame
+                .borrow()
+                .panel
+                .is_some_and(|area| area.contains(Position::new(event.column, event.row)))
+        {
+            return self.panel_wheel(key);
+        }
+        match self.workspace {
+            Tab::Sessions => {
+                if !self.replying()
+                    && matches!(target, Some(WidgetId::Session(..) | WidgetId::Sessions))
+                {
+                    if !self.move_grid(key) {
+                        self.session_page(key);
+                    }
+                } else if self.viewport(Pane::Original).is_some() {
+                    return self.original_key(key);
+                } else if self.viewport(Pane::Detail).is_some() {
+                    self.detail_reader
+                        .wheel(if key == KeyCode::Up { -1 } else { 1 });
+                } else if !self.replying() && self.viewport(Pane::Sessions).is_some() {
+                    self.session_page(key);
+                }
+                None
+            }
+            Tab::Pool => {
+                if let Some(WidgetId::Pool(pane) | WidgetId::PoolRow(pane, _)) = target {
+                    self.active_pane = pane;
+                }
+                self.scroll_workspace(key)
+            }
+            Tab::Forum if self.forum_thread.is_none() && self.forum_index.scrollable() => {
+                self.forum_index.reading.set(true);
+                self.forum_index.handle(key);
+                None
+            }
+            Tab::Plugins => {
+                match target {
+                    Some(WidgetId::Lifecycle) => self.lifecycle_focused = true,
+                    Some(WidgetId::Pages | WidgetId::Page(..)) => self.lifecycle_focused = false,
+                    _ => {}
+                }
+                self.scroll_workspace(key)
+            }
+            _ => self.scroll_workspace(key),
+        }
+    }
+
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Option<TuiAction> {
-        if self.workflows.is_some() {
+        if !matches!(event.kind, MouseEventKind::Drag(MouseButton::Left)) {
+            self.drag = None;
+        }
+        // Modified gestures belong to terminal selection and native hyperlinks.
+        if !event.modifiers.is_empty() {
+            return None;
+        }
+        if let Some(open) = &mut self.workflows {
+            open.mouse(event);
             return None;
         }
         let target = self.frame.borrow().target(event.column, event.row).cloned();
@@ -94,8 +256,15 @@ impl TuiState {
             self.hover = target;
             return None;
         }
-        // Modified clicks are reserved for terminal selection and native hyperlinks.
-        if !event.modifiers.is_empty() {
+        if let Some(key) = scroll::wheel(event) {
+            return self.wheel(event, key, target);
+        }
+        if !self.replying()
+            && !self.reviewing_mission()
+            && !self.editing_reader()
+            && self.apps.is_none()
+            && self.rail(event)
+        {
             return None;
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
@@ -118,8 +287,6 @@ impl TuiState {
                         crossterm::event::KeyModifiers::CONTROL,
                     ),
                 (Some(WidgetId::MissionKey(key)), _) if left => self.handle_key(key),
-                (_, MouseEventKind::ScrollUp) => self.handle_key(KeyCode::Up),
-                (_, MouseEventKind::ScrollDown) => self.handle_key(KeyCode::Down),
                 _ => None,
             };
         }
@@ -127,8 +294,6 @@ impl TuiState {
             let key = match (target, event.kind) {
                 (Some(WidgetId::AppKey(key)), _) if left => key,
                 (Some(WidgetId::AppRow(index)), _) if left => page.select(index)?,
-                (_, MouseEventKind::ScrollUp) => KeyCode::Up,
-                (_, MouseEventKind::ScrollDown) => KeyCode::Down,
                 _ => return None,
             };
             return self.handle_key(key);
@@ -140,13 +305,6 @@ impl TuiState {
                         self.menu_selection = i;
                         return self.handle_key(KeyCode::Enter);
                     }
-                    (
-                        Some(WidgetId::MenuItem(_) | WidgetId::Overlay),
-                        MouseEventKind::ScrollDown,
-                    ) => return self.handle_key(KeyCode::Down),
-                    (Some(WidgetId::MenuItem(_) | WidgetId::Overlay), MouseEventKind::ScrollUp) => {
-                        return self.handle_key(KeyCode::Up);
-                    }
                     (Some(WidgetId::Overlay), _) => {}
                     (_, MouseEventKind::Down(MouseButton::Left)) => {
                         return self.handle_key(KeyCode::Esc);
@@ -156,7 +314,6 @@ impl TuiState {
             }
             return None;
         }
-        use crate::app::panel::Control as PanelControl;
         let target = target?;
         if self.editing_reader()
             && !matches!(&target, WidgetId::Panel(control) if self.reader_control_allowed(control))
@@ -168,37 +325,48 @@ impl TuiState {
         }
         match (&target, event.kind) {
             (WidgetId::Panel(control), _) if left => self.panel_control(control.clone()),
-            (
-                WidgetId::Panel(
-                    PanelControl::ForumBody | PanelControl::Thread(_) | PanelControl::Result(_),
-                ),
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown,
-            ) => self.panel_control(PanelControl::FindKey(
-                if event.kind == MouseEventKind::ScrollUp {
-                    KeyCode::Up
-                } else {
-                    KeyCode::Down
-                },
-            )),
-            (WidgetId::PoolRow(pane, index), kind)
-                if self.workspace == vapor_app_core::WorkspaceTab::Pool =>
-            {
-                let key = match kind {
-                    MouseEventKind::ScrollDown => KeyCode::Down,
-                    MouseEventKind::ScrollUp => KeyCode::Up,
-                    _ if left => {
-                        self.active_pane = *pane;
-                        self.status_message = None;
-                        match pane {
-                            crate::ActivePane::Pool => self.selected_account = *index,
-                            crate::ActivePane::Sessions => self.selected_session = *index,
-                        }
-                        return None;
-                    }
-                    _ => return None,
-                };
+            (WidgetId::PoolRow(pane, index), _) if left && self.workspace == Tab::Pool => {
                 self.active_pane = *pane;
-                self.handle_key(key)
+                self.status_message = None;
+                match pane {
+                    crate::ActivePane::Pool if *index < self.snapshot.accounts.len() => {
+                        self.selected_account = *index
+                    }
+                    crate::ActivePane::Sessions if *index < self.snapshot.leases.len() => {
+                        self.selected_session = *index
+                    }
+                    _ => {}
+                }
+                None
+            }
+            (WidgetId::Mission(host, id, revision), _)
+                if left && self.workspace == Tab::Missions && !self.mission_detail =>
+            {
+                self.mission_selection = self
+                    .missions
+                    .iter()
+                    .position(|m| m.id == *id && m.host == *host && m.revision == *revision)?;
+                self.handle_key(KeyCode::Enter)
+            }
+            (WidgetId::Thread(id), _)
+                if left && self.workspace == Tab::Forum && self.forum_thread.is_none() =>
+            {
+                self.forum_selection = self
+                    .forum_threads()
+                    .iter()
+                    .position(|item| item.id == *id)?;
+                self.forum_index.reading.set(false);
+                self.forum_index.can_open.set(true);
+                self.handle_key(KeyCode::Enter)
+            }
+            (WidgetId::Lifecycle, _) if left && self.workspace == Tab::Plugins => {
+                if let Some(view) = self.viewport(Pane::Lifecycle) {
+                    self.seek(
+                        Pane::Lifecycle,
+                        view.first + usize::from(event.row.saturating_sub(view.area.y)),
+                    );
+                }
+                None
             }
             (WidgetId::MissionKey(KeyCode::Char('x')), _)
                 if left
@@ -207,8 +375,7 @@ impl TuiState {
             {
                 self.handle_key(KeyCode::Char('x'))
             }
-            (WidgetId::Original, MouseEventKind::ScrollUp) => self.original_key(KeyCode::Up),
-            (WidgetId::Original, MouseEventKind::ScrollDown) => self.original_key(KeyCode::Down),
+            (WidgetId::Attachment(key, id), _) if left => self.attachment_click(*key, id),
             (WidgetId::Chat, _) if left => {
                 self.begin_chat();
                 None
@@ -216,34 +383,6 @@ impl TuiState {
             (WidgetId::Reply, _) if left => self.begin_reply(),
             (WidgetId::Chapter, _) if left => self.open_chapters(),
             (WidgetId::DetailPage(key), _) if left => self.handle_key(*key),
-            (
-                WidgetId::DetailBody | WidgetId::Chapter | WidgetId::DetailPage(KeyCode::Char('x')),
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown,
-            ) => {
-                self.detail_reader
-                    .wheel(if event.kind == MouseEventKind::ScrollDown {
-                        1
-                    } else {
-                        -1
-                    });
-                None
-            }
-            (
-                WidgetId::Sessions
-                | WidgetId::Session(..)
-                | WidgetId::Pages
-                | WidgetId::Page(..)
-                | WidgetId::PageBody,
-                MouseEventKind::ScrollUp,
-            ) => self.handle_key(KeyCode::Up),
-            (
-                WidgetId::Sessions
-                | WidgetId::Session(..)
-                | WidgetId::Pages
-                | WidgetId::Page(..)
-                | WidgetId::PageBody,
-                MouseEventKind::ScrollDown,
-            ) => self.handle_key(KeyCode::Down),
             (
                 WidgetId::Session(host, id),
                 MouseEventKind::Down(MouseButton::Left | MouseButton::Right),
@@ -259,6 +398,7 @@ impl TuiState {
                 }
             }
             (WidgetId::Page(id, owner), _) if left => {
+                self.lifecycle_focused = false;
                 self.page_selection = self
                     .workspace_pages
                     .iter()

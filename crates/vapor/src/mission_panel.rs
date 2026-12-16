@@ -97,7 +97,10 @@ impl MissionPanel {
                 self.queued_history = Some(action);
                 return;
             }
-            if !matches!(action, TuiAction::LoadMissions) {
+            if !matches!(
+                action,
+                TuiAction::LoadMissions | TuiAction::NextMissions | TuiAction::PreviousMissions
+            ) {
                 state.status_message = Some("A Mission request is still in progress.".into());
             }
             return;
@@ -269,26 +272,9 @@ impl MissionPanel {
                 cursors,
                 notice,
             }) => {
-                let same_page = cursors == state.mission_cursors;
-                // A reconnect can return another host at the same page cursor.
-                // spec[impl mission.reference.host-qualified+2]
-                let selected = state.missions.get(state.mission_selection);
-                state.mission_has_next = page.next_cursor.is_some() || page.missions.len() > ROWS;
+                let has_next = page.next_cursor.is_some() || page.missions.len() > ROWS;
                 page.missions.truncate(ROWS);
-                let position = selected.and_then(|old| {
-                    page.missions
-                        .iter()
-                        .position(|m| m.host == old.host && m.id == old.id)
-                });
-                state.mission_selection = if same_page { position.unwrap_or(0) } else { 0 };
-                state.mission_detail &= same_page && position.is_some();
-                if !state.mission_detail {
-                    state.mission_history.clear();
-                }
-                state.missions = page.missions;
-                state.recheck_mission_workflows();
-                state.mission_cursors = cursors;
-                state.mission_notice = None;
+                state.replace_mission_page(page.missions, cursors, has_next);
                 state.status_message = notice;
             }
             Ok(Update::History { id, host, rows }) => {

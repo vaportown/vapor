@@ -408,9 +408,8 @@ proptest! {
     ) {
         let mut state = state();
         state.apps = Some(AppsPage {
-            directory: PathBuf::new(), revision: None, library: vec![], app: 0, item: 0,
             screen: Screen::Form(Box::new(Form::new(Purpose::Create, None))),
-            preview: None, notice: None, spaces:Box::default(),transport:None,
+            ..AppsPage::empty(PathBuf::new())
         });
         for ch in input {
             let key = match (ch as u32) % 10 {

@@ -384,7 +384,9 @@ pub(super) struct Reader {
     selected: usize,
     choices: bool,
     page: Option<Page>,
+    return_end: bool,
     scroll: RefCell<Reading>,
+    preview: view::DraftView,
     editing: Option<Edit>,
     busy: bool,
     retry: Option<Action>,
@@ -554,11 +556,15 @@ impl Shared {
                 }) {
                     r.page = Some(page);
                     r.scroll = RefCell::default();
+                    if std::mem::take(&mut r.return_end) {
+                        r.scroll.get_mut().start_at_end();
+                    }
                 } else if let Some(old) = r.page.as_mut() {
                     old.pages = page.pages;
                     old.title = page.title;
                 }
                 r.editing = None;
+                r.preview = Default::default();
                 if let Action::Review(change) = &q.action
                     && change.keeping()
                 {
@@ -576,6 +582,7 @@ impl Shared {
                 }
             }
             None => {
+                r.return_end = false;
                 r.page = None;
                 r.notice = Some(match &q.action {
                     Action::Review(change) => {
@@ -657,9 +664,15 @@ impl Shared {
             return true;
         }
         if let Some(p) = &r.page {
+            let edge = r.scroll.borrow().at_edge(key);
             let page = match key {
                 Key::Char('>') if p.page + 1 < p.pages => p.page + 1,
                 Key::Char('<') if p.page > 0 => p.page - 1,
+                Key::Down | Key::PageDown if edge && p.page + 1 < p.pages => p.page + 1,
+                Key::Up | Key::PageUp if edge && p.page > 0 => {
+                    r.return_end = true;
+                    p.page - 1
+                }
                 Key::Char('r') => p.page,
                 _ => return r.scroll.borrow_mut().key(key),
             };
@@ -672,8 +685,6 @@ impl Shared {
         }
         let step = if notes { 100 } else { 25 };
         match key {
-            Key::Up => r.selected = r.selected.saturating_sub(1),
-            Key::Down => r.selected = (r.selected + 1).min(r.rows.len().saturating_sub(1)),
             Key::Enter => {
                 let index = r.selected;
                 self.open_row(app, index)
@@ -728,15 +739,31 @@ impl Shared {
                 r.selected = 0;
                 self.list(app);
             }
-            Key::PageDown if !r.choices && r.rows.len() == step => {
+            Key::PageDown | Key::Down
+                if !r.choices
+                    && r.rows.len() == step
+                    && (key == Key::PageDown || r.selected + 1 == step) =>
+            {
                 r.filter.offset += step;
                 r.selected = 0;
                 self.list(app);
             }
-            Key::PageUp if !r.choices && r.filter.offset > 0 => {
+            Key::PageUp | Key::Up
+                if !r.choices && r.filter.offset > 0 && (key == Key::PageUp || r.selected == 0) =>
+            {
                 r.filter.offset = r.filter.offset.saturating_sub(step);
-                r.selected = 0;
+                r.selected = step - 1;
                 self.list(app);
+            }
+            Key::Up | Key::Down | Key::Home | Key::End | Key::PageDown | Key::PageUp => {
+                if let Some(to) = crate::scroll::position(
+                    key,
+                    r.selected,
+                    r.rows.len().saturating_sub(1),
+                    self.visible.get(),
+                ) {
+                    r.selected = to;
+                }
             }
             Key::Char('r') if r.choices => self.fetch(Action::Choices),
             Key::Char('r') if r.notice.is_none() => self.list(app),
@@ -773,6 +800,7 @@ impl Shared {
                 }
             } else if key == Key::Char('d') && mods == Mods::CONTROL {
                 r.editing = None;
+                r.preview = Default::default();
                 r.notice = None;
                 self.list(App::Notes);
             }
@@ -783,6 +811,9 @@ impl Shared {
             return;
         }
         if r.mic.active() {
+            return;
+        }
+        if mods.is_empty() && r.scroll_preview(key) {
             return;
         }
         if key == Key::Esc {
@@ -797,6 +828,7 @@ impl Shared {
                 return;
             }
             r.editing = None;
+            r.preview = Default::default();
             r.notice = None;
             if r.choices && r.rows.is_empty() {
                 self.fetch(Action::Choices)
@@ -911,6 +943,7 @@ impl Reader {
     }
 
     fn field(&mut self) -> Option<&mut String> {
+        self.preview = Default::default();
         match self.editing.as_mut()? {
             Edit::Search(s) => Some(s),
             Edit::Meeting {

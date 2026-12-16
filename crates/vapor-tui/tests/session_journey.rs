@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/scrolling.rs"]
+mod scrolling;
 mod support;
 use std::time::{Duration, Instant};
 use support::checkpoint;
@@ -1005,11 +1007,14 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
     assert!(
         ui::render_kitty_overlay(&state, screen)
             .unwrap()
-            .contains("f=100,i=2")
+            .contains("f=100,i=")
     );
     state.handle_key(KeyCode::Esc);
     assert!(!checkpoint(&state, 72, "lens-chart-back.svg").contains('▀'));
-    assert!(ui::render_kitty_overlay(&state, screen).is_none());
+    // Returning to the compact list removes the canvas; the provider mark remains.
+    let overlay = ui::render_kitty_overlay(&state, screen).unwrap();
+    assert_eq!(overlay.matches("a=T,").count(), 1);
+    assert!(overlay.contains("c=2,r=1,C=1,"));
 }
 
 #[test]
@@ -4325,7 +4330,14 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     else {
         panic!()
     };
-    let pixels = tiny_skia::Pixmap::new(4, 3).unwrap().encode_png().unwrap();
+    let pixels = vapor_tui::graphics::render_pool_sparkline_pixmap(
+        144,
+        60,
+        &[2500, 4800, 3100, 7400, 8900, 6000],
+    )
+    .unwrap()
+    .encode_png()
+    .unwrap();
     let mut media: AttachmentReport = serde_json::from_value(serde_json::json!({
         "state":"ready","host_id":"studio","task_id":"shared","session_id":"wrapper",
         "trail_session_id":"codex:22635b11502532f4bbc60355","turn":2,
@@ -4368,7 +4380,10 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     );
     state.graphics_mode = GraphicsMode::UnicodeTruecolor;
     let fallback = checkpoint(&state, 39, "original-fallback.svg");
-    assert!(fallback.contains("s Save copy"), "{fallback}");
+    assert!(
+        fallback.contains("s Save copy") && fallback.contains('▀'),
+        "{fallback}"
+    );
     assert!(ui::render_kitty_overlay(&state, bounds).is_none());
     state.set_terminal_width(54);
     state.handle_key(KeyCode::End);

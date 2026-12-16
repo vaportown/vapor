@@ -16,7 +16,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::Line,
-    widgets::{Paragraph, Wrap},
+    widgets::Paragraph,
 };
 use std::{
     sync::Arc,
@@ -97,6 +97,8 @@ pub(crate) struct Shared {
     focused: bool,
     collapsed: bool,
     height: Option<u16>,
+    visible: std::cell::Cell<usize>,
+    content_offset: std::cell::Cell<usize>,
     error: Option<&'static str>,
     forum: Forum,
     files: files::Files,
@@ -149,6 +151,7 @@ impl Shared {
         self.forum = Forum::default();
         self.custom = None;
         self.files = files::Files::default();
+        self.content_offset.set(0);
         self.music = music::Music::default();
         self.reader = reader::Reader::default();
         if matches!(
@@ -560,7 +563,11 @@ impl TuiState {
             Control::Thread(id) if panel.forum.rows.iter().any(|row| row.id == id) => {
                 panel.load_forum(Some(id))
             }
-            Control::File(id) if panel.active().is_some_and(|t| t.app == App::Files) => {
+            Control::File(id)
+                if !panel.collapsed
+                    && panel.active().is_some_and(|t| t.app == App::Files)
+                    && panel.files.showing(&id) =>
+            {
                 panel.request_file(files::Request::Read {
                     id,
                     action: files::Action::Preview,
@@ -588,6 +595,14 @@ impl TuiState {
             _ => {}
         }
         None
+    }
+
+    pub(crate) fn panel_wheel(&mut self, key: Key) -> Option<TuiAction> {
+        if self.panel.collapsed || !self.owns_panel() {
+            return None;
+        }
+        self.panel.focused = true;
+        self.panel_key(key)
     }
 
     pub(crate) fn panel_key(&mut self, key: Key) -> Option<TuiAction> {
@@ -653,19 +668,26 @@ impl TuiState {
             Key::Char('=') => panel.adjust(1),
             Key::Char('-') => panel.adjust(-1),
             Key::Char(' ') => panel.collapsed = !panel.collapsed,
-            Key::Up | Key::Down => {
-                let delta = if key == Key::Down { 1 } else { -1 };
+            Key::Up | Key::Down | Key::PageDown | Key::PageUp | Key::Home | Key::End => {
+                let seek = |current, last| {
+                    crate::scroll::position(key, current, last, panel.visible.get())
+                };
                 if let Some(index) = panel.picker.as_mut() {
-                    *index = index.saturating_add_signed(delta).min(APPS.len() - 1);
+                    *index = seek(*index, APPS.len() - 1)?;
                 } else if let Some(view) = &panel.forum.thread {
-                    view.offset
-                        .set(view.offset.get().saturating_add_signed(delta));
+                    view.offset.set(seek(view.offset.get(), usize::MAX)?);
+                } else if panel
+                    .active()
+                    .is_some_and(|t| matches!(t.app, App::Custom | App::Browser))
+                {
+                    panel
+                        .content_offset
+                        .set(seek(panel.content_offset.get(), usize::MAX)?);
                 } else {
-                    panel.forum.selected = panel
-                        .forum
-                        .selected
-                        .saturating_add_signed(delta)
-                        .min(panel.forum.rows.len().saturating_sub(1));
+                    panel.forum.selected = seek(
+                        panel.forum.selected,
+                        panel.forum.rows.len().saturating_sub(1),
+                    )?;
                 }
             }
             Key::Left | Key::Right => {
@@ -834,6 +856,10 @@ impl TuiState {
         }
         let body = Rect::new(area.x, area.y + 1, area.width, height.saturating_sub(2));
         if !body.is_empty() {
+            self.frame.borrow_mut().panel = Some(viewport);
+            panel
+                .visible
+                .set(usize::from(body.height.saturating_sub(1).max(1)));
             if let Some(index) = panel.picker {
                 let rows = usize::from(body.height.saturating_sub(1).max(1));
                 for (row, (i, (_, icon, name))) in APPS
@@ -929,7 +955,7 @@ impl TuiState {
                 } else if tab.app == App::Custom && self.apps_directory.is_some() {
                     let lines = panel.custom.as_ref().map_or_else(
                         || vec!["Enter opens your app library.".into()],
-                        |page| page.tab_lines(usize::from(body.height)),
+                        |page| page.tab_lines(usize::from(body.height), &panel.content_offset),
                     );
                     frame.render_widget(
                         Paragraph::new(lines.into_iter().map(Line::raw).collect::<Vec<_>>()),
@@ -945,7 +971,13 @@ impl TuiState {
                     if let Some(target) = &tab.target {
                         lines.push(Line::raw(target.as_str()));
                     }
-                    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+                    let text = crate::wrapped::Wrapped::new(lines.into(), body.width);
+                    let first = panel
+                        .content_offset
+                        .get()
+                        .min(text.rows.saturating_sub(usize::from(body.height)));
+                    panel.content_offset.set(first);
+                    text.draw(frame, body, first);
                 }
             }
         }

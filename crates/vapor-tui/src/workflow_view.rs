@@ -6,7 +6,9 @@ use crate::{
     TerminalGuard,
     ui::{color, shortcut_rows},
 };
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -29,6 +31,8 @@ pub struct WorkflowPanel {
     position: usize,
     offset: u16,
     last_offset: Cell<u16>,
+    side: Cell<(Rect, usize)>,
+    visible: Cell<u16>,
 }
 
 impl WorkflowPanel {
@@ -42,6 +46,8 @@ impl WorkflowPanel {
             position: 0,
             offset: 0,
             last_offset: Cell::new(0),
+            side: Cell::default(),
+            visible: Cell::default(),
         })
     }
 
@@ -88,6 +94,35 @@ impl WorkflowPanel {
         self.offset = 0;
     }
 
+    fn scroll(&mut self, key: KeyCode) {
+        let last = self.last_offset.get();
+        if let Some(next) = crate::scroll::position(
+            key,
+            self.offset.min(last).into(),
+            last.into(),
+            self.visible.get().into(),
+        ) {
+            self.offset = next as u16;
+        }
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent) {
+        if !event.modifiers.is_empty() {
+            return;
+        }
+        let (side, first) = self.side.get();
+        let on_step = side.contains((event.column, event.row).into());
+        if let Some(key) = crate::scroll::wheel(event) {
+            if on_step || self.last_offset.get() == 0 {
+                self.key(key);
+            } else {
+                self.scroll(key);
+            }
+        } else if on_step && event.kind == MouseEventKind::Down(MouseButton::Left) {
+            self.select(first + usize::from(event.row - side.y));
+        }
+    }
+
     /// Returns true when the person leaves this view. This panel has no host action channel.
     pub fn key(&mut self, key: KeyCode) -> bool {
         match key {
@@ -101,12 +136,7 @@ impl WorkflowPanel {
             },
             KeyCode::Up | KeyCode::Char('k') => self.select(self.focus.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => self.select(self.focus + 1),
-            KeyCode::PageDown => {
-                self.offset = self.offset.saturating_add(4).min(self.last_offset.get())
-            }
-            KeyCode::PageUp => {
-                self.offset = self.offset.min(self.last_offset.get()).saturating_sub(4)
-            }
+            _ if crate::scroll::page_key(key) => self.scroll(key),
             KeyCode::Tab => {
                 self.example = match self.example {
                     None if !self.workflow.examples.is_empty() => Some(0),
@@ -163,6 +193,8 @@ impl WorkflowPanel {
             Paragraph::new(self.workflow.title.as_str()).style(ink.add_modifier(Modifier::BOLD)),
             heading,
         );
+        self.side.set(Default::default());
+        self.visible.set(body.height);
         if !side.is_empty() {
             let side = side.intersection(body);
             let rows: Vec<_> = self
@@ -181,6 +213,7 @@ impl WorkflowPanel {
                 })
                 .collect();
             let top = (self.focus + 1).saturating_sub(usize::from(side.height));
+            self.side.set((side, top));
             frame.render_widget(Paragraph::new(rows).scroll((top as u16, 0)), side);
         }
         let last = content_height.saturating_sub(usize::from(body.height));
@@ -197,11 +230,12 @@ pub fn run(mut panel: WorkflowPanel) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     loop {
         terminal.draw(|frame| panel.draw(frame))?;
-        if let Event::Key(event) = event::read()?
-            && event.kind != KeyEventKind::Release
-            && panel.key(event.code)
-        {
-            return Ok(());
+        match event::read()? {
+            Event::Key(event) if event.kind == KeyEventKind::Press && panel.key(event.code) => {
+                return Ok(());
+            }
+            Event::Mouse(mouse) => panel.mouse(mouse),
+            _ => {}
         }
     }
 }
@@ -212,6 +246,7 @@ pub(crate) struct LinkedWorkflows {
     focus: usize,
     inspecting: bool,
     panel: Option<WorkflowPanel>,
+    list: Cell<(Rect, usize)>,
 }
 
 impl LinkedWorkflows {
@@ -225,6 +260,7 @@ impl LinkedWorkflows {
             focus: 0,
             inspecting: false,
             panel: None,
+            list: Cell::default(),
         };
         if single {
             view.open();
@@ -233,8 +269,29 @@ impl LinkedWorkflows {
     }
 
     fn open(&mut self) {
+        self.list.set(Default::default());
         self.panel = WorkflowPanel::from_link(&self.references[self.focus]);
         self.inspecting = true;
+    }
+
+    pub fn mouse(&mut self, event: MouseEvent) {
+        if !event.modifiers.is_empty() {
+            return;
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.mouse(event);
+        } else if let Some(key) = crate::scroll::wheel(event) {
+            self.key(key);
+        } else if event.kind == MouseEventKind::Down(MouseButton::Left) && !self.inspecting {
+            let (body, first) = self.list.get();
+            if body.contains((event.column, event.row).into()) {
+                let row = first + usize::from(event.row - body.y);
+                if row < self.references.len() {
+                    self.focus = row;
+                    self.open();
+                }
+            }
+        }
     }
 
     pub fn key(&mut self, key: KeyCode) -> bool {
@@ -255,12 +312,17 @@ impl LinkedWorkflows {
         }
         match key {
             KeyCode::Esc | KeyCode::Backspace => return true,
-            KeyCode::Up | KeyCode::Char('k') => self.focus = self.focus.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.focus = (self.focus + 1).min(self.references.len() - 1)
-            }
             KeyCode::Enter => self.open(),
-            _ => {}
+            _ => {
+                if let Some(next) = crate::scroll::position(
+                    key,
+                    self.focus,
+                    self.references.len() - 1,
+                    self.list.get().0.height.into(),
+                ) {
+                    self.focus = next;
+                }
+            }
         }
         false
     }
@@ -319,6 +381,7 @@ impl LinkedWorkflows {
                 })
                 .collect();
             let top = (self.focus + 1).saturating_sub(usize::from(body.height));
+            self.list.set((body, top));
             frame.render_widget(Paragraph::new(rows).scroll((top as u16, 0)), body);
         }
         frame.render_widget(Paragraph::new(hints), foot);

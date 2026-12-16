@@ -6,11 +6,13 @@ use crate::{
     TerminalGuard,
     ui::{color, shortcut_rows},
 };
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     widgets::{Cell, Paragraph, Row, Table, TableState},
 };
@@ -42,6 +44,8 @@ pub struct SessionsPanel {
     message: &'static str,
     ready: bool,
     reopening: bool,
+    page_edge: Option<(u16, bool)>,
+    viewport: Rect,
 }
 
 impl SessionsPanel {
@@ -51,11 +55,13 @@ impl SessionsPanel {
         self.total = 0;
         self.offset = 0;
         self.ready = false;
+        self.viewport = Rect::default();
         self.message = message;
     }
 
     /// Apply the most recent authorized message from the scoped SDK.
     pub fn update(&mut self, frame: &str) {
+        self.viewport = Rect::default();
         match serde_json::from_str(frame) {
             Ok(SessionViewResult::Snapshot {
                 rows,
@@ -66,10 +72,18 @@ impl SessionsPanel {
                 && (offset == 0 || offset < total)
                 && rows.len() == usize::from(total.saturating_sub(offset)).min(PAGE_SIZE) =>
             {
+                let edge = self
+                    .page_edge
+                    .take()
+                    .filter(|(requested, _)| *requested == offset);
                 let selected = self
                     .focus
                     .as_ref()
-                    .and_then(|id| rows.iter().position(|r| &r.id == id));
+                    .and_then(|id| rows.iter().position(|r| &r.id == id))
+                    .or_else(|| {
+                        edge.filter(|_| !rows.is_empty())
+                            .map(|(_, back)| if back { rows.len() - 1 } else { 0 })
+                    });
                 self.table.select(selected);
                 self.focus = selected.map(|i| rows[i].id.clone());
                 self.rows = rows;
@@ -89,6 +103,7 @@ impl SessionsPanel {
             Err(_) if frame == r#"{"kind":"offline"}"# => self.clear("Reconnecting…"),
             _ => {
                 self.saved = None;
+                self.page_edge = None;
                 self.focus = None;
                 self.reopening = false;
                 self.clear("Sessions view unavailable.");
@@ -107,9 +122,37 @@ impl SessionsPanel {
             None if down => 0,
             None => last,
         };
+        self.select(next);
+    }
+
+    fn select(&mut self, next: usize) {
+        if next >= self.rows.len() {
+            return;
+        }
         self.table.select(Some(next));
         self.focus = Some(self.rows[next].id.clone());
         self.message = "";
+    }
+
+    pub fn mouse(
+        &mut self,
+        event: MouseEvent,
+        navigate: impl FnMut(SessionsNavigation) -> bool,
+    ) -> bool {
+        if !self.ready || !event.modifiers.is_empty() {
+            return false;
+        }
+        if let Some(key) = crate::scroll::wheel(event) {
+            self.key(key, navigate);
+            return true;
+        }
+        if event.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.viewport.contains((event.column, event.row).into())
+        {
+            self.select(self.table.offset() + usize::from(event.row - self.viewport.y));
+            return true;
+        }
+        false
     }
 
     fn save(&mut self) {
@@ -140,7 +183,12 @@ impl SessionsPanel {
         send: &mut impl FnMut(SessionsNavigation) -> bool,
     ) {
         let reopening = matches!(control, SessionsNavigation::Locate(_));
+        let edge = match &control {
+            SessionsNavigation::Page(offset) => Some((*offset, *offset < self.offset)),
+            _ => None,
+        };
         if send(control) {
+            self.page_edge = edge;
             self.reopening = reopening;
             self.clear("Loading sessions…");
         } else {
@@ -160,6 +208,28 @@ impl SessionsPanel {
     ) -> bool {
         match key {
             KeyCode::Char('q') | KeyCode::Esc => return true,
+            KeyCode::Home => self.select(0),
+            KeyCode::End => self.select(self.rows.len().saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j')
+                if self.can_page_down()
+                    && self
+                        .table
+                        .selected()
+                        .is_some_and(|i| i + 1 == self.rows.len()) =>
+            {
+                self.navigate(
+                    SessionsNavigation::Page(self.offset + PAGE_SIZE as u16),
+                    &mut navigate,
+                );
+            }
+            KeyCode::Up | KeyCode::Char('k')
+                if self.offset > 0 && self.table.selected() == Some(0) =>
+            {
+                self.navigate(
+                    SessionsNavigation::Page(self.offset.saturating_sub(PAGE_SIZE as u16)),
+                    &mut navigate,
+                );
+            }
             KeyCode::Down | KeyCode::Char('j') => self.step(true),
             KeyCode::Up | KeyCode::Char('k') => self.step(false),
             KeyCode::Char('s') => self.save(),
@@ -182,6 +252,16 @@ impl SessionsPanel {
                     SessionsNavigation::Page(self.offset.saturating_sub(PAGE_SIZE as u16)),
                     &mut navigate,
                 );
+            }
+            KeyCode::PageUp | KeyCode::PageDown if self.ready && !self.viewport.is_empty() => {
+                if let Some(next) = crate::scroll::position(
+                    key,
+                    self.table.selected().unwrap_or(self.table.offset()),
+                    self.rows.len().saturating_sub(1),
+                    self.viewport.height.into(),
+                ) {
+                    self.select(next);
+                }
             }
             _ => {}
         }
@@ -281,6 +361,12 @@ impl SessionsPanel {
             )
             .highlight_symbol("› ");
         frame.render_stateful_widget(table, body, &mut self.table);
+        self.viewport = Rect::new(
+            body.x,
+            body.y.saturating_add(1),
+            body.width,
+            body.height.saturating_sub(1),
+        );
         frame.render_widget(Paragraph::new(self.message), message);
     }
 }
@@ -311,8 +397,9 @@ pub fn run(
             continue;
         }
         match event::read()? {
-            Event::Resize(..) => redraw = true,
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
+            Event::Resize(..) | Event::FocusGained => redraw = true,
+            Event::Mouse(mouse) => redraw |= state.mouse(mouse, &mut navigate),
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
                 if (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
                     || state.key(key.code, &mut navigate)
                 {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Native renderers for the shared session presentation and Forum page.
-use crate::{app::TuiState, pointer::WidgetId, ui::color, voice};
+use crate::{app::TuiState, pointer::WidgetId, scroll::Pane, ui::color, voice};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -226,6 +226,7 @@ fn draw_wrapped(
     let last = page.rows.saturating_sub(usize::from(area.height));
     let skip = state.page_scroll.get().min(last);
     state.page_scroll.set(skip);
+    state.document(frame, Pane::Page, area, skip, page.rows);
     page.draw(frame, area, skip);
 }
 
@@ -257,12 +258,12 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
             .plugins
             .len()
             .saturating_add(2)
-            .min(usize::from(area.height / 3))) as u16
+            .min(usize::from((area.height / 3).max(3)))) as u16
     };
     let sections =
         Layout::vertical([Constraint::Min(1), Constraint::Length(lifecycle)]).split(area);
     let catalog = block("Workspace pages").inner(sections[0]);
-    state.record(catalog, WidgetId::Pages);
+    state.record(sections[0], WidgetId::Pages);
     let entries: Vec<_> = state
         .workspace_pages
         .iter()
@@ -294,9 +295,20 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
             List::new(entries)
                 .block(block("Workspace pages"))
                 .highlight_symbol("› ")
-                .highlight_style(Style::default().fg(ACCENT)),
+                .highlight_style(Style::default().fg(if state.lifecycle_focused {
+                    MUTED
+                } else {
+                    ACCENT
+                })),
             sections[0],
             &mut cursor,
+        );
+        state.document(
+            frame,
+            Pane::Catalog,
+            catalog,
+            cursor.offset(),
+            state.workspace_pages.len(),
         );
         for (index, page) in state
             .workspace_pages
@@ -312,21 +324,41 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
     if lifecycle > 0 {
-        let hooks: Vec<_> = state
-            .plugins
-            .iter()
-            .map(|p| {
-                Line::from(format!(
-                    "{}   {}",
-                    p.name,
-                    if p.enabled { "Enabled" } else { "Disabled" }
-                ))
-            })
-            .collect();
-        frame.render_widget(
-            Paragraph::new(hooks).block(block("Lifecycle plugins")),
+        let hooks = state.plugins.iter().map(|p| {
+            ListItem::new(format!(
+                "{}   {}",
+                crate::forum_panel::clean(&p.name, false),
+                if p.enabled { "Enabled" } else { "Disabled" }
+            ))
+        });
+        let mut cursor = ListState::default()
+            .with_selected(Some(state.lifecycle_selection.min(state.plugins.len() - 1)));
+        let border = block("Lifecycle plugins");
+        let body = border.inner(sections[1]);
+        frame.render_stateful_widget(
+            List::new(hooks)
+                .block(border)
+                .highlight_symbol(if state.lifecycle_focused {
+                    "› "
+                } else {
+                    "  "
+                })
+                .highlight_style(Style::default().fg(if state.lifecycle_focused {
+                    ACCENT
+                } else {
+                    INK
+                })),
             sections[1],
+            &mut cursor,
         );
+        state.document(
+            frame,
+            Pane::Lifecycle,
+            body,
+            cursor.offset(),
+            state.plugins.len(),
+        );
+        state.record(sections[1], WidgetId::Lifecycle);
     }
 }
 
@@ -407,6 +439,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                     &mut cursor,
                 );
                 let body = block(title).inner(rect);
+                state.document(frame, Pane::Menu, body, cursor.offset(), items.len());
                 for (i, index) in (cursor.offset()..items.len())
                     .take(usize::from(body.height))
                     .enumerate()
@@ -420,6 +453,12 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
             }
 
             let mut frame_block = block(title);
+            if mode == InputMode::Composer && width > 18 {
+                frame_block = frame_block.title(
+                    Line::styled(state.composer.scroll_hint(), Style::new().fg(ACCENT))
+                        .right_aligned(),
+                );
+            }
             if mode == InputMode::Composer
                 && let Some(row) = voice_row(state, width)
             {
@@ -679,7 +718,12 @@ fn row_visual<'a>(
         .and_then(leading)
         .unwrap_or_else(|| {
             (
-                if row.task.facets.contains_key("session-art") {
+                if row.task.facets.contains_key("session-art")
+                    && !row
+                        .fallback_glyph
+                        .chars()
+                        .any(|c| matches!(c as u32, 0xe000..=0xf8ff|0xf0000..=0x10ffff))
+                {
                     &row.fallback_glyph
                 } else {
                     crate::ui::provider(row.task.provider).0
@@ -956,6 +1000,8 @@ struct SessionLayout<'a> {
     list: Option<Rect>,
     detail: Option<Rect>,
     columns: usize,
+    first: usize,
+    count: usize,
     lines: Vec<(Rect, SessionLine<'a>)>,
 }
 
@@ -988,6 +1034,8 @@ impl<'a> SessionLayout<'a> {
                 ..area
             }),
             columns: 1,
+            first: 0,
+            count: 0,
             lines: Vec::new(),
         };
         let Some(list) = layout.list else {
@@ -1052,9 +1100,13 @@ impl<'a> SessionLayout<'a> {
                 }
                 y += height;
             }
+            layout.count += section.rows.len();
         }
         for (y, x, width, line) in positions {
             if y < offset || y - offset >= usize::from(inner.height) {
+                if y < offset && matches!(line, SessionLine::Title(_)) {
+                    layout.first += 1;
+                }
                 continue;
             }
             let row = inner.y + (y - offset) as u16;
@@ -1149,8 +1201,43 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         let inner = border.inner(rect);
         frame.render_widget(border, rect);
         state.record(inner, WidgetId::Sessions);
+        let visible = layout
+            .lines
+            .iter()
+            .filter(|(_, line)| matches!(line, SessionLine::Title(_)))
+            .count();
+        state.track(
+            frame,
+            Pane::Sessions,
+            inner,
+            layout.first,
+            layout.count,
+            visible,
+        );
         for (cell, line) in layout.lines {
             frame.render_widget(line.render(state, cell.width), cell);
+            if let SessionLine::Title(row) = &line
+                && state.graphics_mode == crate::GraphicsMode::KittyGraphics
+                && state.editor == InputMode::Normal
+                && cell.width >= 2
+            {
+                let mut ctx = state.frame.borrow_mut();
+                if let Some(sha) = row_visual(state, row).1 {
+                    ctx.session_icons
+                        .push((Rect::new(cell.x, cell.y, 2, 1), sha.to_owned()));
+                } else if !row.task.facets.contains_key("session-art")
+                    && state
+                        .slot(Some(&row.task), S::SESSION_ROW_LEADING_VISUAL)
+                        .is_none()
+                {
+                    ctx.provider_marks.push(crate::provider_marks::Mark {
+                        x: cell.x,
+                        y: cell.y,
+                        provider: row.task.provider,
+                        selected: row.selected,
+                    });
+                }
+            }
             if let Some(row) = line.row() {
                 state.record(
                     cell,
@@ -1319,9 +1406,6 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         }
         state.record(inner, WidgetId::PageBody);
         let reading = &state.mission_reading;
-        reading
-            .step
-            .set(usize::from(inner.height.saturating_sub(1)));
         let (page, rows) = reading.layout(m, inner.width);
         let wrap = |lines| crate::wrapped::Wrapped::new(Text::from(lines), inner.width);
         let heading = |title, color| {
@@ -1439,21 +1523,51 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         );
         return;
     }
+    let border = block("Missions");
+    let body = border.inner(area);
     let rows = state.missions.iter().map(|m| {
         ListItem::new(format!(
             "{}   {}",
             clean(&m.brief.title, false),
             mission_status(m)
         ))
+        .style(Style::default().add_modifier(match &state.hover {
+            Some(WidgetId::Mission(host, id, revision))
+                if host == &m.host && id == &m.id && *revision == m.revision =>
+            {
+                Modifier::UNDERLINED
+            }
+            _ => Modifier::empty(),
+        }))
     });
     let mut selection = ListState::default().with_selected(Some(state.mission_selection));
     frame.render_stateful_widget(
         List::new(rows)
-            .block(block("Missions"))
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+            .block(border)
+            .highlight_symbol("› ")
+            .highlight_style(Style::default().bg(color(surface::SELECTION)).fg(ACCENT)),
         area,
         &mut selection,
     );
+    state.document(
+        frame,
+        Pane::Missions,
+        body,
+        selection.offset(),
+        state.missions.len(),
+    );
+    for (y, mission) in state
+        .missions
+        .iter()
+        .skip(selection.offset())
+        .take(usize::from(body.height))
+        .enumerate()
+    {
+        state.record(
+            Rect::new(body.x, body.y + y as u16, body.width, 1),
+            WidgetId::Mission(mission.host.clone(), mission.id.clone(), mission.revision),
+        );
+    }
 }
 
 /// Reading a long Forum index is separate from choosing a thread for Enter.
@@ -1468,6 +1582,10 @@ pub(crate) struct ForumIndexScroll {
 }
 
 impl ForumIndexScroll {
+    pub(crate) fn seek(&self, offset: usize) {
+        self.reading.set(true);
+        self.offset.set(offset);
+    }
     pub(crate) fn invalidate(&mut self) {
         *self.layout.get_mut() = None;
         self.page_step.set(0);
@@ -1493,8 +1611,7 @@ impl ForumIndexScroll {
             KeyCode::Down | KeyCode::Char('j') if self.reading.get() => top.saturating_add(1),
             _ => return false,
         };
-        self.reading.set(true);
-        self.offset.set(next);
+        self.seek(next);
         true
     }
 }
@@ -1580,6 +1697,7 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
             })
             .collect();
         frame.render_widget(Paragraph::new(visible).block(border), area);
+        state.document(frame, Pane::Thread, inner, view.offset.get(), view.rows());
         return;
     }
     let Some(ViewNode::SectionList { sections }) = state.forum_page() else {
@@ -1631,14 +1749,43 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
         scroll.can_open.set(inner.width > 0);
     }
     scroll.offset.set(top);
-    let visible = (top..count)
-        .take(height)
-        .map(|row| ListItem::new(layout.text.row(&layout.starts, row)));
+    let mut hover = None;
+    let start = layout.threads.partition_point(|rows| rows.end <= top);
+    for (i, rows) in layout
+        .threads
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take_while(|(_, rows)| rows.start < top + height)
+    {
+        let Some(thread) = state.forum_threads().get(i) else {
+            continue;
+        };
+        let target = WidgetId::Thread(thread.id.clone());
+        if state.hovered(&target) {
+            hover = Some(rows.clone());
+        }
+        let y = rows.start.saturating_sub(top);
+        let end = (rows.end - top).min(height);
+        state.record(
+            Rect::new(inner.x, inner.y + y as u16, inner.width, (end - y) as u16),
+            target,
+        );
+    }
+    let visible = (top..count).take(height).map(|row| {
+        let item = ListItem::new(layout.text.row(&layout.starts, row));
+        if hover.as_ref().is_some_and(|range| range.contains(&row)) {
+            item.style(Style::default().add_modifier(Modifier::UNDERLINED))
+        } else {
+            item
+        }
+    });
     frame.render_stateful_widget(
         List::new(visible)
             .block(border)
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+            .highlight_style(Style::default().bg(color(surface::SELECTION)).fg(ACCENT)),
         area,
         &mut ListState::default().with_selected(selected),
     );
+    state.document(frame, Pane::Threads, inner, top, count);
 }

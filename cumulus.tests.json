@@ -1072,6 +1072,19 @@
         "panel.tabs"
       ]
     },
+    "panel.context-session": {
+      "path": "crates/vapord/src/panel/context.rs",
+      "before": "&& task.session_id.as_ref()?.0 == session",
+      "after": "&& task.session_id.is_some()",
+      "expect": ["panel.tabs"]
+    },
+    "panel.context-guide": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "to read its panel and session ID.",
+      "after": "to read any session's panel and session ID.",
+      "expect": ["panel.tabs"]
+    },
     "panel.tabs-control": {
       "kind": "document",
       "path": "docs/prompt-history.md",
@@ -4597,11 +4610,23 @@
       "expectBroken": []
     },
     "forum.scroll": {
-      "path": "crates/vapor-tui/src/app.rs",
-      "before": "view.offset.get().saturating_add_signed(delta)",
-      "after": "view.offset.get().saturating_sub(1)",
+      "path": "crates/vapor-tui/src/app/navigation.rs",
+      "before": "view.offset.set(next);",
+      "after": "view.offset.set(0);",
       "expect": ["forum.navigation"],
       "expectBroken": ["forum.navigation"]
+    },
+    "forum.next-page": {
+      "path": "crates/vapor-tui/src/app/navigation.rs",
+      "before": "self.forum_cursors.push(next);",
+      "after": "self.forum_cursors.clear();",
+      "expect": ["forum.navigation"]
+    },
+    "forum.neighboring-mission": {
+      "path": "crates/vapor-tui/src/app/navigation.rs",
+      "before": "Tab::Missions if self.mission_detail => self.scroll_page(key),",
+      "after": "Tab::Missions if self.mission_detail => self.scroll_page(Key::Home),",
+      "expect": []
     },
     "forum.mission-source": {
       "path": "crates/vapor-tui/src/app.rs",
@@ -9660,6 +9685,13 @@
       "after": "choose **Missions** in Workspace",
       "expect": ["mission.draft"]
     },
+    "mission.project-repository": {
+      "path": "crates/vapord/src/state.rs",
+      "before": "&& path.join(\".git\").exists()",
+      "after": "&& path.exists()",
+      "expect": ["mission.start"],
+      "expectBroken": ["mission.start"]
+    },
     "mission.project-guide": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
@@ -9840,7 +9872,7 @@
       "before": "&& path.join(\".git\").exists()",
       "after": "&& true",
       "expect": ["mission.start"],
-      "expectBroken": []
+      "expectBroken": ["mission.start"]
     },
     "mission.host-rex": {
       "path": "crates/vapord/src/state.rs",

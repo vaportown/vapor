@@ -142,12 +142,6 @@ impl Shared {
             .map_or(0, |m| m.hits.len().saturating_sub(1));
         let pos = r.opened.as_ref().map_or(r.selected, |v| v.offset.get());
         let to = match key {
-            Key::Up => pos.saturating_sub(1),
-            Key::Down => pos.saturating_add(1),
-            Key::Home => 0,
-            Key::End => usize::MAX,
-            Key::PageUp => pos.saturating_sub(4),
-            Key::PageDown => pos.saturating_add(4),
             Key::Enter if r.opened.is_none() => {
                 let index = r.selected;
                 self.open_result(index);
@@ -162,7 +156,13 @@ impl Shared {
                 self.search(query);
                 return true;
             }
-            _ => return false,
+            _ => {
+                let Some(to) = crate::scroll::position(key, pos, usize::MAX, self.visible.get())
+                else {
+                    return false;
+                };
+                to
+            }
         };
         if let Some(view) = &r.opened {
             view.offset.set(to);

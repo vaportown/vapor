@@ -1,9 +1,13 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use super::{App, Control, Edit, Key, Reader, TuiState, clean};
-use crate::ui::color;
+use super::{App, Control, Document, Edit, Key, Reader, Reading, TuiState, clean};
+use crate::{document::source_text, ui::color};
 use ratatui::{Frame, layout::Rect, style::Style, text::Line};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vapor_proto::surface;
@@ -21,7 +25,77 @@ pub(in crate::app::panel) fn tail(text: &str, width: u16) -> String {
     clean(&text[start..], false)
 }
 
+/// Render only a bounded tail while writing. Index the full draft on demand
+/// and keep scrolling separate from the insertion point and save payload.
+#[derive(Clone, Default)]
+pub(super) struct DraftView {
+    rect: Cell<Rect>,
+    reading: RefCell<Reading>,
+    doc: Option<Arc<Document>>,
+}
+
+impl DraftView {
+    fn literal(text: &str) -> Document {
+        let mut doc = Document::default();
+        doc.push(&source_text(text), Style::default());
+        doc
+    }
+
+    fn draw(&self, frame: &mut Frame, area: Rect, text: &str, follow: bool) {
+        self.rect.set(area);
+        if let Some(doc) = &self.doc {
+            self.reading.borrow_mut().draw(frame, area, doc);
+            return;
+        }
+        // Keep short dictation segments together in a collapsed, one-row preview.
+        if follow && area.height == 1 && text.len() <= usize::from(area.width) * 4 {
+            let one = clean(text, false);
+            if one.width() <= usize::from(area.width) {
+                frame.render_widget(Line::raw(one), area);
+                return;
+            }
+        }
+        let mut reading = Reading::default();
+        let mut source = text;
+        if follow {
+            reading.start_at_end();
+            let bytes = usize::from(area.width) * usize::from(area.height) * 4;
+            let start = text.floor_char_boundary(text.len().saturating_sub(bytes));
+            source = &text[start..];
+        }
+        reading.draw(frame, area, &Self::literal(source));
+    }
+}
+
 impl Reader {
+    pub(super) fn scroll_preview(&mut self, key: Key) -> bool {
+        if !matches!(
+            key,
+            Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Up | Key::Down
+        ) {
+            return false;
+        }
+        let (text, follow) = match self.editing.as_ref() {
+            Some(Edit::Meeting { note, .. }) => (&note.transcript, true),
+            Some(Edit::Confirm(url)) => (url, false),
+            _ => return false,
+        };
+        let view = &mut self.preview;
+        if view.rect.get().is_empty() {
+            return true;
+        }
+        let reading = view.reading.get_mut();
+        if view.doc.is_none() {
+            let doc = DraftView::literal(text);
+            if follow {
+                reading.start_at_end();
+            }
+            reading.layout(view.rect.get(), &doc);
+            view.doc = Some(Arc::new(doc));
+        }
+        reading.key(key)
+    }
+
     pub(in crate::app::panel) fn draw(
         &self,
         state: &TuiState,
@@ -37,6 +111,7 @@ impl Reader {
         };
         if let Some(edit) = &self.editing {
             let mut rows = Vec::new();
+            let mut preview = None;
             let (key, label, extra) = match edit {
                 Edit::Search(q) => {
                     rows.push(format!(
@@ -65,17 +140,15 @@ impl Reader {
                         if *editing_text { "›" } else { " " },
                         note.transcript.len()
                     ));
-                    let end = note
-                        .transcript
-                        .floor_char_boundary(note.transcript.len().saturating_sub(180));
                     rows.push(if let Some(live) = self.mic.preview() {
                         tail(live, body.width)
                     } else if note.transcript.is_empty() {
                         "Type or paste the transcript".into()
                     } else {
-                        tail(&note.transcript[end..], body.width)
+                        preview = Some((rows.len(), note.transcript.as_str(), true));
+                        String::new()
                     });
-                    if !*frozen && self.notice.is_none() {
+                    if !*frozen && self.notice.is_none() && body.height >= 5 {
                         rows.push(self.mic.status());
                     }
                     if self.mic.active() {
@@ -106,7 +179,8 @@ impl Reader {
                 }
                 Edit::Confirm(url) => {
                     rows.push("Save this link?".to_string());
-                    rows.push(clean(url, false));
+                    preview = Some((rows.len(), url.as_str(), false));
+                    rows.push(String::new());
                     (Key::Enter, "Enter save", " · Esc cancel")
                 }
             };
@@ -120,7 +194,20 @@ impl Reader {
             }
             let count = body.height.saturating_sub(1) as usize;
             let skip = rows.len().saturating_sub(count);
+            let spare = count.saturating_sub(rows.len()) as u16;
+            let mut next = body.y;
             for (i, s) in rows.iter().skip(skip).enumerate() {
+                if let Some((index, text, follow)) = preview
+                    && index == i + skip
+                {
+                    let area = Rect {
+                        height: spare + 1,
+                        ..line(next)
+                    };
+                    self.preview.draw(frame, area, text, follow);
+                    next = area.bottom();
+                    continue;
+                }
                 frame.render_widget(
                     Line::styled(
                         s.as_str(),
@@ -130,8 +217,9 @@ impl Reader {
                             Style::default()
                         },
                     ),
-                    line(body.y + i as u16),
+                    line(next),
                 );
+                next += 1;
             }
             if self.busy {
                 return;

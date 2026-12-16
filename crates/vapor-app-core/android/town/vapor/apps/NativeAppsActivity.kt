@@ -51,6 +51,7 @@ class NativeAppsActivity : Activity() {
     private val spaces by lazy { SharedSpaces(this, spacesApi(applicationContext)) }
     internal var snapshot = JSONObject()
         private set
+    private val viewport = AppViewport(this)
     private lateinit var page: LinearLayout
     private lateinit var retry: Button
     private var busy = false
@@ -153,8 +154,10 @@ class NativeAppsActivity : Activity() {
         }
         button("Open app", parent = actions) { chooseFile() }
         button("Shared spaces") { spaces.open() }
-        snapshot.rows("apps").forEach { app ->
-            entry(app.getJSONObject("view").getString("name")) { showApp(app) }
+        collection("apps") { rows ->
+            snapshot.rows("apps").forEach { app ->
+                rows.entry(app.getString("id"), app.getJSONObject("view").getString("name")) { showApp(app) }
+            }
         }
     }
 
@@ -191,29 +194,33 @@ class NativeAppsActivity : Activity() {
                 else -> ""
             }
         }
-        for ((group, rows) in groups.toSortedMap()) {
-            if (group.isNotEmpty()) text(group, bold = true)
-            rows.forEach { row ->
-                val values = row.getJSONObject("values")
-                val label = buildList {
-                    add((if (row.getBoolean("favorite")) "★ " else "") + values.getString("title"))
-                    for (field in fields) {
-                        if (field == order) continue
-                        val value = if (field == "author") "You" else values.getString(field)
-                        if (value.isNotBlank()) add(value)
-                    }
+        collection("items/$id") { list ->
+            for ((group, rows) in groups.toSortedMap()) {
+                if (group.isNotEmpty()) list.heading("group/" + rows.first().getString("id"), group)
+                rows.forEach { row ->
+                    list.entry(row.getString("id"), {
+                        val values = row.getJSONObject("values")
+                        val label = buildList {
+                            add((if (row.getBoolean("favorite")) "★ " else "") + values.getString("title"))
+                            for (field in fields) {
+                                if (field == order) continue
+                                val value = if (field == "author") "You" else values.getString(field)
+                                if (value.isNotBlank()) add(value)
+                            }
+                        }
+                        val separator = if (order == "cards") "\n" else " · "
+                        val item = SpannableString(label.joinToString(separator))
+                        if (row.getBoolean("favorite")) {
+                            item.setSpan(ForegroundColorSpan(getColor(R.color.accent)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
+                        if (label.size > 1) {
+                            val start = label.first().length
+                            item.setSpan(ForegroundColorSpan(getColor(R.color.muted)), start, item.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            item.setSpan(RelativeSizeSpan(0.9f), start, item.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
+                        item
+                    }, card = order == "cards") { editItem(app, row) }
                 }
-                val separator = if (order == "cards") "\n" else " · "
-                val item = SpannableString(label.joinToString(separator))
-                if (row.getBoolean("favorite")) {
-                    item.setSpan(ForegroundColorSpan(getColor(R.color.accent)), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                }
-                if (label.size > 1) {
-                    val start = label.first().length
-                    item.setSpan(ForegroundColorSpan(getColor(R.color.muted)), start, item.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    item.setSpan(RelativeSizeSpan(0.9f), start, item.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                }
-                entry(item, card = order == "cards") { editItem(app, row) }
             }
         }
     }
@@ -284,9 +291,11 @@ class NativeAppsActivity : Activity() {
         val history = app.rows("history")
         if (history.isNotEmpty()) button("History") {
             screen("History", { editApp(app) })
-            history.forEachIndexed { index, version ->
-                text(version.toString(2), code = true)
-                button("Restore design") { update(command("restore", id).put("index", index)) }
+            collection("history/$id") { rows ->
+                history.forEachIndexed { index, version ->
+                    rows.code("version/$index") { version.toString(2) }
+                    rows.action("restore/$index", "Restore design") { update(command("restore", id).put("index", index)) }
+                }
             }
         }
         button("Delete app", Style.Delete) {
@@ -421,6 +430,7 @@ class NativeAppsActivity : Activity() {
     }
 
     internal fun screen(title: String, previous: (() -> Unit)?) {
+        viewport.leave()
         spaces.screenChanged()
         back = previous
         page = LinearLayout(this).apply {
@@ -428,16 +438,7 @@ class NativeAppsActivity : Activity() {
             val margin = dp(maxOf(22, (resources.configuration.screenWidthDp - 580) / 2))
             setPadding(margin, dp(if (previous == null) 30 else 8), margin, dp(32))
         }
-        setContentView(ScrollView(this).apply {
-            addView(page)
-            if (Build.VERSION.SDK_INT >= 35) {
-                setOnApplyWindowInsetsListener { view, insets ->
-                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-                    view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                    insets
-                }
-            }
-        })
+        showScrollable(ScrollView(this).apply { addView(page) })
         if (previous != null) {
             button("Back", Style.Back, action = previous).apply {
                 setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.back, 0, 0, 0)
@@ -461,8 +462,37 @@ class NativeAppsActivity : Activity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
-    internal fun text(content: String, bold: Boolean = false, code: Boolean = false) {
-        page.addView(TextView(this).apply {
+    internal fun showScrollable(surface: View) {
+        if (Build.VERSION.SDK_INT >= 35) {
+            surface.setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+        }
+        setContentView(surface)
+    }
+
+    internal fun collection(key: String, build: (AppRows) -> Unit) {
+        val rows = AppRows()
+        build(rows)
+        page = viewport.display(key, page, rows.items)
+    }
+
+    internal fun cell(parent: LinearLayout, kind: AppRows.Kind): TextView = when (kind) {
+        AppRows.Kind.Code -> text("", code = true, parent = parent)
+        AppRows.Kind.Heading -> text("", bold = true, parent = parent)
+        AppRows.Kind.Action -> button("", parent = parent) {}
+        AppRows.Kind.Entry, AppRows.Kind.Card -> entry("", kind == AppRows.Kind.Card, parent) {}
+    }
+
+    internal fun bindCell(cell: TextView, row: AppRows.Row) {
+        cell.text = row.label()
+        row.action?.let { action -> cell.setOnClickListener { if (!busy) action() } }
+    }
+
+    internal fun text(content: String, bold: Boolean = false, code: Boolean = false, parent: LinearLayout = page): TextView =
+        TextView(this).apply {
             text = content
             textSize = if (code) 14f else 16f
             setTextColor(getColor(if (bold || code) R.color.paper else R.color.muted))
@@ -474,8 +504,8 @@ class NativeAppsActivity : Activity() {
             isAccessibilityHeading = bold
             setLineSpacing(dp(3).toFloat(), 1f)
             setPadding(0, dp(if (bold) 20 else 4), 0, dp(8))
-        })
-    }
+            parent.addView(this)
+        }
 
     // Keep both short actions together when each one fits at the current text size.
     internal fun actionPair(): LinearLayout {
@@ -489,13 +519,14 @@ class NativeAppsActivity : Activity() {
 
     internal enum class Style { Primary, Secondary, Back, Delete, Row, Card }
 
-    internal fun entry(label: CharSequence, card: Boolean = false, action: () -> Unit) {
-        button(label, if (card) Style.Card else Style.Row, action = action).apply {
+    internal fun entry(label: CharSequence, card: Boolean = false, parent: LinearLayout = page, action: () -> Unit): Button {
+        val button = button(label, if (card) Style.Card else Style.Row, parent, action).apply {
             setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.next, 0)
             compoundDrawablePadding = dp(14)
         }
-        if (!card) page.addView(View(this).apply { setBackgroundColor(getColor(R.color.hairline)) },
+        if (!card) parent.addView(View(this).apply { setBackgroundColor(getColor(R.color.hairline)) },
             ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+        return button
     }
 
     internal fun button(
@@ -537,7 +568,7 @@ class NativeAppsActivity : Activity() {
         setOnClickListener { if (!busy) action() }
         val width = when {
             style == Style.Back -> ViewGroup.LayoutParams.WRAP_CONTENT
-            parent === page -> ViewGroup.LayoutParams.MATCH_PARENT
+            parent.orientation == LinearLayout.VERTICAL -> ViewGroup.LayoutParams.MATCH_PARENT
             else -> 0
         }
         parent.addView(this, LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
