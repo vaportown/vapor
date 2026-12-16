@@ -4371,6 +4371,12 @@
       "after": ".then(|| None)?",
       "expect": ["rotation.signals"]
     },
+    "rotation.agy-late-writer": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "return record_ms(&row[\"created_at\"]).is_some_and(|at| at <= seen_ms);",
+      "after": "return true;",
+      "expect": ["rotation.order"]
+    },
     "rotation.agy-message": {
       "path": "crates/vapor-providers/src/antigravity.rs",
       "before": "\"resource_exhausted (code 429)\",",

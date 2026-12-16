@@ -635,6 +635,28 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
     true
 }
 
+/// A log discovered during admission can contain work that happened after
+/// the refusal first appeared. Neither a checkpoint nor the quota message
+/// cancels that evidence. An incomplete record cannot establish idleness.
+#[must_use]
+pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
+    if !tail.ends_with('\n') {
+        return false;
+    }
+    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        if agy_checkpoint(&row)
+            || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
+        {
+            continue;
+        }
+        return record_ms(&row["created_at"]).is_some_and(|at| at <= seen_ms);
+    }
+    false
+}
+
 /// What a replacement recorded after a handoff. A log header or a
 /// working indicator alone cannot establish that the request ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

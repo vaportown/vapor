@@ -568,20 +568,29 @@ pub fn classify_antigravity(screen: &VtScreen) -> AntigravityState {
 /// The first visible part of the notice can precede the idle editor. This
 /// only marks when the person could have responded, never a reason to switch.
 #[must_use]
-pub fn antigravity_limit_started(screen: &VtScreen) -> bool {
-    screen
+pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {
+    let Some((start, _)) = screen
         .grid()
         .iter()
+        .enumerate()
         .rev()
-        .skip_while(|row| row.iter().all(|cell| *cell == ' '))
+        .skip_while(|(_, row)| row.iter().all(|cell| *cell == ' '))
         .take(16)
-        .any(|row| {
+        .find(|(_, row)| {
             row.first() == Some(&'⚠')
                 && row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)]
                     .iter()
                     .zip("⚠ Individual quota reached.".chars())
                     .all(|(cell, expected)| *cell == expected)
         })
+    else {
+        return false;
+    };
+    // A completed refusal can stay above the next draft or working footer.
+    // Its ID precedes a new partial notice, so search only below the marker.
+    previous.is_none_or(|id| {
+        antigravity_screen::quota_id(&screen.visible_lines()[start..]).as_deref() != Some(id)
+    })
 }
 
 /// The validated refusal identity survives a redraw or a rewrapped ID.
@@ -988,8 +997,14 @@ mod tests {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
         let (partial, _) = frame.split_once("Error ID:").unwrap();
         let opening = feed_screen(40, 54, partial);
-        assert!(antigravity_limit_started(&opening));
+        let previous = Some("11111111-2222-4333-8444-555555555555-1234");
+        assert!(antigravity_limit_started(&opening, previous));
         assert_eq!(antigravity_limit_id(&opening), None);
+        let draft = frame.replace("\r\n>\r\n", "\r\n> a\r\n");
+        let old = feed_screen(40, 54, &draft);
+        assert!(!antigravity_limit_started(&old, previous));
+        let new = feed_screen(40, 54, &format!("{draft}\r\n⚠ Individual"));
+        assert!(antigravity_limit_started(&new, previous));
         let wide = frame
             .replace("your\r\nsubscription", "your subscription")
             .replace("in\r\n21h4m32s", "in 43s");
@@ -1004,7 +1019,7 @@ mod tests {
             let mut screen = feed_screen(14, width, "\x1b[?2026h\x1b[31m");
             screen.feed(text.as_bytes());
             assert_eq!(classify_antigravity(&screen), AntigravityState::Unknown);
-            assert!(antigravity_limit_started(&screen));
+            assert!(antigravity_limit_started(&screen, None));
             assert_eq!(antigravity_limit_id(&screen), None);
             screen.feed(b"\x1b[0m\x1b[?2026l");
             assert_eq!(

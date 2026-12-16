@@ -34,9 +34,9 @@ use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{CompletedTurn, codex_completed_turn, read_completed_turn};
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
 use vapor_providers::interrupted::{
-    ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure, antigravity_turn_failure,
-    claude_session_failure, claude_turn_failure, codex_limit_still_current, codex_turn_failure,
-    read_tail,
+    ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure,
+    antigravity_limit_still_current, antigravity_turn_failure, claude_session_failure,
+    claude_turn_failure, codex_limit_still_current, codex_turn_failure, read_tail,
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
 use vapor_providers::mission_routing::{self, ModelRoute};
@@ -4073,6 +4073,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // A session with no log can switch from the screen. Once
                     // a log is known, losing its snapshot cannot prove idle.
                     suppressed_limit_epoch = Some(screen_epoch);
+                    continue;
+                }
+                if active.provider == ProviderKind::Antigravity
+                    && agy_limit.writer_seen
+                    && !active_conversation
+                        .as_deref()
+                        .and_then(|path| read_tail(path, DEFAULT_TAIL_BYTES).ok())
+                        .is_some_and(|tail| {
+                            antigravity_limit_still_current(&tail, agy_limit.seen_ms)
+                        })
+                {
+                    // The first walk had no watermark. A late writer must
+                    // show that its last work predates the original notice.
+                    agy_limit.generation = None;
                     continue;
                 }
                 if let Some(fid) = &transcript_failure_id
@@ -8366,17 +8380,19 @@ fn is_codex_warning(cls: ScreenClassification) -> bool {
 /// nor a rewrap makes an interrupted switch eligible again.
 #[derive(Default)]
 struct AntigravityLimit {
-    drawing: Option<u64>,
+    drawing: Option<(u64, u64)>,
     id: Option<String>,
     generation: Option<u64>,
+    seen_ms: u64,
     writer_seen: bool,
 }
 
 impl AntigravityLimit {
     fn observe(&mut self, screen: &VtScreen, cls: ScreenClassification, input: u64) -> bool {
+        let boundary = || (input, unix_ms(SystemTime::now()));
         if cls != ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) {
-            if vapor_vt::antigravity_limit_started(screen) {
-                self.drawing.get_or_insert(input);
+            if vapor_vt::antigravity_limit_started(screen, self.id.as_deref()) {
+                self.drawing.get_or_insert_with(boundary);
             } else if at_work(cls)
                 || cls == ScreenClassification::Antigravity(AntigravityState::EmptyInputBox)
             {
@@ -8387,12 +8403,14 @@ impl AntigravityLimit {
         let Some(id) = vapor_vt::antigravity_limit_id(screen) else {
             return false;
         };
-        let first = self.drawing.take().unwrap_or(input);
+        let drawing = self.drawing.take();
         if self.id.as_ref() == Some(&id) {
             return false;
         }
+        let (first, seen_ms) = drawing.unwrap_or_else(boundary);
         self.id = Some(id);
         self.generation = Some(first);
+        self.seen_ms = seen_ms;
         self.writer_seen = false;
         true
     }
@@ -10570,21 +10588,14 @@ mod tests {
         reader.set_native_id(Some(current));
         assert_eq!(reader.active_path().as_deref(), Some(path.as_path()));
 
-        // The old ID can survive /new and switching sessions. Keep both
-        // files in place and have the client hold the second open for writes.
+        // The old ID can survive /new and switching sessions. A complete
+        // writer scan names the live conversation even while both files exist.
         let live =
             profile.join("brain/11111111-2222-4333-8444-000000000003/.system_generated/logs");
         fs::create_dir_all(&live).unwrap();
         let live = live.join("transcript.jsonl");
-        let mut child = std::process::Command::new("cat")
-            .stdin(std::process::Stdio::piped())
-            .stdout(fs::File::create(&live).unwrap())
-            .spawn()
-            .unwrap();
-        reader.child_pid = Some(child.id());
-        let observed = reader.active_path();
-        child.wait().unwrap();
-        reader.child_pid = None;
+        fs::write(&live, "{}\n").unwrap();
+        let observed = reader.antigravity_writer(vec![live.clone()]).unwrap();
         assert_eq!(observed, Some(live.canonicalize().unwrap()));
         assert!(
             reader
@@ -10657,12 +10668,16 @@ mod tests {
         assert!(!draw(&mut limit, start.as_bytes(), 2));
         assert!(!draw(&mut limit, end.as_bytes(), 3));
         assert_eq!(limit.generation, None);
+        let draft = notice.replace("\r\n>\r\n", "\r\n> a\r\n");
+        let running = notice.replace("? for shortcuts", "esc to cancel");
+        assert!(!draw(&mut limit, draft.as_bytes(), 3));
+        assert!(!draw(&mut limit, running.as_bytes(), 4));
         assert!(draw(
             &mut limit,
             notice.replace("-1234", "-1235").as_bytes(),
-            4
+            5
         ));
-        assert_eq!(limit.generation, Some(4));
+        assert_eq!(limit.generation, Some(5));
     }
 
     fn idle_handoff_client() -> (LivePty, ScriptedReader, BufWriter, Pace) {

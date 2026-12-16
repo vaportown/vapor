@@ -257,6 +257,7 @@
         {"action":"Show Antigravity's individual quota notice across several lines with the editor empty. Repeat after the answer finishes or with automatic continuation off.","expect":"Codex receives the last edit for a resume or a recap. The native transcript stays on the original harness."},
         {"action":"Type a draft, start a paste, or submit a command as the Antigravity notice appears, before the editor echoes the input.","expect":"The session stays in Antigravity with the person's input."},
         {"action":"Update the Antigravity log while a replacement starts and repaint the same refusal. Repeat with a writer in another profile.","expect":"A redraw cannot restart a canceled switch. An unrelated log cannot authorize a switch."},
+        {"action":"Open the Antigravity log during replacement startup. Try a fresh edit, then a log with only earlier work.","expect":"Fresh work keeps Antigravity active. Earlier work permits a switch after a second check."},
         {"action":"Replace the admitted editor with a person's draft.","expect":"Vapor leaves the draft alone and shows the saved handoff path."}
       ],
       "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","redeems_one_reset","limit_dialog_with_native","claude_rechecks","antigravity_quota","retains_an_untyped_handoff"],

@@ -972,6 +972,8 @@
         {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::ReplacementAdmitted { .. } => {", "end": "effects.push(RotationEffect::CheckOriginalBeforeStop);"}},
         {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "let must_withdraw = *transcript_advanced || *quota_renewed || !*still_limited;", "end": "if must_withdraw {"}},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "Ok(inode == wm.inode && meta.len() == wm.byte_len)"},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {", "end": "return record_ms(&row[\"created_at\"]).is_some_and(|at| at <= seen_ms);"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "&& agy_limit.writer_seen", "end": "if let Some(fid) = &transcript_failure_id"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let input = match admission {", "end": "let (next, _) = rotation.step(input);"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CheckOriginalBeforeStop => {", "end": "quota_renewed: false,"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CommitInPlaceSwap {", "end": "active.kill_and_reap();"}}
@@ -1355,7 +1357,7 @@
         {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "fn quota_refusal(before: &[String]) -> bool {", "end": "pub(crate) struct ComposerRows<'a> {"}},
         {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "let is_empty = (input.len() == 1 && line.is_empty()) || placeholder;", "end": "pub(crate) fn composer(lines: &[String]) -> Option<Composer> {"}},
         {"path": "crates/vapor-vt/src/classify.rs", "line": "Some(antigravity_screen::Composer::UsageLimit) => AntigravityState::UsageLimitRefusal,"},
-        {"path": "crates/vapor-vt/src/classify.rs", "range": {"start": "pub fn antigravity_limit_started(screen: &VtScreen) -> bool {", "end": "pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {"}},
+        {"path": "crates/vapor-vt/src/classify.rs", "range": {"start": "pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {", "end": "pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[", "end": "pub(crate) const TRANSIENT_ERROR_PATTERNS: &[&str] = &["}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {", "end": "return Some((FailureKind::UsageLimit, \"Antigravity usage limit reached\"));"}}
       ],

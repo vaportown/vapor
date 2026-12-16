@@ -506,8 +506,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "I traced admission and the final checks in swap.rs 51105097fe86. The client holding a current log took precedence over a stale conversation ID. Two writers or another profile prevented a switch. A log append during replacement startup kept Antigravity active through a redraw of the same refusal. A distinct error ID remained eligible.",
-    "fingerprint": "5252678d609d90e166898b1b69d48c9a93383132374a30d1b23538a4578cc5fe"
+    "evidence": "At swap.rs 5452713df19c and interrupted.rs 457e6cd787cf I traced the original check after admission. A log append or a newly opened writer with work after the refusal kept Antigravity active across redraws. A writer with older work permitted a second check and one switch. I tested a stale saved ID, conflicting writers, and another profile. The replacement received no input after progress.",
+    "fingerprint": "2c31b6adf45f5a883d2f903ef1c68e304d540892faee81ef9bec37a97d8cc617"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -524,8 +524,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At classify.rs 623825ccdbe9 and swap.rs 51105097fe86 the validated refusal ID matched across 32, 54, and 120 columns. A submitted turn before the notice switched. A draft, a paste marker or its prefix, and /new during the notice stayed with Antigravity. Quoted output and a quota error in a log alone did not switch. I also checked the Claude Code and Codex controls.",
-    "fingerprint": "d740646445a8d23c1524a5e979dd9b44ca2daf17d5b2c69d7883428e60b7c4d6"
+    "evidence": "At classify.rs 747f5ae358b0 and swap.rs 5452713df19c the notice and error ID matched at 32, 54, and 120 columns. Typing a draft, starting a paste, or submitting /new during the notice kept the original. After a draft and a working footer below the same error, a different refusal used its own input boundary. A quote and a log entry alone did not switch. I also traced the Claude Code and Codex controls.",
+    "fingerprint": "daeb6e0f0078521e460fdffbfab6e7e86552ae25641533b78b12602c3a76efc6"
   },
   "routing.threshold": {
     "assessment": "supported",

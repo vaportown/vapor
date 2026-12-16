@@ -1097,6 +1097,28 @@ fn reported(rows: &[Value]) -> Option<TurnFailure> {
 }
 
 #[test]
+fn an_antigravity_writer_can_reopen_only_for_older_work() {
+    let current = |tail: &str| antigravity_limit_still_current(tail, NOW_MS);
+    let old = step(7, T, "PLANNER_RESPONSE", "MODEL");
+    let mut tail = lines(&[old]);
+    assert!(current(&tail));
+    assert!(!current(""));
+    assert!(!current(&format!("{tail}{{")));
+    assert!(!current(&format!("{tail}{{}}\n")));
+    let tool = with(
+        step(8, T, "GENERIC", "MODEL"),
+        "created_at",
+        json!(stamp(NOW_MS + 1)),
+    );
+    tail.push_str(&lines(&[
+        tool,
+        agy_failed(9, T, "Individual quota reached"),
+        step(10, T, "CHECKPOINT", "SYSTEM"),
+    ]));
+    assert!(!current(&tail));
+}
+
+#[test]
 fn antigravity_progress_requires_a_dated_step_from_the_client_or_model() {
     use HandoffProgress::{Advanced, Unknown};
     let progress = |row: Value| {
@@ -1807,6 +1829,7 @@ proptest! {
         check(claude_turn_failure(&text), now_ms);
         check(codex_turn_failure(&text), now_ms);
         check(antigravity_turn_failure(&text), now_ms);
+        let _ = antigravity_limit_still_current(&text, now_ms);
     }
 
     #[test]

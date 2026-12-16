@@ -1022,6 +1022,14 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::Progress, b"");
     }
 
+    fn real_pty_antigravity_quota_late_writer_with_new_work_keeps_the_original() {
+        antigravity_quota_to_codex(AgyTurn::LateProgress, b"");
+    }
+
+    fn real_pty_antigravity_quota_late_writer_with_older_work_can_switch() {
+        antigravity_quota_to_codex(AgyTurn::LateHistory, b"");
+    }
+
     /// Type as soon as the notice appears. The client reads the bytes before
     /// painting the idle editor, with no echo of the draft yet.
     struct TypeAtNotice {
@@ -1054,6 +1062,8 @@ exit 8
         InputAtNotice,
         WrongProfile,
         Progress,
+        LateProgress,
+        LateHistory,
     }
 
     fn antigravity_quota_to_codex(turn: AgyTurn, keys: &'static [u8]) {
@@ -1087,17 +1097,22 @@ exit 8
         let (notice, editor) = refusal.split_at(refusal.find(split).unwrap());
         let pending = matches!(
             turn,
-            AgyTurn::InputAtNotice | AgyTurn::WrongProfile | AgyTurn::Progress
+            AgyTurn::InputAtNotice
+                | AgyTurn::WrongProfile
+                | AgyTurn::Progress
+                | AgyTurn::LateProgress
         );
         let wait = if pending {
             "stty min 0 time 10\nIFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
         } else {
             "IFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
         };
-        let log = if matches!(
-            turn,
-            AgyTurn::Completed | AgyTurn::WrongProfile | AgyTurn::Progress
-        ) {
+        let late = matches!(turn, AgyTurn::LateProgress | AgyTurn::LateHistory);
+        let writer = if late
+            || matches!(
+                turn,
+                AgyTurn::Completed | AgyTurn::WrongProfile | AgyTurn::Progress
+            ) {
             let profile = if matches!(turn, AgyTurn::WrongProfile) {
                 dir.join("other/.gemini/antigravity-cli")
             } else {
@@ -1106,24 +1121,37 @@ exit 8
             let logs =
                 profile.join("brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
             fs::create_dir_all(&logs).unwrap();
-            format!(
-                "exec 3>>'{}/transcript.jsonl'\n\
-                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"}}\\n' \"$({STAMP})\" >&3",
-                logs.display()
-            )
+            format!("exec 3>>'{}/transcript.jsonl'", logs.display())
         } else {
             String::new()
         };
+        let log = if late || writer.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{writer}\n\
+                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"}}\\n' \"$({STAMP})\" >&3"
+            )
+        };
         // The first replacement asks the original to record progress and
         // repaint the same refusal before announcing its empty editor.
-        let (prepare, redraw, interrupt) = if matches!(turn, AgyTurn::Progress) {
+        let (prepare, redraw, interrupt) = if late || matches!(turn, AgyTurn::Progress) {
+            let open = if late { writer.as_str() } else { "" };
+            let stamp = if matches!(turn, AgyTurn::LateHistory) {
+                "2000-01-01T00:00:00Z".to_string()
+            } else {
+                format!("$({STAMP})")
+            };
             (
                 "mkfifo repaint ack",
-                r#"IFS= read -r _ < repaint
-printf '{"type":"GENERIC","source":"MODEL","status":"DONE","content":"private edit"}\n' >&3
+                format!(
+                    r#"IFS= read -r _ < repaint
+{open}
+printf '{{"created_at":"%s","type":"GENERIC","source":"MODEL","status":"DONE","content":"private edit"}}\n' "{stamp}" >&3
 printf '%s' "$notice"
 printf '%s' "$editor"
-printf 'done\n' > ack"#,
+printf 'done\n' > ack"#
+                ),
                 r#"if [ ! -f attempts ]; then
   printf 'repaint\n' > repaint
   IFS= read -r _ < ack
@@ -1131,10 +1159,8 @@ fi
 printf x >> attempts"#,
             )
         } else {
-            ("", "", "")
+            ("", String::new(), "")
         };
-        // Keep the writer and its process tree stable from the first
-        // complete frame until the replacement is admitted.
         write_executable_script(
             &first,
             &format!(
@@ -1196,7 +1222,7 @@ printf x >> attempts"#,
                     .unwrap_or_default()
                     .is_empty()
             );
-            if matches!(turn, AgyTurn::Progress) {
+            if matches!(turn, AgyTurn::Progress | AgyTurn::LateProgress) {
                 assert_eq!(fs::read(dir.join("attempts")).unwrap(), b"x");
                 return;
             }
@@ -1211,6 +1237,9 @@ printf x >> attempts"#,
         }
         assert_eq!(outcome.active_provider, ProviderKind::Codex);
         assert_eq!(outcome.handoff_receipts.len(), 1);
+        if late {
+            assert_eq!(fs::read(dir.join("attempts")).unwrap(), b"xx");
+        }
         let prompt = fs::read_to_string(dir.join("received")).unwrap();
         let mut files = fs::read_dir(dir.join("handoffs")).unwrap();
         let json = fs::read(files.next().unwrap().unwrap().path()).unwrap();
@@ -1223,7 +1252,7 @@ printf x >> attempts"#,
         assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
         assert_eq!(
             vapor_providers::stage::is_recap_prompt(&prompt),
-            !matches!(turn, AgyTurn::Interrupted)
+            !matches!(turn, AgyTurn::Interrupted | AgyTurn::LateHistory)
         );
         assert!(prompt.contains(&bundle.handoff_id) && prompt.contains("Edited parser.rs"));
         assert_eq!(
@@ -6228,6 +6257,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_preserves_a_split_paste_marker,
         real_pty_antigravity_quota_waits_on_another_profiles_writer,
         real_pty_antigravity_quota_redraw_after_log_progress_cannot_retry_the_old_refusal,
+        real_pty_antigravity_quota_late_writer_with_new_work_keeps_the_original,
+        real_pty_antigravity_quota_late_writer_with_older_work_can_switch,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
