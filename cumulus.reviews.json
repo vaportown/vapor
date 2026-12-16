@@ -458,8 +458,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At tree 49420413, cargo test -p vapor --test release_limits passed, including all four guide rows and the 6 MiB Trail limit. Both archive modes run runtime-sizes.py before the package-only split. Temporary hard-linked commands with separate plugin host and Trail passed exactly at all three limits on each target. Increasing any one by one byte failed. The Apple silicon build in CI 49714960346 exceeded the 14.125 MiB runtime limit. After replacing the extra maps with bounded lists, Rust 1.100.1 measured 14,818,080 runtime bytes and 20,515,728 installed bytes. Only the Apple silicon runtime cap moved, to 14.25 MiB.",
-    "fingerprint": "eb3ffdaa61dcbf2d2f53e589af1e5e815b16146168b9af1267ead3f44fca9e2e"
+    "evidence": "For 0.7.42 I compared the four releaseTargets and Trail’s 6 MiB limit with docs/mission-delivery.md and ran release_limits. Both archive modes verify sizes before consumer tests. With hard-linked commands and a separate plugin host, all four targets passed at their caps. Each runtime, combined size and Trail size failed individually one byte over. CI run 49816356909 supplied the x86_64 Linux measurements.",
+    "fingerprint": "a04f15b212cf26cf2b68d03bbfc6bed53435d972445f60cbe1d5905d48ca5e82"
   },
   "release.shares": {
     "assessment": "supported",
@@ -500,14 +500,14 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I checked both public message filters, HandoffHistory, the watermark, the 80-line tail, and the JSON against the README and caption. Provider and terminal tests kept the request and final answer within 20 messages. Codex skipped records over 2 MiB and copied the log only to Codex. A refused replacement passed on the public turns without passing on its staged file.",
-    "fingerprint": "1ae2eff05dd731537d153032db7e4a04a2b8037f892d1f4ee1028ddb536e3476"
+    "evidence": "For 0.7.42 I traced both public filters, HandoffHistory, the watermark and the 80-line tail through the JSON, README and caption. Tests kept the request and last final answer within 20 messages, grouped Claude fragments and skipped internal turns. Codex skipped records over 2 MiB and copied logs only to Codex. After a second refusal the public turns survived without a staged path. Missing evidence after Enter led to a recap without a retry.",
+    "fingerprint": "0c87f4247fa4cb9b7e44c51f6065ccd74a578593c59558581797277d7d1ff8cb"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
     "evidence": "For 0.7.42 I traced admission through CheckOriginalBeforeStop, the input and output checks, and the final change of terminal. The rotation properties and progress_while_the_replacement_asks_for_capabilities_keeps_the_original passed. A new transcript write canceled the switch without announcing recovery over a refusal.",
-    "fingerprint": "d5c1ef6f48185f958d75bad106daf5bcd9eba11c7d758d3bb7f4deea7ae74476"
+    "fingerprint": "9069e6fe9f091ea9c730d717d3476119c29802fd6795826b2a37bf759d68d02d"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -524,8 +524,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I checked the Antigravity error parser, fresh_limit, and both screen readers. An Antigravity quota record could not start a switch. The terminal tests recognized the Codex picker and a Claude refusal after a redraw, only using the latter log once the idle client and conversation agreed.",
-    "fingerprint": "ac339ec9da91d2a0e0c7d568813d0131609f867d39f54d39e44ffc3bc76b7b84"
+    "evidence": "For 0.7.42 I traced both terminal readers, fresh_limit and the Antigravity error parser. A quota record alone could not start a switch for Antigravity. Tests recognized the Codex picker and Claude refusal after a redraw. A Claude refusal in a log required the idle client and the named conversation or live PID receipt to agree. Split menu navigation left the choice to the person.",
+    "fingerprint": "a92a54ef87a0578234a2138ab783750e2f932218e4f25aa2d25b9ea08ed7560b"
   },
   "routing.threshold": {
     "assessment": "supported",

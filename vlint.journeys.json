@@ -243,8 +243,10 @@
       "steps": [
         {"action":"Finish a turn with one build pending and show the Codex rate limit picker.","expect":"The next client receives the previous final answer. Vapor reviews the original request and sends one follow-up for the missing build."},
         {"action":"Have the first replacement refuse the handoff at its own limit.","expect":"The next eligible harness receives the original request and answer. The picker does not spend a reset or mark the login exhausted."},
+        {"action":"Show the picker in the first redraw after a successful handoff.","expect":"The next client receives the new result, even if the terminal never showed the replacement working."},
+        {"action":"Press Down while the picker is drawing, then redraw the choices.","expect":"The person keeps control of the picker and Vapor leaves the client in place."},
         {"action":"Draw the Claude limit menu, then redraw the replacement's welcome screen.","expect":"Vapor waits for a complete empty editor and sends the handoff once."},
-        {"action":"Let Claude redraw an empty editor after a refusal with two conversations in one folder.","expect":"Only a current refusal in the idle client's own conversation can start the switch."},
+        {"action":"Let Claude redraw an empty editor after a refusal with two conversations in one folder. Repeat with --continue.","expect":"Only a current refusal in the idle client's own conversation can start the switch."},
         {"action":"Replace the admitted editor with a person's draft.","expect":"Vapor leaves the draft alone and shows the saved handoff path."}
       ],
       "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","welcome_redraw","limit_dialog_with_native","claude_rechecks","retains_an_untyped_handoff"],

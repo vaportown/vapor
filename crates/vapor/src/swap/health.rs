@@ -611,7 +611,7 @@ impl SwitchTime {
             PromptDelivery::Unconfirmed
             | PromptDelivery::PaidAfterEnter
             | PromptDelivery::Withheld { .. }
-            | PromptDelivery::Limited(_)
+            | PromptDelivery::Limited { .. }
             | PromptDelivery::Refused(_) => Some(SwitchOutcome::Unconfirmed),
         };
     }

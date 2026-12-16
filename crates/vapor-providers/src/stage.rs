@@ -292,10 +292,11 @@ impl HandoffAction {
             active_prompt: prior.active_prompt.clone(),
             recent_turns: prior.recent_turns.clone(),
             last_final_answer_index: prior.last_final_answer_index,
+            background_note: prior.background_note.clone(),
             redacted_screen_tail: prior.redacted_screen_tail.clone(),
             staged_transcript_path: None,
             watermark: None,
-            continuation_prompt: self.prompt(&prior.cwd, &path, None),
+            continuation_prompt: self.prompt(&prior.cwd, &path, prior.background_note.as_deref()),
         };
         write_handoff_json(dir, &bundle).map_err(|e| format!("Could not save the handoff: {e}"))?;
         Ok(bundle)
@@ -433,6 +434,7 @@ mod tests {
             target_account: AccountId("claude:b".to_string()),
             active_prompt: Some("continue fixing tests".to_string()),
             last_final_answer_index: None,
+            background_note: None,
             recent_turns: vec![PublicTurn {
                 role: "user".to_string(),
                 text: "fix the build".to_string(),

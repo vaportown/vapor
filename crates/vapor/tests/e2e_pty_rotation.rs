@@ -9,7 +9,8 @@
 //! with every test added. This file therefore has its own small harness
 //! (`harness = false` in Cargo.toml) that runs up to two tests per CPU at once. More
 //! than that starves the mocks: at four PTY tests per CPU, mock commands started late
-//! enough to miss the session's settle windows. It takes libtest's usual arguments (name
+//! enough to miss the session's settle windows. On larger Macs, the long tests also
+//! contend for shell launches, so they default to six at most. It takes libtest's usual arguments (name
 //! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`, and
 //! `--report-time`, which prints each test's time as libtest does),
 //! rejects any other option with exit status 101, and prints libtest's summary line.
@@ -237,6 +238,7 @@ mod harness {
         };
         // The long-run tests are the slowest, so they start first when they run.
         let long: Vec<Trial> = long_run.iter().copied().filter(wanted).collect();
+        let runs_long = !long.is_empty() && (args.ignored_only || args.include_ignored);
         let timed: Vec<Trial> = trials.iter().copied().filter(wanted).collect();
         let (selected, left_out): (Vec<Trial>, Vec<Trial>) = if args.ignored_only {
             (long, Vec::new())
@@ -296,7 +298,17 @@ mod harness {
         println!("\nrunning {n} test{}", plural(n));
         let started = Instant::now();
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let limit = args.threads.unwrap_or(cpus * TESTS_PER_CPU).max(1);
+        // On a 16-core Mac, launching 32 sets of shells at once took longer than
+        // the fixtures' input deadlines. Leave the timed suite and overrides alone.
+        let default = cpus * TESTS_PER_CPU;
+        let limit = args
+            .threads
+            .unwrap_or(if cfg!(target_os = "macos") && runs_long {
+                default.min(6)
+            } else {
+                default
+            })
+            .max(1);
         let slots = Arc::new((Mutex::new(limit), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         let mut failed = Vec::new();
@@ -883,6 +895,15 @@ mod unix_e2e {
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_claude_rechecks_a_limit_after_the_notice_disappears() {
+        check_cleared_limit(false);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session() {
+        check_cleared_limit(true);
+    }
+
+    fn check_cleared_limit(unnamed: bool) {
         let dir = unique_temp_dir("claude-cleared");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
@@ -895,6 +916,11 @@ mod unix_e2e {
         let first = dir.join("first");
         let second = dir.join("second");
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let launch = if unnamed {
+            "[ \"$1\" = \"--continue\" ]\nid=11111111-2222-4333-8444-000000000009"
+        } else {
+            "[ \"$1\" = \"--session-id\" ]\nid=$2"
+        };
         // Two conversations in one project. An idle redraw erases the inline
         // notice. No switch is safe until the client's own id matches again.
         write_executable_script(
@@ -903,8 +929,7 @@ mod unix_e2e {
                 r#"#!/bin/sh
 {WATCHDOG}
 set -eu
-[ "$1" = "--session-id" ]
-id=$2
+{launch}
 project="$CLAUDE_CONFIG_DIR/projects/{slug}"
 session="$CLAUDE_CONFIG_DIR/sessions/$$.json"
 now=$({STAMP})
@@ -930,6 +955,9 @@ exit 8
             ),
         );
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        if unnamed {
+            config.extra_args = vec!["--continue".to_owned()];
+        }
         config.pace = fast_pace();
         config.primer = false;
         config.handoff_dir = dir.join("handoffs");
@@ -2101,6 +2129,24 @@ exit 8
         // A limit on the replacement walks the pool again even though its handoff was held
         // back: a limit always rotates. Any other reply leaves the session where it is.
         let limited = reason == "usage reset" || reason == "usage limit";
+        if limited && provider == ProviderKind::Codex {
+            let mut after = events
+                .iter()
+                .skip_while(|e| !matches!(e, PoolEvent::HandoffCommitted(_)))
+                .take_while(|e| {
+                    !matches!(
+                        e,
+                        PoolEvent::SessionStatus {
+                            activity: SessionActivity::NeedsYou,
+                            ..
+                        }
+                    )
+                });
+            assert!(
+                after.any(|e| matches!(e, PoolEvent::LimitHit { .. })),
+                "a replacement's confirmed refusal must be handled before asking for help"
+            );
+        }
         assert_eq!(
             events
                 .iter()
@@ -4911,14 +4957,108 @@ exit 8
         check_warning_recap(Replacement::StartsThenRefuses);
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result() {
+        check_warning_recap(Replacement::FinishesThenWarns);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu() {
+        check_warning_recap(Replacement::PaidBeforeEnter);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recaps_without_retrying_an_unverified_submission() {
+        check_warning_recap(Replacement::NoLogAfterEnter);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_yields_to_navigation_during_redraw() {
+        let dir = unique_temp_dir("warning-keys");
+        let menu = codex_warning();
+        let (top, bottom) = menu.split_once("  3.").unwrap();
+        let script = dir.join("codex.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 30
+cat '{top}'
+key=$(dd bs=3 count=1 2>/dev/null)
+[ "$key" = "$(printf '\033[B')" ] || exit 2
+cat '{bottom}'
+sleep 0.08
+cat '{top}'
+sleep 0.08
+cat '{bottom}'
+sleep 0.65
+exit 0
+"#,
+                top = frame_file(&dir, "top", top),
+                bottom = frame_file(&dir, "bottom", &format!("  3.{bottom}"))
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        for id in ["codex:a", "codex:b"] {
+            let mut account = make_claude_account(id, id, &dir.join(id));
+            account.provider = ProviderKind::Codex;
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let host = SharedBuf::default();
+        let (tx, rx) = mpsc::channel();
+        let screen = host.clone();
+        let input = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !screen.as_string().contains("Keep current model") {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(b"\x1b[B".to_vec()).unwrap();
+        });
+        let started = AtomicBool::new(false);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                assert!(
+                    !started.swap(true, Ordering::SeqCst),
+                    "tried to rotate a picker under human control"
+                );
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host.clone(), Some(rx))
+            .unwrap();
+        input.join().unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+    }
+
+    fn codex_warning() -> &'static str {
+        concat!(
+            "\x1b[2J\x1b[H• Results available.\r\n\r\n  Approaching rate limits\r\n",
+            "  Switch to gpt-6-luna for lower credit usage?\r\n\r\n\r\n",
+            "› 1. Switch to gpt-6-luna\r\n  2. Keep current model\r\n",
+            "  3. Keep current model (never show again)\r\n\r\n  enter select · esc back"
+        )
+    }
+
     enum Replacement {
         Ready,
         Refuses,
         StartsThenRefuses,
+        FinishesThenWarns,
+        PaidBeforeEnter,
+        NoLogAfterEnter,
     }
 
     fn check_warning_recap(replacement: Replacement) {
-        let refused = !matches!(replacement, Replacement::Ready);
+        let chain = !matches!(replacement, Replacement::Ready);
+        let answered = matches!(replacement, Replacement::FinishesThenWarns);
+        let paid = matches!(replacement, Replacement::PaidBeforeEnter);
+        let unverified = matches!(replacement, Replacement::NoLogAfterEnter);
+        let recap_only = answered || unverified;
         let dir = unique_temp_dir("warning-recap");
         let cwd = dir.to_string_lossy().into_owned();
         let profile = dir.join("codex");
@@ -4929,23 +5069,14 @@ exit 8
         fs::create_dir_all(&project).unwrap();
         let rollout =
             day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
-        let warning = frame_file(
-            &dir,
-            "warning",
-            concat!(
-                "\x1b[2J\x1b[H• Results available.\r\n\r\n  Approaching rate limits\r\n",
-                "  Switch to gpt-6-luna for lower credit usage?\r\n\r\n\r\n",
-                "› 1. Switch to gpt-6-luna\r\n  2. Keep current model\r\n",
-                "  3. Keep current model (never show again)\r\n\r\n  enter select · esc back"
-            ),
-        );
+        let warning = frame_file(&dir, "warning", codex_warning());
         let a = dir.join("mock-codex");
         write_executable_script(
             &a,
             &format!(
                 r#"#!/bin/sh
 {WATCHDOG}
-stty raw -echo min 0 time 40
+stty raw -echo min 0 time 120
 exec 3>>'{rollout}'
 cat '{working}'
 now=$({STAMP})
@@ -4953,7 +5084,7 @@ cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
 {{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
 EOF
-if {refused}; then
+if {chain}; then
     # A large tool result moves the request outside the completion reader's tail.
     perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
 fi
@@ -4961,9 +5092,9 @@ cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
 EOF
 cat '{warning}'
-if ! {refused}; then
+if ! {chain}; then
     # Redraw the title without changing the choices.
-    for i in $(seq 1 25); do
+    for i in $(seq 1 99); do
         printf '\033[1;18H%02d' "$i"
         sleep 0.08
     done
@@ -4994,38 +5125,63 @@ exit 8
                 "  ← for agents             ⚠ 3 warnings · f2 to view"
             ),
         );
-        let show_refusal = if matches!(replacement, Replacement::StartsThenRefuses) {
+        let second_result = if unverified {
+            format!("cat '{refusal}'")
+        } else if chain && !paid {
             let day = other.join("sessions/2026/12/12");
             fs::create_dir_all(&day).unwrap();
             let log =
                 day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000002.jsonl");
-            format!(
-                r#"exec 3>>'{}'
-echo '{{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000002","cwd":"{cwd}","source":"cli"}}}}' >&3
-perl -MJSON::PP -e 'print encode_json({{type=>"response_item",payload=>{{type=>"message",role=>"user",content=>[{{type=>"input_text",text=>$ARGV[0]}}]}}}}),"\n"' "$line" >&3
-cat '{}'
-sleep 0.4
-now=$({STAMP})
-printf '{{"type":"event_msg","timestamp":"%s","payload":{{"type":"task_complete","last_agent_message":null,"error":{{"codex_error_info":"usage_limit_exceeded"}}}}}}\n' "$now" >&3
+            let work = if matches!(replacement, Replacement::StartsThenRefuses) {
+                format!(
+                    "cat '{}'\nsleep 0.4",
+                    frame_file(&dir, "b-working", samples::CODEX_WORKING)
+                )
+            } else {
+                String::new()
+            };
+            let finish = if answered {
+                format!(
+                    r#"printf '{{"type":"event_msg","timestamp":"%s","payload":{{"type":"task_complete","turn_id":"second","last_agent_message":"Both builds passed."}}}}\n' "$now" >&3
+cat '{warning}'"#
+                )
+            } else {
+                format!(
+                    r#"printf '{{"type":"event_msg","timestamp":"%s","payload":{{"type":"task_complete","last_agent_message":null,"error":{{"codex_error_info":"usage_limit_exceeded"}}}}}}\n' "$now" >&3
 exec 3>&-
 cat '{refusal}'
 sleep 0.015
 exec 3>>'{}'"#,
-                log.display(),
-                frame_file(&dir, "b-working", samples::CODEX_WORKING),
+                    log.display()
+                )
+            };
+            format!(
+                r#"exec 3>>'{}'
+echo '{{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000002","cwd":"{cwd}","source":"cli"}}}}' >&3
+perl -MJSON::PP -e 'print encode_json({{type=>"response_item",payload=>{{type=>"message",role=>"user",content=>[{{type=>"input_text",text=>$ARGV[0]}}]}}}}),"\n"' "$line" >&3
+{work}
+now=$({STAMP})
+{finish}"#,
                 log.display()
             )
         } else {
-            format!("cat '{refusal}'")
+            String::new()
         };
-        write_executable_script(
-            &b,
-            &format!(
+        let second_script = if paid {
+            format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\ncat '{}'\n\
+                 {READ_HANDOFF}\ncat '{}'\ndd bs=1 count=1 of=paid-input 2>/dev/null\nexit 7\n",
+                frame_file(&dir, "claude-idle", samples::CLAUDE_IDLE),
+                frame_file(&dir, "paid", samples::CLAUDE_LIMIT_MENU)
+            )
+        } else {
+            format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{}'\nIFS= read -r line || exit 2\n\
-             {show_refusal}\nsleep 4\nexit 7\n",
+             {second_result}\nsleep 12\nexit 7\n",
                 frame_file(&dir, "codex-idle", samples::CODEX_IDLE)
-            ),
-        );
+            )
+        };
+        write_executable_script(&b, &second_script);
         let next = "Check the second build.";
         let expected = format!("{FOLLOWUP_PREFIX}{next}");
         let draft = samples::CLAUDE_IDLE.replace("❯ ", &format!("❯ {expected}"));
@@ -5039,10 +5195,11 @@ cat '{idle}'
 IFS= read -r line || exit 2
 printf '%s' "$line" > received
 cat '{working}'
+if {recap_only}; then exit 0; fi
 now=$({STAMP})
 perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
-stty raw -echo min 0 time 40
+stty raw -echo min 0 time 120
 cat '{idle}'
 line=$(dd bs=1 count={size} 2>/dev/null)
 cat '{draft}'
@@ -5060,11 +5217,14 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         let mut codex = make_claude_account("codex:a", "A", &profile);
         codex.provider = ProviderKind::Codex;
         store.upsert_account(codex).unwrap();
-        if refused {
+        if chain {
             fs::create_dir_all(&other).unwrap();
-            let mut codex = make_claude_account("codex:b", "B", &other);
-            codex.provider = ProviderKind::Codex;
-            store.upsert_account(codex).unwrap();
+            let mut second =
+                make_claude_account(if paid { "claude:b" } else { "codex:b" }, "B", &other);
+            if !paid {
+                second.provider = ProviderKind::Codex;
+            }
+            store.upsert_account(second).unwrap();
         }
         store
             .upsert_account(make_claude_account("claude:c", "C", &claude))
@@ -5092,7 +5252,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
                         );
                         &a
                     }
-                    "codex:b" => &b,
+                    "codex:b" | "claude:b" => &b,
                     _ => &c,
                 }
                 .to_string_lossy()
@@ -5118,7 +5278,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         let output = host.as_string();
         assert_eq!(
             outcome.swap_epoch,
-            SwapEpoch(if refused { 2 } else { 1 }),
+            SwapEpoch(if chain { 2 } else { 1 }),
             "{output}"
         );
         assert_eq!(outcome.exit_code, 0, "{output}");
@@ -5131,7 +5291,21 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
                 _ => None,
             })
             .collect();
-        assert_eq!(limits, if refused { vec!["codex:b"] } else { vec![] });
+        assert_eq!(
+            limits,
+            if paid {
+                assert!(
+                    fs::read(dir.join("paid-input"))
+                        .unwrap_or_default()
+                        .is_empty()
+                );
+                vec!["claude:b"]
+            } else if chain && !answered {
+                vec!["codex:b"]
+            } else {
+                vec![]
+            }
+        );
         assert!(
             !dir.join("old-input").exists() || fs::read(dir.join("old-input")).unwrap().is_empty()
         );
@@ -5148,6 +5322,14 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             })
             .find(|bundle| bundle.target_account.0 == "claude:c")
             .unwrap();
+        if answered {
+            assert_eq!(
+                bundle.recent_turns[bundle.last_final_answer_index.unwrap()].text,
+                "Both builds passed."
+            );
+            assert!(rx.try_iter().next().is_none());
+            return;
+        }
         assert_eq!(bundle.active_prompt.as_deref(), Some("Check both builds."));
         assert_eq!(bundle.last_final_answer_index, Some(1));
         assert!(bundle.staged_transcript_path.is_none());
@@ -5160,6 +5342,11 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let prompts: Vec<_> = rx.try_iter().collect();
+        if unverified {
+            assert!(prompts.is_empty());
+            assert!(received.contains("Stop after the recap."));
+            return;
+        }
         assert_eq!(prompts.len(), 1);
         assert!(
             prompts[0].contains("Check both builds.")
@@ -5389,6 +5576,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
+        real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
+        real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
+        real_pty_codex_warning_recaps_without_retrying_an_unverified_submission,
+        real_pty_codex_warning_yields_to_navigation_during_redraw,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
@@ -5436,5 +5627,6 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
+        real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
     ];
 }

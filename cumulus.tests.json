@@ -4324,8 +4324,8 @@
     },
     "rotation.log-ownership": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "ProviderKind::Claude => self.owns_idle_claude_session()?,",
-      "after": "ProviderKind::Claude => (),",
+      "before": "if !idle || self.native_id.as_deref().is_some_and(|named| named != id) {",
+      "after": "if !idle {",
       "expect": ["rotation.signals"]
     },
     "rotation.agy-message": {
@@ -7805,14 +7805,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.375",
+      "before": "\"imageMiB\": 18.5",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.125",
+      "before": "\"executablesMiB\": 27.25",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

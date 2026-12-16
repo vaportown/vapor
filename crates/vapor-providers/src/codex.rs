@@ -131,7 +131,7 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
         return Vec::new();
     }
 
-    let mut turns = HandoffHistory::new(max_turns);
+    let mut turns = CodexHistory::new(max_turns);
     for line in jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -141,17 +141,17 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
             continue;
         };
 
-        record_public_turn(&mut turns, &val);
+        turns.record(&val);
     }
-    turns.finish().0
+    turns.public.finish().0
 }
 
 /// Read one record at a time. A long session can occupy hundreds of MiB,
 /// including single tool outputs larger than the public handoff.
-fn read_public_turns(path: &Path) -> std::io::Result<HandoffHistory> {
+fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
     use std::io::{BufRead, BufReader, Read};
     const RECORD_LIMIT: u64 = 2 * 1024 * 1024;
-    let mut turns = HandoffHistory::new(MAX_RECENT_TURNS);
+    let mut turns = CodexHistory::new(MAX_RECENT_TURNS);
     let mut reader = BufReader::new(fs::File::open(path)?);
     let mut line = Vec::new();
     loop {
@@ -171,21 +171,63 @@ fn read_public_turns(path: &Path) -> std::io::Result<HandoffHistory> {
             continue;
         }
         if let Ok(record) = serde_json::from_slice(&line) {
-            record_public_turn(&mut turns, &record);
+            turns.record(&record);
         }
     }
     Ok(turns)
 }
 
-fn record_public_turn(turns: &mut HandoffHistory, record: &Value) {
-    if let Some(turn) = parse_codex_turn(record) {
+/// Keep the current request separate from earlier public history. A
+/// status-only turn can have an answer without a corresponding request.
+struct CodexHistory {
+    public: HandoffHistory,
+    active_prompt: Option<String>,
+    completed: bool,
+    last_user_was_item: Option<bool>,
+}
+
+impl CodexHistory {
+    fn new(limit: usize) -> Self {
+        Self {
+            public: HandoffHistory::new(limit),
+            active_prompt: None,
+            completed: false,
+            last_user_was_item: None,
+        }
+    }
+
+    fn record(&mut self, record: &Value) {
         let item = record.get("payload").unwrap_or(record);
-        let complete = item["phase"] == "final_answer"
-            || matches!(
-                item["type"].as_str(),
-                Some("task_complete" | "turn_complete")
-            );
-        turns.push(turn, complete);
+        let kind = item["type"].as_str();
+        let end = matches!(kind, Some("task_complete" | "turn_complete"));
+        if matches!(kind, Some("task_started" | "turn_started")) || (end && self.completed) {
+            self.active_prompt = None;
+            self.last_user_was_item = None;
+            self.completed = false;
+        }
+        if end {
+            self.completed = true;
+        }
+        let Some(turn) = parse_codex_turn(record) else {
+            return;
+        };
+        if turn.role == "user" {
+            let response_item = record["type"] == "response_item";
+            // Some clients record both representations of one request.
+            if self.last_user_was_item == Some(!response_item)
+                && self.active_prompt.as_deref() == Some(&turn.text)
+            {
+                self.last_user_was_item = None;
+                return;
+            }
+            self.last_user_was_item = Some(response_item);
+            self.active_prompt = Some(turn.text.clone());
+            self.completed = false;
+        } else {
+            self.last_user_was_item = None;
+        }
+        self.public
+            .push(turn, item["phase"] == "final_answer" || end);
     }
 }
 
@@ -243,6 +285,18 @@ pub(crate) fn response_request(row: &Value) -> Option<String> {
         return None;
     }
     extract_text_content(&item["content"], true)
+}
+
+pub(crate) fn response_answer(row: &Value) -> Option<String> {
+    let item = &row["payload"];
+    if row["type"] != "response_item"
+        || item["type"] != "message"
+        || item["role"] != "assistant"
+        || item["phase"] != "final_answer"
+    {
+        return None;
+    }
+    extract_text_content(&item["content"], false)
 }
 
 fn extract_text_content(content: &Value, user: bool) -> Option<String> {
@@ -369,7 +423,7 @@ pub fn build_session_handoff(
 
     let mut watermark = None;
     let mut staged_transcript_path = None;
-    let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
+    let mut history = CodexHistory::new(MAX_RECENT_TURNS);
 
     if source
         .path
@@ -400,12 +454,8 @@ pub fn build_session_handoff(
         }
     }
 
-    let (recent_turns, last_final_answer_index) = history.finish();
-    let active_prompt = recent_turns
-        .iter()
-        .rev()
-        .find(|t| t.role == "user")
-        .map(|t| t.text.clone());
+    let (recent_turns, last_final_answer_index) = history.public.finish();
+    let active_prompt = history.active_prompt;
 
     let extra_note = if let Some(staged) = &staged_transcript_path {
         Some(format!(
@@ -436,6 +486,7 @@ pub fn build_session_handoff(
         active_prompt,
         recent_turns,
         last_final_answer_index,
+        background_note: None,
         redacted_screen_tail: screen_tail.to_string(),
         staged_transcript_path,
         watermark,
@@ -652,7 +703,7 @@ mod tests {
         )
         .unwrap();
         drop(file);
-        let (turns, _) = read_public_turns(&path).unwrap().finish();
+        let (turns, _) = read_public_turns(&path).unwrap().public.finish();
         assert_eq!(turns.len(), MAX_RECENT_TURNS);
         assert_eq!(turns[0].text, "10");
         assert!(turns.iter().all(|t| t.text != "wrong"));
@@ -697,7 +748,7 @@ mod tests {
             r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"All tests passed.\nSee the report."}}"#, "\n"
         ).to_owned();
         fs::write(&path, &data).unwrap();
-        let (turns, answer) = read_public_turns(&path).unwrap().finish();
+        let (turns, answer) = read_public_turns(&path).unwrap().public.finish();
         assert_eq!(answer, Some(2));
         assert_eq!(
             turns.last().unwrap().text,
@@ -709,10 +760,32 @@ mod tests {
             r#"{"type":"event_msg","payload":{"type":"task_complete","error":"limited","last_agent_message":"Error"}}"#, "\n"
         ));
         fs::write(&path, data).unwrap();
-        let (turns, answer) = read_public_turns(&path).unwrap().finish();
+        let (turns, answer) = read_public_turns(&path).unwrap().public.finish();
         assert_eq!(answer, Some(3));
         assert_eq!(turns.iter().filter(|t| t.text == "Done").count(), 1);
         assert_eq!(turns.last().unwrap().text, "Done");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn handoff_keeps_old_requests_in_history_but_does_not_bind_them_to_a_new_answer() {
+        let dir = unique_temp_dir("stale-request");
+        let path = dir.join("rollout.jsonl");
+        let mut data = concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"Earlier request"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Earlier request"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Earlier answer"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started"}}"#, "\n",
+        ).to_string();
+        // A large tool output can hide the boundary from the completion reader.
+        data.push_str(&serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(600_000)}}).to_string());
+        data.push_str("\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"last_agent_message\":\"Latest answer\"}}\n");
+        fs::write(&path, data).unwrap();
+        let history = read_public_turns(&path).unwrap();
+        assert!(history.active_prompt.is_none());
+        let (turns, answer) = history.public.finish();
+        assert_eq!(turns[answer.unwrap()].text, "Latest answer");
+        assert_eq!(turns.iter().filter(|turn| turn.role == "user").count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

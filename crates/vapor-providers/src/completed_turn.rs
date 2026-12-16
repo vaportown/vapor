@@ -280,6 +280,11 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 line,
                 serde_json::json!({"payload":{"type":"user_message","message":request}}),
             ));
+        } else if let Some(answer) = crate::codex::response_answer(&row) {
+            events.push((
+                line,
+                serde_json::json!({"payload":{"type":"agent_message","message":answer,"phase":"final_answer"}}),
+            ));
         }
     }
     let mut idx = 0;
@@ -322,7 +327,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 else {
                     continue;
                 };
-                if assistant_response.is_none() {
+                if assistant_response.is_none() && ev["phase"] != "commentary" {
                     assistant_response = Some(text.to_owned());
                 } else if user_prompt.is_some()
                     && prior_rev.len() < MAX_PRIOR_TURNS
@@ -343,7 +348,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 else {
                     continue;
                 };
-                if user_prompt.is_none() {
+                if user_prompt.is_none() && in_current_turn {
                     user_prompt = Some(text.to_owned());
                 } else if user_prompt.as_deref() != Some(text) && prior_rev.len() < MAX_PRIOR_TURNS
                 {
@@ -679,6 +684,35 @@ mod tests {
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the package."}]}})
         ]));
         assert!(codex_completed_turn(&data).is_none());
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn codex_completion_never_borrows_a_request_from_an_earlier_turn() {
+        let rows = [
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Previous request."}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":"Previous result."}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"b","last_agent_message":"Current result."}}),
+        ];
+        let turn = codex_completed_turn(&lines(&rows)).unwrap();
+        assert_eq!(turn.user_prompt, None);
+        assert_eq!(turn.assistant_response, "Current result.");
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn codex_completion_accepts_a_final_response_item_without_an_agent_event() {
+        let mut rows = [
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Check the package."}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Package verified."}]}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":null}}),
+        ];
+        let turn = codex_completed_turn(&lines(&rows)).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("Check the package."));
+        assert_eq!(turn.assistant_response, "Package verified.");
+        rows[1]["payload"]["phase"] = json!("commentary");
+        assert!(codex_completed_turn(&lines(&rows)).is_none());
     }
 
     #[test]

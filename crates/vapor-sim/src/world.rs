@@ -476,6 +476,7 @@ impl SimWorld {
                 active_prompt: None,
                 recent_turns: vec![],
                 last_final_answer_index: None,
+                background_note: None,
                 redacted_screen_tail: self.sessions[idx].screen.tail_text(8),
                 staged_transcript_path: None,
                 watermark: self.sessions[idx].rotation.watermark().cloned(),

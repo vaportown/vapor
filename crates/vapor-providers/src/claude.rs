@@ -860,18 +860,43 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
 
 fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
     let mut turns = HandoffHistory::new(max_turns);
+    // Claude can split one answer across adjacent assistant records,
+    // setting end_turn only on its last part. Count it as one message.
+    let mut partial: Option<(String, PublicTurn)> = None;
     for line in jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        if let Some(turn) = parse_claude_turn(&val) {
-            turns.push(turn, val["message"]["stop_reason"] == "end_turn");
+        let val = serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null);
+        let mut public = parse_claude_turn(&val);
+        let id = val["message"]["id"].as_str().filter(|s| !s.is_empty());
+        if let Some((previous, mut text)) = partial.take() {
+            if let Some(turn) = &mut public
+                && turn.role == "assistant"
+                && id == Some(previous.as_str())
+            {
+                text.text.push('\n');
+                text.text.push_str(&turn.text);
+                *turn = text;
+            } else {
+                turns.push(text, false);
+            }
         }
+        if let Some(turn) = public {
+            let complete = val["message"]["stop_reason"] == "end_turn";
+            if !complete
+                && turn.role == "assistant"
+                && let Some(id) = id
+            {
+                partial = Some((id.to_owned(), turn));
+            } else {
+                turns.push(turn, complete);
+            }
+        }
+    }
+    if let Some((_, turn)) = partial {
+        turns.push(turn, false);
     }
     turns
 }
@@ -1151,7 +1176,7 @@ impl ClaudeAdapter {
                     vapor_core::typed_input::quote_path(staged)
                 )
             }),
-            background,
+            background.clone(),
         ]
         .into_iter()
         .flatten()
@@ -1173,6 +1198,7 @@ impl ClaudeAdapter {
             active_prompt,
             recent_turns,
             last_final_answer_index,
+            background_note: background,
             redacted_screen_tail: screen_tail.to_string(),
             staged_transcript_path,
             watermark,
@@ -2274,6 +2300,27 @@ mod tests {
         assert_eq!(turns[1].text, "Check the package.");
     }
 
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_keeps_all_parts_of_the_final_answer_after_a_long_turn() {
+        let mut rows = concat!(
+            r#"{"type":"assistant","message":{"id":"prior","role":"assistant","content":"Earlier progress."}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"reply","role":"assistant","content":[{"type":"thinking","thinking":"internal"},{"type":"text","text":"Wired the parser."}]}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"reply","role":"assistant","stop_reason":"end_turn","content":"Tests pending."}}"#, "\n",
+            r#"{"type":"user","message":{"role":"user","content":"Finish testing."}}"#, "\n",
+        ).to_owned();
+        for _ in 0..25 {
+            rows.push_str("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"Checking.\"}}\n");
+        }
+        let (turns, answer) = public_history(&rows, 20).finish();
+        assert_eq!(turns.len(), 20);
+        assert_eq!(
+            turns[answer.unwrap()].text,
+            "Wired the parser.\nTests pending."
+        );
+        assert_eq!(turns[1].text, "Finish testing.");
+    }
+
     #[test]
     fn build_handoff_stages_transcript_writes_json_and_builds_prompt() {
         let dir = test_dir();
@@ -2287,6 +2334,10 @@ mod tests {
         let transcript_path = project_dir.join("550e8400-e29b-41d4-a716-446655440000.jsonl");
         let transcript_body = concat!(
             r#"{"type":"user","message":{"role":"user","content":"Implement stage.rs"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"check","name":"Bash","input":{"command":"cargo test","run_in_background":true}}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"check","content":"running"}]},"toolUseResult":{"backgroundTaskId":"build_9"}}"#,
             "\n",
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working on stage.rs now."}]}}"#,
             "\n"
@@ -2324,5 +2375,12 @@ mod tests {
         let decoded: HandoffBundle =
             serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(decoded, bundle);
+        assert!(bundle.continuation_prompt.contains("build_9"));
+        let next = HandoffAction::Resume
+            .forward(&bundle, &claude_account("claude:next", None), &handoff_dir)
+            .unwrap();
+        assert!(next.continuation_prompt.contains("build_9"));
+        assert!(!next.continuation_prompt.contains(staged));
+        assert!(next.staged_transcript_path.is_none());
     }
 }
