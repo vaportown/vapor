@@ -67,12 +67,14 @@ pub mod hlc;
 pub mod landings;
 pub mod local_apps;
 pub mod local_health;
+pub mod meeting_notes;
 pub mod mission_effects;
 pub mod mission_shadow;
 pub mod missions;
 pub mod notifications;
 mod offers;
 pub mod portable_app;
+pub mod reading;
 mod registry_store;
 pub mod replication;
 #[cfg(feature = "sealed-sync")]

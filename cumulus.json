@@ -320,6 +320,70 @@
       ],
       "review": "Run the synthetic automatic and digest cases. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation."
     },
+    "links.saved": {
+      "maxAgeDays": 120,
+      "statement": "A confirmed session reply can add eligible URLs when automatic saving is on. Agents propose revisions to kept readings and only the person can accept an edit.",
+      "sources": [
+        {
+          "path": "crates/vapor-library/src/capture.rs"
+        },
+        {
+          "path": "crates/vapor-library/src/chunks.rs"
+        },
+        {
+          "path": "crates/vapor-store/src/reading.rs"
+        },
+        {
+          "path": "crates/vapord/src/panel/library.rs"
+        },
+        {
+          "path": "crates/vapord/src/panel/semantic.rs"
+        },
+        {
+          "path": "crates/vapord/src/session_approval/input.rs"
+        }
+      ],
+      "targets": [
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "Save articles and PDFs"
+        },
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "The person controls automatic saving"
+        }
+      ],
+      "review": "Try a draft, interrupted delivery, duplicate, confirmed prompt and revoked capture. Review a competing edit and test PDF search by heading and page. Check fallback when local search by meaning is unavailable."
+    },
+    "notes.private": {
+      "maxAgeDays": 120,
+      "statement": "The local person saves and opens a private transcript by session and note ID. Sharing a pinned tab reveals neither the text nor the personal meeting title.",
+      "sources": [
+        {
+          "path": "crates/vapor-store/src/meeting_notes.rs"
+        },
+        {
+          "path": "crates/vapord/src/panel/library.rs"
+        },
+        {
+          "path": "crates/vapor/src/panel.rs"
+        },
+        {
+          "path": "crates/vapor-tui/src/app/panel/reader.rs"
+        }
+      ],
+      "targets": [
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "A Notes tab points to a private transcript."
+        },
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "On the local personal client, `vapor notes list"
+        }
+      ],
+      "review": "Replay a long synthetic meeting, retry the save, try the wrong subject and an agent caller. Inspect the tab and metadata-only list, then remove the note."
+    },
     "panel.tabs": {
       "maxAgeDays": 120,
       "statement": "A session can read its own tabs and conditionally replace their order, titles, references and focus request. A pin grants no content access.",
@@ -2057,14 +2121,14 @@
       "maxAgeDays": 365,
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 19.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 25.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 20.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 28.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 16.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 23.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 20.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 19.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 26.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 21.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 28.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 23.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 15.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 20.75},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.25},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
@@ -2085,7 +2149,7 @@
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
         {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 8.0},
-        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 11.25},
+        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 12.0},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
         {"path": "scripts/check-budgets.sh", "line": "ok = actual <= limit"},

@@ -37,6 +37,8 @@ mod conversation;
 enum Command {
     Trail(Vec<String>),
     Panel(Vec<String>),
+    Notes(Vec<String>),
+    Links(Vec<String>),
     History(Vec<String>),
     Field(Vec<String>),
     Sync(Vec<String>),
@@ -215,6 +217,8 @@ where
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
         "panel" => Ok(Command::Panel(iter.collect())),
+        "notes" => Ok(Command::Notes(iter.collect())),
+        "links" => Ok(Command::Links(iter.collect())),
         "history" => Ok(Command::History(iter.collect())),
         "workflow" => Ok(Command::Workflow(iter.collect())),
         "field" => Ok(Command::Field(iter.collect())),
@@ -1320,6 +1324,9 @@ USAGE:
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
+  vapor notes save|read|list|forget --json-stdin       Manage a session's meeting transcripts
+  vapor links save|read|list|search|choices|edit|keep|forget --json-stdin
+  vapor links status|on|off                          Control automatic saving from sent prompts
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
   vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
   vapor history chapters --query-stdin    Read chapters for a local session
@@ -1546,6 +1553,8 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::Panel(args) => crate::panel::run(&args).await,
+        Command::Notes(args) => crate::panel::library("notes", &args).await,
+        Command::Links(args) => crate::panel::library("links", &args).await,
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::Workflow(args) => crate::workflow_cli::run(&args),
         Command::Field(args) => crate::field_cli::run(&args).await,

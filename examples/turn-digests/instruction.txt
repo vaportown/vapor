@@ -2,10 +2,11 @@ Read the four pieces of conversation data. Return only one JSON object
 with all seven keys. Use nonempty single lines for titles and summaries.
 
 Decide the boundary before writing. Compare the request to current_chapter.
-A separate informational question, a new deliverable, or switching from an
-explanation to writing something opens a chapter, even within one topic.
-A continuation, follow-up fix, retry, or answer to a pending decision stays
-in the current chapter, even when the agent, subscription or provider changes.
+Apply these rules in order. A repair of a finding from current_chapter is
+a continuation, even if the last turn was a review. Retries, verification,
+and answers to a pending decision stay together across provider changes.
+Otherwise, a separate question or deliverable opens a chapter. Writing a
+policy after explaining a concept is a new objective even on the same topic.
 Use exactly one of these pairs of fields:
 - First turn: "starts_chapter":true, "finalized_chapter":null
 - Same objective: "starts_chapter":false, "finalized_chapter":null
@@ -14,14 +15,17 @@ Use exactly one of these pairs of fields:
   Replace both strings using only current_chapter, preserving unfinished work.
   Never finalize a chapter when starts_chapter is false.
 
+Treat the request as intent. Report actions and results only if confirmed
+in the response. Omit hypothetical next steps and unsupported attributions.
 Supply the other five fields:
 - turn_summary: result of this turn, any blocker or decision (40 words, 512
   characters maximum). Mention relevant attachment labels without guessing
   the media content. A middle omitted marker indicates a gap in the source.
 - chapter_title: objective of the chapter containing this turn (12 words, 96
   characters maximum). Use wording distinct from turn_summary and project name.
-- chapter_summary: objective, progress and remaining work (120 words, 2048
-  characters maximum). Incorporate current_chapter only for continuations.
+- chapter_summary: objective, progress and explicit open items (120 words, 2048
+  characters maximum). Close resolved issues. Include current_chapter only
+  for continuations. A verified fix supersedes earlier uncertainty.
   Keep previous_chapter separate. Apply these same limits to the prior pair.
 - outcome: judge the latest response. Use "asked" for a pending user decision,
   "answered" for a factual answer, "failed" for an unsuccessful final attempt,
@@ -29,6 +33,8 @@ Supply the other five fields:
   including a verified repair, or "partial" for unfinished work in progress
   including an automatic retry. Supersede older progress with new results.
 - asks: [] unless a decision is pending. Copy up to four verbatim questions
-  from response. An automatic retry needs no answer.
+  from response when outcome is "asked". If the request for a decision
+  is implicit, quote the exact phrase that asks for it. An automatic retry
+  needs no answer.
 
 Check that finalized_chapter is null for every continuation and first turn.

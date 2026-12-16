@@ -153,6 +153,21 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--stdin", "--markdown", "--app", "--digest", "-h", "--help"],
     },
     CommandSpec {
+        name: "notes",
+        description: "Keep meeting transcripts in a session",
+        subcommands: &["save", "read", "list", "forget"],
+        flags: &["--json-stdin", "-h", "--help"],
+    },
+    CommandSpec {
+        name: "links",
+        description: "Find and save articles and PDF readings",
+        subcommands: &[
+            "save", "read", "list", "search", "choices", "edit", "keep", "forget", "status", "on",
+            "off",
+        ],
+        flags: &["--json-stdin", "-h", "--help"],
+    },
+    CommandSpec {
         name: "panel",
         description: "Read or arrange tabs in a conversation",
         subcommands: &["read", "set"],
@@ -206,8 +221,19 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "files",
         description: "Add, read, and restore local files",
-        subcommands: &["add", "ls", "show", "restore"],
-        flags: &["--json", "-h", "--help"],
+        subcommands: &[
+            "add", "ls", "meta", "cat", "path", "pin", "unpin", "rm", "restore", "trash", "status",
+            "export",
+        ],
+        flags: &[
+            "--kind",
+            "--held-by",
+            "--json",
+            "--after",
+            "--to",
+            "-h",
+            "--help",
+        ],
     },
     CommandSpec {
         name: "trigger",

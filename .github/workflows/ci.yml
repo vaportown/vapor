@@ -189,9 +189,21 @@ jobs:
       - name: Check prompt import limits and retries
         run: python3 -I scripts/test-prompt-history-limits.py
       - name: Enforce cargo-deny supply-chain policy
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-        with:
-          command: check advisories licenses bans sources
+        # The Docker action also downloads this release. Fetch it directly
+        # so registry throttling cannot prevent the job from even starting.
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.22.2
+          tool="cargo-deny-$version-x86_64-unknown-linux-musl"
+          expected=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+          stage=$(mktemp -d "$RUNNER_TEMP/deny.XXXXXXXX")
+          curl --proto '=https' --proto-redir '=https' --fail --show-error --silent --location \
+            --retry 3 --retry-max-time 90 --connect-timeout 10 --max-time 40 \
+            -o "$stage/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/$tool.tar.gz"
+          printf '%s  %s\n' "$expected" "$stage/deny.tar.gz" | sha256sum --check --strict
+          tar -xzf "$stage/deny.tar.gz" -C "$stage" --strip-components=1 "$tool/cargo-deny"
+          "$stage/cargo-deny" --log-level warn --manifest-path ./Cargo.toml --all-features check advisories licenses bans sources
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --exclude vapor-view-peers --exclude vapor-vocab --exclude vapor-client --all-targets -- -D warnings
       - name: Run workspace tests & enforce workspace time budget

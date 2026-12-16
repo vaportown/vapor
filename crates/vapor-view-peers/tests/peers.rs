@@ -4,6 +4,8 @@
 //! Two WebRTC peers through the seeded network, on every rung of the ladder, behind
 //! the NATs a home network has.
 
+#[path = "common/lab.rs"]
+mod lab;
 #[path = "common/pair.rs"]
 mod pair;
 #[path = "../../vapor-view/tests/sim/mod.rs"]

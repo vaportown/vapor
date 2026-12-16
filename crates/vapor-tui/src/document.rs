@@ -4,6 +4,8 @@
 //! Shared Markdown, laid out for terminal cells. Keep styling separate from
 //! the displayed bytes so a scroll can borrow just the visible row slices.
 
+mod sketch;
+
 use std::{
     cell::{Cell, Ref, RefCell},
     ops::Range,
@@ -48,9 +50,9 @@ impl Document {
     pub(crate) fn read(source: &str) -> Self {
         let blocks = markdown_document(source);
         let allowance = source.len().saturating_mul(8).min(64 * 1024);
-        let (mut doc, width) = Self::render(&blocks, allowance, false);
+        let (mut doc, width) = Self::render(source, &blocks, allowance, false);
         if width > 0 {
-            let (narrow, _) = Self::render(&blocks, allowance, true);
+            let (narrow, _) = Self::render(source, &blocks, allowance, true);
             doc.narrow = Some((width, Box::new(narrow)));
         }
         doc
@@ -63,7 +65,12 @@ impl Document {
         }
     }
 
-    fn render(mut blocks: &[MarkdownBlock], mut allowance: usize, stacked: bool) -> (Self, usize) {
+    fn render(
+        source: &str,
+        mut blocks: &[MarkdownBlock],
+        mut allowance: usize,
+        stacked: bool,
+    ) -> (Self, usize) {
         let mut doc = Self::default();
         let mut width = 0;
         let mut previous_literal = None;
@@ -73,7 +80,10 @@ impl Document {
             if !continued && !doc.text.is_empty() && !doc.text.ends_with('\n') {
                 doc.push("\n", Style::default());
             }
-            if block.kind == MarkdownKind::TableHeader {
+            if let Some(columns) = sketch::draw(&mut doc, block, source, stacked, &mut allowance) {
+                width = width.max(columns);
+                blocks = rest;
+            } else if block.kind == MarkdownKind::TableHeader {
                 let rows = 1 + rest
                     .iter()
                     .take_while(|b| b.kind == MarkdownKind::TableRow)

@@ -71,6 +71,7 @@ impl Digest {
                 }
                 None => input.turn == 1 || !self.starts_chapter,
             }
+            && (self.outcome == Outcome::Asked) != self.asks.is_empty()
             && self.asks.len() <= 4
             && self.asks.iter().enumerate().all(|(i, ask)| {
                 line(ask, 512, 80) && input.response.contains(ask) && !self.asks[..i].contains(ask)
@@ -312,6 +313,13 @@ mod tests {
         envelope["num_turns"] = json!(2);
         assert!(read(&envelope).api_ms.is_none());
         envelope["num_turns"] = json!(1);
+        for (field, value) in [("asks", json!([])), ("outcome", json!("done"))] {
+            let mut inconsistent = answer.clone();
+            inconsistent[field] = value;
+            envelope["result"] = json!(inconsistent.to_string());
+            let result = read(&envelope);
+            assert!(result.digest.is_none() && result.usage.is_some());
+        }
         let mut incorrect = answer.clone();
         incorrect["asks"] = json!(["What is the password?"]);
         envelope["result"] = json!(incorrect.to_string());

@@ -2156,6 +2156,26 @@ impl VaporClient {
             .map_err(|e| MissionFailure::Other(format!("Invalid Mission response: {e}")))
     }
 
+    pub(crate) async fn forum_matches(
+        &self,
+        host: &str,
+        project: &str,
+        q: &str,
+        semantic: bool,
+    ) -> Result<vapor_proto::search::ForumMatches, String> {
+        let path = format!(
+            "/v1/forum/search/posts?host_id={}&project={}&q={}&semantic={semantic}",
+            encode_path_segment(host),
+            encode_path_segment(project),
+            encode_path_segment(q)
+        );
+        let bytes = self.workspace_resource(&path).await?;
+        if bytes.len() > 128 * 1024 {
+            return Err("Forum results too large".into());
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid Forum search response".into())
+    }
+
     pub async fn forum_page(
         &self,
         project: &str,

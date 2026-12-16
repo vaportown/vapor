@@ -4512,6 +4512,7 @@ version = "0.7.43"
 dependencies = [
  "percent-encoding",
  "proptest",
+ "pulldown-cmark",
  "url",
 ]
 
@@ -4652,6 +4653,7 @@ dependencies = [
  "vapor-device",
  "vapor-events",
  "vapor-kernel",
+ "vapor-library",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",
@@ -4818,6 +4820,7 @@ dependencies = [
  "vapor-events",
  "vapor-files",
  "vapor-kernel",
+ "vapor-library",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",

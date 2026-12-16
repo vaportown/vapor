@@ -1,0 +1,451 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Searching is temporary. Keep the original index or reading position intact
+//! while the person searches another thread, reads a result and returns.
+use super::{Answer, Control, Request, Shared, ThreadView, TuiState, clean, color};
+use crossterm::event::{KeyCode as Key, KeyModifiers as Mods};
+use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
+use std::cell::Cell;
+use vapor_proto::{
+    ViewNode,
+    search::{ForumMatches, ForumMode},
+    surface,
+};
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Query {
+    pub host_id: String,
+    pub project: String,
+    pub text: String,
+    pub semantic: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Finder {
+    edit: Option<Query>,
+    invalid: bool,
+    results: Option<Results>,
+}
+
+#[derive(Clone)]
+struct Results {
+    query: Query,
+    matches: Option<ForumMatches>,
+    selected: usize,
+    waiting: bool,
+    failed: bool,
+    opened: Option<ThreadView>,
+    jump: Cell<bool>,
+}
+
+impl std::fmt::Debug for Query {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Forum query").finish_non_exhaustive()
+    }
+}
+impl std::fmt::Debug for Finder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Forum search").finish_non_exhaustive()
+    }
+}
+
+impl Shared {
+    fn search(&mut self, query: Query) {
+        self.forum.find.results = Some(Results {
+            query: query.clone(),
+            matches: None,
+            waiting: true,
+            failed: false,
+            opened: None,
+            selected: 0,
+            jump: Cell::new(false),
+        });
+        self.next = Some(Request::Search(query));
+    }
+
+    pub(super) fn open_result(&mut self, index: usize) {
+        let Some(r) = &mut self.forum.find.results else {
+            return;
+        };
+        let Some(hit) = r.matches.as_ref().and_then(|m| m.hits.get(index)) else {
+            return;
+        };
+        if r.waiting || r.opened.is_some() || self.next.is_some() {
+            return;
+        }
+        r.selected = index;
+        r.waiting = true;
+        r.failed = false;
+        self.next = Some(Request::Post {
+            project: r.query.project.clone(),
+            thread: hit.thread_id.clone(),
+            post: hit.id.clone(),
+        });
+    }
+
+    pub(super) fn find_key(&mut self, key: Key) -> bool {
+        if !self.forum.loaded
+            || matches!(self.pending.as_deref(), Some(Request::Set(_)))
+            || matches!(self.next, Some(Request::Set(_)))
+        {
+            return false;
+        }
+        let f = &mut self.forum.find;
+        if key == Key::Char('/') {
+            let Some(owner) = &self.owner else {
+                return false;
+            };
+            f.invalid = false;
+            f.edit = Some(
+                f.results
+                    .as_ref()
+                    .map(|r| r.query.clone())
+                    .unwrap_or_else(|| Query {
+                        host_id: owner.subject.host_id.clone(),
+                        project: owner.project.clone(),
+                        text: String::new(),
+                        semantic: false,
+                    }),
+            );
+            return true;
+        }
+        let Some(r) = &mut f.results else {
+            return false;
+        };
+        if key == Key::Esc {
+            if r.opened.take().is_some() {
+                return true;
+            }
+            if matches!(
+                self.pending.as_deref(),
+                Some(Request::Search(_) | Request::Post { .. })
+            ) {
+                self.pending = None;
+            }
+            if matches!(self.next, Some(Request::Search(_) | Request::Post { .. })) {
+                self.next = None;
+            }
+            if r.waiting && r.matches.is_some() {
+                r.waiting = false;
+            } else {
+                f.results = None;
+            }
+            return true;
+        }
+        if r.waiting {
+            return matches!(key, Key::Down | Key::Up | Key::Enter | Key::Char('m' | 'r'));
+        }
+        let last = r
+            .matches
+            .as_ref()
+            .map_or(0, |m| m.hits.len().saturating_sub(1));
+        let pos = r.opened.as_ref().map_or(r.selected, |v| v.offset.get());
+        let to = match key {
+            Key::Up => pos.saturating_sub(1),
+            Key::Down => pos.saturating_add(1),
+            Key::Home => 0,
+            Key::End => usize::MAX,
+            Key::PageUp => pos.saturating_sub(4),
+            Key::PageDown => pos.saturating_add(4),
+            Key::Enter if r.opened.is_none() => {
+                let index = r.selected;
+                self.open_result(index);
+                return true;
+            }
+            Key::Enter => return true,
+            Key::Char('m' | 'r') => {
+                let mut query = r.query.clone();
+                if key == Key::Char('m') {
+                    query.semantic = !query.semantic;
+                }
+                self.search(query);
+                return true;
+            }
+            _ => return false,
+        };
+        if let Some(view) = &r.opened {
+            view.offset.set(to);
+        } else {
+            r.selected = to.min(last);
+            r.failed = false;
+        }
+        true
+    }
+
+    pub(super) fn find_edit(&mut self, key: Key, mods: Mods) {
+        let f = &mut self.forum.find;
+        let Some(q) = &mut f.edit else { return };
+        match key {
+            Key::Esc => f.edit = None,
+            Key::Tab => q.semantic = !q.semantic,
+            Key::Backspace => {
+                q.text.pop();
+                f.invalid = false;
+            }
+            Key::Char('u') if mods == Mods::CONTROL => {
+                q.text.clear();
+                f.invalid = false;
+            }
+            Key::Enter if !q.text.trim().is_empty() => {
+                let mut q = f.edit.take().unwrap();
+                q.text = q.text.trim().into();
+                if matches!(
+                    self.pending.as_deref(),
+                    Some(Request::Post { .. } | Request::Search(_))
+                ) {
+                    self.pending = None;
+                }
+                self.search(q)
+            }
+            Key::Char(c) if mods.is_empty() || mods == Mods::SHIFT => f.append(&c.to_string()),
+            _ => {}
+        }
+    }
+}
+
+impl Finder {
+    pub(super) fn row(&self, id: &str) -> Option<usize> {
+        self.results
+            .as_ref()?
+            .matches
+            .as_ref()?
+            .hits
+            .iter()
+            .position(|hit| hit.id == id)
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    pub(super) fn append(&mut self, text: &str) {
+        let Some(q) = &mut self.edit else { return };
+        self.invalid = q.text.len().saturating_add(text.len()) > 512 || clean(text, false) != text;
+        if !self.invalid {
+            q.text.push_str(text);
+        }
+    }
+
+    pub(super) fn finish(&mut self, request: &Request, answer: Option<Answer>) {
+        let Some(r) = &mut self.results else { return };
+        r.waiting = false;
+        match (request, answer) {
+            (Request::Search(q), Some(Answer::Matches(m)))
+                if *q == r.query
+                    && m.project == q.project
+                    && m.host_id == q.host_id
+                    && (q.semantic || m.mode == ForumMode::Lexical)
+                    && m.hits.len() <= 50
+                    && m.hits.iter().all(|h| {
+                        vapor_proto::valid_forum_post_id(&h.id)
+                            && !h.thread_id.is_empty()
+                            && h.thread_id.len() <= 256
+                            && !h.thread_id.chars().any(char::is_control)
+                    }) =>
+            {
+                r.matches = Some(m);
+            }
+            (
+                Request::Post {
+                    project,
+                    thread,
+                    post,
+                },
+                Some(Answer::Forum(ViewNode::ThreadView {
+                    thread_id,
+                    title,
+                    posts,
+                    start: Some(start),
+                    next,
+                    ..
+                })),
+            ) if project == &r.query.project
+                && thread == &thread_id
+                && post == &start.post
+                && start.offset == 0
+                && posts.first().is_some_and(|p| p.id == *post) =>
+            {
+                r.opened = Some(ThreadView::new(&title, &posts, false, next.is_some()));
+                r.jump.set(true);
+            }
+            _ => r.failed = true,
+        }
+    }
+
+    // Consume just the toolbar row for normal browsing. While searching, render
+    // the complete temporary view instead, leaving the underlying scroll alone.
+    pub(super) fn draw(
+        &self,
+        state: &TuiState,
+        frame: &mut Frame,
+        mut area: Rect,
+        loaded: bool,
+        thread: bool,
+    ) -> Option<Rect> {
+        if !loaded {
+            return Some(area);
+        }
+        let muted = Style::new().fg(color(surface::MUTED));
+        let mut row = Rect::new(area.x, area.y, area.width, 1);
+        let button = |frame: &mut Frame, row: &mut Rect, label: &str, key| {
+            let width = (label.len() as u16).min(row.width);
+            state.panel_item(
+                frame,
+                Rect { width, ..*row },
+                Control::FindKey(key),
+                label,
+                false,
+            );
+            row.x += width;
+            row.width -= width;
+        };
+        if let Some(edit) = &self.edit {
+            button(
+                frame,
+                &mut row,
+                if edit.semantic {
+                    "Tab Meaning "
+                } else {
+                    "Tab Text "
+                },
+                Key::Tab,
+            );
+            button(frame, &mut row, "Enter find", Key::Enter);
+            if area.height > 1 {
+                row = Rect::new(area.x, area.y + 1, area.width, 1);
+                let tail = super::reader::tail(&edit.text, area.width.saturating_sub(3));
+                frame.render_widget(Line::raw(format!("/ {tail}▏")), row);
+            }
+            if area.height > 2 && self.invalid {
+                frame.render_widget(
+                    Line::styled("Use one line up to 512 bytes", muted),
+                    Rect {
+                        y: area.y + 2,
+                        ..row
+                    },
+                );
+            }
+            return None;
+        }
+        let Some(r) = &self.results else {
+            if area.height > 1 {
+                button(frame, &mut row, "/ Search ", Key::Char('/'));
+                if thread {
+                    button(frame, &mut row, "Esc threads", Key::Esc);
+                }
+                area.y += 1;
+                area.height -= 1;
+            }
+            return Some(area);
+        };
+        button(frame, &mut row, "Esc back ", Key::Esc);
+        button(frame, &mut row, "/ Edit ", Key::Char('/'));
+        button(
+            frame,
+            &mut row,
+            if r.query.semantic {
+                "m Text"
+            } else {
+                "m Meaning"
+            },
+            Key::Char('m'),
+        );
+        if area.height < 2 {
+            return None;
+        }
+        area.y += 1;
+        area.height -= 1;
+        if let Some(view) = &r.opened {
+            if r.jump.replace(false) {
+                view.seek_first_post(area.width, &r.query.text);
+            }
+            let lines = view
+                .visible(area.width, area.height)
+                .into_iter()
+                .map(|(role, line)| match role {
+                    crate::forum_thread::Role::Title => {
+                        line.style(Style::new().fg(color(surface::ACCENT)))
+                    }
+                    crate::forum_thread::Role::Author => line.style(muted),
+                    _ => line,
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines), area);
+            return None;
+        }
+        let status = if r.waiting {
+            if r.matches.is_some() {
+                "Opening post…".into()
+            } else {
+                "Searching…".into()
+            }
+        } else if r.failed {
+            if r.matches.is_some() {
+                "Post unavailable · Enter retry".into()
+            } else {
+                "Search unavailable · r retry".into()
+            }
+        } else if let Some(m) = &r.matches {
+            let mode = match m.mode {
+                ForumMode::Lexical if r.query.semantic => "Text (fallback)",
+                ForumMode::Lexical => "Text",
+                ForumMode::Semantic => "Meaning",
+            };
+            let note = if m.partial && m.hits.is_empty() {
+                " · Partial · r refresh"
+            } else if m.partial {
+                " · Partial"
+            } else if m.hits.is_empty() {
+                " · No posts"
+            } else {
+                ""
+            };
+            format!("{mode}{note} · {}", r.query.text)
+        } else {
+            return None;
+        };
+        frame.render_widget(Line::styled(status, muted), Rect { height: 1, ..area });
+        let m = r.matches.as_ref()?;
+        let slots = usize::from(area.height - 1);
+        let stride = if slots >= 4 { 2 } else { 1 };
+        let count = slots / stride;
+        let start = (r.selected + 1).saturating_sub(count);
+        for (y, (i, hit)) in m
+            .hits
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(count)
+            .enumerate()
+        {
+            let rect = Rect::new(area.x, area.y + 1 + (y * stride) as u16, area.width, 1);
+            let title = clean(&hit.title, false);
+            let snippet = clean(&hit.snippet, false);
+            let label = if stride == 1 {
+                format!("{title} · {snippet}")
+            } else {
+                title
+            };
+            state.panel_item(
+                frame,
+                rect,
+                Control::Result(hit.id.clone()),
+                &label,
+                i == r.selected,
+            );
+            if stride > 1 {
+                let detail = Rect {
+                    y: rect.y + 1,
+                    ..rect
+                };
+                frame.render_widget(Line::styled(snippet, muted), detail);
+                state.record(
+                    detail,
+                    crate::pointer::WidgetId::Panel(Control::Result(hit.id.clone())),
+                );
+            }
+        }
+        None
+    }
+}

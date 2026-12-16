@@ -1016,6 +1016,8 @@ async fn meta(
             vapor_proto::chapters::ORIGINAL_FEATURE,
             "history-auto-summaries-v1",
             vapor_proto::panel::FEATURE,
+            "notes-v1",
+            "links-v1",
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
             // spec[impl naming.compat.features]

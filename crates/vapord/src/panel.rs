@@ -1,6 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod library;
+mod semantic;
+
 use crate::{events_v2::Guard, http::Peer, state::DaemonState, tokens::Writer};
 use axum::{
     Extension, Json, Router,
@@ -19,6 +22,12 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/v1/panel/read", post(handle))
         .route("/v1/panel/set", post(handle))
         .layer(DefaultBodyLimit::max(65536))
+        .merge(
+            Router::new()
+                .route("/v1/notes/{operation}", post(handle))
+                .route("/v1/links/{operation}", post(handle))
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
 }
 
 async fn handle(
@@ -49,6 +58,9 @@ async fn handle(
                 .is_some_and(|session| hint.as_bytes() == session.as_bytes()))
     {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if !uri.path().starts_with("/v1/panel/") {
+        return library::handle(&state, &guard, session, &headers, uri.path(), body).await;
     }
     let host = state.host_id().0.clone();
     let (subject, change) = if uri.path().ends_with("/set") {

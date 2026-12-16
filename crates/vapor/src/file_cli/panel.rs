@@ -4,7 +4,9 @@
 //! The panel uses the same local file authority and streaming integrity checks as export.
 //! Never resolve a path provided by a tab, or auto-open a file on receipt.
 
-use super::{Client, FileId, FileMeta, Method, page};
+mod music;
+
+use super::{Client, FileId, FileMeta, page};
 use std::path::Path;
 use vapor_tui::app::{
     original::file_png,
@@ -118,10 +120,16 @@ async fn preview(client: &Client, meta: FileMeta) -> Option<Answer> {
     })
 }
 
+async fn metadata(client: &Client, id: &str) -> Option<FileMeta> {
+    let id = FileId::try_from(id.to_owned()).ok()?;
+    super::metadata(client, &id).await.ok()
+}
+
 pub(crate) async fn read(request: &Request) -> Option<Answer> {
     crate::client::local_person_home("Files panel").ok()?;
     let client = Client::from_env().await.ok()?;
     match request {
+        Request::Music(q) => music::read(&client, q).await,
         Request::List { after } => {
             let cursor = after.clone().map(FileId::try_from).transpose().ok()?;
             let batch = page(&client, "", cursor.as_ref()).await.ok()?;
@@ -136,15 +144,7 @@ pub(crate) async fn read(request: &Request) -> Option<Answer> {
             })
         }
         Request::Read { id, action } => {
-            let id = FileId::try_from(id.clone()).ok()?;
-            let meta: FileMeta = client
-                .json(Method::GET, &format!("/v2/files/{id}/meta"), None)
-                .await
-                .ok()?;
-            if meta.id != id || meta.trash.is_some() || vapor_files::check_name(&meta.name).is_err()
-            {
-                return None;
-            }
+            let meta = metadata(&client, id).await?;
             match action {
                 Action::Preview => preview(&client, meta).await,
                 Action::Open | Action::Save => copy(&client, &meta, *action == Action::Open).await,

@@ -313,6 +313,9 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually)
             "account_id":"claude:fixture", "provider":"claude", "native_session_id":conversation, "cwd":str(home)})
         if wrapper == "automatic":
             verify_panel(api, host, "session", task["id"])
+            import runpy
+            from pathlib import Path
+            runpy.run_path(str(Path(__file__).with_name("test-panel-readers.py")))["verify"](api,host,task["id"])
         return "/v1/history/chapters?" + urlencode({"task_id":task["id"], "host_id":host, "session_id":wrapper})
 
     def report(wrapper, identifier):
