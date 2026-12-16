@@ -178,7 +178,7 @@ async fn status(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let activity = state.sync_activity().clone();
+    let mut activity = state.sync_activity().clone();
     with_store(state, move |store| {
         let queue = store.sync_queue_status()?;
         // A preview that cannot be read must not hide the queue and its issues.
@@ -186,6 +186,9 @@ async fn status(
             Ok(view) => (Some(view), None),
             Err(error) => (None, Some(preview_problem(&error))),
         };
+        // Report what a content send can do at this snapshot, including
+        // while an idle connection has yet to discover a signed cutoff.
+        activity.relay_content &= uploads.as_ref().is_some_and(|view| !view.legacy_off);
         let mut issues = store.sync_issues_after(page.after, 101)?;
         let next_after = (issues.len() > 100).then(|| issues[99].local_seq);
         issues.truncate(100);
@@ -595,6 +598,20 @@ mod tests {
                 .iter()
                 .all(|row| row["approved"] == 0 && row["future"] == false)
         );
+    }
+
+    // spec[verify sync.sealed.companion-cutover]
+    #[tokio::test]
+    async fn status_reads_a_signed_cutover_even_before_the_next_relay_send() {
+        let r = review(Some("owner"));
+        r.state.sync_activity().relay_enabled = true;
+        r.state.sync_activity().relay_content = true;
+        assert_eq!(r.status().await.1["activity"]["relay_content"], true);
+        r.sql("INSERT INTO _vapor_meta(key,value) VALUES ('sync_legacy_off','1')");
+        let (status, page) = r.status().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["uploads"]["legacy_off"], true);
+        assert_eq!(page["activity"]["relay_content"], false);
     }
 
     /// A daemon over a database file, so a test can change what the store reads.

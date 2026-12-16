@@ -103,15 +103,19 @@ impl Access<'_> {
         if !self.content {
             return Ok(());
         }
-        // Another client can update the signed head in the same database.
-        // Recheck the durable decision after waits, including blocked writes.
+        // A different connection can commit a cutoff while the caller
+        // awaits the worker. Pass back a handle, never an earlier decision.
+        // Read the permission in the poll that admits the frame or RPC.
         let reader = state.clone();
-        let allowed = crate::blocking::run(move || {
-            let store = reader.vapor_store().map_err(drop)?;
-            store.legacy_content_allowed().map_err(drop)
-        })
-        .await
-        .unwrap_or(Err(()));
+        let store = crate::blocking::run(move || reader.vapor_store())
+            .await
+            .map_err(drop)
+            .and_then(|result| result.map_err(drop));
+        let check = || store?.legacy_content_allowed().map_err(drop);
+        let allowed = match tokio::runtime::Handle::current().runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(check),
+            _ => check(),
+        };
         let mut activity = state.sync_activity();
         // Only a decision that was read can end content for this launch. A
         // busy or missing store refuses this send and leaves the choice set.

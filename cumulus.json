@@ -2330,7 +2330,7 @@
         {"path": "crates/vapor-store/src/replication/uploads.sql"},
         {"path": "crates/vapor-store/src/replication/queue.sql"},
         {"path": "crates/vapor-store/src/replication/push.rs", "line": "permit.check(db, &request.ops)?;"},
-        {"path": "crates/vapor-store/src/replication/push.rs", "line": "permit.check(db, std::slice::from_ref(op))?;"},
+        {"path": "crates/vapor-store/src/replication/push.rs", "line": "permit.check_blob(db, &request.ops[..i], op)?;"},
         {"path": "crates/vapor-store/src/session_views.rs", "line": "crate::replication::uploads::reopen(tx, reset)?;"},
         {"path": "crates/vapor-store/src/sqlite_ffi.rs", "range": {"start": "pub(crate) fn upload_instance(&self) -> Option<String> {", "end": "Some(crate::hex_encode(&Sha256::digest(bytes)))"}},
         {"path": "crates/vapor-store/src/replication.rs", "line": "db.require_upload_review()?;"},

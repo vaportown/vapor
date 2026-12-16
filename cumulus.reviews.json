@@ -56,8 +56,8 @@
   "event.forum": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "forum_answers.rs blob 324a46740b62 uses the pending question view at selection. Store tests covered the disabled trigger path, local and synced events, privacy of the event, transactional rollback, and one reconciliation after restart. No event payload changes.",
-    "fingerprint": "ec9cb3b2d186f3dc551f6ae854a62f8c9ce33adae5aa006505530a029f3e5023"
+    "evidence": "forum_answers.rs blob 46ed6c8cdf2c retains each event in its answer transaction. Store tests covered the disabled trigger, local and synced answers, absence of names and messages, rollback, and startup reconciliation. Coalescing a held choice kept its original relay base.",
+    "fingerprint": "93e6c467dbeb1dd22a48a5774181c15ba33b79d144de045387246ce3ac5aeb1b"
   },
   "event.log": {
     "assessment": "supported",
@@ -296,8 +296,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "forum_answers.sql blob bde39f5ca830 shares the pending choice rule with selection. Tests covered competing answers, deferred uploads, a signed cutoff, head changes, an interrupted wake, the host timer, and event replay. The Mission lifecycle replay passed the answer through pause and resume to one successor.",
-    "fingerprint": "d6e9a785c146ebdced60151971bb55e395ea7a448c696b19700b19bbcb011c57"
+    "evidence": "forum_answers.sql blob 93085322085e excludes a rejected selection at the displayed answer clock. Store tests covered competing and superseded choices, paused and deferred uploads, signed cutoff, interruption, both wake paths, and replay. The lifecycle fixture resumed with one successor after a paused answer.",
+    "fingerprint": "0614828d75aca263cb8f6d0a70b26ca90cc00ea8205657fc8129378f022d76b0"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -452,8 +452,8 @@
   "recovery.queue": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At fd2b3745. vapor sync --help lists the flags the guide names for status, export, retry, answers, select-answer, preview, uploads, and pause; cargo test -p vapor --lib sync_cli passed 12 of 12 including the parser cases and a_refused_request_names_its_cause_and_the_next_step. cargo test -p vapord --lib sync:: passed 18 of 18: queue_is_local_private_and_disabled_by_default (scoped caller refused, occupied export destination, retry, status without answer text, sync off), a_private_answer_choice_requires_a_current_version_and_local_authority (stale choice), and a withdrawn preview refused with 409 and code stale. The choice handler changes the stored upload choice only and leaves the --sync setting alone; the CLI warns when sync is off.",
-    "fingerprint": "64a236b01680bf7302bc2e695a5412a1c31892e320f25b91c7a3dc947846b983"
+    "evidence": "management.rs blob 0ced9b01b7f0 and sync_cli.rs. The help and 12 CLI tests covered preview, uploads, pause, export, retry, answers, and selection. The 20 daemon sync tests covered scoped refusal, occupied export destination, stale choices, retry, keeping sync off, and status after cutoff without copying answer text.",
+    "fingerprint": "f24d427caf99dc3c88fefd2fe808506078ac9e9c9e51dd4e5a60f6b1497f1d61"
   },
   "release.archive": {
     "assessment": "supported",
@@ -548,14 +548,14 @@
   "sync.live-relay": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "relay.rs blob a1cb8d2e9bdc and privacy.rs check authority at send time. Real WebSocket tests covered the first private edit, lag, timer, recovery, the signed cutoff, and RPCs. Isolated launchd and systemd fixtures kept content on a matching reinstall and returned to status on a changed or missing identity or withdrawal.",
-    "fingerprint": "84f0b8026be6acd178dd5fb5b19856f5b5c436a79898aa281105d5369ea21f0b"
+    "evidence": "relay.rs blob 3474432b4d55 and privacy.rs 2a272bb84366 read authority after worker handoff. The 44 relay tests covered WebSocket discovery, private edits, lag, reconnect, cutoff between polls, and RPCs. Service tests checked a different installation and changed identity. Disposable launchd and systemd fixtures covered reinstall, restart, and withdrawal.",
+    "fingerprint": "cd349c7dfca11943ddb437c047640eb8dc43f9cd8934d969b84bf9a9730a0d84"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "uploads.rs blob 58b487f3ff9f with uploads.sql and push.rs rechecks the grant, reviewed rows, and source records before transfer. The store suite passed 4,000 randomized histories against an independent model, late replies, interrupted transfers, primary and witness replacement, rollback before review, and pause. The CLI and daemon route tests passed.",
-    "fingerprint": "9938723c7447a3f1afd57a67ada61f66fa2458217253aca58c0da429ac8d6442"
+    "evidence": "uploads.rs blob 0811c1cb0ba5, uploads.sql 336ffbcf9ec9, and push.rs apply the preview high-water and recheck the stamp, sources, and exact rows before each object and page. Store tests passed 4,000 generated histories, late classification, a split request with a retried source, pause, file replacement, and restore. CLI and daemon tests exercised choice and refusal.",
+    "fingerprint": "6df1e9f5a478dd73eeb3f5bb4d4f4c3c811d73bbc034e60e074963ea9ab9298d"
   },
   "sync.session-row": {
     "assessment": "supported",

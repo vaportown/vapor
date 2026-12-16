@@ -486,9 +486,29 @@ impl VaporStore {
                 .map(|r| r.id.clone())
                 .collect::<Vec<_>>();
             seen.sort();
+            // Coalescing discards a held choice. Its local clock is not a
+            // version the relay has seen. Carry forward its original base,
+            // but only while that exact choice is the displayed register.
+            // A newer winner from a pull supplies its own base instead.
+            let held = env["answer_selection"].is_object() && !conn.query_cached(
+                "SELECT 1 FROM _vapor_outbox WHERE namespace='plugin:forum' AND table_name='questions'
+                 AND pk=?1 AND coalesce(json_extract(envelope_json,'$._col_hlcs.answer'),hlc)=?2
+                 AND json_type(envelope_json,'$.answer_selection')='object'",
+                &[question_id.into(), previous.as_str().into()],
+            )?.is_empty();
+            let (from, from_hlc) = if held {
+                let prior: Selection = serde_json::from_value(env["answer_selection"].clone())
+                    .map_err(|e| e.to_string())?;
+                (prior.from, prior.from_hlc)
+            } else {
+                (
+                    env["answer_revision_id"].as_str().map(str::to_owned),
+                    previous.clone(),
+                )
+            };
             let selection = Selection {
-                from: env["answer_revision_id"].as_str().map(str::to_owned),
-                from_hlc: previous.clone(),
+                from,
+                from_hlc,
                 seen,
                 answer_hlc: chosen.answer_hlc.clone(),
             };

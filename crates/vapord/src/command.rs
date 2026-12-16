@@ -48,7 +48,12 @@ struct CliConfig {
 }
 
 impl CliConfig {
-    fn sharing(&self, supervised: bool, saved: Option<&crate::relay::CloudConfig>) -> bool {
+    fn sharing(
+        &self,
+        supervised: bool,
+        saved: Option<&crate::relay::CloudConfig>,
+        installation: &str,
+    ) -> bool {
         if !self.relay_content {
             return false;
         }
@@ -57,13 +62,11 @@ impl CliConfig {
             // service has no record of which account the person approved.
             return !supervised;
         };
-        let current = saved.and_then(|saved| {
-            RelayGrant::for_account(
-                &saved.relay_url,
-                saved.host_id.as_deref()?,
-                saved.user_id.as_deref()?,
-            )
-        });
+        let current = saved
+            .filter(|saved| saved.host_id.as_deref() == Some(installation))
+            .and_then(|saved| {
+                RelayGrant::for_account(&saved.relay_url, installation, saved.user_id.as_deref()?)
+            });
         current == Some(expected)
     }
 }
@@ -198,9 +201,11 @@ fn a_supervised_content_choice_requires_the_same_saved_sign_in() {
         device_id: None,
         email: None,
     };
-    let allowed = |saved: &crate::relay::CloudConfig| config.sharing(true, Some(saved));
+    let allowed = |saved: &crate::relay::CloudConfig| config.sharing(true, Some(saved), "host");
     assert!(allowed(&saved));
-    assert!(!config.sharing(true, None));
+    assert!(!config.sharing(true, None, "host"));
+    // An environment override cannot carry a copied service to a new host.
+    assert!(!config.sharing(true, Some(&saved), "different-host"));
     saved.user_id = Some("another-user".into());
     assert!(!allowed(&saved));
     saved.user_id = None;
@@ -212,8 +217,8 @@ fn a_supervised_content_choice_requires_the_same_saved_sign_in() {
     saved.relay_url = "https://other.invalid".into();
     assert!(!allowed(&saved));
     let direct = parse_args(["--relay".to_string(), "--relay-content".to_string()]).unwrap();
-    assert!(!direct.sharing(true, Some(&saved)));
-    assert!(direct.sharing(false, None));
+    assert!(!direct.sharing(true, Some(&saved), "host"));
+    assert!(direct.sharing(false, None, "host"));
     for repeated in ["--relay-content".to_string(), arg.clone()] {
         assert!(parse_args(["--relay".to_string(), arg.clone(), repeated]).is_err());
     }
@@ -396,6 +401,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let content = cfg.sharing(
         std::env::var_os(crate::update::SUPERVISOR_ENV).is_some(),
         cloud_cfg.as_ref().filter(|_| from_saved),
+        &install_host_id.0,
     );
     // Whether the relay token came from cloud.json, which a later `vapor login` rewrites.
     let mut token_from_cloud = false;

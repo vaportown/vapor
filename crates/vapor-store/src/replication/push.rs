@@ -176,7 +176,7 @@ async fn publish(
     uploaded: &mut BTreeSet<(String, Option<usize>)>,
     permit: &Permit,
 ) -> Result<(), Failure> {
-    for op in &request.ops {
+    for (i, op) in request.ops.iter().enumerate() {
         let mut refs = sync_blobs::column_refs(&op.envelope)?
             .into_iter()
             .map(|r| (r.sha256, Some(r.bytes)))
@@ -206,7 +206,7 @@ async fn publish(
             }
             verify_bytes(&sha, len, &blob.data)
                 .map_err(|_| Failure::Refused("damaged outgoing blob", Some(op.local_seq)))?;
-            permit.check(db, std::slice::from_ref(op))?;
+            permit.check_blob(db, &request.ops[..i], op)?;
             client
                 .call(
                     "PUT",

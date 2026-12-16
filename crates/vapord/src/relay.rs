@@ -2191,6 +2191,91 @@ mod tests {
     }
 
     // spec[verify sync.sealed.companion-cutover]
+    // The worker can finish while the relay is descheduled. A second
+    // connection commits a cutoff before the relay's next poll.
+    #[test]
+    fn cutover_during_a_worker_handoff_fences_frames_and_dispatch() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(worker_handoff());
+    }
+
+    async fn worker_handoff() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Ready(tokio::sync::Notify);
+        impl std::task::Wake for Ready {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        for request in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let state = DaemonState::new(
+                RoutingPolicy::default(),
+                Some(home.path().join("state.json")),
+                None,
+            );
+            assert!(
+                state
+                    .vapor_store()
+                    .unwrap()
+                    .legacy_content_allowed()
+                    .unwrap()
+            );
+            state.sync_activity().relay_content = true;
+            let access = Access {
+                content: true,
+                ..STATUS_ONLY
+            };
+            let mut socket = Sent::default();
+            let called = Arc::new(AtomicBool::new(false));
+            let handler = called.clone();
+            let router = Router::new().route(
+                "/v1/dispatch",
+                axum::routing::post(move || {
+                    handler.store(true, Ordering::SeqCst);
+                    async { "ok" }
+                }),
+            );
+            {
+                // Force the first poll to park even on a fast worker.
+                let (go, hold) = std::sync::mpsc::channel();
+                let held = crate::blocking::run(move || hold.recv());
+                let ready = Arc::new(Ready(tokio::sync::Notify::new()));
+                let wake = std::task::Waker::from(ready.clone());
+                let mut pending = std::pin::pin!(async {
+                    if request {
+                        let start = r#"{"type":"rpc_request","request_id":"start","method":"POST","path":"/v1/dispatch"}"#;
+                        live_rpc(&mut socket, &state, access, &router, start).await
+                    } else {
+                        send_live(&mut socket, &state, access, "private".into()).await
+                    }
+                });
+                assert!(
+                    pending
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(&wake))
+                        .is_pending()
+                );
+                go.send(()).unwrap();
+                held.await.unwrap().unwrap();
+                ready.0.notified().await;
+                cutover(&state);
+                assert!(pending.await.is_err());
+            }
+            assert!(socket.is_empty());
+            assert!(!called.load(Ordering::SeqCst));
+            assert!(!state.sync_activity().relay_content);
+        }
+    }
+
+    // spec[verify sync.sealed.companion-cutover]
     /// Collects the frames a live connection would send.
     #[derive(Default)]
     struct Sent(std::collections::VecDeque<Message>);

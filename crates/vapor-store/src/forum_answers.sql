@@ -44,6 +44,17 @@ LEFT JOIN plugin_forum__decisions d ON q.promoted_decision_id=d.id;
 CREATE VIEW IF NOT EXISTS _vapor_resolved_answers AS
 SELECT q.id,q.project,q.answer FROM _vapor_forum_questions q
 WHERE q.answer IS NOT NULL AND q.requested_decision IS q.promoted_decision_id
+  -- A rejected conditional choice needs review even when no newer
+  -- relay page remains. The same rule drives the review list and the
+  -- Mission, so selecting the displayed revision again is an explicit edit.
+  AND (json_extract(q.envelope_json,'$.answer_selection') IS NULL OR NOT EXISTS (
+        SELECT 1 FROM _vapor_sync_conflicts c
+        WHERE c.namespace='plugin:forum' AND c.table_name='questions' AND c.pk=q.id
+          AND json_extract(c.op_json,'$.hlc')=(
+            SELECT stamp FROM _vapor_forum_fields
+            WHERE table_name='questions' AND pk=q.id AND field='answer'
+          )
+    ))
   AND (q.selected_id IS NULL OR EXISTS (
     SELECT 1 FROM plugin_forum__answer_revisions r
     WHERE r.id=q.selected_id AND r.project=q.project AND r.question_id=q.id
@@ -86,13 +97,4 @@ SELECT a.id,a.project,a.answer FROM _vapor_resolved_answers a
 JOIN plugin_forum__questions q ON q.id=a.id
 WHERE json_extract(q.envelope_json,'$.answer_selection') IS NULL
    OR NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_account')
-   OR (NOT EXISTS (
-        SELECT 1 FROM _vapor_pending_questions WHERE pk=q.id
-    ) AND NOT EXISTS (
-        SELECT 1 FROM _vapor_sync_conflicts c
-        WHERE c.namespace='plugin:forum' AND c.table_name='questions' AND c.pk=q.id
-          AND json_extract(c.op_json,'$.hlc')=(
-            SELECT stamp FROM _vapor_forum_fields
-            WHERE table_name='questions' AND pk=q.id AND field='answer'
-          )
-    ));
+   OR NOT EXISTS (SELECT 1 FROM _vapor_pending_questions WHERE pk=q.id);

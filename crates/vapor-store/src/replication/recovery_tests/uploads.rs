@@ -1009,6 +1009,89 @@ fn a_signed_cutover_releases_a_waiting_selection_exactly_once() {
     assert!(!db.has_approved_ops().unwrap());
 }
 
+// spec[verify forum.migrate.older-devices]
+#[test]
+fn replacing_a_held_choice_uses_the_last_relay_answer_as_its_base() {
+    let (db, id, original) = super::waiting_on_answer_choice(4_000_000_010);
+    db.sync_upload_preview().unwrap();
+    for (n, color) in ["Blue", "Green", "Blue"].into_iter().enumerate() {
+        super::choose(&db, &id, color, 4_000_000_011 + n as u64).unwrap();
+        assert_eq!(
+            db.mission_question_answer("demo", &id).unwrap().as_deref(),
+            Some(color)
+        );
+    }
+    choose_uploads(&db, &[Forum], &[]);
+    assert!(db.mission_admit("writer", 500).unwrap().is_none());
+    let page = reviewed(&db, |_, _, bytes| {
+        let req: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(req.ops.len(), 1);
+        let op = &req.ops[0];
+        let base = &op.envelope["answer_selection"];
+        let original_base = &original.envelope["answer_selection"];
+        assert_eq!(base["from_hlc"], original_base["from_hlc"]);
+        assert_eq!(base["from"], original_base["from"]);
+        assert_eq!(op.envelope["answer"], "Blue");
+        Ok(
+            json!({"accepted":1,"serverSeq":2,"outcomes":[{"status":"applied",
+            "localSeq":op.local_seq,"serverSeq":2,"fence":0}]})
+            .to_string()
+            .into_bytes(),
+        )
+    });
+    assert_eq!(page.write_error, None);
+    assert_eq!(db.sync_queue_status().unwrap().conflicts, 0);
+    assert!(db.mission_admit("writer", 501).unwrap().is_some());
+    assert!(db.mission_admit("writer", 502).unwrap().is_none());
+}
+
+#[test]
+fn a_rejected_selection_needs_review_even_when_the_cursor_already_passed_it() {
+    let (db, id, pending) = super::waiting_on_answer_choice(4_000_000_010);
+    choose_uploads(&db, &[Forum], &[]);
+    let page = reviewed(&db, |_, _, _| {
+        Ok(
+            json!({"accepted":0,"serverSeq":1,"outcomes":[{"status":"superseded",
+            "localSeq":pending.local_seq,"serverSeq":1,"fence":0}]})
+            .to_string()
+            .into_bytes(),
+        )
+    });
+    assert_eq!(page.write_error, None);
+    assert!(db.mission_admit("writer", 500).unwrap().is_none());
+    assert_eq!(db.unresolved_answers(None, 1).unwrap()[0].question_id, id);
+    assert!(db.forum_answer_state("demo", &id).unwrap().unresolved);
+    // An explicit local decision remains possible when there is no new
+    // page to pull. A pause alone cannot select a winner.
+    db.pause_sync_uploads().unwrap();
+    assert!(db.mission_admit("writer", 501).unwrap().is_none());
+    super::choose(&db, &id, "Green", 4_000_000_012).unwrap();
+    assert_eq!(
+        db.mission_question_answer("demo", &id).unwrap().as_deref(),
+        Some("Green")
+    );
+    assert!(db.mission_admit("writer", 502).unwrap().is_some());
+    assert!(db.mission_admit("writer", 503).unwrap().is_none());
+}
+
+#[test]
+fn a_new_selection_after_a_winning_pull_does_not_reuse_the_old_base() {
+    let (db, id, _, peer) = super::competing_choices(4_000_000_010);
+    db.sync_upload_preview().unwrap();
+    super::choose(&peer, &id, "Blue", 4_000_000_006).unwrap();
+    let winner = peer.pending_outbox_ops(1).unwrap().remove(0);
+    db.apply_remote_changes(&[change(&winner, 2)], 1).unwrap();
+    assert_eq!(
+        db.mission_question_answer("demo", &id).unwrap().as_deref(),
+        Some("Blue")
+    );
+    super::choose(&db, &id, "Green", 4_000_000_011).unwrap();
+    let next = db.pending_outbox_ops(1).unwrap().remove(0);
+    let base = &next.envelope["answer_selection"];
+    assert_eq!(base["from_hlc"], winner.hlc.as_str());
+    assert_eq!(base["from"], winner.envelope["answer_revision_id"]);
+}
+
 #[test]
 fn an_interrupted_wake_recovers_without_another_preview() {
     let (db, _, _) = super::waiting_on_answer_choice(4_000_000_010);
@@ -1049,6 +1132,221 @@ fn a_pause_without_an_account_retires_the_preview_id() {
 }
 
 // spec[verify forum.compat.v1-routes]
+fn late_post() -> (VaporStore, Vec<SyncChange>) {
+    let source = VaporStore::open_in_memory("source").unwrap();
+    let (_, post) = source
+        .forum_post("p", None, "Title", "agent", "first", 1)
+        .unwrap();
+    let changes = source
+        .pending_outbox_ops(10)
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(n, op)| change(op, 1 + n as i64))
+        .collect();
+    let db = linked();
+    db.patch_record_facet("forum_post", &post.id, "flag", &json!({"v":1}), 1)
+        .unwrap();
+    (db, changes)
+}
+
+#[test]
+fn an_unrecognized_facet_cannot_join_a_preview_when_the_post_arrives() {
+    let (db, changes) = late_post();
+    let preview = db.sync_upload_preview().unwrap();
+    assert_eq!(preview.unclassified, 1);
+    assert_eq!(category(&preview, Forum).queued, 0);
+    db.apply_remote_changes(&changes, 2).unwrap();
+    assert_eq!(
+        db.set_sync_uploads(&preview.revision, &[Forum], &[]),
+        Err(UPLOADS_CHANGED.into())
+    );
+    reviewed(&db, denied);
+    let next = choose_uploads(&db, &[Forum], &[]);
+    assert_eq!(category(&next, Forum).approved, 1);
+    assert!(db.has_approved_ops().unwrap());
+}
+
+#[test]
+fn an_unrecognized_facet_needs_a_fresh_choice_after_the_post_arrives() {
+    let (db, changes) = late_post();
+    let prior = choose_uploads(&db, &[Forum], &[Forum]);
+    assert_eq!(prior.unclassified, 1);
+    db.apply_remote_changes(&changes, 2).unwrap();
+    let current = db.sync_upload_preview().unwrap();
+    assert_eq!(current.unclassified, 0);
+    assert_eq!(category(&current, Forum).queued, 1);
+    assert_eq!(category(&current, Forum).approved, 0);
+    reviewed(&db, denied);
+    choose_uploads(&db, &[Forum], &[]);
+    assert!(db.has_approved_ops().unwrap());
+}
+
+// A reply updates the parent timestamp. Before the first preview that can
+// move the thread behind a full page of its own posts in the outbox.
+#[test]
+fn an_interrupted_or_refused_page_never_sends_a_post_ahead_of_its_thread() {
+    for refused in [false, true] {
+        let db = linked();
+        let (thread, _) = db
+            .forum_post("p", None, "Title", "agent", "first", 1)
+            .unwrap();
+        let total = if refused { 2 } else { 42 };
+        for n in 2..=total {
+            db.forum_post("p", Some(&thread.id), "", "agent", "later", n)
+                .unwrap();
+        }
+        choose_uploads(&db, &[Forum], &[]);
+        let seq = db
+            .pending_outbox_ops(100)
+            .unwrap()
+            .into_iter()
+            .find(|op| op.table == "threads")
+            .unwrap()
+            .local_seq;
+        let peer = VaporStore::open_in_memory("peer").unwrap();
+        let rejected = AtomicUsize::new(0);
+        let send = |start: i64| {
+            reviewed(&db, |_, _, bytes| {
+                let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+                if refused && request.ops.iter().any(|op| op.local_seq == seq) {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                    return Err(format!("relay returned HTTP 422 localSeq={seq}"));
+                }
+                let changes = request
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .map(|(n, op)| change(op, start + n as i64))
+                    .collect::<Vec<_>>();
+                peer.apply_remote_changes(&changes, 1000).unwrap();
+                receipt(&bytes)
+            });
+            let page = peer.forum_snapshot("p").unwrap();
+            assert!(
+                page.posts.is_empty() || page.threads.len() == 1,
+                "received {} posts without a thread",
+                page.posts.len()
+            );
+        };
+        send(1);
+        if refused {
+            assert!(rejected.load(Ordering::SeqCst) > 0);
+            assert!(peer.forum_snapshot("p").unwrap().posts.is_empty());
+            assert!(!db.has_approved_ops().unwrap());
+        } else {
+            assert_eq!(peer.forum_snapshot("p").unwrap().threads.len(), 1);
+            db.pause_sync_uploads().unwrap();
+            reviewed(&db, denied);
+            choose_uploads(&db, &[Forum], &[]);
+            for next in [101, 201] {
+                if db.has_approved_ops().unwrap() {
+                    send(next);
+                }
+            }
+            assert_eq!(
+                peer.forum_snapshot("p").unwrap().posts.len(),
+                total as usize
+            );
+        }
+    }
+}
+
+#[test]
+fn a_facet_waits_for_a_post_ordered_before_its_thread() {
+    let db = linked();
+    let (thread, first) = db
+        .forum_post("p", None, "Title", "agent", "first", 1)
+        .unwrap();
+    db.forum_post("p", Some(&thread.id), "", "agent", "second", 2)
+        .unwrap();
+    db.patch_record_facet("forum_post", &first.id, "example", &json!({"v":1}), 3)
+        .unwrap();
+    choose_uploads(&db, &[Forum], &[]);
+    let sent = std::sync::Mutex::new(Vec::new());
+    for _ in 0..2 {
+        reviewed(&db, |_, _, bytes| {
+            let mut sent = sent.lock().unwrap();
+            let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+            for op in request.ops {
+                if op.table == "core_record_facets" {
+                    assert!(
+                        sent.contains(&first.id),
+                        "post still waiting for its thread"
+                    );
+                }
+                sent.push(op.pk);
+            }
+            receipt(&bytes)
+        });
+    }
+    assert_eq!(sent.into_inner().unwrap().len(), 4);
+}
+
+// The relay refused a source, the packer took it out, and someone
+// retried it before the remaining request left the host.
+#[test]
+fn a_retry_cannot_restore_a_missing_parent_to_an_already_split_page() {
+    let db = linked();
+    let (_, post) = db
+        .forum_post("p", None, "Title", "agent", "first", 1)
+        .unwrap();
+    db.patch_record_facet("forum_post", &post.id, "example", &json!({"v":1}), 3)
+        .unwrap();
+    choose_uploads(&db, &[Forum], &[]);
+    let permit = crate::replication::uploads::Permit::begin(&db)
+        .unwrap()
+        .unwrap();
+    let page = db.pending_ops(10, true).unwrap();
+    assert_eq!(page.len(), 3);
+    for index in 0..2 {
+        let mut split = page.clone();
+        let parent = split.remove(index);
+        db.defer_oversize_op(parent.local_seq).unwrap();
+        assert!(permit.check(&db, &split).is_err());
+        assert!(db.retry_sync_issue(parent.local_seq).unwrap());
+        assert!(permit.check(&db, &split).is_err());
+        assert!(permit.check_blob(&db, &split[..1], &split[1]).is_err());
+        permit.check(&db, &page).unwrap();
+        permit.check_blob(&db, &page[..2], &page[2]).unwrap();
+    }
+}
+
+#[test]
+fn a_deferred_thread_holds_its_replies_until_retry() {
+    let db = linked();
+    let (thread, _) = db
+        .forum_post("p", None, "Title", "agent", "first", 1)
+        .unwrap();
+    choose_uploads(&db, &[Forum], &[Forum]);
+    let parent = db
+        .pending_outbox_ops(8)
+        .unwrap()
+        .into_iter()
+        .find(|op| op.table == "threads")
+        .unwrap()
+        .local_seq;
+    db.defer_oversize_op(parent).unwrap();
+    db.forum_post("p", Some(&thread.id), "", "agent", "second", 2)
+        .unwrap();
+    assert!(!db.has_approved_ops().unwrap());
+    reviewed(&db, denied);
+    assert!(db.retry_sync_issue(parent).unwrap());
+    let peer = VaporStore::open_in_memory("peer").unwrap();
+    reviewed(&db, |_, _, bytes| {
+        let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        let changes = request
+            .ops
+            .iter()
+            .enumerate()
+            .map(|(n, op)| change(op, 1 + n as i64))
+            .collect::<Vec<_>>();
+        peer.apply_remote_changes(&changes, 3).unwrap();
+        receipt(&bytes)
+    });
+    assert_eq!(peer.forum_snapshot("p").unwrap().posts.len(), 2);
+}
+
 #[test]
 fn a_later_reply_keeps_the_reviewed_thread_and_posts_sendable() {
     for late_before_choice in [false, true] {
@@ -1092,6 +1390,11 @@ fn a_later_reply_keeps_the_reviewed_thread_and_posts_sendable() {
             assert_eq!(page.write_error, None);
         };
         send(1);
+        // The second pre-review reply put the thread after its first post.
+        // Once the thread is acknowledged that earlier post can follow.
+        assert_eq!(peer.forum_snapshot("p").unwrap().threads.len(), 1);
+        assert!(db.has_approved_ops().unwrap());
+        send(4);
         let delivered = peer.forum_snapshot("p").unwrap();
         assert_eq!(delivered.posts.len(), 2);
         assert_eq!(delivered.threads[0].updated_at_secs, 2);

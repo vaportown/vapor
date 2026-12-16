@@ -192,6 +192,24 @@ impl Permit {
     /// Check the grant, row identity, and exact bytes immediately before
     /// handing a PUT or POST to the transport. Never await with SQLite locked.
     pub(super) fn check(&self, db: &VaporStore, ops: &[SyncOp]) -> Result<(), String> {
+        self.check_rows(db, &[], ops)
+    }
+
+    pub(super) fn check_blob(
+        &self,
+        db: &VaporStore,
+        earlier: &[SyncOp],
+        owner: &SyncOp,
+    ) -> Result<(), String> {
+        self.check_rows(db, earlier, std::slice::from_ref(owner))
+    }
+
+    fn check_rows(
+        &self,
+        db: &VaporStore,
+        earlier: &[SyncOp],
+        ops: &[SyncOp],
+    ) -> Result<(), String> {
         let guard = db.inner.lock().unwrap_or_else(|p| p.into_inner());
         let conn = &guard.conn;
         let _snapshot = conn.read_snapshot()?;
@@ -199,15 +217,24 @@ impl Permit {
             return Err(CHANGED.into());
         }
         if self.reviewed() {
-            for op in ops {
-                if conn
-                    .query_cached(
-                        "SELECT 1 FROM _vapor_upload_dispatch WHERE local_seq=?1",
-                        &[op.local_seq.into()],
-                    )?
-                    .is_empty()
-                {
-                    return Err(CHANGED.into());
+            for (i, op) in ops.iter().enumerate() {
+                let rows = conn.query_cached(
+                    "SELECT thread,post FROM _vapor_upload_dispatch WHERE local_seq=?1",
+                    &[op.local_seq.into()],
+                )?;
+                let row = rows.first().ok_or(CHANGED)?;
+                // A concurrent retry can make a parent eligible again after
+                // the packer has taken it out. Require any pending sources
+                // in this request, ahead of the bytes that refer to them.
+                for source in [row.get_i64(0), row.get_i64(1)] {
+                    if source != 0
+                        && !earlier
+                            .iter()
+                            .chain(&ops[..i])
+                            .any(|p| p.local_seq == source)
+                    {
+                        return Err(CHANGED.into());
+                    }
                 }
                 let current = queue::read_op(conn, op.local_seq)?.ok_or(CHANGED)?;
                 if !receipts::matches_sent(&current, op)? {
@@ -459,8 +486,9 @@ fn preview(conn: &SqliteConn, upto: Option<i64>) -> Result<(UploadPreview, i64),
     };
     for row in conn.query_cached(
         "SELECT category, count(*), sum(length(CAST(q.envelope_json AS BLOB))),
-                count(d.local_seq), sum(approved)
+                count(d.local_seq), sum(approved AND r.local_seq IS NOT NULL)
          FROM _vapor_upload_selection s JOIN _vapor_outbox q USING(local_seq)
+         LEFT JOIN _vapor_upload_ready r USING(local_seq)
          LEFT JOIN _vapor_sync_deferred d USING(local_seq) GROUP BY category",
         &[],
     )? {
@@ -489,6 +517,20 @@ fn preview(conn: &SqliteConn, upto: Option<i64>) -> Result<(UploadPreview, i64),
     {
         return Err(CHANGED.into());
     }
+    // A pull can supply a missing post or revision without changing the
+    // outbox. Bind the sequences that were outside every displayed category
+    // so an older preview can never authorize that newly recognized edit.
+    // A later insertion above the preview's ceiling leaves the ID valid.
+    let mut unknown = Sha256::new();
+    if view.unclassified > 0 {
+        for row in conn.query_cached(
+            "SELECT local_seq FROM _vapor_upload_selection
+             WHERE category=0 AND local_seq<=?1 ORDER BY local_seq",
+            &[through.into()],
+        )? {
+            unknown.update(row.get_i64(0).to_be_bytes());
+        }
+    }
     // Never hash private content into the ID. A grant nonce, destination,
     // high-water, and repair counter identify the edits a person reviewed.
     // Counts stay out: an edit that leaves the queue narrows the approval.
@@ -500,6 +542,7 @@ fn preview(conn: &SqliteConn, upto: Option<i64>) -> Result<(UploadPreview, i64),
         counters.get_i64(1),
         permit.generation,
         permit.head,
+        hex_encode(&unknown.finalize()),
     ))
     .map_err(|_| CHANGED)?;
     let digest = hex_encode(&Sha256::digest(raw));

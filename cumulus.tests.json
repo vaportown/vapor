@@ -8885,6 +8885,13 @@
       "expect": ["sync.reviewed-uploads"],
       "expectBroken": ["sync.reviewed-uploads"]
     },
+    "sync.choices-before-object": {
+      "path": "crates/vapor-store/src/replication/push.rs",
+      "before": "permit.check_blob(db, &request.ops[..i], op)?;",
+      "after": "drop(&request.ops[..i]);",
+      "expect": ["sync.reviewed-uploads"],
+      "expectBroken": ["sync.reviewed-uploads"]
+    },
     "sync.choice-qualifier": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",
