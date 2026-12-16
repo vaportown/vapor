@@ -237,6 +237,19 @@
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
+    "continue-after-limit": {
+      "title": "Keep a session going across usage limits",
+      "start": "A temporary pool launches synthetic clients in local terminal processes. Each client has its own profile.",
+      "steps": [
+        {"action":"Finish a turn with one build pending and show the Codex rate limit picker.","expect":"The next client receives the previous final answer. Vapor reviews the original request and sends one follow-up for the missing build."},
+        {"action":"Have the first replacement refuse the handoff at its own limit.","expect":"The next eligible harness receives the original request and answer. The picker does not spend a reset or mark the login exhausted."},
+        {"action":"Draw the Claude limit menu, then redraw the replacement's welcome screen.","expect":"Vapor waits for a complete empty editor and sends the handoff once."},
+        {"action":"Let Claude redraw an empty editor after a refusal with two conversations in one folder.","expect":"Only a current refusal in the idle client's own conversation can start the switch."},
+        {"action":"Replace the admitted editor with a person's draft.","expect":"Vapor leaves the draft alone and shows the saved handoff path."}
+      ],
+      "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","welcome_redraw","limit_dialog_with_native","claude_rechecks","retains_an_untyped_handoff"],
+      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/followup.rs","crates/vapor-providers/src/stage.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
+    },
     "inspect-pool": {
       "title": "Check harness readiness and the active session",
       "start": "Pool receives a synthetic quota snapshot with one earned reset and one active session.",

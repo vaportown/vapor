@@ -202,6 +202,50 @@ fn only_one_well_formed_codex_error_can_trigger_a_switch() {
 }
 
 #[test]
+fn codex_response_items_can_supersede_a_refusal_without_a_user_event() {
+    let limit = failed(5_000, json!("usage_limit_exceeded"));
+    for (role, text) in [("user", "New request."), ("assistant", "Working on it.")] {
+        let message = json!({"type":"response_item","payload":{
+            "type":"message","role":role,"content":[{"type":"text","text":text}]
+        }});
+        assert_eq!(codex_turn_failure(&lines(&[limit.clone(), message])), None);
+    }
+    let mut completion = limit;
+    completion["payload"]["type"] = json!("turn_complete");
+    assert_eq!(
+        kind(codex_turn_failure(&lines(&[completion]))),
+        Some(FailureKind::UsageLimit)
+    );
+}
+
+#[test]
+fn a_later_refusal_does_not_replay_over_work_or_another_request() {
+    use vapor_proto::ProviderKind;
+    let prompt = "Read the handoff.";
+    for (provider, request, action, refusal) in [
+        (
+            ProviderKind::Claude,
+            json!({"type":"user","message":{"role":"user","content":prompt}}),
+            json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
+            usage_limit(),
+        ),
+        (
+            ProviderKind::Codex,
+            codex(8_000, json!({"type":"user_message","message":prompt})),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"tool"}}),
+            failed(5_000, json!("usage_limit_exceeded")),
+        ),
+    ] {
+        let tail = lines(&[request.clone(), refusal.clone()]);
+        assert!(unanswered_handoff(provider, &tail, prompt));
+        assert!(!unanswered_handoff(provider, &tail, "Other handoff."));
+        assert!(!unanswered_handoff(provider, tail.trim_end(), prompt));
+        let acted = lines(&[request, action, refusal]);
+        assert!(!unanswered_handoff(provider, &acted, prompt));
+    }
+}
+
+#[test]
 fn a_codex_usage_limit_is_never_transient() {
     let limit = failed(5_000, json!("usage_limit_exceeded"));
     let failure = codex_turn_failure(&lines(&[started(9_000), limit.clone()])).unwrap();

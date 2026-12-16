@@ -994,6 +994,7 @@ impl AntigravityAdapter {
             target_account: target_account.id.clone(),
             active_prompt: None,
             recent_turns,
+            last_final_answer_index: None,
             redacted_screen_tail,
             staged_transcript_path: None,
             watermark: None,

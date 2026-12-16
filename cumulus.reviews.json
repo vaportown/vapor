@@ -361,9 +361,9 @@
   },
   "mission.replay": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Removed only onboard-codex-work from vlint.journeys.json and AGENTS.md; mission-lifecycle command and prerequisites are unchanged. Built target/debug vapor and vapord, staged Trail, and ran python3 scripts/test-mission-lifecycle.py target/debug (passed).",
-    "fingerprint": "815db59ecd23c11ce6cfca26955e6a6be170cf62c51a852fe15dc4ddef5a3ece"
+    "date": "2026-12-16",
+    "evidence": "Vapor 0.7.42 adds the limit replay beside the Mission instructions. The mission-lifecycle command matches docs/mission-delivery.md and vlint.journeys.json. I ran it against the debug CLI, daemon, and pinned Trail 0.6.7. The isolated provider completed the restart, answer, grant, and capacity cases.",
+    "fingerprint": "b0a9733eafb82d914d3d796823b45f06c5128cedbdddf9a74a3fec9b60059f42"
   },
   "mission.result": {
     "assessment": "supported",
@@ -499,33 +499,33 @@
   },
   "rotation.handoff": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Removed legacy Diocles managed-seat check from codex.rs so build_handoff_with_rollout always captures the watermark for native rollouts while keeping the 20-message limit, 2 MiB line skip, 80-line tail, and Codex-to-Codex-only staged copy unchanged. All 6 vapor-providers codex::tests passed.",
-    "fingerprint": "8ec21a95d26bda8f594bd90ff84731113b8999d77f8f7e82b1fb79495e4104b7"
+    "date": "2026-12-16",
+    "evidence": "For 0.7.42 I checked both public message filters, HandoffHistory, the watermark, the 80-line tail, and the JSON against the README and caption. Provider and terminal tests kept the request and final answer within 20 messages. Codex skipped records over 2 MiB and copied the log only to Codex. A refused replacement passed on the public turns without passing on its staged file.",
+    "fingerprint": "1ae2eff05dd731537d153032db7e4a04a2b8037f892d1f4ee1028ddb536e3476"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At 24d12b44 with the Claude limit-dialog OSC 7501 fix, traced replacement admission, CheckOriginalBeforeStop, and final swap in crates/vapor/src/swap.rs. Only Claude Code's top-level untyped blocked 'dialog open' report (app=claude-code, no id, kind, or title) is allowed alongside a visible ClaudeCodeState::LimitDialog; working, typed blocked kinds, scoped or foreign-app or titled blocked reports, unrelated blocked messages, non-LimitDialog dialog-open reports, host input, and transcript progress still withdraw the switch. All 7 vapor-core rotation tests, all 165 swap:: unit tests, and all 39 long PTY tests including real_pty_original_progress_during_admission_cancels_the_rotation and real_pty_rotates_claude_limit_dialog_with_native_dialog_open passed.",
-    "fingerprint": "468a2886311cbb5bbf42cba3d5cb42d28411112db8ec56350215937117027ad5"
+    "evidence": "For 0.7.42 I traced admission through CheckOriginalBeforeStop, the input and output checks, and the final change of terminal. The rotation properties and progress_while_the_replacement_asks_for_capabilities_keeps_the_original passed. A new transcript write canceled the switch without announcing recovery over a refusal.",
+    "fingerprint": "d5c1ef6f48185f958d75bad106daf5bcd9eba11c7d758d3bb7f4deea7ae74476"
   },
   "rotation.pane": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At f473eb6, all three providers set the session directory in their launch settings. Both mock clients ran there. The original printed another line after a repeated offer and the wait test switched after a reset. Substituting each launch directory failed its provider test. Ending the session on the repeated offer failed the terminal test.",
-    "fingerprint": "f4f574a8b4976177b2d465a4a4d81161e0b5143612e87b229ed50aab3871a04c"
+    "date": "2026-12-16",
+    "evidence": "For 0.7.42 I checked the three spawn directories and the terminal tests for a handoff, a repeated lease, and a pool out of capacity. The replacement used the session folder and terminal. An exhausted pool left the original in place until another harness had room.",
+    "fingerprint": "72da661ea5eba293a8d4b1759caab51d0b139bae7595359eff4734a4e19bd822"
   },
   "rotation.reset": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At b32b461 I followed the reset callback to the second Codex usage reading and the restored branch. Three mock terminal tests kept the same harness after confirmation and refused a different session's transcript and a writer in another profile. The reset and handoff paragraphs keep a successful claim on the original harness.",
-    "fingerprint": "d8e14a58aa4085fd2f6ba6594a52a49dfb1f177afc5fc3b18df0d134fb1bb3da"
+    "date": "2026-12-16",
+    "evidence": "For 0.7.42 I traced command.rs through the usage reread in codex_rpc.rs and the restored branch in swap.rs. The terminal and reset tests kept the confirmed harness, rejected another session and a writer in another profile, and made no reset claim for the Codex warning alone.",
+    "fingerprint": "f2946e9640aa1c1485065bef84cf2f96c352901ef9fb90917022d084132da360"
   },
   "rotation.signals": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "On 1795959 the Antigravity parser test recognized quota errors in completed system steps. The wrapper’s fresh_limit test rejected log-based switches for Antigravity and Claude Code. is_limit_state accepts only the Claude Code and Codex screen states. Changing either decision reopened review. The revised limit example and Antigravity note match the client split.",
-    "fingerprint": "b219aa79f00e8b7190e639bf743995f76920ef5ad1091b944a087d134f163db0"
+    "date": "2026-12-16",
+    "evidence": "For 0.7.42 I checked the Antigravity error parser, fresh_limit, and both screen readers. An Antigravity quota record could not start a switch. The terminal tests recognized the Codex picker and a Claude refusal after a redraw, only using the latter log once the idle client and conversation agreed.",
+    "fingerprint": "ac339ec9da91d2a0e0c7d568813d0131609f867d39f54d39e44ffc3bc76b7b84"
   },
   "routing.threshold": {
     "assessment": "supported",

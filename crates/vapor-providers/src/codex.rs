@@ -4,8 +4,8 @@
 //! OpenAI Codex CLI provider adapter (`codex` CLI + `CODEX_HOME` isolation).
 
 use crate::stage::{
-    build_continuation_prompt, capture_watermark, generate_handoff_id, handoff_json_path,
-    stage_file_atomic, write_handoff_json,
+    HandoffAction, HandoffHistory, HandoffSource, capture_watermark, generate_handoff_id,
+    handoff_json_path, stage_file_atomic, write_handoff_json,
 };
 use serde_json::Value;
 use std::fs;
@@ -131,7 +131,7 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
         return Vec::new();
     }
 
-    let mut turns = Vec::new();
+    let mut turns = HandoffHistory::new(max_turns);
     for line in jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -141,23 +141,17 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
             continue;
         };
 
-        if let Some(turn) = parse_codex_turn(&val) {
-            turns.push(turn);
-        }
+        record_public_turn(&mut turns, &val);
     }
-
-    if turns.len() > max_turns {
-        turns.drain(0..(turns.len() - max_turns));
-    }
-    turns
+    turns.finish().0
 }
 
 /// Read one record at a time. A long session can occupy hundreds of MiB,
 /// including single tool outputs larger than the public handoff.
-fn read_public_turns(path: &Path) -> std::io::Result<Vec<PublicTurn>> {
+fn read_public_turns(path: &Path) -> std::io::Result<HandoffHistory> {
     use std::io::{BufRead, BufReader, Read};
     const RECORD_LIMIT: u64 = 2 * 1024 * 1024;
-    let mut turns = std::collections::VecDeque::with_capacity(MAX_RECENT_TURNS);
+    let mut turns = HandoffHistory::new(MAX_RECENT_TURNS);
     let mut reader = BufReader::new(fs::File::open(path)?);
     let mut line = Vec::new();
     loop {
@@ -176,21 +170,40 @@ fn read_public_turns(path: &Path) -> std::io::Result<Vec<PublicTurn>> {
             }
             continue;
         }
-        if let Ok(record) = serde_json::from_slice(&line)
-            && let Some(turn) = parse_codex_turn(&record)
-        {
-            if turns.len() == MAX_RECENT_TURNS {
-                turns.pop_front();
-            }
-            turns.push_back(turn);
+        if let Ok(record) = serde_json::from_slice(&line) {
+            record_public_turn(&mut turns, &record);
         }
     }
-    Ok(turns.into())
+    Ok(turns)
+}
+
+fn record_public_turn(turns: &mut HandoffHistory, record: &Value) {
+    if let Some(turn) = parse_codex_turn(record) {
+        let item = record.get("payload").unwrap_or(record);
+        let complete = item["phase"] == "final_answer"
+            || matches!(
+                item["type"].as_str(),
+                Some("task_complete" | "turn_complete")
+            );
+        turns.push(turn, complete);
+    }
 }
 
 fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
     let target = val.get("payload").unwrap_or(val);
     let item_type = target.get("type").and_then(Value::as_str);
+
+    // Some clients carry the final answer only on the completion event.
+    if matches!(item_type, Some("task_complete" | "turn_complete"))
+        && val["type"] == "event_msg"
+        && target["error"].is_null()
+    {
+        let text = target["last_agent_message"].as_str()?.trim();
+        return (!text.is_empty()).then(|| PublicTurn {
+            role: "assistant".into(),
+            text: text.to_owned(),
+        });
+    }
 
     // Handle Codex `event_msg` user/agent message records.
     if item_type == Some("user_message") {
@@ -215,17 +228,41 @@ fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
     }
 
     let content = target.get("content")?;
-    let text = extract_text_content(content)?;
+    let text = extract_text_content(content, role == "user")?;
     Some(PublicTurn {
         role: role.to_string(),
         text,
     })
 }
 
-fn extract_text_content(content: &Value) -> Option<String> {
+/// Recent Codex clients can record the request only as a response item.
+/// Exclude the client's own context, which also uses the user role.
+pub(crate) fn response_request(row: &Value) -> Option<String> {
+    let item = &row["payload"];
+    if row["type"] != "response_item" || item["type"] != "message" || item["role"] != "user" {
+        return None;
+    }
+    extract_text_content(&item["content"], true)
+}
+
+fn extract_text_content(content: &Value, user: bool) -> Option<String> {
+    let public = |s: &str| {
+        !s.is_empty()
+            && !(user
+                && [
+                    "<environment_context>",
+                    "# AGENTS.md instructions for ",
+                    "<permissions instructions>",
+                    "<subagent_notification>",
+                    "<turn_aborted>",
+                    "<system-reminder>",
+                ]
+                .iter()
+                .any(|prefix| s.starts_with(prefix)))
+    };
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        return public(trimmed).then(|| trimmed.to_string());
     }
 
     let arr = content.as_array()?;
@@ -236,7 +273,7 @@ fn extract_text_content(content: &Value) -> Option<String> {
             && let Some(text) = item.get("text").and_then(Value::as_str)
         {
             let trimmed = text.trim();
-            if !trimmed.is_empty() {
+            if public(trimmed) {
                 parts.push(trimmed);
             }
         }
@@ -304,26 +341,48 @@ pub fn build_handoff_with_rollout(
     handoff_dir: &Path,
     explicit_rollout: Option<&Path>,
 ) -> Result<HandoffBundle, String> {
+    build_session_handoff(
+        session_id,
+        cwd,
+        source_account,
+        target_account,
+        screen_tail,
+        handoff_dir,
+        HandoffSource {
+            path: explicit_rollout,
+            action: HandoffAction::Resume,
+        },
+    )
+}
+
+pub fn build_session_handoff(
+    session_id: &SessionId,
+    cwd: &str,
+    source_account: &AccountRecord,
+    target_account: &AccountRecord,
+    screen_tail: &str,
+    handoff_dir: &Path,
+    source: HandoffSource<'_>,
+) -> Result<HandoffBundle, String> {
     let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
     let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
 
     let mut watermark = None;
     let mut staged_transcript_path = None;
-    let mut recent_turns = Vec::new();
+    let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
 
-    if explicit_rollout
+    if source
+        .path
         .is_some_and(|path| !crate::conversation::is_root_codex_rollout_for_cwd(path, cwd))
     {
         return Err("The active Codex conversation changed before handoff.".to_string());
     }
-    let resolved_rollout = explicit_rollout;
-
-    if let Some(src_rollout) = resolved_rollout {
+    if let Some(src_rollout) = source.path {
         let wm = capture_watermark(src_rollout)
             .map_err(|err| format!("failed to capture Codex rollout watermark: {err}"))?;
         watermark = Some(wm);
 
-        recent_turns = read_public_turns(src_rollout)
+        history = read_public_turns(src_rollout)
             .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
 
         // claim[rotation.handoff]
@@ -341,6 +400,7 @@ pub fn build_handoff_with_rollout(
         }
     }
 
+    let (recent_turns, last_final_answer_index) = history.finish();
     let active_prompt = recent_turns
         .iter()
         .rev()
@@ -361,7 +421,9 @@ pub fn build_handoff_with_rollout(
         None
     };
 
-    let continuation_prompt = build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
+    let continuation_prompt = source
+        .action
+        .prompt(cwd, &handoff_path, extra_note.as_deref());
 
     let bundle = HandoffBundle {
         handoff_id,
@@ -373,6 +435,7 @@ pub fn build_handoff_with_rollout(
         target_account: target_account.id.clone(),
         active_prompt,
         recent_turns,
+        last_final_answer_index,
         redacted_screen_tail: screen_tail.to_string(),
         staged_transcript_path,
         watermark,
@@ -589,11 +652,67 @@ mod tests {
         )
         .unwrap();
         drop(file);
-        let turns = read_public_turns(&path).unwrap();
+        let (turns, _) = read_public_turns(&path).unwrap().finish();
         assert_eq!(turns.len(), MAX_RECENT_TURNS);
         assert_eq!(turns[0].text, "10");
         assert!(turns.iter().all(|t| t.text != "wrong"));
         assert_eq!(turns.last().unwrap().text, "last");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_keeps_the_last_answer_and_request_through_many_progress_updates() {
+        let mut rows = concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"First request"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"First answer"}}"#, "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Next request"}]}}"#, "\n",
+        ).to_owned();
+        for n in 0..50 {
+            rows += &format!(
+                r#"{{"type":"event_msg","payload":{{"type":"agent_message","message":"Progress {n}"}}}}"#
+            );
+            rows.push('\n');
+        }
+        let turns = extract_public_turns(&rows, 20);
+        assert_eq!(turns.len(), 20);
+        assert_eq!(turns[0].text, "First answer");
+        assert_eq!(turns[1].text, "Next request");
+        assert_eq!(turns.last().unwrap().text, "Progress 49");
+        assert_eq!(
+            extract_public_turns(&rows, 1).last().unwrap().text,
+            "Progress 49"
+        );
+        assert!(extract_public_turns(&rows, 0).is_empty());
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_keeps_the_final_answer_even_when_only_the_completion_carries_it() {
+        let dir = unique_temp_dir("final-answer");
+        let path = dir.join("rollout.jsonl");
+        let mut data = concat!(
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Check the result"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Checking"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"All tests passed.\nSee the report."}}"#, "\n"
+        ).to_owned();
+        fs::write(&path, &data).unwrap();
+        let (turns, answer) = read_public_turns(&path).unwrap().finish();
+        assert_eq!(answer, Some(2));
+        assert_eq!(
+            turns.last().unwrap().text,
+            "All tests passed.\nSee the report."
+        );
+        data.push_str(concat!(
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Done"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"turn_complete","last_agent_message":"Done"}}"#, "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","error":"limited","last_agent_message":"Error"}}"#, "\n"
+        ));
+        fs::write(&path, data).unwrap();
+        let (turns, answer) = read_public_turns(&path).unwrap().finish();
+        assert_eq!(answer, Some(3));
+        assert_eq!(turns.iter().filter(|t| t.text == "Done").count(), 1);
+        assert_eq!(turns.last().unwrap().text, "Done");
         fs::remove_dir_all(dir).unwrap();
     }
 

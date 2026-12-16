@@ -253,6 +253,10 @@ pub struct HandoffBundle {
     pub target_account: AccountId,
     pub active_prompt: Option<String>,
     pub recent_turns: Vec<PublicTurn>,
+    /// Zero-based position of the latest final answer, before any later
+    /// progress messages or refused request. Older bundles omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_final_answer_index: Option<usize>,
     pub redacted_screen_tail: String,
     pub staged_transcript_path: Option<String>,
     pub watermark: Option<TranscriptWatermark>,

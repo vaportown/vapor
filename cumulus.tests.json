@@ -3673,9 +3673,9 @@
       "expect": ["rotation.handoff"]
     },
     "handoff.codex-eviction": {
-      "path": "crates/vapor-providers/src/codex.rs",
-      "before": "turns.pop_front();",
-      "after": "turns.pop_back();",
+      "path": "crates/vapor-providers/src/stage.rs",
+      "before": "self.turns.remove(oldest);",
+      "after": "self.turns.pop();",
       "expect": ["rotation.handoff"]
     },
     "handoff.claude-roles": {
@@ -4318,8 +4318,14 @@
     },
     "rotation.log-provider": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "if self.provider != ProviderKind::Codex || failure.kind != FailureKind::UsageLimit {",
-      "after": "if failure.kind != FailureKind::UsageLimit {",
+      "before": "ProviderKind::Antigravity => return None,",
+      "after": "ProviderKind::Antigravity => (),",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.log-ownership": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "ProviderKind::Claude => self.owns_idle_claude_session()?,",
+      "after": "ProviderKind::Claude => (),",
       "expect": ["rotation.signals"]
     },
     "rotation.agy-message": {

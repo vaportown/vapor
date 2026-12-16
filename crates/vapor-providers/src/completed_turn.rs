@@ -89,7 +89,7 @@ fn claude_has_tool_use(content: &Value) -> bool {
         .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("tool_use")))
 }
 
-fn is_claude_synthetic_user_text(text: &str) -> bool {
+pub(crate) fn is_claude_synthetic_user_text(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("<local-command-stdout>")
         || trimmed.starts_with("<local-command-caveat>")
@@ -275,6 +275,11 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         };
         if row["type"] == "event_msg" {
             events.push((line, row));
+        } else if let Some(request) = crate::codex::response_request(&row) {
+            events.push((
+                line,
+                serde_json::json!({"payload":{"type":"user_message","message":request}}),
+            ));
         }
     }
     let mut idx = 0;
@@ -340,7 +345,8 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 };
                 if user_prompt.is_none() {
                     user_prompt = Some(text.to_owned());
-                } else if prior_rev.len() < MAX_PRIOR_TURNS {
+                } else if user_prompt.as_deref() != Some(text) && prior_rev.len() < MAX_PRIOR_TURNS
+                {
                     prior_rev.push(PublicTurn {
                         role: "user".into(),
                         text: text.to_owned(),
@@ -657,6 +663,22 @@ mod tests {
             json!({"type":"assistant","timestamp":"2026-12-15T10:00:03.000Z","message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Launched reviewer in the background; I will apply fixes when it finishes."}]}}),
         ]);
         assert!(claude_completed_turn(&bg).unwrap().has_active_background);
+    }
+
+    #[test]
+    // spec[verify session.rotation.at-limit]
+    fn codex_completion_binds_a_request_recorded_only_in_response_items() {
+        let mut data = lines(&[
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the build."}]}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>internal</environment_context>"}]}}),
+            json!({"timestamp":"2026-12-15T10:00:05.100Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":"Build passed."}}),
+        ]);
+        let turn = codex_completed_turn(&data).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("Check the build."));
+        data.push_str(&lines(&[
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check the package."}]}})
+        ]));
+        assert!(codex_completed_turn(&data).is_none());
     }
 
     #[test]
