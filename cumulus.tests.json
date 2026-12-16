@@ -4328,6 +4328,61 @@
       "after": "if !idle {",
       "expect": ["rotation.signals"]
     },
+    "rotation.agy-notice": {
+      "path": "crates/vapor-vt/src/antigravity_screen.rs",
+      "before": "with_rows(if quota_refusal(&lines[..top]) {",
+      "after": "with_rows(if false {",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-unrendered-input": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "!keys.drafted && !keys.in_paste",
+      "after": "!keys.drafted",
+      "expect": ["rotation.signals"],
+      "expectBroken": ["rotation.signals"]
+    },
+    "rotation.agy-id": {
+      "path": "crates/vapor-vt/src/antigravity_screen.rs",
+      "before": "time.is_empty() && error_id(&block[id..])",
+      "after": "time.is_empty()",
+      "expect": ["rotation.signals"]
+    },
+    "control.agy-rule": {
+      "path": "crates/vapor-vt/src/antigravity_screen.rs",
+      "before": "fn rule(row: &str) -> bool {",
+      "after": "fn rule(row: &str) -> bool { ",
+      "expect": []
+    },
+    "rotation.agy-handoff": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "staged_transcript_path: None,",
+      "after": "staged_transcript_path: Some(path),",
+      "expect": ["rotation.handoff"]
+    },
+    "rotation.agy-previous": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "Some(AgyStep::Request(text)) => return worked && text == prompt,",
+      "after": "Some(AgyStep::Request(text)) => return worked,",
+      "expect": ["rotation.handoff"]
+    },
+    "rotation.agy-redraw": {
+      "path": "crates/vapor-vt/src/classify.rs",
+      "before": ".then(|| antigravity_screen::quota_id(&lines))?",
+      "after": ".then(|| None)?",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.agy-late-writer": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "&& record_interval(&row[\"created_at\"]).is_some_and(|time| time.end <= seen_ms);",
+      "after": "&& record_interval(&row[\"created_at\"]).is_some_and(|time| time.start <= seen_ms);",
+      "expect": ["rotation.order"]
+    },
+    "rotation.agy-time-precision": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "Some(start..start.checked_add(width)?)",
+      "after": "Some(start..start.checked_add(1)?)",
+      "expect": ["rotation.order"]
+    },
     "rotation.agy-message": {
       "path": "crates/vapor-providers/src/antigravity.rs",
       "before": "\"resource_exhausted (code 429)\",",
@@ -6650,8 +6705,8 @@
     "docs.switch-first": {
       "kind": "document",
       "path": "README.md",
-      "before": "ready before it stops Claude Code or Codex",
-      "after": "stopped before it starts Claude Code or Codex",
+      "before": "ready before it stops the original client",
+      "after": "stopped before it starts the original client",
       "expect": ["rotation.handoff", "rotation.order"]
     },
     "docs.switch-cancel": {
@@ -6664,9 +6719,16 @@
     "docs.switch-client": {
       "kind": "document",
       "path": "README.md",
-      "before": "Antigravity stays on its launch harness",
-      "after": "Antigravity switches at the limit",
+      "before": "A quota error in the Antigravity log alone cannot start a switch",
+      "after": "A quota error in the Antigravity log alone can start a switch",
       "expect": ["rotation.signals"]
+    },
+    "docs.agy-transcript": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "leaves the native transcript on the original harness",
+      "after": "copies the native transcript into the new session",
+      "expect": ["rotation.handoff"]
     },
     "docs.switch-reset": {
       "kind": "document",

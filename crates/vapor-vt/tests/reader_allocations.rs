@@ -111,6 +111,7 @@ fn reading_a_screen_allocates_next_to_nothing() {
         samples::CODEX_WORKING,
         samples::ANTIGRAVITY_IDLE,
         samples::ANTIGRAVITY_WORKING,
+        samples::ANTIGRAVITY_USAGE_LIMIT,
     ] {
         let lines = rows(frame);
         let counted = allocations(|| {

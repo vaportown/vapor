@@ -428,8 +428,8 @@
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "state.rs blob 634539a2b610 records lease origin after the ledger choice. health.rs and lease.rs retain the eligibility, provider, and usage checks. Both Claude harness orders at 35, 89, 90, and 95 percent under sequential and spread, plus reset, unknown usage, and an active session passed. Workspace launcher tests and the daemon_api hook replay passed.",
-    "fingerprint": "28931bb468b0b7d49cb8b85a9ad4e6e610ee6daf9cb17639f006f8ce6fd62806"
+    "evidence": "Checked health.rs 6d999ee35229 against both input orders using the default and spread strategies. The default preferred a used harness at 1%, 35%, and 89%, then the untouched one at 90% and 98%. Spread chose the untouched one. An active session, a passed reset, and a missing reading gave the expected reserve flags. The lease tests rejected an ineligible preferred harness and a change of provider. The Antigravity PTY started on the requested provider and crossed to Codex at the quota refusal.",
+    "fingerprint": "eacabe934aaa7d649fdbfdeb0e668da6800a590d75663061a574b60bdf145295"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -500,14 +500,14 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I followed the public filters, HandoffHistory, watermark and 80-line tail into the JSON and compared the README and caption. The tests kept the request and final answer within 20 messages through a second refusal and a partial recap. Claude grouped reply fragments. Codex skipped records over 2 MiB and copied a rollout only to Codex. A header, request or spinner alone allowed a recap without repeating work. The interrupted Codex handoff kept the prior Claude background job ID once and omitted the old file path. A new request or answer dropped the old reminder.",
-    "fingerprint": "0c87f4247fa4cb9b7e44c51f6065ccd74a578593c59558581797277d7d1ff8cb"
+    "evidence": "I traced the 80-line screen copy, the 20-message Claude Code and Codex filters, and the oversized record guard. At antigravity.rs 85a149877279 the adapter kept the public request and answer only on an exact ongoing handoff, plus the visible edit. A different request inherited neither. The JSON omitted native log text, path, and watermark. Recap and resume prompts matched the saved files.",
+    "fingerprint": "cb2668ca194ef64af89bd2f06d0499ff7d778fe29e89817966f3aff02bb9778c"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "I followed the replacement through admission, CheckOriginalBeforeStop, and the final input, output, and watermark checks. In the PTY tests, a writer that appeared during admission caused a fresh handoff with one limit report. Typing during the retry or a new turn in the reopened log kept the original client running.",
-    "fingerprint": "40bcd2ff4f699e1968cdf6c920fc8dbe49ebca3403c98f917b52050eae4acfbb"
+    "evidence": "At swap.rs 5452713df19c and interrupted.rs 05a05614d6ea I traced the original check after admission. An append or a newly opened log with fresh work kept Antigravity active across redraws. A late writer with a completed earlier step permitted a second check and one switch. The parser rejected running and failed steps, and a timestamp overlapping the notice. Tests covered seconds and one, two, three, and six fractional digits. I also tested stale IDs and conflicting writers.",
+    "fingerprint": "616e1ea68cc83493cc6f3742d88246827b68978fe7b625fe5dad3fd17555598a"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -524,8 +524,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "I checked is_limit_state, fresh_limit, and the provider error readers. Antigravity quota errors did not start a switch. Claude switched on the dialog and inline refusal. A Codex picker moved a completed answer without spending a reset. An error message without a code needed a visible refusal. New turns and commands in the reopened log canceled a switch, and a newer completed answer replaced the earlier recap.",
-    "fingerprint": "e8be48fcd0f4e8906ae290798e779f215f0a89db1201fe8c2c8363429e3e9163"
+    "evidence": "At classify.rs 747f5ae358b0 and swap.rs 5452713df19c the notice and error ID matched at 32, 54, and 120 columns. Typing a draft, starting a paste, or submitting /new during the notice kept the original. After a draft and a working footer below the same error, a different refusal used its own input boundary. A quote and a log entry alone did not switch. I also traced the Claude Code and Codex controls.",
+    "fingerprint": "daeb6e0f0078521e460fdffbfab6e7e86552ae25641533b78b12602c3a76efc6"
   },
   "routing.threshold": {
     "assessment": "supported",

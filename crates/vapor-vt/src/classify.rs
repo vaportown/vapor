@@ -52,6 +52,7 @@ pub enum AntigravityState {
     Unknown,
     Working,
     EmptyInputBox,
+    UsageLimitRefusal,
     CommandApprovalPrompt,
     WorkspaceTrustDialog,
 }
@@ -375,6 +376,7 @@ fn prompt_echo_inner(
                 antigravity_screen::Composer::Draft => true,
                 antigravity_screen::Composer::WorkingDraft => allow_working,
                 antigravity_screen::Composer::Empty
+                | antigravity_screen::Composer::UsageLimit
                 | antigravity_screen::Composer::WorkingEmpty => false,
             };
             if !draft_ok {
@@ -563,6 +565,46 @@ pub fn classify_antigravity(screen: &VtScreen) -> AntigravityState {
     antigravity_state(&screen.visible_lines(), Some(screen.cols()))
 }
 
+/// The first visible part of the notice can precede the idle editor. This
+/// only marks when the person could have responded, never a reason to switch.
+#[must_use]
+pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {
+    let Some((start, _)) = screen
+        .grid()
+        .iter()
+        .enumerate()
+        .rev()
+        .skip_while(|(_, row)| row.iter().all(|cell| *cell == ' '))
+        .take(16)
+        .find(|(_, row)| {
+            row.first() == Some(&'⚠')
+                && row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)]
+                    .iter()
+                    .zip("⚠ Individual quota reached.".chars())
+                    .all(|(cell, expected)| *cell == expected)
+        })
+    else {
+        return false;
+    };
+    // A completed refusal can stay above the next draft or working footer.
+    // Its ID precedes a new partial notice, so search only below the marker.
+    previous.is_none_or(|id| {
+        antigravity_screen::quota_id(&screen.visible_lines()[start..]).as_deref() != Some(id)
+    })
+}
+
+/// The validated refusal identity survives a redraw or a rewrapped ID.
+/// Use it only to compare frames in the current session.
+#[must_use]
+pub fn antigravity_limit_id(screen: &VtScreen) -> Option<String> {
+    if !settled(screen) {
+        return None;
+    }
+    let lines = screen.visible_lines();
+    (antigravity_state(&lines, Some(screen.cols())) == AntigravityState::UsageLimitRefusal)
+        .then(|| antigravity_screen::quota_id(&lines))?
+}
+
 /// Classifies Antigravity (`agy`) screen lines directly: the whole of a terminal's screen,
 /// top to bottom, of unknown width.
 #[must_use]
@@ -574,6 +616,7 @@ pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {
 ///   ([`crate::read_folder_question`]).
 /// - `CommandApprovalPrompt`: the screen ends in the client's own four-choice command menu.
 /// - `Working`: the composer sits above the `esc to cancel` footer.
+/// - `UsageLimitRefusal`: the individual quota notice and error ID sit above an empty editor.
 /// - `EmptyInputBox`: the composer is empty, or shows the client's mode hint, above the
 ///   client's footer.
 /// - `Unknown`: anything else, a typed draft included.
@@ -585,6 +628,7 @@ fn antigravity_state(lines: &[String], columns: Option<usize>) -> AntigravitySta
         return AntigravityState::CommandApprovalPrompt;
     }
     match antigravity_screen::composer(lines) {
+        Some(antigravity_screen::Composer::UsageLimit) => AntigravityState::UsageLimitRefusal,
         Some(antigravity_screen::Composer::Empty) => AntigravityState::EmptyInputBox,
         Some(
             antigravity_screen::Composer::WorkingEmpty | antigravity_screen::Composer::WorkingDraft,
@@ -945,6 +989,75 @@ mod tests {
         assert_eq!(classify_antigravity(&idle), AntigravityState::EmptyInputBox);
         let draft = shown(&[RULE, "> fix the build", RULE, FOOTER]);
         assert_eq!(classify_antigravity(&draft), AntigravityState::Unknown);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn antigravity_quota_refusal_is_not_an_idle_editor() {
+        let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
+        let (partial, _) = frame.split_once("Error ID:").unwrap();
+        let opening = feed_screen(40, 54, partial);
+        let previous = Some("11111111-2222-4333-8444-555555555555-1234");
+        assert!(antigravity_limit_started(&opening, previous));
+        assert_eq!(antigravity_limit_id(&opening), None);
+        let draft = frame.replace("\r\n>\r\n", "\r\n> a\r\n");
+        let old = feed_screen(40, 54, &draft);
+        assert!(!antigravity_limit_started(&old, previous));
+        let new = feed_screen(40, 54, &format!("{draft}\r\n⚠ Individual"));
+        assert!(antigravity_limit_started(&new, previous));
+        let wide = frame
+            .replace("your\r\nsubscription", "your subscription")
+            .replace("in\r\n21h4m32s", "in 43s");
+        let narrow = concat!(
+            "⚠ Individual quota reached.\r\nPlease upgrade your subscription\r\n",
+            "to increase your limits. Resets\r\nin 12m5s.\r\n",
+            "Error ID: 11111111-2222-4333-8444-555555555555-1234\r\n\r\n",
+            "────────────────────────────────\r\n>\r\n────────────────────────────────\r\n",
+            "? for shortcuts"
+        );
+        for (width, text) in [(32, narrow), (54, frame), (120, &wide)] {
+            let mut screen = feed_screen(14, width, "\x1b[?2026h\x1b[31m");
+            screen.feed(text.as_bytes());
+            assert_eq!(classify_antigravity(&screen), AntigravityState::Unknown);
+            assert!(antigravity_limit_started(&screen, None));
+            assert_eq!(antigravity_limit_id(&screen), None);
+            screen.feed(b"\x1b[0m\x1b[?2026l");
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some("11111111-2222-4333-8444-555555555555-1234")
+            );
+            assert_eq!(
+                classify_antigravity(&screen),
+                AntigravityState::UsageLimitRefusal
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_needs_the_complete_refusal_above_an_idle_editor() {
+        let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
+        for other in [
+            frame.replace("⚠", "  ⚠"),
+            frame.replace("⚠", "about ⚠"),
+            frame.replace("subscription", "  subscription"),
+            frame.replace("21h4m32s.", "later."),
+            frame.replace("21h4m32s.", "2s5m."),
+            frame.replace("-1234\r\n", "-\r\n"),
+            frame.replace("11111111", "1111111g"),
+            frame.replace("Error ID:", "Report ID:"),
+            frame.replace("\r\n\r\n", "\r\nDone.\r\n\r\n"),
+            frame.replace("\r\n\r\n", "\r\n"),
+            frame.replace("\r\n>\r\n", "\r\n> draft\r\n"),
+            frame.replace("? for shortcuts", "esc to cancel"),
+            frame.split_once("? for shortcuts").unwrap().0.to_owned(),
+        ] {
+            assert_eq!(antigravity_limit_id(&feed_screen(14, 80, &other)), None);
+            assert_ne!(
+                classify_antigravity(&feed_screen(14, 80, &other)),
+                AntigravityState::UsageLimitRefusal,
+                "{other:?}"
+            );
+        }
     }
 
     #[test]

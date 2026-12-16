@@ -399,7 +399,7 @@ fn agy_is_checkpoint(step: &Value) -> bool {
     step["type"] == "CHECKPOINT" && step["source"] == "SYSTEM" && step["status"] == "DONE"
 }
 
-fn agy_has_tool_calls(step: &Value) -> bool {
+pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
     for key in ["tool_calls", "function_calls"] {
         if step[key].as_array().is_some_and(|arr| !arr.is_empty()) {
             return true;
@@ -408,13 +408,13 @@ fn agy_has_tool_calls(step: &Value) -> bool {
     false
 }
 
-fn agy_content_truncated(step: &Value) -> bool {
+pub(crate) fn agy_content_truncated(step: &Value) -> bool {
     step["truncated_fields"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")))
 }
 
-fn agy_step_text(step: &Value) -> Option<&str> {
+pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
     step["content"]
         .as_str()
         .or_else(|| step["text"].as_str())

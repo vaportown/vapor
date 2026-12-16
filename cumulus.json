@@ -972,6 +972,9 @@
         {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::ReplacementAdmitted { .. } => {", "end": "effects.push(RotationEffect::CheckOriginalBeforeStop);"}},
         {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "let must_withdraw = *transcript_advanced || *quota_renewed || !*still_limited;", "end": "if must_withdraw {"}},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "Ok(inode == wm.inode && meta.len() == wm.byte_len)"},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "fn record_interval(timestamp: &Value) -> Option<std::ops::Range<u64>> {", "end": "Some(start..start.checked_add(width)?)"}},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {", "end": "&& record_interval(&row[\"created_at\"]).is_some_and(|time| time.end <= seen_ms);"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "&& agy_limit.writer_seen", "end": "if let Some(fid) = &transcript_failure_id"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let input = match admission {", "end": "let (next, _) = rotation.step(input);"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CheckOriginalBeforeStop => {", "end": "quota_renewed: false,"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "RotationEffect::CommitInPlaceSwap {", "end": "active.kill_and_reap();"}}
@@ -1011,7 +1014,7 @@
     },
     "rotation.handoff": {
       "maxAgeDays": 365,
-      "statement": "The JSON handoff can include up to 20 recent user and assistant messages in total, the original path, and up to 80 terminal lines. The Codex reader skips records over 2 MiB. Switching from Codex to Claude Code skips staging the native log.",
+      "statement": "The JSON handoff can include up to 20 recent user and assistant messages in total, the original path, and up to 80 terminal lines. The Codex reader skips records over 2 MiB. Switching from Codex to Claude Code skips staging the native log. An Antigravity terminal session passes screen output and keeps the native transcript on its original harness.",
       "sources": [
         {"path": "crates/vapor-providers/src/claude.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
         {"path": "crates/vapor-providers/src/claude.rs", "line": "history = public_history(&raw, MAX_RECENT_TURNS);"},
@@ -1033,6 +1036,11 @@
         {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub struct HandoffBundle {", "end": "pub continuation_prompt: String,"}},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
         {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub fn build_session_handoff(", "end": "source.action,"}},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);"},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),", "end": "write_handoff_json(handoff_dir, &bundle)"}},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "enum AgyStep<'a> {", "end": "Some(AgyStep::Answer) | None => return false,"}},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let mut prompt = action.prompt(cwd, handoff_path, &[]);"},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "const RECORD_LIMIT: u64 = 2 * 1024 * 1024;"}
       ],
       "targets": [
@@ -1041,6 +1049,8 @@
         {"path": "README.md", "quote": "The JSON handoff can include up to 20 recent user and assistant messages in total.", "context": "line"},
         {"path": "README.md", "quote": "When the Codex reader selects messages", "context": "line"},
         {"path": "README.md", "quote": "Recent messages can reach", "context": "line"},
+        {"path": "README.md", "quote": "Antigravity to another session", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "A switch from Antigravity", "context": "line"},
         {"path": "README.md", "quote": "Vapor can copy the log for the active conversation.", "context": "line"},
         {"path": "README.md", "quote": "Vapor can stage a copy of the Claude transcript", "context": "line"}
       ],
@@ -1339,11 +1349,16 @@
     },
     "rotation.signals": {
       "maxAgeDays": 365,
-      "statement": "Claude Code and Codex can trigger an in-place switch. A quota error in an Antigravity log cannot trigger one.",
+      "statement": "Claude Code, Codex, and Antigravity can trigger an in-place switch. Antigravity needs the individual quota notice, reset time, and error ID above an empty editor. A quota error in an Antigravity log alone cannot trigger a switch.",
       "sources": [
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn named_claude_path(&self) -> Option<PathBuf> {", "end": ".then(|| (id.to_owned(), record[\"status\"] == \"idle\"))"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {", "end": "Some(failure)"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn can_leave_limit(&self, provider: ProviderKind) -> bool {", "end": ".is_ok_and(|keys| !keys.drafted && !keys.in_paste)"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {", "end": "/// What a session remembers about the limit on its screen until a new turn begins. A"}},
+        {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "fn quota_refusal(before: &[String]) -> bool {", "end": "pub(crate) struct ComposerRows<'a> {"}},
+        {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "let is_empty = (input.len() == 1 && line.is_empty()) || placeholder;", "end": "pub(crate) fn composer(lines: &[String]) -> Option<Composer> {"}},
+        {"path": "crates/vapor-vt/src/classify.rs", "line": "Some(antigravity_screen::Composer::UsageLimit) => AntigravityState::UsageLimitRefusal,"},
+        {"path": "crates/vapor-vt/src/classify.rs", "range": {"start": "pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {", "end": "pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[", "end": "pub(crate) const TRANSIENT_ERROR_PATTERNS: &[&str] = &["}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {", "end": "return Some((FailureKind::UsageLimit, \"Antigravity usage limit reached\"));"}}
       ],
@@ -1351,8 +1366,8 @@
         {"path": "README.md", "quote": "Vapor detects the five-hour", "context": "line"},
         {"path": "README.md", "quote": "**A replacement is a new process.**", "context": "line"}
       ],
-      "terms": ["in-band limit signal", "Antigravity sessions stay"],
-      "review": "Run the Antigravity failure parser, then compare the wrapper’s log and screen decisions. Check that recognizing a provider error alone cannot move a session."
+      "terms": ["in-band limit signal", "Individual quota reached"],
+      "review": "Run the Antigravity failure parser, screen readers, and quota PTY tests. Compare a wrapped refusal above an empty editor with quoted text, a draft, and a log entry alone."
     },
     "rotation.reset": {
       "maxAgeDays": 365,

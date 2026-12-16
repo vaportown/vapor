@@ -356,19 +356,12 @@ impl SimWorld {
                 self.sessions[idx].screen.feed(chunk);
             }
             let cls = classify(to_vt_provider(provider), &self.sessions[idx].screen);
-            let limit_observed = match (provider, cls) {
-                (
-                    ProviderKind::Claude,
-                    ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
-                ) => true,
-                (
-                    ProviderKind::Codex,
-                    ScreenClassification::Codex(CodexState::UsageLimitRefusal),
-                ) => true,
-                // Antigravity limit detection is driven by quota/usage rather than a VT dialog.
-                (ProviderKind::Antigravity, _) => true,
-                _ => false,
-            };
+            let limit_observed = matches!(
+                cls,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+                    | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+                    | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
+            );
             assert!(
                 limit_observed,
                 "VT limit payload for {:?} failed to classify as limit: {:?}",
@@ -842,10 +835,7 @@ const fn vt_limit_payload(provider: ProviderKind) -> &'static [u8] {
     match provider {
         ProviderKind::Claude => vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
         ProviderKind::Codex => vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes(),
-        // Antigravity has no limit screen the classifier recognises.
-        ProviderKind::Antigravity => {
-            b"\x1b[2J\x1b[HQuota exhausted for current Antigravity group.\r\n"
-        }
+        ProviderKind::Antigravity => vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT.as_bytes(),
     }
 }
 

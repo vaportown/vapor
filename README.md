@@ -7,7 +7,7 @@
 <h1 align="center">Vapor</h1>
 
 <p align="center">
-  Run Claude Code, Codex, and Antigravity on macOS or Linux. Vapor picks a subscription at launch and can start a fresh Claude Code or Codex session in the same pane at a limit.
+  Run Claude Code, Codex, and Antigravity on macOS or Linux. Vapor picks a subscription at launch and can start a fresh session in the same pane at a limit.
   <br /><br />
   <a href="#install">Install</a>
   ·
@@ -58,7 +58,7 @@ Suppose both harnesses have half a week until reset. Both are healthy, idle, and
 
 A harness can rank first and miss out on a session. At 80% weekly use it cannot take another Frontier session. Vapor can also request a different tier to conserve fuel. [Follow the decision through the Rust code](https://vapor.town/blog/cross-platform-rust#host) or [run the five cases](crates/vapor/src/swap.rs) with `cargo test -p vapor --lib readme_claude_launch`.
 
-- **At a limit**, Vapor checks that a replacement is ready before it stops Claude Code or Codex. A handoff can include up to 20 messages from you and the agent combined. [What reaches the next session](#rotation-at-a-quota-limit)
+- **At a limit**, Vapor checks that a replacement is ready before it stops the original client. A handoff can include up to 20 messages from you and the agent combined. [What reaches the next session](#rotation-at-a-quota-limit)
 - **For parallel work**, `vapor dispatch` starts a session in [Rex](https://www.superlogical.com/rex). Vapor fills free slots in matching tabs before it reuses an exited pane. [How tabs fill](#rex-session-dispatch-and-routingtoml)
 - **For a review**, `vapor land --no-merge` watches checks from a Vapor session. Use `vapor prs track` to keep following the change across restarts. [Compare 10 Git forge families](docs/forge-coverage.md)
 - **For work that takes several sessions**, a [Mission](#missions) keeps the brief, and [Forum](#read-structured-forum-posts-in-the-terminal) keeps the decisions. The next session can pick up your answer.
@@ -283,7 +283,7 @@ The same document can group cards in a vertical `stack`. Each post can contain u
 Suppose Claude Code reaches its limit while a test fails. Your edits stay on disk, but the replacement starts a fresh session. A reply cut off at the limit can end mid-sentence.
 
 1. Vapor detects the five-hour or weekly limit in the wrapped terminal. For Codex, a successful [banked reset](#quota-resets) lets the same session continue.
-2. Vapor looks for another eligible harness from the same provider. It skips held harnesses. Policy can permit a switch between Claude Code and Codex if no eligible replacement is available from the same provider.
+2. Vapor looks for another eligible harness from the same provider. It skips held harnesses. Policy can permit a switch to a different provider if none qualifies.
 3. Vapor starts the replacement and waits for it to become ready. It checks the original again before stopping it. If the original resumes work, Vapor cancels the switch once it sees progress on screen or in the transcript.
 4. If the switch succeeds, the new process takes over the pane in the same directory. If no replacement qualifies, the original stays visible.
 
@@ -294,6 +294,7 @@ The JSON handoff can include up to 20 recent user and assistant messages in tota
 | Claude Code to another session | Vapor can stage a copy of the Claude transcript, including for a switch to Codex. |
 | Codex to Codex | Vapor can copy the log for the active conversation. It can contain more history than the JSON. |
 | Codex to Claude Code | Vapor skips the native log. Recent messages can reach the new session in the JSON. |
+| Antigravity to another session | Vapor includes recent terminal output in the JSON and leaves the native transcript on the original harness. |
 
 Treat both files as private. When the Codex reader selects messages, it skips records over 2 MiB. This filter leaves a separately staged log intact. [Inspect a handoff example](https://vapor.town/docs/in-place-rotation).
 
@@ -572,7 +573,7 @@ When telemetry is on, `vapord` requests `https://vapor.town/t/config` by default
 ## Limits
 
 - **Provider limits apply.** Each client uses its own sign-in. Two profiles with the same subscription share its quota.
-- **A replacement is a new process.** Vapor can switch Claude Code and Codex sessions at a limit. Antigravity stays on its launch harness.
+- **A replacement is a new process.** Vapor can switch Claude Code, Codex, and Antigravity sessions at a limit. For Antigravity, the “Individual quota reached” notice, reset time, and error ID must appear above an empty editor. A quota error in the Antigravity log alone cannot start a switch.
 - **Rex is optional for direct launches.** Use `vapor claude`, `vapor codex`, or `vapor agy` in a terminal or over SSH. Mission passes, `vapor dispatch`, and the Mac app launcher require [Rex](https://www.superlogical.com/rex/docs/installation).
 
 ## Vapor suite
@@ -680,7 +681,7 @@ If the recipient supports side conversations, Vapor sends the question with `/bt
 
 ### How does Vapor pool Claude Code, Codex, and Antigravity subscriptions?
 
-`vapor harness import` finds local sign-ins. The daemon ranks eligible harnesses using quota windows and active work. If Claude Code or Codex hits a limit, Vapor checks the replacement and the original before switching the pane. [What the handoff contains](#rotation-at-a-quota-limit). [How Vapor chooses a harness](docs/programmable-routing.md#how-vapor-chooses-a-harness).
+`vapor harness import` finds local sign-ins. The daemon ranks eligible harnesses using quota windows and active work. At a usage limit, Vapor checks the replacement and the original before switching the pane. [What the handoff contains](#rotation-at-a-quota-limit). [How Vapor chooses a harness](docs/programmable-routing.md#how-vapor-chooses-a-harness).
 
 ### Does Vapor proxy API traffic or send code to a cloud server?
 
