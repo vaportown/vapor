@@ -75,7 +75,7 @@ struct Activity {
 }
 
 enum Change {
-    Client(Option<Box<Client>>),
+    Client(u64, Option<Box<Client>>),
     Activity(Activity),
     Registered(vapor_proto::session_approval::Subject),
 }
@@ -84,8 +84,9 @@ pub(crate) struct Recorder {
     previous_terminal: Option<String>,
     registered: bool,
     tx: mpsc::Sender<Change>,
-    ready: mpsc::Receiver<(u32, Option<String>)>,
+    ready: mpsc::Receiver<(u64, u32, Option<String>)>,
     worker: std::thread::JoinHandle<()>,
+    generation: u64,
     child: Option<u32>,
     sent: Option<String>,
     activity: Activity,
@@ -132,6 +133,7 @@ impl Recorder {
             tx,
             ready,
             worker,
+            generation: 0,
             child: None,
             sent: None,
             activity: Activity::default(),
@@ -157,12 +159,14 @@ impl Recorder {
                 claude: native.map(str::to_owned),
             }))
         })();
+        self.generation = self.generation.wrapping_add(1);
         self.child = child;
         self.activity = Activity::default();
+        while self.ready.try_recv().is_ok() {}
         if self.sent.take().is_some() {
             publish(out, None);
         }
-        let _ = self.tx.send(Change::Client(client));
+        let _ = self.tx.send(Change::Client(self.generation, client));
     }
 
     /// Tell the daemon when the current client owns a new conversation.
@@ -192,8 +196,8 @@ impl Recorder {
             let _ = self.tx.send(Change::Activity(change));
         }
         let mut changed = None;
-        while let Ok((pid, id)) = self.ready.try_recv() {
-            if self.child == Some(pid) && self.sent != id {
+        while let Ok((client_gen, pid, id)) = self.ready.try_recv() {
+            if client_gen == self.generation && self.child == Some(pid) && self.sent != id {
                 publish(out, id.as_ref().map(|_| reference(session)).as_deref());
                 self.sent.clone_from(&id);
                 changed = id;
@@ -215,18 +219,20 @@ fn record(
     mut owner: Owner,
     store: Recovery,
     rx: mpsc::Receiver<Change>,
-    ready: mpsc::Sender<(u32, Option<String>)>,
+    ready: mpsc::Sender<(u64, u32, Option<String>)>,
 ) {
+    let mut generation = 0u64;
     let mut active = None;
     let mut last: Option<Checkpoint> = None;
     let mut state = Activity::default();
     loop {
         let delay = if last.is_some() { 15 } else { 2 };
         match rx.recv_timeout(Duration::from_secs(delay)) {
-            Ok(Change::Client(client)) => {
+            Ok(Change::Client(client_gen, client)) => {
                 if last.take().is_some() {
                     let _ = store.clear(&owner.session);
                 }
+                generation = client_gen;
                 active = client;
                 state = Activity::default();
             }
@@ -270,7 +276,7 @@ fn record(
             let _ = store.clear(&owner.session);
         }
         let id = next.as_ref().map(|s| s.conversation.clone());
-        if ready.send((client.child, id)).is_err() {
+        if ready.send((generation, client.child, id)).is_err() {
             break;
         }
         last = next;

@@ -3226,6 +3226,9 @@ impl DaemonState {
         let effects = step(&mut state, seen, at);
         let (queued, pending_notifies) =
             self.carry_out(forge, &row, &mut state, effects, at).await?;
+        // Re-read the landing after forge I/O so any conversation reset that muted
+        // this session during `carry_out` is honored before publishing or messaging.
+        let row = db.landing(id)?.unwrap_or(row);
         if !pending_notifies.is_empty()
             && self.landing_message_target(&row).is_none()
             && !notes.has_active_waiter(id, at)

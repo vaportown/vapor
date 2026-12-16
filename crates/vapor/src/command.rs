@@ -2834,7 +2834,7 @@ async fn run_provider(
             vapor_proto::SessionDeliveryState::HumanActive.to_u8(),
         ));
         let supports_btw = Arc::new(AtomicBool::new(config.provider.supports_btw()));
-        let (messages, held) = std::sync::mpsc::channel();
+        let (messages, held) = std::sync::mpsc::channel::<(u64, vapor_proto::InboxMessage)>();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let client = client.clone();
         let session = config.session_id.0.clone();
@@ -2859,13 +2859,28 @@ async fn run_provider(
                 if let Some(epoch) = receiver.pending_reset() {
                     client.reset_session_inbox(&session).await?;
                     receiver.complete_reset(epoch);
-                    if !idle_now {
-                        return Ok(None);
-                    }
+                    return Ok(None);
                 }
                 if !idle_now {
                     return Ok(None);
                 }
+                let claim_epoch = receiver.current_reset_epoch();
+                let finish_claim = async |m: vapor_proto::InboxMessage| {
+                    if receiver.current_reset_epoch() != claim_epoch {
+                        let is_person = m.id.starts_with(vapor_proto::session_input::INBOX_REF);
+                        let outcome = if is_person
+                            || m.id.starts_with(vapor_proto::selection_effects::INBOX_REF)
+                            || m.selection_binding.is_some()
+                        {
+                            crate::autopilot::INBOX_REFUSED
+                        } else {
+                            crate::autopilot::INBOX_STALE
+                        };
+                        let _ = client.settle_inbox(&session, &m.id, outcome).await;
+                        return Ok(None);
+                    }
+                    Ok(Some((claim_epoch, m)))
+                };
                 if let (Some(instance), Some(binding)) = (instance, seen.binding.clone()) {
                     let Some(poll) = input.lock().unwrap_or_else(|e| e.into_inner()).next() else {
                         return Ok(None);
@@ -2879,10 +2894,12 @@ async fn run_provider(
                         idle: seen.idle && state == vapor_proto::SessionDeliveryState::IdlePrompt,
                     };
                     if let Some(m) = client.receive_input(&claim).await {
-                        if receiver.accept_claim(&seen, &m.id) {
+                        if receiver.current_reset_epoch() == claim_epoch
+                            && receiver.accept_claim(&seen, &m.id)
+                        {
                             input.lock().unwrap_or_else(|e| e.into_inner()).pending =
                                 Some(m.id.clone());
-                            return Ok(Some(m));
+                            return Ok(Some((claim_epoch, m)));
                         }
                         let _ = client
                             .settle_inbox(&session, &m.id, crate::autopilot::INBOX_REFUSED)
@@ -2903,7 +2920,7 @@ async fn run_provider(
                         return Ok(None);
                     }
                     m.selection_binding = None;
-                    return Ok(Some(m));
+                    return finish_claim(m).await;
                 }
                 if state == vapor_proto::SessionDeliveryState::IdlePrompt
                     && let (Some(session_id), Some(binding)) = (record, seen.binding)
@@ -2912,7 +2929,9 @@ async fn run_provider(
                         session_id,
                         binding,
                     };
-                    return client.receive_selection(&session, &p).await;
+                    if let Some(m) = client.receive_selection(&session, &p).await? {
+                        return finish_claim(m).await;
+                    }
                 }
                 Ok(None)
             }
@@ -3271,6 +3290,22 @@ impl InputPoll {
     }
 }
 
+trait InboxPayload {
+    fn into_id(self) -> String;
+}
+
+impl InboxPayload for vapor_proto::InboxMessage {
+    fn into_id(self) -> String {
+        self.id
+    }
+}
+
+impl InboxPayload for (u64, vapor_proto::InboxMessage) {
+    fn into_id(self) -> String {
+        self.1.id
+    }
+}
+
 /// Hands the messages `fetch` gets from the daemon to the session's runner, asking only
 /// while `idle` is set. Failures are silent: the session runs the same without an inbox.
 ///
@@ -3294,17 +3329,18 @@ async fn poll_inbox<F, Fut>(
 /// Like [`poll_inbox`], and also invokes `fetch` when `pending_reset` reports an
 /// in-place conversation reset so stale messages are retired even while the session
 /// is busy.
-async fn poll_inbox_with_reset<F, Fut>(
+async fn poll_inbox_with_reset<M, F, Fut>(
     mut fetch: F,
     idle: Arc<AtomicBool>,
     pending_reset: impl Fn() -> bool,
     wake: Arc<tokio::sync::Notify>,
-    messages: std::sync::mpsc::Sender<vapor_proto::InboxMessage>,
+    messages: std::sync::mpsc::Sender<M>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
     lost: impl Fn(String),
 ) where
+    M: InboxPayload,
     F: FnMut(bool) -> Fut,
-    Fut: Future<Output = Result<Option<vapor_proto::InboxMessage>, String>>,
+    Fut: Future<Output = Result<Option<M>, String>>,
 {
     use tokio::time::{Duration, Instant, sleep_until};
     let mut failures = 0u32;
@@ -3337,7 +3373,7 @@ async fn poll_inbox_with_reset<F, Fut>(
             if let Ok(Some(message)) = result
                 && let Err(std::sync::mpsc::SendError(message)) = messages.send(message)
             {
-                lost(message.id);
+                lost(message.into_id());
                 return;
             }
         }
@@ -3775,7 +3811,7 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
             async { Ok(None) }
         };
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, _rx) = std::sync::mpsc::channel::<vapor_proto::InboxMessage>();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let poller = tokio::spawn(poll_inbox(
             fetch,
@@ -3900,7 +3936,7 @@ mod tests {
         let idle = Arc::new(AtomicBool::new(false));
         let watch = Arc::new(crate::swap::InboxWatch::default());
         let resets = Arc::new(AtomicU32::new(0));
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let (tx, _rx) = std::sync::mpsc::channel::<vapor_proto::InboxMessage>();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
 
         let fetch_watch = Arc::clone(&watch);

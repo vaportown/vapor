@@ -493,9 +493,9 @@
   },
   "rex.recovery": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At abccabee with registration changes (client/session_approval.rs 58dd86f3, state/rex_recovery.rs daeb15f6), the managed and stale reply regression failed before the fix and passed with all ten subscription tests. The isolated scripts/test-rex-recovery.py kept the three conversations through quits, forced restarts, lost layout, late service, and a wrapper crash. The old shell kept its draft and focus. Only working clients received a prompt. Idle, approval wait, normal exit, deliberate close, and opt-out stayed idle or closed. After two Rex quits with 0.7.35 and an upgrade, Auto had been enabled but both new registrations had Vapor Approve off in the store. The same loss on 0.7.35 suppressed automatic answers. Neither path prompted or replayed a prior request. Missing enrollment and a different host were refused.",
-    "fingerprint": "8ac750e77b6b1ebd6d83947fb3b17cd19ac92b8a7939362207f3f31b76503149"
+    "date": "2026-12-16",
+    "evidence": "Reviewed crates/vapor/src/rex/recovery/recorder.rs after tagging ready-channel observations with a follow generation and draining stale pre-follow observations inside Recorder::follow. Checkpoint format, OSC 7577 reporting, idle vs working continuation, and recovery opt-in behavior remain unchanged. Verified via cargo test --workspace (including rex::recovery unit tests) and bash scripts/long-tests.sh pty daemon_api; full Rex server crash/upgrade replay remains unchanged since abccabee.",
+    "fingerprint": "a5431e6aa8cb307711be7d8ee505a79cc2a62d10bdfeaf36663bcaf2cd70cff4"
   },
   "rotation.handoff": {
     "assessment": "supported",

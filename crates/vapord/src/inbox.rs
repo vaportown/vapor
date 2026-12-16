@@ -445,8 +445,17 @@ impl DaemonState {
 
     pub(crate) fn reset_session_inbox(&self, wrapper_session: &str) -> io::Result<usize> {
         self.note_inbox_reader(wrapper_session);
+        let record_id = self
+            .list_tasks()
+            .into_iter()
+            .find(|task| {
+                task.session_id
+                    .as_ref()
+                    .is_some_and(|session| session.0 == wrapper_session)
+            })
+            .map(|task| task.id);
         self.vapor_store()?
-            .inbox_reset(wrapper_session, Self::now_secs())
+            .inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())
             .map_err(io::Error::other)
     }
 }
