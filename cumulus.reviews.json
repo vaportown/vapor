@@ -55,9 +55,9 @@
   },
   "event.forum": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, state.rs, forum_events.rs, and the Mission supervisor. The daemon connects the store switch before processing changes. A synced answer records the transition after applying the change. The replay produced zero events with the switch off and one with it on, without author or message text. Two restarts kept the count. Enabling the switch recovered the missing event for an active Mission waiting for fuel and none for a paused Mission. Both spec statements are proposals.",
-    "fingerprint": "4ace5bef963b5843fa4f037ee3de0ec3434973600f1b04cfca06dc773ad01cfe"
+    "date": "2026-12-16",
+    "evidence": "At fd2b3745. The change to crates/vapor-store/src/forum_answers.rs is confined to the pending-upload check in forum_select_answer: a question row held by the upload review no longer blocks a revision choice. Event recording, the switch, and startup recovery are untouched. cargo test -p vapor-store --lib passed 502 of 502, including the forum event and answer tests, and a_held_answer_choice_counts_as_local_until_forum_uploads_are_approved.",
+    "fingerprint": "45b2cea1b2354d74a3f99f4dc051ca0c4adb1c00e292c02110b9f7616c527a93"
   },
   "event.log": {
     "assessment": "supported",
@@ -295,9 +295,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, notification_cli.rs, mission_checkpoint.rs, missions.rs, schema_inputs.rs, and the lifecycle replay. The guide command and two retries through ask and ask-question returned the same ID. Adding --no-wait to --forum failed. An unrelated project could neither read nor answer the question. The next pass received the answer once after resume with the switch off and on. A grant after recovery delivered it once. Store tests cover stale answers, cursor replay, and concurrent answers.",
-    "fingerprint": "918b59c8400e51dc5ffe922050b27d827854b30773778bb29243955d91a25d0d"
+    "date": "2026-12-16",
+    "evidence": "At fd2b3745. The _vapor_mission_answers view waits for the relay only while the question's queued edit is approved for upload; a reviewed store that holds Forum uploads reads its local choice, and a store that never adopted review behaves as before. cargo test -p vapor-store --lib -- mission answer passed (121 with forum_events), covering another project, an unrelated question, replayed cursors, concurrent answers, and competing_answers_pause_mission_consumption. The lifecycle replay was not rerun for this change; both wake paths and the single-pass guard are untouched.",
+    "fingerprint": "8d442173e174f1706e8f73a798609663f8735acb5bb35a640b3d725dd25ee385"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -452,20 +452,20 @@
   "recovery.queue": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Worktree of feat/personal-sync-privacy on c6317f50, 2026-12-15. 'vapor sync --help' lists the flags the guide names for status, export, retry, answers, and select-answer. cargo test -p vapord --lib sync::management passed 3 of 3: queue_is_local_private_and_disabled_by_default (scoped caller refused, occupied export destination, retry, status without answer text, sync off), a_private_answer_choice_requires_a_current_version_and_local_authority (stale choice), and upload_review_is_private_and_rejects_a_changed_queue. cargo test -p vapor unavailable_exports passed with the added 'invalid queued key' reason.",
-    "fingerprint": "1266dd7f820f009adfdbdcb941079c8fe0fecc7a0fc373a3b7087270349f56d4"
+    "evidence": "At fd2b3745. vapor sync --help lists the flags the guide names for status, export, retry, answers, select-answer, preview, uploads, and pause; cargo test -p vapor --lib sync_cli passed 12 of 12 including the parser cases and a_refused_request_names_its_cause_and_the_next_step. cargo test -p vapord --lib sync:: passed 18 of 18: queue_is_local_private_and_disabled_by_default (scoped caller refused, occupied export destination, retry, status without answer text, sync off), a_private_answer_choice_requires_a_current_version_and_local_authority (stale choice), and a withdrawn preview refused with 409 and code stale. The choice handler changes the stored upload choice only and leaves the --sync setting alone; the CLI warns when sync is off.",
+    "fingerprint": "64a236b01680bf7302bc2e695a5412a1c31892e320f25b91c7a3dc947846b983"
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At abccabee with sizes from CI run 49621229120, scripts/runtime-sizes.py accepted the GNU, both musl, and Apple silicon packages at each updated limit, and rejected one byte above each runtime, combined, or 6 MiB Trail cap. Synthetic commands shared one inode and the plugin host used another. Both scripts/test-release-archive.py paths run the same check before package_only. Both release_limits tests passed in cargo test --workspace and the guide table matches jq output. The GNU runtime and plugin host measured 25,845,840 bytes, within 24.75 MiB. Historical measurements are unchanged.",
-    "fingerprint": "bd8dc0f30e85b316e1aee39bc5f8bcdef3e74c278c40cd3007066b64d626fada"
+    "date": "2026-12-16",
+    "evidence": "At fd2b3745 with sizes from CI run 49687560536 (72adb3e5), scripts/runtime-sizes.py accepted synthetic GNU, both musl, and Apple silicon packages at each updated limit and rejected one byte above each runtime, combined, or 6 MiB Trail cap. The synthetic command names shared one inode and the plugin host used another. cargo test -p vapor --test release_limits passed 2 of 2 and the guide table matches the jq output. The GNU runtime and plugin host measured 25,959,256 bytes, within 25 MiB. Historical measurements are unchanged. The limits include headroom for commits after the measured run and are confirmed by CI on the pushed commit.",
+    "fingerprint": "09a1b8c9ca08a94c82cccdddb4c56f1849adaf1e957ba2764abffd023efffd26"
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At 2a15e774 with sizes from CI run 49611259759, checked the guide against budgets.json, scripts/check-budgets.sh, and scripts/runtime-sizes.py. The CLI share limit is 7.625 MiB and the daemon share limit is 10.875 MiB. With separate builds saving 11 and 12 bytes, the fixture subtracted 5 and 6 bytes respectively from each role. It counted the shared image once and the separate plugin host once.",
-    "fingerprint": "eb32e4f99878b8876bb7b6327eb6a9f48e6bab9cf104dedfc19042cdb150d2d9"
+    "date": "2026-12-16",
+    "evidence": "At fd2b3745 with sizes from CI run 49687560536, compared docs/mission-delivery.md with budgets.json: the CLI share limit is 7.625 MiB and the daemon share limit is 11.25 MiB (10.942318 MiB measured). scripts/check-budgets.sh and the share arithmetic in scripts/runtime-sizes.py are unchanged from the previous review, which exercised odd and even savings.",
+    "fingerprint": "93569acdc69157e0a27b521300f72c6d4f828a4f089375f5dce1178eed5be0de"
   },
   "reset.background": {
     "assessment": "supported",
@@ -548,8 +548,8 @@
   "sync.session-row": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Worktree of feat/personal-sync-privacy, 2026-12-15. cargo test -p vapor-store --lib sent_text passed 14 of 14, including the pinned title replaced by 'Session on another computer' in the outgoing row (scrub.rs UNKNOWN_HOST_TITLE). cargo test -p vapord --lib relay::privacy passed 12 of 12: a connection without --relay-content sends IDs, status, and usage, titles a session with the same constant (relay/privacy.rs), and returns 403 for dispatch. The README rows for --relay and --relay-content were compared with Reply::for_request and vapord --help. The hosted Cloud Relay guide was not rechecked.",
-    "fingerprint": "e0e91047cce6dec65504cf92324e6a298052153d18a6731b141783b408857d3e"
+    "evidence": "At fd2b3745. cargo test -p vapor-store --lib sent_text passed 14 of 14, including the pinned title replaced by 'Session on another computer' in the outgoing row. cargo test -p vapord --lib relay::privacy passed 15 of 15: a connection without --relay-content sends IDs, status, and usage, publishes a local hostname under the host ID, and returns 403 for dispatch. The README rows for --relay and --relay-content were compared with Reply::for_request and vapord --help. The hosted Cloud Relay guide was not rechecked.",
+    "fingerprint": "d0ba53faf9440b1fca2c4c9ac7b3d7f5901ec2cc694f4fe785ef2f68293a2720"
   },
   "telemetry.consent": {
     "assessment": "supported",
