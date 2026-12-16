@@ -104,8 +104,8 @@
   "field.management": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "session_views.rs blob 9fe19a00f3d3 preserves the Field grant reset on a mismatched stamp. The workspace tests exercised person and pass routes, replay after revocation, completed passes, and quarantine after restoring only the primary. A new observation succeeded while the earlier one stayed unavailable.",
-    "fingerprint": "2c09b65c5562db0ce0fc80cc28baccd9bdc539570615db8988d5380368fa0d42"
+    "evidence": "session_views.rs blob 9df3c9369a4e renews the paired sign-in counter on a mismatched stamp and preserves the Field grant reset. Workspace tests covered person and pass routes, revocation, replay, and restored history. An old write stayed unavailable and a new observation succeeded.",
+    "fingerprint": "f4d9406bb9a05af79baa1cbcfde460a36048fc6c9baf1cb60abd55a407f19bcf"
   },
   "field.portable-app": {
     "assessment": "supported",
@@ -548,8 +548,8 @@
   "sync.live-relay": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "relay.rs blob 3474432b4d55 and privacy.rs 2a272bb84366 read authority after worker handoff. The 44 relay tests covered WebSocket discovery, private edits, lag, reconnect, cutoff between polls, and RPCs. Service tests checked a different installation and changed identity. Disposable launchd and systemd fixtures covered reinstall, restart, and withdrawal.",
-    "fingerprint": "cd349c7dfca11943ddb437c047640eb8dc43f9cd8934d969b84bf9a9730a0d84"
+    "evidence": "journal.rs blob d0f982d6f983 requires the signed history to cover both pins and keeps the legacy cutoff in both databases. The 44 relay tests passed, including status-only discovery, events and RPCs, denial during handoff, reconnect, and removal of live content at cutoff. The service fixtures exercised reinstall, a changed sign-in, and withdrawal with the same relay.rs blob 3474432b4d55.",
+    "fingerprint": "bdd581866abb5ccc78810444a4c0ea45192d724525317a40769433a19ddbf926"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",

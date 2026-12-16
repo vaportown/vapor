@@ -95,6 +95,16 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
                     WHERE phase IN ('prepared','queued','outcome_unknown');
                     DELETE FROM _vapor_paired_answers; DELETE FROM _vapor_view_grants; DELETE FROM _vapor_view_sources;")?;
             }
+            // A paired sign-in can outlive its primary database in a backup.
+            // Retire both copies of the counter before accepting a fresh sync.
+            if !anonymous && !tx.query(
+                "SELECT 1 FROM _vapor_meta WHERE key IN ('paired_generation','paired_last_sync')
+                 UNION ALL SELECT 1 FROM view_witness.sqlite_schema WHERE name='paired_generation_v1'
+                 LIMIT 1",
+                &[],
+            )?.is_empty() {
+                crate::replication::suspend_paired(tx)?;
+            }
             tx.exec_batch(RESET_EPOCH)?;
         }
         Ok(())

@@ -16,6 +16,10 @@ use vapor_store::VaporStore;
 mod native;
 #[cfg(feature = "sealed-http")]
 pub use native::AuthenticatedHttp;
+#[cfg(feature = "sealed-http")]
+mod paired;
+#[cfg(feature = "sealed-http")]
+pub use paired::{FileAccount, PairedFiles};
 
 #[cfg(all(test, feature = "sealed-http"))]
 mod flight;

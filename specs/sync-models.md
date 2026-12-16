@@ -50,6 +50,7 @@ In the Tamarin models the relay is the network attacker: it reads, drops, replay
 | --- | --- | --- |
 | `FileGc.tla` | Signed trash and purge, acknowledged replacement of a field, notice age across restore and re-trash, concurrent references, mass-deletion pauses and honest relay collection. Eviction checks the digest and generation of both blocks. A phone also needs a full replica’s confirmation. | The ages represent the 30-day and 7-day thresholds. A burst represents crossing the daily count or byte threshold. For tombstones, the signature bit means the member verified the signature over that tombstone. Durable local bytes are assumed. |
 | `PackCovers.tla` | A second replica receives two row fields independently and compares their stamps and bytes before attesting to a specific pack and digest. The relay can receive a later row or a different pack before applying the attestation. | Two fields, two stamps, one full replica separate from the writer. The passing case assumes each authenticated field stamp identifies one value. |
+| `SealedAccess.tla` | A [paired reader](#reopening-a-paired-file), removal, sign-out, and recovery from one restored file | Signature verification and a joint rollback of both files |
 | `SealedSync.tla` | A [journal pilot](#replaying-the-sealed-journal) with two replicas, one removed writer, and a local proposal to end legacy writes | Cryptography, key access, actual transport, and app projections |
 | `SyncMerge.tla` | The relay's row merge, field by field: fence, stale fence, fence advance, delete clock, stamps, and the larger value on a tie | Untracked columns, append-only tables, canonical JSON (values are integers) |
 | `ClockSkew.tla` | Clocks ahead, the skew bound in milliseconds with `Steps` stamps in each, holding, bounded adoption, the per-person flag, a released client that signs in after the flag is on, the flag change heading the next delta, a jumped clock lowered after `clock_ahead`, the bound's own millisecond included, and the adoption cap with the relay's reported time (`Cap`, `Lead`) against a relay colluding with a member device | The device part of a stamp, more than one field |
@@ -287,6 +288,21 @@ Run `TLA_SET=sealed-sync bash specs/check.sh` to exercise [SealedSync](SealedSyn
 Sixteen mutants each change one rule. `SealedSyncReach` also requires a trace with a receipt before the first page commits, a crash, a retry, a held item, replay, a removal, an exact terminal, release, and consent at the new head. `SealedSyncOmission` keeps a failure with every rule intact. Two clients at cursor 3 with the same removal cut received different histories because one missed the other writer's item. A cursor cannot certify completeness against a withholding relay.
 
 The simulation loads the [journal schema](../crates/vapor-store/src/sealed/journal.sql) into SQLite. It compares two fields with a set-based replay at 12,160 prefixes across 2,720 schedules. It varies writer order, page boundaries, the removal, and the release of a future stamp. Separate cases change four view predicates, fork a restored writer, and split a cursor commit from its held item. Python supplies transaction boundaries and authenticated labels. Rust and provider behavior require their own tests.
+
+### Reopening a paired file
+
+Run `TLA_SET=sealed-sync bash specs/check.sh` to explore [SealedAccess](SealedAccess.tla). It starts with an open reader and a signed device group. The next signed version removes that device. Either the primary database or its separate witness can return to its initial state once. The model allows two sign-outs and a reply that arrives after a sign-out.
+
+| Property | Failure when its guard is removed |
+| --- | --- |
+| `RemovalSticks` | Restoring the primary and replaying the first signed version admits the removed device. |
+| `HandleCurrent` | Signing in again makes an old file handle usable. |
+| `WithdrawalSticks` | Restoring the primary brings back the sign-in that the person withdrew. |
+| `NoLateReply` | A delayed reply confirms a sign-in that ended before the reply arrived. If a second connection has signed in, the earlier request can send the new edits or sign that connection out. |
+
+`SealedAccessReach` requires a successful reopen after two sign-outs, a restore, and a fresh sign-in. The model assumes verified signatures. A matching rollback of both files is outside its scope.
+
+The [client and Worker test](../scripts/check-sealed-flight.sh) uses a synthetic pair. Set `VAPOR_SEALED_IOS_SIMULATOR` to a running simulator's UDID to receive a 65 MiB file across three processes. The last process opens the verified copy after the Worker exits, suspends the paired workspace, and checks that a new sign-in needs a fresh file handle. This test exercises the opt-in Rust library. It does not enable the feature in a released app.
 
 ### When a row stamp names two values
 

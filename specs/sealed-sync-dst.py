@@ -40,10 +40,12 @@ def author(label):
 
 def database(schema=SCHEMA):
     db = sqlite3.connect(":memory:")
+    db.execute("ATTACH DATABASE ':memory:' AS view_witness")
     db.executescript(schema)
     with db:
         db.execute("""INSERT INTO _vapor_sealed_head(id,binding,group_id,head)
                       VALUES(1,'account','group','head')""")
+        db.execute("INSERT INTO view_witness.sealed_head_v1 VALUES (1, 'head')")
     return db
 
 

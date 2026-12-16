@@ -11,4 +11,8 @@ client=(-p vapor-store -p vapor-files -p vapor-app-core --locked --no-default-fe
 cargo test "${client[@]}" --lib sealed
 cargo clippy "${client[@]}" --all-targets --no-deps -- -D warnings
 
+# The paired workspace shares its sign-in state with the optional file client.
+cargo test --locked -p vapor-app-core --no-default-features --features sealed-http,surface \
+    --lib -- sealed_files::tests::delivery::paired mobile_replica::
+
 bash scripts/build-sealed-verifier.sh --lint

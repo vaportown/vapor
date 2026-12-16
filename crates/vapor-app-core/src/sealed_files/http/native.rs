@@ -320,15 +320,23 @@ impl<'a> AuthenticatedHttp<'a> {
         credential: &str,
         reader: &'a Reader<'a>,
     ) -> Result<Self> {
-        let mut client = Self::new(
+        Self::new(
             db,
             &format!("https://127.0.0.1:{port}"),
             "fixture",
             credential,
             reader,
-        )?;
-        client.endpoint.tls = false;
-        Ok(client)
+        )?
+        .test_loopback(port)
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_loopback(mut self, port: u16) -> Result<Self> {
+        if self.origin != format!("https://127.0.0.1:{port}") || self.account != "fixture" {
+            return Err(Error::Denied);
+        }
+        self.endpoint.tls = false;
+        Ok(self)
     }
 
     fn bound(&self) -> Result<()> {

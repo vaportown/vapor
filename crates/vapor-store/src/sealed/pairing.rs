@@ -20,8 +20,18 @@ pub struct Pairing<'a> {
     pub device: &'a DeviceId,
 }
 
+/// A paired store invalidates open handles on suspension. The generation
+/// survives a second successful sign-in, even to the same account and group.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Access {
+    Local,
+    Paired(i64),
+    Suspended,
+}
+
 pub struct PairedGroup {
     chain: Chain,
+    access: Access,
     device: DeviceId,
 }
 
@@ -48,9 +58,10 @@ impl VaporStore {
         {
             return Err(INVALID.into());
         }
-        self.pin_group(&chain, previous, Some(pairing))?;
+        let access = self.pin_group(&chain, previous, Some(pairing))?;
         Ok(PairedGroup {
             chain,
+            access,
             device: pairing.device.clone(),
         })
     }
@@ -64,11 +75,15 @@ impl PairedGroup {
         keys: &'a DeviceKeys,
         current: &[Advertisement],
     ) -> Result<Writer<'a>, String> {
-        if self.device != keys.device() || !sealed_profile::supports_all(self.chain.head(), current)
+        if self.access == Access::Suspended
+            || self.device != keys.device()
+            || !sealed_profile::supports_all(self.chain.head(), current)
         {
             return Err(INVALID.into());
         }
-        Writer::new(&self.chain, keys)
+        let mut writer = Writer::new(&self.chain, keys)?;
+        writer.0.access = self.access;
+        Ok(writer)
     }
 }
 

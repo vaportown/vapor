@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 /// any historical key. An old backup cannot supply a newer epoch box.
 pub struct Reader<'a> {
     pub(super) chain: &'a Chain,
+    pub(super) access: super::pairing::Access,
     pub(super) device: &'a DeviceKeys,
     pub(super) secrets: BTreeMap<Hash, Secret>,
     freezes: BTreeMap<String, (u64, String)>,
@@ -104,6 +105,7 @@ impl<'a> Reader<'a> {
         }
         Ok(Self {
             chain,
+            access: super::pairing::Access::Local,
             device,
             secrets,
             freezes,

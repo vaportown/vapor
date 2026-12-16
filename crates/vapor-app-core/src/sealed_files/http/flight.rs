@@ -155,6 +155,9 @@ fn connection(path: &Path) -> vapor_os::rusqlite::Connection {
 #[test]
 #[ignore = "requires the companion relay checkout and its local Worker runtime"]
 fn paired_flight() {
+    if file::simulator_receiver() {
+        return;
+    }
     let started = Instant::now();
     let (pair, first, second) = fixture::pair();
     let primary = Writer::new(&pair, &first).unwrap();
@@ -571,178 +574,17 @@ fn paired_flight() {
     );
     println!("HTTP_TRACE {actions}");
     let (actor, port, _) = start();
-    standalone_file(actor, port, &laptop, &phone, &ads);
-}
-
-// spec[verify files.sync.only-vapor-files]
-// spec[verify files.sync.encrypted-blocks+2]
-fn standalone_file(
-    mut actor: Workerd,
-    port: u16,
-    laptop: &Writer<'_>,
-    phone: &Writer<'_>,
-    ads: &[Advertisement],
-) {
-    let desktop_gate = Gate(Role::Desktop);
-    let phone_gate = Gate(Role::Phone);
-    let host = tempfile::tempdir().unwrap();
-    let path = host.path().join("vapor.db");
-    let mut data = vec![b'.'; 7 * SYNC_BLOCK + 37];
-    for (n, line) in data.chunks_mut(2048).enumerate() {
-        line[..8].copy_from_slice(&(n as u64).to_le_bytes());
-        *line.last_mut().unwrap() = b'\n';
-    }
-    {
-        let db = VaporStore::open(&path, "desktop").unwrap();
-        bind(&db, laptop.reader(), port);
-        let mut raw = connection(&path);
-        let lib = Library::open(host.path(), &mut raw, [12; 32]).unwrap();
-        let (meta, held) = lib
-            .ingest(
-                &mut raw,
-                &data[..],
-                Admission {
-                    kind: FileKind::Other,
-                    way: Way::Imported,
-                    mime: "application/octet-stream",
-                    name: FILENAME,
-                    actor: "person",
-                    host: "source",
-                    now: 1,
-                    holder: None,
-                    signed_in_page: false,
-                },
-                data.len() as u64,
-            )
-            .unwrap();
-        assert_eq!(held, None);
-        let origin = Origin {
-            library: &lib,
-            source: &raw,
-        };
-        let conn = connection(&host.path().join("sealed.db"));
-        let cache = Cache::open(host.path(), &conn).unwrap();
-        let app = Client::new(&db, &cache, laptop.reader(), ads, &desktop_gate).unwrap();
-        let staged = app.stage_file(origin, laptop, &meta.id, 100).unwrap();
-        let mut http = transport(&db, laptop.reader(), port, "0");
-        assert_eq!(
-            app.send_file(origin, laptop, &staged.anchor, &mut http, 100),
-            Err(Error::Limit)
-        );
-        assert_eq!(db.sealed_progress(laptop.reader()).unwrap().pending, 0);
-        assert_eq!(
-            app.upload_status(origin, &staged.anchor).unwrap(),
-            Delivery {
-                key: staged.key,
-                delivered: false,
-                offline: false,
-            }
-        );
-    }
-    // Drop even the opaque key before resuming. Both sides of the local
-    // journal transaction must remain discoverable after a restart.
-    for signed in [false, true] {
-        let db = VaporStore::open(&path, "desktop").unwrap();
-        let mut raw = connection(&path);
-        let lib = Library::open(host.path(), &mut raw, [12; 32]).unwrap();
-        let origin = Origin {
-            library: &lib,
-            source: &raw,
-        };
-        let conn = connection(&host.path().join("sealed.db"));
-        let cache = Cache::open(host.path(), &conn).unwrap();
-        let app = Client::new(&db, &cache, laptop.reader(), ads, &desktop_gate).unwrap();
-        let pending = app.pending().unwrap();
-        let waiting = db
-            .sealed_recovery(laptop.reader(), &laptop.author(), 0, 1)
-            .unwrap();
-        let key = if signed {
-            assert!(pending.is_empty());
-            assert_eq!(waiting.len(), 1);
-            waiting[0].field.pk.clone()
-        } else {
-            assert!(waiting.is_empty());
-            assert_eq!(pending.len(), 1);
-            app.upload_status(origin, &pending[0]).unwrap().key
-        };
-        assert!(
-            db.sealed_files_after(laptop.reader(), None, 1)
-                .unwrap()
-                .is_empty()
-        );
-        let mut http = transport(&db, laptop.reader(), port, "0");
-        let anchor = app.retry_file(origin, &key).unwrap();
-        let sent = app.send_file(origin, laptop, &anchor, &mut http, 100);
-        let status = app.file_status(&key).unwrap();
-        assert_eq!(
-            status,
-            Delivery {
-                key,
-                delivered: signed,
-                offline: true
-            }
-        );
-        if signed {
-            assert_eq!(sent, Ok(status));
-        } else {
-            assert_eq!(sent, Err(Error::Transport));
-        }
-        assert_eq!(db.outbox_len().unwrap(), 0);
-    }
-    host.close().unwrap();
-    let peer = tempfile::tempdir().unwrap();
-    for step in 0..3 {
-        let db = VaporStore::open(&peer.path().join("vapor.db"), "phone").unwrap();
-        let mut http = if step == 0 {
-            bind(&db, phone.reader(), port);
-            let mut http = transport(&db, phone.reader(), port, "1");
-            let pull = JournalSync::read_only(&db, phone.reader(), &phone_gate, ads).unwrap();
-            assert_eq!(pull.step(&mut http, 100).unwrap().pulled, 1);
-            Some(http)
-        } else if step == 1 {
-            Some(transport(&db, phone.reader(), port, "1"))
-        } else {
-            None
-        };
-        let conn = connection(&peer.path().join("sealed.db"));
-        let cache = Cache::open(peer.path(), &conn).unwrap();
-        let app = Client::new(&db, &cache, phone.reader(), ads, &phone_gate).unwrap();
-        let files = db.sealed_files_after(phone.reader(), None, 1).unwrap();
-        let key = &files[0].field.pk;
-        assert_eq!(
-            app.file_status(key).unwrap(),
-            Delivery {
-                key: key.clone(),
-                delivered: true,
-                offline: step == 2
-            }
-        );
-        let mut out = Vec::new();
-        if let Some(http) = http.as_mut() {
-            let opened = app.open_file(key, http, None, &mut out);
-            if step == 0 {
-                assert_eq!(opened, Err(Error::Limit));
-                assert!(out.is_empty());
-                continue;
-            }
-            assert_eq!(opened, Ok(Route::Hosted));
-        } else {
-            app.open_file_offline(key, &mut out).unwrap();
-        }
-        assert!(out == data);
-        assert!(app.file_status(key).unwrap().offline);
-    }
-    let stats = actor.call(json!({"cmd":"stats"}));
-    assert_eq!(stats["opaqueRoutes"], json!(["file.manifest"]));
-    assert_eq!(stats["objects"], 10);
-    assert_eq!(stats["puts"], 11);
-    assert_eq!(stats["gets"], 11);
-    assert_eq!(stats["journalPushes"], 1);
-    assert_eq!(stats["lostPush"], true);
-    let inspected = stats["inspected"].as_str().unwrap();
-    assert!(!inspected.contains(FILENAME));
-    assert!(!inspected.contains(&hex(Hash::of(&data).0)));
-    println!(
-        "One file recovered after three interruptions, reopened offline, and sent one journal write."
+    file::run(
+        actor,
+        file::Pair {
+            port,
+            group: laptop.group_id(),
+            head: laptop.head(),
+            packets: fixture::packets(&cutoff, &pair_ads),
+            members: ads.to_vec(),
+        },
+        &first,
     );
 }
+
+mod file;
