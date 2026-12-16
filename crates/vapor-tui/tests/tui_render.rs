@@ -156,7 +156,7 @@ fn headless_render_with_accounts_and_sessions() {
     assert!(rendered.contains("sess-01"));
     assert!(rendered.contains("hra2"));
     assert!(rendered.contains("Frontier"));
-    assert!(rendered.contains("5m05s"));
+    assert!(rendered.contains("2m00s"));
     assert!(rendered.contains("j/k nav"));
 
     // claude-alpha must rank above codex-beta (codex-beta has 95% 5h usage -> demoted).
@@ -371,7 +371,7 @@ fn pool_matches_visible_controls_to_the_focused_pane() {
         "5%",
         "r reset",
         "sess-01",
-        "5m05s",
+        "2m00s",
         "q Quit",
     ] {
         assert!(pool.contains(label), "Missing {label} in {pool}");
@@ -383,7 +383,7 @@ fn pool_matches_visible_controls_to_the_focused_pane() {
         "codex-beta",
         "LIMITED",
         "sess-01",
-        "5m05s",
+        "2m00s",
         "1 Sessions",
         "2 Pool",
         "3 Forum",
@@ -906,7 +906,7 @@ fn pool_keeps_names_and_columns_when_another_login_signs_out() {
                 .find(|s| s.contains("Claude personal"))
                 .unwrap_or_else(|| panic!("Harness name clipped at {width} columns\n{text}"));
             assert!(text.contains("claude-personal"), "{width} columns\n{text}");
-            assert!(text.contains("5m05s"), "{width} columns\n{text}");
+            assert!(text.contains("2m00s"), "{width} columns\n{text}");
             if signed_out {
                 let unavailable = text.lines().find(|s| s.contains("codex-beta")).unwrap();
                 assert!(
@@ -988,6 +988,7 @@ fn compact_pool_follows_the_selected_session_across_a_resize_and_expiry() {
     let mut second = pool.leases[0].clone();
     second.session_id = SessionId("sess-02".into());
     second.token = LeaseToken(8);
+    second.acquired_at_secs = NOW - 47;
     second.expires_at_secs = NOW + 47;
     pool.leases.push(second);
     let mut state = TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
@@ -1004,12 +1005,12 @@ fn compact_pool_follows_the_selected_session_across_a_resize_and_expiry() {
         modifiers: KeyModifiers::NONE,
     };
     let narrow = render(&mut state, 30);
-    assert!(narrow.contains("TTL 5m05s"), "{narrow}");
+    assert!(narrow.contains("Age 2m00s"), "{narrow}");
     state.handle_mouse(click(&narrow, "sess-02", 0));
     assert_eq!(state.active_pane, ActivePane::Sessions);
     let focused = render(&mut state, 30);
     assert!(
-        focused.contains("TTL 47s") && !focused.contains("5m05s"),
+        focused.contains("Age 47s") && !focused.contains("2m00s"),
         "{focused}"
     );
     let wide = render(&mut state, 66);
@@ -1025,12 +1026,12 @@ fn compact_pool_follows_the_selected_session_across_a_resize_and_expiry() {
     pool.generated_at_secs += 48;
     state.update_snapshot(pool.clone());
     let expired = render(&mut state, 33);
-    assert!(expired.contains("TTL exp"), "{expired}");
+    assert!(expired.contains("Age n/a"), "{expired}");
     pool.leases.clear();
     state.update_snapshot(pool);
     let empty = render(&mut state, 30);
     assert!(
-        empty.contains("No active sessions.") && !empty.contains("TTL"),
+        empty.contains("No active sessions.") && !empty.contains("Age"),
         "{empty}"
     );
 }
@@ -1070,7 +1071,7 @@ fn pool_distinguishes_neighboring_vapor_sessions_and_keeps_the_selected_id() {
             );
         }
         assert!(
-            sessions.contains("vapor-31416-1700000000") && sessions.contains("5m05s"),
+            sessions.contains("vapor-31416-1700000000") && sessions.contains("2m00s"),
             "{text}"
         );
     }
@@ -1085,7 +1086,7 @@ fn inactive_pool_details_use_the_text_color_in_both_panes() {
     state.set_terminal_width(30);
     let mut view = Terminal::new(TestBackend::new(30, 24)).unwrap();
     let [r, g, b] = vapor_proto::surface::MUTED.rgb;
-    for details in [&["TTL", "vapor-31415"][..], &["5h 75%"]] {
+    for details in [&["Age", "vapor-31415"][..], &["5h 75%"]] {
         view.draw(|frame| draw_frame(frame, &state)).unwrap();
         let text = buffer_to_string(&view);
         for &detail in details {
@@ -1133,7 +1134,7 @@ fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
             SurfaceUpdate::Applied
         );
     };
-    assert!(paint(&mut state, 0).contains("5m05s"));
+    assert!(paint(&mut state, 0).contains("2m00s"));
     let mut account = pool.accounts[0].clone();
     let mut usage = account.usage.clone().unwrap();
     usage.observed_at_secs = NOW + 1;
@@ -1150,7 +1151,7 @@ fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
     );
     let live = paint(&mut state, 1);
     assert!(
-        live.contains("71%") && live.contains("5m04s") && live.contains("r reset"),
+        live.contains("71%") && live.contains("2m01s") && live.contains("r reset"),
         "{live}"
     );
     assert!(matches!(
@@ -1166,7 +1167,7 @@ fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
     push(&mut state, 2, PoolEvent::AccountUpdated(account));
     let future = paint(&mut state, 4);
     assert!(
-        !future.contains("r reset") && !future.contains("71%") && future.contains("5m01s"),
+        !future.contains("r reset") && !future.contains("71%") && future.contains("2m04s"),
         "{future}"
     );
     assert_eq!(state.handle_key(KeyCode::Char('r')), None);
@@ -1177,11 +1178,11 @@ fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
     push(&mut state, 3, PoolEvent::Snapshot(fresh));
     let resumed = paint(&mut state, 5);
     assert!(
-        resumed.contains("5m00s") && resumed.contains("r reset"),
+        resumed.contains("2m05s") && resumed.contains("r reset"),
         "{resumed}"
     );
-    assert!(paint(&mut state, 6).contains("4m59s"));
-    assert!(paint(&mut state, 5).contains("4m59s"));
+    assert!(paint(&mut state, 6).contains("2m06s"));
+    assert!(paint(&mut state, 5).contains("2m06s"));
 
     let mut undated = state.snapshot.clone();
     undated.generated_at_secs = 0;
@@ -1189,4 +1190,56 @@ fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
     paint(&mut state, 7);
     assert!(!paint(&mut state, NOW + 10).contains("r reset"));
     assert_eq!(state.handle_key(KeyCode::Char('r')), None);
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn connected_pool_does_not_call_a_silent_renewal_expired() {
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let mut pool = sample_snapshot();
+    pool.leases[0].acquired_at_secs = NOW;
+    pool.leases[0].expires_at_secs = NOW + 300;
+    let mut state = TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    state.handle_key(KeyCode::Tab);
+    let paint = |state: &mut TuiState, width, elapsed| {
+        state.advance_pool_clock(start + Duration::from_secs(elapsed));
+        state.set_terminal_width(width);
+        let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        term.draw(|f| draw_frame(f, state)).unwrap();
+        buffer_to_string(&term)
+    };
+
+    paint(&mut state, 30, 0);
+    // A working wrapper renews several times without a feed event.
+    let crossed = paint(&mut state, 30, 301);
+    assert!(
+        !crossed.contains("exp") && crossed.contains("Age 5m01s"),
+        "{crossed}"
+    );
+    pool.generated_at_secs = NOW + 302;
+    pool.leases[0].expires_at_secs = NOW + 600;
+    state.update_snapshot(pool.clone());
+    let renewed = paint(&mut state, 70, 302);
+    assert!(
+        renewed
+            .lines()
+            .any(|s| s.contains("sess-01") && s.contains("5m02s")),
+        "{renewed}"
+    );
+    for (acquired, expected) in [
+        (0, "n/a"),
+        (NOW + 310, "n/a"),
+        (NOW + 302, "0s"),
+        (NOW + 299, "3s"),
+        (NOW - 3298, "1h00m"),
+        (NOW - 86_100, "1d"),
+        (1, ">9999d"),
+    ] {
+        pool.leases[0].acquired_at_secs = acquired;
+        state.update_snapshot(pool.clone());
+        let text = paint(&mut state, 30, 302);
+        assert!(text.contains(&format!("Age {expected}")), "{text}");
+    }
 }

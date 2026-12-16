@@ -594,27 +594,26 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     let compact = area.width < WIDE_POOL;
     let named = area.width >= 46;
     // Two icon cells, eight for the session, fifteen for the harness,
-    // six for TTL, and three gaps. Below that, follow the highlighted row.
-    let show_ttl = area.width >= 34;
-    let ttl = |expires_at: u64| {
-        let seconds = expires_at.saturating_sub(state.pool_now_secs());
-        let tone = match seconds {
-            0 => LIMITED,
-            1..60 => WARN,
-            _ => READY,
+    // six for age, and three gaps. Below that, follow the highlighted row.
+    let show_age = area.width >= 34;
+    // Renewals extend the lease without an event. Its start stays the same,
+    // so show time on this harness instead of predicting when work will end.
+    let age = |lease: &vapor_proto::Lease| {
+        let text = match state.pool_now_secs().checked_sub(lease.acquired_at_secs) {
+            Some(seconds)
+                if lease.acquired_at_secs != 0
+                    && lease.expires_at_secs > state.snapshot.generated_at_secs =>
+            {
+                format_age(seconds)
+            }
+            _ => "n/a".into(),
         };
-        Span::styled(format_ttl(seconds), Style::new().fg(tone))
+        Span::styled(text, Style::new().fg(TEXT_MUTED))
     };
     let selected = &leases[state.selected_session.min(leases.len() - 1)];
-    if !show_ttl {
-        block = block.title_top(
-            Line::from(vec![
-                " TTL ".into(),
-                ttl(selected.expires_at_secs),
-                " ".into(),
-            ])
-            .right_aligned(),
-        );
+    if !show_age {
+        block = block
+            .title_top(Line::from(vec![" Age ".into(), age(selected), " ".into()]).right_aligned());
     }
     let id = &selected.session_id.0;
     if id.len() > 8 {
@@ -625,15 +624,15 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
             ("", Constraint::Length(2)),
             ("Session", Constraint::Length(8)),
             ("Harness", Constraint::Min(9)),
-            ("TTL", Constraint::Length(6)),
+            ("Age", Constraint::Length(6)),
         ]
     } else if compact {
         &[
             ("Provider", Constraint::Length(14)),
             ("Session", Constraint::Min(8)),
-            // Leave space for provider, session, TTL, and three gaps.
+            // Leave space for provider, session, age, and three gaps.
             ("Harness", Constraint::Length((area.width - 31).min(16))),
-            ("TTL", Constraint::Length(6)),
+            ("Age", Constraint::Length(6)),
         ]
     } else {
         &[
@@ -642,10 +641,10 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
             ("Host", Constraint::Length(8)),
             ("Harness", Constraint::Min(15)),
             ("Tier", Constraint::Length(8)),
-            ("TTL", Constraint::Length(6)),
+            ("Age", Constraint::Length(6)),
         ]
     };
-    let columns = if show_ttl { columns } else { &columns[..3] };
+    let columns = if show_age { columns } else { &columns[..3] };
     let header = table_header(columns.iter().map(|&(label, _)| label));
     let widths = columns.iter().map(|&(_, width)| width);
     let rows = leases.iter().map(|lease| {
@@ -667,8 +666,8 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
             };
             fields.push(Cell::from(tier).style(Style::new().fg(ACCENT)));
         }
-        if show_ttl {
-            fields.push(Cell::from(ttl(lease.expires_at_secs)));
+        if show_age {
+            fields.push(Cell::from(age(lease)));
         }
         Row::new(fields)
     });
@@ -1249,15 +1248,13 @@ fn readiness(accounts: &[AccountRecord]) -> (usize, Option<u16>) {
     (count, share)
 }
 
-fn format_ttl(secs: u64) -> String {
-    if secs == 0 {
-        "exp".to_string()
-    } else if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+fn format_age(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
+        3600..86_400 => format!("{}h{:02}m", secs / 3600, (secs / 60) % 60),
+        _ if secs / 86_400 > 9999 => ">9999d".into(),
+        _ => format!("{}d", secs / 86_400),
     }
 }
 
