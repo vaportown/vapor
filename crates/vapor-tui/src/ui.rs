@@ -802,7 +802,11 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
                     "←→ tab",
                     "↑↓ select",
                     "Enter open",
-                    "p pin",
+                    if state.viewing_note_library() {
+                        "Read only"
+                    } else {
+                        "p pin"
+                    },
                     "[] move",
                     "Del close",
                     "- = resize",

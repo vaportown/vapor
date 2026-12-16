@@ -25,8 +25,17 @@ pub struct Work {
     pub host: String,
     pub record: String,
     pub policy: Policy,
-    pub attempts: u64,
+    attempts: u64,
     seq: u64,
+}
+/// Only a missing source consumes an index retry. A new turn deserves
+/// a full retry window, even after recovering a long backlog.
+pub enum Progress {
+    Next,
+    CaughtUp,
+    Pending,
+    Capacity,
+    Done,
 }
 #[derive(Clone)]
 pub struct Approval {
@@ -199,21 +208,31 @@ impl VaporStore {
             }))
         })
     }
-    pub fn finish_summary(&self, w: &Work, retry: Option<u64>) -> Result<(), String> {
+    pub fn finish_summary(&self, w: &Work, progress: Progress, now: u64) -> Result<(), String> {
+        let retry = match progress {
+            Progress::Next => Some((now, 0)),
+            Progress::CaughtUp => Some((now.saturating_add(2), 0)),
+            Progress::Capacity => Some((now.saturating_add(60), w.attempts)),
+            Progress::Pending if w.attempts < 5 => {
+                Some((now.saturating_add(2 << w.attempts), w.attempts + 1))
+            }
+            Progress::Pending | Progress::Done => None,
+        };
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let key = [
             w.host.as_str().into(),
             w.record.as_str().into(),
             w.seq.into(),
         ];
-        if let Some(at) = retry {
+        if let Some((at, attempts)) = retry {
             inner.conn.execute_cached(
-                "UPDATE automatic_summary_queue SET due=?4 WHERE host=?1 AND task=?2 AND seq=?3",
+                "UPDATE automatic_summary_queue SET due=?4,attempts=?5 WHERE host=?1 AND task=?2 AND seq=?3",
                 &[
                     w.host.as_str().into(),
                     w.record.as_str().into(),
                     w.seq.into(),
                     at.into(),
+                    attempts.into(),
                 ],
             )?;
         } else {
@@ -345,4 +364,43 @@ impl VaporStore {
             Ok(true)
         })
     }
+}
+
+#[test]
+fn late_turn_keeps_the_entire_retry_window_after_catchup_and_capacity_waits() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let host = "fixture";
+    db.set_auto_summary(host, "all", 20, 2, 10).unwrap();
+    db.inner.lock().unwrap().conn.execute_cached(
+        "INSERT INTO events(source,type,class,time,received,host,subject,trust,data)
+         VALUES('test','session.ended','state',11,11,'fixture','session/mission-review','internal','{}')", &[]).unwrap();
+    let mut now = 11;
+    let take = |at| db.next_summary(host, at).unwrap().unwrap();
+    let wait = |at| assert!(db.next_summary(host, at).unwrap().is_none());
+    for _ in 0..6 {
+        let job = take(now);
+        assert_eq!(job.record, "mission-review");
+        db.finish_summary(&job, Progress::Next, now).unwrap();
+    }
+    db.finish_summary(&take(now), Progress::CaughtUp, now)
+        .unwrap();
+    wait(now + 1);
+    now += 2;
+    for _ in 0..6 {
+        db.finish_summary(&take(now), Progress::Capacity, now)
+            .unwrap();
+        wait(now + 59);
+        now += 60;
+    }
+    for delay in [2, 4, 8, 16, 32] {
+        db.finish_summary(&take(now), Progress::Pending, now)
+            .unwrap();
+        wait(now + delay - 1);
+        now += delay;
+    }
+    db.finish_summary(&take(now), Progress::Pending, now)
+        .unwrap();
+    wait(now + 3600);
+    assert_eq!(db.auto_summary_status(host, now).unwrap().used_microfuel, 0);
 }

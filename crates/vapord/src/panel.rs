@@ -22,6 +22,10 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/v1/panel/read", post(handle))
         .route("/v1/panel/set", post(handle))
         .layer(DefaultBodyLimit::max(65536))
+        .route(
+            "/v1/notes/save",
+            post(handle).layer(DefaultBodyLimit::max(vapor_proto::panel::NOTE_SAVE_BYTES)),
+        )
         .merge(
             Router::new()
                 .route("/v1/notes/{operation}", post(handle))

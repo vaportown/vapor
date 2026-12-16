@@ -106,6 +106,10 @@ For a manual save, follow these steps.
 
 3. Use the returned item ID as the target of a tab such as `{"id":"reading","title":"Reading","app":"links","target":"ITEM_ID","pinned":true}`. Update an open tab for that item or append one. Set `focus` to the tab ID. Send the complete edited panel to `vapor panel set --json-stdin`. On a conflict read it again and preserve other edits. Cite the article title and source in Forum and name the saved reading in the shared panel.
 
+If you have the PDF bytes and permission to keep them, `vapor links import-pdf --json-stdin` accepts the same session subject, public source URL and title, plus `pdf_base64` with the base64-encoded PDF. It uses Poppler’s `pdftotext` on this host. Only the extracted pages go to Links. An empty page keeps its number. A scanned document with no text needs OCR or an address-only save. Limit input to 8 MiB, 1,024 pages and 1 MiB of extracted text.
+
+When saving an article or PDF, omit `summary` for a local excerpt of up to two complete sentences. It uses no fuel. Supply an empty string to skip the excerpt or provide your own concise summary. A saved address needs article text before there can be an excerpt. If the person already saved the exact address without text, an agent’s article or PDF becomes a suggested revision. Approval keeps the original bookmark ID.
+
 Run `vapor links search --json-stdin` with `subject` and `"filter":{"q":"spring","format":"article"}`. Use `vapor links read --json-stdin` with `subject` and the item `id` to get the source and Markdown. To propose a change to a kept item, pass `subject`, `id`, its current `revision` and `"edit":{"markdown":"…","summary":"…"}` to `vapor links edit --json-stdin`. The person reviews the proposed revision before it replaces their copy.
 
 The person controls automatic saving with `vapor links status`, `vapor links on` and `vapor links off` on the host. This setting starts off. Confirmed replies through the session input control can contribute links. Over five distinct eligible readings in one message require a choice. Use `vapor links choices --json-stdin` with `subject` on the local personal client while the session is active. A meeting transcript never feeds this list.
@@ -114,7 +118,7 @@ The person controls automatic saving with `vapor links status`, `vapor links on`
 
 A Notes tab points to a private transcript. Its presence grants no reading permission to an agent. The person can save a completed meeting from the composer or use `vapor notes save --json-stdin` locally. Include the session `subject`, a lowercase UUID as `id`, a `title`, `transcript` and `source` (`menu`, `mac`, `ios` or `terminal`). Optional `started_at` is in Unix seconds and `duration_secs` measures the recording. Retry a lost save with the same ID and contents.
 
-On the local personal client, `vapor notes list --json-stdin` accepts the session `subject` and an optional `offset`. Each page lists up to 100 meetings without the text. Use `vapor notes read --json-stdin` or `vapor notes forget --json-stdin` with `subject` and the note `id`. Closing the tab leaves the note in place.
+On the local personal client, `vapor notes list --json-stdin` accepts the session `subject`. To find a meeting after removing its session, run `vapor notes library --json-stdin` with the local `host_id`. Both lists accept an optional `offset` and return up to 100 meetings per page without transcript text. Use the original `subject` and note `id` from that list with `vapor notes read --json-stdin` or `vapor notes forget --json-stdin`. Closing the tab leaves the note in place. Removing a session leaves its notes in the library. Saving a new note or pinning a tab requires a session.
 
 ## Resume a conversation
 

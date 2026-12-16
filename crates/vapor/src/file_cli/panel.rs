@@ -14,7 +14,7 @@ use vapor_tui::app::{
 };
 
 const TEXT_LIMIT: u64 = 256 * 1024;
-const PNG_LIMIT: u64 = 12 * 1024 * 1024;
+const IMAGE_LIMIT: u64 = 12 * 1024 * 1024;
 
 fn extension(mime: &str) -> Option<&'static str> {
     Some(match mime {
@@ -81,8 +81,16 @@ async fn copy(client: &Client, meta: &FileMeta, open: bool) -> Option<Answer> {
 }
 
 async fn preview(client: &Client, meta: FileMeta) -> Option<Answer> {
-    let image = meta.mime == "image/png" || meta.name.to_ascii_lowercase().ends_with(".png");
-    let limit = if image { PNG_LIMIT } else { TEXT_LIMIT };
+    let image = matches!(
+        meta.mime.as_str(),
+        "image/png" | "image/gif" | "image/jpeg" | "image/webp"
+    ) || meta.name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "gif" | "jpg" | "jpeg" | "webp"
+        )
+    });
+    let limit = if image { IMAGE_LIMIT } else { TEXT_LIMIT };
     let (text, png) = if meta.bytes <= limit {
         // A fixed slice bounds writes even when the response disagrees with metadata.
         let mut bytes = vec![0; meta.bytes as usize];

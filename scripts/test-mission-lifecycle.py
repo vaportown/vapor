@@ -98,7 +98,7 @@ elif "--max-budget-usd" in args:
     else:
         expected="Reviewed the second sample." if material["turn"]==2 else "Checked the sample."
         assert material["request"] == "Review the sample." and material["response"] == expected
-    assert "SENSITIVE TOOL TEXT" not in str(material)
+    assert "SENSITIVE TOOL TEXT" not in str(material) and "Private" not in str(material)
     with (home/"digest-operating-calls").open("a") as count: print(material["turn"],file=count)
     until=time.monotonic()+20
     while (home/"observe-first-preview").exists():

@@ -62,6 +62,7 @@ pub(super) struct Files {
     image: Option<Arc<Preview>>,
     reading: RefCell<Reading>,
     loaded: bool,
+    failed: bool,
     can_open: bool,
     notice: Option<String>,
 }
@@ -99,6 +100,10 @@ impl Shared {
     }
 
     pub(super) fn file_key(&mut self, key: Key) -> bool {
+        if self.files.failed && key == Key::Char('r') {
+            self.show(self.selected);
+            return true;
+        }
         let files = &mut self.files;
         if let Some(id) = files.current.clone() {
             match key {
@@ -189,9 +194,26 @@ impl Files {
         true
     }
 
+    pub(super) fn unavailable() -> Self {
+        Self {
+            failed: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn draw(&self, state: &TuiState, frame: &mut Frame, mut body: Rect) {
         let muted = Style::new().fg(color(surface::MUTED));
         let accent = Style::new().fg(color(surface::ACCENT));
+        if self.failed {
+            state.panel_item(
+                frame,
+                body,
+                Control::RetryFile,
+                "File unavailable · r refresh",
+                false,
+            );
+            return;
+        }
         if !self.loaded {
             frame.render_widget(Line::styled("Opening Files…", muted), body);
             return;

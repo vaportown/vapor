@@ -368,10 +368,23 @@ fn mission_excerpt(doc: &Document) -> Option<String> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next()?;
     let mut excerpt: String = first.graphemes(true).take(96).collect();
-    if first != excerpt || text != first {
+    let rest = &text[excerpt.len()..];
+    if !rest.is_empty() {
         excerpt.push('…');
     }
-    if let Some(question) = lines.rev().find(|l| l.ends_with('?')) {
+    // A checkpoint can be one long paragraph. Keep the latest question
+    // even if the agent added a closing sentence on that same line.
+    if let Some((i, mark)) = rest.rmatch_indices(['?', '？', '؟']).next() {
+        let through_question = &rest[..i + mark.len()];
+        let line = through_question.lines().next_back()?.trim();
+        let question = line[..line.len() - mark.len()]
+            .rmatch_indices(['.', '!', '?', '。', '！', '？', '؟'])
+            .find_map(|(pos, sep)| {
+                let rest = &line[pos + sep.len()..];
+                let suffix = rest.trim_start();
+                ((!sep.is_ascii() || rest != suffix) && suffix.len() > mark.len()).then_some(suffix)
+            })
+            .unwrap_or(line);
         let start = question
             .grapheme_indices(true)
             .rev()
@@ -523,6 +536,28 @@ mod tests {
         );
         state.handle_key(KeyCode::Enter);
         state
+    }
+
+    #[test]
+    fn a_checkpoint_question_survives_a_long_single_paragraph() {
+        for question in ["Keep version 1.5?", "保存しますか？", "احفظ هذا؟"] {
+            let text = format!(
+                "Reviewed the change. {} {question} End of report.",
+                "Evidence. ".repeat(4096)
+            );
+            let preview = mission_excerpt(&Document::read(&text)).unwrap();
+            assert!(preview.starts_with("Reviewed the change."));
+            assert!(preview.ends_with(question));
+            assert!(preview.graphemes(true).count() <= 195);
+        }
+        let text = format!("Keep this change? {}", "Evidence. ".repeat(50));
+        assert_eq!(
+            mission_excerpt(&Document::read(&text))
+                .unwrap()
+                .matches("Keep this change?")
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! confirmation. No note contents or private URLs belong in shared tab titles.
 
 mod microphone;
+mod review;
 mod view;
 pub(super) use view::tail;
 
@@ -33,9 +34,11 @@ impl std::fmt::Debug for Query {
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
     List(App, Filter),
+    Library(usize),
     Open(App, String, usize),
     Choices,
     SaveLink(String),
+    Review(review::Command),
     SaveNote(Arc<Note>),
 }
 
@@ -62,6 +65,10 @@ impl Query {
     pub fn post(&self) -> Option<(&'static str, Vec<u8>)> {
         let s = &self.subject;
         let (path, body) = match &self.action {
+            Action::Library(offset) => (
+                "/v1/notes/library",
+                json!({"host_id":s.host_id,"offset":offset}),
+            ),
             Action::List(App::Notes, f) => {
                 ("/v1/notes/list", json!({"subject":s,"offset":f.offset}))
             }
@@ -77,6 +84,7 @@ impl Query {
             Action::Open(App::Links, id, _) => ("/v1/links/read", json!({"subject":s,"id":id})),
             Action::Choices => ("/v1/links/choices", json!({"subject":s})),
             Action::SaveLink(url) => ("/v1/links/save", json!({"subject":s,"url":url})),
+            Action::Review(change) => change.post(s)?,
             Action::SaveNote(note) => (
                 "/v1/notes/save",
                 json!({"subject":s,"id":note.id,"title":note.title,"source":"terminal","started_at":note.started_at,"duration_secs":note.duration_secs,"transcript":note.transcript}),
@@ -84,7 +92,12 @@ impl Query {
             _ => return None,
         };
         let bytes = serde_json::to_vec(&body).ok()?;
-        (bytes.len() <= 2 * MAX_TEXT).then_some((path, bytes))
+        let limit = if matches!(self.action, Action::SaveNote(_)) {
+            vapor_proto::panel::NOTE_SAVE_BYTES
+        } else {
+            2 * MAX_TEXT
+        };
+        (bytes.len() <= limit).then_some((path, bytes))
     }
 
     pub fn answer(&self, bytes: &[u8]) -> Option<Answer> {
@@ -97,9 +110,22 @@ impl Query {
     }
 
     fn note(&self, row: &Value) -> Option<Row> {
-        if row["subject"] != json!(self.subject) {
-            return None;
-        }
+        let origin = if matches!(self.action, Action::Library(_)) {
+            let source: Subject = serde_json::from_value(row["subject"].clone()).ok()?;
+            if !source.valid()
+                || source.kind != Kind::Session
+                || source.host_id != self.subject.host_id
+                || row.get("transcript").is_some()
+            {
+                return None;
+            }
+            Some(source)
+        } else {
+            if row["subject"] != json!(self.subject) {
+                return None;
+            }
+            None
+        };
         let mut info = clean(row["source"].as_str()?, false);
         if let Some(seconds) = row["duration_secs"].as_u64() {
             info.push_str(&format!(" · {}m {:02}s", seconds / 60, seconds % 60));
@@ -120,6 +146,7 @@ impl Query {
         };
         info.push_str(&format!(" · {age}"));
         Some(Row {
+            origin,
             id: id(row)?,
             title: clean(row["title"].as_str()?, false),
             info,
@@ -143,6 +170,7 @@ impl Query {
                             return None;
                         }
                         Some(Row {
+                            origin: None,
                             id: url.into(),
                             title: url.into(),
                             info: String::new(),
@@ -152,14 +180,13 @@ impl Query {
                     .collect::<Option<_>>()?;
                 return Some(Data::Rows(rows));
             }
-            Action::List(App::Notes, _) => {
+            Action::List(App::Notes, _) | Action::Library(_) => {
+                let notes = v["notes"].as_array()?;
+                if notes.len() > 100 {
+                    return None;
+                }
                 return Some(Data::Rows(
-                    v["notes"]
-                        .as_array()?
-                        .iter()
-                        .take(100)
-                        .map(|n| self.note(n))
-                        .collect::<Option<_>>()?,
+                    notes.iter().map(|n| self.note(n)).collect::<Option<_>>()?,
                 ));
             }
             Action::List(App::Links, _) => {
@@ -185,6 +212,7 @@ impl Query {
                             .filter(|s| !s.is_empty())
                             .or_else(|| item["url"].as_str())?;
                         Some(Row {
+                            origin: None,
                             id: id(item)?,
                             title: format!("{fmt} · {title}"),
                             info: clean(excerpt, false),
@@ -195,10 +223,20 @@ impl Query {
                 return Some(Data::Rows(rows));
             }
             Action::Open(app, asked, page) => (*app, Some(asked), *page),
+            Action::Review(change) => match change.answer(v)? {
+                review::Reply::Original(page) => return Some(Data::Page(page)),
+                review::Reply::Removed => return Some(Data::Removed),
+                review::Reply::Kept => (App::Links, None, 0),
+            },
             Action::SaveNote(note) => {
                 if v["title"] != note.title
                     || v["transcript"] != note.transcript
                     || v["source"] != "terminal"
+                    || v["started_at"] != json!(note.started_at)
+                    || v["duration_secs"] != json!(note.duration_secs)
+                    || v["created_at"]
+                        .as_u64()
+                        .is_none_or(|at| at >= 253_402_300_800)
                 {
                     return None;
                 }
@@ -215,6 +253,9 @@ impl Query {
         let id = id(v)?;
         if asked.is_some_and(|a| a != &id) {
             return None;
+        }
+        if app == App::Links && v["kept"] == false {
+            return review::Review::start(v, page).map(Data::Page);
         }
         let mut title = marked_title(v)?;
         let (doc, pages) = if app == App::Notes {
@@ -244,7 +285,7 @@ impl Query {
             let url = clean(v["url"].as_str()?, false);
             let summary = clean(v["summary"].as_str()?, true);
             let intro = if !summary.is_empty() && page == 0 {
-                format!("✦ {summary}\n\n")
+                format!("{}\n\n", labeled_summary(&summary))
             } else {
                 String::new()
             };
@@ -264,7 +305,16 @@ impl Query {
             doc: Arc::new(doc),
             page,
             pages,
+            review: None,
         }))
+    }
+}
+
+fn labeled_summary(text: &str) -> String {
+    if crate::session_detail::generated(text) {
+        format!("✦ {text}")
+    } else {
+        text.to_owned()
     }
 }
 
@@ -292,10 +342,12 @@ pub struct Answer(Data, bool);
 enum Data {
     Rows(Vec<Row>),
     Page(Page),
+    Removed,
 }
 
 #[derive(Clone)]
 struct Row {
+    origin: Option<Subject>,
     id: String,
     title: String,
     info: String,
@@ -309,10 +361,22 @@ struct Page {
     doc: Arc<Document>,
     page: usize,
     pages: usize,
+    review: Option<Box<review::Review>>,
+}
+
+// The panel belongs to the current session even while the person is reading
+// another session's saved note. Only a note read may use that source.
+#[derive(Clone, Default)]
+enum NotesScope {
+    #[default]
+    Session,
+    Library,
+    Recovered(Subject),
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Reader {
+    scope: NotesScope,
     mic: microphone::Microphone,
     semantic: bool,
     filter: Filter,
@@ -340,6 +404,10 @@ enum Edit {
         body: bool,
         frozen: bool,
     },
+    Discard {
+        draft: Box<Edit>,
+        token: Arc<()>,
+    },
     Confirm(String),
 }
 
@@ -359,6 +427,24 @@ fn fresh_id() -> Option<String> {
     ))
 }
 
+impl Reader {
+    fn all_notes(&self) -> bool {
+        !matches!(self.scope, NotesScope::Session)
+    }
+
+    // spec[impl writing.meeting.recovery]
+    fn query(&self, owner: &Subject, action: Action) -> super::Request {
+        let subject = match (&self.scope, &action) {
+            (NotesScope::Recovered(source), Action::Open(App::Notes, ..)) => source,
+            _ => owner,
+        };
+        super::Request::Reader(Query {
+            subject: subject.clone(),
+            action,
+        })
+    }
+}
+
 impl Shared {
     fn fetch(&mut self, action: Action) {
         let Some(owner) = self.owner.as_ref() else {
@@ -369,7 +455,11 @@ impl Shared {
         {
             return;
         }
-        if matches!(action, Action::SaveNote(_) | Action::SaveLink(_)) && self.reader.busy {
+        if matches!(
+            action,
+            Action::SaveNote(_) | Action::SaveLink(_) | Action::Review(_)
+        ) && self.reader.busy
+        {
             return;
         }
         self.pending = None;
@@ -380,14 +470,20 @@ impl Shared {
         self.reader.rows.clear();
         self.reader.page = None;
         self.reader.choices = matches!(action, Action::Choices);
-        self.next = Some(super::Request::Reader(Query {
-            subject: owner.subject.clone(),
-            action,
-        }));
+        match action {
+            Action::Library(_) => self.reader.scope = NotesScope::Library,
+            Action::List(App::Notes, _) => self.reader.scope = NotesScope::Session,
+            _ => {}
+        }
+        self.next = Some(self.reader.query(&owner.subject, action));
     }
 
     fn list(&mut self, app: App) {
-        self.fetch(Action::List(app, self.reader.filter.clone()))
+        if app == App::Notes && self.reader.all_notes() {
+            self.fetch(Action::Library(self.reader.filter.offset));
+        } else {
+            self.fetch(Action::List(app, self.reader.filter.clone()))
+        }
     }
 
     // spec[impl app.notes.open]
@@ -420,10 +516,10 @@ impl Shared {
         let Some(open) = self.reader.page.as_ref() else {
             return;
         };
-        self.next = Some(super::Request::Reader(Query {
-            subject: owner.subject.clone(),
-            action: Action::Open(app, open.id.clone(), open.page),
-        }));
+        self.next = Some(self.reader.query(
+            &owner.subject,
+            Action::Open(app, open.id.clone(), open.page),
+        ));
     }
 
     pub(super) fn receive_reading(&mut self, q: &Query, answer: Option<Answer>) {
@@ -431,14 +527,30 @@ impl Shared {
         r.busy = false;
         r.semantic = answer.as_ref().is_some_and(|a| a.1);
         match answer.map(|a| a.0) {
+            Some(Data::Removed) => {
+                self.complete_review(q, None);
+            }
             Some(Data::Rows(rows)) => {
                 r.selected = r.selected.min(rows.len().saturating_sub(1));
                 r.rows = rows;
             }
-            Some(Data::Page(page)) => {
+            Some(Data::Page(mut page)) => {
                 let id = page.id.clone();
+                if let Action::Review(change) = &q.action
+                    && change.keeping()
+                {
+                    page.title = format!("Saved · {}", page.title);
+                }
+                if self.refresh_review(q, &page) {
+                    return;
+                }
+                let r = &mut self.reader;
                 if !r.page.as_ref().is_some_and(|prior| {
-                    prior.id == id && prior.page == page.page && prior.doc.text() == page.doc.text()
+                    prior.review.is_none()
+                        && page.review.is_none()
+                        && prior.id == id
+                        && prior.page == page.page
+                        && prior.doc.text() == page.doc.text()
                 }) {
                     r.page = Some(page);
                     r.scroll = RefCell::default();
@@ -447,6 +559,12 @@ impl Shared {
                     old.title = page.title;
                 }
                 r.editing = None;
+                if let Action::Review(change) = &q.action
+                    && change.keeping()
+                {
+                    self.complete_review(q, Some(id));
+                    return;
+                }
                 if matches!(q.action, Action::SaveNote(_) | Action::SaveLink(_)) {
                     self.edit(|panel, i| {
                         if let Some(tab) = panel.tabs.get_mut(i) {
@@ -460,7 +578,15 @@ impl Shared {
             None => {
                 r.page = None;
                 r.notice = Some(match &q.action {
-                    Action::SaveNote(_) => "Save unconfirmed · Ctrl-S retry",
+                    Action::Review(change) => {
+                        r.retry = Some(change.refresh());
+                        "Unconfirmed · r refresh · Esc list"
+                    }
+                    Action::SaveNote(_) => "Save unconfirmed",
+                    Action::Library(_) => {
+                        r.retry = Some(q.action.clone());
+                        "Unavailable · Esc session · r retry"
+                    }
                     Action::SaveLink(_) => "Save unconfirmed · Enter retries",
                     _ => {
                         r.retry = Some(q.action.clone());
@@ -479,6 +605,9 @@ impl Shared {
         if self.reader.choices {
             self.reader.editing = Some(Edit::Confirm(row.id.clone()))
         } else {
+            if let Some(source) = &row.origin {
+                self.reader.scope = NotesScope::Recovered(source.clone());
+            }
             self.fetch(Action::Open(app, row.id.clone(), row.page))
         }
     }
@@ -488,6 +617,9 @@ impl Shared {
             return false;
         };
         let notes = app == App::Notes;
+        if app == App::Links && self.review_key(key) {
+            return true;
+        }
         if notes
             && self
                 .owner
@@ -497,13 +629,30 @@ impl Shared {
             return false;
         }
         let r = &mut self.reader;
+        if r.all_notes() && matches!(key, Key::Char('n' | 'p')) {
+            return true;
+        }
+        if notes
+            && ((key == Key::Char('a') && !r.busy && r.page.is_none() && !r.all_notes())
+                || (key == Key::Esc && matches!(r.scope, NotesScope::Library)))
+        {
+            r.filter.offset = 0;
+            r.selected = 0;
+            if r.all_notes() {
+                self.fetch(Action::List(App::Notes, Filter::default()));
+            } else {
+                self.fetch(Action::Library(0));
+            }
+            return true;
+        }
         if key == Key::Char('r')
             && let Some(action) = r.retry.take()
         {
             self.fetch(action);
             return true;
         }
-        if key == Key::Esc && (r.page.is_some() || r.choices || r.notice.is_some()) {
+        if key == Key::Esc && (r.page.is_some() || r.choices || r.notice.is_some() || r.all_notes())
+        {
             self.list(app);
             return true;
         }
@@ -600,7 +749,7 @@ impl Shared {
         if self.reader.editing.is_some() {
             self.edit_key(
                 key,
-                if key == Key::Char('s') {
+                if matches!(key, Key::Char('s' | 'd')) {
                     Mods::CONTROL
                 } else {
                     Mods::empty()
@@ -617,6 +766,18 @@ impl Shared {
         if r.busy {
             return;
         }
+        if matches!(r.editing, Some(Edit::Discard { .. })) {
+            if key == Key::Esc {
+                if let Some(Edit::Discard { draft, .. }) = r.editing.take() {
+                    r.editing = Some(*draft);
+                }
+            } else if key == Key::Char('d') && mods == Mods::CONTROL {
+                r.editing = None;
+                r.notice = None;
+                self.list(App::Notes);
+            }
+            return;
+        }
         if key == Key::F(2) || (key == Key::Esc && r.mic.active()) {
             r.record(std::time::Instant::now());
             return;
@@ -625,6 +786,16 @@ impl Shared {
             return;
         }
         if key == Key::Esc {
+            if matches!(r.editing.as_ref(), Some(Edit::Meeting { note, .. })
+                if !note.transcript.is_empty() || !note.title.is_empty())
+                && let Some(draft) = r.editing.take()
+            {
+                r.editing = Some(Edit::Discard {
+                    draft: Box::new(draft),
+                    token: Arc::new(()),
+                });
+                return;
+            }
             r.editing = None;
             r.notice = None;
             if r.choices && r.rows.is_empty() {
@@ -652,13 +823,6 @@ impl Shared {
                     return;
                 }
                 if !*frozen {
-                    if note.transcript.len() > MAX_TEXT - 4096
-                        && serde_json::to_vec(&note.transcript)
-                            .is_ok_and(|b| b.len() > 2 * MAX_TEXT - 4096)
-                    {
-                        r.notice = Some("Encoded text too large · edit to save");
-                        return;
-                    }
                     Arc::make_mut(note).title = note.title.trim().into();
                     *frozen = true;
                 }
@@ -695,10 +859,32 @@ impl Shared {
 }
 
 impl TuiState {
-    pub(crate) fn editing_reader(&self) -> bool {
-        self.panel_focused()
-            && (self.panel.reader.editing.is_some() || self.panel.forum.find.editing())
+    pub(crate) fn viewing_note_library(&self) -> bool {
+        self.panel.reader.all_notes() && !self.panel.collapsed && self.panel.picker.is_none()
     }
+
+    pub(crate) fn editing_reader(&self) -> bool {
+        self.panel_focused() && (self.panel.reader.editing() || self.panel.forum.find.editing())
+    }
+
+    pub(crate) fn reader_control_allowed(&self, control: &Control) -> bool {
+        let required = match (&self.panel.reader.editing, control) {
+            (Some(Edit::Discard { token, .. }), Control::ReadKey(Key::Char('d'))) => Some(token),
+            (_, Control::ReadKey(Key::Enter)) => self.panel.reader.confirmation(),
+            _ => None,
+        };
+        if let Some(current) = required {
+            return self
+                .frame
+                .borrow()
+                .reader_confirmation
+                .upgrade()
+                .is_some_and(|seen| Arc::ptr_eq(&seen, current));
+        }
+        matches!(control, Control::ReadKey(_) | Control::FindKey(_))
+            || (self.panel.reader.confirming() && matches!(control, Control::Add | Control::Toggle))
+    }
+
     pub fn paste_reading(&mut self, text: &str) {
         if self.panel_focused() && self.panel.forum.find.editing() {
             self.panel.forum.find.append(text);
@@ -709,7 +895,11 @@ impl TuiState {
     pub(crate) fn edit_reading_key(&mut self, key: Key, mods: Mods) {
         if self.panel.forum.find.editing() {
             self.panel.find_edit(key, mods)
-        } else {
+        } else if self.panel.reader.confirming() {
+            if mods.is_empty() && self.reader_control_allowed(&Control::ReadKey(key)) {
+                self.panel.review_key(key);
+            }
+        } else if self.reader_control_allowed(&Control::ReadKey(key)) {
             self.panel.edit_key(key, mods)
         }
     }
@@ -717,7 +907,7 @@ impl TuiState {
 
 impl Reader {
     pub(super) fn editing(&self) -> bool {
-        self.editing.is_some()
+        self.editing.is_some() || self.confirming()
     }
 
     fn field(&mut self) -> Option<&mut String> {

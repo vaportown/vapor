@@ -718,6 +718,51 @@ impl Job<'_> {
         } else {
             format!("Excerpt · {}", line.chars().take(480).collect::<String>())
         };
+        self.publish_local(record, generation, prev, short_turn)
+            .await
+    }
+
+    /// Status-only receipts never enter model selection or expense recovery.
+    /// Verify the original revision and every predecessor before publishing.
+    async fn terminal(&self, metadata: Value, label: &str) -> Result<(), &'static str> {
+        let Authority::Automatic(approval) = &self.authority else {
+            return Err("withdrawn");
+        };
+        let meta: Selected = serde_json::from_value(metadata).map_err(|_| "source")?;
+        if meta.session_id != self.grant.session_id
+            || meta.exchange_id != self.grant.exchange_id
+            || meta.source_revision != self.grant.source_revision
+            || meta.started_at_secs <= approval.job.policy.since
+            || meta.started_at_secs > DaemonState::now_secs()
+            || !automatic::current(self.state, approval).await
+        {
+            return Err("withdrawn");
+        }
+        let record = meta.record();
+        let host = self.host.clone();
+        let key = record.clone();
+        match history_op(&self.history, move |db| db.prepare_digest(&host, &key)).await? {
+            DigestState::Ready {
+                generation,
+                expected_previous_revision,
+                ..
+            } => {
+                self.publish_local(record, generation, expected_previous_revision, label.into())
+                    .await
+            }
+            DigestState::Cached => Ok(()),
+            DigestState::Withheld => Err("withheld"),
+            DigestState::PendingPredecessor => Err("predecessor"),
+        }
+    }
+
+    async fn publish_local(
+        &self,
+        record: DigestSource,
+        generation: u64,
+        prev: u64,
+        short_turn: String,
+    ) -> Result<(), &'static str> {
         let host = self.host.clone();
         let sid = self.grant.session_id.clone();
         let mut lane = history_op(&self.history, move |db| db.digest_lane(&host, &sid))
@@ -859,6 +904,7 @@ pub(crate) async fn generate(
     db: &VaporStore,
     approval: Approval,
     grant: Request,
+    metadata: Value,
 ) -> Result<(), &'static str> {
     let job = Job {
         state,
@@ -869,6 +915,10 @@ pub(crate) async fn generate(
         history: history::path(&state.database_path().ok_or("source")?),
         host: state.host_id().0.clone(),
     };
+    match automatic::outcome(&metadata).ok_or("source")? {
+        automatic::Outcome::Local(label) => return job.terminal(metadata, label).await,
+        automatic::Outcome::Completed => (),
+    }
     match job.produce(&mut None).await {
         Err(reason @ ("unqualified" | "usage" | "duplicate" | "budget")) => {
             job.recover().await.map_err(|_| reason)

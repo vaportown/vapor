@@ -104,11 +104,12 @@ while True:
                 "title":"Fixture", "format":"article", "markdown":"Fixture reading."}).encode(),
                 stderr=subprocess.DEVNULL, timeout=5))
             assert not saved["kept"] and saved["markdown"] == "Fixture reading."
-            denied = subprocess.run(
-                [os.environ["FIXTURE_CLI"], "notes", "list", "--json-stdin"],
-                env=filtered, input=json.dumps({"subject":subject}).encode(),
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
-            assert denied.returncode and not denied.stdout
+            for action, body in [("list", {"subject":subject}), ("library", {"host_id":subject["host_id"]})]:
+                denied = subprocess.run(
+                    [os.environ["FIXTURE_CLI"], "notes", action, "--json-stdin"],
+                    env=filtered, input=json.dumps(body).encode(),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+                assert denied.returncode and not denied.stdout
             assert refused(dict(filtered, VAPOR_SESSION_ID="different"))
             assert refused(dict(filtered, VAPOR_SESSION_CREDENTIAL=""))
             assert refused(dict(filtered, VAPOR_SESSION_LINK_CREDENTIAL="invalid"))

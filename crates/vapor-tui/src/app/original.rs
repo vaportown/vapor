@@ -85,6 +85,8 @@ pub(crate) struct Original {
     body: Option<Arc<Document>>,
     reading: RefCell<Reading>,
     index: usize,
+    files: Vec<String>,
+    file_index: usize,
     media: Option<Arc<AttachmentQuery>>,
     preview: Option<Arc<Preview>>,
 }
@@ -105,32 +107,30 @@ pub enum Preview {
     Missing,
 }
 
+mod raster;
+
 /// Decode outside the terminal loop. Only bounded, freshly encoded pixels
 /// reach the terminal, never the original byte stream or an untrusted URI.
 pub fn preview_png(query: &AttachmentQuery, report: &AttachmentReport) -> Option<Preview> {
     use base64::Engine;
 
-    if report.media_type != "image/png" || !query.accepts(report) {
+    if report.kind != "image" || !query.accepts(report) {
         return None;
     }
     let data = base64::engine::general_purpose::STANDARD
         .decode(&report.base64)
         .ok()?;
-    decode_preview(&data, 0x56415052)
+    decode_preview(&data, Some(&report.media_type), 0x56415052)
 }
 
 pub fn file_png(data: &[u8]) -> Option<Preview> {
-    decode_preview(data, 0x56415046)
+    decode_preview(data, None, 0x56415046)
 }
 
-fn decode_preview(data: &[u8], image_id: u32) -> Option<Preview> {
+fn decode_preview(data: &[u8], mime: Option<&str>, image_id: u32) -> Option<Preview> {
     use tiny_skia::{Pixmap, PixmapPaint, Transform};
-    let dimension = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
-    let (w, h) = (dimension(16)?, dimension(20)?);
-    if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 16_000_000 {
-        return None;
-    }
-    let pixmap = Pixmap::decode_png(data).ok()?;
+    let pixmap = raster::decode(data, mime)?;
+    let (w, h) = (pixmap.width(), pixmap.height());
     let scale = (960.0 / w.max(h) as f32).min(1.0);
     let width = ((w as f32 * scale) as u32).max(1);
     let height = ((h as f32 * scale) as u32).max(1);
@@ -149,6 +149,28 @@ fn decode_preview(data: &[u8], image_id: u32) -> Option<Preview> {
         width,
         height,
     })
+}
+
+// Only complete Vapor File IDs in the verified response can be pinned.
+// Never interpret a local path or a URL as an instruction to fetch bytes.
+fn referenced_files(text: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || ",;'\"[](){}`".contains(c)) {
+        let word = word.strip_suffix('.').unwrap_or(word);
+        if word.strip_prefix("f_").is_some_and(|id| {
+            id.len() == 26
+                && id
+                    .bytes()
+                    .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b))
+        }) && !files.iter().any(|f| f == word)
+        {
+            files.push(word.to_owned());
+            if files.len() == 16 {
+                break;
+            }
+        }
+    }
+    files
 }
 
 impl Original {
@@ -175,6 +197,21 @@ impl TuiState {
         }
         let task = self.selected_task()?;
         let row = self.session_summary(task)?;
+        // A failed or interrupted turn has no readable original. Keep the
+        // identity available only to collapse an earlier, open result.
+        if row.pending_turn.is_none()
+            && row.reply_excerpt.is_none()
+            && matches!(
+                row.latest_turn.summary.as_str(),
+                vapor_proto::chapters::FAILED_TURN | vapor_proto::chapters::INTERRUPTED_TURN
+            )
+            && self
+                .original
+                .as_ref()
+                .is_none_or(|open| open.query.turn >= row.latest_turn.turn)
+        {
+            return None;
+        }
         let turn = row.reply_excerpt.as_ref().unwrap_or(&row.latest_turn);
         let (turn, exchange) = row
             .pending_turn
@@ -228,6 +265,8 @@ impl TuiState {
             body: None,
             reading: Default::default(),
             index: 0,
+            files: Vec::new(),
+            file_index: 0,
             media: None,
             preview: None,
         });
@@ -241,6 +280,17 @@ impl TuiState {
             return None;
         }
         let original = self.original.as_mut()?;
+        if let Some(id) = original.files.get(original.file_index) {
+            if key == Key::Char('f') {
+                let id = id.clone();
+                self.pin_referenced_file(id);
+                return None;
+            }
+            if key == Key::F(6) {
+                original.file_index = (original.file_index + 1) % original.files.len();
+                return None;
+            }
+        }
         let n = original.report.as_ref()?.attachments.len();
         if n > 0 {
             match key {
@@ -274,6 +324,7 @@ impl TuiState {
         };
         reading.loading = false;
         if let Some(report) = report.filter(|r| query.accepts(r)) {
+            reading.files = referenced_files(&report.response);
             reading.body = Some(Arc::new(Document::read(&report.response)));
             reading.report = Some(Arc::new(report));
         }
@@ -386,6 +437,30 @@ impl TuiState {
             area.y += 1;
             area.height -= 1;
         }
+        if area.height >= 2
+            && area.width >= 12
+            && self.can_pin_reference()
+            && let Some(file) = reading.files.get(reading.file_index)
+        {
+            let mut chip = Rect::new(area.x, area.y, area.width.min(20), 1);
+            let label = format!("f Pin file …{}", &file[file.len() - 8..]);
+            frame.render_widget(Line::styled(label, accent), chip);
+            self.record(chip, WidgetId::DetailPage(Key::Char('f')));
+            if reading.files.len() > 1 && area.width > 24 {
+                chip.x += 21;
+                chip.width = (area.width - 21).min(17);
+                frame.render_widget(
+                    Line::styled(
+                        format!("F6 Next {}/{}", reading.file_index + 1, reading.files.len()),
+                        accent,
+                    ),
+                    chip,
+                );
+                self.record(chip, WidgetId::DetailPage(Key::F(6)));
+            }
+            area.y += 1;
+            area.height -= 1;
+        }
         self.record(area, WidgetId::Original);
         reading.reading.borrow_mut().draw(frame, area, body);
         true
@@ -412,5 +487,66 @@ impl Preview {
             rect.y + 1,
             rect.x + 1
         ))
+    }
+}
+
+#[test]
+fn file_chips_match_only_whole_ids_and_bound_work() {
+    let id = format!("f_{}", "1".repeat(26));
+    let bad = format!(
+        "a{id} {id}a é{id} https://example.org/{id} /tmp/{id} {id}.png a-{id} {} {}",
+        "f_i".repeat(10),
+        "f_l".repeat(10)
+    );
+    assert!(referenced_files(&bad).is_empty());
+    for token in [
+        format!("(`{id}`), {id}."),
+        format!("{id}."),
+        format!("[{id}]"),
+    ] {
+        assert_eq!(referenced_files(&token), [id.as_str()]);
+    }
+    assert_eq!(
+        referenced_files(&(0..40).map(|i| format!("f_{i:026} ")).collect::<String>()).len(),
+        16
+    );
+}
+
+#[test]
+fn preview_common_web_images_in_kitty_and_reject_a_mismatched_type() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for (mime, pixels, width) in [
+        (
+            "image/jpeg",
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCLAGVxf//Z",
+            2,
+        ),
+        (
+            "image/webp",
+            "UklGRhwAAABXRUJQVlA4TA8AAAAvAQAAAAcQ/Y/+ByKi/wEA",
+            2,
+        ),
+        (
+            "image/gif",
+            "R0lGODlhAQABAIAAAP8AAAAAACH5BAEAAAEALAAAAAABAAEAAAICRAEAOw==",
+            1,
+        ),
+    ] {
+        let bytes = STANDARD.decode(pixels).unwrap();
+        let bitmap = raster::decode(&bytes, Some(mime)).unwrap();
+        let first = bitmap.pixels()[0];
+        assert!(first.red() > 220 && first.green() < 30 && first.blue() < 30);
+        assert!(raster::decode(&bytes, Some("image/png")).is_none());
+        let Some(Preview::Image {
+            encoded,
+            width: w,
+            height: 1,
+        }) = file_png(&bytes)
+        else {
+            panic!("no preview for {mime}")
+        };
+        assert_eq!(w, width);
+        assert!(!encoded.contains(pixels));
+        assert!(file_png(&bytes[..bytes.len() / 2]).is_none());
     }
 }

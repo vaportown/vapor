@@ -19,6 +19,9 @@ pub const BOUND_SUMMARIES_FEATURE: &str = "history-session-summaries-v2";
 /// Optional final reply excerpt for a local, exactly bound conversation.
 pub const REPLY_EXCERPT_FEATURE: &str = "history-reply-excerpt-v1";
 pub const MAX_SESSION_SUMMARIES: usize = 32;
+/// These local status entries preserve the timeline without exposing partial replies.
+pub const FAILED_TURN: &str = "Summary unavailable. Turn failed.";
+pub const INTERRUPTED_TURN: &str = "Summary unavailable. Turn interrupted.";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

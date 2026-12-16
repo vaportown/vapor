@@ -1,14 +1,14 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A tab is a pointer, never permission to read an item. The caller must
-//! still be able to read this exact conversation on the selected host.
+//! A tab is a pointer, never permission to read an item. Only the local
+//! person can recover a saved note after its original session disappears.
 use super::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vapor_store::{
     VaporStore,
-    meeting_notes::Meeting,
+    meeting_notes::{Meeting, SavedMeeting},
     reading::{Edit, Filter, Save, Scope},
 };
 
@@ -32,6 +32,26 @@ struct Listing {
     #[serde(default)]
     offset: u64,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Library {
+    host_id: String,
+    #[serde(default)]
+    offset: u64,
+}
+
+fn note_index(entries: Vec<SavedMeeting>) -> Value {
+    let mut entries = json!(entries);
+    if let Some(all) = entries.as_array_mut() {
+        for row in all {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("transcript");
+            }
+        }
+    }
+    json!({"notes":entries})
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Find {
@@ -58,6 +78,7 @@ struct Update {
 }
 
 enum Op {
+    Library(Library),
     Notes(Listing),
     Choices(Listing),
     Note(Locate),
@@ -65,7 +86,7 @@ enum Op {
     RemoveNote(Locate),
     Links(Find),
     Article(Locate),
-    Save(Link),
+    Save(Link, bool),
     Edit(Update),
     Keep(Change),
     Forget(Change),
@@ -78,10 +99,10 @@ impl Op {
             Self::Note(v) | Self::RemoveNote(v) | Self::Article(v) => &v.subject,
             Self::SaveNote(v) => &v.subject,
             Self::Links(v) => &v.subject,
-            Self::Save(v) => &v.subject,
+            Self::Save(v, _) => &v.subject,
             Self::Edit(v) => &v.subject,
             Self::Keep(v) | Self::Forget(v) => &v.subject,
-            Self::Policy(_) => return None,
+            Self::Policy(_) | Self::Library(_) => return None,
         })
     }
 
@@ -92,10 +113,14 @@ impl Op {
         Ok(match path {
             "/v1/links/list" | "/v1/links/search" => Self::Links(decode(body)?),
             "/v1/links/read" => Self::Article(decode(body)?),
-            "/v1/links/save" => Self::Save(decode(body)?),
+            "/v1/links/save" => {
+                let extract = body.get("summary").is_none();
+                Self::Save(decode(body)?, extract)
+            }
             "/v1/links/edit" => Self::Edit(decode(body)?),
             _ if !person => return Err(StatusCode::FORBIDDEN),
             "/v1/links/choices" => Self::Choices(decode(body)?),
+            "/v1/notes/library" => Self::Library(decode(body)?),
             "/v1/notes/list" => Self::Notes(decode(body)?),
             "/v1/notes/read" => Self::Note(decode(body)?),
             "/v1/notes/save" => Self::SaveNote(decode(body)?),
@@ -124,8 +149,24 @@ impl Op {
             };
             return Ok(json!({"enabled":policy.is_some()}));
         }
+        // spec[impl writing.meeting.recovery]
+        // Reads and removals keep the exact original host, session and note ID.
+        // A save, session list or pin still needs a live conversation binding.
+        if let Self::Library(q) = self {
+            if session.is_some() {
+                return Err("forbidden".into());
+            }
+            if q.host_id != host {
+                return Err("invalid".into());
+            }
+            return Ok(note_index(db.meeting_library(host, q.offset)?));
+        }
         let subject = self.subject().ok_or("invalid")?;
-        if !matches!(
+        if matches!(self, Self::Note(_) | Self::RemoveNote(_)) {
+            if session.is_some() || subject.host_id != host {
+                return Err("forbidden".into());
+            }
+        } else if !matches!(
             db.conversation_panel(subject, session, None)?,
             ResultPanel::Ready(_)
         ) {
@@ -148,23 +189,19 @@ impl Op {
                     .unwrap_or_default();
                 json!({"urls":urls})
             }
-            Self::Notes(q) => {
-                let mut entries = json!(db.meetings(&q.subject, q.offset)?);
-                if let Some(all) = entries.as_array_mut() {
-                    for row in all {
-                        if let Some(row) = row.as_object_mut() {
-                            row.remove("transcript");
-                        }
-                    }
-                }
-                json!({"notes":entries})
-            }
+            Self::Notes(q) => note_index(db.meetings(&q.subject, q.offset)?),
             Self::Note(q) => json!(db.read_meeting(&q.subject, &q.id)?.ok_or("missing")?),
             Self::SaveNote(q) => json!(db.save_meeting(q, now)?),
             Self::RemoveNote(q) => json!({"removed":db.forget_meeting(&q.subject,&q.id)?}),
             Self::Links(q) => json!({"hits":db.reading_list(&scope,&q.filter)?, "mode":"lexical"}),
             Self::Article(q) => json!(db.reading_read(&scope, &q.id)?.ok_or("missing")?),
-            Self::Save(q) => json!(db.reading_save(&scope, &q.item, session, now)?),
+            Self::Save(mut q, extract) => {
+                if extract {
+                    q.item.summary =
+                        vapor_library::extract::summary(&q.item.title, &q.item.markdown);
+                }
+                json!(db.reading_save(&scope, &q.item, session, now)?)
+            }
             Self::Edit(q) => {
                 json!(db.reading_edit(&scope, &q.id, q.revision, &q.edit, session, now)?)
             }
@@ -173,7 +210,7 @@ impl Op {
                 db.reading_forget(&scope, &q.id, q.revision)?;
                 json!({"removed":true})
             }
-            Self::Policy(_) => return Err("invalid".into()),
+            Self::Policy(_) | Self::Library(_) => return Err("invalid".into()),
         })
     }
 }
@@ -198,9 +235,14 @@ pub(super) async fn handle(
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     let request: Value = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let document_limit = if path == "/v1/notes/save" {
+        vapor_proto::panel::NOTE_SAVE_BYTES
+    } else {
+        2 * 1024 * 1024
+    };
     if (path.ends_with("/save") || path.ends_with("/edit"))
         && state
-            .checked_document_data(request.clone())
+            .checked_document_data(request.clone(), document_limit)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             != request
@@ -286,6 +328,48 @@ pub(super) async fn handle(
 }
 
 #[test]
+// spec[verify writing.meeting.recovery]
+fn only_the_local_person_can_recover_a_note_without_its_destination() {
+    let db = VaporStore::open_in_memory("fixture").unwrap();
+    let subject = Subject {
+        host_id: "fixture".into(),
+        kind: Kind::Session,
+        id: "removed".into(),
+    };
+    let note = Meeting {
+        subject: subject.clone(),
+        id: "11111111-2222-3333-4444-555555555555".into(),
+        title: "Design".into(),
+        source: "mac".into(),
+        started_at: Some(10),
+        duration_secs: Some(9),
+        transcript: "Private meeting".into(),
+    };
+    let saved = db.save_meeting(note.clone(), 19).unwrap();
+    let state = DaemonState::new(Default::default(), None, None);
+    let run = |op: Op, actor: Option<&str>| op.run(state.clone(), db.clone(), "fixture", actor);
+    let locate = || Locate {
+        subject: subject.clone(),
+        id: note.id.clone(),
+    };
+    let index = |host: &str| Op::parse("/v1/notes/library", json!({"host_id":host}), true).unwrap();
+    assert!(run(index("elsewhere"), None).is_err());
+    assert!(run(index("fixture"), Some("agent")).is_err());
+    assert!(run(Op::Note(locate()), Some("agent")).is_err());
+    assert!(run(Op::RemoveNote(locate()), Some("agent")).is_err());
+    assert!(run(Op::SaveNote(note.clone()), None).is_err());
+    let list = run(index("fixture"), None).unwrap();
+    assert_eq!(list["notes"][0]["subject"], json!(subject));
+    assert!(list["notes"][0].get("transcript").is_none());
+    assert!(run(Op::Note(locate()), None).unwrap() == json!(saved));
+    assert_eq!(
+        run(Op::RemoveNote(locate()), None).unwrap(),
+        json!({"removed":true})
+    );
+    assert_eq!(run(index("fixture"), None).unwrap(), json!({"notes":[]}));
+}
+
+#[test]
 fn a_session_can_reference_articles_but_cannot_read_meetings_or_grant_capture() {
     let subject = json!({"host_id":"fixture","kind":"session","id":"this"});
     assert!(
@@ -298,6 +382,7 @@ fn a_session_can_reference_articles_but_cannot_read_meetings_or_grant_capture() 
     );
     for action in [
         "/v1/notes/save",
+        "/v1/notes/library",
         "/v1/notes/list",
         "/v1/notes/read",
         "/v1/notes/forget",

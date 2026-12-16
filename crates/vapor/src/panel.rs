@@ -1,6 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod pdf;
+
 use crate::client::VaporClient;
 use std::io::Read;
 
@@ -33,11 +35,29 @@ pub(crate) async fn library(app: &str, args: &[String]) -> Result<i32, String> {
     let mut input = Vec::new();
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let action = match (app, args.as_slice()) {
+        ("links", ["import-pdf", "--json-stdin"]) => {
+            std::io::stdin()
+                .lock()
+                .take(pdf::INPUT_LIMIT + 1)
+                .read_to_end(&mut input)
+                .map_err(|_| "Cannot read PDF request")?;
+            if input.len() as u64 > pdf::INPUT_LIMIT {
+                return Err("Choose a PDF up to 8 MiB.".into());
+            }
+            input = pdf::prepare(&input).await?;
+            "save"
+        }
         ("links", [op @ ("status" | "on" | "off")]) => {
             input.extend_from_slice(b"{}");
             *op
         }
-        ("notes", [op @ ("save" | "list" | "read" | "forget"), "--json-stdin"])
+        (
+            "notes",
+            [
+                op @ ("save" | "list" | "library" | "read" | "forget"),
+                "--json-stdin",
+            ],
+        )
         | (
             "links",
             [
@@ -45,13 +65,21 @@ pub(crate) async fn library(app: &str, args: &[String]) -> Result<i32, String> {
                 "--json-stdin",
             ],
         ) => {
-            const LIMIT: u64 = 2 * 1024 * 1024;
+            let meeting = app == "notes" && *op == "save";
+            let limit = if meeting {
+                vapor_proto::panel::NOTE_SAVE_BYTES
+            } else {
+                2 * 1024 * 1024
+            };
             std::io::stdin()
                 .lock()
-                .take(LIMIT + 1)
+                .take(limit as u64 + 1)
                 .read_to_end(&mut input)
                 .map_err(|_| "Cannot read request")?;
-            if input.len() > LIMIT as usize {
+            if input.len() > limit {
+                if meeting {
+                    return Err("Notes request too large. Use UTF-8 JSON and up to 1 MiB of transcript text.".into());
+                }
                 return Err("Request exceeds 2 MiB".into());
             }
             *op

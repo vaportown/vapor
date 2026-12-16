@@ -1324,8 +1324,9 @@ USAGE:
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
-  vapor notes save|read|list|forget --json-stdin       Manage a session's meeting transcripts
+  vapor notes save|read|list|library|forget --json-stdin  Manage private meeting transcripts
   vapor links save|read|list|search|choices|edit|keep|forget --json-stdin
+  vapor links import-pdf --json-stdin               Extract local PDF pages with pdftotext
   vapor links status|on|off                          Control automatic saving from sent prompts
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
   vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
