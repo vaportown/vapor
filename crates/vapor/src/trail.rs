@@ -714,32 +714,13 @@ const CLAUDE_BILLING_ENV: &[&str] = &[
     "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
 ];
 
-/// Custom billing routes, including API or cloud sessions, cannot use the enrollment's
-/// subscription evidence. Only instrument the ordinary local interactive form.
-pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKind) -> bool {
-    if !vapor_providers::mission_routing::metered_program(kind, std::path::Path::new(&spec.program))
-    {
-        return false;
-    }
-    let markers: &[&str] = match kind {
-        ProviderKind::Claude => CLAUDE_BILLING_ENV,
-        ProviderKind::Codex => &[
-            "OPENAI_API_KEY",
-            "CODEX_API_KEY",
-            "OPENAI_BASE_URL",
-            "CODEX_REMOTE_APP_SERVER_URL",
-        ],
-        ProviderKind::Antigravity => return false,
-    };
-    if markers
-        .iter()
-        .any(|k| std::env::var_os(k).is_some() || spec.env.iter().any(|(name, _)| name == k))
-    {
-        return false;
-    }
+/// Strips Vapor's own launch arguments (primer, ephemeral Claude approval hook
+/// settings, and automatic reviewer flags) so subscription metering and Claude
+/// conversation-ID assignment evaluate the underlying client launch options.
+pub(crate) fn launch_options_without_vapor_flags(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
     // same in every launch, so it does not change what the launch is billed as.
-    let mut options = vapor_providers::primer::launch_options(kind, &spec.argv);
+    let mut options = vapor_providers::primer::launch_options(kind, argv);
     // Vapor's ephemeral approval hook flags do not change billing.
     if kind == ProviderKind::Claude {
         let mut stripped = Vec::with_capacity(options.len());
@@ -780,6 +761,33 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
             options.drain(start..start + reviewer.len());
         }
     }
+    options
+}
+
+/// Custom billing routes, including API or cloud sessions, cannot use the enrollment's
+/// subscription evidence. Only instrument the ordinary local interactive form.
+pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKind) -> bool {
+    if !vapor_providers::mission_routing::metered_program(kind, std::path::Path::new(&spec.program))
+    {
+        return false;
+    }
+    let markers: &[&str] = match kind {
+        ProviderKind::Claude => CLAUDE_BILLING_ENV,
+        ProviderKind::Codex => &[
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_REMOTE_APP_SERVER_URL",
+        ],
+        ProviderKind::Antigravity => return false,
+    };
+    if markers
+        .iter()
+        .any(|k| std::env::var_os(k).is_some() || spec.env.iter().any(|(name, _)| name == k))
+    {
+        return false;
+    }
+    let options = launch_options_without_vapor_flags(kind, &spec.argv);
     let mut args = options.iter().copied();
     if vapor_providers::mission_routing::metered_options(kind, args.clone()) {
         return true;

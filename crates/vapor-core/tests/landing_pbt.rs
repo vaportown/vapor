@@ -225,6 +225,22 @@ proptest! {
             prop_assert!(answered <= 1 && (answered == 0 || recalls > 0));
             // Failed is left only by a new head commit, or by the landing ending.
             if before.phase == LandingPhase::Failed && state.head_sha == before.head_sha {
+                if state.phase == LandingPhase::Failed {
+                    prop_assert_eq!(&state.failed_check, &before.failed_check);
+                    prop_assert!(!state.required_ready);
+                    if state.detail == "checks passed after a failure"
+                        && let Observation::Poll { pr, checks, .. } = &seen
+                        && !pr.head_sha.is_empty()
+                        && effects.is_empty()
+                    {
+                        let original = state.failed_check.as_ref().unwrap();
+                        let passed = checks.iter().any(|c| c.bucket == Bucket::Pass
+                            && c.name == original.name && c.workflow == original.workflow);
+                        prop_assert!(passed);
+                        prop_assert!(checks.iter().all(|c| matches!(c.bucket, Bucket::Pass | Bucket::Skipping)));
+                        prop_assert_eq!(state.checks_passed, state.checks_total);
+                    }
+                }
                 prop_assert!(matches!(
                     state.phase,
                     LandingPhase::Failed

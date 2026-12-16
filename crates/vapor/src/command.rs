@@ -2734,11 +2734,22 @@ async fn run_provider(
     if let Some(mode) = autopilot.approvals {
         approvals.mode = mode;
     }
-    if mission_run.is_none()
-        && (task_id.is_none() || config.native_auto_review || autopilot.approvals.is_some())
-    {
-        config.native_auto_review = approvals.mode == crate::approvals::ApprovalMode::Auto;
-    }
+    let auto_review_scope = if mission_run.is_some() {
+        LaunchAutoReviewScope::Mission {
+            private_mailbox: config.private_mailbox,
+        }
+    } else if task_id.is_some() {
+        LaunchAutoReviewScope::Task {
+            opted_out: !config.native_auto_review,
+        }
+    } else {
+        LaunchAutoReviewScope::Interactive
+    };
+    config.native_auto_review = resolve_native_auto_review(
+        auto_review_scope,
+        autopilot.approvals.is_some(),
+        approvals.mode,
+    );
     config.approvals = approvals;
     let (restore, resume_work) = if let SessionLaunch::Rex(item) = launch {
         crate::rex::recovery::apply(&mut config, &item)?;
@@ -3263,6 +3274,31 @@ fn has_inbox(mission_run: Option<&str>, client: &VaporClient) -> bool {
         && client
             .endpoint()
             .is_some_and(crate::client::DaemonEndpoint::is_local)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAutoReviewScope {
+    Interactive,
+    Mission { private_mailbox: bool },
+    Task { opted_out: bool },
+}
+
+/// Whether a launch enables the provider's native automatic permission review flags.
+///
+/// Private-mailbox Mission passes keep every permission decision with the person.
+/// Non-Mission tasks that explicitly opted out via `vapor.native_auto_review = false`
+/// stay off unless the caller overrides `--approvals`.
+fn resolve_native_auto_review(
+    scope: LaunchAutoReviewScope,
+    approvals_override: bool,
+    mode: crate::approvals::ApprovalMode,
+) -> bool {
+    let permitted = match scope {
+        LaunchAutoReviewScope::Interactive => true,
+        LaunchAutoReviewScope::Mission { private_mailbox } => !private_mailbox,
+        LaunchAutoReviewScope::Task { opted_out } => !opted_out || approvals_override,
+    };
+    permitted && mode == crate::approvals::ApprovalMode::Auto
 }
 
 /// One serial poller owns the terminal. Its next poll proves that the
@@ -5409,6 +5445,74 @@ mod tests {
         assert!(guide.contains("vapor mission forum-claim-show <project> <work-item-id>"));
         assert!(guide.contains("--no-primer"));
         assert!(!guide.contains('\u{2014}'), "no em dashes");
+    }
+
+    #[test]
+    fn ordinary_mission_passes_enable_native_auto_review_except_private_mailbox() {
+        use crate::approvals::ApprovalMode;
+
+        // Ordinary Mission passes inherit Auto approval mode for native provider auto-review.
+        assert!(resolve_native_auto_review(
+            LaunchAutoReviewScope::Mission {
+                private_mailbox: false
+            },
+            false,
+            ApprovalMode::Auto,
+        ));
+        assert!(!resolve_native_auto_review(
+            LaunchAutoReviewScope::Mission {
+                private_mailbox: false
+            },
+            false,
+            ApprovalMode::Review,
+        ));
+        assert!(!resolve_native_auto_review(
+            LaunchAutoReviewScope::Mission {
+                private_mailbox: false
+            },
+            false,
+            ApprovalMode::Off,
+        ));
+
+        // Private-mailbox Mission passes never enable native auto-review, even with an override.
+        for override_flag in [false, true] {
+            for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
+                assert!(!resolve_native_auto_review(
+                    LaunchAutoReviewScope::Mission {
+                        private_mailbox: true
+                    },
+                    override_flag,
+                    mode,
+                ));
+            }
+        }
+
+        // Bare interactive sessions and dispatched tasks preserve prior opt-out rules.
+        assert!(resolve_native_auto_review(
+            LaunchAutoReviewScope::Interactive,
+            false,
+            ApprovalMode::Auto,
+        ));
+        assert!(!resolve_native_auto_review(
+            LaunchAutoReviewScope::Interactive,
+            false,
+            ApprovalMode::Review,
+        ));
+        assert!(!resolve_native_auto_review(
+            LaunchAutoReviewScope::Task { opted_out: true },
+            false,
+            ApprovalMode::Auto,
+        ));
+        assert!(resolve_native_auto_review(
+            LaunchAutoReviewScope::Task { opted_out: true },
+            true,
+            ApprovalMode::Auto,
+        ));
+        assert!(resolve_native_auto_review(
+            LaunchAutoReviewScope::Task { opted_out: false },
+            false,
+            ApprovalMode::Auto,
+        ));
     }
 
     #[test]
