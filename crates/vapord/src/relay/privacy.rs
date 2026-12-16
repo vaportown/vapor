@@ -39,7 +39,8 @@ fn routing_id(id: &str) -> bool {
 
 // A token starts the ID or follows a separator. The same letters inside a
 // word, such as the "sk-" in "task-" or "desk-", are part of a name. The
-// scrubber leaves the first byte in place unless a token starts there.
+// scrubber leaves the first byte in place unless a token starts there: its
+// replacement text opens with a byte no routing ID can hold.
 fn holds_token(id: &str) -> bool {
     let bytes = id.as_bytes();
     (0..bytes.len())
@@ -140,8 +141,10 @@ impl Access<'_> {
     // A wrapper on this computer records the machine's hostname, or "local",
     // in place of the relay host ID. Publish its lease under the connection's
     // host ID and keep that name on the host. A wrapper on another computer
-    // can lease from this daemon too. Its session runs there, so its lease
-    // stays out, as its session and harness rows do.
+    // can lease from this daemon too. Its session runs there, so a lease
+    // that names another host stays out. A remote wrapper with no hostname
+    // also records "local", and release, limit, and handoff events carry no
+    // host, so those cannot be told apart here.
     fn lease(self, row: Lease, hostname: &str) -> Option<Lease> {
         let here = [self.host, hostname, "local"].contains(&row.host_id.0.as_str());
         if !here || !routing_id(&row.account_id.0) || !routing_id(&row.session_id.0) {
@@ -325,7 +328,7 @@ impl Access<'_> {
         let Some(reply) = Reply::for_request(method, path) else {
             return (
                 403,
-                json!({"error":"This host shares status only. To allow this action, restart vapord on the host with --relay-content."}),
+                json!({"error":"This host shares status only. This action needs a host started with --relay-content, and sync that has not switched to encrypted."}),
             );
         };
         let (status, body) = execute_rpc(router, method, path, body).await;

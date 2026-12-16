@@ -41,6 +41,8 @@ fn problem(error: &str) -> &'static str {
         "Check the subscription."
     } else if error.contains("quota") || error.contains("HTTP 429") {
         "The relay limited sync. Vapor will retry."
+    } else if error.contains("account ID that Vapor cannot use") {
+        "The relay returned an account ID that Vapor cannot use. Sync is off for this relay."
     } else if error.contains("blob") || error.contains("HTTP 404") {
         "A required object is missing or could not be verified."
     } else {
@@ -73,7 +75,7 @@ fn held_notice(view: &vapor_store::replication::UploadPreview) -> Option<String>
         + view.unclassified;
     (!view.legacy_off && held > 0).then(|| {
         format!(
-            "{held} queued edits wait for your choice and stay on this computer. Run 'vapor sync preview' to review them."
+            "Queued edits waiting for your choice: {held}. They stay on this computer. Run 'vapor sync preview' to review them."
         )
     })
 }
@@ -81,6 +83,13 @@ fn held_notice(view: &vapor_store::replication::UploadPreview) -> Option<String>
 #[cfg(test)]
 #[test]
 fn queued_edits_without_a_choice_are_named_once_at_start() {
+    // The store's refusal at binding must reach the person as its own line.
+    let db = vapor_store::VaporStore::open_in_memory("other").unwrap();
+    let refusal = db
+        .bind_sync_account("https://relay.invalid/", "auth0|abc")
+        .unwrap_err();
+    assert!(problem(&refusal).contains("account ID"));
+
     let db = vapor_store::VaporStore::open_in_memory("host").unwrap();
     assert_eq!(held_notice(&db.sync_upload_preview().unwrap()), None);
     db.forum_post("project", None, "title", "author", "body", 1)

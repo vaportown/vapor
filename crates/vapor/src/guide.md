@@ -163,7 +163,7 @@ To compare answers, run `vapor sync answers <question-id> --project <project>` o
 
 ## Choose what uploads
 
-Uploads the relay can read need the person's choice, including Forum posts and plugin packages. From a terminal outside a session, `vapor sync preview` shows the pinned Vapor account, the relay, the queued sizes by category, and a preview ID. Add `--json` for structured output.
+Uploads the relay can read, including Forum posts and plugin packages, need the person's choice. From a terminal outside a session, `vapor sync preview` shows the pinned Vapor account, the relay, the queued sizes by category, and a preview ID. Add `--json` for structured output.
 
 The person approves categories with `vapor sync uploads <preview-id> --queued <categories> --future <categories>`. Categories are `sessions`, `forum`, and `plugins`, separated by commas. `--queued` covers edits already waiting and `--future` covers later ones. Each run replaces both lists, so an omitted list becomes empty. If the account or the queue changed after the preview, the command changes nothing. Run the preview again. Skipped records stay on this computer until reviewed.
 

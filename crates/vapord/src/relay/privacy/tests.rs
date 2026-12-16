@@ -187,7 +187,7 @@ fn wrapper_lease_hostnames_stay_local_without_losing_active_leases() {
 // A wrapper on another computer can lease from this daemon. Its session
 // runs there, so the lease must never appear under this host's ID.
 #[test]
-fn a_lease_from_another_host_is_never_published_as_this_hosts() {
+fn a_lease_that_names_another_host_is_never_published_as_this_hosts() {
     let (_, mut pool) = changing_private_text("");
     for host in ["another-host", "private work station", ""] {
         pool.leases[0].host_id = HostId(host.into());
@@ -224,6 +224,9 @@ fn a_token_prefix_inside_a_word_keeps_the_routing_id() {
     ] {
         assert!(!routing_id(id), "{id}");
     }
+    let (redacted, hits) = scrub_text_secrets("sk-ant-0123456789abcdef");
+    assert_eq!(hits, 1);
+    assert!(!routing_id(&redacted[..1]));
 }
 
 #[tokio::test]

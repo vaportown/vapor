@@ -160,7 +160,7 @@ fn print_help() {
              --plugins-dir <path>          Directory containing lifecycle plugin manifests\n    \
              --probe-interval-secs <secs>  Background usage probe interval in seconds (default: {DEFAULT_PROBE_INTERVAL_SECS}, 0 disables)\n    \
              --auth-token <token>          Require Authorization: Bearer <token> on /v1/* endpoints (env: VAPOR_AUTH_TOKEN)\n    \
-             --relay                       Share host, harness, and session IDs, status, and usage through Vapor Cloud Relay, and accept hold, probe, and fuel pool commands\n    \
+             --relay                       Share IDs, status, and usage through Vapor Cloud Relay, and accept harness and fuel pool commands\n    \
              --relay-content               Allow the relay to read live prompts, paths, and other content with --relay or --sync\n    \
              --sync                        Connect to the relay and pull account edits. Review uploads with vapor sync preview\n    \
              --relay-url <url>             Cloud Relay base URL (env: VAPOR_RELAY_URL, default: {DEFAULT_RELAY_URL})\n    \
