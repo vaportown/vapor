@@ -910,6 +910,69 @@ mod tests {
 
     // spec[verify health.session.work]
     #[test]
+    fn codex_activity_counts_observed_work_around_a_queue_and_a_reset() {
+        use crate::autopilot::{Pace, Status, StatusTracker};
+        use vapor_proto::{ProviderKind, SessionId};
+        use vapor_store::local_health::Development;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let mut session = observed_session(&store);
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
+        for (seconds, rows) in [
+            (0, "• Running example (0s • esc to interrupt)"),
+            (
+                1,
+                "◦ Running example (1s • esc to interrupt) · 1 background terminal running",
+            ),
+            (
+                3,
+                "• Thinking (3s • esc to interrupt)\n• Queued follow-up inputs\n  ? 1 question",
+            ),
+            (5, ""),
+            (
+                9,
+                "◦ Working (9s • esc to interrupt)\n• Queued follow-up inputs",
+            ),
+            (10, "› Ready"),
+        ] {
+            let now = start + Duration::from_secs(seconds);
+            match rows {
+                "" => tracker.forget_base(),
+                "› Ready" => tracker.set_base(Status::idle()),
+                _ => {
+                    let mut screen = vapor_vt::VtScreen::new(12, 80, 0);
+                    let frame = format!("{rows}\n› Ask Codex to do anything\n\n  GPT-6.2-Astra high · ~\n  ← for agents · ? for shortcuts").replace('\n', "\r\n");
+                    for bytes in frame.as_bytes().chunks(3) {
+                        screen.feed(bytes);
+                    }
+                    assert!(screen.frame_complete());
+                    assert_eq!(
+                        vapor_vt::classify_codex(&screen),
+                        vapor_vt::CodexState::Working
+                    );
+                    tracker.set_base(
+                        Status::working().with_working_frame(ProviderKind::Codex, screen.grid()),
+                    );
+                }
+            }
+            if let Some(event) = tracker.poll(now, seconds, false) {
+                session.observe(&event, now);
+            }
+            session.refresh_activity(&tracker, now);
+        }
+        drop(session);
+        let work = store.report(Scope::default()).unwrap().current.work;
+        assert_eq!(
+            (work.tool_ms, work.model_ms, work.unknown_ms),
+            (3000, 2000, 1000)
+        );
+    }
+
+    // spec[verify health.session.work]
+    #[test]
     fn a_reset_gap_is_not_work_even_if_the_next_frame_repeats_the_last_one() {
         use crate::autopilot::{Pace, Status, StatusTracker};
         use vapor_proto::{ProviderKind, SessionId};
