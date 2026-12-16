@@ -199,6 +199,24 @@ opt-level = 2
 [profile.test.package.http]
 opt-level = 2
 
+# The daemon, command and store suites exercise the same async workers,
+# message conversions and local transports on every fixture. Optimize this
+# shared code in test builds. Keep debug checks and the full test inventory.
+[profile.test.package.tokio]
+opt-level = 2
+
+[profile.test.package.vapor-proto]
+opt-level = 1
+
+[profile.test.package.vapor-os]
+opt-level = 1
+
+[profile.test.package.vapor-app-core]
+opt-level = 1
+
+[profile.test.package.regex-automata]
+opt-level = 2
+
 [profile.release]
 # Keep the I/O code small. Optimize routing and approval checks for speed.
 # Size optimization in the terminal parser keeps the shared image within
