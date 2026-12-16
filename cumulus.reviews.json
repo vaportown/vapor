@@ -458,8 +458,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At fd2b3745 with sizes from CI run 49687560536 (72adb3e5), scripts/runtime-sizes.py accepted synthetic GNU, both musl, and Apple silicon packages at each updated limit and rejected one byte above each runtime, combined, or 6 MiB Trail cap. The synthetic command names shared one inode and the plugin host used another. cargo test -p vapor --test release_limits passed 2 of 2 and the guide table matches the jq output. The GNU runtime and plugin host measured 25,959,256 bytes, within 25 MiB. Historical measurements are unchanged. The limits include headroom for commits after the measured run and are confirmed by CI on the pushed commit.",
-    "fingerprint": "09a1b8c9ca08a94c82cccdddb4c56f1849adaf1e957ba2764abffd023efffd26"
+    "evidence": "Vapor 0.7.42 uses the combined GNU limit of 25.25 MiB. CI run 49842321149 measured 26,216,744 bytes for the official archive and 25.010063 MiB for the standalone check. I compared the four releaseTargets and Trail limit with docs/mission-delivery.md and traced both archive modes before the consumer tests. With hard-linked commands and a separate plugin host each target passed at its caps. Each runtime, combined size and Trail binary failed separately one byte over.",
+    "fingerprint": "b8978705fb5ee8ec2af73edd419fcae2d30cf036bd4380f074762dc909ca9c49"
   },
   "release.shares": {
     "assessment": "supported",

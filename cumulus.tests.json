@@ -7810,6 +7810,13 @@
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
+    "release.gnu-total": {
+      "path": "budgets.json",
+      "before": "\"executablesMiB\": 25.25",
+      "after": "\"executablesMiB\": 25.0",
+      "expect": ["release.archive"],
+      "expectBroken": ["release.archive"]
+    },
     "release.musl-total": {
       "path": "budgets.json",
       "before": "\"executablesMiB\": 27.5",

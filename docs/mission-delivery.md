@@ -138,7 +138,7 @@ The second column limits the runtime alone. The third limits the runtime plus th
 
 | Release target | Runtime (MiB) | Runtime and plugin host (MiB) |
 | --- | ---: | ---: |
-| Linux x86-64 (GNU) | 18.75 | 25 |
+| Linux x86-64 (GNU) | 18.75 | 25.25 |
 | Linux x86-64 (musl) | 20 | 27.5 |
 | Linux ARM64 (musl) | 16.25 | 22.75 |
 | Apple silicon Mac | 14.5 | 20 |
