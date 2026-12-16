@@ -4359,6 +4359,18 @@
       "after": "staged_transcript_path: Some(path),",
       "expect": ["rotation.handoff"]
     },
+    "rotation.agy-previous": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "Some(AgyStep::Request(text)) => return worked && text == prompt,",
+      "after": "Some(AgyStep::Request(text)) => return worked,",
+      "expect": ["rotation.handoff"]
+    },
+    "rotation.agy-redraw": {
+      "path": "crates/vapor-vt/src/classify.rs",
+      "before": ".then(|| antigravity_screen::quota_id(&lines))?",
+      "after": ".then(|| None)?",
+      "expect": ["rotation.signals"]
+    },
     "rotation.agy-message": {
       "path": "crates/vapor-providers/src/antigravity.rs",
       "before": "\"resource_exhausted (code 429)\",",

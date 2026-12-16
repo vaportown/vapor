@@ -459,6 +459,10 @@ proptest! {
             screen.feed(bytes);
         }
         prop_assert_eq!(vapor_vt::classify_antigravity(&screen), AntigravityState::UsageLimitRefusal);
+        prop_assert_eq!(
+            vapor_vt::antigravity_limit_id(&screen),
+            Some(format!("11111111-2222-4333-8444-555555555555-{step}"))
+        );
     }
 
     #[test]

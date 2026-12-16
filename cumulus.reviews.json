@@ -500,14 +500,14 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Antigravity adapter 7ecd3fcb2a33 wrote separate private JSON files for two attempts with the same screen. The PTY compared the prompt with the saved file for both resume and recap, with the edit visible and no native transcript or recent turns attached. I followed the 80-line screen copy and the 20-message Claude Code and Codex filters through the JSON. The staged-copy, original-path, cross-provider, final-answer, and oversized Codex record tests passed.",
-    "fingerprint": "7e88e4452cdf39a77ccdbba0290e17ab3a7195a5ba4621283d9b361cabd08f43"
+    "evidence": "I traced the 80-line screen copy, the 20-message Claude Code and Codex filters, and the oversized record guard. At antigravity.rs 85a149877279 the adapter kept the public request and answer only on an exact ongoing handoff, plus the visible edit. A different request inherited neither. The JSON omitted native log text, path, and watermark. Recap and resume prompts matched the saved files.",
+    "fingerprint": "cb2668ca194ef64af89bd2f06d0499ff7d778fe29e89817966f3aff02bb9778c"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At swap.rs c5423aa66d6b I traced admission, the second read of the original, and the final input, output, and log checks. In synthetic terminal runs, a draft, a paste start, an Enter, or a log append during admission kept Antigravity active. Each replacement received no prompt. The test that appends to the named conversation during a capability query also kept the original.",
-    "fingerprint": "f3c7137e02d7a8d01e17f23b20d8a2cd0c856d5beb9dea77754008fa13992459"
+    "evidence": "I traced admission and the final checks in swap.rs 51105097fe86. The client holding a current log took precedence over a stale conversation ID. Two writers or another profile prevented a switch. A log append during replacement startup kept Antigravity active through a redraw of the same refusal. A distinct error ID remained eligible.",
+    "fingerprint": "5252678d609d90e166898b1b69d48c9a93383132374a30d1b23538a4578cc5fe"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -524,8 +524,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Traced antigravity_screen.rs 526193bce5a7 through is_limit_state in swap.rs c5423aa66d6b. The wrapped 54-column notice above an empty editor switched once. Quoted text, a draft, and an open paste left the session in place. A quota error in a log alone did not switch. I also followed the Claude and Codex log and screen checks.",
-    "fingerprint": "e0618c8fa6688e4ab70219b436f3ec2da95ebabfe742dc054c0a0f09c9ce0f48"
+    "evidence": "At classify.rs 623825ccdbe9 and swap.rs 51105097fe86 the validated refusal ID matched across 32, 54, and 120 columns. A submitted turn before the notice switched. A draft, a paste marker or its prefix, and /new during the notice stayed with Antigravity. Quoted output and a quota error in a log alone did not switch. I also checked the Claude Code and Codex controls.",
+    "fingerprint": "d740646445a8d23c1524a5e979dd9b44ca2daf17d5b2c69d7883428e60b7c4d6"
   },
   "routing.threshold": {
     "assessment": "supported",

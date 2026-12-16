@@ -367,7 +367,7 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
                 "tool_calls",
                 json!([{"name":"run_command"}]),
             ),
-            agy_failed(3, NOW_MS / 1000 - 5, "Quota exceeded"),
+            agy_failed(3, NOW_MS / 1000 - 5, "Individual quota reached."),
         ),
     ] {
         let tail = lines(&[request.clone(), refusal.clone()]);

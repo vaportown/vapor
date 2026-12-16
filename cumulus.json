@@ -1035,7 +1035,8 @@
         {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub fn build_session_handoff(", "end": "source.action,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);"},
-        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: None,", "end": "write_handoff_json(handoff_dir, &bundle)"}},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),", "end": "write_handoff_json(handoff_dir, &bundle)"}},
+        {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "enum AgyStep<'a> {", "end": "Some(AgyStep::Answer) | None => return false,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let mut prompt = action.prompt(cwd, handoff_path, &[]);"},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "const RECORD_LIMIT: u64 = 2 * 1024 * 1024;"}
       ],
@@ -1354,6 +1355,7 @@
         {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "fn quota_refusal(before: &[String]) -> bool {", "end": "pub(crate) struct ComposerRows<'a> {"}},
         {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "let is_empty = (input.len() == 1 && line.is_empty()) || placeholder;", "end": "pub(crate) fn composer(lines: &[String]) -> Option<Composer> {"}},
         {"path": "crates/vapor-vt/src/classify.rs", "line": "Some(antigravity_screen::Composer::UsageLimit) => AntigravityState::UsageLimitRefusal,"},
+        {"path": "crates/vapor-vt/src/classify.rs", "range": {"start": "pub fn antigravity_limit_started(screen: &VtScreen) -> bool {", "end": "pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[", "end": "pub(crate) const TRANSIENT_ERROR_PATTERNS: &[&str] = &["}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {", "end": "return Some((FailureKind::UsageLimit, \"Antigravity usage limit reached\"));"}}
       ],

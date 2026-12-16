@@ -35,6 +35,7 @@ pub const WEEKLY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_CONTINUATION_TAIL_CHARS: usize = 4_000;
 
 pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
+    "individual quota reached",
     "quota exceeded",
     "quota for this model",
     "exhausted your quota",
@@ -943,14 +944,41 @@ impl AntigravityAdapter {
         handoff_dir: &Path,
         source: HandoffSource<'_>,
     ) -> Result<HandoffBundle, String> {
+        // An interrupted recap can retain the public request and answer it
+        // started with. Read the local log only to establish that association.
+        let previous = source.previous.filter(|prior| {
+            prior.session_id == *session_id
+                && prior.target_account == source_account.id
+                && !prior
+                    .active_prompt
+                    .as_deref()
+                    .is_some_and(contains_private_transcript_path)
+                && !prior
+                    .recent_turns
+                    .iter()
+                    .any(|turn| contains_private_transcript_path(&turn.text))
+                && source
+                    .path
+                    .and_then(|path| {
+                        crate::interrupted::read_tail(path, crate::interrupted::DEFAULT_TAIL_BYTES)
+                            .ok()
+                    })
+                    .is_some_and(|tail| {
+                        crate::interrupted::agy_continues_handoff(
+                            &tail,
+                            &typed_input::join_lines(&prior.continuation_prompt),
+                        )
+                    })
+        });
         Self::build_public_handoff(
             session_id,
             cwd,
             source_account,
             target_account,
             screen_tail,
-            Vec::new(),
+            previous.map_or_else(Vec::new, |prior| prior.recent_turns.clone()),
             handoff_dir,
+            previous,
             source.action,
         )
     }
@@ -976,6 +1004,7 @@ impl AntigravityAdapter {
             screen_tail,
             recent_turns,
             handoff_dir,
+            None,
             HandoffAction::Resume,
         )
     }
@@ -989,6 +1018,7 @@ impl AntigravityAdapter {
         screen_tail: &str,
         recent_turns: Vec<PublicTurn>,
         handoff_dir: &Path,
+        previous: Option<&HandoffBundle>,
         action: HandoffAction,
     ) -> Result<HandoffBundle, String> {
         let dir_str = handoff_dir.to_string_lossy();
@@ -1021,9 +1051,9 @@ impl AntigravityAdapter {
             source_account: source_account.id.clone(),
             target_provider: target_account.provider,
             target_account: target_account.id.clone(),
-            active_prompt: None,
+            active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),
             recent_turns,
-            last_final_answer_index: None,
+            last_final_answer_index: previous.and_then(|prior| prior.last_final_answer_index),
             background_note: None,
             redacted_screen_tail,
             staged_transcript_path: None,
@@ -1836,6 +1866,57 @@ mod tests {
         let roundtrip: HandoffBundle =
             serde_json::from_str(&fs::read_to_string(&written_path).unwrap()).unwrap();
         assert_eq!(roundtrip, bundle);
+
+        // Only the exact handoff still in progress may preserve the public
+        // request and answer. Never copy the Antigravity step or a log path.
+        let mut prior = bundle.clone();
+        prior.active_prompt = Some("Check the build.".into());
+        prior.recent_turns = vec![
+            PublicTurn {
+                role: "user".into(),
+                text: "Check the build.".into(),
+            },
+            PublicTurn {
+                role: "assistant".into(),
+                text: "One job pending.".into(),
+            },
+        ];
+        prior.last_final_answer_index = Some(1);
+        prior.staged_transcript_path = Some("/private/original.jsonl".into());
+        let path = tmp_dir.join("transcript.jsonl");
+        let prompt = typed_input::join_lines(&prior.continuation_prompt);
+        for (request, keep) in [(&*prompt, true), ("A different request.", false)] {
+            let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-01-02T12:00:00Z","content":request});
+            let tool = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-02T12:00:01Z","tool_calls":[{"name":"private call"}]});
+            fs::write(&path, format!("{user}\n{tool}\n")).unwrap();
+            let next = AntigravityAdapter::build_session_handoff(
+                &sid,
+                "/tmp/repo",
+                &dst,
+                &src,
+                "Visible progress.",
+                &tmp_dir,
+                HandoffSource {
+                    path: Some(&path),
+                    previous: Some(&prior),
+                    action: HandoffAction::Recap,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                next.active_prompt.as_ref(),
+                prior.active_prompt.as_ref().filter(|_| keep)
+            );
+            assert_eq!(next.last_final_answer_index, keep.then_some(1));
+            assert_eq!(next.recent_turns.len(), if keep { 2 } else { 0 });
+            assert!(next.redacted_screen_tail.contains("Visible progress."));
+            assert!(next.staged_transcript_path.is_none() && next.watermark.is_none());
+            assert!(
+                !serde_json::to_string(&next)
+                    .unwrap()
+                    .contains("private call")
+            );
+        }
 
         #[cfg(unix)]
         {

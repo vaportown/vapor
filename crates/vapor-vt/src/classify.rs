@@ -565,6 +565,37 @@ pub fn classify_antigravity(screen: &VtScreen) -> AntigravityState {
     antigravity_state(&screen.visible_lines(), Some(screen.cols()))
 }
 
+/// The first visible part of the notice can precede the idle editor. This
+/// only marks when the person could have responded, never a reason to switch.
+#[must_use]
+pub fn antigravity_limit_started(screen: &VtScreen) -> bool {
+    screen
+        .grid()
+        .iter()
+        .rev()
+        .skip_while(|row| row.iter().all(|cell| *cell == ' '))
+        .take(16)
+        .any(|row| {
+            row.first() == Some(&'⚠')
+                && row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)]
+                    .iter()
+                    .zip("⚠ Individual quota reached.".chars())
+                    .all(|(cell, expected)| *cell == expected)
+        })
+}
+
+/// The validated refusal identity survives a redraw or a rewrapped ID.
+/// Use it only to compare frames in the current session.
+#[must_use]
+pub fn antigravity_limit_id(screen: &VtScreen) -> Option<String> {
+    if !settled(screen) {
+        return None;
+    }
+    let lines = screen.visible_lines();
+    (antigravity_state(&lines, Some(screen.cols())) == AntigravityState::UsageLimitRefusal)
+        .then(|| antigravity_screen::quota_id(&lines))?
+}
+
 /// Classifies Antigravity (`agy`) screen lines directly: the whole of a terminal's screen,
 /// top to bottom, of unknown width.
 #[must_use]
@@ -955,6 +986,10 @@ mod tests {
     #[test]
     fn antigravity_quota_refusal_is_not_an_idle_editor() {
         let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
+        let (partial, _) = frame.split_once("Error ID:").unwrap();
+        let opening = feed_screen(40, 54, partial);
+        assert!(antigravity_limit_started(&opening));
+        assert_eq!(antigravity_limit_id(&opening), None);
         let wide = frame
             .replace("your\r\nsubscription", "your subscription")
             .replace("in\r\n21h4m32s", "in 43s");
@@ -969,7 +1004,13 @@ mod tests {
             let mut screen = feed_screen(14, width, "\x1b[?2026h\x1b[31m");
             screen.feed(text.as_bytes());
             assert_eq!(classify_antigravity(&screen), AntigravityState::Unknown);
+            assert!(antigravity_limit_started(&screen));
+            assert_eq!(antigravity_limit_id(&screen), None);
             screen.feed(b"\x1b[0m\x1b[?2026l");
+            assert_eq!(
+                antigravity_limit_id(&screen).as_deref(),
+                Some("11111111-2222-4333-8444-555555555555-1234")
+            );
             assert_eq!(
                 classify_antigravity(&screen),
                 AntigravityState::UsageLimitRefusal
@@ -995,6 +1036,7 @@ mod tests {
             frame.replace("? for shortcuts", "esc to cancel"),
             frame.split_once("? for shortcuts").unwrap().0.to_owned(),
         ] {
+            assert_eq!(antigravity_limit_id(&feed_screen(14, 80, &other)), None);
             assert_ne!(
                 classify_antigravity(&feed_screen(14, 80, &other)),
                 AntigravityState::UsageLimitRefusal,

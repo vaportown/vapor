@@ -999,11 +999,27 @@ exit 8
     }
 
     fn real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it() {
-        antigravity_quota_to_codex(AgyTurn::Interrupted, b"draft");
+        antigravity_quota_to_codex(AgyTurn::InputAtNotice, b"draft");
     }
 
     fn real_pty_antigravity_quota_preserves_an_open_paste_before_the_first_character() {
-        antigravity_quota_to_codex(AgyTurn::Interrupted, b"\x1b[200~");
+        antigravity_quota_to_codex(AgyTurn::InputAtNotice, b"\x1b[200~");
+    }
+
+    fn real_pty_antigravity_quota_leaves_a_submitted_command_with_the_original() {
+        antigravity_quota_to_codex(AgyTurn::InputAtNotice, b"/new\r");
+    }
+
+    fn real_pty_antigravity_quota_preserves_a_split_paste_marker() {
+        antigravity_quota_to_codex(AgyTurn::InputAtNotice, b"\x1b[20");
+    }
+
+    fn real_pty_antigravity_quota_waits_on_another_profiles_writer() {
+        antigravity_quota_to_codex(AgyTurn::WrongProfile, b"");
+    }
+
+    fn real_pty_antigravity_quota_redraw_after_log_progress_cannot_retry_the_old_refusal() {
+        antigravity_quota_to_codex(AgyTurn::Progress, b"");
     }
 
     /// Type as soon as the notice appears. The client reads the bytes before
@@ -1011,13 +1027,14 @@ exit 8
     struct TypeAtNotice {
         host: SharedBuf,
         keys: &'static [u8],
+        cue: &'static str,
         tx: mpsc::Sender<Vec<u8>>,
     }
 
     impl Write for TypeAtNotice {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let count = self.host.write(bytes)?;
-            if !self.keys.is_empty() && self.host.as_string().contains("Individual quota reached") {
+            if !self.keys.is_empty() && self.host.as_string().contains(self.cue) {
                 self.tx
                     .send(std::mem::take(&mut self.keys).to_vec())
                     .unwrap();
@@ -1034,6 +1051,9 @@ exit 8
         Interrupted,
         RecapOnly,
         Completed,
+        InputAtNotice,
+        WrongProfile,
+        Progress,
     }
 
     fn antigravity_quota_to_codex(turn: AgyTurn, keys: &'static [u8]) {
@@ -1059,15 +1079,32 @@ exit 8
             samples::ANTIGRAVITY_USAGE_LIMIT.replace("\x1b[H", "\x1b[H  Edited parser.rs\r\n\r\n");
         let first = dir.join("first.sh");
         let second = dir.join("second.sh");
-        let (notice, editor) = refusal.split_at(refusal.find("\r\n>").unwrap());
-        let pending = !keys.is_empty() && !keys.ends_with(b"\r");
+        let (split, cue) = if matches!(turn, AgyTurn::Interrupted) {
+            ("⚠", "Edited parser.rs")
+        } else {
+            ("\r\n>", "Individual quota reached")
+        };
+        let (notice, editor) = refusal.split_at(refusal.find(split).unwrap());
+        let pending = matches!(
+            turn,
+            AgyTurn::InputAtNotice | AgyTurn::WrongProfile | AgyTurn::Progress
+        );
         let wait = if pending {
-            "stty min 0 time 8\ndd bs=1 count=1 >> unexpected 2>/dev/null"
+            "stty min 0 time 10\nIFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
         } else {
             "IFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
         };
-        let log = if matches!(turn, AgyTurn::Completed) {
-            let logs = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
+        let log = if matches!(
+            turn,
+            AgyTurn::Completed | AgyTurn::WrongProfile | AgyTurn::Progress
+        ) {
+            let profile = if matches!(turn, AgyTurn::WrongProfile) {
+                dir.join("other/.gemini/antigravity-cli")
+            } else {
+                dir.join(".gemini/antigravity-cli")
+            };
+            let logs =
+                profile.join("brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
             fs::create_dir_all(&logs).unwrap();
             format!(
                 "exec 3>>'{}/transcript.jsonl'\n\
@@ -1077,14 +1114,33 @@ exit 8
         } else {
             String::new()
         };
+        // The first replacement asks the original to record progress and
+        // repaint the same refusal before announcing its empty editor.
+        let (prepare, redraw, interrupt) = if matches!(turn, AgyTurn::Progress) {
+            (
+                "mkfifo repaint ack",
+                r#"IFS= read -r _ < repaint
+printf '{"type":"GENERIC","source":"MODEL","status":"DONE","content":"private edit"}\n' >&3
+printf '%s' "$notice"
+printf '%s' "$editor"
+printf 'done\n' > ack"#,
+                r#"if [ ! -f attempts ]; then
+  printf 'repaint\n' > repaint
+  IFS= read -r _ < ack
+fi
+printf x >> attempts"#,
+            )
+        } else {
+            ("", "", "")
+        };
         // Keep the writer and its process tree stable from the first
         // complete frame until the replacement is admitted.
         write_executable_script(
             &first,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{log}\n: > unexpected\ncat '{}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{log}\n{prepare}\n: > unexpected\nnotice=$(cat '{}')\nprintf '%s' \"$notice\"\n\
                  dd bs=1 count={} > typed 2>/dev/null\neditor=$(cat '{}')\n\
-                 printf '%s' \"$editor\"\n{wait}\ntest ! -s unexpected\n",
+                 printf '%s' \"$editor\"\n{redraw}\n{wait}\ntest ! -s unexpected\n",
                 frame_file(&dir, "notice", notice),
                 keys.len(),
                 frame_file(&dir, "editor-agy", editor)
@@ -1093,7 +1149,7 @@ exit 8
         write_executable_script(
             &second,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{interrupt}\ncat '{}'\n\
                  perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\ncat '{}'\n",
                 frame_file(&dir, "editor", samples::CODEX_IDLE),
                 frame_file(&dir, "working", samples::CODEX_WORKING)
@@ -1112,6 +1168,7 @@ exit 8
         let host = TypeAtNotice {
             host: output.clone(),
             keys,
+            cue,
             tx,
         };
         let outcome = PtySessionRunner::new(config, store)
@@ -1134,7 +1191,15 @@ exit 8
         if pending {
             assert_eq!(outcome.active_provider, ProviderKind::Antigravity);
             assert!(outcome.handoff_receipts.is_empty());
-            assert!(!dir.join("received").exists());
+            assert!(
+                fs::read(dir.join("received"))
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            if matches!(turn, AgyTurn::Progress) {
+                assert_eq!(fs::read(dir.join("attempts")).unwrap(), b"x");
+                return;
+            }
             assert!(
                 !events
                     .lock()
@@ -6159,6 +6224,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
         real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,
         real_pty_antigravity_quota_preserves_an_open_paste_before_the_first_character,
+        real_pty_antigravity_quota_leaves_a_submitted_command_with_the_original,
+        real_pty_antigravity_quota_preserves_a_split_paste_marker,
+        real_pty_antigravity_quota_waits_on_another_profiles_writer,
+        real_pty_antigravity_quota_redraw_after_log_progress_cannot_retry_the_old_refusal,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,

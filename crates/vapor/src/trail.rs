@@ -359,17 +359,7 @@ impl NativeSource {
                 }
                 ProviderKind::Claude if path.parent() == Some(root.as_path()) => Some(stem),
                 ProviderKind::Antigravity if stem == "transcript" => {
-                    let rel = path.strip_prefix(&root).ok()?;
-                    let mut parts = rel.iter();
-                    let id = parts.next().and_then(|s| s.to_str());
-                    if parts.eq([".system_generated", "logs", "transcript.jsonl"]
-                        .iter()
-                        .map(std::ffi::OsStr::new))
-                    {
-                        id
-                    } else {
-                        None
-                    }
+                    antigravity_transcript_id(&root, &path)
                 }
                 _ => None,
             };
@@ -384,6 +374,19 @@ impl NativeSource {
         }
         (matches.len() == 1).then(|| matches.pop_first()).flatten()
     }
+}
+
+/// Both paths are canonical. A transcript in another profile, a nested
+/// directory, or a different stream cannot identify this conversation.
+pub(crate) fn antigravity_transcript_id<'a>(
+    brain: &std::path::Path,
+    path: &'a std::path::Path,
+) -> Option<&'a str> {
+    let mut parts = path.strip_prefix(brain).ok()?.iter();
+    let id = parts.next()?.to_str()?;
+    (vapor_providers::trail::uuid(id)
+        && parts.eq([".system_generated", "logs", "transcript.jsonl"].map(std::ffi::OsStr::new)))
+    .then_some(id)
 }
 
 pub(crate) fn codex_subscription_rollout(path: &std::path::Path, id: &str, cwd: &str) -> bool {

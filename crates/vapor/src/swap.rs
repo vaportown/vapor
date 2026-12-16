@@ -3550,6 +3550,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut limit_input = None;
         let mut warning_selection = None;
         let mut writer_recheck: Option<WriterRecheck> = None;
+        let mut agy_limit = AntigravityLimit::default();
         let mut pending_handoff: Option<PendingHandoff> = None;
         let mut last_work_input = router.input_generation();
         let mut seen_conversation_resets = router.conversation_resets(active.provider);
@@ -3895,6 +3896,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // on a screen layout the VT classifier did not recognize.
             let input_at_detection = router.input_generation();
             let selection = router.selection();
+            if active.provider == ProviderKind::Antigravity
+                && agy_limit.observe(
+                    &active.screen,
+                    view.classification,
+                    before_selection.generation,
+                )
+            {
+                limit = LimitLatch::default();
+                writer_recheck = None;
+                park = None;
+                suppressed_limit_epoch = None;
+            }
             // Keep the first input boundary across writer retries and a
             // second walk of the pool. A later key belongs to this client.
             let warning = is_codex_warning(view.classification);
@@ -3990,6 +4003,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
                         && untouched
                         && router.can_leave_limit(active.provider)
+                        && (active.provider != ProviderKind::Antigravity
+                            || (agy_limit.generation == Some(selection.generation)
+                                && selection.current()))
                         && warning_settled
                         && writer_recheck.is_none_or(|retry| now_for_limit >= retry.next)
                         && !limit.walked =>
@@ -4008,15 +4024,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if transcript_failure_id.is_none() && active.provider == ProviderKind::Codex {
                     failures.refresh_for_screen(active.last_output);
                 }
-                let active_conversation = if active.provider == ProviderKind::Claude {
-                    failures.resolve_path(active.last_output)
-                } else {
-                    failures.active_path()
+                let misses = writer_recheck.take().map_or(0, |retry| retry.misses);
+                let active_conversation = match active.provider {
+                    ProviderKind::Claude => failures.resolve_path(active.last_output),
+                    ProviderKind::Codex => failures.active_path(),
+                    ProviderKind::Antigravity => match failures.antigravity_conversation() {
+                        Ok(path) if path.is_some() || !agy_limit.writer_seen => path,
+                        _ => {
+                            writer_recheck = WriterRecheck::after_miss(
+                                misses,
+                                self.config.pace.output_quiet,
+                                selection.generation,
+                                view.classification,
+                            );
+                            if writer_recheck.is_none() {
+                                suppressed_limit_epoch = Some(screen_epoch);
+                            }
+                            continue;
+                        }
+                    },
                 };
                 // Before Enter the request cannot have run. After Enter a late
                 // writer distinguishes a refusal from partial or completed work.
                 // Recheck both the screen and the owner on each observation.
-                let misses = writer_recheck.take().map_or(0, |retry| retry.misses);
                 if transcript_failure_id.is_none()
                     && active_conversation.is_none()
                     && active.provider == ProviderKind::Codex
@@ -4273,10 +4303,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // recovered client at a limit that it already left.
                     park = None;
                     parked_transcript_failure = None;
-                    // Input or transcript progress can precede its echo. Wait
-                    // for another frame before acting on an Antigravity refusal.
-                    suppressed_limit_epoch =
-                        (active.provider == ProviderKind::Antigravity).then_some(screen_epoch);
+                    suppressed_limit_epoch = None;
+                    if active.provider == ProviderKind::Antigravity {
+                        if matches!(delivery, SwitchDelivery::RecheckLog) {
+                            agy_limit.writer_seen = true;
+                        } else {
+                            // An identical redraw, even split by a resize,
+                            // cannot undo input or recorded progress.
+                            agy_limit.generation = None;
+                        }
+                    }
                     view = ScreenView::read(&active);
                     if matches!(delivery, SwitchDelivery::RecheckLog)
                         && let Some(observed) = &mut limit.codex_limit
@@ -4289,6 +4325,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    agy_limit = AntigravityLimit::default();
                     if let Some(recorder) = &mut recovery {
                         recorder.follow(
                             &self.config,
@@ -5505,6 +5542,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         let progress = active.native_progress;
         let dialog_progress = active.native_dialog_progress;
+        let agy_id = (active.provider == ProviderKind::Antigravity)
+            .then(|| vapor_vt::antigravity_limit_id(&active.screen))
+            .flatten();
 
         while let Some(effect) = queue.pop_front() {
             match effect {
@@ -5771,6 +5811,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 );
                                 is_limit_state(check_view.classification).is_some()
                                     && router.can_leave_limit(active.provider)
+                                    && (active.provider != ProviderKind::Antigravity
+                                        || (agy_id.is_some()
+                                            && vapor_vt::antigravity_limit_id(&active.screen)
+                                                == agy_id))
                                     && is_codex_warning(check_view.classification)
                                         == evidence.warning
                                     && active.limit_activity_allows(check_view.classification)
@@ -5793,12 +5837,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     && !router.has_draft()
                             }
                         };
+                    let mut agy_writer_appeared = false;
                     let conversation_changed = match active.provider {
                         ProviderKind::Claude => {
                             evidence.reader.named_claude_path().as_deref() != evidence.source.path
                         }
                         ProviderKind::Antigravity => {
-                            evidence.reader.active_path().as_deref() != evidence.source.path
+                            match evidence.reader.antigravity_conversation() {
+                                Ok(current) => {
+                                    agy_writer_appeared =
+                                        current.is_some() && evidence.source.path.is_none();
+                                    current.as_deref() != evidence.source.path
+                                }
+                                Err(_) => true,
+                            }
                         }
                         ProviderKind::Codex => false,
                     };
@@ -5856,7 +5908,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     } else {
                         outcome = WalkOutcome::Withdrawn;
-                        if transcript_advanced && active.provider == ProviderKind::Codex {
+                        if (transcript_advanced && active.provider == ProviderKind::Codex)
+                            || (still_limited && agy_writer_appeared)
+                        {
                             delivered = SwitchDelivery::RecheckLog;
                         }
                     }
@@ -7369,21 +7423,9 @@ fn owned_conversation(files: Vec<PathBuf>, provider: ProviderKind, cwd: &str) ->
                     })
                     .unwrap_or(false)
             }
-            ProviderKind::Antigravity => {
-                stem == "transcript"
-                    && path
-                        .ancestors()
-                        .nth(1)
-                        .and_then(|d| d.file_name())
-                        .and_then(|n| n.to_str())
-                        == Some("logs")
-                    && path
-                        .ancestors()
-                        .nth(2)
-                        .and_then(|d| d.file_name())
-                        .and_then(|n| n.to_str())
-                        == Some(".system_generated")
-            }
+            // Antigravity also needs the account's brain directory and
+            // distinguishes a missing log from conflicting observations.
+            ProviderKind::Antigravity => false,
         };
         // One process may serve two primary conversations. Neither the latest
         // write nor the name of the file proves which owns the visible editor.
@@ -7557,6 +7599,9 @@ fn safe_no_symlink_file(root: &Path, components: &[&str]) -> Option<PathBuf> {
         .map(|_| path)
 }
 
+#[derive(Debug)]
+struct UnverifiedWriter;
+
 /// Reads the latest failed or completed turn from the conversation the active client is writing.
 struct FailureReader {
     provider: ProviderKind,
@@ -7601,16 +7646,15 @@ impl FailureReader {
     }
 
     fn set_native_id(&mut self, native_id: Option<&str>) {
+        if self.provider == ProviderKind::Antigravity && self.native_id.as_deref() != native_id {
+            self.probed_output = None;
+        }
         self.native_id = native_id.map(str::to_owned);
     }
 
     fn active_path(&self) -> Option<PathBuf> {
         if self.provider == ProviderKind::Antigravity {
-            // A first refusal may arrive before any probe. A previous probe
-            // may belong to the conversation the person just left.
-            return self
-                .named_antigravity_path()
-                .or_else(|| self.current_writer());
+            return self.antigravity_conversation().ok().flatten();
         }
         let path = if self.provider == ProviderKind::Codex {
             self.tree_path.as_ref()
@@ -7714,11 +7758,9 @@ impl FailureReader {
         if self.provider == ProviderKind::Claude {
             return self.named_claude_path();
         }
-        let pid = self.child_pid?;
         if self.probed_output != Some(last_output) {
             self.probed_output = Some(last_output);
-            self.tree_path =
-                child_open_conversation(pid, self.provider, &self.cwd, self.config_dir.as_deref());
+            self.tree_path = self.active_path();
         }
         self.tree_path.clone().filter(|path| path.is_file())
     }
@@ -7758,7 +7800,7 @@ impl FailureReader {
 
     fn conversation_for_completed_turn(&mut self, last_output: Instant) -> Option<PathBuf> {
         match self.provider {
-            ProviderKind::Claude => self.resolve_path(last_output),
+            ProviderKind::Claude | ProviderKind::Antigravity => self.resolve_path(last_output),
             ProviderKind::Codex => {
                 if let Some(path) = self.resolve_path(last_output) {
                     self.last_verified_codex = Some(path.clone());
@@ -7774,10 +7816,45 @@ impl FailureReader {
                         .map(|_| path.clone())
                 })
             }
-            ProviderKind::Antigravity => self
-                .named_antigravity_path()
-                .or_else(|| self.resolve_path(last_output)),
         }
+    }
+
+    /// The active writer can move before the native ID changes. Only a
+    /// complete scan without a writer permits falling back to the named log
+    /// or to a screen-only switch.
+    fn antigravity_conversation(&self) -> Result<Option<PathBuf>, UnverifiedWriter> {
+        let Some(pid) = self.child_pid else {
+            return Ok(self.named_antigravity_path());
+        };
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let scan = match tree_writer_scan(pid, deadline) {
+            WriterScan::Incomplete => tree_writer_scan(pid, deadline),
+            scan => scan,
+        };
+        self.antigravity_writer(scan.into_files().ok_or(UnverifiedWriter)?)
+    }
+
+    fn antigravity_writer(&self, files: Vec<PathBuf>) -> Result<Option<PathBuf>, UnverifiedWriter> {
+        let mut active = None;
+        for file in files {
+            if !file.ends_with(".system_generated/logs/transcript.jsonl") {
+                continue;
+            }
+            let brain = self
+                .agy_brain
+                .as_ref()
+                .and_then(|root| root.canonicalize().ok())
+                .ok_or(UnverifiedWriter)?;
+            let path = file.canonicalize().map_err(|_| UnverifiedWriter)?;
+            if !file.symlink_metadata().is_ok_and(|m| m.is_file())
+                || crate::trail::antigravity_transcript_id(&brain, &path).is_none()
+                || active.as_ref().is_some_and(|held| held != &path)
+            {
+                return Err(UnverifiedWriter);
+            }
+            active = Some(path);
+        }
+        Ok(active.or_else(|| self.named_antigravity_path()))
     }
 
     fn named_antigravity_path(&self) -> Option<PathBuf> {
@@ -8282,6 +8359,43 @@ fn is_codex_warning(cls: ScreenClassification) -> bool {
         cls,
         ScreenClassification::Codex(CodexState::RateLimitWarning)
     )
+}
+
+/// A partial notice already gives the person a chance to type. Keep that
+/// first input boundary until a different refusal arrives. Neither a clear
+/// nor a rewrap makes an interrupted switch eligible again.
+#[derive(Default)]
+struct AntigravityLimit {
+    drawing: Option<u64>,
+    id: Option<String>,
+    generation: Option<u64>,
+    writer_seen: bool,
+}
+
+impl AntigravityLimit {
+    fn observe(&mut self, screen: &VtScreen, cls: ScreenClassification, input: u64) -> bool {
+        if cls != ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) {
+            if vapor_vt::antigravity_limit_started(screen) {
+                self.drawing.get_or_insert(input);
+            } else if at_work(cls)
+                || cls == ScreenClassification::Antigravity(AntigravityState::EmptyInputBox)
+            {
+                self.drawing = None;
+            }
+            return false;
+        }
+        let Some(id) = vapor_vt::antigravity_limit_id(screen) else {
+            return false;
+        };
+        let first = self.drawing.take().unwrap_or(input);
+        if self.id.as_ref() == Some(&id) {
+            return false;
+        }
+        self.id = Some(id);
+        self.generation = Some(first);
+        self.writer_seen = false;
+        true
+    }
 }
 
 fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
@@ -10456,6 +10570,38 @@ mod tests {
         reader.set_native_id(Some(current));
         assert_eq!(reader.active_path().as_deref(), Some(path.as_path()));
 
+        // The old ID can survive /new and switching sessions. Keep both
+        // files in place and have the client hold the second open for writes.
+        let live =
+            profile.join("brain/11111111-2222-4333-8444-000000000003/.system_generated/logs");
+        fs::create_dir_all(&live).unwrap();
+        let live = live.join("transcript.jsonl");
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(fs::File::create(&live).unwrap())
+            .spawn()
+            .unwrap();
+        reader.child_pid = Some(child.id());
+        let observed = reader.active_path();
+        child.wait().unwrap();
+        reader.child_pid = None;
+        assert_eq!(observed, Some(live.canonicalize().unwrap()));
+        assert!(
+            reader
+                .antigravity_writer(vec![path.clone(), live.clone()])
+                .is_err()
+        );
+        assert_eq!(
+            reader
+                .antigravity_writer(vec![live.clone(), live.clone()])
+                .unwrap(),
+            observed
+        );
+        assert_eq!(
+            reader.antigravity_writer(Vec::new()).unwrap(),
+            Some(path.clone())
+        );
+
         let action = stage::HandoffAction::Resume;
         let bundle = claude::ClaudeAdapter::build_session_handoff(
             &SessionId("fixture".into()),
@@ -10487,6 +10633,36 @@ mod tests {
             carry().is_none(),
             "do not replay the previous client's work"
         );
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn an_interrupted_antigravity_switch_waits_for_a_different_refusal() {
+        let mut limit = AntigravityLimit::default();
+        let mut screen = VtScreen::new(16, 54, 0);
+        let mut draw = |state: &mut AntigravityLimit, bytes: &[u8], input| {
+            screen.feed(bytes);
+            state.observe(
+                &screen,
+                classify(vapor_vt::ProviderKind::Antigravity, &screen),
+                input,
+            )
+        };
+        let notice = vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT;
+        assert!(draw(&mut limit, notice.as_bytes(), 1));
+        limit.generation = None; // The original recorded progress.
+        assert!(!draw(&mut limit, b"\x1b[2J\x1b[H", 2));
+        let wrapped = notice.replace("555555555555", "555555\r\n555555");
+        let (start, end) = wrapped.split_at(wrapped.find("Error ID:").unwrap());
+        assert!(!draw(&mut limit, start.as_bytes(), 2));
+        assert!(!draw(&mut limit, end.as_bytes(), 3));
+        assert_eq!(limit.generation, None);
+        assert!(draw(
+            &mut limit,
+            notice.replace("-1234", "-1235").as_bytes(),
+            4
+        ));
+        assert_eq!(limit.generation, Some(4));
     }
 
     fn idle_handoff_client() -> (LivePty, ScriptedReader, BufWriter, Pace) {

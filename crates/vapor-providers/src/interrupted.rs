@@ -733,38 +733,65 @@ pub fn handoff_progress(
                 Some("attachment" | "queue-operation") => return Unknown,
                 _ => {}
             },
-            ProviderKind::Antigravity => {
-                use crate::completed_turn::{
-                    agy_content_truncated, agy_has_tool_calls, agy_step_text,
-                };
-                if agy_checkpoint(&row)
-                    || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
-                {
-                    continue;
-                }
-                if at.is_none() || row["status"] != "DONE" || !row["error"].is_null() {
-                    return Unknown;
-                }
-                return match (row["type"].as_str(), row["source"].as_str()) {
-                    (Some("USER_INPUT"), Some("USER_EXPLICIT" | "USER"))
-                        if !agy_content_truncated(&row) =>
-                    {
-                        agy_step_text(&row).map_or(Unknown, request)
-                    }
-                    (Some("PLANNER_RESPONSE"), Some("MODEL")) if agy_has_tool_calls(&row) => {
-                        Advanced
-                    }
-                    (Some("PLANNER_RESPONSE" | "GENERIC"), Some("MODEL"))
-                        if agy_step_text(&row).is_some() =>
-                    {
-                        Advanced
-                    }
-                    _ => Unknown,
-                };
-            }
+            ProviderKind::Antigravity => match agy_handoff_step(&row) {
+                Some(AgyStep::Ignore) => continue,
+                Some(AgyStep::Request(text)) => return request(text),
+                Some(AgyStep::Tool | AgyStep::Answer) => return Advanced,
+                None => return Unknown,
+            },
         }
     }
     Unknown
+}
+
+enum AgyStep<'a> {
+    Ignore,
+    Request(&'a str),
+    Tool,
+    Answer,
+}
+
+fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
+    use crate::completed_turn::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+    if agy_checkpoint(row)
+        || agy_cause(row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
+    {
+        return Some(AgyStep::Ignore);
+    }
+    record_ms(&row["created_at"])?;
+    if row["status"] != "DONE" || !row["error"].is_null() {
+        return None;
+    }
+    match (row["type"].as_str()?, row["source"].as_str()?) {
+        ("USER_INPUT", "USER_EXPLICIT" | "USER") if !agy_content_truncated(row) => {
+            Some(AgyStep::Request(agy_step_text(row)?))
+        }
+        ("PLANNER_RESPONSE", "MODEL") if agy_has_tool_calls(row) => Some(AgyStep::Tool),
+        ("GENERIC", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Tool),
+        ("PLANNER_RESPONSE", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Answer),
+        _ => None,
+    }
+}
+
+/// Return only whether the current tool work belongs to the unique prior
+/// handoff. An answer or a different request ends that association.
+pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
+    if !tail.ends_with('\n') {
+        return false;
+    }
+    let mut worked = false;
+    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        match agy_handoff_step(&row) {
+            Some(AgyStep::Ignore) => {}
+            Some(AgyStep::Tool) => worked = true,
+            Some(AgyStep::Request(text)) => return worked && text == prompt,
+            Some(AgyStep::Answer) | None => return false,
+        }
+    }
+    false
 }
 
 /// Antigravity says a dropped stream at the start of its error. Its other causes can come

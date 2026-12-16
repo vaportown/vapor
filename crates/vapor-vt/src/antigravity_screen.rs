@@ -305,7 +305,7 @@ fn quota_refusal(before: &[String]) -> bool {
     {
         return false;
     }
-    let Some(id) = block.iter().position(|row| row.starts_with("Error ID:")) else {
+    let Some(id) = block.iter().position(|row| row.starts_with(ID_LABEL)) else {
         return false;
     };
     let mut words = block[..id].iter().flat_map(|line| line.split_whitespace());
@@ -331,18 +331,32 @@ fn quota_refusal(before: &[String]) -> bool {
     time.is_empty() && error_id(&block[id..])
 }
 
+const ID_LABEL: &str = "Error ID:";
+
+fn error_id_parts(rows: &[String]) -> Option<impl Iterator<Item = &str>> {
+    let (line, rest) = rows.split_first()?;
+    let first = line.strip_prefix(ID_LABEL)?.trim();
+    Some(
+        std::iter::once(first).chain(
+            rest.iter()
+                .map(|row| row.trim_end())
+                .take_while(|row| !row.is_empty()),
+        ),
+    )
+}
+
+/// Called after the complete notice and composer have been recognized.
+pub(crate) fn quota_id(lines: &[String]) -> Option<String> {
+    let start = lines.iter().rposition(|line| line.starts_with(ID_LABEL))?;
+    Some(error_id_parts(&lines[start..])?.collect())
+}
+
 /// Antigravity appends the decimal step number to an error UUID.
 fn error_id(rows: &[String]) -> bool {
-    let Some((line, rest)) = rows.split_first() else {
+    let Some(parts) = error_id_parts(rows) else {
         return false;
     };
-    let Some(first) = line.strip_prefix("Error ID:") else {
-        return false;
-    };
-    let mut id = first
-        .trim()
-        .bytes()
-        .chain(rest.iter().flat_map(|row| row.trim_end().bytes()));
+    let mut id = parts.flat_map(str::bytes);
     for i in 0..37 {
         let valid = match i {
             8 | 13 | 18 | 23 | 36 => id.next() == Some(b'-'),
