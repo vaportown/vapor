@@ -953,7 +953,7 @@ fn pool_withholds_reset_hints_and_shortcuts_for_an_unavailable_reading() {
             state.update_snapshot(newer);
             assert_eq!(state.selected_account_record().unwrap().label, "codex-beta");
             assert_eq!(state.handle_key(KeyCode::Char('r')), None);
-            state.status_message = None;
+            assert!(state.status_message.is_none());
             let text = if width == 58 && observed == NOW {
                 let capture = checkpoint(&state, width, "pool-signed-out.svg");
                 assert!(
@@ -1105,4 +1105,88 @@ fn inactive_pool_details_use_the_text_color_in_both_panes() {
         }
         state.handle_key(KeyCode::Tab);
     }
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn live_pool_ages_from_the_host_snapshot_while_the_feed_stays_connected() {
+    use std::time::{Duration, Instant};
+    use vapor_proto::PoolEvent;
+    use vapor_tui::surface_feed::{SurfaceProjection, SurfaceUpdate};
+
+    let start = Instant::now();
+    let mut feed = SurfaceProjection::default();
+    let pool = sample_snapshot();
+    let mut state = TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    state.handle_key(KeyCode::Down);
+    let mut view = Terminal::new(TestBackend::new(54, 24)).unwrap();
+    let mut paint = |state: &mut TuiState, elapsed| {
+        state.advance_pool_clock(start + Duration::from_secs(elapsed));
+        view.draw(|f| draw_frame(f, state)).unwrap();
+        buffer_to_string(&view)
+    };
+    let mut push = |state: &mut TuiState, sequence, event: PoolEvent| {
+        let frame = serde_json::json!({"kind":"event", "sequence": sequence, "body":event});
+        assert_eq!(
+            feed.receive(state, &serde_json::to_vec(&frame).unwrap())
+                .unwrap(),
+            SurfaceUpdate::Applied
+        );
+    };
+    assert!(paint(&mut state, 0).contains("5m05s"));
+    let mut account = pool.accounts[0].clone();
+    let mut usage = account.usage.clone().unwrap();
+    usage.observed_at_secs = NOW + 1;
+    usage.five_hour.as_mut().unwrap().used = BasisPoints::from_percent(29);
+    usage.weekly.as_mut().unwrap().resets_at_secs = Some(NOW + 3);
+    push(
+        &mut state,
+        1,
+        PoolEvent::UsageObserved {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            usage: usage.clone(),
+        },
+    );
+    let live = paint(&mut state, 1);
+    assert!(
+        live.contains("71%") && live.contains("5m04s") && live.contains("r reset"),
+        "{live}"
+    );
+    assert!(matches!(
+        state.handle_key(KeyCode::Char('r')),
+        Some(TuiAction::OpenResetUrl(_))
+    ));
+    let expired = paint(&mut state, 3);
+    let row = expired.lines().find(|s| s.contains("codex-beta")).unwrap();
+    assert!(row.contains("71%") && row.contains("n/a"), "{expired}");
+
+    usage.observed_at_secs = NOW + 3600;
+    account.usage = Some(usage);
+    push(&mut state, 2, PoolEvent::AccountUpdated(account));
+    let future = paint(&mut state, 4);
+    assert!(
+        !future.contains("r reset") && !future.contains("71%") && future.contains("5m01s"),
+        "{future}"
+    );
+    assert_eq!(state.handle_key(KeyCode::Char('r')), None);
+    assert_eq!(state.snapshot.generated_at_secs, NOW);
+
+    let mut fresh = pool;
+    fresh.generated_at_secs = NOW + 5;
+    push(&mut state, 3, PoolEvent::Snapshot(fresh));
+    let resumed = paint(&mut state, 5);
+    assert!(
+        resumed.contains("5m00s") && resumed.contains("r reset"),
+        "{resumed}"
+    );
+    assert!(paint(&mut state, 6).contains("4m59s"));
+    assert!(paint(&mut state, 5).contains("4m59s"));
+
+    let mut undated = state.snapshot.clone();
+    undated.generated_at_secs = 0;
+    state.update_snapshot(undated);
+    paint(&mut state, 7);
+    assert!(!paint(&mut state, NOW + 10).contains("r reset"));
+    assert_eq!(state.handle_key(KeyCode::Char('r')), None);
 }

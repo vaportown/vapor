@@ -8,6 +8,7 @@ pub(crate) mod mission;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
+use std::time::Instant;
 use vapor_app_core::{
     InputMode, KeyIntent, KeyStroke, SessionBrowser, SessionPresentation, WorkspaceTab,
     resolve_key_intent,
@@ -86,6 +87,8 @@ pub struct TuiState {
     pub(crate) apps: Option<crate::local_apps::AppsPage>,
     pub(crate) apps_worker: crate::local_apps::Worker,
     pub snapshot: PoolSnapshot,
+    pool_anchor: Option<Instant>,
+    pool_age_secs: u64,
     pub(crate) keep_awake: Option<crate::keep_awake::Status>,
     pub(crate) keep_awake_request: Option<bool>,
     pub workspace: WorkspaceTab,
@@ -280,6 +283,8 @@ impl TuiState {
             apps: None,
             apps_worker: Default::default(),
             snapshot,
+            pool_anchor: None,
+            pool_age_secs: 0,
             keep_awake: None,
             keep_awake_request: None,
             workspace: WorkspaceTab::Pool,
@@ -349,6 +354,22 @@ impl TuiState {
         }
     }
 
+    /// Advance the display from the last host clock sample. A usage event
+    /// cannot move that clock, even if its reading is dated in the future.
+    pub fn advance_pool_clock(&mut self, now: Instant) {
+        let anchor = *self.pool_anchor.get_or_insert(now);
+        self.pool_age_secs = self
+            .pool_age_secs
+            .max(now.saturating_duration_since(anchor).as_secs());
+    }
+
+    pub(crate) fn pool_now_secs(&self) -> u64 {
+        match self.snapshot.generated_at_secs {
+            0 => 0,
+            sample => sample.saturating_add(self.pool_age_secs),
+        }
+    }
+
     pub fn update_snapshot(&mut self, snapshot: PoolSnapshot) {
         self.change_pool(|pool| *pool = snapshot);
     }
@@ -373,7 +394,12 @@ impl TuiState {
         } else {
             (None, None)
         };
+        let sample = self.snapshot.generated_at_secs;
         let result = change(&mut self.snapshot);
+        if self.snapshot.generated_at_secs != sample {
+            self.pool_anchor = None;
+            self.pool_age_secs = 0;
+        }
         if let Some((id, host)) = harness
             && let Some(index) = self.ranked_accounts().iter().position(|row| {
                 row.id == id && row.host_id.as_ref().or(row.pinned_host.as_ref()) == host.as_ref()
@@ -397,6 +423,7 @@ impl TuiState {
     /// Rank within each provider using the same snapshot as the router.
     // spec[impl harness.provider.grouping-everywhere]
     pub fn ranked_accounts(&self) -> Vec<&AccountRecord> {
+        // Rerank with a host update. A clock tick must not change the selected row.
         let ranked = rank_accounts(&self.snapshot.accounts, self.snapshot.generated_at_secs);
         // Each provider takes one pass, in order of its best ranked harness.
         let mut grouped = Vec::with_capacity(ranked.len());
@@ -1872,14 +1899,15 @@ impl TuiState {
     }
 
     pub(crate) fn can_reset(&self, account: &AccountRecord) -> bool {
-        observed_usage(account, self.snapshot.generated_at_secs)
+        observed_usage(account, self.pool_now_secs())
             .is_some_and(|usage| usage.earned_reset_available)
     }
 
     fn try_open_reset_url(&mut self) -> Option<TuiAction> {
         let selected = self.selected_account_record()?;
         if !self.can_reset(selected) {
-            self.status_message = Some(format!("No earned reset available for {}", selected.label));
+            // A persistent notice would hide the shortcut when a live reading restores it.
+            self.status_message = None;
             return None;
         }
 

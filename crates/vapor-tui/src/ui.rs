@@ -435,7 +435,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
         note.push_str(provider(selected.provider).1);
     }
     if !meters {
-        let [short, week] = meter_values(selected, state.snapshot.generated_at_secs);
+        let [short, week] = meter_values(selected, state.pool_now_secs());
         if !note.is_empty() {
             note.push(' ');
         }
@@ -492,7 +492,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
         );
         row.push(readiness_badge_cell(&acc.readiness));
         if meters {
-            for used in meter_values(acc, state.snapshot.generated_at_secs) {
+            for used in meter_values(acc, state.pool_now_secs()) {
                 row.push(quota_cell(used, full));
             }
         }
@@ -597,7 +597,7 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     // six for TTL, and three gaps. Below that, follow the highlighted row.
     let show_ttl = area.width >= 34;
     let ttl = |expires_at: u64| {
-        let seconds = expires_at.saturating_sub(state.snapshot.generated_at_secs);
+        let seconds = expires_at.saturating_sub(state.pool_now_secs());
         let tone = match seconds {
             0 => LIMITED,
             1..60 => WARN,
