@@ -246,7 +246,7 @@ A Mission gives one or more sessions a goal. A session is one conversation with 
 
 Suppose you want to keep the first exercise in a synthesizer guide playable. One session might fix a renamed preset. Give the Mission a trigger to check the exercise after each release. The Mission keeps your brief and the progress from each pass. A [Workflow](docs/public-workflows.md) describes the steps you can reuse across guides.
 
-In [Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/latest), open **Sessions**. For a blank brief, choose **New Mission** above the grid. To copy a draft into the brief, open **New session** and type a prompt without attachments. Then choose **New Mission**. [Review the project, fuel, and trigger](docs/missions.md#start-the-first-pass) before saving.
+In [Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/latest), open **Sessions**. With an empty prompt, choose **New Mission** above the grid for a blank brief. To copy a draft into the brief, open **New session** and type a prompt without attachments. Then choose **New Mission**. [Review the project, fuel, and trigger](docs/missions.md#start-the-first-pass) before saving.
 
 Missions require Vapor 0.7.0 or later on the project’s host. To run a pass, the daemon needs Rex and an eligible harness.
 

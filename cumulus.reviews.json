@@ -321,7 +321,7 @@
     "assessment": "supported",
     "date": "2026-12-16",
     "evidence": "MainSidebarView, MainWindowView, MissionWorkspaceModel, and the 30 passing MissionRecoveryTests match Vapor for Mac 0.14.53 (97446145). The grid offers New Mission. Only a complete unchanged text draft can seed the brief. The CLI reads the source session project and path. On f0b06fde with this change, the terminal kept the title and prompt at 30, 54, and 110 columns. In Rex a moved folder before and during submission required a fresh choice. Reloading an empty list recovered the draft. Losing the reply and retrying produced one manual Mission and zero workers.",
-    "fingerprint": "40289d0c160b0c4516f2e461eb70caffeb63a61471241edfebbc184040e27b71"
+    "fingerprint": "cfd9980d84ad2524a8d90415e9c05e1f92aea94684a83f5535a389aaf482999f"
   },
   "mission.effort": {
     "assessment": "supported",
