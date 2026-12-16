@@ -2583,8 +2583,6 @@
         {"path": "scripts/test-mission-lifecycle.py", "line": "assert len((home/\"wrappers\").read_text().splitlines())==3"}
       ],
       "targets": [
-        {"path": "README.md", "quote": "A Mission gives one or more sessions", "context": "line"},
-        {"path": "README.md", "quote": "Suppose you want to keep the first exercise", "context": "line"},
         {"path": "docs/missions.md", "quote": "A **Mission** keeps that responsibility", "context": "line"},
         {"path": "crates/vapor/src/guide.md", "quote": "A trail is the record of a session", "context": "line"},
         {"path": "docs/mission-delivery.md", "quote": "Missions give a project a standing brief", "context": "line"},
@@ -2617,8 +2615,6 @@
         {"path": "crates/vapor/src/client.rs", "line": "let mut path = format!(\"/v1/missions?limit={limit}\");"}
       ],
       "targets": [
-        {"path": "README.md", "quote": "Missions require Vapor", "context": "line"},
-        {"path": "README.md", "quote": "Run `vapor mission setup` in your project", "context": "line"},
         {"path": "docs/missions.md", "quote": "Use Vapor 0.7.0 or later", "context": "line"},
         {"path": "docs/missions.md", "quote": "Run `vapor mission create` from a project", "context": "line"},
         {"path": "crates/vapor/src/mission.rs", "quote": "For a guided setup, run vapor mission setup", "context": "line"},

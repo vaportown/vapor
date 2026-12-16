@@ -397,9 +397,9 @@
   },
   "mission.sessions": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Pinned glossary and trail.identity.one-per-session, plus the 64a66dc Mission replay. The session definition allows a harness switch. Separate passes shared the saved brief and checkpoint goals and ran in separate sessions. One trail per session is accepted. Stable trail identifiers across switches are proposed. A native client identifier alone does not establish that property.",
-    "fingerprint": "0de1180ada5c89c0343e261bb6217fa4a00915204495843874b4f2a66b0ef800"
+    "date": "2026-12-16",
+    "evidence": "Pinned glossary and trail.identity.one-per-session, plus the 64a66dc Mission replay. The session definition allows a harness switch. Separate passes shared the saved brief and checkpoint goals and ran in separate sessions. One trail per session is accepted. Stable trail identifiers across switches are proposed. A native client identifier alone does not establish that property. The two README paragraphs now carry inline markers. All 1,753 cases, including edits to those lines, pass in the pinned and installed versions of Cumulus.",
+    "fingerprint": "33d468a845bb1ff2569f71b16d31687c453908dac0ea9858c99ce427d603a817"
   },
   "mission.shares": {
     "assessment": "supported",
@@ -416,8 +416,8 @@
   "mission.start": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Vapor 0.7.0 (b66e00d3), mission.rs, state.rs, and the Rex installation guide (macOS 15). The interview asks for the brief, daily fuel, cap, estimate, and first wake. The CLI on f0b06fde with this change explained five invalid directory and project choices against both 0.7.39 and the local host. The matching checkout appeared once in the list. The lifecycle replay reserved one pass before an eligible harness existed, restarted the host, added the harness, and ran the same pass once.",
-    "fingerprint": "92b12889aa2541cdc089f4a8ba257c13c091c172ab57fcdbe41df0620df7eb43"
+    "evidence": "Vapor 0.7.0 (b66e00d3), mission.rs, state.rs, and the Rex installation guide (macOS 15). The interview asks for the brief, daily fuel, cap, estimate, and first wake. The CLI on f0b06fde with this change explained five invalid directory and project choices against both 0.7.39 and the local host. The matching checkout appeared once in the list. The lifecycle replay reserved one pass before an eligible harness existed, restarted the host, added the harness, and ran the same pass once. The two README paragraphs now carry inline markers. All 1,753 cases, including edits to those lines, pass in the pinned and installed versions of Cumulus.",
+    "fingerprint": "2a8b308e8537c8dc6b0a97996e0c499ae4a6d9ffa17e02720d6c069984628b12"
   },
   "mission.table": {
     "assessment": "supported",
