@@ -81,7 +81,7 @@ async fn reviewed(
         crate::blocking::run(move || work(&state.vapor_store().map_err(|e| e.to_string())?)).await;
     match done.unwrap_or_else(|_| Err(String::new())) {
         Ok(view) => {
-            // A held answer choice became local, and its Mission is due.
+            // An upload change can make a held answer choice local and its Mission due.
             wake.mission_wake().notify_one();
             Json(view).into_response()
         }

@@ -228,14 +228,27 @@ fn initialize(conn: &SqliteConn) -> Result<(), String> {
         "INSERT OR IGNORE INTO _vapor_upload_grant(id) VALUES(1)",
         &[],
     )?;
-    Ok(())
+    owe_wake(conn)
 }
 
 /// A change to the approved uploads can make a waiting answer choice local.
 /// Schedule its Mission after that change commits: a Forum row that cannot
-/// be read must not undo a withdrawal.
+/// be read must not undo a withdrawal. The change records that the wake is
+/// owed, and a wake that fails is tried again at the next preview.
 fn wake(conn: &SqliteConn) {
-    let _ = conn.with_tx(crate::forum_answers::wake_local);
+    let _ = conn.with_tx(|conn| {
+        crate::forum_answers::wake_local(conn)?;
+        conn.execute_cached("DELETE FROM _vapor_meta WHERE key='mission_wake_owed'", &[])
+            .map(drop)
+    });
+}
+
+fn owe_wake(conn: &SqliteConn) -> Result<(), String> {
+    conn.execute_cached(
+        "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('mission_wake_owed','1')",
+        &[],
+    )
+    .map(drop)
 }
 
 const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
@@ -428,7 +441,16 @@ impl VaporStore {
             .is_empty()
         {
             guard.conn.with_tx(initialize)?;
-            // Adoption holds every queued edit.
+        }
+        // Adoption holds every queued edit. An earlier wake may have failed.
+        if !guard
+            .conn
+            .query_cached(
+                "SELECT 1 FROM _vapor_meta WHERE key='mission_wake_owed'",
+                &[],
+            )?
+            .is_empty()
+        {
             wake(&guard.conn);
         }
         Ok(())
@@ -505,6 +527,7 @@ impl VaporStore {
             if future != 0 {
                 conn.exec_batch(READY)?;
             }
+            owe_wake(conn)?;
             issue(conn)
         })?;
         wake(&guard.conn);

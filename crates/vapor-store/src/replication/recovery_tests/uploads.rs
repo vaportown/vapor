@@ -98,13 +98,16 @@ fn a_damaged_waited_question_cannot_prevent_a_pause_or_an_empty_choice() {
         let (db, _, _) = super::waiting_on_answer_choice(4_000_000_010);
         choose_uploads(&db, &[Forum], &[Forum]);
         assert!(db.has_approved_ops().unwrap());
+        // One pass of the supervisor parks the Mission until its answer is ready.
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
         let preview = db.sync_upload_preview().unwrap();
         db.inner
             .lock()
             .unwrap()
             .conn
             .exec_batch(
-                "CREATE TEMP TRIGGER damage BEFORE UPDATE ON mission_records
+                "CREATE TEMP TRIGGER damage BEFORE UPDATE OF due ON mission_records
+                 WHEN NEW.due IS NOT OLD.due AND NEW.waiting_question IS NOT NULL
                  BEGIN SELECT raise(ABORT,'damaged'); END;",
             )
             .unwrap();
@@ -114,6 +117,18 @@ fn a_damaged_waited_question_cannot_prevent_a_pause_or_an_empty_choice() {
             db.pause_sync_uploads().unwrap();
         }
         assert!(!db.has_approved_ops().unwrap());
+        // The Mission is owed its wake, and the next preview pays it.
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
+        db.sync_upload_preview().unwrap();
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .exec_batch("DROP TRIGGER damage")
+            .unwrap();
+        db.sync_upload_preview().unwrap();
+        assert!(db.mission_admit("writer", 500).unwrap().is_some());
     }
 }
 
