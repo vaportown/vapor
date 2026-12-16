@@ -39,6 +39,134 @@ fn install<'a>(
     )
 }
 
+fn with_sender(
+    policy: &dyn Policy,
+    run: impl FnOnce(&Source, &Writer<'_>, &crate::sealed_files::http::PairedFiles<'_>),
+) {
+    let (prior, a, b) = fixture::pair();
+    let owner = Writer::new(&prior, &a).unwrap();
+    let cutoff = [
+        owner.advertise(),
+        Writer::new(&prior, &b).unwrap().advertise(),
+    ];
+    let chain = owner
+        .end_legacy(&cutoff, fixture::clock(3), ServedAt(3))
+        .unwrap();
+    let writer = Writer::new(&chain, &a).unwrap();
+    let members = [
+        writer.advertise(),
+        Writer::new(&chain, &b).unwrap().advertise(),
+    ];
+    let source = Source::new(writer.reader());
+    let target = Pairing {
+        origin: "https://fixture.invalid/",
+        account: "test",
+        group_id: &writer.group_id(),
+        head: &writer.head(),
+        device: &a.device(),
+    };
+    let wire = fixture::packets(&chain, &cutoff);
+    let packets = wire.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let account = FileAccount::install(&source.db, target, Some(target.head), &packets).unwrap();
+    let cache = source.cache();
+    let session = account.open(&a, &members, policy, &cache).unwrap();
+    run(&source, &writer, &session);
+}
+
+// spec[verify files.sync.only-vapor-files]
+#[test]
+fn file_recovery_skips_unsigned_attachments_but_waits_for_the_signed_journal() {
+    let gate = Access::approved();
+    with_sender(&gate, |source, writer, session| {
+        let origin = source.origin();
+        let other = Source::new(writer.reader());
+        assert_eq!(session.next_upload(other.origin()), Err(Error::Denied));
+        assert_eq!(session.next_upload(origin), Ok(None));
+        let client = session.client().unwrap();
+        let post = client.prepare(origin, &source.id, &field(writer)).unwrap();
+        assert_eq!(client.upload_status(origin, &post), Err(Error::Invalid));
+        assert_eq!(session.next_upload(origin), Ok(None));
+        let stage = session.stage(origin, &source.id, NOW).unwrap();
+        assert_eq!(session.next_upload(origin).unwrap().unwrap().key, stage.key);
+        gate.live.set(false);
+        assert_eq!(session.next_upload(origin), Err(Error::Denied));
+        gate.live.set(true);
+        client
+            .publish(origin, writer, &post, &mut Objects::default())
+            .unwrap();
+        assert_eq!(session.next_upload(origin), Err(Error::Changed));
+        assert!(client.retry_file(origin, &stage.key).unwrap() == stage.anchor);
+    });
+}
+
+// spec[verify files.sync.only-vapor-files]
+#[test]
+fn file_recovery_reaches_a_second_page_after_the_first_files_lose_approval() {
+    struct Selected(std::cell::RefCell<Option<FileId>>);
+    impl Policy for Selected {
+        fn qualified(&self, _: &Reader<'_>) -> bool {
+            true
+        }
+        fn role(&self) -> Role {
+            Role::Desktop
+        }
+        fn may_publish(&self, id: &FileId) -> bool {
+            self.0.borrow().as_ref().is_none_or(|only| only == id)
+        }
+    }
+    let gate = Selected(Default::default());
+    with_sender(&gate, |source, writer, session| {
+        let origin = source.origin();
+        let client = session.client().unwrap();
+        let mut sql = SqliteConn::open_file(&source.dir.path().join("vapor.db"))
+            .unwrap()
+            .into_companion_connection();
+        let mut staged = vec![];
+        for n in 0..65u8 {
+            let data = [b'x', n];
+            let (meta, _) = source
+                .library
+                .ingest(
+                    &mut sql,
+                    data.as_slice(),
+                    admission("selected.bin"),
+                    data.len() as u64,
+                )
+                .unwrap();
+            let file = session.stage(origin, &meta.id, NOW + u64::from(n)).unwrap();
+            staged.push((file, meta.id, data));
+        }
+        staged.sort_by_key(|(file, ..)| file.anchor.root);
+        let (last, id, body) = staged.pop().unwrap();
+        let first_page = client.pending().unwrap();
+        assert_eq!(first_page.len(), 64);
+        assert!(first_page.iter().all(|a| a.root < last.anchor.root));
+        *gate.0.borrow_mut() = Some(id);
+        assert!(matches!(
+            client.retry_file(origin, &staged[0].0.key),
+            Err(Error::Denied)
+        ));
+        assert!(client.retry_file(origin, &last.key).unwrap() == last.anchor);
+        assert_eq!(session.next_upload(origin).unwrap().unwrap().key, last.key);
+        source
+            .library
+            .ingest(&mut sql, body.as_slice(), admission(".env.local"), 2)
+            .unwrap();
+        assert_eq!(session.next_upload(origin), Err(Error::Denied));
+
+        // After signing, loss of approval must hold the whole journal.
+        *gate.0.borrow_mut() = None;
+        let first = &staged[0].0;
+        client
+            .publish(origin, writer, &first.anchor, &mut Objects::default())
+            .unwrap();
+        assert_eq!(session.next_upload(origin).unwrap().unwrap().key, first.key);
+        *gate.0.borrow_mut() = Some(staged[1].1.clone());
+        assert!(client.retry_file(origin, &staged[1].0.key).is_ok());
+        assert_eq!(session.next_upload(origin), Err(Error::Denied));
+    });
+}
+
 struct Quota;
 impl RelayHttp for Quota {
     fn post(&mut self, _: &str, _: &[u8], _: usize) -> Result<Reply> {

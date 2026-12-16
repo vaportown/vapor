@@ -141,8 +141,19 @@ impl Client<'_> {
     /// Until signing, the original library holds the local file. The replica
     /// cannot be opened through its key yet.
     pub fn upload_status(&self, origin: Origin<'_>, anchor: &Anchor) -> Result<Delivery> {
+        self.file_upload_status(origin, anchor)?
+            .ok_or(Error::Invalid)
+    }
+
+    pub(super) fn file_upload_status(
+        &self,
+        origin: Origin<'_>,
+        anchor: &Anchor,
+    ) -> Result<Option<Delivery>> {
         self.file_access()?;
-        let field = self.upload_target(origin, anchor)?;
+        let Some(field) = self.file_target(origin, anchor)? else {
+            return Ok(None);
+        };
         match self.resolve(&field) {
             Ok(reference) if reference.anchor() == anchor => self.delivery(&reference),
             Ok(_) => Err(Error::Changed),
@@ -153,6 +164,7 @@ impl Client<'_> {
             }),
             Err(error) => Err(error),
         }
+        .map(Some)
     }
 
     /// Publish this transfer and reconcile one journal turn. Reuse the same

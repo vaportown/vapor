@@ -140,6 +140,7 @@ impl PairedFiles<'_> {
     /// entry must settle before a staged file can take its turn.
     pub fn next_upload(&self, origin: Origin<'_>) -> Result<Option<Delivery>> {
         let client = self.client()?;
+        client.origin_current(origin).ok_or(Error::Denied)?;
         let pending = self
             .account
             .db
@@ -152,11 +153,30 @@ impl PairedFiles<'_> {
             let anchor = client.retry_file(origin, &item.field.pk)?;
             return client.upload_status(origin, &anchor).map(Some);
         }
-        client
-            .pending()?
-            .first()
-            .map(|a| client.upload_status(origin, a))
-            .transpose()
+
+        // Unsigned stages share the cache with attachments. Page by root,
+        // looking for the first approved file. Preserve a denial if there
+        // are held stages and no approved file can resume.
+        let mut after = None;
+        let mut held = false;
+        loop {
+            let page = client.pending_after(after)?;
+            if page.is_empty() {
+                return if held { Err(Error::Denied) } else { Ok(None) };
+            }
+            for anchor in page {
+                after = Some(anchor.root);
+                match client.file_upload_status(origin, &anchor) {
+                    Ok(Some(file)) => return Ok(Some(file)),
+                    Ok(None) => continue,
+                    Err(Error::Denied) => {
+                        client.origin_current(origin).ok_or(Error::Denied)?;
+                        held = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
 
     /// Resume the selected transfer, including after a lost receipt.
