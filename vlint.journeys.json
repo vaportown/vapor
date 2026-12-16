@@ -245,9 +245,11 @@
         {"action":"Load a ready harness and a limited harness.","expect":"The summary, meters, and active session share the same snapshot.","image":"pool-wide.svg"},
         {"action":"Compare three clients in a 54 by 30 pane.","expect":"Each harness shows a distinct provider symbol, name, readiness, and remaining quota.","image":"side-pool.svg"},
         {"action":"Select the limited harness at 54 columns.","expect":"The earned reset, 5% left, and reset shortcut fit.","image":"pool-reset.svg"},
-        {"action":"Press Tab and switch to a 30-column terminal.","expect":"The session identity and remaining time fit. The inactive harness has no reset action.","image":"pool-active.svg"},
+        {"action":"Press Tab and switch to a 30-column terminal.","expect":"The session ID and time on this harness fit. The inactive harness has no reset action.","image":"pool-active.svg"},
         {"action":"Try r from the active session pane, then return to the harness and try again.","expect":"Only the focused harness returns an open-link request."},
         {"action":"Change quota and lease order through a full refresh and through live events.","expect":"The same harness and session stay selected. A reset targets the selected harness."},
+        {"action":"Sign out the selected harness at 58 columns and press r.","expect":"Both readings show n/a. The reset shortcut disappears and opens no link. A new reading restores the shortcut.","image":"pool-signed-out.svg"},
+        {"action":"Compare two sessions with similar IDs at 30 columns and reorder the rows.","expect":"The process numbers differ. The full ID and time on this harness follow the selected session.","image":"pool-session-ids.svg"},
         {"action":"Click the visible Missions tab in Pool.","expect":"The workspace requests the Missions list."}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
