@@ -917,8 +917,8 @@ fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
     // Work back from the first interrupt hint. A command may contain
     // parentheses and a second hint cannot repair a malformed first one.
     let Some(hint) = row
-        .windows(5)
-        .position(|part| matches!(part, ['•' | '·', ' ', 'e', 's', 'c']))
+        .windows(6)
+        .position(|part| part == ['e', 's', 'c', ' ', 't', 'o'])
     else {
         // Bare tool rows also use a solid bullet. A cut-off clock is ambiguous.
         return !require_timer
@@ -2855,6 +2855,12 @@ mod tests {
                 let old = "• Reading old";
                 for row in [
                     format!("{marker} Running clipped (3s • esc to inter"),
+                    format!("{marker} Running prose (press esc to interrupt)"),
+                    format!("{marker} Thinking (esc to interrupt)"),
+                    format!(
+                        "{marker} Reading {} (later esc to interrupt)",
+                        "x".repeat(width)
+                    ),
                     format!("{running:<width$}│"),
                     format!("{old:<width$}│{running}"),
                 ] {
