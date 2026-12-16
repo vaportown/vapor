@@ -47,9 +47,7 @@ pub(crate) fn local_history_home(purpose: &str) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn local_person_home(purpose: &str) -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or("HOME is not set")?;
+    let home = vapor_os::paths::local_client_home().ok_or("HOME is not set")?;
     // The person's local token must never be sent to an endpoint chosen by input.
     if std::env::var("VAPOR_DAEMON_URL")
         .is_ok_and(|v| v.trim_end_matches('/') != DEFAULT_DAEMON_URL)
