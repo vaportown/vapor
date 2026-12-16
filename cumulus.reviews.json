@@ -476,8 +476,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Ran both release_limits tests against the table generated from the four measured archives in CI 49878653279. Compared the extracted layout with scripts/test-release-archive.py. For each target, a hard-linked command pair, distinct plugin host and single Trail executable passed exactly at each cap. Raising the runtime, combined count or separate 6 MiB Trail by one byte failed.",
-    "fingerprint": "4e4073555a6040da8de5e3c79d2deb375426215a0d6ccbfe2464faac8bb56944"
+    "evidence": "Vapor a21a167d and CI 49882505582 measured 6,322,048 bytes for Trail 0.6.10 on x86-64 musl. The new shared 6.25 MiB limit covers it. Ran scripts/test-sync-budgets-from-run.py and checked each hard-linked target at the exact runtime, installation and Trail limits and one byte above each. All four targets accepted the boundaries and refused each excess. The release table matches budgets.json.",
+    "fingerprint": "d0fe646730547674e60e56e57fe80314b9ec2cb7f882bbd78154548c5efda605"
   },
   "release.shares": {
     "assessment": "supported",

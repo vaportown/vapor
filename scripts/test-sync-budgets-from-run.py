@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -42,6 +43,27 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
         archives = MOD.parse_archive_log(archive_log)
         self.assertEqual(archives["x86_64-unknown-linux-gnu"], (12873392, 19152872))
         self.assertEqual(archives["aarch64-apple-darwin"], (10485760, 15728640))
+
+    def test_shared_trail_limit_uses_largest_build_and_never_shrinks_from_a_partial_run(self):
+        sizes = MOD.parse_trail_log("""
+            release  x86_64-unknown-linux-musl: vapor-trail-0.6.10 6,322,048 bytes
+            release  aarch64-apple-darwin: vapor-trail-0.6.10 4,765,000 bytes
+            ignored  unknown-platform: vapor-trail-0.6.10 8,888,888 bytes
+        """)
+        self.assertEqual(sizes, {"x86_64-unknown-linux-musl": 6322048, "aarch64-apple-darwin": 4765000})
+        config = {"budgets": {}, "releaseTargets": {}, "trailExecutableMiB": 6.0}
+        changes = MOD.apply_measurements(config, {}, {}, trail_sizes=sizes)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(config["trailExecutableMiB"], 6.25)
+        self.assertFalse(MOD.apply_measurements(config, {}, {}, trail_sizes=sizes, sync_all=True, step_mib=0.01))
+        sizes.update({t: 5242880 for t in MOD.RELEASE_TARGETS if t not in sizes})
+        MOD.apply_measurements(config, {}, {}, trail_sizes=sizes, sync_all=True, step_mib=0.01)
+        self.assertEqual(config["trailExecutableMiB"], 6.08)
+
+    def test_truncated_release_log_with_only_trail_size_is_usable(self):
+        sizes = {"x86_64-unknown-linux-musl": 6322048}
+        with patch.object(MOD, "fetch_run_measurements", return_value=({}, {}, sizes)):
+            self.assertEqual(MOD.main(["--run", "123", "--dry-run"]), 0)
 
     def test_raises_exceeded_limits_and_leaves_covered_limits_untouched(self) -> None:
         cfg = {

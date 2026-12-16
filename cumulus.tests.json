@@ -7897,7 +7897,7 @@
     },
     "release.trail-limit": {
       "path": "budgets.json",
-      "before": "\"trailExecutableMiB\": 6.0",
+      "before": "\"trailExecutableMiB\": 6.25",
       "after": "\"trailExecutableMiB\": 7.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -9209,7 +9209,7 @@
     "archive.trail-size": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "Trail's separate 6 MiB limit",
+      "before": "Trail's separate 6.25 MiB limit",
       "after": "Trail's separate 12 MiB limit",
       "expect": ["release.archive"]
     },

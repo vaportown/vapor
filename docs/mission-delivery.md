@@ -134,7 +134,7 @@ jq -r '.releaseTargets | to_entries[] | [.key, .value.imageMiB, .value.executabl
 ```
 
 <!-- watch[release.archive] -->
-The second column limits the runtime alone. The third limits the runtime plus the plugin host. The musl images include SQLite. Read `trailExecutableMiB` in [the same file](../budgets.json) for Trail's separate 6 MiB limit.
+The second column limits the runtime alone. The third limits the runtime plus the plugin host. The musl images include SQLite. Read `trailExecutableMiB` in [the same file](../budgets.json) for Trail's separate 6.25 MiB limit.
 
 | Release target | Runtime (MiB) | Runtime and plugin host (MiB) |
 | --- | ---: | ---: |

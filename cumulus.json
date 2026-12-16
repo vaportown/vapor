@@ -2050,7 +2050,7 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 23.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 20.25},
-        {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
+        {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.25},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def archive(target, stage):", "end": "if trail > config[\"trailExecutableMiB\"] * 1024**2:"}},
