@@ -56,17 +56,17 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
 /// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
 /// the footer row.
 pub(crate) fn model_footer(row: &str) -> bool {
-    let Some((prefix, last)) = rsplit_once_hint_sep(row) else {
-        return false;
-    };
+    footer_model(row).is_some()
+}
+
+fn footer_model(row: &str) -> Option<(&str, bool)> {
+    let (prefix, last) = rsplit_once_hint_sep(row)?;
     let (prefix, last) = (prefix.trim(), last.trim());
     let (mode, model) = if EFFORTS
         .iter()
         .any(|effort| last.eq_ignore_ascii_case(effort))
     {
-        let Some((mode, model)) = rsplit_once_hint_sep(prefix) else {
-            return false;
-        };
+        let (mode, model) = rsplit_once_hint_sep(prefix)?;
         (mode.trim(), model.trim())
     } else {
         (prefix, last)
@@ -76,11 +76,38 @@ pub(crate) fn model_footer(row: &str) -> bool {
             || word.eq_ignore_ascii_case("plan")
             || word.eq_ignore_ascii_case("accept-edits")
     });
-    !model.is_empty()
+    (!model.is_empty()
         && (native_mode
             || starts_with_ci(model, "Gemini ")
             || starts_with_ci(model, "Claude ")
-            || starts_with_ci(model, "GPT "))
+            || starts_with_ci(model, "GPT ")))
+    .then_some((model, native_mode))
+}
+
+/// Bind a retry to the complete notice above its editor, even as the draft
+/// replaces the empty prompt. Text in the draft cannot supply the error ID.
+pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
+    let footer = lines.iter().rev().find(|line| !line.trim().is_empty())?;
+    let (model, native) = footer_model(footer)?;
+    if !native
+        || !starts_with_ci(model, "Gemini ")
+        || command_approval(lines)
+        || subagent_approval_cue(lines).is_some()
+    {
+        return None;
+    }
+    editor_refusal(lines)
+}
+
+/// A changed refusal can cancel a pending retry before the footer is drawn.
+/// Only a visible Gemini footer can authorize typing or submitting a retry.
+pub(crate) fn editor_refusal(lines: &[String]) -> Option<String> {
+    let rows = read_composer_rows(lines, false)?;
+    match rows.state {
+        Composer::UsageLimit => quota_id(rows.before),
+        Composer::Draft if quota_refusal(rows.before) => quota_id(rows.before),
+        _ => None,
+    }
 }
 
 /// The folder question as `agy` draws it.
@@ -373,6 +400,7 @@ pub(crate) struct ComposerRows<'a> {
     pub state: Composer,
     pub input: &'a [String],
     pub width: usize,
+    before: &'a [String],
     tray: &'a [String],
 }
 
@@ -380,6 +408,10 @@ pub(crate) struct ComposerRows<'a> {
 /// and, for an empty one, the client's footer. Messages rendered in the scrollback cannot
 /// be the last composer on the current screen.
 pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
+    read_composer_rows(lines, true)
+}
+
+fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let start = end.saturating_sub(COMPOSER_TAIL_ROWS);
     let rows = &lines[start..end];
@@ -400,6 +432,7 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
         state,
         input,
         width: end.trim_end().chars().count(),
+        before: &lines[..top],
         tray: &lines[top.saturating_sub(2)..top],
     };
     let line = input.first()?.trim().strip_prefix('>')?.trim();
@@ -427,7 +460,7 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
     if !is_empty {
         return Some(with_rows(Composer::Draft));
     }
-    shown_footer.then(|| {
+    (shown_footer || !require_idle_footer).then(|| {
         with_rows(if quota_refusal(&lines[..top]) {
             Composer::UsageLimit
         } else {

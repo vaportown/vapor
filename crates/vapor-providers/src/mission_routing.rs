@@ -15,7 +15,7 @@ use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind, missions::WorkClass};
 
-const EFFORTS: [&str; 8] = [
+pub(crate) const EFFORTS: [&str; 8] = [
     "minimal",
     "low",
     "medium",
@@ -157,7 +157,7 @@ fn executable(name: &str) -> Option<PathBuf> {
 
 /// Read an ordinary command or the single requested SDK frame under one deadline.
 /// Input stays open for SDK clients until the expected response arrives.
-fn capture(
+pub(crate) fn capture(
     cmd: &mut Command,
     frame: Option<&'static str>,
     deadline: Instant,
