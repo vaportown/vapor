@@ -296,8 +296,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The isolated host and Poppler replay kept a blank second page and opened the result on page three. An omitted summary produced ordered source sentences and an explicitly empty one suppressed extraction. The terminal showed unsigned excerpts, compared literal destinations, required visible confirmation after resize and withheld stale edits. Keeping a proposal preserved the original bookmark ID.",
-    "fingerprint": "17114281539fb78e640a5b5c24c4c8a2b61fbd655d2e36461f75408de5dc764c"
+    "evidence": "Replayed the 0.7.45 host with a private meeting containing a spoken address. The link list stayed empty. Verified PDF page search, full article proposal and saved revisions. The Poppler replay kept the blank second page and returned page three. The terminal showed source excerpts without a star, exposed destinations, blocked hidden confirmation and refused stale edits.",
+    "fingerprint": "322b231daee3d82423bad573633c4d8602fe1c70e04982049538b35d757427d3"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -434,14 +434,14 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The packaged host replayed a 7,300-second meeting and recovered after a lost 829,131-byte answer. The same ID and contents returned the saved note. A different session could not read it. Plain, multibyte and escaped text at 1 MiB reopened. One extra byte failed. The CLI refused agent callers. The terminal rejected timing mismatches, kept a draft through Escape and ignored discard before rendering its confirmation.",
-    "fingerprint": "281e9d980a689b7fd2e1c155139e261aec4cd42fafea0e07aed044b9de90f1b9"
+    "evidence": "The 0.7.45 fixture host saved a 7,300-second meeting and replayed a lost answer. Removing a synthetic session blocked saves and pins but preserved local discovery, read and removal by exact subject and ID. Two same-ID meetings remained separate. The index omitted text and the CLI refused agent callers. The terminal tested host changes, pages, timing mismatches, lost receipts, discard and a session-bound new save. Escaped and multibyte transcripts at 1 MiB reopened and one extra byte failed.",
+    "fingerprint": "2dccdaaab32b812ac736658ebab474f379b3f46c374a5ac2e7e0668cb9d8d6d1"
   },
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "In the automatic replay a person pinned a saved note by ID without sharing its text and cleared the tab after removal. Terminal journeys covered a file unavailable on first read, recovery in the same tab, accepting and rejecting pinned drafts, stale revisions and a host change. The separate Notes save limit leaves panel and Links writes unchanged.",
-    "fingerprint": "5ef6613abd8508a0223cd1cb1b71946335047868aa718f2ac61470a4948f4288"
+    "evidence": "The 0.7.45 host pinned a saved note by ID without exposing the transcript, refused a pin for a removed session and kept library recovery separate. Terminal journeys covered a refused file preview and refresh above the same reply, pinned proposal acceptance and rejection, changed host and stale edits. The extra Notes JSON allowance left panel and Links write limits unchanged.",
+    "fingerprint": "b3c451bdd8b4514a890f3e23e479d3867128f1ae8dbfa9282670aff854508071"
   },
   "plugin.output": {
     "assessment": "supported",
