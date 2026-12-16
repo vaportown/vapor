@@ -34,6 +34,7 @@ impl std::fmt::Debug for Query {
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
     List(App, Filter),
+    Library(usize),
     Open(App, String, usize),
     Choices,
     SaveLink(String),
@@ -64,6 +65,10 @@ impl Query {
     pub fn post(&self) -> Option<(&'static str, Vec<u8>)> {
         let s = &self.subject;
         let (path, body) = match &self.action {
+            Action::Library(offset) => (
+                "/v1/notes/library",
+                json!({"host_id":s.host_id,"offset":offset}),
+            ),
             Action::List(App::Notes, f) => {
                 ("/v1/notes/list", json!({"subject":s,"offset":f.offset}))
             }
@@ -105,9 +110,22 @@ impl Query {
     }
 
     fn note(&self, row: &Value) -> Option<Row> {
-        if row["subject"] != json!(self.subject) {
-            return None;
-        }
+        let origin = if matches!(self.action, Action::Library(_)) {
+            let source: Subject = serde_json::from_value(row["subject"].clone()).ok()?;
+            if !source.valid()
+                || source.kind != Kind::Session
+                || source.host_id != self.subject.host_id
+                || row.get("transcript").is_some()
+            {
+                return None;
+            }
+            Some(source)
+        } else {
+            if row["subject"] != json!(self.subject) {
+                return None;
+            }
+            None
+        };
         let mut info = clean(row["source"].as_str()?, false);
         if let Some(seconds) = row["duration_secs"].as_u64() {
             info.push_str(&format!(" · {}m {:02}s", seconds / 60, seconds % 60));
@@ -128,6 +146,7 @@ impl Query {
         };
         info.push_str(&format!(" · {age}"));
         Some(Row {
+            origin,
             id: id(row)?,
             title: clean(row["title"].as_str()?, false),
             info,
@@ -151,6 +170,7 @@ impl Query {
                             return None;
                         }
                         Some(Row {
+                            origin: None,
                             id: url.into(),
                             title: url.into(),
                             info: String::new(),
@@ -160,14 +180,13 @@ impl Query {
                     .collect::<Option<_>>()?;
                 return Some(Data::Rows(rows));
             }
-            Action::List(App::Notes, _) => {
+            Action::List(App::Notes, _) | Action::Library(_) => {
+                let notes = v["notes"].as_array()?;
+                if notes.len() > 100 {
+                    return None;
+                }
                 return Some(Data::Rows(
-                    v["notes"]
-                        .as_array()?
-                        .iter()
-                        .take(100)
-                        .map(|n| self.note(n))
-                        .collect::<Option<_>>()?,
+                    notes.iter().map(|n| self.note(n)).collect::<Option<_>>()?,
                 ));
             }
             Action::List(App::Links, _) => {
@@ -193,6 +212,7 @@ impl Query {
                             .filter(|s| !s.is_empty())
                             .or_else(|| item["url"].as_str())?;
                         Some(Row {
+                            origin: None,
                             id: id(item)?,
                             title: format!("{fmt} · {title}"),
                             info: clean(excerpt, false),
@@ -327,6 +347,7 @@ enum Data {
 
 #[derive(Clone)]
 struct Row {
+    origin: Option<Subject>,
     id: String,
     title: String,
     info: String,
@@ -343,8 +364,19 @@ struct Page {
     review: Option<Box<review::Review>>,
 }
 
+// The panel belongs to the current session even while the person is reading
+// another session's saved note. Only a note read may use that source.
+#[derive(Clone, Default)]
+enum NotesScope {
+    #[default]
+    Session,
+    Library,
+    Recovered(Subject),
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Reader {
+    scope: NotesScope,
     mic: microphone::Microphone,
     semantic: bool,
     filter: Filter,
@@ -395,6 +427,24 @@ fn fresh_id() -> Option<String> {
     ))
 }
 
+impl Reader {
+    fn all_notes(&self) -> bool {
+        !matches!(self.scope, NotesScope::Session)
+    }
+
+    // spec[impl writing.meeting.recovery]
+    fn query(&self, owner: &Subject, action: Action) -> super::Request {
+        let subject = match (&self.scope, &action) {
+            (NotesScope::Recovered(source), Action::Open(App::Notes, ..)) => source,
+            _ => owner,
+        };
+        super::Request::Reader(Query {
+            subject: subject.clone(),
+            action,
+        })
+    }
+}
+
 impl Shared {
     fn fetch(&mut self, action: Action) {
         let Some(owner) = self.owner.as_ref() else {
@@ -420,14 +470,20 @@ impl Shared {
         self.reader.rows.clear();
         self.reader.page = None;
         self.reader.choices = matches!(action, Action::Choices);
-        self.next = Some(super::Request::Reader(Query {
-            subject: owner.subject.clone(),
-            action,
-        }));
+        match action {
+            Action::Library(_) => self.reader.scope = NotesScope::Library,
+            Action::List(App::Notes, _) => self.reader.scope = NotesScope::Session,
+            _ => {}
+        }
+        self.next = Some(self.reader.query(&owner.subject, action));
     }
 
     fn list(&mut self, app: App) {
-        self.fetch(Action::List(app, self.reader.filter.clone()))
+        if app == App::Notes && self.reader.all_notes() {
+            self.fetch(Action::Library(self.reader.filter.offset));
+        } else {
+            self.fetch(Action::List(app, self.reader.filter.clone()))
+        }
     }
 
     // spec[impl app.notes.open]
@@ -460,10 +516,10 @@ impl Shared {
         let Some(open) = self.reader.page.as_ref() else {
             return;
         };
-        self.next = Some(super::Request::Reader(Query {
-            subject: owner.subject.clone(),
-            action: Action::Open(app, open.id.clone(), open.page),
-        }));
+        self.next = Some(self.reader.query(
+            &owner.subject,
+            Action::Open(app, open.id.clone(), open.page),
+        ));
     }
 
     pub(super) fn receive_reading(&mut self, q: &Query, answer: Option<Answer>) {
@@ -527,6 +583,10 @@ impl Shared {
                         "Unconfirmed · r refresh · Esc list"
                     }
                     Action::SaveNote(_) => "Save unconfirmed",
+                    Action::Library(_) => {
+                        r.retry = Some(q.action.clone());
+                        "Unavailable · Esc session · r retry"
+                    }
                     Action::SaveLink(_) => "Save unconfirmed · Enter retries",
                     _ => {
                         r.retry = Some(q.action.clone());
@@ -545,6 +605,9 @@ impl Shared {
         if self.reader.choices {
             self.reader.editing = Some(Edit::Confirm(row.id.clone()))
         } else {
+            if let Some(source) = &row.origin {
+                self.reader.scope = NotesScope::Recovered(source.clone());
+            }
             self.fetch(Action::Open(app, row.id.clone(), row.page))
         }
     }
@@ -566,13 +629,30 @@ impl Shared {
             return false;
         }
         let r = &mut self.reader;
+        if r.all_notes() && matches!(key, Key::Char('n' | 'p')) {
+            return true;
+        }
+        if notes
+            && ((key == Key::Char('a') && !r.busy && r.page.is_none() && !r.all_notes())
+                || (key == Key::Esc && matches!(r.scope, NotesScope::Library)))
+        {
+            r.filter.offset = 0;
+            r.selected = 0;
+            if r.all_notes() {
+                self.fetch(Action::List(App::Notes, Filter::default()));
+            } else {
+                self.fetch(Action::Library(0));
+            }
+            return true;
+        }
         if key == Key::Char('r')
             && let Some(action) = r.retry.take()
         {
             self.fetch(action);
             return true;
         }
-        if key == Key::Esc && (r.page.is_some() || r.choices || r.notice.is_some()) {
+        if key == Key::Esc && (r.page.is_some() || r.choices || r.notice.is_some() || r.all_notes())
+        {
             self.list(app);
             return true;
         }
@@ -779,6 +859,10 @@ impl Shared {
 }
 
 impl TuiState {
+    pub(crate) fn viewing_note_library(&self) -> bool {
+        self.panel.reader.all_notes() && !self.panel.collapsed && self.panel.picker.is_none()
+    }
+
     pub(crate) fn editing_reader(&self) -> bool {
         self.panel_focused() && (self.panel.reader.editing() || self.panel.forum.find.editing())
     }

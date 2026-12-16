@@ -4747,6 +4747,16 @@ fn reading_reply(
     expected: &str,
     reply: impl FnOnce(&serde_json::Value) -> Option<serde_json::Value>,
 ) -> serde_json::Value {
+    scoped_reply(state, now, expected, Some("shared"), reply)
+}
+
+fn scoped_reply(
+    state: &mut TuiState,
+    now: Instant,
+    expected: &str,
+    session: Option<&str>,
+    reply: impl FnOnce(&serde_json::Value) -> Option<serde_json::Value>,
+) -> serde_json::Value {
     use vapor_tui::app::panel::{Answer, Request};
     let query = state.panel_request(now, true).expect("reader request");
     let Request::Reader(q) = &*query else {
@@ -4755,14 +4765,172 @@ fn reading_reply(
     let (path, bytes) = q.post().unwrap();
     assert_eq!(path, expected);
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["subject"]["host_id"], "studio");
-    assert_eq!(body["subject"]["kind"], "session");
-    assert_eq!(body["subject"]["id"], "shared");
+    if let Some(id) = session {
+        assert_eq!(body["subject"]["host_id"], "studio");
+        assert_eq!(body["subject"]["kind"], "session");
+        assert_eq!(body["subject"]["id"], id);
+    } else {
+        assert_eq!(body["host_id"], "studio");
+        assert!(body.get("subject").is_none());
+    }
     let answer = reply(&body)
         .and_then(|value| q.answer(&serde_json::to_vec(&value).unwrap()))
         .map(Answer::Reader);
     state.finish_panel(&query, answer);
     body
+}
+
+// spec[verify writing.meeting.recovery]
+#[test]
+fn recover_a_meeting_from_a_removed_session_without_rebinding_it() {
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::{Answer, Request};
+    let (mut state, now) = reading_panel(App::Notes);
+    let session = |state: &mut TuiState| {
+        reading_reply(state, now, "/v1/notes/list", |_| Some(json!({"notes":[]})));
+    };
+    session(&mut state);
+    let current = checkpoint(&state, 39, "notes-session.svg");
+    assert!(current.contains("a All notes"), "{current}");
+    click_label(&mut state, &current, "All notes");
+    let meeting = json!({
+        "id":"ce430a09-7ca8-44cf-ab14-576afed7ca80", "title":"Site walk", "source":"menu",
+        "subject":{"host_id":"studio","kind":"session","id":"removed"}, "created_at":1790000000
+    });
+    let library = |state: &mut TuiState| {
+        scoped_reply(state, now, "/v1/notes/library", None, |q| {
+            assert_eq!(q["offset"], 0);
+            Some(json!({"notes":[meeting]}))
+        });
+    };
+    library(&mut state);
+    let list = checkpoint(&state, 39, "notes-library.svg");
+    assert!(
+        list.contains("All notes")
+            && list.contains("studio")
+            && list.contains("Site walk")
+            && !list.contains("Add transcript"),
+        "{list}"
+    );
+    state.handle_key(KeyCode::Char('n'));
+    click_label(&mut state, &list, "Site walk");
+    let mut saved = meeting.clone();
+    saved["transcript"] = json!("Reroute the footpath.");
+    let read = |state: &mut TuiState| {
+        scoped_reply(state, now, "/v1/notes/read", Some("removed"), |q| {
+            assert_eq!(q["id"], saved["id"]);
+            Some(saved.clone())
+        });
+    };
+    read(&mut state);
+    let page = checkpoint(&state, 54, "notes-recovered.svg");
+    assert!(
+        page.contains("All notes")
+            && page.contains("Reroute the footpath.")
+            && page.contains("Reply to session"),
+        "{page}"
+    );
+    state.handle_key(KeyCode::Char('p'));
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('r'));
+    read(&mut state);
+    let mut moved = state.clone();
+    moved.handle_key(KeyCode::Char('r'));
+    let pending = moved.panel_request(now, true).unwrap();
+    let Request::Reader(q) = &*pending else {
+        panic!()
+    };
+    let mut next = host_session("studio");
+    next.id = "another".into();
+    moved.update_tasks(vec![next]);
+    moved.finish_panel(
+        &pending,
+        q.answer(&serde_json::to_vec(&saved).unwrap())
+            .map(Answer::Reader),
+    );
+    let replaced = checkpoint(&moved, 134, "notes-changed.svg");
+    assert!(
+        !replaced.contains("Site walk")
+            && !replaced.contains("footpath")
+            && !replaced.contains("All notes"),
+        "{replaced}"
+    );
+    state.handle_key(KeyCode::Esc);
+    library(&mut state);
+    state.handle_key(KeyCode::Char('r'));
+    let mut wrong = meeting.clone();
+    wrong["subject"]["host_id"] = json!("away");
+    scoped_reply(&mut state, now, "/v1/notes/library", None, |_| {
+        Some(json!({"notes":[meeting,wrong]}))
+    });
+    let refused = checkpoint(&state, 54, "notes-library-refused.svg");
+    assert!(
+        !refused.contains("Site walk") && refused.contains("Unavailable"),
+        "{refused}"
+    );
+    state.handle_key(KeyCode::Esc);
+    session(&mut state);
+    let returned = checkpoint(&state, 39, "notes-returned.svg");
+    assert!(
+        returned.contains("Add transcript") && !returned.contains("Site walk"),
+        "{returned}"
+    );
+}
+
+#[test]
+fn note_library_preserves_the_library_page_and_rejects_a_different_source() {
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    let (mut state, now) = reading_panel(App::Notes);
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    state.handle_key(KeyCode::Char('a'));
+    let note = |i| {
+        json!({
+            "id": format!("ce430a09-7ca8-44cf-ab14-{i:012x}"),
+            "title":format!("Workshop {i}"), "source":"menu", "created_at":1790000000,
+            "subject":{"host_id":"studio","kind":"session","id":"former"}
+        })
+    };
+    scoped_reply(&mut state, now, "/v1/notes/library", None, |_| {
+        Some(json!({"notes":(0..100).map(note).collect::<Vec<_>>()}))
+    });
+    state.handle_key(KeyCode::PageDown);
+    let last = |state: &mut TuiState| {
+        scoped_reply(state, now, "/v1/notes/library", None, |q| {
+            assert_eq!(q["offset"], 100);
+            Some(json!({"notes":[note(100)]}))
+        });
+    };
+    last(&mut state);
+    state.handle_key(KeyCode::Enter);
+    scoped_reply(&mut state, now, "/v1/notes/read", Some("former"), |_| {
+        let mut wrong = note(100);
+        wrong["subject"]["id"] = json!("shared");
+        wrong["transcript"] = json!("Different session.");
+        Some(wrong)
+    });
+    let screen = session_frame(&state);
+    assert!(screen.contains("Unavailable") && !screen.contains("Different session."));
+    state.handle_key(KeyCode::Esc);
+    last(&mut state);
+    state.handle_key(KeyCode::PageUp);
+    scoped_reply(&mut state, now, "/v1/notes/library", None, |q| {
+        assert_eq!(q["offset"], 0);
+        Some(json!({"notes":[]}))
+    });
+    state.handle_key(KeyCode::Esc);
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_reading("New workshop");
+    state.handle_key(KeyCode::Enter);
+    state.paste_reading("New session only.");
+    state.handle_modified_key(KeyCode::Char('s'), crossterm::event::KeyModifiers::CONTROL);
+    reading_reply(&mut state, now, "/v1/notes/save", |_| None);
 }
 
 // spec[verify app.notes.save]

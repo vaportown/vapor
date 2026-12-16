@@ -163,7 +163,12 @@ impl Reader {
                 review.draw(self, p, state, frame, body);
                 return;
             }
-            frame.render_widget(Line::styled(p.title.as_str(), accent), line(body.y));
+            let title = if self.all_notes() {
+                Line::styled(format!("All notes · {}", p.title), accent)
+            } else {
+                Line::styled(p.title.as_str(), accent)
+            };
+            frame.render_widget(title, line(body.y));
             if body.height < 2 {
                 return;
             }
@@ -207,8 +212,35 @@ impl Reader {
                 Key::Esc,
                 "‹ Esc list · Enter review link",
             );
+        } else if self.all_notes() {
+            let mut heading = line(body.y);
+            let label = if body.width >= 32 {
+                "‹ Esc session"
+            } else {
+                "‹ Esc"
+            };
+            heading.width = heading.width.saturating_sub(label.width() as u16);
+            if let Some(owner) = &state.panel.owner {
+                let host = &owner.subject.host_id;
+                frame.render_widget(Line::styled(format!("All notes · {host}"), accent), heading);
+            }
+            let mut back = line(body.y);
+            back.x += heading.width;
+            back.width -= heading.width;
+            button(frame, back, Key::Esc, label);
         } else if app == App::Notes {
-            button(frame, line(body.y), Key::Char('n'), "n Add transcript");
+            let mut add = line(body.y);
+            let label = if body.width >= 30 {
+                "n Add transcript"
+            } else {
+                "n Add"
+            };
+            add.width = add.width.min(label.width() as u16 + 1);
+            button(frame, add, Key::Char('n'), label);
+            let mut library = line(body.y);
+            library.x += add.width;
+            library.width -= add.width;
+            button(frame, library, Key::Char('a'), "· a All notes");
         } else {
             let mut rect = line(body.y);
             let mut remaining = body.width;
@@ -280,6 +312,12 @@ impl Reader {
         if self.rows.is_empty() {
             let message = if self.choices {
                 "No links awaiting a choice"
+            } else if self.all_notes() {
+                if self.filter.offset == 0 {
+                    "No notes on this host"
+                } else {
+                    "No more notes · PgUp back"
+                }
             } else if app == App::Notes {
                 "No notes in this session"
             } else {
