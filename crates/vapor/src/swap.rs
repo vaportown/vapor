@@ -3968,24 +3968,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let pending = pending_handoff
                     .as_ref()
                     .filter(|_| selection.current() && completed.is_none());
-                let refused =
-                    pending.filter(|p| p.was_refused(&failures, active_conversation.as_deref()));
-                // After Enter, an unreadable log is ambiguous. Preserve the
-                // previous answer but never auto-repeat an unconfirmed action.
-                let prior = refused.or_else(|| {
-                    pending.filter(|p| {
-                        p.submission == Submission::LimitedAfterEnter
-                            && active_conversation.is_none()
-                    })
-                });
-                let action = if let Some(r) = refused {
-                    completed.clone_from(&r.completed);
-                    r.action
-                } else if prior.is_some()
-                    || advisory_only
-                    || completed.is_some()
-                    || !self.config.auto_continue
+                let mut prior = None;
+                let action = if let Some(pending) = pending
+                    && let Some((action, source)) =
+                        pending.carry(&failures, active_conversation.as_deref())
                 {
+                    prior = Some(pending.bundle.as_ref());
+                    completed = source;
+                    action
+                } else if advisory_only || completed.is_some() || !self.config.auto_continue {
                     stage::HandoffAction::Recap
                 } else {
                     stage::HandoffAction::Resume
@@ -4099,11 +4090,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut handoff_receipts,
                     &router,
                     WalkEvidence {
-                        action,
-                        prior: prior.map(|r| r.bundle.as_ref()),
+                        forward: prior,
+                        source: stage::HandoffSource {
+                            path: active_conversation.as_deref(),
+                            action,
+                            previous: pending.map(|p| p.bundle.as_ref()),
+                        },
                         warning,
                         failure_id: transcript_failure_id.as_deref(),
-                        path: active_conversation.as_deref(),
                         reader: &failures,
                         input_at_detection,
                     },
@@ -4168,6 +4162,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let SwitchDelivery::Handoff { bundle, submission } = delivery
                         && selection.current()
                     {
+                        // A partial recap stays a recap across a second limit.
+                        let action = if stage::is_recap_prompt(&bundle.continuation_prompt) {
+                            stage::HandoffAction::Recap
+                        } else {
+                            action
+                        };
                         let completed = completed.map(|turn| recap_source(turn, &bundle));
                         if submission != Submission::BeforeEnter
                             && action == stage::HandoffAction::Recap
@@ -5432,8 +5432,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             };
 
                             let screen_tail = active.screen.tail_text(80);
-                            let built_handoff = if let Some(prior) = evidence.prior {
-                                evidence.action.forward(
+                            let built_handoff = if let Some(prior) = evidence.forward {
+                                evidence.source.action.forward(
                                     prior,
                                     &target_account,
                                     &self.config.handoff_dir,
@@ -5453,10 +5453,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                             &target_account,
                                             &screen_tail,
                                             &self.config.handoff_dir,
-                                            stage::HandoffSource {
-                                                path: evidence.path,
-                                                action: evidence.action,
-                                            },
+                                            evidence.source,
                                         )
                                     }
                                     ProviderKind::Antigravity => adapter_for(active.provider)
@@ -5592,7 +5589,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                     let transcript_confirmed = evidence
                         .failure_id
-                        .is_some_and(|id| evidence.reader.verifies(evidence.path, id));
+                        .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
                     // A noisy client may keep its queue nonempty indefinitely.
                     // Withdraw the walk if a bounded pass cannot reach the last frame.
                     let caught_up = active.drain_before_key(host_out, false)?;
@@ -5631,7 +5628,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         };
                     let claude_changed = active.provider == ProviderKind::Claude
-                        && evidence.reader.named_claude_path().as_deref() != evidence.path;
+                        && evidence.reader.named_claude_path().as_deref() != evidence.source.path;
                     let transcript_advanced = claude_changed
                         || rotation
                             .watermark()
@@ -6916,8 +6913,11 @@ fn wait_for_replacement_admission(
         }
         // This client has no attached terminal for the person to decide in.
         // Decline the handoff without approving a switch or charging a limit.
-        if (view.model_change || is_codex_warning(view.classification)) && rep.output_current() {
-            return AdmissionResult::ModelChange;
+        if view.model_change || is_codex_warning(view.classification) {
+            if rep.output_current() {
+                return AdmissionResult::ModelChange;
+            }
+            continue;
         }
         if view.account_copy.is_some() {
             // Nobody else will answer it: a replacement left to wait cannot take over.
@@ -7280,31 +7280,43 @@ struct PendingHandoff {
 }
 
 impl PendingHandoff {
-    fn was_refused(&self, reader: &FailureReader, path: Option<&Path>) -> bool {
+    /// A fresh refusal of exactly the handoff can carry its original
+    /// action. Ambiguous delivery can only carry the answer for a recap.
+    /// Once the transcript shows new work, stage that conversation instead.
+    fn carry(
+        &self,
+        reader: &FailureReader,
+        path: Option<&Path>,
+    ) -> Option<(stage::HandoffAction, Option<CompletedTurn>)> {
+        use vapor_providers::interrupted::{HandoffProgress, handoff_progress};
+        let original = || Some((self.action, self.completed.clone()));
         if self.submission == Submission::BeforeEnter {
-            return true;
+            return original();
         }
-        let Some(tail) = path.and_then(|path| read_tail(path, DEFAULT_TAIL_BYTES).ok()) else {
-            return false;
-        };
-        reader.parse_failure(&tail).is_some_and(|failure| {
-            failure.kind == FailureKind::UsageLimit
-                && failure.at_ms > unix_ms(reader.started_at)
-                && vapor_providers::interrupted::unanswered_handoff(
-                    reader.provider,
-                    &tail,
-                    &typed_input::join_lines(&self.bundle.continuation_prompt),
-                )
-        })
+        if let Some(tail) = path.and_then(|path| read_tail(path, DEFAULT_TAIL_BYTES).ok()) {
+            let start = unix_ms(reader.started_at);
+            let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
+            match handoff_progress(reader.provider, &tail, &prompt, start) {
+                HandoffProgress::Advanced => return None,
+                HandoffProgress::PromptOnly
+                    if reader.parse_failure(&tail).is_some_and(|failure| {
+                        failure.kind == FailureKind::UsageLimit && failure.at_ms > start
+                    }) =>
+                {
+                    return original();
+                }
+                _ => {}
+            }
+        }
+        Some((stage::HandoffAction::Recap, None))
     }
 }
 
 struct WalkEvidence<'a> {
-    prior: Option<&'a HandoffBundle>,
-    action: stage::HandoffAction,
+    forward: Option<&'a HandoffBundle>,
+    source: stage::HandoffSource<'a>,
     warning: bool,
     failure_id: Option<&'a str>,
-    path: Option<&'a Path>,
     reader: &'a FailureReader,
     input_at_detection: u64,
 }
@@ -10273,6 +10285,36 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
+        use vapor_vt::samples::{CODEX_IDLE, CODEX_RATE_WARNING};
+        for redraw in [false, true] {
+            let (mut pty, reader, written, _) = idle_handoff_client();
+            pty.provider = ProviderKind::Codex;
+            reader
+                .send(PtyEvent::Output(CODEX_RATE_WARNING.as_bytes().to_vec()))
+                .unwrap();
+            if redraw {
+                reader
+                    .send(PtyEvent::Output(CODEX_IDLE.as_bytes().to_vec()))
+                    .unwrap();
+            }
+            drop(reader);
+            let admission = wait_for_replacement_admission(
+                &mut pty,
+                Duration::from_secs(1),
+                &SessionApproval::new(true),
+                FolderAnswerer::finished(Instant::now()),
+            );
+            assert!(written.text().is_empty());
+            assert!(matches!(
+                (redraw, admission),
+                (true, AdmissionResult::Admitted) | (false, AdmissionResult::ModelChange)
+            ));
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
         let (mut pty, reader, written, _) = idle_handoff_client();
         pty.provider = ProviderKind::Codex;
@@ -12669,11 +12711,14 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
-                        prior: None,
-                        action: stage::HandoffAction::Resume,
+                        forward: None,
+                        source: stage::HandoffSource {
+                            path: None,
+                            action: stage::HandoffAction::Resume,
+                            previous: None,
+                        },
                         warning: false,
                         failure_id: None,
-                        path: None,
                         reader: &failures,
                         input_at_detection: router.input_generation(),
                     },
@@ -12877,11 +12922,14 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
-                        prior: None,
-                        action: stage::HandoffAction::Resume,
+                        forward: None,
+                        source: stage::HandoffSource {
+                            path: None,
+                            action: stage::HandoffAction::Resume,
+                            previous: None,
+                        },
                         warning: false,
                         failure_id: None,
-                        path: None,
                         reader: &failures,
                         input_at_detection: router.input_generation(),
                     },
@@ -13073,11 +13121,12 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
-                        prior: None,
-                        action: stage::HandoffAction::Resume,
+                        forward: None,
+                        source: stage::HandoffSource {
+                            path: None, action: stage::HandoffAction::Resume, previous: None,
+                        },
                         warning: false,
                         failure_id: None,
-                        path: None,
                         reader: &failures,
                         input_at_detection: router.input_generation(),
                     },

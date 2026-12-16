@@ -35,6 +35,14 @@ pub const CODEX_IDLE: &str = "\x1b[2J\x1b[H• Done.\r\n\r\n› Ask Codex to do 
 /// Codex with a turn in progress: `CodexState::Working`.
 pub const CODEX_WORKING: &str = "\x1b[2J\x1b[H• Working (12s • esc to interrupt)\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 
+/// Codex offering a lower-cost model over a completed answer.
+pub const CODEX_RATE_WARNING: &str = concat!(
+    "\x1b[2J\x1b[H• Results available.\r\n\r\n  Approaching rate limits\r\n",
+    "  Switch to gpt-6-luna for lower credit usage?\r\n\r\n\r\n",
+    "› 1. Switch to gpt-6-luna\r\n  2. Keep current model\r\n",
+    "  3. Keep current model (never show again)\r\n\r\n  enter select · esc back"
+);
+
 /// Codex refusing a turn at its usage limit: `CodexState::UsageLimitRefusal`.
 pub const CODEX_USAGE_LIMIT: &str = "\x1b[2J\x1b[H■ You’ve hit your usage limit. Try again at 3:13 PM.\r\n\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n  ← for agents · ? for shortcuts";
 

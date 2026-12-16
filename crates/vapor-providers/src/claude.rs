@@ -1117,6 +1117,7 @@ impl ProviderAdapter for ClaudeAdapter {
             HandoffSource {
                 path: path.as_deref(),
                 action: HandoffAction::Resume,
+                previous: None,
             },
         )
     }
@@ -1131,7 +1132,7 @@ impl ClaudeAdapter {
         target_account: &AccountRecord,
         screen_tail: &str,
         handoff_dir: &Path,
-        source: HandoffSource<'_>,
+        mut source: HandoffSource<'_>,
     ) -> Result<HandoffBundle, String> {
         let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
         let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
@@ -1162,12 +1163,9 @@ impl ClaudeAdapter {
             }
         }
 
+        let mut active_prompt = history.last_request();
+        history.inherit(&mut source, &mut active_prompt);
         let (recent_turns, last_final_answer_index) = history.finish();
-        let active_prompt = recent_turns
-            .iter()
-            .rev()
-            .find(|t| t.role == "user")
-            .map(|t| t.text.clone());
 
         let extra_note = [
             staged_transcript_path.as_ref().map(|staged| {

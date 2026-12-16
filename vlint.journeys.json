@@ -243,6 +243,8 @@
       "steps": [
         {"action":"Finish a turn with one build pending and show the Codex rate limit picker.","expect":"The next client receives the previous final answer. Vapor reviews the original request and sends one follow-up for the missing build."},
         {"action":"Have the first replacement refuse the handoff at its own limit.","expect":"The next eligible harness receives the original request and answer. The picker does not spend a reset or mark the login exhausted."},
+        {"action":"Show a refusal after Enter with no log, only a header, only the request, or a working indicator without a log.","expect":"The next client receives the original answer for a recap. Vapor does not retry the unconfirmed request."},
+        {"action":"Interrupt a recap after the replacement has reported progress.","expect":"The next client sees the original answer and the newer progress. The recap stays a recap."},
         {"action":"Show the picker in the first redraw after a successful handoff.","expect":"The next client receives the new result, even if the terminal never showed the replacement working."},
         {"action":"Press Down while the picker is drawing, then redraw the choices.","expect":"The person keeps control of the picker and Vapor leaves the client in place."},
         {"action":"Draw the Claude limit menu, then redraw the replacement's welcome screen.","expect":"Vapor waits for a complete empty editor and sends the handoff once."},

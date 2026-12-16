@@ -500,14 +500,14 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced both public filters, HandoffHistory, the watermark and the 80-line tail through the JSON, README and caption. Tests kept the request and last final answer within 20 messages, grouped Claude fragments and skipped internal turns. Codex skipped records over 2 MiB and copied logs only to Codex. After a second refusal the public turns survived without a staged path. Missing evidence after Enter led to a recap without a retry.",
+    "evidence": "For 0.7.42 I followed the public filters, HandoffHistory, watermark and 80-line tail into the JSON and compared the README and caption. The tests kept the request and final answer within 20 messages through a second refusal and a partial recap. Claude grouped reply fragments. Codex skipped records over 2 MiB and copied a rollout only to Codex. A header, request or spinner alone allowed a recap without repeating work.",
     "fingerprint": "0c87f4247fa4cb9b7e44c51f6065ccd74a578593c59558581797277d7d1ff8cb"
   },
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
     "evidence": "For 0.7.42 I traced admission through CheckOriginalBeforeStop, the input and output checks, and the final change of terminal. The rotation properties and progress_while_the_replacement_asks_for_capabilities_keeps_the_original passed. A new transcript write canceled the switch without announcing recovery over a refusal.",
-    "fingerprint": "9069e6fe9f091ea9c730d717d3476119c29802fd6795826b2a37bf759d68d02d"
+    "fingerprint": "ad265cea554a2a9cb73aa474dd3fd546597977d0968b17f340befc41aa8384a4"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -524,7 +524,7 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced both terminal readers, fresh_limit and the Antigravity error parser. A quota record alone could not start a switch for Antigravity. Tests recognized the Codex picker and Claude refusal after a redraw. A Claude refusal in a log required the idle client and the named conversation or live PID receipt to agree. Split menu navigation left the choice to the person.",
+    "evidence": "For 0.7.42 I traced both terminal readers, fresh_limit and the Antigravity error parser. Antigravity quota alone could not start a switch. The terminal tests recognized the Codex picker and the Claude refusal after a redraw. Claude needed the idle client and a matching launch or live PID receipt. The hidden picker consumed a queued redraw without charging a limit. The public picker yielded to navigation.",
     "fingerprint": "a92a54ef87a0578234a2138ab783750e2f932218e4f25aa2d25b9ea08ed7560b"
   },
   "routing.threshold": {

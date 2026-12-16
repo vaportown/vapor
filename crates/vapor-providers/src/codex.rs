@@ -405,6 +405,7 @@ pub fn build_handoff_with_rollout(
         HandoffSource {
             path: explicit_rollout,
             action: HandoffAction::Resume,
+            previous: None,
         },
     )
 }
@@ -416,7 +417,7 @@ pub fn build_session_handoff(
     target_account: &AccountRecord,
     screen_tail: &str,
     handoff_dir: &Path,
-    source: HandoffSource<'_>,
+    mut source: HandoffSource<'_>,
 ) -> Result<HandoffBundle, String> {
     let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
     let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
@@ -454,6 +455,9 @@ pub fn build_session_handoff(
         }
     }
 
+    history
+        .public
+        .inherit(&mut source, &mut history.active_prompt);
     let (recent_turns, last_final_answer_index) = history.public.finish();
     let active_prompt = history.active_prompt;
 

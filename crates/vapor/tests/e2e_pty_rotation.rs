@@ -4973,9 +4973,29 @@ exit 8
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_with_only_a_log_header() {
+        check_warning_recap(Replacement::HeaderOnly);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged() {
+        check_warning_recap(Replacement::RequestOnly);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log() {
+        check_warning_recap(Replacement::SpinnerWithoutLog);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress() {
+        check_warning_recap(Replacement::PartialReply);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_yields_to_navigation_during_redraw() {
         let dir = unique_temp_dir("warning-keys");
-        let menu = codex_warning();
+        let menu = samples::CODEX_RATE_WARNING;
         let (top, bottom) = menu.split_once("  3.").unwrap();
         let script = dir.join("codex.sh");
         write_executable_script(
@@ -5035,15 +5055,6 @@ exit 0
         assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
     }
 
-    fn codex_warning() -> &'static str {
-        concat!(
-            "\x1b[2J\x1b[H• Results available.\r\n\r\n  Approaching rate limits\r\n",
-            "  Switch to gpt-6-luna for lower credit usage?\r\n\r\n\r\n",
-            "› 1. Switch to gpt-6-luna\r\n  2. Keep current model\r\n",
-            "  3. Keep current model (never show again)\r\n\r\n  enter select · esc back"
-        )
-    }
-
     enum Replacement {
         Ready,
         Refuses,
@@ -5051,14 +5062,25 @@ exit 0
         FinishesThenWarns,
         PaidBeforeEnter,
         NoLogAfterEnter,
+        HeaderOnly,
+        RequestOnly,
+        SpinnerWithoutLog,
+        PartialReply,
     }
 
     fn check_warning_recap(replacement: Replacement) {
         let chain = !matches!(replacement, Replacement::Ready);
         let answered = matches!(replacement, Replacement::FinishesThenWarns);
         let paid = matches!(replacement, Replacement::PaidBeforeEnter);
-        let unverified = matches!(replacement, Replacement::NoLogAfterEnter);
-        let recap_only = answered || unverified;
+        let unverified = matches!(
+            replacement,
+            Replacement::NoLogAfterEnter
+                | Replacement::HeaderOnly
+                | Replacement::RequestOnly
+                | Replacement::SpinnerWithoutLog
+        );
+        let partial = matches!(replacement, Replacement::PartialReply);
+        let recap_only = answered || unverified || partial;
         let dir = unique_temp_dir("warning-recap");
         let cwd = dir.to_string_lossy().into_owned();
         let profile = dir.join("codex");
@@ -5069,7 +5091,7 @@ exit 0
         fs::create_dir_all(&project).unwrap();
         let rollout =
             day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
-        let warning = frame_file(&dir, "warning", codex_warning());
+        let warning = frame_file(&dir, "warning", samples::CODEX_RATE_WARNING);
         let a = dir.join("mock-codex");
         write_executable_script(
             &a,
@@ -5125,22 +5147,42 @@ exit 8
                 "  ← for agents             ⚠ 3 warnings · f2 to view"
             ),
         );
-        let second_result = if unverified {
-            format!("cat '{refusal}'")
+        let work = if matches!(
+            replacement,
+            Replacement::StartsThenRefuses
+                | Replacement::SpinnerWithoutLog
+                | Replacement::PartialReply
+        ) {
+            format!(
+                "cat '{}'\nsleep 0.4",
+                frame_file(&dir, "b-working", samples::CODEX_WORKING)
+            )
+        } else {
+            String::new()
+        };
+        let second_result = if matches!(
+            replacement,
+            Replacement::NoLogAfterEnter | Replacement::SpinnerWithoutLog
+        ) {
+            format!("{work}\ncat '{refusal}'")
         } else if chain && !paid {
             let day = other.join("sessions/2026/12/12");
             fs::create_dir_all(&day).unwrap();
             let log =
                 day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000002.jsonl");
-            let work = if matches!(replacement, Replacement::StartsThenRefuses) {
-                format!(
-                    "cat '{}'\nsleep 0.4",
-                    frame_file(&dir, "b-working", samples::CODEX_WORKING)
-                )
+            let request = if matches!(replacement, Replacement::HeaderOnly) {
+                ""
             } else {
-                String::new()
+                r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",payload=>{type=>"message",role=>"user",content=>[{type=>"input_text",text=>$ARGV[0]}]}}),"\n"' "$line" >&3"#
             };
-            let finish = if answered {
+            let partial_reply = if partial {
+                r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Read the build report."}]}}\n' "$now" >&3"#
+            } else {
+                ""
+            };
+            let finish = if unverified {
+                format!("cat '{refusal}'")
+            } else if answered {
                 format!(
                     r#"printf '{{"type":"event_msg","timestamp":"%s","payload":{{"type":"task_complete","turn_id":"second","last_agent_message":"Both builds passed."}}}}\n' "$now" >&3
 cat '{warning}'"#
@@ -5158,9 +5200,10 @@ exec 3>>'{}'"#,
             format!(
                 r#"exec 3>>'{}'
 echo '{{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000002","cwd":"{cwd}","source":"cli"}}}}' >&3
-perl -MJSON::PP -e 'print encode_json({{type=>"response_item",payload=>{{type=>"message",role=>"user",content=>[{{type=>"input_text",text=>$ARGV[0]}}]}}}}),"\n"' "$line" >&3
+{request}
 {work}
 now=$({STAMP})
+{partial_reply}
 {finish}"#,
                 log.display()
             )
@@ -5334,7 +5377,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         assert_eq!(bundle.last_final_answer_index, Some(1));
         assert!(bundle.staged_transcript_path.is_none());
         assert_eq!(
-            bundle.recent_turns.last().unwrap().text,
+            bundle.recent_turns[1].text,
             "First build passed. Second build pending."
         );
         assert_eq!(
@@ -5342,7 +5385,11 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let prompts: Vec<_> = rx.try_iter().collect();
-        if unverified {
+        if partial {
+            assert_eq!(bundle.recent_turns.len(), 3);
+            assert_eq!(bundle.recent_turns[2].text, "Read the build report.");
+        }
+        if unverified || partial {
             assert!(prompts.is_empty());
             assert!(received.contains("Stop after the recap."));
             return;
@@ -5579,6 +5626,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
         real_pty_codex_warning_recaps_without_retrying_an_unverified_submission,
+        real_pty_codex_warning_keeps_the_answer_with_only_a_log_header,
+        real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged,
+        real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log,
+        real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress,
         real_pty_codex_warning_yields_to_navigation_during_redraw,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,

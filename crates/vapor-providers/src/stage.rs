@@ -228,6 +228,43 @@ impl HandoffHistory {
         self.turns.iter().rposition(|(_, complete)| *complete)
     }
 
+    pub fn last_request(&self) -> Option<String> {
+        self.turns
+            .iter()
+            .rev()
+            .find(|(t, _)| t.role == "user")
+            .map(|(t, _)| t.text.clone())
+    }
+
+    /// A replacement can start work and then hit a second limit. Splice its
+    /// public progress onto the history the person saw, only when the last
+    /// request is the exact handoff and no newer answer has superseded it.
+    pub fn inherit(&mut self, source: &mut HandoffSource<'_>, request: &mut Option<String>) {
+        let Some(prior) = source.previous else { return };
+        let Some(i) = self.turns.iter().rposition(|(t, _)| t.role == "user") else {
+            return;
+        };
+        let prompt = &self.turns[i].0.text;
+        if self.answer_index().is_some_and(|answer| answer > i)
+            || request.as_ref() != Some(prompt)
+            || *prompt != vapor_core::typed_input::join_lines(&prior.continuation_prompt)
+        {
+            return;
+        }
+        if is_recap_prompt(prompt) {
+            source.action = HandoffAction::Recap;
+        }
+        request.clone_from(&prior.active_prompt);
+        let progress = self.turns.split_off(i + 1);
+        self.turns.clear();
+        for (j, turn) in prior.recent_turns.iter().enumerate() {
+            self.push(turn.clone(), prior.last_final_answer_index == Some(j));
+        }
+        for (turn, complete) in progress {
+            self.push(turn, complete);
+        }
+    }
+
     pub fn finish(self) -> (Vec<PublicTurn>, Option<usize>) {
         let answer = self.answer_index();
         (
@@ -243,6 +280,7 @@ impl HandoffHistory {
 pub struct HandoffSource<'a> {
     pub path: Option<&'a Path>,
     pub action: HandoffAction,
+    pub previous: Option<&'a HandoffBundle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +481,58 @@ mod tests {
             staged_transcript_path: None,
             watermark: None,
             continuation_prompt: "continue".to_string(),
+        }
+    }
+
+    #[test]
+    fn only_an_interrupted_handoff_inherits_the_earlier_public_turns() {
+        let mut prior = sample_bundle("a");
+        prior.recent_turns.push(PublicTurn {
+            role: "assistant".into(),
+            text: "First result".into(),
+        });
+        prior.last_final_answer_index = Some(1);
+        for (request, answered, inherit) in [
+            ("continue", false, true),
+            ("continue", true, false),
+            ("new task", false, false),
+        ] {
+            let mut source = HandoffSource {
+                path: None,
+                action: HandoffAction::Resume,
+                previous: Some(&prior),
+            };
+            let mut history = HandoffHistory::new(4);
+            history.push(
+                PublicTurn {
+                    role: "user".into(),
+                    text: request.into(),
+                },
+                false,
+            );
+            for n in 0..8 {
+                history.push(
+                    PublicTurn {
+                        role: "assistant".into(),
+                        text: format!("step {n}"),
+                    },
+                    answered && n == 7,
+                );
+            }
+            let mut active = history.last_request();
+            history.inherit(&mut source, &mut active);
+            let (turns, index) = history.finish();
+            assert_eq!(turns.len(), 4);
+            assert_eq!(turns[3].text, "step 7");
+            if inherit {
+                assert_eq!(active, prior.active_prompt);
+                assert_eq!(index, Some(1));
+                assert_eq!(turns[..2], prior.recent_turns);
+            } else {
+                assert_eq!(active.as_deref(), Some(request));
+                assert_eq!(turns[0].text, request);
+                assert_eq!(index, answered.then_some(3));
+            }
         }
     }
 
