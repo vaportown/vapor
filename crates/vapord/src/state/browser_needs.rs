@@ -423,6 +423,16 @@ impl DaemonState {
         }
     }
 
+    // A repeated dispatch can return a session that is already waiting.
+    // Project the reply only, never the record used for routing or storage.
+    pub(crate) fn presented_dispatch(
+        &self,
+        mut response: vapor_proto::DispatchResponse,
+    ) -> vapor_proto::DispatchResponse {
+        self.present_browser(&mut response.task);
+        response
+    }
+
     pub(crate) fn presented_tasks(&self) -> Vec<TaskRecord> {
         let mut tasks = self.list_tasks();
         for task in &mut tasks {
