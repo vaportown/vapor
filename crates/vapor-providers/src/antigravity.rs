@@ -8,6 +8,9 @@
 //! `transcript.jsonl` tail error classification, ACP public-turn extraction,
 //! and `ProviderAdapter` spawn/handoff construction.
 
+mod opus;
+pub use opus::OpusAllowance;
+
 use crate::stage::{
     HandoffAction, HandoffSource, generate_handoff_id, handoff_json_path, write_handoff_json,
 };

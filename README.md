@@ -287,6 +287,8 @@ Suppose Claude Code reaches its limit while a test fails. Your edits stay on dis
 3. Vapor starts the replacement and waits for it to become ready. It checks the original again before stopping it. If the original resumes work, Vapor cancels the switch once it sees progress on screen or in the transcript.
 4. If the switch succeeds, the new process takes over the pane in the same directory. If no replacement qualifies, the original stays visible.
 
+**When Gemini reaches a limit.** Run `agy usage` in another terminal to see [Antigravity’s model groups](https://antigravity.google/docs/cli/commands/usage/). If Gemini stops during a test, Claude Opus may have room on the same sign-in. Before a handoff, Vapor can retry that turn once in the same conversation. It looks for Opus in `agy models` and checks both the five-hour and weekly limits for the Claude and GPT group. A full window rules out the retry. The [one-turn command](https://antigravity.google/docs/cli/reference/) leaves your default model alone. Launch with `vapor agy --no-auto-continue` to skip the retry.
+
 The JSON handoff can include up to 20 recent user and assistant messages in total. A question and its answer can take two of those places. The file can also contain the original transcript path and up to 80 lines of terminal output.
 
 | Source and destination | What happens to the native transcript |

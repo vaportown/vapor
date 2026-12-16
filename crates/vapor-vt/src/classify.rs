@@ -605,6 +605,44 @@ pub fn antigravity_limit_id(screen: &VtScreen) -> Option<String> {
         .then(|| antigravity_screen::quota_id(&lines))?
 }
 
+/// The refusal ID above a Gemini editor, with or without the pending command.
+/// A hidden model label, working composer, or approval cannot identify it.
+// spec[impl session.rotation.at-limit]
+#[must_use]
+pub fn antigravity_gemini_editor(screen: &VtScreen) -> Option<String> {
+    settled(screen).then(|| antigravity_screen::gemini_editor(&screen.visible_lines()))?
+}
+
+/// A working turn, a dialog, or a different complete refusal invalidates
+/// an earlier retry even if the client later redraws the previous editor.
+#[must_use]
+pub fn antigravity_retry_interrupted(screen: &VtScreen, original: &str) -> bool {
+    if !settled(screen) {
+        return false;
+    }
+    let lines = screen.visible_lines();
+    // A narrow pane can wrap the menu's key row. Its cancel footer alone
+    // suffices to *stop* a retry, even if we cannot identify the choices.
+    if lines
+        .iter()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim_start().starts_with("esc to cancel"))
+    {
+        return true;
+    }
+    match antigravity_state(&lines, Some(screen.cols())) {
+        AntigravityState::Working
+        | AntigravityState::WorkspaceTrustDialog
+        | AntigravityState::CommandApprovalPrompt
+        | AntigravityState::EmptyInputBox => true,
+        AntigravityState::UsageLimitRefusal | AntigravityState::Unknown => {
+            antigravity_screen::subagent_approval_cue(&lines).is_some()
+                || antigravity_screen::editor_refusal(&lines).is_some_and(|id| id != original)
+        }
+    }
+}
+
 /// Classifies Antigravity (`agy`) screen lines directly: the whole of a terminal's screen,
 /// top to bottom, of unknown width.
 #[must_use]
@@ -1030,6 +1068,71 @@ mod tests {
                 classify_antigravity(&screen),
                 AntigravityState::UsageLimitRefusal
             );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn only_a_visible_gemini_footer_can_select_the_other_allowance() {
+        let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
+        let draft = frame.replace(
+            "\r\n>\r\n",
+            "\r\n> /model claude-opus-5-5-high continue\r\n",
+        );
+        for shown in [frame, draft.as_str()] {
+            assert_eq!(
+                antigravity_gemini_editor(&feed_screen(14, 54, shown)).as_deref(),
+                Some("11111111-2222-4333-8444-555555555555-1234")
+            );
+            for other in [
+                shown.replace("⚠ Individual quota reached.", "Copied notice"),
+                shown.replace("Gemini 4 Neon", "Claude Opus"),
+                shown.replace("Gemini 4 Neon", "GPT Astra"),
+                shown.replace("Gemini 4 Neon", "Other Gemini"),
+                shown.replace("auto · Gemini", "note · Gemini"),
+                shown.replace("? for shortcuts", "esc to cancel"),
+                shown.split_once("auto ·").unwrap().0.to_owned(),
+                format!("\x1b[?2026h{shown}"),
+            ] {
+                assert!(
+                    antigravity_gemini_editor(&feed_screen(14, 80, &other)).is_none(),
+                    "{other:?}"
+                );
+            }
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_new_refusal_stops_a_retry_even_when_the_model_label_changes_or_disappears() {
+        let frame = crate::samples::ANTIGRAVITY_USAGE_LIMIT;
+        let original = "11111111-2222-4333-8444-555555555555-1234";
+        let body = frame.split_once("? for shortcuts").unwrap().0;
+        for footer in [
+            "? for shortcuts     auto · Claude Opus · high",
+            "? for shortcuts",
+            "",
+        ] {
+            for editor in [">", "> /model claude-opus-5-5-high continue"] {
+                let shown =
+                    format!("{body}{footer}").replace("\r\n>\r\n", &format!("\r\n{editor}\r\n"));
+                let fresh = shown.replace("-1234", "-1235");
+                let changed = feed_screen(14, 80, &fresh);
+                assert!(antigravity_gemini_editor(&changed).is_none());
+                assert!(
+                    antigravity_retry_interrupted(&changed, original),
+                    "{fresh:?}"
+                );
+                let same = feed_screen(14, 80, &shown);
+                assert!(!antigravity_retry_interrupted(&same, original));
+                let quote = fresh.replace("⚠", "copied ⚠");
+                assert!(
+                    antigravity_screen::editor_refusal(
+                        &feed_screen(14, 80, &quote).visible_lines()
+                    )
+                    .is_none()
+                );
+            }
         }
     }
 
