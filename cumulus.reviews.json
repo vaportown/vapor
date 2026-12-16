@@ -476,14 +476,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Vapor 0.7.42 uses the combined GNU limit of 25.25 MiB. CI run 49842321149 measured 26,216,744 bytes for the official archive and 25.010063 MiB for the standalone check. I compared the four releaseTargets and Trail limit with docs/mission-delivery.md and traced both archive modes before the consumer tests. With hard-linked commands and a separate plugin host each target passed at its caps. Each runtime, combined size and Trail binary failed separately one byte over.",
-    "fingerprint": "b8978705fb5ee8ec2af73edd419fcae2d30cf036bd4380f074762dc909ca9c49"
+    "evidence": "Ran both release_limits tests against the table generated from the four measured archives in CI 49878653279. Compared the extracted layout with scripts/test-release-archive.py. For each target, a hard-linked command pair, distinct plugin host and single Trail executable passed exactly at each cap. Raising the runtime, combined count or separate 6 MiB Trail by one byte failed.",
+    "fingerprint": "4e4073555a6040da8de5e3c79d2deb375426215a0d6ccbfe2464faac8bb56944"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At fd2b3745 with sizes from CI run 49687560536, compared docs/mission-delivery.md with budgets.json: the CLI share limit is 7.625 MiB and the daemon share limit is 11.25 MiB (10.942318 MiB measured). scripts/check-budgets.sh and the share arithmetic in scripts/runtime-sizes.py are unchanged from the previous review, which exercised odd and even savings.",
-    "fingerprint": "93569acdc69157e0a27b521300f72c6d4f828a4f089375f5dce1178eed5be0de"
+    "evidence": "The Linux release job recorded a 7.878555 MiB CLI share and 11.227776 MiB daemon share. Compared the 8 and 11.25 MiB limits with the guide and ran runtime-sizes.py measure with 900 and 1,100 byte programs, preserving 100 and 101 bytes of link savings. Both cases charged 850 and 1,050 bytes.",
+    "fingerprint": "0e85257dc82b0ecacee198c0d803aa9716919f960546c7417e6a63b3595d9f5a"
   },
   "reset.background": {
     "assessment": "supported",

@@ -1665,14 +1665,14 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 16.25 | 22.75 |",
+      "before": "| Linux ARM64 (musl) | 16.5 | 23.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 16.25",
-      "after": "\"imageMiB\": 14.5",
+      "before": "\"imageMiB\": 16.5",
+      "after": "\"imageMiB\": 14.75",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
@@ -3037,7 +3037,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 22.75",
+      "before": "\"executablesMiB\": 23.25",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -7876,21 +7876,21 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.75",
+      "before": "\"imageMiB\": 19.25",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 25.25",
+      "before": "\"executablesMiB\": 25.75",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.5",
+      "before": "\"executablesMiB\": 28.0",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -7918,14 +7918,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 16.25 | 22.75 |",
+      "before": "| Linux ARM64 (musl) | 16.5 | 23.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 7.625",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.0",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
