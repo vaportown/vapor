@@ -4,7 +4,7 @@
 //! An open skips the schema scripts only on a store this build migrated whose schema
 //! nothing has changed since.
 
-use crate::{SCHEMA_RUNS, TestDir, VaporStore, schema_mark};
+use crate::{AFTER_MIGRATION, SCHEMA_RUNS, TestDir, VaporStore, schema_mark};
 
 fn runs() -> usize {
     SCHEMA_RUNS.with(|runs| runs.get())
@@ -108,8 +108,32 @@ fn a_daemon_store_with_its_search_log_skips_the_scripts_after_a_restart() {
         runs() - before
     };
     start();
+    // A real install has no test template to record the mark for it.
+    let store = VaporStore::open(&path, "host").unwrap();
+    exec(&store, "DELETE FROM _vapor_meta WHERE key='schema_build';");
+    drop(store);
+    assert_eq!(start(), 1);
     assert_eq!(start(), 0);
     assert_eq!(start(), 0);
+}
+
+#[test]
+fn another_builds_change_right_after_a_migration_is_not_recorded_as_this_builds() {
+    let dir = TestDir::new("vapor-schema-race");
+    let path = dir.join("vapor.db");
+    let (store, _) = open_counting(&path);
+    exec(&store, "DELETE FROM _vapor_meta WHERE key='schema_build';");
+    drop(store);
+
+    // Another build changes the schema after this open's migration commits and before
+    // the open finishes.
+    AFTER_MIGRATION.with(|sql| sql.set(Some("CREATE VIEW other_build AS SELECT 1;")));
+    let (store, ran) = open_counting(&path);
+    assert_eq!(ran, 1);
+    assert!(present(&store, "other_build"));
+    drop(store);
+    assert_eq!(open_counting(&path).1, 1);
+    assert_eq!(open_counting(&path).1, 0);
 }
 
 #[test]
@@ -132,7 +156,7 @@ fn a_journal_filled_after_migration_gets_its_guards_on_a_skipping_open() {
     let (store, _) = open_counting(&path);
     assert!(!present(&store, "idx_selection_listing"));
     // An older build writes a selection without installing the guards. A row is not
-    // a schema change, so the next open still skips the scripts.
+    // a schema change, so the next open skips the scripts.
     exec(
         &store,
         "INSERT INTO _vapor_selection_effects VALUES('host','request','{}','project','',
@@ -144,4 +168,8 @@ fn a_journal_filled_after_migration_gets_its_guards_on_a_skipping_open() {
     let (store, ran) = open_counting(&path);
     assert_eq!(ran, 0);
     assert!(present(&store, "idx_selection_listing"));
+    drop(store);
+    // Installing the guards changed the schema: the next open migrates once to record it.
+    assert_eq!(open_counting(&path).1, 1);
+    assert_eq!(open_counting(&path).1, 0);
 }

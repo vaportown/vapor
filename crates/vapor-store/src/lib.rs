@@ -284,27 +284,50 @@ fn schema_is_current(conn: &SqliteConn) -> bool {
         .is_some_and(|row| schema_mark(conn).is_ok_and(|mark| row.get_string(0) == mark))
 }
 
+/// Records, inside the migration's own transaction, that this build's scripts made this
+/// schema. Recorded any later, it could name another build's change as this one's.
+fn record_schema_mark(conn: &SqliteConn) -> Result<(), String> {
+    // The cookie read inside the write transaction counts its own uncommitted DDL.
+    let mark = schema_mark(conn)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('schema_build',?1)",
+        &[mark.into()],
+    )
+    .map(drop)
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times this thread ran the schema scripts, for the tests that skip them.
     static SCHEMA_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// SQL another build runs on the same file right after this thread's migration commits.
+    static AFTER_MIGRATION: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-/// Brings a database to the current schema and reports whether FTS5 search is available.
+/// Runs every migration, for the test template and tests that migrate a bare connection.
+#[cfg(any(test, feature = "test-template"))]
 fn migrate(conn: &SqliteConn) -> Result<bool, String> {
     migrate_unless_current(conn, false)
 }
 
-/// Runs every migration, except the schema scripts when `current` says this build
-/// already ran them on this schema. The steps after them still run on every open.
+/// Brings a database to the current schema, skipping the schema scripts when `current`
+/// says this build already ran them on this schema, and reports whether FTS5 search is
+/// available. The steps after the scripts run on every open.
 fn migrate_unless_current(conn: &SqliteConn, current: bool) -> Result<bool, String> {
     if current {
-        // A journal an older build filled after this one migrated still needs its guards.
-        selection_effects::guard_filled_journal(conn)?;
+        // A journal an older build filled after this one migrated needs its guards.
+        conn.with_tx(selection_effects::guard_filled_journal)?;
     } else {
         #[cfg(test)]
         SCHEMA_RUNS.with(|runs| runs.set(runs.get() + 1));
-        conn.with_tx(migrate_schema)?;
+        conn.with_tx(|tx| {
+            migrate_schema(tx)?;
+            record_schema_mark(tx)
+        })?;
+        #[cfg(test)]
+        if let Some(sql) = AFTER_MIGRATION.with(std::cell::Cell::take) {
+            conn.exec_batch(sql)?;
+        }
     }
     shepherd::migrate(conn)?;
     facets::restore_older_client_records(conn)?;
@@ -426,8 +449,8 @@ mod template {
                     let store = VaporStore::from_conn(conn, "0000000000000000")?;
                     if with_search_log {
                         store.enable_search_log()?;
-                        store.record_schema();
                     }
+                    store.record_template_schema()?;
                     let fts5_enabled = {
                         let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
                         guard
@@ -768,23 +791,16 @@ impl VaporStore {
     fn from_conn(conn: SqliteConn, device_id: &str) -> Result<Self, String> {
         let current = schema_is_current(&conn);
         let fts5_enabled = migrate_unless_current(&conn, current)?;
-        let store = Self::with_conn(conn, device_id, fts5_enabled);
-        if !current {
-            store.record_schema();
-        }
-        Ok(store)
+        Ok(Self::with_conn(conn, device_id, fts5_enabled))
     }
 
-    /// Records that this build migrated the store, after opening has made every schema
-    /// change it makes. A store that cannot record it is migrated again next time.
-    fn record_schema(&self) {
+    /// Records the schema mark again after the test template's own schema changes, so
+    /// stores copied from it skip the scripts on their first reopen. No other process
+    /// can open the template while it is made.
+    #[cfg(any(test, feature = "test-template"))]
+    fn record_template_schema(&self) -> Result<(), String> {
         let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(mark) = schema_mark(&db.conn) {
-            let _ = db.conn.execute(
-                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('schema_build',?1)",
-                &[mark.into()],
-            );
-        }
+        record_schema_mark(&db.conn)
     }
 
     fn with_conn(conn: SqliteConn, device_id: &str, fts5_enabled: bool) -> Self {
