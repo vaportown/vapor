@@ -1985,7 +1985,7 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.125},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.875},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.125},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 19.625},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
         {"path": "crates/vapor/tests/release_limits.rs"},

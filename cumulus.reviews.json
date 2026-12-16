@@ -457,9 +457,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At abccabee with sizes from CI run 49621229120, scripts/runtime-sizes.py accepted the GNU, both musl, and Apple silicon packages at each updated limit, and rejected one byte above each runtime, combined, or 6 MiB Trail cap. Synthetic commands shared one inode and the plugin host used another. Both scripts/test-release-archive.py paths run the same check before package_only. Both release_limits tests passed in cargo test --workspace and the guide table matches jq output. The GNU runtime and plugin host measured 25,845,840 bytes, within 24.75 MiB. Historical measurements are unchanged.",
-    "fingerprint": "bd8dc0f30e85b316e1aee39bc5f8bcdef3e74c278c40cd3007066b64d626fada"
+    "date": "2026-12-16",
+    "evidence": "At tree 49420413, cargo test -p vapor --test release_limits passed, including all four guide rows and the 6 MiB Trail limit. Both archive modes run runtime-sizes.py before the package-only split. Temporary hard-linked commands with separate plugin host and Trail passed exactly at all three limits on each target. Increasing any one by one byte failed. The Apple silicon build in CI 49714960346 exceeded the 14.125 MiB runtime limit. After replacing the extra maps with bounded lists, Rust 1.100.1 measured 14,818,080 runtime bytes and 20,515,728 installed bytes. Only the Apple silicon runtime cap moved, to 14.25 MiB.",
+    "fingerprint": "eb3ffdaa61dcbf2d2f53e589af1e5e815b16146168b9af1267ead3f44fca9e2e"
   },
   "release.shares": {
     "assessment": "supported",

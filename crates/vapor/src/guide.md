@@ -142,6 +142,8 @@ If Vapor says it is waiting for a credential, keep the session open and retry `v
 
 Vapor Browser gives agents signed-in, isolated browser profiles on macOS. Check for it with `command -v vapor-browser`, and run `vapor-browser skill` for its full reference.
 
+- If `vapor-browser --help` lists `context`, run `vapor-browser context <id>` for a reference in a prompt. Run `vapor-browser context` after a switch to find this session’s open tabs. Take a fresh snapshot before acting.
+- Ask which element the person means with `vapor-browser pick <tabId> --message "Which chart should I update?"` on a Mac that supports `pick`. Stop if they cancel. A selection identifies the element and grants no permission to act.
 - For table reads, use the browser_read MCP tool or prepare a browser.read@1 Mission command for the person. Pin the profile, origin, function revision, and tab session IDs. Repeat the same Mission request ID and arguments to recover the original observation. Use a new ID for a fresh read.
 - Use it for sites that need the person's sign-in and for handing a page to the person.
 - The loop is `open <url> --profile <name>`, `wait`, `snapshot <tab>`, `click` or `type` with `@eN --epoch <n>`, then `close <tab>`.

@@ -957,14 +957,15 @@ async fn dispatch_task(
     // seconds): after the session record was written and before its pane opened, or the
     // other way round.
     crate::spawn_background(async move {
-        if let Some(panel) = query.as_deref().and_then(|q| q.strip_prefix("beside=")) {
+        let result = if let Some(panel) = query.as_deref().and_then(|q| q.strip_prefix("beside=")) {
             if !vapor_core::dispatch::panel::valid_block(panel) {
                 return Err(DispatchError::BadRequest("Invalid Rex pane ID.".into()));
             }
             state.dispatch_beside(req, panel).await
         } else {
             state.dispatch_task(req).await
-        }
+        };
+        result.map(|response| state.presented_dispatch(response))
     })
     .await
     .map_err(|err| {
@@ -981,17 +982,27 @@ async fn dispatch_task(
 }
 
 async fn list_tasks(State(state): State<DaemonState>) -> Json<Vec<TaskRecord>> {
-    Json(state.list_tasks())
+    Json(state.presented_tasks())
 }
 
 async fn get_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    match state.get_task(&id) {
-        Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
-    }
+    task_reply(&state, &id, state.get_task(&id))
+}
+
+// Clients apply a control reply like a task event. A command such as Stop
+// can leave the task and its Browser request unchanged, with no later event.
+fn task_reply(
+    state: &DaemonState,
+    id: &str,
+    task: Option<TaskRecord>,
+) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    let mut task =
+        task.ok_or_else(|| (StatusCode::NOT_FOUND, format!("session '{id}' not found")))?;
+    state.present_browser(&mut task);
+    Ok(Json(task))
 }
 
 /// The approval requests of a session, by its record id or its wrapper's session id.
@@ -1027,14 +1038,11 @@ async fn attach_task(
             "Register the wrapper on its own host.".into(),
         ));
     }
-    match state
+    let task = state
         .attach_task(&id, req)
         .await
-        .map_err(registration_error)?
-    {
-        Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
-    }
+        .map_err(registration_error)?;
+    task_reply(&state, &id, task)
 }
 
 async fn task_launch_failed(
@@ -1074,11 +1082,9 @@ async fn adopt_session(
     State(state): State<DaemonState>,
     Json(req): Json<AdoptSessionRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    state
-        .adopt_session(req)
-        .await
-        .map(Json)
-        .map_err(registration_error)
+    let mut task = state.adopt_session(req).await.map_err(registration_error)?;
+    state.present_browser(&mut task);
+    Ok(Json(task))
 }
 
 #[derive(Deserialize)]
@@ -1126,11 +1132,15 @@ async fn resume_task(
     // The daemon owns a launch once it starts. Closing the request must not
     // discard the files the wrapper needs while Rex is opening the pane.
     let task_id = id.clone();
-    match crate::spawn_background(async move { state.resume_task(&task_id).await })
+    let owner = state.clone();
+    match crate::spawn_background(async move { owner.resume_task(&task_id).await })
         .await
         .map_err(|err| internal_error(io::Error::other(err)))?
     {
-        Ok(Some(task)) => Ok(Json(vapor_proto::ResumeTaskResponse { task })),
+        Ok(Some(mut task)) => {
+            state.present_browser(&mut task);
+            Ok(Json(vapor_proto::ResumeTaskResponse { task }))
+        }
         Ok(None) if vapor_proto::is_conversation_id(&id) => Err((
             StatusCode::NOT_FOUND,
             format!(
@@ -1165,14 +1175,11 @@ async fn close_task(
     Path(id): Path<String>,
     axum::extract::Query(query): axum::extract::Query<CloseTaskQuery>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    match state
+    let task = state
         .close_task(&id, query.updated_at)
         .await
-        .map_err(task_control_error)?
-    {
-        Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
-    }
+        .map_err(task_control_error)?;
+    task_reply(&state, &id, task)
 }
 
 async fn archive_selected(
@@ -1194,10 +1201,8 @@ async fn stop_task(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    match state.stop_task(&id).await.map_err(task_control_error)? {
-        Some(task) => Ok(Json(task)),
-        None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
-    }
+    let task = state.stop_task(&id).await.map_err(task_control_error)?;
+    task_reply(&state, &id, task)
 }
 
 async fn dismiss_task(
@@ -1403,6 +1408,43 @@ mod tests {
         ) -> Result<FocusTaskResponse, String> {
             Err("this test focuses nothing".into())
         }
+
+        fn send_key(&self, _: &str, block: &str, key: &str) -> Result<(), String> {
+            assert_eq!((block, key), ("block:1", "escape"));
+            Ok(())
+        }
+    }
+
+    // spec[verify notification.count.same-everywhere+3]
+    #[tokio::test]
+    async fn stopping_a_turn_preserves_the_browser_request_on_the_open_session() {
+        let state =
+            DaemonState::new(Default::default(), None, None).with_rex_client(Arc::new(GatedRex {
+                listing: Mutex::new(channel().0),
+                answer: Mutex::new(channel().1),
+                opened: Mutex::new(channel().0),
+                block: Ok(Some("block:1")),
+                list_error: None,
+            }));
+        state.browser_fixture(true).await;
+        let id = "session-wrapper";
+        let mut task = state.get_task(id).unwrap();
+        task.rex_block = Some("block:1".into());
+        task.state = TaskState::Working;
+        state.hold_tasks().upsert(task.clone());
+
+        let app = relay_router(state.clone());
+        let (status, list) = crate::relay::execute_rpc(&app, "GET", "/v1/tasks", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(list[0]["facets"]["vapor.browser"]["kind"], "handoff");
+        // Stop sends Escape. The page is waiting on the same person, so the
+        // next poll has no change to publish to a client applying this reply.
+        let (status, reply) =
+            crate::relay::execute_rpc(&app, "POST", &format!("/v1/tasks/{id}/stop"), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(reply, list[0]);
+        assert_eq!(state.get_task(id), Some(task));
+        assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1572,6 +1614,49 @@ mod tests {
             account_id: vapor_proto::AccountId("codex:fixture".into()),
             rex_block: Some("block:1".into()),
         }
+    }
+
+    // spec[verify notification.count.same-everywhere+3]
+    #[tokio::test]
+    async fn registering_the_same_wrapper_and_repeating_dispatch_leave_the_browser_request_visible()
+    {
+        let state = DaemonState::new(Default::default(), None, None);
+        state.browser_fixture(true).await;
+        let id = "session-wrapper";
+        let mut wrapper = local_wrapper(&state);
+        wrapper.session_id = vapor_proto::SessionId("wrapper".into());
+        let Json(attached) = attach_task(
+            State(state.clone()),
+            Path(id.into()),
+            axum::Extension(HostRule::Socket),
+            Json(wrapper.clone()),
+        )
+        .await
+        .unwrap();
+        let Json(adopted) = adopt_session(
+            State(state.clone()),
+            Json(AdoptSessionRequest {
+                pid: wrapper.pid,
+                host_id: wrapper.host_id,
+                session_id: wrapper.session_id,
+                account_id: wrapper.account_id,
+                provider: ProviderKind::Codex,
+                cwd: "/w".into(),
+                rex_block: wrapper.rex_block,
+                rex_session: None,
+                native_session_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let task = state.get_task(id).unwrap();
+        assert!(!task.facets.contains_key("vapor.browser"));
+        let repeated = state.presented_dispatch(DispatchResponse { task });
+        for reply in [attached, adopted, repeated.task] {
+            assert_eq!(reply.facets["vapor.browser"]["kind"], "handoff");
+            assert!(reply.attention.is_some());
+        }
+        assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
     }
 
     // spec[verify health.delivery.outcomes]

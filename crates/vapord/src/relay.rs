@@ -597,7 +597,7 @@ async fn encode_host_hello(
         host_name: &cfg.host_name,
         accounts: snapshot.accounts,
         leases: snapshot.leases,
-        tasks: state.list_tasks(),
+        tasks: state.presented_tasks(),
         projects: state.list_projects().await,
         version: VERSION,
     };
@@ -1139,6 +1139,7 @@ mod tests {
             .await
             .unwrap();
 
+        state.browser_fixture(true).await;
         let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Value>();
         let (server_cmd_tx, server_cmd_rx) = mpsc::unbounded_channel::<String>();
         let server_cmd_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(server_cmd_rx)));
@@ -1238,6 +1239,10 @@ mod tests {
         assert_eq!(hello["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(hello["accounts"][0]["id"], "claude:work");
         assert!(hello["accounts"][0]["config_dir"].is_null());
+        let browser = &hello["tasks"][0]["facets"]["vapor.browser"];
+        assert_eq!(browser["request_id"], "a".repeat(64));
+        assert_eq!(browser["shared"], true);
+        assert_eq!(browser["primary"], true);
 
         // The relay can discard its copy while idle. Refresh uses the same
         // projection and reveals no additional local fields.
@@ -1251,6 +1256,16 @@ mod tests {
         assert_eq!(resumed["type"], "host_hello");
         assert_eq!(resumed["accounts"], hello["accounts"]);
         assert_eq!(resumed["hostId"], hello["hostId"]);
+        assert_eq!(resumed["tasks"], hello["tasks"]);
+        state.browser_fixture(false).await;
+        let cleared = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared["event"]["type"], "task_updated");
+        assert_eq!(cleared["event"]["id"], "session-wrapper");
+        assert!(cleared["event"]["attention"].is_null());
+        assert!(cleared["event"]["facets"]["vapor.browser"].is_null());
 
         // 3. Emit a PoolEvent and verify pool_event forwarding.
         state.emit_event(PoolEvent::TaskRemoved {

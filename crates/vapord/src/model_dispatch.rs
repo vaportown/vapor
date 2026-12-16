@@ -169,15 +169,19 @@ async fn dispatch(
         attached_file = Some(id);
     }
     let receipt = req.receipt.clone();
-    let result =
-        crate::spawn_background(async move { state.dispatch_routed(req, attached_file).await })
+    let result = crate::spawn_background(async move {
+        state
+            .dispatch_routed(req, attached_file)
             .await
-            .map_err(|_| {
-                refused(
-                    StatusCode::BAD_GATEWAY,
-                    "The host did not confirm the session start.",
-                )
-            })?;
+            .map(|response| state.presented_dispatch(response))
+    })
+    .await
+    .map_err(|_| {
+        refused(
+            StatusCode::BAD_GATEWAY,
+            "The host did not confirm the session start.",
+        )
+    })?;
     result.map(|response| Json(RoutedDispatchResponse { task:response.task, receipt })).map_err(|error| match error {
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
