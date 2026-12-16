@@ -5180,6 +5180,8 @@ exit 8
             } else {
                 ""
             };
+            // Reopen the writer well after the first quiet interval. A single
+            // retry can read an empty process tree and lose the partial reply.
             let finish = if unverified {
                 format!("cat '{refusal}'")
             } else if answered {
@@ -5192,7 +5194,7 @@ cat '{warning}'"#
                     r#"printf '{{"type":"event_msg","timestamp":"%s","payload":{{"type":"task_complete","last_agent_message":null,"error":{{"codex_error_info":"usage_limit_exceeded"}}}}}}\n' "$now" >&3
 exec 3>&-
 cat '{refusal}'
-sleep 0.015
+sleep 0.22
 exec 3>>'{}'"#,
                     log.display()
                 )

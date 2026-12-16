@@ -524,7 +524,7 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced both terminal readers, fresh_limit and the Antigravity error parser. Antigravity quota alone could not start a switch. The terminal tests recognized the Codex picker and the Claude refusal after a redraw. Claude needed the idle client and a matching launch or live PID receipt. The hidden picker consumed a queued redraw without charging a limit. The public picker yielded to navigation.",
+    "evidence": "For 0.7.42 I traced both terminal readers, fresh_limit and the Antigravity error parser. Antigravity quota alone could not start a switch. The terminal tests recognized the Codex picker and the Claude refusal after a redraw. Claude needed the idle client and a matching launch or live PID receipt. The hidden picker consumed a queued redraw without charging a limit. The public picker yielded to navigation. After a refusal with its own rollout closed for 220 ms, the client-specific process checks recovered the new message. The no-log case stopped at a recap.",
     "fingerprint": "a92a54ef87a0578234a2138ab783750e2f932218e4f25aa2d25b9ea08ed7560b"
   },
   "routing.threshold": {

@@ -230,6 +230,14 @@ impl PromptDelivery {
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// A Codex refusal can be drawn between closing and reopening the rollout.
+/// Space out fresh process-tree observations without blocking terminal input.
+const WRITER_RECHECKS: [Duration; 3] = [
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+    Duration::from_millis(320),
+];
+
 /// How long to wait, once the client has exited, for the reader to deliver the rest of
 /// its output. The reader reaches the end of the output within milliseconds of the exit;
 /// half a second leaves room for a loaded machine. The wait is bounded so that a session
@@ -3479,7 +3487,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Human input from the first display of a limit owns its menu until the limit ends.
         let mut limit_input = None;
         let mut warning_selection = None;
-        let mut recheck_conversation_at = None;
+        let mut writer_recheck: Option<(Instant, usize)> = None;
         let mut pending_handoff: Option<PendingHandoff> = None;
         let mut last_work_input = router.input_generation();
         let mut seen_conversation_resets = router.conversation_resets(active.provider);
@@ -3821,7 +3829,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let input_at_detection = router.input_generation();
             let screen_limit = is_limit_state(view.classification);
             if screen_limit.is_none() {
-                recheck_conversation_at = None;
+                writer_recheck = None;
             }
             let now_for_limit = Instant::now();
             // The suggestion appears after completed turns too. Wait for the
@@ -3891,7 +3899,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
                         && warning_settled
-                        && recheck_conversation_at.is_none_or(|at| now_for_limit >= at)
+                        && writer_recheck.is_none_or(|(at, _)| now_for_limit >= at)
                         && !limit.walked =>
                 {
                     Some((reason.to_string(), None))
@@ -3913,21 +3921,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } else {
                     failures.active_path()
                 };
-                // A redraw can coincide with opening the log or a helper
-                // exiting during the writer scan. Give the client one quiet
-                // interval, then make a new observation of screen and owner.
-                // Before Enter the request cannot have run. After Enter a
-                // late log distinguishes a refusal from completed work.
-                if recheck_conversation_at.take().is_none()
-                    && transcript_failure_id.is_none()
+                // Before Enter the request cannot have run. After Enter a late
+                // writer distinguishes a refusal from partial or completed work.
+                // Recheck both the screen and the owner on each observation.
+                let attempt = writer_recheck.take().map_or(0, |(_, n)| n);
+                if transcript_failure_id.is_none()
                     && active_conversation.is_none()
                     && active.provider == ProviderKind::Codex
                     && !pending_handoff
                         .as_ref()
                         .is_some_and(|p| p.submission == Submission::BeforeEnter)
+                    && let Some(&pause) = WRITER_RECHECKS.get(attempt)
                 {
-                    recheck_conversation_at =
-                        Some(Instant::now() + self.config.pace.output_quiet.max(POLL_INTERVAL));
+                    let next = Instant::now() + self.config.pace.output_quiet.max(pause);
+                    writer_recheck = Some((next, attempt + 1));
                     continue;
                 }
                 let source_watermark = active_conversation
@@ -5202,9 +5209,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             // A handoff refusal can arrive before the client opens its log.
-            // Give the second observation its bounded window before reporting
+            // Give the writer its bounded window before reporting
             // that the person needs to act on a limit we can handle.
-            let checking_limit = recheck_conversation_at.is_some_and(|at| now_for_limit < at);
+            let checking_limit = writer_recheck.is_some_and(|(at, _)| now_for_limit < at);
             if let Some(event) = tracker.poll(
                 now,
                 now_secs(),
