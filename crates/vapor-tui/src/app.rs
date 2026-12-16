@@ -780,10 +780,15 @@ impl TuiState {
                 }
             }
         }
-        // Pick the visible batch before sorting. Keep its first row for
-        // detail, and let the others move on screen without retiring the read.
-        if selected.len() > 2 {
-            selected[1..].sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
+        // visible_sessions puts the selection first, but the host and
+        // chapter filters can leave only neighbors. Keep the selection first
+        // when present and let every neighbor move without retiring the read.
+        if selected.len() > 1 {
+            let first = selected[0].0;
+            let pinned = self
+                .selected_task()
+                .is_some_and(|task| first.host_id == task.host_id && first.id == task.id);
+            selected[usize::from(pinned)..].sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
         }
         let mut replies = [false; MAX_SESSION_SUMMARIES];
         let mut tasks = Vec::with_capacity(selected.len());
@@ -2017,9 +2022,7 @@ mod side_panel {
     use super::*;
     use ratatui::layout::Rect;
 
-    // spec[verify session.grid.activity]
-    #[test]
-    fn working_rows_can_trade_places_without_dropping_a_pending_summary() {
+    fn working_list() -> (TuiState, Rect) {
         let mut state = TuiState::new(
             PoolSnapshot::default(),
             GraphicsMode::UnicodeTruecolor,
@@ -2029,25 +2032,33 @@ mod side_panel {
         state.workspace = WorkspaceTab::Sessions;
         let area = Rect::new(0, 0, 52, 24);
         state.set_terminal_width(area.width);
-        let row = |id: &str, updated: u64| -> TaskRecord {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "state":"working", "title":id, "project":"App", "provider":"codex",
-                "prompt":"Check the app.", "cwd":"/demo", "rex_session":"desk", "headline":"Reading files",
-                "created_at_secs":1, "updated_at_secs":updated, "host_id":"studio",
-                "session_id": (id != "c").then(|| format!("s{id}")),
-                "facets": {"vapor.native_session": {
-                    "provider": "codex", "id":format!("11111111-1111-1111-1111-11111111111{id}")
-                }}
-            })).unwrap()
-        };
-        let mut b = row("b", 22);
+        (state, area)
+    }
+
+    fn working_row(id: &str, updated: u64) -> TaskRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "state":"working", "title":id, "project":"App", "provider":"codex",
+            "prompt":"Check the app.", "cwd":"/demo", "rex_session":"desk", "headline":"Reading files",
+            "created_at_secs":1, "updated_at_secs":updated, "host_id":"studio",
+            "session_id": (id != "c").then(|| format!("s{id}")),
+            "facets": {"vapor.native_session": {
+                "provider": "codex", "id":format!("11111111-1111-1111-1111-11111111111{id}")
+            }}
+        })).unwrap()
+    }
+
+    // spec[verify session.grid.activity]
+    #[test]
+    fn working_rows_can_trade_places_without_dropping_a_pending_summary() {
+        let (mut state, area) = working_list();
+        let mut b = working_row("b", 22);
         let visible = |state: &TuiState| state.visible_sessions(area).ids_for(Some("studio"));
-        state.update_tasks(vec![row("a", 39), b.clone(), row("c", 21)]);
+        state.update_tasks(vec![working_row("a", 39), b.clone(), working_row("c", 21)]);
         assert_eq!(visible(&state), ["a", "b", "c"]);
         let first = state.summary_query("studio", &visible(&state)).unwrap();
         assert!(first.query.tasks[1].reply_excerpt);
         assert!(!first.query.tasks[2].reply_excerpt);
-        state.update_tasks(vec![row("a", 39), b.clone(), row("c", 23)]);
+        state.update_tasks(vec![working_row("a", 39), b.clone(), working_row("c", 23)]);
         assert_eq!(visible(&state), ["a", "c", "b"]);
         let moved = state.summary_query("studio", &visible(&state)).unwrap();
         assert!(first.is_current(&state));
@@ -2062,12 +2073,46 @@ mod side_panel {
 
         // Even inside one time bucket, changing a wrapper retires the old read.
         b.session_id = Some(vapor_proto::SessionId("other".into()));
-        state.update_tasks(vec![row("a", 39), b, row("c", 23)]);
+        state.update_tasks(vec![working_row("a", 39), b, working_row("c", 23)]);
         let replaced = state.summary_query("studio", &visible(&state)).unwrap();
         assert!(!moved.is_current(&state));
         assert!(replaced != moved);
         state.summary_query("studio", &["a".into()]).unwrap();
         assert!(!replaced.is_current(&state));
+    }
+
+    // spec[verify session.grid.activity]
+    #[test]
+    fn working_rows_stay_bound_when_the_selection_is_outside_the_read() {
+        let mut unbound = working_row("a", 39);
+        unbound.facets.clear();
+        // A remote selection can have the same ID as a local row.
+        let mut remote = working_row("c", 39);
+        remote.host_id = Some(HostId("laptop".into()));
+        for (selected, expected_first) in
+            [(remote, "b"), (unbound, "b"), (working_row("f", 39), "f")]
+        {
+            let (mut state, area) = working_list();
+            let read_at = |state: &mut TuiState, t| {
+                state.update_tasks(vec![
+                    selected.clone(),
+                    working_row("b", 22),
+                    working_row("c", t),
+                ]);
+                let task = state.selected_task().unwrap();
+                assert_eq!(task.id, selected.id);
+                assert_eq!(task.host_id, selected.host_id);
+                let ids = state.visible_sessions(area).ids_for(Some("studio"));
+                let order = if t < 22 { ["b", "c"] } else { ["c", "b"] };
+                assert_eq!(ids[ids.len() - 2..], order);
+                state.summary_query("studio", &ids).unwrap()
+            };
+            let first = read_at(&mut state, 21);
+            let moved = read_at(&mut state, 23);
+            assert!(first.is_current(&state), "selected {}", selected.id);
+            assert!(first == moved);
+            assert_eq!(first.query.tasks[0].task_id, expected_first);
+        }
     }
 
     // spec[verify session.grid.activity]
