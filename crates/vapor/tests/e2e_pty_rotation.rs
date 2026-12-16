@@ -986,6 +986,203 @@ exit 8
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_antigravity_quota_hands_the_visible_work_to_codex() {
+        antigravity_quota_to_codex(AgyTurn::Interrupted, b"go\r");
+    }
+
+    fn real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off() {
+        antigravity_quota_to_codex(AgyTurn::RecapOnly, b"");
+    }
+
+    fn real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log() {
+        antigravity_quota_to_codex(AgyTurn::Completed, b"");
+    }
+
+    fn real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it() {
+        antigravity_quota_to_codex(AgyTurn::Interrupted, b"draft");
+    }
+
+    fn real_pty_antigravity_quota_preserves_an_open_paste_before_the_first_character() {
+        antigravity_quota_to_codex(AgyTurn::Interrupted, b"\x1b[200~");
+    }
+
+    /// Type as soon as the notice appears. The client reads the bytes before
+    /// painting the idle editor, with no echo of the draft yet.
+    struct TypeAtNotice {
+        host: SharedBuf,
+        keys: &'static [u8],
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl Write for TypeAtNotice {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = self.host.write(bytes)?;
+            if !self.keys.is_empty() && self.host.as_string().contains("Individual quota reached") {
+                self.tx
+                    .send(std::mem::take(&mut self.keys).to_vec())
+                    .unwrap();
+            }
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.host.flush()
+        }
+    }
+
+    enum AgyTurn {
+        Interrupted,
+        RecapOnly,
+        Completed,
+    }
+
+    fn antigravity_quota_to_codex(turn: AgyTurn, keys: &'static [u8]) {
+        let dir = unique_temp_dir("agy-quota");
+        let store = LocalPoolStore::in_memory();
+        for (provider, name) in [
+            (ProviderKind::Antigravity, "agy"),
+            (ProviderKind::Codex, "codex"),
+        ] {
+            let profile = if provider == ProviderKind::Antigravity {
+                dir.join(".gemini/antigravity-cli")
+            } else {
+                dir.join(name)
+            };
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(&format!("{name}:a"), name, &profile);
+            account.provider = provider;
+            store.upsert_account(account).unwrap();
+        }
+
+        // The native transcript can end at the last edit, without an error record.
+        let refusal =
+            samples::ANTIGRAVITY_USAGE_LIMIT.replace("\x1b[H", "\x1b[H  Edited parser.rs\r\n\r\n");
+        let first = dir.join("first.sh");
+        let second = dir.join("second.sh");
+        let (notice, editor) = refusal.split_at(refusal.find("\r\n>").unwrap());
+        let pending = !keys.is_empty() && !keys.ends_with(b"\r");
+        let wait = if pending {
+            "stty min 0 time 8\ndd bs=1 count=1 >> unexpected 2>/dev/null"
+        } else {
+            "IFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
+        };
+        let log = if matches!(turn, AgyTurn::Completed) {
+            let logs = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            format!(
+                "exec 3>>'{}/transcript.jsonl'\n\
+                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"}}\\n' \"$({STAMP})\" >&3",
+                logs.display()
+            )
+        } else {
+            String::new()
+        };
+        // Keep the writer and its process tree stable from the first
+        // complete frame until the replacement is admitted.
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{log}\n: > unexpected\ncat '{}'\n\
+                 dd bs=1 count={} > typed 2>/dev/null\neditor=$(cat '{}')\n\
+                 printf '%s' \"$editor\"\n{wait}\ntest ! -s unexpected\n",
+                frame_file(&dir, "notice", notice),
+                keys.len(),
+                frame_file(&dir, "editor-agy", editor)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{}'\n\
+                 perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\ncat '{}'\n",
+                frame_file(&dir, "editor", samples::CODEX_IDLE),
+                frame_file(&dir, "working", samples::CODEX_WORKING)
+            ),
+        );
+        let mut config =
+            RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy().as_ref());
+        config.cols = 54;
+        config.auto_continue = !matches!(turn, AgyTurn::RecapOnly);
+        config.pace = fast_pace();
+        config.pin_initial_provider = true;
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let output = SharedBuf::default();
+        let (tx, rx) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: output.clone(),
+            keys,
+            tx,
+        };
+        let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.provider == ProviderKind::Codex {
+                    &second
+                } else {
+                    &first
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host, Some(rx))
+            .unwrap();
+
+        assert_eq!(outcome.exit_code, 0, "{}", output.as_string());
+        assert_eq!(fs::read(dir.join("typed")).unwrap(), keys);
+        assert_eq!(fs::read(dir.join("unexpected")).unwrap(), b"");
+        if pending {
+            assert_eq!(outcome.active_provider, ProviderKind::Antigravity);
+            assert!(outcome.handoff_receipts.is_empty());
+            assert!(!dir.join("received").exists());
+            assert!(
+                !events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, PoolEvent::LimitHit { .. }))
+            );
+            return;
+        }
+        assert_eq!(outcome.active_provider, ProviderKind::Codex);
+        assert_eq!(outcome.handoff_receipts.len(), 1);
+        let prompt = fs::read_to_string(dir.join("received")).unwrap();
+        let mut files = fs::read_dir(dir.join("handoffs")).unwrap();
+        let json = fs::read(files.next().unwrap().unwrap().path()).unwrap();
+        assert!(files.next().is_none());
+        let bundle: vapor_proto::HandoffBundle = serde_json::from_slice(&json).unwrap();
+        assert!(bundle.staged_transcript_path.is_none());
+        assert!(bundle.watermark.is_none());
+        assert!(!String::from_utf8(json).unwrap().contains("private answer"));
+        assert!(bundle.recent_turns.is_empty());
+        assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
+        assert_eq!(
+            vapor_providers::stage::is_recap_prompt(&prompt),
+            !matches!(turn, AgyTurn::Interrupted)
+        );
+        assert!(prompt.contains(&bundle.handoff_id) && prompt.contains("Edited parser.rs"));
+        assert_eq!(
+            prompt.strip_suffix('\r').unwrap(),
+            vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    PoolEvent::LimitHit {
+                        provider: ProviderKind::Antigravity,
+                        resolved_by_reset: false,
+                        ..
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_rotates_claude_limit_dialog_with_native_dialog_open() {
         let dir = unique_temp_dir("claude-dialog-open");
         let cfg_a = dir.join("cfg-a");
@@ -5957,6 +6154,11 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
+        real_pty_antigravity_quota_hands_the_visible_work_to_codex,
+        real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
+        real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
+        real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,
+        real_pty_antigravity_quota_preserves_an_open_paste_before_the_first_character,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,

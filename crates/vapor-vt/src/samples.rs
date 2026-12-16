@@ -54,6 +54,16 @@ pub const CODEX_FOLDER_QUESTION: &str = "\x1b[2J\x1b[H\r\n  Folder access\r\n  /
 /// Antigravity with an empty composer: `AntigravityState::EmptyInputBox`.
 pub const ANTIGRAVITY_IDLE: &str = "\x1b[2J\x1b[H────────────────────────────────────────\r\n>\r\n────────────────────────────────────────\r\n? for shortcuts       auto · Gemini 4 Carbon · medium";
 
+/// Antigravity's individual quota refusal in a 54-column pane.
+pub const ANTIGRAVITY_USAGE_LIMIT: &str = concat!(
+    "\x1b[2J\x1b[H⚠ Individual quota reached. Please upgrade your\r\n",
+    "subscription to increase your limits. Resets in\r\n",
+    "21h4m32s.\r\nError ID: 11111111-2222-4333-8444-555555555555-1234\r\n\r\n",
+    "──────────────────────────────────────────────────────\r\n>\r\n",
+    "──────────────────────────────────────────────────────\r\n",
+    "? for shortcuts           auto · Gemini 4 Neon · xhigh"
+);
+
 /// Antigravity with a turn in progress: `AntigravityState::Working`.
 pub const ANTIGRAVITY_WORKING: &str = "\x1b[2J\x1b[H⣷  Generating...\r\n────────────────────────────────────────\r\n>\r\n────────────────────────────────────────\r\nesc to cancel         auto · Gemini 4 Carbon · medium";
 
@@ -109,7 +119,7 @@ mod tests {
         screen
     }
 
-    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 13] {
+    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 14] {
         use ScreenClassification::{Antigravity, ClaudeCode, Codex};
         [
             (
@@ -161,6 +171,11 @@ mod tests {
                 ProviderKind::Antigravity,
                 ANTIGRAVITY_IDLE,
                 Antigravity(AntigravityState::EmptyInputBox),
+            ),
+            (
+                ProviderKind::Antigravity,
+                ANTIGRAVITY_USAGE_LIMIT,
+                Antigravity(AntigravityState::UsageLimitRefusal),
             ),
             (
                 ProviderKind::Antigravity,

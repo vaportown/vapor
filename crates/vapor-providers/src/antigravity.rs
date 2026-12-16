@@ -8,11 +8,13 @@
 //! `transcript.jsonl` tail error classification, ACP public-turn extraction,
 //! and `ProviderAdapter` spawn/handoff construction.
 
+use crate::stage::{
+    HandoffAction, HandoffSource, generate_handoff_id, handoff_json_path, write_handoff_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 use vapor_core::typed_input;
 use vapor_core::{OscStatus, ProviderAdapter, SpawnSpec};
@@ -930,6 +932,29 @@ impl AntigravityAdapter {
         resolve_agy_bin_with(self.bin_override.as_deref(), |key| std::env::var(key).ok())
     }
 
+    /// A live PTY has the screen and the wrapper's resume or recap decision.
+    /// Antigravity's native transcript stays with the original harness.
+    pub fn build_session_handoff(
+        session_id: &SessionId,
+        cwd: &str,
+        source_account: &AccountRecord,
+        target_account: &AccountRecord,
+        screen_tail: &str,
+        handoff_dir: &Path,
+        source: HandoffSource<'_>,
+    ) -> Result<HandoffBundle, String> {
+        Self::build_public_handoff(
+            session_id,
+            cwd,
+            source_account,
+            target_account,
+            screen_tail,
+            Vec::new(),
+            handoff_dir,
+            source.action,
+        )
+    }
+
     /// Builds a public-only [`HandoffBundle`] including extracted ACP public turns,
     /// writes the private handoff JSON to `handoff_dir`, and returns the bundle.
     #[allow(clippy::too_many_arguments)]
@@ -942,6 +967,29 @@ impl AntigravityAdapter {
         screen_tail: &str,
         recent_turns: Vec<PublicTurn>,
         handoff_dir: &Path,
+    ) -> Result<HandoffBundle, String> {
+        Self::build_public_handoff(
+            session_id,
+            cwd,
+            source_account,
+            target_account,
+            screen_tail,
+            recent_turns,
+            handoff_dir,
+            HandoffAction::Resume,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_public_handoff(
+        session_id: &SessionId,
+        cwd: &str,
+        source_account: &AccountRecord,
+        target_account: &AccountRecord,
+        screen_tail: &str,
+        recent_turns: Vec<PublicTurn>,
+        handoff_dir: &Path,
+        action: HandoffAction,
     ) -> Result<HandoffBundle, String> {
         let dir_str = handoff_dir.to_string_lossy();
         if contains_private_transcript_path(&dir_str) {
@@ -959,30 +1007,11 @@ impl AntigravityAdapter {
         }
 
         let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);
-        let handoff_id = compute_handoff_id(
-            &session_id.0,
-            &source_account.id.0,
-            &target_account.id.0,
-            cwd,
-            &redacted_screen_tail,
-        );
+        let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
+        let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
 
-        fs::create_dir_all(handoff_dir).map_err(|e| {
-            format!(
-                "failed to create handoff dir {}: {e}",
-                handoff_dir.display()
-            )
-        })?;
-        let handoff_path = handoff_dir.join(format!("{handoff_id}.json"));
-
-        let continuation_prompt = build_continuation_prompt(
-            &handoff_id,
-            &handoff_path,
-            cwd,
-            source_account.provider,
-            target_account.provider,
-            &redacted_screen_tail,
-        );
+        let continuation_prompt =
+            build_continuation_prompt(action, &handoff_path, cwd, &redacted_screen_tail);
 
         let bundle = HandoffBundle {
             handoff_id,
@@ -1002,9 +1031,8 @@ impl AntigravityAdapter {
             continuation_prompt,
         };
 
-        let payload = serde_json::to_string_pretty(&bundle)
-            .map_err(|e| format!("failed to serialize handoff bundle: {e}"))?;
-        write_private_file(&handoff_path, payload.as_bytes())?;
+        write_handoff_json(handoff_dir, &bundle)
+            .map_err(|err| format!("failed to write Antigravity handoff JSON: {err}"))?;
 
         Ok(bundle)
     }
@@ -1028,50 +1056,14 @@ where
     "agy".to_string()
 }
 
-fn compute_handoff_id(
-    session_id: &str,
-    source_account: &str,
-    target_account: &str,
-    cwd: &str,
-    redacted_tail: &str,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(session_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(source_account.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(target_account.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(cwd.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(redacted_tail.as_bytes());
-    let digest = hasher.finalize();
-    let mut suffix = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut suffix, "{byte:02x}");
-    }
-    format!("agy-handoff-{suffix}")
-}
-
 fn build_continuation_prompt(
-    handoff_id: &str,
+    action: HandoffAction,
     handoff_path: &Path,
     cwd: &str,
-    source_provider: ProviderKind,
-    target_provider: ProviderKind,
     redacted_tail: &str,
 ) -> String {
     let tail_excerpt = truncate_tail(redacted_tail, MAX_CONTINUATION_TAIL_CHARS);
-    let mut prompt = format!(
-        "Continue this Vapor session in {} (handoff `{handoff_id}`, {} -> {}).\n\
-         Public handoff bundle: {}.\n\
-         Inspect the workspace and continue from the current state.",
-        typed_input::quote_path(cwd),
-        source_provider.as_str(),
-        target_provider.as_str(),
-        typed_input::quote_path(&handoff_path.to_string_lossy())
-    );
+    let mut prompt = action.prompt(cwd, handoff_path, &[]);
     if !tail_excerpt.trim().is_empty() {
         // The previous session's screen holds text from anywhere it showed (pages, files,
         // tool output). It goes in only as a quoted block that says it is data, with
@@ -1101,19 +1093,6 @@ fn truncate_tail(s: &str, max_chars: usize) -> &str {
         Some((byte_idx, _)) => &s[byte_idx..],
         None => s,
     }
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    fs::write(path, bytes)
-        .map_err(|e| format!("failed to write handoff {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o600);
-        fs::set_permissions(path, perms)
-            .map_err(|e| format!("failed to chmod handoff {}: {e}", path.display()))?;
-    }
-    Ok(())
 }
 
 impl ProviderAdapter for AntigravityAdapter {
@@ -1210,6 +1189,7 @@ impl ProviderAdapter for AntigravityAdapter {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
     use vapor_proto::{AccountId, AccountReadiness};
 
     fn sample_account(id: &str, provider: ProviderKind) -> AccountRecord {
@@ -1743,11 +1723,9 @@ mod tests {
 
     fn continuation_for(tail: &str) -> String {
         build_continuation_prompt(
-            "agy-handoff-1",
+            HandoffAction::Resume,
             Path::new("/tmp/h.json"),
             "/tmp/repo",
-            ProviderKind::Antigravity,
-            ProviderKind::Antigravity,
             tail,
         )
     }
@@ -1788,14 +1766,8 @@ mod tests {
     fn the_continuation_quotes_the_folder_so_its_name_never_stops_the_prompt() {
         use vapor_core::typed_input::typed_line;
         let folder = format!("/tmp/re{}po", char::from_u32(0x1B).unwrap());
-        let prompt = build_continuation_prompt(
-            "agy-handoff-1",
-            Path::new("/tmp/h.json"),
-            &folder,
-            ProviderKind::Antigravity,
-            ProviderKind::Antigravity,
-            "",
-        );
+        let prompt =
+            build_continuation_prompt(HandoffAction::Resume, Path::new("/tmp/h.json"), &folder, "");
         assert!(prompt.contains("in `/tmp/re\\u{001B}po`"), "{prompt}");
         assert!(typed_line(&prompt, false).is_ok());
     }
@@ -1834,11 +1806,32 @@ mod tests {
         assert!(bundle.redacted_screen_tail.contains("3 tests passed"));
         // The screen copy sits inside a quoted block that says it is data.
         let prompt = &bundle.continuation_prompt;
+        let written_path = tmp_dir.join(format!("{}.json", bundle.handoff_id));
+        let resume = crate::stage::build_continuation_prompt("/tmp/repo", &written_path, None);
+        assert!(prompt.starts_with(&resume));
         let open = prompt.rfind("\n<screen-copy-").expect("the block opens");
         assert!(prompt[..open].contains("copy of earlier screen output"));
         assert!(quoted(prompt).1.contains("3 tests passed"));
 
-        let written_path = tmp_dir.join(format!("{}.json", bundle.handoff_id));
+        // A second attempt can carry the very same screen but request a recap.
+        // It must leave the file the first prompt named intact.
+        let recap = AntigravityAdapter::build_session_handoff(
+            &sid,
+            "/tmp/repo",
+            &src,
+            &dst,
+            dirty_tail,
+            &tmp_dir,
+            HandoffSource {
+                action: HandoffAction::Recap,
+                path: None,
+                previous: None,
+            },
+        )
+        .unwrap();
+        assert!(crate::stage::is_recap_prompt(&recap.continuation_prompt));
+        assert_ne!(recap.handoff_id, bundle.handoff_id);
+
         assert!(written_path.exists());
         let roundtrip: HandoffBundle =
             serde_json::from_str(&fs::read_to_string(&written_path).unwrap()).unwrap();

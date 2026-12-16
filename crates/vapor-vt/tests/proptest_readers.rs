@@ -275,7 +275,17 @@ const BLOCKS: &[&[&str]] = &[
         "",
         "  enter select · esc back",
     ],
-    // Antigravity: the folder question and the command approval.
+    // Antigravity: the quota notice, folder question, and command approval.
+    &[
+        "⚠ Individual quota reached. Please upgrade your",
+        "subscription to increase your limits. Resets in 3m.",
+        "Error ID: 11111111-2222-4333-8444-555555555555-1234",
+        "",
+        RULE,
+        ">",
+        RULE,
+        "? for shortcuts",
+    ],
     &[
         "Accessing workspace:",
         "",
@@ -410,6 +420,7 @@ fn read(provider: ProviderKind, lines: &[String]) -> (bool, bool) {
                     state,
                     AntigravityState::WorkspaceTrustDialog
                         | AntigravityState::CommandApprovalPrompt
+                        | AntigravityState::UsageLimitRefusal
                 ),
                 state == AntigravityState::EmptyInputBox,
             )
@@ -434,6 +445,21 @@ fn every_block_alone_is_a_dialog_or_a_limit() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn antigravity_quota_survives_byte_chunks(
+        chunk in 1..=96usize, hours in 0..=168u8, minutes in 0..60u8, seconds in 0..60u8,
+        step in 1..=99999u32,
+    ) {
+        let frame = vapor_vt::samples::ANTIGRAVITY_USAGE_LIMIT
+            .replace("21h4m32s", &format!("{hours}h{minutes}m{seconds}s"))
+            .replace("-1234", &format!("-{step}"));
+        let mut screen = VtScreen::new(12, 54, 0);
+        for bytes in frame.as_bytes().chunks(chunk) {
+            screen.feed(bytes);
+        }
+        prop_assert_eq!(vapor_vt::classify_antigravity(&screen), AntigravityState::UsageLimitRefusal);
+    }
 
     #[test]
     fn readers_never_panic_on_arbitrary_rows(lines in rows(48), cols in 0usize..=160) {

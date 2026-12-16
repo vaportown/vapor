@@ -254,10 +254,12 @@
         {"action":"Let the new turn finish while the picker stays open.","expect":"The replacement recaps the newest completed answer without repeating the work."},
         {"action":"Redraw a refusal in pieces after a reset, then submit a new turn that also reaches a limit.","expect":"Vapor redeems one reset per refused turn. The redraw does not spend a reset."},
         {"action":"Let Claude redraw an empty editor after a refusal with two conversations in one folder. Repeat with --continue.","expect":"Only a current refusal in the idle client's own conversation can start the switch."},
+        {"action":"Show Antigravity's individual quota notice across several lines with the editor empty. Repeat after the answer finishes or with automatic continuation off.","expect":"Codex receives the last edit for a resume or a recap. The native transcript stays on the original harness."},
+        {"action":"Type a draft or start a paste as the Antigravity notice appears, before the editor echoes the input.","expect":"The session stays in Antigravity with the person's input."},
         {"action":"Replace the admitted editor with a person's draft.","expect":"Vapor leaves the draft alone and shows the saved handoff path."}
       ],
-      "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","redeems_one_reset","limit_dialog_with_native","claude_rechecks","retains_an_untyped_handoff"],
-      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/followup.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
+      "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","redeems_one_reset","limit_dialog_with_native","claude_rechecks","antigravity_quota","retains_an_untyped_handoff"],
+      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/followup.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
     },
     "inspect-pool": {
       "title": "Check harness readiness and the active session",

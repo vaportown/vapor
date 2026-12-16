@@ -714,6 +714,7 @@ proptest! {
             prop_assert!(!matches!(
                 classify_antigravity_lines(&lines),
                 AntigravityState::WorkspaceTrustDialog | AntigravityState::CommandApprovalPrompt
+                    | AntigravityState::UsageLimitRefusal
             ));
         }
     }

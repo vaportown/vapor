@@ -355,6 +355,20 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
             json!({"type":"response_item","timestamp":stamp(NOW_MS-7_000),"payload":{"type":"function_call","name":"tool"}}),
             failed(5_000, json!("usage_limit_exceeded")),
         ),
+        (
+            ProviderKind::Antigravity,
+            with(
+                step(1, NOW_MS / 1000 - 8, "USER_INPUT", "USER_EXPLICIT"),
+                "content",
+                json!(prompt),
+            ),
+            with(
+                step(2, NOW_MS / 1000 - 7, "PLANNER_RESPONSE", "MODEL"),
+                "tool_calls",
+                json!([{"name":"run_command"}]),
+            ),
+            agy_failed(3, NOW_MS / 1000 - 5, "Quota exceeded"),
+        ),
     ] {
         let tail = lines(&[request.clone(), refusal.clone()]);
         let read =
@@ -1083,6 +1097,40 @@ fn reported(rows: &[Value]) -> Option<TurnFailure> {
 }
 
 #[test]
+fn antigravity_progress_requires_a_dated_step_from_the_client_or_model() {
+    use HandoffProgress::{Advanced, Unknown};
+    let progress = |row: Value| {
+        let tail = lines(&[row, step(9, T + 60, "CHECKPOINT", "SYSTEM")]);
+        handoff_progress(
+            vapor_proto::ProviderKind::Antigravity,
+            &tail,
+            "Handoff.",
+            T * 1000,
+        )
+    };
+    let tool = with(
+        step(8, T + 30, "GENERIC", "MODEL"),
+        "content",
+        json!("Edited parser.rs"),
+    );
+    assert_eq!(progress(tool.clone()), Advanced);
+    for ambiguous in [
+        with(tool.clone(), "status", json!("RUNNING")),
+        with(tool.clone(), "source", json!("SYSTEM")),
+        with(tool.clone(), "created_at", Value::Null),
+        with(tool.clone(), "created_at", json!(agy_stamp(T - 1))),
+        with(tool, "content", Value::Null),
+        with(
+            step(8, T + 30, "USER_INPUT", "USER_EXPLICIT"),
+            "truncated_fields",
+            json!(["content"]),
+        ),
+    ] {
+        assert_eq!(progress(ambiguous), Unknown);
+    }
+}
+
+#[test]
 fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
     let exhausted = "Model error: RESOURCE_EXHAUSTED (code 429): quota exceeded";
     let a = agy_failed(4, T + 100, exhausted);
@@ -1796,7 +1844,16 @@ proptest! {
         };
         let mut next = step(5, T + 10, "USER_INPUT", "USER_EXPLICIT");
         next["content"] = json!(typed);
-        prop_assert_eq!(antigravity_turn_failure(&format!("{agy_text}\n{next}\n")), None);
+        let updated = format!("{agy_text}\n{next}\n");
+        prop_assert_eq!(antigravity_turn_failure(&updated), None);
+        let progress = |tail: &str| {
+            handoff_progress(vapor_proto::ProviderKind::Antigravity, tail, typed.trim(), T * 1000)
+        };
+        if !typed.trim().is_empty() {
+            prop_assert_eq!(progress(&updated), HandoffProgress::PromptOnly);
+        }
+        next["truncated_fields"] = json!(["content"]);
+        prop_assert_eq!(progress(&format!("{agy_text}\n{next}\n")), HandoffProgress::Unknown);
     }
 
     #[test]

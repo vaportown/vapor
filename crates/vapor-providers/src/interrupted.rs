@@ -661,7 +661,10 @@ pub fn handoff_progress(
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             return Unknown;
         };
-        let at = record_ms(&row["timestamp"]);
+        let at = match provider {
+            ProviderKind::Antigravity => record_ms(&row["created_at"]),
+            _ => record_ms(&row["timestamp"]),
+        };
         if at.is_some_and(|at| at < started_ms) {
             return Unknown;
         }
@@ -730,7 +733,35 @@ pub fn handoff_progress(
                 Some("attachment" | "queue-operation") => return Unknown,
                 _ => {}
             },
-            ProviderKind::Antigravity => return Unknown,
+            ProviderKind::Antigravity => {
+                use crate::completed_turn::{
+                    agy_content_truncated, agy_has_tool_calls, agy_step_text,
+                };
+                if agy_checkpoint(&row)
+                    || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
+                {
+                    continue;
+                }
+                if at.is_none() || row["status"] != "DONE" || !row["error"].is_null() {
+                    return Unknown;
+                }
+                return match (row["type"].as_str(), row["source"].as_str()) {
+                    (Some("USER_INPUT"), Some("USER_EXPLICIT" | "USER"))
+                        if !agy_content_truncated(&row) =>
+                    {
+                        agy_step_text(&row).map_or(Unknown, request)
+                    }
+                    (Some("PLANNER_RESPONSE"), Some("MODEL")) if agy_has_tool_calls(&row) => {
+                        Advanced
+                    }
+                    (Some("PLANNER_RESPONSE" | "GENERIC"), Some("MODEL"))
+                        if agy_step_text(&row).is_some() =>
+                    {
+                        Advanced
+                    }
+                    _ => Unknown,
+                };
+            }
         }
     }
     Unknown

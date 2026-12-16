@@ -272,6 +272,7 @@ fn is_subagent_approval_text(row: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Composer {
     Empty,
+    UsageLimit,
     Draft,
     WorkingEmpty,
     WorkingDraft,
@@ -279,6 +280,79 @@ pub(crate) enum Composer {
 
 fn rule(row: &str) -> bool {
     row.chars().take(12).count() == 12 && row.chars().all(|c| c == '─')
+}
+
+/// The CLI writes the refusal at the left margin, then its error ID and one blank
+/// row above the editor. An answer quoting the warning is indented. The service
+/// can leave the transcript at the last successful tool call.
+// spec[impl session.rotation.at-limit]
+fn quota_refusal(before: &[String]) -> bool {
+    let [body @ .., gap] = before else {
+        return false;
+    };
+    if !gap.trim().is_empty() {
+        return false;
+    }
+    // Allow word wrapping in the notice and a split ID in a narrow pane.
+    let rows = &body[body.len().saturating_sub(8)..];
+    let Some(start) = rows.iter().rposition(|row| row.starts_with("⚠ ")) else {
+        return false;
+    };
+    let block = &rows[start..];
+    if block
+        .iter()
+        .any(|row| row.is_empty() || row.starts_with(char::is_whitespace))
+    {
+        return false;
+    }
+    let Some(id) = block.iter().position(|row| row.starts_with("Error ID:")) else {
+        return false;
+    };
+    let mut words = block[..id].iter().flat_map(|line| line.split_whitespace());
+    let Some(mut time) = words.next_back().and_then(|word| word.strip_suffix('.')) else {
+        return false;
+    };
+    if time.is_empty()
+        || !eq_norm_words_iter(
+            words,
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in",
+        )
+    {
+        return false;
+    }
+    for unit in ['h', 'm', 's'] {
+        if let Some((digits, rest)) = time.split_once(unit) {
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            time = rest;
+        }
+    }
+    time.is_empty() && error_id(&block[id..])
+}
+
+/// Antigravity appends the decimal step number to an error UUID.
+fn error_id(rows: &[String]) -> bool {
+    let Some((line, rest)) = rows.split_first() else {
+        return false;
+    };
+    let Some(first) = line.strip_prefix("Error ID:") else {
+        return false;
+    };
+    let mut id = first
+        .trim()
+        .bytes()
+        .chain(rest.iter().flat_map(|row| row.trim_end().bytes()));
+    for i in 0..37 {
+        let valid = match i {
+            8 | 13 | 18 | 23 | 36 => id.next() == Some(b'-'),
+            _ => id.next().is_some_and(|b| b.is_ascii_hexdigit()),
+        };
+        if !valid {
+            return false;
+        }
+    }
+    id.next().is_some_and(|b| b.is_ascii_digit()) && id.all(|b| b.is_ascii_digit())
 }
 
 pub(crate) struct ComposerRows<'a> {
@@ -336,11 +410,16 @@ pub(crate) fn composer_rows(lines: &[String]) -> Option<ComposerRows<'_>> {
             Composer::WorkingDraft
         }));
     }
-    if is_empty {
-        shown_footer.then(|| with_rows(Composer::Empty))
-    } else {
-        Some(with_rows(Composer::Draft))
+    if !is_empty {
+        return Some(with_rows(Composer::Draft));
     }
+    shown_footer.then(|| {
+        with_rows(if quota_refusal(&lines[..top]) {
+            Composer::UsageLimit
+        } else {
+            Composer::Empty
+        })
+    })
 }
 
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
