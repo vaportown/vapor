@@ -26,6 +26,32 @@ pub const SEARCH_WIRE_VERSION: u32 = 1;
 /// The local host accepts an explicit hybrid query over its private prompt history.
 pub const HISTORY_HYBRID_FEATURE: &str = "history-hybrid-v1";
 
+/// Only addressable posts are returned by the conversation panel search.
+/// Reopen using the thread and inclusive post cursor on this same host.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ForumMatches {
+    pub host_id: String,
+    pub project: String,
+    pub mode: ForumMode,
+    pub partial: bool,
+    pub hits: Vec<ForumMatch>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ForumMatch {
+    pub id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub snippet: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForumMode {
+    Lexical,
+    Semantic,
+}
+
 /// The class of the text a document holds or a query reaches, lowest first.
 /// `Forum` is what people and agents post; it is searched at every class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

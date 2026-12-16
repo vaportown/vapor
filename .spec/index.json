@@ -205,7 +205,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:62aa4a7e1845a7c7b864abd9ce30b7a3dff70817701296b40ced387d09f00f8b",
-      "line": 341,
+      "line": 368,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -265,6 +265,84 @@
       "version": 3,
       "was": []
     },
+    "app.notes.open": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/launch.md",
+      "hash": "sha256:494e8ac174d5f4e30f184f6f88bd3da43bd2c3065265a1b9f05463a58d6fe8c0",
+      "line": 263,
+      "note": [
+        "Milestone MVP"
+      ],
+      "replaced-by": null,
+      "source": "owner 2026-12-16",
+      "status": "accepted",
+      "text": "When the person saves a meeting transcript, Vapor MUST open the saved note in a session’s Notes tab.",
+      "version": 1,
+      "was": []
+    },
+    "app.notes.save": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/launch.md",
+      "hash": "sha256:ad83b35da248634549a66a623d0f0aa787106eeb6ac5a7509a86c23a8eabae62",
+      "line": 255,
+      "note": [
+        "Milestone MVP"
+      ],
+      "replaced-by": null,
+      "source": "owner 2026-12-16",
+      "status": "accepted",
+      "text": "Vapor MUST let the person save the meeting transcript in Notes with metadata that identifies the meeting.",
+      "version": 1,
+      "was": []
+    },
+    "app.notes.transcribe": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/launch.md",
+      "hash": "sha256:0c1bffd06446f83777facab47ef6067641691964ea3bcd1260041977775db3ae",
+      "line": 246,
+      "note": [
+        "Milestone MVP",
+        "Terminal support follows ui.terminal.parity."
+      ],
+      "replaced-by": null,
+      "source": "owner 2026-12-16",
+      "status": "accepted",
+      "text": "A person MUST be able to start transcribing a long meeting from the Mac menu bar prompt, the Mac window, or the iOS app.",
+      "version": 1,
+      "was": []
+    },
     "app.panel.built-ins": {
       "applies": [
         "ui",
@@ -279,7 +357,7 @@
         "journey"
       ],
       "file": "behaviour/launch.md",
-      "hash": "sha256:02cf197caa250c0ebe21698b68d8c44507325d88b5fc14ba2ce46afe1b2dff23",
+      "hash": "sha256:c00cd1f0709c376920e2fca88ea4a0d8a28d9e6c56844637ba0cebc74656ccb9",
       "line": 152,
       "note": [
         "Milestone MVP"
@@ -287,8 +365,8 @@
       "replaced-by": null,
       "source": "owner 2026-12-16",
       "status": "accepted",
-      "text": "The panel MUST offer Forum, Browser, Music, Links, and Files as built-in apps for sessions and missions.",
-      "version": 1,
+      "text": "The panel MUST offer Forum, Browser, Music, Links, Notes, and Files as built-in apps for sessions and missions.",
+      "version": 2,
       "was": []
     },
     "app.panel.custom": {
@@ -1982,6 +2060,29 @@
       "source": "decisions/2200-local-drafts-and-notes.md",
       "status": "proposed",
       "text": "Opening, rendering, and serializing an unmodified writing MUST reproduce its Markdown byte for byte.",
+      "version": 1,
+      "was": []
+    },
+    "compose.meeting.separate": {
+      "applies": [
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:27acbfdae9b6a289ad9ddc7cbdd0000295ac1deeb40d59f45563efe67d9e93e2",
+      "line": 246,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2700-conversations-and-apps.md",
+      "status": "proposed",
+      "text": "Ordinary dictation MUST edit the draft. Meeting transcription MUST keep confirmed speech separate from the draft across speech segments and MUST NOT send a prompt.",
       "version": 1,
       "was": []
     },
@@ -5304,7 +5405,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:f9a5c125f2b6069a33c6cd3ecd0be2795efafe132b236d15c09b005bbe1bf393",
-      "line": 333,
+      "line": 360,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -6147,7 +6248,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:42afb7b53d26475d1f5729a41f616aeaf1acc929f03cea5fe1aa8397ed9c6180",
-      "line": 302,
+      "line": 329,
       "note": [
         "Milestone MVP"
       ],
@@ -6246,7 +6347,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:7ddc7815201f3fb3ee87ff96b809685d4e9dbc0a04618a28baf9844416933aea",
-      "line": 294,
+      "line": 321,
       "note": [
         "Milestone MVP"
       ],
@@ -10551,7 +10652,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:14274c5e921c0c33e235e1ca8d4bf782e8ca7341e46e5549e342e81c40452e00",
-      "line": 286,
+      "line": 313,
       "note": [
         "Milestone MVP"
       ],
@@ -10805,7 +10906,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:48361c31dd58b5cd0a803587ea9e4f56703e9dd2937ebbf8ec2c40b41b0f0e93",
-      "line": 254,
+      "line": 281,
       "note": [
         "Milestone MVP"
       ],
@@ -10831,7 +10932,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:76ca857d2c2d4a13a86e1b9fa0e77b8df7a4d6e28eebcb861c8c34807cce874f",
-      "line": 246,
+      "line": 273,
       "note": [
         "Milestone MVP"
       ],
@@ -10858,7 +10959,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:6032fdb17a4bf052d3d58cbf9287f19b79e13bf8271b9de2dfd98d2106f3359f",
-      "line": 262,
+      "line": 289,
       "note": [
         "Milestone MVP"
       ],
@@ -10884,7 +10985,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:1e5825f1b47ec1ac4efabced4935894d22c15141bfa9b293e4fc835e38c42074",
-      "line": 270,
+      "line": 297,
       "note": [
         "Milestone MVP"
       ],
@@ -10910,7 +11011,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:40f346f5f3c48f9789ff52fcf5e5d562857f7fe217897b98465a53ce3c2d59c2",
-      "line": 278,
+      "line": 305,
       "note": [
         "Milestone MVP"
       ],
@@ -13548,7 +13649,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:ddad77cf31aab8d0421268b97b51e43444a94c8f8a60f875b50b839c126741e7",
-      "line": 326,
+      "line": 353,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -26459,7 +26560,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:3f933c8eac8f6a5aeaf349357b49a47eef0b1393c7cf17e5c1ff2b9fd975ea95",
-      "line": 319,
+      "line": 346,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -32300,7 +32401,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:daa54789c62ae87a7208b9729f47b32944eebfe29562e2001aa0648f973dfbe0",
-      "line": 312,
+      "line": 339,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -33964,6 +34065,30 @@
       "source": "owner 2026-12-08",
       "status": "accepted",
       "text": "A person MUST be able to set a label of up to 80 characters on a writing before or after a send.",
+      "version": 1,
+      "was": []
+    },
+    "writing.meeting.recovery": {
+      "applies": [
+        "core",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/writings.md",
+      "hash": "sha256:5bc73e8715c188bac33e5c6482131b46a5f6ac7387d7913b5a9aae019f113448",
+      "line": 253,
+      "note": [],
+      "replaced-by": null,
+      "source": "decisions/2700-conversations-and-apps.md",
+      "status": "proposed",
+      "text": "Retrying a meeting save after a lost response MUST resolve to the same note. If its destination session is unavailable, Notes MUST keep the saved transcript accessible.",
       "version": 1,
       "was": []
     },

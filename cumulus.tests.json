@@ -984,6 +984,56 @@
       "after": "For a collapsed chapter, each reply also includes",
       "expect": []
     },
+    "links.saved-source": {
+      "path": "crates/vapor-store/src/reading.rs",
+      "before": "if enabled(db, &scope.host)? != Some(epoch)",
+      "after": "if false",
+      "expect": [
+        "links.saved"
+      ],
+      "expectBroken": []
+    },
+    "links.saved-doc": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Saving does not fetch the page.",
+      "after": "Saving fetches the page.",
+      "expect": [
+        "links.saved"
+      ]
+    },
+    "links.saved-control": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "For a collapsed chapter, the reply also includes",
+      "after": "For a collapsed chapter, each reply also includes",
+      "expect": []
+    },
+    "notes.private-source": {
+      "path": "crates/vapor-store/src/meeting_notes.rs",
+      "before": "self.transcript.len() <= 1024 * 1024",
+      "after": "self.transcript.len() <= 4096",
+      "expect": [
+        "notes.private"
+      ],
+      "expectBroken": []
+    },
+    "notes.private-doc": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Closing the tab leaves the note in place.",
+      "after": "Closing the tab deletes the note.",
+      "expect": [
+        "notes.private"
+      ]
+    },
+    "notes.private-control": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "For a collapsed chapter, the reply also includes",
+      "after": "For a collapsed chapter, each reply also includes",
+      "expect": []
+    },
     "panel.tabs-source": {
       "path": "crates/vapor-store/src/panel.rs",
       "before": "if next.revision != panel.revision",
@@ -1665,14 +1715,14 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 16.5 | 23.25 |",
+      "before": "| Linux ARM64 (musl) | 17 | 23.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 16.5",
-      "after": "\"imageMiB\": 14.75",
+      "before": "\"imageMiB\": 17.0",
+      "after": "\"imageMiB\": 15.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
@@ -3037,7 +3087,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 23.25",
+      "before": "\"executablesMiB\": 23.75",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -3601,6 +3651,13 @@
       "before": "retry that turn once in the same conversation",
       "after": "retry that turn on every model",
       "expect": ["rotation.opus"]
+    },
+    "rotation.opus-unreachable": {
+      "path": "crates/vapor/src/client/session_approval.rs",
+      "before": "Offer::Retry => {",
+      "after": "Offer::Retry => return,",
+      "expect": ["rotation.opus"],
+      "expectBroken": []
     },
     "rotation.opus-guide": {
       "kind": "document",
@@ -4548,7 +4605,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 11.25",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.0",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -7966,21 +8023,21 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 19.25",
+      "before": "\"imageMiB\": 19.75",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 25.75",
+      "before": "\"executablesMiB\": 26.25",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.0",
+      "before": "\"executablesMiB\": 28.75",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8008,7 +8065,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 16.5 | 23.25 |",
+      "before": "| Linux ARM64 (musl) | 17 | 23.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
@@ -8036,7 +8093,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "11.25 MiB for the daemon share",
+      "before": "12 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"

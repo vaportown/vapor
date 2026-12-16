@@ -204,7 +204,31 @@ impl DaemonState {
 
     /// Scrub a helper's structured input or output using only this daemon's store.
     /// Callers that cannot obtain a checked copy must defer the write or call.
-    pub(crate) async fn checked_name_data(&self, mut data: Value) -> std::io::Result<Value> {
+    pub(crate) async fn checked_name_data(&self, data: Value) -> std::io::Result<Value> {
+        self.checked_bounded_data(data, MAX_BODY, None).await
+    }
+
+    /// Panel documents have their own size budget. Scan whole fields and
+    /// their wire representation so a match cannot straddle an artificial
+    /// chunk boundary. A cancelled caller must not release the permit early.
+    pub(crate) async fn checked_document_data(&self, data: Value) -> std::io::Result<Value> {
+        static DOCUMENT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        if !self.connections_on() {
+            return Ok(data);
+        }
+        let permit = DOCUMENT
+            .try_acquire()
+            .map_err(|_| std::io::ErrorKind::WouldBlock)?;
+        self.checked_bounded_data(data, 2 * 1024 * 1024, Some(permit))
+            .await
+    }
+
+    async fn checked_bounded_data(
+        &self,
+        mut data: Value,
+        limit: usize,
+        permit: Option<tokio::sync::SemaphorePermit<'static>>,
+    ) -> std::io::Result<Value> {
         let unavailable = || {
             std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
@@ -215,7 +239,8 @@ impl DaemonState {
         let state = self.clone();
         crate::blocking::run(move || {
             // Limit the data the matcher will scan before loading protected items.
-            let mut bytes = Zeroizing::new(vec![0; MAX_BODY]);
+            let _permit = permit;
+            let mut bytes = Zeroizing::new(vec![0; limit]);
             serde_json::to_writer(std::io::Cursor::new(&mut bytes[..]), &data)
                 .map_err(|_| invalid())?;
             with_matcher(&state, |matcher| {

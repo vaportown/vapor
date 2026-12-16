@@ -1522,12 +1522,17 @@ impl TuiState {
             self.frame.borrow_mut().clear();
             return None;
         }
+        if self.editing_reader() {
+            self.edit_reading_key(key, modifiers);
+            return None;
+        }
         if self.panel_focused() && modifiers.is_empty() && matches!(key, KeyCode::Char('i' | 'x')) {
             self.panel_key(KeyCode::Char('v'));
         }
         if self.editor == InputMode::Normal
             && (modifiers.is_empty()
-                || (key == KeyCode::Char('+') && modifiers == KeyModifiers::SHIFT))
+                || (matches!(key, KeyCode::Char('+' | '<' | '>'))
+                    && modifiers == KeyModifiers::SHIFT))
             && (self.panel_focused() || matches!(key, KeyCode::Char('+' | 'v')))
         {
             if self.panel_focused() && key == KeyCode::Char('q') {

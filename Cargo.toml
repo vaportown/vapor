@@ -47,6 +47,7 @@ vapor-triggers = { version = "0.7.44", path = "crates/vapor-triggers" }
 vapor-kernel = { version = "0.7.44", path = "crates/vapor-kernel" }
 vapor-notify = { version = "0.7.44", path = "crates/vapor-notify" }
 vapor-core = { version = "0.7.44", path = "crates/vapor-core" }
+vapor-library = { version = "0.7.44", path = "crates/vapor-library" }
 vapor-vt = { version = "0.7.44", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.7.44", path = "crates/vapor-providers" }
 vapor-store = { version = "0.7.44", path = "crates/vapor-store" }

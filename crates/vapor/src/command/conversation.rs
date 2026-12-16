@@ -197,9 +197,42 @@ use vapor_tui::app::panel::{Answer, Request};
 
 async fn tabs(request: &Request, client: &VaporClient) -> Option<Answer> {
     let (mode, data) = match request {
+        Request::Reader(q) => {
+            let (path, body) = q.post()?;
+            let bytes = crate::sessions_view::person_view_bytes(path, &body)
+                .await
+                .ok()?;
+            let q = q.clone();
+            return tokio::task::spawn_blocking(move || q.answer(&bytes))
+                .await
+                .ok()?
+                .map(Answer::Reader);
+        }
         Request::Files(read) => return crate::file_cli::panel::read(read).await.map(Answer::Files),
         Request::Read(subject) => ("read", serde_json::to_vec(subject)),
         Request::Set(panel) => ("set", serde_json::to_vec(panel)),
+        Request::Search(q) => {
+            return client
+                .forum_matches(&q.host_id, &q.project, &q.text, q.semantic)
+                .await
+                .ok()
+                .map(Answer::Matches);
+        }
+        Request::Post {
+            project,
+            thread,
+            post,
+        } => {
+            let start = vapor_proto::ForumPageCursor {
+                post: post.clone(),
+                offset: 0,
+            };
+            return client
+                .forum_page_at(project, Some(thread), Some(&start))
+                .await
+                .ok()
+                .map(Answer::Forum);
+        }
         Request::Forum { project, thread } => {
             return client
                 .forum_page(project, thread.as_deref())

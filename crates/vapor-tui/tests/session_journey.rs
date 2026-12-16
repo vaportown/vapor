@@ -2092,6 +2092,33 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     assert!(bottom.contains("```"), "{bottom}");
     state.handle_key(KeyCode::Tab);
     assert!(screen(&state, 72, 20).contains("Result: Passed"));
+    let sketch = r#"```vapor-sketch
+{"layout":"sketch","id":"meeting","width":740,"height":218,"ariaLabel":"Review the draft before saving it to a session.",
+"items":[{"kind":"box","x":44,"y":54,"width":214,"height":90,"copies":2,"text":"Draft"},
+{"kind":"arrow","points":[[284,99],[430,99]]},
+{"kind":"label","x":356,"y":58,"size":26,"text":"Review"},
+{"kind":"pill","x":462,"y":54,"width":245,"height":90,"color":"purple","text":"Notes"}]}
+```"#;
+    state.set_forum_page(Some(page("illustration", sketch)));
+    let picture = support::sized_surface(110, 38, "forum-sketch.svg", |frame| {
+        ui::draw_frame(frame, &state)
+    });
+    assert!(
+        picture.contains("Draft") && picture.contains("Notes") && picture.contains("→"),
+        "{picture}"
+    );
+    let compact = checkpoint(&state, 44, "forum-sketch-compact.svg");
+    assert!(
+        compact.contains("Review the draft") && !compact.contains("items"),
+        "{compact}"
+    );
+    state.handle_key(KeyCode::Tab);
+    let code = checkpoint(&state, 62, "forum-sketch-code.svg");
+    assert!(
+        code.contains("vapor-sketch") && code.contains("layout"),
+        "{code}"
+    );
+    state.handle_key(KeyCode::Tab);
     state.set_forum_page(Some(page("other", "New text\u{1b}\u{202e}")));
     let changed = screen(&state, 72, 20);
     assert!(changed.contains("New text") && !changed.contains("Passed"));
@@ -4378,7 +4405,7 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     click_label(&mut state, &folded, "+ Apps");
     let apps = checkpoint(&state, 134, "panel-apps.svg");
     for name in [
-        "Forum", "Browser", "Music", "Links", "Files", "agent", "Docs",
+        "Forum", "Browser", "Music", "Links", "Notes", "Files", "agent", "Docs",
     ] {
         assert!(apps.contains(name), "{name} missing from {apps}");
     }
@@ -4573,4 +4600,580 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
         lost.contains("File unavailable") && !lost.contains("Second review."),
         "{lost}"
     );
+}
+
+fn reading_panel(app: vapor_proto::panel::App) -> (TuiState, Instant) {
+    use vapor_proto::panel::{Panel, Tab};
+    use vapor_tui::app::panel::{Answer, Request};
+    let mut state = compact_sessions(vec![host_session("studio")]);
+    state.enable_session_input(true);
+    state.handle_key(KeyCode::Enter);
+    let now = Instant::now();
+    let read = state.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*read else {
+        panic!()
+    };
+    let tab = Tab {
+        id: "reading".into(),
+        title: format!("{app:?}"),
+        app,
+        pinned: true,
+        target: None,
+    };
+    state.finish_panel(
+        &read,
+        Some(Answer::Panel(Panel {
+            subject: subject.clone(),
+            revision: 1,
+            tabs: vec![tab],
+            focus: None,
+        })),
+    );
+    state.handle_key(KeyCode::Char('v'));
+    (state, now)
+}
+
+fn reading_reply(
+    state: &mut TuiState,
+    now: Instant,
+    expected: &str,
+    reply: impl FnOnce(&serde_json::Value) -> Option<serde_json::Value>,
+) -> serde_json::Value {
+    use vapor_tui::app::panel::{Answer, Request};
+    let query = state.panel_request(now, true).expect("reader request");
+    let Request::Reader(q) = &*query else {
+        panic!("unexpected panel operation")
+    };
+    let (path, bytes) = q.post().unwrap();
+    assert_eq!(path, expected);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["subject"]["host_id"], "studio");
+    assert_eq!(body["subject"]["kind"], "session");
+    assert_eq!(body["subject"]["id"], "shared");
+    let answer = reply(&body)
+        .and_then(|value| q.answer(&serde_json::to_vec(&value).unwrap()))
+        .map(Answer::Reader);
+    state.finish_panel(&query, answer);
+    body
+}
+
+// spec[verify app.notes.save] spec[verify app.notes.open]
+#[test]
+fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
+    use crossterm::event::KeyModifiers;
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::{Answer, Request};
+    let (mut state, now) = reading_panel(App::Notes);
+    state.draft = "Keep this prompt".into();
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    let empty = checkpoint(&state, 54, "notes-empty.svg");
+    assert!(
+        empty.contains("Add transcript") && empty.contains("No notes"),
+        "{empty}"
+    );
+    click_label(&mut state, &empty, "Add transcript");
+    for c in "Design review".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    state.paste_reading(&"z".repeat(1024 * 1024 + 1));
+    let oversized = checkpoint(&state, 54, "notes-limit.svg");
+    assert!(oversized.contains("Over 1 MiB"), "{oversized}");
+    let text = format!(
+        "Opening discussion.\n{}Final decision.",
+        "Second topic for today.\n".repeat(4500)
+    );
+    state.paste_reading(&text);
+    let shown = checkpoint(&state, 54, "notes-compose.svg");
+    assert!(
+        shown.contains("Design review") && shown.contains("Ctrl-S save"),
+        "{shown}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let sent = reading_reply(&mut state, now, "/v1/notes/save", |_| None);
+    assert_eq!(sent["title"], "Design review");
+    assert_eq!(sent["transcript"], text);
+    assert_eq!(sent["source"], "terminal");
+    assert_eq!(sent["id"].as_str().unwrap().len(), 36);
+    let lost = checkpoint(&state, 54, "notes-retry.svg");
+    assert!(lost.contains("Save unconfirmed"), "{lost}");
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let mut saved = sent.clone();
+    saved["created_at"] = json!(1790000000);
+    let repeated = reading_reply(&mut state, now, "/v1/notes/save", |_| Some(saved.clone()));
+    assert_eq!(sent, repeated);
+    let update = state.panel_request(now, true).unwrap();
+    let Request::Set(panel) = &*update else {
+        panic!("no pin")
+    };
+    let mut panel = panel.clone();
+    assert!(panel.tabs[0].pinned);
+    assert_eq!(panel.tabs[0].target.as_deref(), saved["id"].as_str());
+    assert_eq!(panel.tabs[0].title, "Notes");
+    panel.revision += 1;
+    state.finish_panel(&update, Some(Answer::Panel(panel)));
+    reading_reply(&mut state, now, "/v1/notes/read", |q| {
+        assert_eq!(q["id"], sent["id"]);
+        Some(saved.clone())
+    });
+    let opened = checkpoint(&state, 54, "notes-open.svg");
+    assert!(
+        opened.contains("Opening discussion.") && opened.contains("Reply to session"),
+        "{opened}"
+    );
+    state.handle_key(KeyCode::End);
+    state.set_terminal_width(134);
+    let long = checkpoint(&state, 134, "notes-end.svg");
+    assert!(long.contains("Final decision."), "{long}");
+    assert_eq!(state.draft, "Keep this prompt");
+    state.handle_key(KeyCode::Char('r'));
+    let mut wrong = saved;
+    wrong["subject"]["id"] = json!("other");
+    reading_reply(&mut state, now, "/v1/notes/read", |_| Some(wrong));
+    let unavailable = checkpoint(&state, 134, "notes-refused.svg");
+    assert!(
+        !unavailable.contains("Final decision.") && unavailable.contains("Unavailable"),
+        "{unavailable}"
+    );
+    assert_eq!(state.draft, "Keep this prompt");
+}
+
+// spec[verify library.reader.search]
+#[test]
+fn filtered_links_open_the_matching_pdf_page_and_keep_search_context() {
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    let (mut state, now) = reading_panel(App::Links);
+    let mut item = json!({"id":"6","title":"Field guide","url":"https://example.org/guide.pdf",
+        "format":"pdf","kept":true,"summary":"Read the field guide.","markdown":"","revision":1});
+    let result = json!({"hits":[{"item":item,"page":2,"headings":["Map"],"excerpt":"Seashore map."}],"mode":"lexical"});
+    reading_reply(&mut state, now, "/v1/links/list", |_| Some(result.clone()));
+    let list = checkpoint(&state, 54, "links-list.svg");
+    assert!(
+        list.contains("Field guide") && list.contains("Choose"),
+        "{list}"
+    );
+    state.handle_key(KeyCode::Char('f'));
+    reading_reply(&mut state, now, "/v1/links/list", |q| {
+        assert_eq!(q["filter"]["format"], "pdf");
+        Some(result.clone())
+    });
+    state.handle_key(KeyCode::Char('k'));
+    reading_reply(&mut state, now, "/v1/links/list", |q| {
+        assert_eq!(q["filter"]["kept"], true);
+        Some(result.clone())
+    });
+    state.handle_key(KeyCode::Char('m'));
+    for c in "quiet cove".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    let search = reading_reply(&mut state, now, "/v1/links/search", |q| {
+        assert_eq!(q["filter"]["q"], "quiet cove");
+        assert_eq!(q["semantic"], true);
+        let mut sem = result.clone();
+        sem["mode"] = json!("semantic");
+        Some(sem)
+    });
+    let hits = checkpoint(&state, 54, "links-results.svg");
+    assert!(
+        hits.contains("Meaning · quiet cove") && hits.contains("Seashore map."),
+        "{hits}"
+    );
+    click_label(&mut state, &hits, "Field guide");
+    item["markdown"] = json!("Start here.\u{c}**Second** page.\nA cove.\u{c}End of guide.");
+    // An unpinned result must retry its exact matching page, not reset to the library.
+    reading_reply(&mut state, now, "/v1/links/read", |_| None);
+    state.handle_key(KeyCode::Char('r'));
+    reading_reply(&mut state, now, "/v1/links/read", |q| {
+        assert_eq!(q["id"], "6");
+        Some(item.clone())
+    });
+    let page = checkpoint(&state, 54, "links-page.svg");
+    assert!(
+        page.contains("p2/3") && page.contains("Second page.") && !page.contains("Start here"),
+        "{page}"
+    );
+    state.handle_key(KeyCode::Char('>'));
+    reading_reply(&mut state, now, "/v1/links/read", |_| Some(item));
+    let end = checkpoint(&state, 54, "links-next.svg");
+    assert!(
+        end.contains("p3/3") && end.contains("End of guide."),
+        "{end}"
+    );
+    click_label(&mut state, &end, "Esc list");
+    let back = reading_reply(&mut state, now, "/v1/links/search", |_| Some(result));
+    assert_eq!(search, back);
+    let fallback = checkpoint(&state, 54, "links-fallback.svg");
+    assert!(
+        fallback.contains("Text · quiet cove")
+            && fallback.contains("f pdf")
+            && fallback.contains("k kept"),
+        "{fallback}"
+    );
+    state.handle_key(KeyCode::Char('c'));
+    reading_reply(&mut state, now, "/v1/links/choices", |_| {
+        Some(json!({"urls":["https://example.org/design","https://example.org/review"]}))
+    });
+    state.handle_key(KeyCode::Down);
+    state.handle_key(KeyCode::Enter);
+    let review = checkpoint(&state, 54, "links-choice.svg");
+    assert!(
+        review.contains("Save this link?") && review.contains("example.org/review"),
+        "{review}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/save", |q| {
+        assert_eq!(q["url"], "https://example.org/review");
+        Some(
+            json!({"id":"7","title":"Review","kept":true,"url":q["url"],"format":"article","summary":"","markdown":"**Review** the draft."}),
+        )
+    });
+    let saved = checkpoint(&state, 54, "links-saved.svg");
+    assert!(
+        saved.contains("Review the draft.") && !saved.contains("example.org/design"),
+        "{saved}"
+    );
+}
+
+#[test]
+fn meeting_segments_append_only_to_the_active_note_and_never_to_a_prompt() {
+    use crossterm::event::KeyModifiers;
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    use vapor_tui::SpeechEvent::{Error, Final, Preview, Recording};
+    let (mut state, now) = reading_panel(App::Notes);
+    state.draft = "An unrelated draft.".into();
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_reading("Design review");
+    let f2 = KeyCode::F(2);
+    state.handle_key(f2);
+    let (id, stop) = state.note_capture(now).unwrap();
+    assert!(!stop);
+    state.note_speech(&id, Error("Microphone unavailable".into()), now);
+    let stopped = checkpoint(&state, 54, "meeting-unavailable.svg");
+    assert!(
+        stopped.contains("Incomplete") && stopped.contains("paste text"),
+        "{stopped}"
+    );
+    state.handle_key(f2);
+    state.note_speech(&id, Recording(String::new()), now);
+    state.note_speech(&id, Preview("One option".into()), now);
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(state.panel_request(now, true).is_none());
+    let listening = checkpoint(&state, 54, "meeting-start.svg");
+    assert!(
+        listening.contains("Recording")
+            && listening.contains("One option")
+            && listening.contains("F2 stop"),
+        "{listening}"
+    );
+    let cap = now + Duration::from_secs(120);
+    assert_eq!(state.note_capture(cap), Some((id.clone(), true)));
+    state.note_speech(&id, Final("One option.".into()), cap);
+    let paused = checkpoint(&state, 54, "meeting-cap.svg");
+    assert!(
+        paused.contains("Paused at 2:00") && paused.contains("F2 continue"),
+        "{paused}"
+    );
+    assert!(state.note_capture(cap).is_none());
+    state.handle_key(f2);
+    state.note_speech(&id, Recording(String::new()), Instant::now());
+    state.note_speech("wrong-note", Final("unrelated".into()), Instant::now());
+    state.handle_key(f2);
+    assert_eq!(state.note_capture(Instant::now()), Some((id.clone(), true)));
+    state.note_speech(&id, Final("Another option.".into()), Instant::now());
+    state.note_speech(&id, Final("Duplicate.".into()), Instant::now());
+    let paused = checkpoint(&state, 54, "meeting-paused.svg");
+    assert!(
+        paused.contains("One option. Another option.") && paused.contains("Ctrl-S save"),
+        "{paused}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let saved = reading_reply(&mut state, now, "/v1/notes/save", |_| None);
+    assert_eq!(saved["transcript"], "One option.\nAnother option.");
+    assert!(saved["duration_secs"].as_u64().unwrap() >= 120);
+    assert!(saved["started_at"].is_u64());
+    assert_eq!(saved["id"], id);
+    assert_eq!(state.draft, "An unrelated draft.");
+}
+
+#[test]
+fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
+    use vapor_proto::panel::{App, Panel, Tab};
+    use vapor_tui::app::panel::{
+        Answer, Request, files,
+        music::{Action, Track},
+    };
+    let mut state = compact_sessions(vec![host_session("studio")]);
+    state.handle_key(KeyCode::Enter);
+    let now = Instant::now();
+    let read = state.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*read else {
+        panic!()
+    };
+    let project = format!("f_{}", "0".repeat(26));
+    let audio = format!("f_{}", "1".repeat(26));
+    let mut panel = Panel::initial(subject.clone());
+    panel.tabs = vec![Tab {
+        id: "take".into(),
+        title: "Music".into(),
+        app: App::Music,
+        pinned: true,
+        target: Some(format!("{project}:{audio}")),
+    }];
+    state.finish_panel(&read, Some(Answer::Panel(panel)));
+    let finish = |state: &mut TuiState, action: Action, notice: Option<&str>, playable: bool| {
+        let query = state.panel_request(now, true).unwrap();
+        let Request::Files(files::Request::Music(q)) = &*query else {
+            panic!()
+        };
+        assert_eq!(q.project, project);
+        assert_eq!(q.audio, audio);
+        assert_eq!(q.action, action);
+        let track = Track {
+            request: q.clone(),
+            title: "Night Bus".into(),
+            credits: "Model A · self-reported".into(),
+            audio_bytes: playable.then_some(1048576),
+            notice: notice.map(String::from),
+        };
+        state.finish_panel(&query, Some(Answer::Files(files::Answer::Music(track))));
+    };
+    finish(&mut state, Action::Preview, None, true);
+    let ready = checkpoint(&state, 54, "music-ready.svg");
+    for line in [
+        "Night Bus",
+        "Model A",
+        "1.0 MiB",
+        "Enter play",
+        "s Project",
+        "w WAV",
+    ] {
+        assert!(ready.contains(line), "{ready}");
+    }
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &ready, "play");
+    finish(
+        &mut state,
+        Action::Play,
+        Some("Opened ./vapor-example.wav"),
+        true,
+    );
+    let opened = checkpoint(&state, 54, "music-play.svg");
+    assert!(opened.contains("Opened ./vapor-example.wav"), "{opened}");
+    state.handle_key(KeyCode::Char('s'));
+    finish(
+        &mut state,
+        Action::ExportProject,
+        Some("Saved ./vapor-example.vmusic"),
+        true,
+    );
+    let exported = checkpoint(&state, 54, "music-project.svg");
+    assert!(exported.contains(".vmusic"), "{exported}");
+    state.handle_key(KeyCode::Char('w'));
+    finish(
+        &mut state,
+        Action::ExportAudio,
+        Some("Saved ./vapor-example.wav"),
+        true,
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('r'));
+    finish(&mut state, Action::Preview, None, false);
+    let partial = checkpoint(&state, 54, "music-no-audio.svg");
+    assert!(
+        partial.contains("Audio unavailable")
+            && partial.contains("s Project")
+            && !partial.contains("Enter play"),
+        "{partial}"
+    );
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('r'));
+    let read = state.panel_request(now, true).unwrap();
+    state.finish_panel(&read, None);
+    let missing = checkpoint(&state, 54, "music-unavailable.svg");
+    assert!(
+        missing.contains("Take unavailable") && !missing.contains("Night Bus"),
+        "{missing}"
+    );
+}
+
+#[test]
+fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
+    use vapor_proto::{
+        ForumPageCursor, ThreadPostNode, ViewNode,
+        panel::App,
+        search::{ForumMatch, ForumMatches, ForumMode},
+    };
+    use vapor_tui::app::panel::{Answer, Request};
+    let (mut state, now) = reading_panel(App::Forum);
+    let load = state.panel_request(now, true).unwrap();
+    let Request::Forum { project, .. } = &*load else {
+        panic!()
+    };
+    let project = project.clone();
+    state.finish_panel(&load,Some(Answer::Forum(ViewNode::SectionList{sections:vec![
+        serde_json::from_value(serde_json::json!({"id":"threads","title":"Threads","items":[{"id":"original","title":"Trip planning"}]})).unwrap()
+    ]})));
+    state.handle_key(KeyCode::Enter);
+    let open = state.panel_request(now, true).unwrap();
+    let thread = |id: &str, author: &str, post: &str, body: String, anchored: bool| {
+        Answer::Forum(ViewNode::ThreadView {
+            thread_id: id.into(),
+            title: "Trip planning".into(),
+            status: "open".into(),
+            next: None,
+            start: anchored.then(|| ForumPageCursor {
+                post: post.into(),
+                offset: 0,
+            }),
+            posts: vec![ThreadPostNode {
+                id: post.into(),
+                author: author.into(),
+                body,
+                created_at_secs: 1,
+                badge: None,
+            }],
+        })
+    };
+    state.finish_panel(
+        &open,
+        Some(thread(
+            "original",
+            "Guide",
+            "intro",
+            "- Heading\n- Trailhead\n- Trail markers\n- Bridge\n- Waterfall\n- Summit\n- Return\n- Camp".into(),
+            false,
+        )),
+    );
+    for _ in 0..4 {
+        state.handle_key(KeyCode::Down);
+    }
+    let before = checkpoint(&state, 54, "forum-panel-scroll.svg");
+    assert!(
+        before.contains("Trail markers") && !before.contains("Trailhead"),
+        "{before}"
+    );
+    click_label(&mut state, &before, "Search");
+    state.paste_reading("quiet cove");
+    let edit = checkpoint(&state, 54, "forum-panel-search.svg");
+    assert!(
+        edit.contains("Tab Text") && edit.contains("quiet cove"),
+        "{edit}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Enter);
+    let q = state.panel_request(now, true).unwrap();
+    assert!(
+        matches!(&*q,Request::Search(q) if q.text=="quiet cove" && !q.semantic && q.host_id=="studio" && q.project==project)
+    );
+    let results = |mode: ForumMode| {
+        Answer::Matches(ForumMatches {
+            host_id: "studio".into(),
+            project: project.clone(),
+            mode,
+            partial: false,
+            hits: (1..=5)
+                .map(|n| ForumMatch {
+                    id: format!("post-{n}"),
+                    thread_id: format!("topic-{n}"),
+                    title: format!("South coast {n}"),
+                    snippet: format!("Map {n} of the quiet cove"),
+                })
+                .collect(),
+        })
+    };
+    state.finish_panel(&q, Some(results(ForumMode::Lexical)));
+    let text = checkpoint(&state, 54, "forum-panel-text.svg");
+    assert!(
+        text.contains("Text · quiet cove") && text.contains("South coast 1"),
+        "{text}"
+    );
+    click_label(&mut state, &text, "m Meaning");
+    let semantic = state.panel_request(now, true).unwrap();
+    assert!(matches!(&*semantic,Request::Search(q) if q.semantic));
+    state.finish_panel(&semantic, Some(results(ForumMode::Semantic)));
+    let meaning = checkpoint(&state, 54, "forum-panel-meaning.svg");
+    assert!(meaning.contains("Meaning · quiet cove"), "{meaning}");
+    state.handle_key(KeyCode::Char('r'));
+    let fallback = state.panel_request(now, true).unwrap();
+    assert!(matches!(&*fallback,Request::Search(q) if q.semantic));
+    state.finish_panel(&fallback, Some(results(ForumMode::Lexical)));
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    for _ in 0..4 {
+        state.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 6,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    let last = checkpoint(&state, 54, "forum-panel-fallback.svg");
+    assert!(
+        last.contains("Text (fallback)")
+            && last.contains("South coast 5")
+            && !last.contains("South coast 1"),
+        "{last}"
+    );
+    click_label(&mut state, &last, "South coast 5");
+    let request = state.panel_request(now, true).unwrap();
+    assert!(
+        matches!(&*request,Request::Post{project:p,thread,post} if p==&project&&thread=="topic-5"&&post=="post-5")
+    );
+    state.finish_panel(
+        &request,
+        Some(thread(
+            "topic-5",
+            "Guide",
+            "other",
+            "Unrelated post".into(),
+            true,
+        )),
+    );
+    let unavailable = checkpoint(&state, 54, "forum-panel-missing.svg");
+    assert!(
+        unavailable.contains("Post unavailable") && !unavailable.contains("Unrelated post"),
+        "{unavailable}"
+    );
+    state.handle_key(KeyCode::Enter);
+    let retry = state.panel_request(now, true).unwrap();
+    assert_eq!(retry, request);
+    let body = format!(
+        "{}**Quiet cove** by the lighthouse.\n{}",
+        "Walk along the beach.\n\n".repeat(150),
+        "Follow the path.\n".repeat(10)
+    );
+    state.finish_panel(
+        &retry,
+        Some(thread("topic-5", "Guide", "post-5", body, true)),
+    );
+    let detail = checkpoint(&state, 54, "forum-panel-passage.svg");
+    assert!(
+        detail.contains("Quiet cove by the lighthouse.") && detail.contains("Reply to session"),
+        "{detail}"
+    );
+    click_label(&mut state, &detail, "Esc back");
+    let again = checkpoint(&state, 54, "forum-panel-results.svg");
+    assert_eq!(last, again);
+    state.handle_key(KeyCode::Esc);
+    let after = checkpoint(&state, 54, "forum-panel-resume.svg");
+    assert_eq!(before, after);
+    state.handle_key(KeyCode::Char('/'));
+    state.paste_reading("other query");
+    state.handle_key(KeyCode::Enter);
+    let pending = state.panel_request(now, true).unwrap();
+    state.handle_key(KeyCode::Esc);
+    state.finish_panel(&pending, Some(results(ForumMode::Lexical)));
+    assert_eq!(before, checkpoint(&state, 54, "forum-panel-cancel.svg"));
 }

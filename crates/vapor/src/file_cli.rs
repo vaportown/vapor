@@ -25,6 +25,8 @@ Use vapor files ls to check which files this session can read.
 
   vapor files add <file> [--kind <kind>]
   vapor files ls [--kind <kind>] [--held-by <holder>]
+  vapor files ls --json [--after <id>]       Read one page of accessible files
+  vapor files meta <id>                     Show size, digest, name and type as JSON
   vapor files cat <id>
   vapor files path <id>
   vapor files pin <id>
@@ -44,6 +46,8 @@ enum Action {
         holder: Option<String>,
         trash: bool,
     },
+    Catalog(Option<FileId>),
+    Meta(FileId),
     Cat(FileId),
     Path(FileId),
     Change(Method, FileId, &'static str),
@@ -81,6 +85,7 @@ fn file_type(path: &Path) -> (FileKind, &'static str) {
         "pdf" => (FileKind::Pdf, "application/pdf"),
         "md" | "markdown" => (FileKind::Markdown, "text/markdown"),
         "htm" | "html" => (FileKind::Page, "text/html"),
+        "vmusic" => (FileKind::Other, "application/vnd.vapor.music+json"),
         "wav" => (FileKind::Audio, "audio/wav"),
         "mp3" => (FileKind::Audio, "audio/mpeg"),
         "m4a" => (FileKind::Audio, "audio/mp4"),
@@ -106,6 +111,10 @@ fn parse(args: &[String]) -> Result<Action, String> {
             holder: None,
             trash: true,
         }),
+        ["ls", "--json"] => Ok(Action::Catalog(None)),
+        ["ls", "--json", "--after", raw] => FileId::try_from((*raw).to_owned())
+            .map(|id| Action::Catalog(Some(id)))
+            .map_err(|e| e.to_string()),
         ["ls", filters @ ..] => {
             let (mut k, mut holder) = (None, None);
             for pair in filters.chunks(2) {
@@ -122,11 +131,12 @@ fn parse(args: &[String]) -> Result<Action, String> {
             })
         }
         [
-            verb @ ("cat" | "path" | "pin" | "unpin" | "rm" | "restore"),
+            verb @ ("meta" | "cat" | "path" | "pin" | "unpin" | "rm" | "restore"),
             raw,
         ] => {
             let id = FileId::try_from((*raw).to_owned()).map_err(|e| e.to_string())?;
             Ok(match *verb {
+                "meta" => Action::Meta(id),
                 "cat" => Action::Cat(id),
                 "path" => Action::Path(id),
                 "pin" => Action::Change(Method::POST, id, "/pin"),
@@ -137,6 +147,24 @@ fn parse(args: &[String]) -> Result<Action, String> {
         }
         _ => Err(wrong),
     }
+}
+
+// The reader needs no paths, storage locations or actor identities.
+fn details(meta: &FileMeta) -> serde_json::Value {
+    serde_json::json!({
+        "id": meta.id, "bytes": meta.bytes, "sha256": meta.sha256,
+        "mime": meta.mime, "name": meta.name,
+    })
+}
+
+async fn metadata(client: &Client, id: &FileId) -> Result<FileMeta, String> {
+    let meta: FileMeta = client
+        .json(Method::GET, &format!("/v2/files/{id}/meta"), None)
+        .await?;
+    if &meta.id != id || meta.trash.is_some() || vapor_files::check_name(&meta.name).is_err() {
+        return Err("Invalid file metadata in the response.".into());
+    }
+    Ok(meta)
 }
 
 #[derive(Deserialize)]
@@ -320,6 +348,20 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
                 }
             }
         }
+        Action::Catalog(after) => {
+            let batch = page(&client, "", after.as_ref()).await?;
+            if batch.files.iter().any(|entry| entry.trash.is_some()) {
+                return Err("Invalid file list in the response.".into());
+            }
+            let files = batch.files.iter().map(details).collect::<Vec<_>>();
+            println!(
+                "{}",
+                serde_json::json!({"files":files,"next_cursor":batch.next_cursor})
+            );
+        }
+        Action::Meta(id) => {
+            println!("{}", details(&metadata(&client, &id).await?));
+        }
         Action::Cat(id) => {
             client.copy(&id, &mut io::stdout().lock()).await?;
         }
@@ -398,10 +440,23 @@ mod tests {
         assert!(
             matches!(command("ls --held-by x --kind pdf"),Ok(Action::List{kind:Some(FileKind::Pdf),holder:Some(h),trash:false}) if h=="x")
         );
+        assert!(matches!(
+            command("meta f_00000000000000000000000000"),
+            Ok(Action::Meta(_))
+        ));
+        assert!(matches!(command("ls --json"), Ok(Action::Catalog(None))));
+        assert!(matches!(
+            command("ls --json --after f_00000000000000000000000000"),
+            Ok(Action::Catalog(Some(_)))
+        ));
         for invalid in [
+            "ls --json --after",
+            "ls --json --after ../bad",
+            "ls --after f_00000000000000000000000000",
             "add x --kind folder",
             "ls --kind",
             "ls --kind pdf --kind image",
+            "meta ../bad",
             "cat ../bad",
             "rm f_bad",
             "export .",

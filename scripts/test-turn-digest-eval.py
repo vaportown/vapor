@@ -38,7 +38,9 @@ class TurnDigestEvaluation(unittest.TestCase):
         self.assertEqual(score["asks_matched"], 2)
         self.outputs["guide.2"]["starts_chapter"] = True
         self.outputs["guide.2"]["finalized_chapter"] = {"title": "Guide repair", "summary":"Verified the guide."}
+        self.outputs["guide.3"]["outcome"] = "partial"
         self.outputs["guide.3"]["asks"] = []
+        self.outputs["review.2"]["outcome"] = "asked"
         self.outputs["review.2"]["asks"] = ["Vapor has queued the retry."]
         score = EVAL["evaluate"](self.cases, self.outputs)
         self.assertEqual(score["boundaries_correct"], 7)
@@ -51,6 +53,14 @@ class TurnDigestEvaluation(unittest.TestCase):
         self.outputs["review.3"]["asks"] = ["Approve a purchase?"]
         with self.assertRaises(ValueError):
             EVAL["evaluate"](self.cases, self.outputs)
+
+    def test_rejects_a_missing_decision_or_a_completed_turn_with_an_open_ask(self):
+        for key, value in (("asks", []), ("outcome", "done")):
+            outputs = copy.deepcopy(self.outputs)
+            outputs["review.4"][key] = value
+            with self.assertRaisesRegex(ValueError, "decision status"):
+                case = next(c for c in self.cases if c["id"] == "review.4")
+                EVAL["validate"](outputs["review.4"], case)
 
     def test_invalid_summary_or_first_boundary_is_rejected(self):
         for key, value in (("turn_summary", "long " * 41), ("chapter_summary", "first\nsecond"),

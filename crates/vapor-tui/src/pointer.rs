@@ -154,12 +154,33 @@ impl TuiState {
             }
             return None;
         }
+        use crate::app::panel::Control as PanelControl;
         let target = target?;
+        if self.editing_reader()
+            && !matches!(
+                target,
+                WidgetId::Panel(PanelControl::ReadKey(_) | PanelControl::FindKey(_))
+            )
+        {
+            return None;
+        }
         if left && !matches!(target, WidgetId::Panel(_)) && self.panel_focused() {
             self.panel_key(KeyCode::Char('v'));
         }
         match (&target, event.kind) {
             (WidgetId::Panel(control), _) if left => self.panel_control(control.clone()),
+            (
+                WidgetId::Panel(
+                    PanelControl::ForumBody | PanelControl::Thread(_) | PanelControl::Result(_),
+                ),
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown,
+            ) => self.panel_control(PanelControl::FindKey(
+                if event.kind == MouseEventKind::ScrollUp {
+                    KeyCode::Up
+                } else {
+                    KeyCode::Down
+                },
+            )),
             (WidgetId::PoolRow(pane, index), kind)
                 if self.workspace == vapor_app_core::WorkspaceTab::Pool =>
             {

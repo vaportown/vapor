@@ -153,6 +153,40 @@ impl ThreadView {
         }
     }
 
+    /// An anchored search opens with the matching post first. Resolve the
+    /// match in rendered text, so Markdown markers don't shift row numbers.
+    pub(crate) fn seek_first_post(&self, width: u16, query: &str) {
+        if width == 0 || self.parts.len() < 3 {
+            return;
+        }
+        let _ = self.visible(width, 1);
+        let layout = self.layout.borrow();
+        let rows = &layout.as_ref().unwrap().parts;
+        let text = self.parts[2].text(self.source, usize::from(width));
+        let lower = text.to_lowercase();
+        let needle = query.to_lowercase();
+        let Some(at) = lower
+            .find(&needle)
+            .or_else(|| needle.split_whitespace().find_map(|s| lower.find(s)))
+        else {
+            return;
+        };
+        let mut folded = 0;
+        for (i, c) in text.char_indices() {
+            folded += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if folded > at {
+                let line = rows[2]
+                    .starts
+                    .partition_point(|&start| start <= i)
+                    .saturating_sub(1);
+                if line > 0 {
+                    self.offset.set(rows[1].end + line);
+                }
+                break;
+            }
+        }
+    }
+
     pub(crate) fn visible(&self, width: u16, height: u16) -> Vec<(Role, Line<'_>)> {
         if width == 0 || height == 0 {
             return Vec::new();

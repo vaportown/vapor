@@ -4,6 +4,8 @@
 //! Pure identity rules for saved web addresses. Finding the same key does not
 //! authorize a fetch, add an alias reported by a page, or make an item visible.
 
+pub mod capture;
+pub mod chunks;
 mod providers;
 use url::{Host, Url};
 

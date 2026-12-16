@@ -32,7 +32,7 @@ process = helpers["process"]
 wait_for = helpers["wait_for"]
 
 CHILD = """
-import os, select, subprocess, sys, time, tty
+import hashlib, json, os, select, subprocess, sys, time, tty
 from pathlib import Path
 home = Path(os.environ["HOME"])
 if not os.isatty(0) or any(a in ["-p", "--print", "--version", "auth"] for a in sys.argv[1:]):
@@ -66,6 +66,7 @@ if os.environ.get("FIXTURE_IDLE"):
             time.sleep(.25)
         # This session knows the original file's ID. It was never granted a copy.
         assert refused(os.environ, "cat", (home / "file-id").read_text())
+        assert refused(os.environ, "meta", (home / "file-id").read_text())
         (home / ("idle-" + phase)).touch()
     while not (home / "idle-exit").is_file():
         time.sleep(.05)
@@ -88,12 +89,32 @@ while True:
             filtered = {k: v for k, v in os.environ.items()
                         if k not in ("VAPOR_SESSION_TOKEN", "VAPOR_SESSION_CREDENTIAL")}
             assert cli("files", "cat", stored, env=filtered) == file.read_bytes()
+            assert json.loads(cli("files", "meta", stored, env=filtered)) == {
+                "id": stored, "name": file.name, "bytes": file.stat().st_size,
+                "mime":"text/markdown", "sha256":hashlib.sha256(file.read_bytes()).hexdigest()}
+            catalog = json.loads(cli("files", "ls", "--json", env=filtered))
+            assert catalog == {"files":[json.loads(cli("files", "meta", stored, env=filtered))], "next_cursor":None}
+            assert json.loads(cli("files", "ls", "--json", "--after", stored, env=filtered))["files"] == []
+            tab = json.loads(cli("panel", "read", env=filtered))
+            assert tab["id"] == (home / "enrolled-id").read_text() and tab["kind"] == "session"
+            subject = {k:tab[k] for k in ["host_id","kind","id"]}
+            saved = json.loads(subprocess.check_output(
+                [os.environ["FIXTURE_CLI"], "links", "save", "--json-stdin"],
+                env=filtered, input=json.dumps({"subject":subject, "url":"https://example.org/article",
+                "title":"Fixture", "format":"article", "markdown":"Fixture reading."}).encode(),
+                stderr=subprocess.DEVNULL, timeout=5))
+            assert not saved["kept"] and saved["markdown"] == "Fixture reading."
+            denied = subprocess.run(
+                [os.environ["FIXTURE_CLI"], "notes", "list", "--json-stdin"],
+                env=filtered, input=json.dumps({"subject":subject}).encode(),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+            assert denied.returncode and not denied.stdout
             assert refused(dict(filtered, VAPOR_SESSION_ID="different"))
             assert refused(dict(filtered, VAPOR_SESSION_CREDENTIAL=""))
             assert refused(dict(filtered, VAPOR_SESSION_LINK_CREDENTIAL="invalid"))
             (home / "file-id").write_text(stored)
         except (AssertionError, subprocess.SubprocessError, OSError):
-            (home / "files-failed").touch()
+            (home / "files-failed").write_text("fixture assertion at " + str(sys.exc_info()[2].tb_lineno))
         else:
             (home / "files-ok").touch()
     if (home / "recheck-files").exists():
@@ -102,6 +123,7 @@ while True:
             post = (home / "post").read_text()
             assert b"Fixture delivery" in cli("forum", "show", "post/" + post, "--json")
             assert cli("files", "cat", (home / "file-id").read_text()) == b"Fixture result"
+            assert json.loads(cli("panel", "read"))["id"] == (home / "enrolled-id").read_text()
         except (AssertionError, subprocess.SubprocessError, OSError):
             (home / "recheck-failed").touch()
         else:
@@ -534,10 +556,11 @@ def exercise(binaries, home, parent_namespace, read_trail):
                 "title": "Session handoff", "body_md": "Fixture delivery", "author_label": "Fixture"
             }, owner=True)
             assert code == 200
+            (home / "enrolled-id").write_text(task["id"])
             (home / "post").write_text(post["id"])
             (home / "check-files").touch()
             wait_for(lambda: any(home.glob("files-*")), "first client did not check its files")
-            assert (home / "files-ok").exists(), "the first attached client could not read Forum and keep its result"
+            assert (home / "files-ok").exists(), (home / "files-failed").read_text()
             # Even the fixture person credential cannot impersonate the wrapper's PTY observation.
             forged = dict(session_id=subject["session_id"], instance=first["instance"], ordinal=1,
                           kind="folder_trust", phase="client_advanced")

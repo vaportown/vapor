@@ -45,6 +45,8 @@ def validate(output, case):
     asks = output["asks"]
     if not isinstance(asks, list) or len(asks) > 4 or any(not line(a, 80, 512) or a not in case["response"] for a in asks):
         raise ValueError("an ask lacks evidence in the response")
+    if bool(asks) != (output["outcome"] == "asked"):
+        raise ValueError("decision status and quoted requests disagree")
     if len(asks) != len(set(asks)):
         raise ValueError("duplicate ask")
 

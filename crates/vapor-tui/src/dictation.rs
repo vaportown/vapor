@@ -233,6 +233,7 @@ pub(crate) struct VoiceDriver {
     reaper: RecorderReaper,
     launch: Launcher,
     capture: Option<Dictation>,
+    note: Option<String>,
     polite: Duration,
 }
 
@@ -253,6 +254,7 @@ impl VoiceDriver {
         Self {
             reaper: RecorderReaper::new(),
             capture: None,
+            note: None,
             launch,
             polite: POLITE_WAIT,
         }
@@ -266,7 +268,11 @@ impl VoiceDriver {
         };
         state.voice.unarm_send();
         for event in capture.stop(self.polite) {
-            state.voice_event(event, now);
+            if let Some(id) = self.note.as_deref() {
+                state.note_speech(id, event, now)
+            } else {
+                state.voice_event(event, now);
+            }
         }
     }
 
@@ -284,6 +290,7 @@ impl VoiceDriver {
         for out in outs {
             match out {
                 VoiceOut::Start => {
+                    self.note = None;
                     self.capture = None;
                     match (self.launch)().and_then(|c| Dictation::spawn(c, &self.reaper)) {
                         Ok(capture) => self.capture = Some(capture),
@@ -302,8 +309,56 @@ impl VoiceDriver {
         actions
     }
 
+    fn poll_note(&mut self, state: &mut TuiState, now: Instant) {
+        let request = state.note_capture(now);
+        if self.note.is_some() && self.note.as_ref() != request.as_ref().map(|r| &r.0) {
+            self.capture = None;
+            self.note = None;
+        }
+        let Some((id, stop)) = request else { return };
+        if self.note.is_none() {
+            if self.capture.is_some() || stop {
+                state.note_speech(&id, SpeechEvent::Error(String::new()), now);
+                return;
+            }
+            match (self.launch)().and_then(|c| Dictation::spawn(c, &self.reaper)) {
+                Ok(capture) => {
+                    self.note = Some(id.clone());
+                    self.capture = Some(capture)
+                }
+                Err(why) => {
+                    state.note_speech(&id, SpeechEvent::Error(why), now);
+                    return;
+                }
+            }
+        }
+        if let Some(capture) = self.capture.as_mut() {
+            if stop {
+                capture.finish()
+            }
+            let (events, closed) = capture.poll();
+            for event in events {
+                state.note_speech(&id, event, now);
+                if !state.recording_note() {
+                    break;
+                }
+            }
+            if let Some(why) = closed {
+                state.note_speech(&id, SpeechEvent::Error(why), now)
+            }
+            if !state.recording_note() {
+                self.capture = None;
+                self.note = None;
+            }
+        }
+    }
+
     /// Reads the helper's lines and advances the clock. Never waits for inference.
     pub(crate) fn poll(&mut self, state: &mut TuiState, now: Instant) -> Vec<crate::TuiAction> {
+        if self.note.is_some() || state.recording_note() {
+            self.poll_note(state, now);
+            return Vec::new();
+        }
         let mut actions = Vec::new();
         if let Some(capture) = self.capture.as_mut() {
             let (events, closed) = capture.poll();
@@ -412,6 +467,7 @@ mod tests {
         VoiceDriver {
             reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
             capture: None,
+            note: None,
             launch: Box::new(move || {
                 let mut command = Command::new("/bin/sh");
                 command.args(["-c", script]);
@@ -457,6 +513,70 @@ echo '{"kind":"surprise","text":"skipped"}'
 echo '{"kind":"preview","text":"the bui"}'
 read line
 echo '{"kind":"final","text":"the build"}'"#;
+
+    #[test]
+    fn the_helper_returns_a_meeting_segment_to_notes_and_leaves_the_draft_alone() {
+        use crate::app::panel::{Answer, Request};
+        use serde_json::json;
+        use vapor_proto::panel::{App, Panel, Tab};
+
+        let mut snapshot = vapor_proto::PoolSnapshot::default();
+        snapshot.metadata.insert("rex-panel".into(), "1".into());
+        let mut state = TuiState::new(snapshot, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+        state.set_terminal_width(54);
+        state.handle_key(KeyCode::Char('1'));
+        state.update_tasks(vec![
+            serde_json::from_value(json!({
+                "id":"meeting","host_id":"local","session_id":"wrapper","title":"Design",
+                "state":"working","provider":"codex","project":"Terminal","cwd":"/demo",
+                "prompt":"Ask later","rex_session":"fixture","headline":"Review notes","created_at_secs":5,"updated_at_secs":10
+            }))
+            .unwrap(),
+        ]);
+        state.handle_key(KeyCode::Enter);
+        let now = Instant::now();
+        let request = state.panel_request(now, true).unwrap();
+        let Request::Read(subject) = &*request else {
+            panic!()
+        };
+        let mut panel = Panel::initial(subject.clone());
+        panel.tabs = vec![Tab {
+            id: "minutes".into(),
+            title: "Notes".into(),
+            target: None,
+            pinned: true,
+            app: App::Notes,
+        }];
+        state.finish_panel(&request, Some(Answer::Panel(panel)));
+        let list = state.panel_request(now, true).unwrap();
+        let Request::Reader(q) = &*list else { panic!() };
+        state.finish_panel(&list, q.answer(br#"{"notes":[]}"#).map(Answer::Reader));
+        state.draft = "Separate question".into();
+        state.handle_key(KeyCode::Char('v'));
+        state.handle_key(KeyCode::Char('n'));
+        state.paste_reading("Discussion");
+        let mut driver = fake(
+            r#"printf '%s\n' '{"kind":"recording","text":""}'
+            read -r stop
+            printf '%s\n' '{"kind":"final","text":"First discussion."}'"#,
+        );
+        state.handle_key(KeyCode::F(2));
+        assert!(driver.poll(&mut state, now).is_empty());
+        assert!(state.recording_note());
+        state.handle_key(KeyCode::F(2));
+        assert!(settle(&mut state, &mut driver, now, |s| !s.recording_note()).is_empty());
+        assert_eq!(state.draft, "Separate question");
+        assert!(state.panel_request(now, true).is_none());
+        state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let submit = state.panel_request(now, true).unwrap();
+        let Request::Reader(q) = &*submit else {
+            panic!()
+        };
+        let (path, bytes) = q.post().unwrap();
+        assert_eq!(path, "/v1/notes/save");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["transcript"], "First discussion.");
+    }
 
     #[test]
     fn a_fake_helper_pauses_into_the_prompt_and_enter_sends_after_the_words() {
@@ -542,6 +662,7 @@ echo '{"kind":"final","text":"the build"}'"#;
         let mut driver = VoiceDriver {
             reaper: RecorderReaper::with_grace(Duration::from_millis(10)),
             capture: None,
+            note: None,
             launch: Box::new(|| Ok(Command::new("/nonexistent/vapor-test-helper"))),
             polite: Duration::from_millis(30),
         };

@@ -26,11 +26,13 @@ pub enum Action {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    Music(super::music::Request),
     List { after: Option<String> },
     Read { id: String, action: Action },
 }
 
 pub enum Answer {
+    Music(super::music::Track),
     List {
         rows: Vec<(String, String)>,
         next: Option<String>,

@@ -5,6 +5,9 @@
 //! resizing or folding a tab is personal and must never overwrite host edits.
 
 pub mod files;
+pub mod find;
+pub mod music;
+pub mod reader;
 use super::{SessionSource, TuiAction, TuiState};
 use crate::{forum_panel::clean, forum_thread::ThreadView, pointer::WidgetId, ui::color};
 use crossterm::event::KeyCode as Key;
@@ -29,8 +32,15 @@ use vapor_proto::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Files(files::Request),
+    Reader(reader::Query),
     Read(Subject),
     Set(Panel),
+    Search(find::Query),
+    Post {
+        project: String,
+        thread: String,
+        post: String,
+    },
     Forum {
         project: String,
         thread: Option<String>,
@@ -39,8 +49,10 @@ pub enum Request {
 
 pub enum Answer {
     Files(files::Answer),
+    Reader(reader::Answer),
     Panel(Panel),
     Forum(ViewNode),
+    Matches(vapor_proto::search::ForumMatches),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,11 +64,17 @@ pub(crate) enum Control {
     Choose(usize),
     Switch(String),
     Thread(String),
+    Result(String),
+    ForumBody,
+    FindKey(Key),
     Docs,
     Custom,
+    ReadKey(Key),
+    ReadRow(usize),
     File(String),
     SaveFile,
     OpenFile,
+    Music(music::Action),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,22 +99,26 @@ pub(crate) struct Shared {
     error: Option<&'static str>,
     forum: Forum,
     files: files::Files,
+    reader: reader::Reader,
+    music: music::Music,
     custom: Option<Box<crate::local_apps::AppsPage>>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct Forum {
+    find: find::Finder,
     rows: Vec<ViewListItem>,
     selected: usize,
     thread: Option<ThreadView>,
     loaded: bool,
 }
 
-const APPS: [(App, &str, &str); 6] = [
+const APPS: [(App, &str, &str); 7] = [
     (App::Forum, "◉", "Forum"),
     (App::Browser, "◎", "Browser"),
     (App::Music, "♫", "Music"),
     (App::Links, "↗", "Links"),
+    (App::Notes, "✎", "Notes"),
     (App::Files, "▤", "Files"),
     (App::Custom, "◇", "Custom apps"),
 ];
@@ -126,19 +148,43 @@ impl Shared {
         self.forum = Forum::default();
         self.custom = None;
         self.files = files::Files::default();
+        self.music = music::Music::default();
+        self.reader = reader::Reader::default();
         if matches!(
             self.pending.as_deref(),
-            Some(Request::Forum { .. } | Request::Files(_))
+            Some(
+                Request::Forum { .. }
+                    | Request::Search(_)
+                    | Request::Post { .. }
+                    | Request::Files(_)
+                    | Request::Reader(_)
+            )
         ) {
             self.pending = None;
         }
-        if matches!(self.next, Some(Request::Forum { .. } | Request::Files(_))) {
+        if matches!(
+            self.next,
+            Some(
+                Request::Forum { .. }
+                    | Request::Search(_)
+                    | Request::Post { .. }
+                    | Request::Files(_)
+                    | Request::Reader(_)
+            )
+        ) {
             self.next = None;
         }
         if let Some(tab) = self.active()
             && tab.app == App::Forum
         {
             self.load_forum(tab.target.clone());
+        } else if let Some(tab) = self
+            .active()
+            .filter(|tab| matches!(tab.app, App::Links | App::Notes))
+        {
+            self.read_tab(tab.app, tab.target.clone());
+        } else if self.active().is_some_and(|tab| tab.app == App::Music) {
+            self.music_action(music::Action::Preview);
         } else if let Some(tab) = self.active().filter(|tab| tab.app == App::Files) {
             let req = tab
                 .target
@@ -155,7 +201,11 @@ impl Shared {
 
     fn receive(&mut self, panel: Panel, after_edit: bool) {
         let previous = self.active().cloned();
-        let focus = if after_edit || self.panel.as_ref().is_none_or(|p| p.focus != panel.focus) {
+        let focus = if after_edit
+            || (!self.reader.editing()
+                && !self.forum.find.editing()
+                && self.panel.as_ref().is_none_or(|p| p.focus != panel.focus))
+        {
             panel.focus.as_ref()
         } else {
             None
@@ -168,7 +218,9 @@ impl Shared {
         self.selected = index;
         self.error = None;
         self.panel = Some(panel);
-        if after_edit || previous.as_ref() != self.active() {
+        if after_edit
+            || !matches!((previous.as_ref(),self.active()),(Some(a),Some(b)) if a.id==b.id && a.app==b.app && a.target==b.target)
+        {
             self.show(index);
         }
     }
@@ -296,7 +348,10 @@ impl TuiState {
         }
         let request = if let Some(next) = panel.next.take() {
             next
-        } else if panel.refresh.is_none_or(|at| now >= at) {
+        } else if !panel.reader.editing()
+            && !panel.forum.find.editing()
+            && panel.refresh.is_none_or(|at| now >= at)
+        {
             panel.refresh = Some(now + Duration::from_secs(5));
             Request::Read(owner.subject.clone())
         } else {
@@ -321,6 +376,17 @@ impl TuiState {
         panel.pending = None;
         let owner = panel.owner.as_ref().unwrap();
         match (&**request, response) {
+            (Request::Search(_) | Request::Post { .. }, result) => {
+                panel.forum.find.finish(request, result)
+            }
+            (Request::Reader(q), result) => panel.receive_reading(
+                q,
+                match result {
+                    Some(Answer::Reader(data)) => Some(data),
+                    _ => None,
+                },
+            ),
+            (Request::Files(files::Request::Music(q)), answer) => panel.finish_music(q, answer),
             (Request::Files(req), answer) => {
                 if !answer.is_some_and(|result| match result {
                     Answer::Files(data) => panel.files.receive(req, data),
@@ -340,6 +406,7 @@ impl TuiState {
                     && !matches!(&**request,Request::Set(edit) if page.revision<=edit.revision) =>
             {
                 panel.receive(page, matches!(&**request, Request::Set(_)));
+                panel.refresh_reading();
             }
             (
                 Request::Forum { thread: None, .. },
@@ -380,6 +447,7 @@ impl TuiState {
                 panel.forum = Forum::default();
                 panel.picker = None;
                 panel.panel = None;
+                panel.reader = reader::Reader::default();
             }
         }
     }
@@ -395,6 +463,30 @@ impl TuiState {
         let panel = &mut self.panel;
         panel.focused = true;
         match control {
+            Control::FindKey(key) if panel.active().is_some_and(|t| t.app == App::Forum) => {
+                if panel.forum.find.editing() {
+                    panel.find_edit(key, crossterm::event::KeyModifiers::empty());
+                } else {
+                    return self.panel_key(key);
+                }
+            }
+            Control::Result(id) => {
+                if let Some(index) = panel.forum.find.row(&id) {
+                    panel.open_result(index)
+                }
+            }
+            Control::ReadKey(key)
+                if panel
+                    .active()
+                    .is_some_and(|t| matches!(t.app, App::Notes | App::Links)) =>
+            {
+                panel.reading_control(key)
+            }
+            Control::ReadRow(index) if !panel.reader.editing() => {
+                if let Some(app @ (App::Links | App::Notes)) = panel.active().map(|t| t.app) {
+                    panel.open_row(app, index);
+                }
+            }
             Control::Add => {
                 panel.collapsed = false;
                 if panel.panel.is_none() {
@@ -424,6 +516,7 @@ impl TuiState {
                     action: files::Action::Preview,
                 });
             }
+            Control::Music(action) if !panel.collapsed => panel.music_action(action),
             Control::OpenFile | Control::SaveFile
                 if panel.active().is_some_and(|t| t.app == App::Files) =>
             {
@@ -457,6 +550,29 @@ impl TuiState {
         if !panel.focused {
             return None;
         }
+        if !panel.collapsed
+            && panel.picker.is_none()
+            && panel.active().is_some_and(|t| t.app == App::Forum)
+            && panel.find_key(key)
+        {
+            return None;
+        }
+        if !panel.collapsed
+            && panel.picker.is_none()
+            && panel
+                .active()
+                .is_some_and(|t| matches!(t.app, App::Notes | App::Links))
+            && panel.reader_key(key)
+        {
+            return None;
+        }
+        if !panel.collapsed
+            && panel.picker.is_none()
+            && panel.active().is_some_and(|tab| tab.app == App::Music)
+            && panel.music_key(key)
+        {
+            return None;
+        }
         if panel.picker.is_none()
             && panel.active().is_some_and(|tab| tab.app == App::Files)
             && panel.file_key(key)
@@ -469,10 +585,12 @@ impl TuiState {
             Key::Esc => panel.focused = false,
             Key::Char('r') => {
                 panel.refresh = None;
-                if panel
-                    .active()
-                    .is_some_and(|t| matches!(t.app, App::Forum | App::Files | App::Custom))
-                {
+                if panel.active().is_some_and(|t| {
+                    matches!(
+                        t.app,
+                        App::Forum | App::Files | App::Custom | App::Notes | App::Links
+                    )
+                }) {
                     panel.show(panel.selected);
                 }
             }
@@ -694,6 +812,20 @@ impl TuiState {
                 }
             } else if let Some(tab) = panel.active() {
                 if tab.app == App::Forum {
+                    self.record(body, WidgetId::Panel(Control::ForumBody));
+                    let Some(body) = panel.forum.find.draw(
+                        self,
+                        frame,
+                        body,
+                        panel.forum.loaded,
+                        panel.forum.thread.is_some(),
+                    ) else {
+                        return Rect {
+                            y: area.y + height,
+                            height: area.height - height,
+                            ..area
+                        };
+                    };
                     if let Some(view) = &panel.forum.thread {
                         let lines = view
                             .visible(body.width, body.height)
@@ -733,6 +865,10 @@ impl TuiState {
                             );
                         }
                     }
+                } else if matches!(tab.app, App::Notes | App::Links) {
+                    panel.reader.draw(self, frame, body, tab.app);
+                } else if tab.app == App::Music {
+                    panel.draw_music(self, frame, body);
                 } else if tab.app == App::Files {
                     panel.files.draw(self, frame, body);
                 } else if tab.app == App::Custom && self.apps_directory.is_some() {
@@ -748,9 +884,6 @@ impl TuiState {
                 } else {
                     let hint = match tab.app {
                         App::Browser => "Browser · Open the shared page in Vapor Browser.",
-                        App::Music => "Music · Open the take in Vapor Music.",
-
-                        App::Links => "Links · Read the saved article in Vapor.",
                         _ => "Open this app on its host.",
                     };
                     let mut lines = vec![Line::styled(hint, muted)];
