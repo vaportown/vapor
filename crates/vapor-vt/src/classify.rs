@@ -41,6 +41,8 @@ pub enum CodexState {
     Unknown,
     Working,
     UsageLimitRefusal,
+    /// The lower-credit model picker, without a refusal.
+    RateLimitWarning,
     EmptyInputBox,
 }
 
@@ -531,6 +533,7 @@ pub fn classify_codex(screen: &VtScreen) -> CodexState {
 /// - `UsageLimitRefusal`: the client's `■ You've hit your usage limit` notice is the block
 ///   directly above an empty editor, or the screen ends in the model suggestion drawn under
 ///   that notice, or in the workspace limit picker.
+/// - `RateLimitWarning`: the model suggestion alone after a turn.
 /// - `Working`: the status row that ends `esc to interrupt)` is the block directly above
 ///   the editor.
 /// - `EmptyInputBox`: an empty editor (or the `Ask Codex to do anything` placeholder) with
@@ -541,6 +544,7 @@ pub fn classify_codex(screen: &VtScreen) -> CodexState {
 pub fn classify_codex_lines(lines: &[String]) -> CodexState {
     match codex_screen::read(lines) {
         codex_screen::Reading::UsageLimit => CodexState::UsageLimitRefusal,
+        codex_screen::Reading::RateLimitWarning => CodexState::RateLimitWarning,
         codex_screen::Reading::Working => CodexState::Working,
         codex_screen::Reading::Idle => CodexState::EmptyInputBox,
         codex_screen::Reading::Unknown => CodexState::Unknown,
@@ -629,6 +633,57 @@ mod tests {
     }
 
     const RULE: &str = "────────────────────────────────────────────────────────────";
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_named_claude_composer_keeps_the_inline_limit_after_a_redraw() {
+        let frame = format!(
+            "❯ Finish the build\r\n  ⎿  You've hit your Fable limit · resets Dec 21 at\r\n     11pm (America/New_York)\r\n\r\n \
+             Build and verify the last changes in a narrow t… ─\r\n❯ \r\n{RULE}\r\n  ▶▶ auto mode on (shift+tab to cycle)"
+        );
+        let state = |rows: &str| {
+            let mut screen = VtScreen::new(14, 60, 0);
+            screen.feed(rows.as_bytes());
+            classify_claude_code(&screen)
+        };
+        assert_eq!(state(&frame), ClaudeCodeState::ClientResetWait);
+        for other in [
+            frame.replace("❯ \r", "❯ draft\r"),
+            frame.replace("… ─", "…"),
+            frame.replace("You've hit", "A tool printed: You've hit"),
+            frame.replace("▶▶ auto mode on", "esc to interrupt"),
+            frame.replace("11pm (America/New_York)", "11pm\r\n⏺ Done."),
+        ] {
+            assert_ne!(state(&other), ClaudeCodeState::ClientResetWait, "{other}");
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn codex_limit_warning_owns_the_screen_even_without_a_refused_turn() {
+        let menu = "• Build passed.\r\n\r\n  Approaching rate limits\r\n  Switch to gpt-6-luna for lower credit usage?\r\n\r\n\r\n› 1. Switch to gpt-6-luna\r\n  2. Keep current model\r\n  3. Keep current model (never show again)";
+        let full = format!("{menu}\r\n\r\n  enter select · esc back");
+        let state = |rows: &str, height| {
+            let mut screen = VtScreen::new(height, 60, 0);
+            screen.feed(rows.as_bytes());
+            classify_codex(&screen)
+        };
+        let warning = state(&full, 24);
+        assert_eq!(warning, CodexState::RateLimitWarning);
+        assert_eq!(state(menu, 9), warning);
+        assert_eq!(state(menu, 24), CodexState::Unknown);
+        for other in [
+            full.replace("› 1.", "  1."),
+            full.replace("  2.", "› 2."),
+            full.replace("1. Switch to gpt-6-luna", "1. Switch to another"),
+            full.replace("enter select", "enter approve"),
+            full.replace("Approaching rate limits", "Model selection"),
+            format!("{full}\r\n\r\n› my draft\r\n\r\n  GPT-6.2-Astra high · ~/work"),
+            format!("{full}\r\n\r\n› \r\n\r\n  GPT-6.2-Astra high · ~/work"),
+        ] {
+            assert_ne!(state(&other, 24), warning, "{other}");
+        }
+    }
 
     fn feed_screen(rows: usize, cols: usize, content: &str) -> VtScreen {
         let mut s = VtScreen::new(rows, cols, 16);

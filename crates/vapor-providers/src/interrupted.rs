@@ -287,6 +287,16 @@ fn claude_summary(row: &Value, kind: FailureKind) -> String {
 /// terminal's client started: a failure copied in from a resumed conversation is not this
 /// client's to answer.
 pub fn claude_turn_failure(transcript_tail: &str) -> Option<TurnFailure> {
+    claude_failure(transcript_tail, None)
+}
+
+/// As for [`claude_turn_failure`], with the session id required on a usage
+/// refusal. A fork may include another conversation's error.
+pub fn claude_session_failure(transcript_tail: &str, session: &str) -> Option<TurnFailure> {
+    claude_failure(transcript_tail, Some(session))
+}
+
+fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFailure> {
     let mut latest: Option<TurnFailure> = None;
     for line in transcript_tail.strip_suffix('\n')?.rsplit('\n') {
         // The first record of a tail can be cut short. Nothing before it is read.
@@ -312,6 +322,9 @@ pub fn claude_turn_failure(transcript_tail: &str) -> Option<TurnFailure> {
                 let kind = if claude_transient(&row) {
                     FailureKind::Transient
                 } else if claude_usage_limit(&row) {
+                    if session.is_some_and(|id| row["sessionId"] != id) {
+                        return None;
+                    }
                     FailureKind::UsageLimit
                 } else {
                     return None;
@@ -415,10 +428,11 @@ fn codex_summary(error: &Value) -> String {
 
 /// Latest unresolved failure at the end of a Codex rollout, if the turn ended on one.
 ///
-/// Only `event_msg` rows say anything about the turn. The failure is the `error` of the
+/// The failure is the `error` of the
 /// latest `task_complete`, or a bare `error` event that an empty `task_complete` follows (an
 /// older Codex records it that way). A later `task_started`, `turn_started`, `turn_aborted`
-/// or `user_message`, or a `task_complete` that replied, answers it. A `stream_error` is
+/// or `user_message`, a new message in a response item, or a completion that
+/// replied, answers it. A `stream_error` is
 /// Codex reconnecting, not a failed turn.
 ///
 /// A usage limit (`usage_limit_exceeded`) is reported as [`FailureKind::UsageLimit`], also
@@ -436,6 +450,14 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
+        if row["type"] == "response_item"
+            && row["payload"]["type"] == "message"
+            && matches!(row["payload"]["role"].as_str(), Some("user" | "assistant"))
+        {
+            latest.as_ref()?;
+            bare_completion = false;
+            continue;
+        }
         if row["type"] != "event_msg" {
             continue;
         }
@@ -447,7 +469,7 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
                 bare_completion = false;
                 continue;
             }
-            Some("task_complete") => {
+            Some("task_complete" | "turn_complete") => {
                 if latest.is_none() && bare_completion {
                     return None;
                 }
@@ -504,6 +526,122 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
         }
     }
     latest
+}
+
+/// What a replacement recorded after a handoff. A log header or a
+/// working indicator alone cannot establish that the request ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffProgress {
+    Unknown,
+    PromptOnly,
+    Advanced,
+}
+
+/// Inspect only the verified client's own transcript. An exact prompt
+/// with no reply is eligible for replay only with a separate, fresh refusal.
+pub fn handoff_progress(
+    provider: vapor_proto::ProviderKind,
+    tail: &str,
+    prompt: &str,
+    started_ms: u64,
+) -> HandoffProgress {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    use vapor_proto::ProviderKind;
+    if !tail.ends_with('\n') {
+        return Unknown;
+    }
+    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return Unknown;
+        };
+        let at = record_ms(&row["timestamp"]);
+        if at.is_some_and(|at| at < started_ms) {
+            return Unknown;
+        }
+        // An inherited conversation can contain earlier replies and tools.
+        let progress = if at.is_some() { Advanced } else { Unknown };
+        let request = |text: &str| if text == prompt { PromptOnly } else { progress };
+        match provider {
+            ProviderKind::Codex => {
+                let item = &row["payload"];
+                if row["type"] == "response_item" {
+                    return match item["type"].as_str() {
+                        Some("message") if item["role"] == "developer" => continue,
+                        Some("message") if item["role"] == "assistant" => progress,
+                        Some("message") => crate::codex::response_request(&row)
+                            .as_deref()
+                            .map_or(Unknown, request),
+                        Some(
+                            "function_call"
+                            | "function_call_output"
+                            | "custom_tool_call"
+                            | "custom_tool_call_output"
+                            | "web_search_call",
+                        ) => progress,
+                        _ => Unknown,
+                    };
+                }
+                if row["type"] != "event_msg" {
+                    continue;
+                }
+                match item["type"].as_str() {
+                    Some("user_message") => {
+                        return item["message"].as_str().map_or(Unknown, request);
+                    }
+                    // Codex can echo the user message before writing the
+                    // client's context. Require the original request too.
+                    Some("item_completed") if item["item"]["type"] == "UserMessage" => {
+                        let content = &item["item"]["content"];
+                        if !content.as_array().is_some_and(|parts| {
+                            parts.len() == 1
+                                && parts[0]["type"] == "text"
+                                && parts[0]["text"] == prompt
+                        }) {
+                            return Unknown;
+                        }
+                    }
+                    Some("agent_message" | "exec_command_begin" | "exec_command_end") => {
+                        return progress;
+                    }
+                    Some("item_completed")
+                        if matches!(
+                            item["item"]["type"].as_str(),
+                            Some(
+                                "AgentMessage" | "CommandExecution" | "FileChange" | "McpToolCall"
+                            )
+                        ) =>
+                    {
+                        return progress;
+                    }
+                    Some("task_complete" | "turn_complete")
+                        if item["last_agent_message"]
+                            .as_str()
+                            .is_none_or(str::is_empty) => {}
+                    Some("error" | "token_count" | "stream_error") => {}
+                    _ => return Unknown,
+                }
+            }
+            ProviderKind::Claude => match row["type"].as_str() {
+                Some("user") => {
+                    if row["message"]["content"].as_array().is_some_and(|content| {
+                        content.iter().any(|part| part["type"] == "tool_result")
+                    }) {
+                        return progress;
+                    }
+                    return crate::claude::extract_public_turns(line, 1)
+                        .first()
+                        .filter(|t| t.role == "user")
+                        .map_or(Unknown, |t| request(&t.text));
+                }
+                Some("assistant") if claude_usage_limit(&row) => {}
+                Some("assistant") => return progress,
+                Some("attachment" | "queue-operation") => return Unknown,
+                _ => {}
+            },
+            ProviderKind::Antigravity => return Unknown,
+        }
+    }
+    Unknown
 }
 
 /// Antigravity says a dropped stream at the start of its error. Its other causes can come
@@ -778,6 +916,11 @@ mod synthetic_limit_tests {
             .expect("synthetic weekly limit should classify as UsageLimit");
         assert_eq!(failure.kind, FailureKind::UsageLimit);
         assert_eq!(failure.summary, "Claude usage limit reached");
+        let mut copied = synthetic_weekly;
+        copied["sessionId"] = json!("original");
+        let tail = format!("{copied}\n");
+        assert!(claude_session_failure(&tail, "fork").is_none());
+        assert_eq!(claude_session_failure(&tail, "original"), Some(failure));
 
         let api_error_without_rate_limit_tag = json!({
             "type": "assistant",

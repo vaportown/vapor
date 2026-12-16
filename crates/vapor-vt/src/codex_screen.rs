@@ -18,7 +18,7 @@ use crate::rows::{
     contains_ci, display_width, ends_with_ci, eq_norm_str, eq_norm_words, hint_eq_clauses,
     is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char,
     split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci,
-    strip_prefix_norm, strip_prefix_norm_words, strip_suffix_ci, strip_suffix_norm,
+    strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
 };
 
 const HEADING: &str = "Folder access";
@@ -170,6 +170,8 @@ pub(crate) fn folder_question(lines: &[String]) -> Option<FolderReading> {
 pub(crate) enum Reading {
     /// The client refused the turn at its usage limit.
     UsageLimit,
+    /// The client asks about lower credit usage without refusing a turn.
+    RateLimitWarning,
     /// A turn is in progress.
     Working,
     /// An empty editor that takes a prompt.
@@ -228,7 +230,30 @@ fn warning_footer(text: &str) -> bool {
     !count.is_empty()
         && count.bytes().all(|b| b.is_ascii_digit())
         && (hint_eq_clauses(hint, &["warning", "f2 to view"])
-            || hint_eq_clauses(hint, &["warnings", "f2 to view"]))
+            || hint_eq_clauses(hint, &["warnings", "f2 to view"])
+            || hint
+                .strip_prefix(is_hint_separator)
+                .is_some_and(|key| eq_norm_words(key, "f2")))
+}
+
+/// The badge shares a row with the shortcuts. While the turn runs it can
+/// include a clock, as in "∞ Persistent (1m 02s)".
+fn persistent_badge(text: &str) -> bool {
+    let Some(rest) = text.trim().strip_prefix("Persistent") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(clock) = rest.strip_prefix(" (").and_then(|c| c.strip_suffix(')')) else {
+        return false;
+    };
+    !clock.is_empty()
+        && clock.split(' ').all(|part| {
+            part.strip_suffix(['h', 'm', 's']).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
 }
 
 /// A shortcut hint can follow a model row, or be the only footer. Before
@@ -247,6 +272,11 @@ fn shortcut_footer(text: &str, after_model: bool) -> bool {
     let Some(first) = clauses.next() else {
         return false;
     };
+    if let Some((keys, badge)) = first.split_once('∞') {
+        return eq_norm_words(keys, "← for agents")
+            && persistent_badge(badge)
+            && clauses.next().is_none();
+    }
     if !eq_norm_words(first, "← for agents") && !eq_norm_words(first, "? for shortcuts") {
         return false;
     }
@@ -274,6 +304,29 @@ fn status_footer(text: &str, after_model: bool) -> bool {
                 && percent.bytes().all(|c| c.is_ascii_digit())
                 && eq_norm_words(suffix, "context left")
         })
+}
+
+/// Codex can wrap the session title onto a second row between the
+/// model and shortcuts. Require the editor rule and both status rows.
+fn wrapped_title(below: &[String], index: usize, model_at: Option<usize>) -> bool {
+    let Some(model) = model_at else { return false };
+    if index != model + 1
+        || model == 0
+        || !is_decorative(&below[model - 1])
+        || !below.get(index + 1).is_some_and(|line| {
+            let row = strip_box_frame(line);
+            shortcut_footer(row, false) || warning_footer(row)
+        })
+    {
+        return false;
+    }
+    let Some(title) = below[index].strip_prefix(INDENT) else {
+        return false;
+    };
+    title.trim_end().ends_with('…')
+        && !title.trim_start().starts_with(PROMPTS)
+        && menu_option(title.trim()).is_none()
+        && !is_dialog_hint(title)
 }
 
 /// The editor at the bottom of a Codex screen.
@@ -340,6 +393,8 @@ fn editor(lines: &[String]) -> Option<Editor> {
         {
             footer = true;
             model |= model_footer(text);
+        } else if model && wrapped_title(below, i, model_at) {
+            continue;
         } else if footer || !line.starts_with(INDENT) {
             // Text after the status rows, or at the margin: something else is drawn here.
             return None;
@@ -769,72 +824,70 @@ fn labelled(row: &str, label: &str) -> bool {
     strip_prefix_ci(row, label).is_some_and(|rest| rest.is_empty() || rest.starts_with("  "))
 }
 
-/// Codex can open its suggestion to switch to a cheaper model right under its notice that
-/// the account hit its usage limit. The suggestion takes the editor's place. Says whether
-/// the screen ends in exactly that suggestion, directly below that notice.
-fn limit_advice(lines: &[String]) -> bool {
-    fn skip_blank<'a>(rows: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) {
-        while rows.next_if(|row| row.is_empty()).is_some() {}
+/// The model suggestion replaces the editor. Only an adjacent refusal means
+/// the account is out of quota. The picker alone also blocks the next turn.
+fn limit_advice(lines: &[String]) -> Option<Reading> {
+    let bottom = lines.iter().rposition(|line| !is_blank(line))?;
+    let footer = is_picker_footer(lines[bottom].trim());
+    // A short terminal can end at the final choice. If there is room for
+    // the key row, wait for it rather than acting on a partial repaint.
+    if !footer && (bottom + 1 != lines.len() || !ends_with_ci(lines[bottom].trim_end(), "again)")) {
+        return None;
     }
-    // Rows keep their leading spaces: Codex draws the notice from the first column.
-    let mut rows = lines.iter().rev().map(|line| line.trim_end()).peekable();
-    skip_blank(&mut rows);
-    if !rows
-        .next()
-        .map(str::trim_start)
-        .is_some_and(is_picker_footer)
-    {
-        return false;
-    }
-    skip_blank(&mut rows);
-    // The three choices, bottom up, with exactly one selected.
-    let (Some(third), Some(second), Some(first)) = (rows.next(), rows.next(), rows.next()) else {
-        return false;
+    let end = if footer { bottom } else { bottom + 1 };
+    let heading = (end.saturating_sub(16)..end)
+        .rev()
+        .find(|i| eq_norm_words(&lines[*i], ADVICE_HEADING))?;
+    let body = &lines[heading + 1..end];
+    let first_at = body.iter().position(|line| parse_choice(line).is_some())?;
+    let (question, choices) = body.split_at(first_at);
+    let [a, b, c, rest @ ..] = choices else {
+        return None;
     };
-    let mut selected = 0;
-    let [first, second, third] = [first, second, third].map(|row| {
-        let row = row.trim_start();
-        row.strip_prefix(POINTER).map_or(row, |label| {
-            selected += 1;
-            label
-        })
-    });
-    skip_blank(&mut rows);
-    let Some(model) = rows.next().and_then(|question| {
-        let trimmed = question.trim_start();
-        strip_prefix_norm(trimmed, "Switch to ")
-            .and_then(|rest| strip_suffix_ci(rest, " for lower credit usage?"))
-    }) else {
-        return false;
-    };
-    if selected != 1
-        || model.is_empty()
-        || model.contains(char::is_whitespace)
-        || !strip_prefix_norm(first, "1. Switch to ").is_some_and(|rest| labelled(rest, model))
-        || !labelled(second, "2. Keep current model")
-        || !labelled(third, "3. Keep current model (never show again)")
-        || !rows
-            .next()
-            .map(str::trim_start)
-            .is_some_and(|heading| eq_norm_words(heading, ADVICE_HEADING))
+    let first = parse_choice(a)?;
+    let second = parse_choice(b)?;
+    let third = parse_choice(c)?;
+    if [first.number, second.number, third.number] != [Some(1), Some(2), Some(3)]
+        || [first.selected, second.selected, third.selected]
+            .into_iter()
+            .filter(|s| *s)
+            .count()
+            != 1
+        || !labelled(second.label, "Keep current model")
     {
-        return false;
+        return None;
     }
-    skip_blank(&mut rows);
-    // The notice can wrap. Codex draws it and its wrapped rows from the first column, and
-    // nothing else may stand between it and the heading.
-    for row in rows.take(4) {
-        if row.is_empty() || row.starts_with(char::is_whitespace) {
-            return false;
-        }
-        if let Some(notice) = row.strip_prefix("■ ") {
-            return strip_prefix_norm(notice, "You've hit your usage limit").is_some();
-        }
-        if row.starts_with(['›', '»', '•', '└', '⚠', '■']) {
-            return false;
-        }
+    // Narrow panes wrap the question and longest label. Both must still
+    // match the client's wording and the model offered in the first row.
+    let offer = strip_prefix_norm(first.label, "Switch to ")?;
+    let model = offer.split_whitespace().next()?;
+    if !labelled(offer, model)
+        || !eq_norm_words(
+            &question.join(" "),
+            &format!("Switch to {model} for lower credit usage?"),
+        )
+        || rest
+            .iter()
+            .any(|row| !is_blank(row) && !row.starts_with(INDENT))
+    {
+        return None;
     }
-    false
+    let label = std::iter::once(third.label)
+        .chain(
+            rest.iter()
+                .map(|row| row.trim())
+                .filter(|row| !row.is_empty()),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !labelled(&label, "Keep current model (never show again)") {
+        return None;
+    }
+    Some(if limit_notice_above(lines, heading) {
+        Reading::UsageLimit
+    } else {
+        Reading::RateLimitWarning
+    })
 }
 
 /// Splits `line` at an interior `│` divider located at character column `col` or display
@@ -906,8 +959,8 @@ fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<String>, usize
             || editor(&right).is_some_and(|e| e.model_footer)
             || workspace_limit_picker(&left)
             || workspace_limit_picker(&right)
-            || limit_advice(&left)
-            || limit_advice(&right);
+            || limit_advice(&left).is_some()
+            || limit_advice(&right).is_some();
         if has_codex_pane {
             return Some((left, right, col));
         }
@@ -944,8 +997,11 @@ fn read_pane(lines: &[String]) -> Reading {
     if folder_question(lines).is_some() {
         return Reading::Unknown;
     }
-    if workspace_limit_picker(lines) || limit_advice(lines) {
+    if workspace_limit_picker(lines) {
         return Reading::UsageLimit;
+    }
+    if let Some(advice) = limit_advice(lines) {
+        return advice;
     }
     let Some(editor) = editor(lines) else {
         return Reading::Unknown;
@@ -986,13 +1042,18 @@ pub(crate) fn read(lines: &[String]) -> Reading {
             if l_draft || r_draft {
                 return Reading::Unknown;
             }
-            if l_read == Reading::UsageLimit || r_read == Reading::UsageLimit {
-                if (l_read != Reading::UsageLimit && pane_has_dialog(&left))
-                    || (r_read != Reading::UsageLimit && pane_has_dialog(&right))
+            let limit = |r| matches!(r, Reading::UsageLimit | Reading::RateLimitWarning);
+            if limit(l_read) || limit(r_read) {
+                if (!limit(l_read) && pane_has_dialog(&left))
+                    || (!limit(r_read) && pane_has_dialog(&right))
                 {
                     return Reading::Unknown;
                 }
-                return Reading::UsageLimit;
+                return if [l_read, r_read].contains(&Reading::UsageLimit) {
+                    Reading::UsageLimit
+                } else {
+                    Reading::RateLimitWarning
+                };
             }
             if l_read == Reading::Idle
                 && main_holds_focus(&left, &right)
@@ -1599,6 +1660,68 @@ mod tests {
     }
 
     #[test]
+    // spec[verify session.rotation.at-limit]
+    fn wrapped_session_title_does_not_hide_a_codex_limit() {
+        let screen = concat!(
+            "› Vapor: A pull request merged.\n\n",
+            "■ You've hit your usage limit. Visit https://chatgpt.com/\n",
+            "settings/usage to purchase more credits or try again at\n",
+            "Dec 21st, 2026 6:02 PM.\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+            "────────────────────────────────────────────────────────\n",
+            "› Ask Codex to do anything\n",
+            "────────────────────────────────────────────────────────\n",
+            "  GPT-6.3-Astra persistent · ~ · Vapor: Pull requests\n",
+            "  example/build#10, example/build#11, example/build…\n",
+            "  ← for agents             ⚠ 3 warnings · f2 to view"
+        );
+        assert_eq!(read(&lines(screen)), Reading::UsageLimit);
+        for other in [
+            screen.replace("Ask Codex to do anything", "my draft"),
+            screen.replace("  example/build#", "› example/build#"),
+            screen.replace("  example/build#", "  1. Allow once "),
+            screen.replace("  ← for agents", "  enter select · esc back"),
+            screen.replace("Dec 21st, 2026 6:02 PM.", "Dec 21st.\n• Work resumed."),
+        ] {
+            assert_ne!(read(&lines(&other)), Reading::UsageLimit, "{other}");
+        }
+    }
+
+    #[test]
+    // spec[verify session.rotation.at-limit]
+    fn persistent_footer_survives_the_first_codex_redraw_after_a_switch() {
+        let frame = |footer: &str| {
+            format!(
+                ">_ OpenAI Codex (v0.178.0)\n   ~/src/demo\n\n  Local  ^x b cycle\n\
+                 ────────────────────────────────────────────────────────\n\
+                 › Ask Codex to do anything\n\
+                 ────────────────────────────────────────────────────────\n  GPT-6.3-Astra persistent · ~/src/demo\n  {footer}"
+            )
+        };
+        for hints in [
+            "← for agents   ∞ Persistent · ⚠ 3 warnings · f2 to view",
+            "← for agents      ∞ Persistent",
+            "← for agents        ∞ Persistent (2m 58s) · ⚠ 2 · f2",
+        ] {
+            let idle = frame(hints);
+            assert_eq!(read(&lines(&idle)), Reading::Idle, "{idle}");
+            let working = idle.replace("  Local", "• Working (2s · esc to interrupt)\n  Local");
+            assert_eq!(read(&lines(&working)), Reading::Working);
+            let refused = idle.replace("  Local  ^x b cycle", "■ You've hit your usage limit.");
+            assert_eq!(read(&lines(&refused)), Reading::UsageLimit);
+            let drafted = idle.replace("Ask Codex to do anything", "leave my draft here");
+            assert!(shows_draft(&lines(&drafted)));
+            assert_eq!(read(&lines(&drafted)), Reading::Unknown);
+        }
+        for hints in [
+            "← for agents   ∞ Persistent (allow once) · ⚠ 2 · f2",
+            "← for agents   ∞ Persistent · ⚠ 2 · enter to accept",
+            "← for agents   ∞ Persistent + a draft",
+        ] {
+            assert_eq!(read(&lines(&frame(hints))), Reading::Unknown, "{hints}");
+        }
+    }
+
+    #[test]
     fn status_rows_are_the_clients_own() {
         for row in [
             "GPT-6.2-Astra high · ~/work",
@@ -1631,6 +1754,62 @@ mod tests {
                 format!("{l}{}│{r}", " ".repeat(pad)).trim_end().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    // spec[verify session.rotation.at-limit]
+    fn a_narrow_rate_picker_yields_to_work_input_and_approval_in_the_other_pane() {
+        let picker = [
+            "  Approaching rate limits",
+            "  Switch to gpt-6-luna for",
+            "  lower credit usage?",
+            "",
+            "  1. Switch to gpt-6-luna",
+            "› 2. Keep current model",
+            "  3. Keep current model (never",
+            "     show again)",
+            "",
+            "  enter select · esc back",
+        ];
+        assert_eq!(read(&screen(&picker)), Reading::RateLimitWarning);
+        assert_eq!(read(&screen(&picker[..8])), Reading::RateLimitWarning);
+        let split = |other: &[&str]| read(&join_side_by_side(&picker, other, 32));
+        assert_eq!(
+            split(&["›", "", "  GPT-6 high · ~"]),
+            Reading::RateLimitWarning
+        );
+        assert_eq!(
+            split(&["› draft", "", "  GPT-6 high · ~"]),
+            Reading::Unknown
+        );
+        assert_eq!(
+            split(&[
+                "• Working (2s · esc to interrupt)",
+                "›",
+                "",
+                "  GPT-6 high · ~"
+            ]),
+            Reading::Working
+        );
+        assert_eq!(
+            split(&[
+                "Would you like to run this command?",
+                "› 1. Yes",
+                "  2. No",
+                "  enter to confirm · esc to cancel"
+            ]),
+            Reading::Unknown
+        );
+        for changed in [
+            picker.join("\n").replace("lower credit", "less credit"),
+            picker.join("\n").replace("     show again)", "› 4. Allow"),
+            picker.join("\n").replace("  1. Switch", "› 1. Switch"),
+            picker
+                .join("\n")
+                .replace("usage?", "usage?\n  Another request"),
+        ] {
+            assert_ne!(read(&lines(&changed)), Reading::RateLimitWarning);
+        }
     }
 
     #[test]

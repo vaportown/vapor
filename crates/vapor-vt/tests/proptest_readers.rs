@@ -396,7 +396,10 @@ fn read(provider: ProviderKind, lines: &[String]) -> (bool, bool) {
         ProviderKind::Codex => {
             let state = classify_codex_lines(lines);
             (
-                state == CodexState::UsageLimitRefusal,
+                matches!(
+                    state,
+                    CodexState::UsageLimitRefusal | CodexState::RateLimitWarning
+                ),
                 state == CodexState::EmptyInputBox,
             )
         }

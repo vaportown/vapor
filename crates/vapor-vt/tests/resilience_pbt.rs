@@ -430,6 +430,10 @@ proptest! {
             classify_codex_lines(&advice_lines),
             CodexState::UsageLimitRefusal
         );
+        prop_assert_eq!(
+            classify_codex_lines(&advice_lines[2..]),
+            CodexState::RateLimitWarning
+        );
 
         // 4. Codex folder access question.
         let folder = [
@@ -705,7 +709,8 @@ proptest! {
                     | ClaudeCodeState::ClientResetWait
                     | ClaudeCodeState::FolderTrustDialog
             ));
-            prop_assert_ne!(classify_codex_lines(&lines), CodexState::UsageLimitRefusal);
+            prop_assert!(!matches!(classify_codex_lines(&lines),
+                CodexState::UsageLimitRefusal | CodexState::RateLimitWarning));
             prop_assert!(!matches!(
                 classify_antigravity_lines(&lines),
                 AntigravityState::WorkspaceTrustDialog | AntigravityState::CommandApprovalPrompt

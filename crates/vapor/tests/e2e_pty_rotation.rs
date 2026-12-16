@@ -9,7 +9,8 @@
 //! with every test added. This file therefore has its own small harness
 //! (`harness = false` in Cargo.toml) that runs up to two tests per CPU at once. More
 //! than that starves the mocks: at four PTY tests per CPU, mock commands started late
-//! enough to miss the session's settle windows. It takes libtest's usual arguments (name
+//! enough to miss the session's settle windows. On larger Macs, the long tests also
+//! contend for shell launches, so they default to six at most. It takes libtest's usual arguments (name
 //! filters, `--exact`, `--skip`, `--list`, `--test-threads`, `RUST_TEST_THREADS`, and
 //! `--report-time`, which prints each test's time as libtest does),
 //! rejects any other option with exit status 101, and prints libtest's summary line.
@@ -237,6 +238,7 @@ mod harness {
         };
         // The long-run tests are the slowest, so they start first when they run.
         let long: Vec<Trial> = long_run.iter().copied().filter(wanted).collect();
+        let runs_long = !long.is_empty() && (args.ignored_only || args.include_ignored);
         let timed: Vec<Trial> = trials.iter().copied().filter(wanted).collect();
         let (selected, left_out): (Vec<Trial>, Vec<Trial>) = if args.ignored_only {
             (long, Vec::new())
@@ -296,7 +298,17 @@ mod harness {
         println!("\nrunning {n} test{}", plural(n));
         let started = Instant::now();
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let limit = args.threads.unwrap_or(cpus * TESTS_PER_CPU).max(1);
+        // On a 16-core Mac, launching 32 sets of shells at once took longer than
+        // the fixtures' input deadlines. Leave the timed suite and overrides alone.
+        let default = cpus * TESTS_PER_CPU;
+        let limit = args
+            .threads
+            .unwrap_or(if cfg!(target_os = "macos") && runs_long {
+                default.min(6)
+            } else {
+                default
+            })
+            .max(1);
         let slots = Arc::new((Mutex::new(limit), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         let mut failed = Vec::new();
@@ -882,6 +894,98 @@ mod unix_e2e {
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_claude_rechecks_a_limit_after_the_notice_disappears() {
+        check_cleared_limit(false);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session() {
+        check_cleared_limit(true);
+    }
+
+    fn check_cleared_limit(unnamed: bool) {
+        let dir = unique_temp_dir("claude-cleared");
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let project = a.join("projects").join(&slug);
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(a.join("sessions")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let first = dir.join("first");
+        let second = dir.join("second");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let launch = if unnamed {
+            "[ \"$1\" = \"--continue\" ]\nid=11111111-2222-4333-8444-000000000009"
+        } else {
+            "[ \"$1\" = \"--session-id\" ]\nid=$2"
+        };
+        // Two conversations in one project. An idle redraw erases the inline
+        // notice. No switch is safe until the client's own id matches again.
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+set -eu
+{launch}
+project="$CLAUDE_CONFIG_DIR/projects/{slug}"
+session="$CLAUDE_CONFIG_DIR/sessions/$$.json"
+now=$({STAMP})
+echo '{{"type":"user","message":{{"role":"user","content":"Finish the export."}}}}' > "$project/$id.jsonl"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$project/$id.jsonl"
+echo '{{"type":"user","message":{{"role":"user","content":"Different session."}}}}' > "$project/other.jsonl"
+echo '{{"pid":'$$',"sessionId":"wrong","cwd":"{cwd}","status":"idle"}}' > "$session"
+cat '{idle}'
+sleep 0.7
+touch matched
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$session"
+cat '{idle}'
+sleep 2
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\ntest -e matched || exit 2\nstty -echo\ncat '{idle}'\n\
+             IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        if unnamed {
+            config.extra_args = vec!["--continue".to_owned()];
+        }
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (result, output, _, _) = run_claude_pool(
+            config,
+            &[("claude:a", &a, &first), ("claude:b", &b, &second)],
+        );
+        let outcome = result.unwrap();
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        assert!(
+            fs::read_to_string(dir.join("received"))
+                .unwrap()
+                .contains("Resume only")
+        );
+        let saved = fs::read_dir(dir.join("handoffs"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+            .unwrap();
+        let bundle: vapor_proto::HandoffBundle =
+            serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
+        assert_eq!(bundle.active_prompt.as_deref(), Some("Finish the export."));
+        assert_eq!(bundle.recent_turns.len(), 1);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_rotates_claude_limit_dialog_with_native_dialog_open() {
         let dir = unique_temp_dir("claude-dialog-open");
         let cfg_a = dir.join("cfg-a");
@@ -901,7 +1005,18 @@ mod unix_e2e {
                  printf '\\033]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\\007'\n\
                  sleep 30\n",
                 frame_file(&dir, "working", samples::CLAUDE_WORKING),
-                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU),
+                frame_file(
+                    &dir,
+                    "limit",
+                    concat!(
+                        "\x1b[2J\x1b[H  ⎿  You've hit your Fable limit · resets Dec 21 at 11pm\r\n",
+                        "     (America/New_York)\r\n────────────────────────────────────────────────────────\r\n",
+                        " What do you want to do?\r\n\r\n ❯ 1. Stop and wait for limit to reset\r\n",
+                        "   2. Wait here, then continue automatically at Dec 21 at\r\n",
+                        "      11pm\r\n   3. Add funds to continue with usage credits\r\n\r\n",
+                        " enter to confirm · esc to cancel"
+                    )
+                ),
             ),
         );
 
@@ -978,6 +1093,7 @@ mod unix_e2e {
         fs::create_dir(&config_a).unwrap();
         fs::create_dir(&config_b).unwrap();
         let tty_path = dir.join("replacement.tty");
+        let attached = tty_path.clone();
         let restored = dir.join("restored.fifo");
         assert!(
             Command::new("mkfifo")
@@ -996,7 +1112,9 @@ mod unix_e2e {
         let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
         write_executable_script(
             &script_a,
-            &format!("#!/bin/sh\n{WATCHDOG}\ncat '{limit}'\nwhile IFS= read -r line; do :; done\n"),
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty size > first.size\ncat '{limit}'\nwhile IFS= read -r line; do :; done\n"
+            ),
         );
         let script_b = dir.join("mock_b.sh");
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
@@ -1051,6 +1169,11 @@ mod unix_e2e {
                 *tty_at_handoff.lock().unwrap() = Some(slave);
             })
             .with_size_source(move || {
+                // The host has a known size at launch, then resizes during
+                // admission. Polling before the switch must not erase A.
+                if !attached.exists() {
+                    return Some(TermSize { rows: 28, cols: 90 });
+                }
                 let mut slave = tty.lock().unwrap();
                 if slave
                     .as_ref()
@@ -1067,7 +1190,11 @@ mod unix_e2e {
             .run_with_writer(host_out.clone(), None)
             .expect("runner should complete handoff");
 
-        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(
+            fs::read_to_string(dir.join("first.size")).unwrap().trim(),
+            "28 90"
+        );
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{}", host_out.as_string());
         assert_eq!(
             outcome.exit_code,
             0,
@@ -2002,6 +2129,24 @@ mod unix_e2e {
         // A limit on the replacement walks the pool again even though its handoff was held
         // back: a limit always rotates. Any other reply leaves the session where it is.
         let limited = reason == "usage reset" || reason == "usage limit";
+        if limited && provider == ProviderKind::Codex {
+            let mut after = events
+                .iter()
+                .skip_while(|e| !matches!(e, PoolEvent::HandoffCommitted(_)))
+                .take_while(|e| {
+                    !matches!(
+                        e,
+                        PoolEvent::SessionStatus {
+                            activity: SessionActivity::NeedsYou,
+                            ..
+                        }
+                    )
+                });
+            assert!(
+                after.any(|e| matches!(e, PoolEvent::LimitHit { .. })),
+                "a replacement's confirmed refusal must be handled before asking for help"
+            );
+        }
         assert_eq!(
             events
                 .iter()
@@ -2534,7 +2679,6 @@ mod unix_e2e {
         let cwd = dir.to_string_lossy().into_owned();
         let project = cfg.join("projects").join(slug_for_cwd(&cwd));
         fs::create_dir_all(&project).unwrap();
-        let transcript = project.join("conversation.jsonl");
 
         // Draw the client's editor explicitly. A different draft can replace a
         // continuation before its Enter without a keystroke from the person.
@@ -2553,7 +2697,7 @@ mod unix_e2e {
                  cat '{working}'\n\
                  sleep 0.08\n\
                  now=$({STAMP})\n\
-                 printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
+                 printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > \"{project}/$2.jsonl\"\n\
                  stty raw -echo\n\
                  cat '{idle}'\n\
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
@@ -2572,7 +2716,7 @@ mod unix_e2e {
                 read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
-                transcript = transcript.to_string_lossy(),
+                project = project.display(),
             ),
         );
 
@@ -2620,7 +2764,6 @@ mod unix_e2e {
         let cwd = dir.to_string_lossy().into_owned();
         let project = cfg.join("projects").join(slug_for_cwd(&cwd));
         fs::create_dir_all(&project).unwrap();
-        let transcript = project.join("conversation.jsonl");
 
         let script = dir.join("mock_claude.sh");
         write_executable_script(
@@ -2631,7 +2774,7 @@ mod unix_e2e {
                  cat '{working}'\n\
                  sleep 0.08\n\
                  now=$({STAMP})\n\
-                 printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
+                 printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > \"{project}/$2.jsonl\"\n\
                  stty -icanon -echo min 0 time 3\n\
                  cat '{idle}'\n\
                  keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
@@ -2639,7 +2782,7 @@ mod unix_e2e {
                  exit 0\n",
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
-                transcript = transcript.to_string_lossy(),
+                project = project.display(),
             ),
         );
 
@@ -4457,14 +4600,19 @@ mod unix_e2e {
     /// When no Claude harness has room, a Codex harness takes the session: its client gets
     /// the handoff, and none of the Claude client's options or model.
     fn real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room() {
-        check_cross_provider_rotation(false);
+        check_cross_provider_rotation(false, false);
     }
 
     fn real_pty_a_provider_pin_applies_only_to_the_first_launch() {
-        check_cross_provider_rotation(true);
+        check_cross_provider_rotation(true, false);
     }
 
-    fn check_cross_provider_rotation(pin_initial_provider: bool) {
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw() {
+        check_cross_provider_rotation(false, true);
+    }
+
+    fn check_cross_provider_rotation(pin_initial_provider: bool, redraw: bool) {
         let dir = unique_temp_dir("cross-provider");
         let store = LocalPoolStore::in_memory();
         let cfg_a = dir.join("cfg-a");
@@ -4479,6 +4627,25 @@ mod unix_e2e {
         store.upsert_account(codex).unwrap();
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        let welcome = if redraw {
+            let painted = frame_file(
+                &dir,
+                "painted",
+                concat!(
+                    "\x1b[2J\x1b[H>_ OpenAI Codex (v0.178.0)\r\n   ~/src/demo\r\n\r\n",
+                    "  Local  ^x b cycle\r\n────────────────────────────────────────────────────────\r\n",
+                    "› Ask Codex to do anything\r\n────────────────────────────────────────────────────────\r\n",
+                    "  GPT-6.3-Astra persistent · ~/src/demo\r\n",
+                    "  ← for agents     ∞ Persistent · ⚠ 4 warnings · f2 to view"
+                ),
+            );
+            format!(
+                "sleep 0.05\nprintf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'\n\
+                 sleep 0.20\ncat '{painted}'\nstty min 0 time 20\n"
+            )
+        } else {
+            String::new()
+        };
         let argv = dir.join("codex-argv");
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
@@ -4487,7 +4654,7 @@ mod unix_e2e {
             &script_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > '{argv}'\n\
-                 stty raw -echo\ncat '{idle}'\n{READ_HANDOFF}\n{READ_ENTER}\n\
+                 stty raw -echo\ncat '{idle}'\n{welcome}{READ_HANDOFF}\n{READ_ENTER}\n\
                  printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n",
                 argv = argv.display(),
             ),
@@ -4496,6 +4663,9 @@ mod unix_e2e {
         config.pin_initial_provider = pin_initial_provider;
         config.session_id = SessionId("e2e-cross-provider-1".to_string());
         config.pace = fast_pace();
+        if redraw {
+            config.pace.enter_delay = ANSWER_STEP;
+        }
         config.handoff_dir = dir.join("handoffs");
         config.model = Some("opus".to_string());
         config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
@@ -4661,10 +4831,13 @@ mod unix_e2e {
 
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         let script_b = dir.join("mock_codex_b.sh");
+        // A long staged path can put the prompt across several PTY reads.
+        // Capture through Enter and check the entire line against the JSON.
         write_executable_script(
             &script_b,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{idle}'\n{READ_HANDOFF}\n{READ_ENTER}\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{idle}'\n\
+                 perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\n\
                  printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n"
             ),
         );
@@ -4750,6 +4923,14 @@ mod unix_e2e {
             .find(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
             .expect("handoff JSON written");
         let handoff_json = fs::read_to_string(handoff_file).expect("read handoff JSON");
+        let bundle: vapor_proto::HandoffBundle = serde_json::from_str(&handoff_json).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("received")).unwrap(),
+            format!(
+                "{}\r",
+                vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
+            )
+        );
         assert!(!handoff_json.contains("sentinel from side chat"));
         assert!(
             handoff_json.contains("verify release budgets"),
@@ -4761,13 +4942,477 @@ mod unix_e2e {
         );
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recaps_then_reviews_the_original_answer() {
+        check_warning_recap(Replacement::Ready);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff() {
+        check_warning_recap(Replacement::Refuses);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal() {
+        check_warning_recap(Replacement::StartsThenRefuses);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result() {
+        check_warning_recap(Replacement::FinishesThenWarns);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu() {
+        check_warning_recap(Replacement::PaidBeforeEnter);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recaps_without_retrying_an_unverified_submission() {
+        check_warning_recap(Replacement::NoLogAfterEnter);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_with_only_a_log_header() {
+        check_warning_recap(Replacement::HeaderOnly);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged() {
+        check_warning_recap(Replacement::RequestOnly);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log() {
+        check_warning_recap(Replacement::SpinnerWithoutLog);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress() {
+        check_warning_recap(Replacement::PartialReply);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_yields_to_navigation_during_redraw() {
+        let dir = unique_temp_dir("warning-keys");
+        let menu = samples::CODEX_RATE_WARNING;
+        let (top, bottom) = menu.split_once("  3.").unwrap();
+        let script = dir.join("codex.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 30
+cat '{top}'
+key=$(dd bs=3 count=1 2>/dev/null)
+[ "$key" = "$(printf '\033[B')" ] || exit 2
+cat '{bottom}'
+sleep 0.08
+cat '{top}'
+sleep 0.08
+cat '{bottom}'
+sleep 0.65
+exit 0
+"#,
+                top = frame_file(&dir, "top", top),
+                bottom = frame_file(&dir, "bottom", &format!("  3.{bottom}"))
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        for id in ["codex:a", "codex:b"] {
+            let mut account = make_claude_account(id, id, &dir.join(id));
+            account.provider = ProviderKind::Codex;
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        let host = SharedBuf::default();
+        let (tx, rx) = mpsc::channel();
+        let screen = host.clone();
+        let input = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !screen.as_string().contains("Keep current model") {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(b"\x1b[B".to_vec()).unwrap();
+        });
+        let started = AtomicBool::new(false);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                assert!(
+                    !started.swap(true, Ordering::SeqCst),
+                    "tried to rotate a picker under human control"
+                );
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host.clone(), Some(rx))
+            .unwrap();
+        input.join().unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+    }
+
+    enum Replacement {
+        Ready,
+        Refuses,
+        StartsThenRefuses,
+        FinishesThenWarns,
+        PaidBeforeEnter,
+        NoLogAfterEnter,
+        HeaderOnly,
+        RequestOnly,
+        SpinnerWithoutLog,
+        PartialReply,
+    }
+
+    fn check_warning_recap(replacement: Replacement) {
+        let chain = !matches!(replacement, Replacement::Ready);
+        let answered = matches!(replacement, Replacement::FinishesThenWarns);
+        let paid = matches!(replacement, Replacement::PaidBeforeEnter);
+        let unverified = matches!(
+            replacement,
+            Replacement::NoLogAfterEnter
+                | Replacement::HeaderOnly
+                | Replacement::RequestOnly
+                | Replacement::SpinnerWithoutLog
+        );
+        let partial = matches!(replacement, Replacement::PartialReply);
+        let recap_only = answered || unverified || partial;
+        let dir = unique_temp_dir("warning-recap");
+        let cwd = dir.to_string_lossy().into_owned();
+        let profile = dir.join("codex");
+        let day = profile.join("sessions/2026/12/12");
+        let claude = dir.join("claude");
+        let project = claude.join("projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let rollout =
+            day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
+        let warning = frame_file(&dir, "warning", samples::CODEX_RATE_WARNING);
+        let a = dir.join("mock-codex");
+        write_executable_script(
+            &a,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 120
+exec 3>>'{rollout}'
+cat '{working}'
+now=$({STAMP})
+cat >&3 <<EOF
+{{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
+{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
+EOF
+if {chain}; then
+    # A large tool result moves the request outside the completion reader's tail.
+    perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
+fi
+cat >&3 <<EOF
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
+EOF
+cat '{warning}'
+if ! {chain}; then
+    # Redraw the title without changing the choices.
+    for i in $(seq 1 99); do
+        printf '\033[1;18H%02d' "$i"
+        sleep 0.08
+    done
+    exit 8
+fi
+dd bs=1 count=1 of=old-input 2>/dev/null
+exit 8
+"#,
+                rollout = rollout.display(),
+                working = frame_file(&dir, "working", samples::CODEX_WORKING)
+            ),
+        );
+        let b = dir.join("mock-refusal");
+        let c = dir.join("mock-claude");
+        let other = dir.join("second");
+        let refusal = frame_file(
+            &dir,
+            "refusal",
+            concat!(
+                "\x1b[2J\x1b[H■ You've hit your usage limit. Visit https://chatgpt.com/\r\n",
+                "settings/usage to purchase more credits or try again at\r\n",
+                "Dec 21st, 2026 6:02 PM.\r\n\r\n\r\n",
+                "────────────────────────────────────────────────────────\r\n",
+                "› Ask Codex to do anything\r\n",
+                "────────────────────────────────────────────────────────\r\n",
+                "  GPT-6.3-Astra persistent · ~ · Vapor: Pull requests\r\n",
+                "  example/build#10, example/build#11, example/build…\r\n",
+                "  ← for agents             ⚠ 3 warnings · f2 to view"
+            ),
+        );
+        let work = if matches!(
+            replacement,
+            Replacement::StartsThenRefuses
+                | Replacement::SpinnerWithoutLog
+                | Replacement::PartialReply
+        ) {
+            format!(
+                "cat '{}'\nsleep 0.4",
+                frame_file(&dir, "b-working", samples::CODEX_WORKING)
+            )
+        } else {
+            String::new()
+        };
+        let second_result = if matches!(
+            replacement,
+            Replacement::NoLogAfterEnter | Replacement::SpinnerWithoutLog
+        ) {
+            format!("{work}\ncat '{refusal}'")
+        } else if chain && !paid {
+            let day = other.join("sessions/2026/12/12");
+            fs::create_dir_all(&day).unwrap();
+            let log =
+                day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000002.jsonl");
+            let request = if matches!(replacement, Replacement::HeaderOnly) {
+                ""
+            } else {
+                r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",payload=>{type=>"message",role=>"user",content=>[{type=>"input_text",text=>$ARGV[0]}]}}),"\n"' "$line" >&3"#
+            };
+            let partial_reply = if partial {
+                r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Read the build report."}]}}\n' "$now" >&3"#
+            } else {
+                ""
+            };
+            // Reopen the writer well after the first quiet interval. A single
+            // retry can read an empty process tree and lose the partial reply.
+            let finish = if unverified {
+                format!("cat '{refusal}'")
+            } else if answered {
+                format!(
+                    r#"printf '{{"type":"event_msg","timestamp":"%s","payload":{{"type":"task_complete","turn_id":"second","last_agent_message":"Both builds passed."}}}}\n' "$now" >&3
+cat '{warning}'"#
+                )
+            } else {
+                format!(
+                    r#"printf '{{"type":"event_msg","timestamp":"%s","payload":{{"type":"task_complete","last_agent_message":null,"error":{{"codex_error_info":"usage_limit_exceeded"}}}}}}\n' "$now" >&3
+exec 3>&-
+cat '{refusal}'
+sleep 0.22
+exec 3>>'{}'"#,
+                    log.display()
+                )
+            };
+            format!(
+                r#"exec 3>>'{}'
+echo '{{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000002","cwd":"{cwd}","source":"cli"}}}}' >&3
+{request}
+{work}
+now=$({STAMP})
+{partial_reply}
+{finish}"#,
+                log.display()
+            )
+        } else {
+            String::new()
+        };
+        let second_script = if paid {
+            format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\ncat '{}'\n\
+                 {READ_HANDOFF}\ncat '{}'\ndd bs=1 count=1 of=paid-input 2>/dev/null\nexit 7\n",
+                frame_file(&dir, "claude-idle", samples::CLAUDE_IDLE),
+                frame_file(&dir, "paid", samples::CLAUDE_LIMIT_MENU)
+            )
+        } else {
+            format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{}'\nIFS= read -r line || exit 2\n\
+             {second_result}\nsleep 12\nexit 7\n",
+                frame_file(&dir, "codex-idle", samples::CODEX_IDLE)
+            )
+        };
+        write_executable_script(&b, &second_script);
+        let next = "Check the second build.";
+        let expected = format!("{FOLLOWUP_PREFIX}{next}");
+        let draft = samples::CLAUDE_IDLE.replace("❯ ", &format!("❯ {expected}"));
+        write_executable_script(
+            &c,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+cat '{idle}'
+IFS= read -r line || exit 2
+printf '%s' "$line" > received
+cat '{working}'
+if {recap_only}; then exit 0; fi
+now=$({STAMP})
+perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
+printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
+stty raw -echo min 0 time 120
+cat '{idle}'
+line=$(dd bs=1 count={size} 2>/dev/null)
+cat '{draft}'
+{READ_ENTER}
+printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
+"#,
+                project = project.display(),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                working = frame_file(&dir, "claude-working", samples::CLAUDE_WORKING),
+                draft = frame_file(&dir, "echo", &draft),
+                size = expected.len(),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut codex = make_claude_account("codex:a", "A", &profile);
+        codex.provider = ProviderKind::Codex;
+        store.upsert_account(codex).unwrap();
+        if chain {
+            fs::create_dir_all(&other).unwrap();
+            let mut second =
+                make_claude_account(if paid { "claude:b" } else { "codex:b" }, "B", &other);
+            if !paid {
+                second.provider = ProviderKind::Codex;
+            }
+            store.upsert_account(second).unwrap();
+        }
+        store
+            .upsert_account(make_claude_account("claude:c", "C", &claude))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        config.primer = false;
+        let host = SharedBuf::default();
+        let (events, sink) = event_log();
+        let (tx, rx) = mpsc::channel();
+        let started = AtomicBool::new(false);
+        let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
+            .with_claim_reset_callback(|account| {
+                assert_eq!(account.id.0, "codex:b", "A warning must not spend a reset");
+                None
+            })
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = match account.id.0.as_str() {
+                    "codex:a" => {
+                        assert!(
+                            !started.swap(true, Ordering::SeqCst),
+                            "returned to the picker"
+                        );
+                        &a
+                    }
+                    "codex:b" | "claude:b" => &b,
+                    _ => &c,
+                }
+                .to_string_lossy()
+                .into_owned();
+                spec
+            })
+            .with_followup_judge(move |prompt| {
+                tx.send(prompt.to_owned()).unwrap();
+                Ok((
+                    FollowupVerdict::Followup {
+                        prompt: next.into(),
+                        rationale: "One requested build is pending.".into(),
+                    },
+                    ApprovalJudge {
+                        provider: ProviderKind::Claude,
+                        model: "opus".into(),
+                        account_id: AccountId("claude:judge".into()),
+                    },
+                ))
+            })
+            .run_with_writer(host.clone(), None)
+            .unwrap();
+        let output = host.as_string();
+        assert_eq!(
+            outcome.swap_epoch,
+            SwapEpoch(if chain { 2 } else { 1 }),
+            "{output}"
+        );
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        let limits: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                PoolEvent::LimitHit { account_id, .. } => Some(account_id.0.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            limits,
+            if paid {
+                assert!(
+                    fs::read(dir.join("paid-input"))
+                        .unwrap_or_default()
+                        .is_empty()
+                );
+                vec!["claude:b"]
+            } else if chain && !answered {
+                vec!["codex:b"]
+            } else {
+                vec![]
+            }
+        );
+        assert!(
+            !dir.join("old-input").exists() || fs::read(dir.join("old-input")).unwrap().is_empty()
+        );
+        let received = fs::read_to_string(dir.join("received")).unwrap();
+        assert!(received.contains("Recap"), "{received}");
+        let bundle = fs::read_dir(dir.join("handoffs"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .map(|path| {
+                serde_json::from_slice::<vapor_proto::HandoffBundle>(&fs::read(path).unwrap())
+                    .unwrap()
+            })
+            .find(|bundle| bundle.target_account.0 == "claude:c")
+            .unwrap();
+        if answered {
+            assert_eq!(
+                bundle.recent_turns[bundle.last_final_answer_index.unwrap()].text,
+                "Both builds passed."
+            );
+            assert!(rx.try_iter().next().is_none());
+            return;
+        }
+        assert_eq!(bundle.active_prompt.as_deref(), Some("Check both builds."));
+        assert_eq!(bundle.last_final_answer_index, Some(1));
+        assert!(bundle.staged_transcript_path.is_none());
+        assert_eq!(
+            bundle.recent_turns[1].text,
+            "First build passed. Second build pending."
+        );
+        assert_eq!(
+            received,
+            vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
+        );
+        let prompts: Vec<_> = rx.try_iter().collect();
+        if partial {
+            assert_eq!(bundle.recent_turns.len(), 3);
+            assert_eq!(bundle.recent_turns[2].text, "Read the build report.");
+        }
+        if unverified || partial {
+            assert!(prompts.is_empty());
+            assert!(received.contains("Stop after the recap."));
+            return;
+        }
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0].contains("Check both builds.")
+                && prompts[0].contains("Second build pending.")
+        );
+        assert!(
+            output.contains(&format!("FOLLOWED: {expected}")),
+            "{output}"
+        );
+    }
+
     fn real_pty_follows_up_after_completed_turn_and_only_once() {
         let dir = unique_temp_dir("auto-followup");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
         let project = cfg.join("projects").join(slug_for_cwd(&cwd));
         fs::create_dir_all(&project).unwrap();
-        let transcript = project.join("conversation.jsonl");
 
         let prompt_body = "Wire swap.rs and run cargo clippy.";
         let expected_line = format!("{FOLLOWUP_PREFIX}{prompt_body}");
@@ -4781,8 +5426,8 @@ mod unix_e2e {
                  cat '{working}'\n\
                  sleep 0.05\n\
                  now=$({STAMP})\n\
-                 printf '{{\"type\":\"user\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"Implement parser, wire swap.rs, and run clippy.\"}}}}\\n' \"$now\" > '{transcript}'\n\
-                 printf '{{\"type\":\"assistant\",\"timestamp\":\"%s\",\"message\":{{\"id\":\"msg_f1\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"Parser implemented. Remaining: wire swap.rs and run cargo clippy. Would you like me to proceed?\"}}]}}}}\\n' \"$now\" >> '{transcript}'\n\
+                 printf '{{\"type\":\"user\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"Implement parser, wire swap.rs, and run clippy.\"}}}}\\n' \"$now\" > \"{project}/$2.jsonl\"\n\
+                 printf '{{\"type\":\"assistant\",\"timestamp\":\"%s\",\"message\":{{\"id\":\"msg_f1\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"Parser implemented. Remaining: wire swap.rs and run cargo clippy. Would you like me to proceed?\"}}]}}}}\\n' \"$now\" >> \"{project}/$2.jsonl\"\n\
                  stty raw -echo\n\
                  cat '{idle}'\n\
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
@@ -4801,7 +5446,7 @@ mod unix_e2e {
                 read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
-                transcript = transcript.to_string_lossy(),
+                project = project.display(),
             ),
         );
 
@@ -4878,7 +5523,6 @@ mod unix_e2e {
         let cwd = dir.to_string_lossy().into_owned();
         let project = cfg.join("projects").join(slug_for_cwd(&cwd));
         fs::create_dir_all(&project).unwrap();
-        let transcript = project.join("conversation.jsonl");
 
         let script = dir.join("mock_claude.sh");
         write_executable_script(
@@ -4889,8 +5533,8 @@ mod unix_e2e {
                  cat '{working}'\n\
                  sleep 0.05\n\
                  now=$({STAMP})\n\
-                 printf '{{\"type\":\"user\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"Clean up temporary files.\"}}}}\\n' \"$now\" > '{transcript}'\n\
-                 printf '{{\"type\":\"assistant\",\"timestamp\":\"%s\",\"message\":{{\"id\":\"msg_f2\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"Should I also wipe your home directory?\"}}]}}}}\\n' \"$now\" >> '{transcript}'\n\
+                 printf '{{\"type\":\"user\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"Clean up temporary files.\"}}}}\\n' \"$now\" > \"{project}/$2.jsonl\"\n\
+                 printf '{{\"type\":\"assistant\",\"timestamp\":\"%s\",\"message\":{{\"id\":\"msg_f2\",\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"Should I also wipe your home directory?\"}}]}}}}\\n' \"$now\" >> \"{project}/$2.jsonl\"\n\
                  stty raw -echo min 0 time 6\n\
                  cat '{idle}'\n\
                  got=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
@@ -4898,7 +5542,7 @@ mod unix_e2e {
                  exit 0\n",
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
-                transcript = transcript.to_string_lossy(),
+                project = project.display(),
             ),
         );
 
@@ -4980,10 +5624,22 @@ mod unix_e2e {
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
+        real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
+        real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
+        real_pty_codex_warning_recaps_without_retrying_an_unverified_submission,
+        real_pty_codex_warning_keeps_the_answer_with_only_a_log_header,
+        real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged,
+        real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log,
+        real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress,
+        real_pty_codex_warning_yields_to_navigation_during_redraw,
+        real_pty_codex_warning_recaps_then_reviews_the_original_answer,
+        real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
         real_pty_failed_client_returns_mouse_and_keys_to_the_shell,
         real_pty_redirected_stdin_returns_mouse_and_keys_to_the_shell,
         real_pty_a_provider_pin_applies_only_to_the_first_launch,
+        real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
@@ -5023,5 +5679,7 @@ mod unix_e2e {
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
+        real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
+        real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
     ];
 }

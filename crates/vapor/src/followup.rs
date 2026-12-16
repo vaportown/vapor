@@ -27,6 +27,7 @@ use vapor_core::followup::{
     is_vapor_automated_prompt,
 };
 use vapor_proto::{ProviderKind, PublicTurn};
+use vapor_providers::completed_turn::CompletedTurn;
 use vapor_providers::judge::FollowupReviewResult;
 
 use crate::autopilot::{Observed, Pace, TermModes};
@@ -110,6 +111,13 @@ struct PendingJudge {
     ready: Option<FollowupReviewResult>,
 }
 
+/// A recap is a new turn for delivery checks. The decision about
+/// unfinished work belongs to the answer that preceded the switch.
+struct Recap {
+    prompt: String,
+    source: Option<CompletedTurn>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasteStep {
     /// Draft was pasted; waiting for echo on a later screen epoch before sending Enter.
@@ -145,6 +153,7 @@ pub(crate) struct AutoFollowup {
     idle_since: Option<Instant>,
     next_check: Option<Instant>,
     pending_judge: Option<PendingJudge>,
+    recap: Option<Recap>,
     pending_paste: Option<PendingPaste>,
 }
 
@@ -177,6 +186,7 @@ impl AutoFollowup {
             idle_since: None,
             next_check: None,
             pending_judge: None,
+            recap: None,
             pending_paste: None,
         }
     }
@@ -206,6 +216,7 @@ impl AutoFollowup {
     /// requires a fresh turn on the new client, while preserving the consecutive follow-up
     /// cap and already-evaluated turn IDs.
     pub(crate) fn client_replaced(&mut self, client_started_ms: u64) {
+        self.recap = None;
         self.client_started_ms = client_started_ms;
         self.turn_seen = false;
         self.human_typed_idle = false;
@@ -215,10 +226,20 @@ impl AutoFollowup {
         self.pending_paste = None;
     }
 
+    pub(crate) fn expect_recap(&mut self, prompt: String, source: Option<CompletedTurn>) {
+        if self.enabled {
+            // Delivery observed the new turn start, possibly before the
+            // first supervision tick on this client.
+            self.turn_seen = true;
+            self.recap = Some(Recap { prompt, source });
+        }
+    }
+
     /// Vapor Approve policy changed mid-session; cancel any in-flight evaluation or paste
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.
     pub(crate) fn policy_changed(&mut self, now_ms: u64) {
+        self.recap = None;
         self.client_started_ms = self.client_started_ms.max(now_ms);
         self.turn_seen = false;
         self.human_typed_idle = false;
@@ -316,6 +337,7 @@ impl AutoFollowup {
         }
 
         if person_intervened {
+            self.recap = None;
             if let Some(pending) = self.pending_judge.take() {
                 self.remember_evaluated(pending.turn_id);
             }
@@ -494,7 +516,7 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
-        let turn = match read_turn() {
+        let mut turn = match read_turn() {
             TurnRead::Pending => return FollowupAction::Nothing,
             TurnRead::None => {
                 self.next_check = Some(seen.now + self.pace.idle_recheck);
@@ -507,6 +529,11 @@ impl AutoFollowup {
         };
         if turn.has_active_background {
             // Do not permanently mark evaluated; background agents may still be running.
+            return FollowupAction::Nothing;
+        }
+        if turn.from_screen_tail && self.recap.is_some() {
+            // The summary can reach the screen before its transcript. Only
+            // the latter can bind the new turn to the exact handoff.
             return FollowupAction::Nothing;
         }
         if self.is_evaluated(&turn.id) {
@@ -546,6 +573,33 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
+        if let Some(recap) = self.recap.take() {
+            let Some(source) = recap.source.filter(|source| {
+                turn.user_prompt.as_deref() == Some(&recap.prompt)
+                    && source.user_prompt.as_deref().is_some_and(|request| {
+                        !request.trim().is_empty()
+                            && !request.trim_start().starts_with("Vapor:")
+                            && !vapor_providers::stage::is_recap_prompt(request)
+                    })
+                    && !source.has_active_background
+                    && !self.is_evaluated(&source.id)
+            }) else {
+                self.remember_evaluated(turn.id);
+                return FollowupAction::Nothing;
+            };
+            // Keep the summary's own identity for the pre-paste check.
+            self.remember_evaluated(source.id);
+            turn.recent_turns = source.recent_turns;
+            turn.user_prompt = source.user_prompt;
+            turn.assistant_response = source.assistant_response;
+        } else if turn
+            .user_prompt
+            .as_deref()
+            .is_some_and(vapor_providers::stage::is_recap_prompt)
+        {
+            self.remember_evaluated(turn.id);
+            return FollowupAction::Nothing;
+        }
         let recent: Vec<FollowupTurn<'_>> = turn
             .recent_turns
             .iter()
@@ -662,6 +716,94 @@ mod tests {
             recent_turns: Vec::new(),
             from_screen_tail: false,
             has_active_background: false,
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_recap_requires_the_same_handoff_and_a_reviewable_original() {
+        let prompt = "You are continuing an active coding session in demo after Vapor switched this session to another harness. Recap the last final answer for the person, including results, links, pending work, and any question. Stop after the recap.";
+        for case in [
+            "done",
+            "needs person",
+            "wrong handoff",
+            "input",
+            "missing source",
+            "missing request",
+            "background",
+            "already reviewed",
+            "disabled",
+            "cap",
+            "policy",
+        ] {
+            let mut af = AutoFollowup::new(case != "disabled", 2, 10_000, fast_pace());
+            let mut frame = base_frame(Instant::now(), 12_000);
+            let source = CompletedTurn {
+                id: "original".into(),
+                at_ms: 9_000,
+                user_prompt: (case != "missing request").then(|| "Check both builds.".into()),
+                assistant_response: "Builds passed.".into(),
+                recent_turns: vec![],
+                has_active_background: case == "background",
+            };
+            let mut turn = sample_turn("summary", 12_000, Some(prompt), "Recapped.");
+            match case {
+                "wrong handoff" => turn.user_prompt = Some(format!("{prompt} Different path.")),
+                "already reviewed" => af.remember_evaluated(source.id.clone()),
+                "cap" => af.consecutive = 2,
+                "policy" => frame.policy.enabled = false,
+                _ => {}
+            }
+            af.expect_recap(prompt.into(), (case != "missing source").then_some(source));
+            let tick = |af: &mut AutoFollowup, frame| {
+                tick_turn(
+                    af,
+                    frame,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    TurnRead::Ready(turn.clone()),
+                    &mut |_| false,
+                )
+            };
+            assert_eq!(tick(&mut af, frame), FollowupAction::Nothing);
+            if case == "input" {
+                frame.selection_generation += 1;
+            }
+            frame.seen.now += Duration::from_millis(30);
+            let action = tick(&mut af, frame);
+            if matches!(case, "done" | "needs person") {
+                let FollowupAction::StartJudge {
+                    turn_id,
+                    prompt,
+                    selection_generation,
+                    policy,
+                } = action
+                else {
+                    panic!("missing review for {case}");
+                };
+                assert_eq!(turn_id, "summary");
+                assert!(prompt.contains("Check both builds.") && prompt.contains("Builds passed."));
+                assert!(!prompt.contains("Recapped."));
+                let (tx, rx) = mpsc::channel();
+                af.set_pending_judge(turn_id, selection_generation, policy, rx);
+                let verdict = if case == "done" {
+                    FollowupVerdict::Done {
+                        rationale: "Both passed.".into(),
+                    }
+                } else {
+                    FollowupVerdict::NeedsPerson {
+                        rationale: "Await a choice.".into(),
+                    }
+                };
+                tx.send(Ok((verdict, sample_judge()))).unwrap();
+            } else {
+                assert_eq!(action, FollowupAction::Nothing, "{case}");
+            }
+            for _ in 0..3 {
+                frame.seen.now += Duration::from_millis(30);
+                assert_eq!(tick(&mut af, frame), FollowupAction::Nothing, "{case}");
+                assert!(!af.typing());
+            }
         }
     }
 

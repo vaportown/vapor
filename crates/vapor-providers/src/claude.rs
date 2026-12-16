@@ -4,8 +4,8 @@
 //! Claude Code provider adapter (`claude` CLI + `CLAUDE_CONFIG_DIR` isolation).
 
 use crate::stage::{
-    build_continuation_prompt, capture_watermark, generate_handoff_id, handoff_json_path,
-    stage_file_atomic, write_handoff_json,
+    HandoffAction, HandoffHistory, HandoffSource, capture_watermark, generate_handoff_id,
+    handoff_json_path, stage_file_atomic, write_handoff_json,
 };
 use serde_json::Value;
 use std::fs;
@@ -855,33 +855,65 @@ pub fn stage_conversation_files(
 
 /// Extracts recent public user/assistant text turns from a Claude JSONL transcript.
 pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
-    if max_turns == 0 {
-        return Vec::new();
-    }
+    public_history(jsonl, max_turns).finish().0
+}
 
-    let mut turns = Vec::new();
+fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
+    let mut turns = HandoffHistory::new(max_turns);
+    // Claude can split one answer across adjacent assistant records,
+    // setting end_turn only on its last part. Count it as one message.
+    let mut partial: Option<(String, PublicTurn)> = None;
     for line in jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        if let Some(turn) = parse_claude_turn(&val) {
-            turns.push(turn);
+        let val = serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null);
+        let mut public = parse_claude_turn(&val);
+        let id = val["message"]["id"].as_str().filter(|s| !s.is_empty());
+        if let Some((previous, mut text)) = partial.take() {
+            if let Some(turn) = &mut public
+                && turn.role == "assistant"
+                && id == Some(previous.as_str())
+            {
+                text.text.push('\n');
+                text.text.push_str(&turn.text);
+                *turn = text;
+            } else {
+                turns.push(text, false);
+            }
+        }
+        if let Some(turn) = public {
+            let complete = val["message"]["stop_reason"] == "end_turn";
+            if !complete
+                && turn.role == "assistant"
+                && let Some(id) = id
+            {
+                partial = Some((id.to_owned(), turn));
+            } else {
+                turns.push(turn, complete);
+            }
         }
     }
-
-    if turns.len() > max_turns {
-        turns.drain(0..(turns.len() - max_turns));
+    if let Some((_, turn)) = partial {
+        turns.push(turn, false);
     }
     turns
 }
 
 fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     let msg = val.get("message").unwrap_or(val);
+    // A worker's reply or Claude's own refusal is not the final answer.
+    if val["isSidechain"] == true
+        || !val["agentId"].is_null()
+        || val["isApiErrorMessage"] == true
+        || val["isMeta"] == true
+        || val["isCompactSummary"] == true
+        || val["type"] == "api-request-blob"
+        || msg["model"] == "<synthetic>"
+    {
+        return None;
+    }
     let role = msg
         .get("role")
         .or_else(|| val.get("type"))
@@ -893,7 +925,9 @@ fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
 
     let content = msg.get("content")?;
     let text = extract_text_content(content)?;
-    if text.is_empty() {
+    if text.is_empty()
+        || (role == "user" && crate::completed_turn::is_claude_synthetic_user_text(&text))
+    {
         return None;
     }
 
@@ -1068,62 +1102,84 @@ impl ProviderAdapter for ClaudeAdapter {
         screen_tail: &str,
         handoff_dir: &Path,
     ) -> Result<HandoffBundle, String> {
+        let path = source_account
+            .config_dir
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .and_then(|dir| find_latest_transcript(Path::new(dir), cwd));
+        Self::build_session_handoff(
+            session_id,
+            cwd,
+            source_account,
+            target_account,
+            screen_tail,
+            handoff_dir,
+            HandoffSource {
+                path: path.as_deref(),
+                action: HandoffAction::Resume,
+                previous: None,
+            },
+        )
+    }
+}
+
+impl ClaudeAdapter {
+    /// Stage only the transcript identified by the live wrapper.
+    pub fn build_session_handoff(
+        session_id: &SessionId,
+        cwd: &str,
+        source_account: &AccountRecord,
+        target_account: &AccountRecord,
+        screen_tail: &str,
+        handoff_dir: &Path,
+        mut source: HandoffSource<'_>,
+    ) -> Result<HandoffBundle, String> {
         let handoff_id = generate_handoff_id(session_id, &source_account.id, &target_account.id);
         let handoff_path = handoff_json_path(handoff_dir, &handoff_id);
 
         let mut watermark = None;
         let mut staged_transcript_path = None;
-        let mut recent_turns = Vec::new();
+        let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
         let mut background = None;
 
-        if let Some(config_dir) = source_account
-            .config_dir
-            .as_deref()
-            .filter(|d| !d.is_empty())
-            && let Some(src_transcript) = find_latest_transcript(Path::new(config_dir), cwd)
-        {
-            let wm = capture_watermark(&src_transcript)
+        if let Some(src_transcript) = source.path {
+            let wm = capture_watermark(src_transcript)
                 .map_err(|err| format!("failed to capture Claude transcript watermark: {err}"))?;
             watermark = Some(wm);
 
-            if let Ok(raw) = fs::read_to_string(&src_transcript) {
-                recent_turns = extract_public_turns(&raw, MAX_RECENT_TURNS);
-                background = background_note(&interrupted_background(&raw));
-            }
+            let raw = fs::read_to_string(src_transcript)
+                .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
+            history = public_history(&raw, MAX_RECENT_TURNS);
+            background = background_note(&interrupted_background(&raw));
 
             if let Some(file_name) = src_transcript.file_name() {
                 let staged_dst = handoff_dir
                     .join("staged-transcripts")
                     .join(&handoff_id)
                     .join(file_name);
-                stage_file_atomic(&src_transcript, &staged_dst)
+                stage_file_atomic(src_transcript, &staged_dst)
                     .map_err(|err| format!("failed to stage Claude transcript: {err}"))?;
                 staged_transcript_path = Some(staged_dst.to_string_lossy().into_owned());
             }
         }
 
-        let active_prompt = recent_turns
-            .iter()
-            .rev()
-            .find(|t| t.role == "user")
-            .map(|t| t.text.clone());
+        let mut active_prompt = history.last_request();
+        let inherited = history.inherit(&mut source, &mut active_prompt);
+        // Prefer the current client's bounded job list when it has one.
+        let background = background.or(inherited);
+        let (recent_turns, last_final_answer_index) = history.finish();
 
-        let extra_note = [
-            staged_transcript_path.as_ref().map(|staged| {
-                format!(
-                    "Staged Claude transcript available at {}.",
-                    vapor_core::typed_input::quote_path(staged)
-                )
-            }),
-            background,
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-        let extra_note = (!extra_note.is_empty()).then(|| extra_note.join(" "));
-
-        let continuation_prompt =
-            build_continuation_prompt(cwd, &handoff_path, extra_note.as_deref());
+        let staged_note = staged_transcript_path.as_ref().map(|staged| {
+            format!(
+                "Staged Claude transcript available at {}.",
+                vapor_core::typed_input::quote_path(staged)
+            )
+        });
+        let continuation_prompt = source.action.prompt(
+            cwd,
+            &handoff_path,
+            &[staged_note.as_deref(), background.as_deref()],
+        );
 
         let bundle = HandoffBundle {
             handoff_id,
@@ -1135,6 +1191,8 @@ impl ProviderAdapter for ClaudeAdapter {
             target_account: target_account.id.clone(),
             active_prompt,
             recent_turns,
+            last_final_answer_index,
+            background_note: background,
             redacted_screen_tail: screen_tail.to_string(),
             staged_transcript_path,
             watermark,
@@ -2191,6 +2249,72 @@ mod tests {
         assert!(err.contains("ClaudeAdapter"));
     }
 
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_keeps_the_last_answer_past_progress_updates() {
+        let rows = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":"Passed."}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"Package it."}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":"Packaging."}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":"Verifying."}}"#,
+            "\n",
+        );
+        let turns = extract_public_turns(rows, 3);
+        assert_eq!(turns[0].text, "Passed.");
+        assert_eq!(turns[1].text, "Package it.");
+        assert_eq!(turns[2].text, "Verifying.");
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_keeps_the_final_answer_ahead_of_a_refused_request() {
+        let rows = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","content":"The build passed."}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"Check the package."}}"#,
+            "\n",
+            r#"{"type":"api-request-blob","message":{"role":"user","content":"Copied request and internal context"}}"#,
+            "\n",
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Internal context"}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"<task-notification>Completed</task-notification>"}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":"Worker output"}}"#,
+            "\n",
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":"API error"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":"You've hit your Fable limit"}}"#,
+            "\n"
+        );
+        let turns = extract_public_turns(rows, 2);
+        assert_eq!(turns[0].text, "The build passed.");
+        assert_eq!(turns[1].text, "Check the package.");
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_keeps_all_parts_of_the_final_answer_after_a_long_turn() {
+        let mut rows = concat!(
+            r#"{"type":"assistant","message":{"id":"prior","role":"assistant","content":"Earlier progress."}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"reply","role":"assistant","content":[{"type":"thinking","thinking":"internal"},{"type":"text","text":"Wired the parser."}]}}"#, "\n",
+            r#"{"type":"assistant","message":{"id":"reply","role":"assistant","stop_reason":"end_turn","content":"Tests pending."}}"#, "\n",
+            r#"{"type":"user","message":{"role":"user","content":"Finish testing."}}"#, "\n",
+        ).to_owned();
+        for _ in 0..25 {
+            rows.push_str("{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"Checking.\"}}\n");
+        }
+        let (turns, answer) = public_history(&rows, 20).finish();
+        assert_eq!(turns.len(), 20);
+        assert_eq!(
+            turns[answer.unwrap()].text,
+            "Wired the parser.\nTests pending."
+        );
+        assert_eq!(turns[1].text, "Finish testing.");
+    }
+
     #[test]
     fn build_handoff_stages_transcript_writes_json_and_builds_prompt() {
         let dir = test_dir();
@@ -2204,6 +2328,10 @@ mod tests {
         let transcript_path = project_dir.join("550e8400-e29b-41d4-a716-446655440000.jsonl");
         let transcript_body = concat!(
             r#"{"type":"user","message":{"role":"user","content":"Implement stage.rs"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"check","name":"Bash","input":{"command":"cargo test","run_in_background":true}}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"check","content":"running"}]},"toolUseResult":{"backgroundTaskId":"build_9"}}"#,
             "\n",
             r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Working on stage.rs now."}]}}"#,
             "\n"
@@ -2241,5 +2369,47 @@ mod tests {
         let decoded: HandoffBundle =
             serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(decoded, bundle);
+        assert!(bundle.continuation_prompt.contains("build_9"));
+        let replacement = AccountRecord {
+            provider: ProviderKind::Codex,
+            ..claude_account("codex:next", None)
+        };
+        let next = HandoffAction::Resume
+            .forward(&bundle, &replacement, &handoff_dir)
+            .unwrap();
+        assert!(next.continuation_prompt.contains("build_9"));
+        assert!(!next.continuation_prompt.contains(staged));
+        assert!(next.staged_transcript_path.is_none());
+
+        // A second refusal after progress must still tell the next client to
+        // check the original job before repeating a potentially expensive step.
+        let rollout = dir.join("rollout-2026-12-04.jsonl");
+        let prompt = vapor_core::typed_input::join_lines(&next.continuation_prompt);
+        let header = serde_json::json!({"type":"session_meta","payload":{"cwd":cwd,"source":"cli","thread_source":"user"}});
+        let request = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":prompt}});
+        let step = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"Found the build log."}});
+        fs::write(&rollout, format!("{header}\n{request}\n{step}\n")).unwrap();
+        let continued = crate::codex::build_session_handoff(
+            &next.session_id,
+            cwd,
+            &replacement,
+            &dst_account,
+            "limit",
+            &handoff_dir,
+            HandoffSource {
+                path: Some(&rollout),
+                action: HandoffAction::Resume,
+                previous: Some(&next),
+            },
+        )
+        .unwrap();
+        assert_eq!(continued.active_prompt, bundle.active_prompt);
+        assert_eq!(
+            continued.recent_turns.last().unwrap().text,
+            "Found the build log."
+        );
+        assert_eq!(continued.background_note, bundle.background_note);
+        assert_eq!(continued.continuation_prompt.matches("build_9").count(), 1);
+        assert!(!continued.continuation_prompt.contains(staged));
     }
 }

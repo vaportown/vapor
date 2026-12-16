@@ -34,32 +34,32 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.41"
+version = "0.7.42"
 edition = "2024"
 license = "FSL-1.1-MIT"
 homepage = "https://vapor.town/harness"
 repository = "https://github.com/vaportown/vapor"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.7.41", path = "crates/vapor-proto" }
-vapor-events = { version = "0.7.41", path = "crates/vapor-events" }
-vapor-triggers = { version = "0.7.41", path = "crates/vapor-triggers" }
-vapor-kernel = { version = "0.7.41", path = "crates/vapor-kernel" }
-vapor-notify = { version = "0.7.41", path = "crates/vapor-notify" }
-vapor-core = { version = "0.7.41", path = "crates/vapor-core" }
-vapor-vt = { version = "0.7.41", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.7.41", path = "crates/vapor-providers" }
-vapor-store = { version = "0.7.41", path = "crates/vapor-store" }
-vapor-device = { version = "0.7.41", path = "crates/vapor-device" }
-vapor-files = { version = "0.7.41", path = "crates/vapor-files" }
-vapor-search = { version = "0.7.41", path = "crates/vapor-search" }
-vapor-app-core = { version = "0.7.41", path = "crates/vapor-app-core" }
-vapor-tui = { version = "0.7.41", path = "crates/vapor-tui" }
-vapor-view = { version = "0.7.41", path = "crates/vapor-view" }
-vapor-os = { version = "0.7.41", path = "crates/vapor-os" }
-vapor-tls = { version = "0.7.41", path = "crates/vapor-tls" }
-vapor-telemetry = { version = "0.7.41", path = "crates/vapor-telemetry" }
-vapor-update = { version = "0.7.41", path = "crates/vapor-update" }
+vapor-proto = { version = "0.7.42", path = "crates/vapor-proto" }
+vapor-events = { version = "0.7.42", path = "crates/vapor-events" }
+vapor-triggers = { version = "0.7.42", path = "crates/vapor-triggers" }
+vapor-kernel = { version = "0.7.42", path = "crates/vapor-kernel" }
+vapor-notify = { version = "0.7.42", path = "crates/vapor-notify" }
+vapor-core = { version = "0.7.42", path = "crates/vapor-core" }
+vapor-vt = { version = "0.7.42", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.7.42", path = "crates/vapor-providers" }
+vapor-store = { version = "0.7.42", path = "crates/vapor-store" }
+vapor-device = { version = "0.7.42", path = "crates/vapor-device" }
+vapor-files = { version = "0.7.42", path = "crates/vapor-files" }
+vapor-search = { version = "0.7.42", path = "crates/vapor-search" }
+vapor-app-core = { version = "0.7.42", path = "crates/vapor-app-core" }
+vapor-tui = { version = "0.7.42", path = "crates/vapor-tui" }
+vapor-view = { version = "0.7.42", path = "crates/vapor-view" }
+vapor-os = { version = "0.7.42", path = "crates/vapor-os" }
+vapor-tls = { version = "0.7.42", path = "crates/vapor-tls" }
+vapor-telemetry = { version = "0.7.42", path = "crates/vapor-telemetry" }
+vapor-update = { version = "0.7.42", path = "crates/vapor-update" }
 vapor-test-support = { path = "crates/vapor-test-support" }
 ring = "0.17"
 fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768"] }
@@ -182,6 +182,21 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.vapor-search]
+opt-level = 2
+
+# The store and daemon tests repeatedly prepare SQLite statements and
+# construct HTTP routers. Speed up those dependencies for tests while
+# retaining debug assertions, overflow checks and the native SQLite build.
+[profile.test.package.rusqlite]
+opt-level = 2
+
+[profile.test.package.axum]
+opt-level = 2
+
+[profile.test.package.matchit]
+opt-level = 2
+
+[profile.test.package.http]
 opt-level = 2
 
 [profile.release]

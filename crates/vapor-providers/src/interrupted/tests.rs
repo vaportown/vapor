@@ -202,6 +202,89 @@ fn only_one_well_formed_codex_error_can_trigger_a_switch() {
 }
 
 #[test]
+fn codex_response_items_can_supersede_a_refusal_without_a_user_event() {
+    let limit = failed(5_000, json!("usage_limit_exceeded"));
+    for (role, text) in [("user", "New request."), ("assistant", "Working on it.")] {
+        let message = json!({"type":"response_item","payload":{
+            "type":"message","role":role,"content":[{"type":"text","text":text}]
+        }});
+        assert_eq!(codex_turn_failure(&lines(&[limit.clone(), message])), None);
+    }
+    let mut completion = limit;
+    completion["payload"]["type"] = json!("turn_complete");
+    assert_eq!(
+        kind(codex_turn_failure(&lines(&[completion]))),
+        Some(FailureKind::UsageLimit)
+    );
+}
+
+#[test]
+fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    use vapor_proto::ProviderKind::Codex;
+    let prompt = "Read the handoff.";
+    let request = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}});
+    let mirror = codex(
+        8_000,
+        json!({"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":prompt,"text_elements":[]}]}}),
+    );
+    let context = json!({"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"Client state."}]}});
+    let mut rows = vec![
+        request,
+        mirror,
+        context,
+        failed(5_000, json!("usage_limit_exceeded")),
+    ];
+    let read = |rows: &[Value]| handoff_progress(Codex, &lines(rows), prompt, NOW_MS - 10_000);
+    assert_eq!(read(&rows), PromptOnly);
+    assert_eq!(read(&rows[1..]), Unknown);
+    rows[1]["payload"]["item"]["content"][0]["text"] = json!("Some other request");
+    assert_eq!(read(&rows), Unknown);
+    rows[1]["payload"]["item"]["type"] = json!("CommandExecution");
+    assert_eq!(read(&rows), Advanced);
+}
+
+#[test]
+fn a_later_refusal_does_not_replay_over_work_or_another_request() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    use vapor_proto::ProviderKind;
+    let prompt = "Read the handoff.";
+    for (provider, request, action, refusal) in [
+        (
+            ProviderKind::Claude,
+            claude(
+                8_000,
+                json!({"type":"user","message":{"role":"user","content":prompt}}),
+            ),
+            claude(
+                7_000,
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use"}]}}),
+            ),
+            usage_limit(),
+        ),
+        (
+            ProviderKind::Codex,
+            codex(8_000, json!({"type":"user_message","message":prompt})),
+            json!({"type":"response_item","timestamp":stamp(NOW_MS-7_000),"payload":{"type":"function_call","name":"tool"}}),
+            failed(5_000, json!("usage_limit_exceeded")),
+        ),
+    ] {
+        let tail = lines(&[request.clone(), refusal.clone()]);
+        let read =
+            |tail: &str, prompt: &str| handoff_progress(provider, tail, prompt, NOW_MS - 10_000);
+        assert_eq!(read(&tail, prompt), PromptOnly);
+        assert_eq!(read(&tail, "Other handoff."), Advanced);
+        assert_eq!(read(tail.trim_end(), prompt), Unknown);
+        let acted = lines(&[request, action, refusal]);
+        assert_eq!(read(&acted, prompt), Advanced);
+        assert_eq!(
+            handoff_progress(provider, &acted, prompt, NOW_MS - 6_000),
+            Unknown
+        );
+    }
+}
+
+#[test]
 fn a_codex_usage_limit_is_never_transient() {
     let limit = failed(5_000, json!("usage_limit_exceeded"));
     let failure = codex_turn_failure(&lines(&[started(9_000), limit.clone()])).unwrap();

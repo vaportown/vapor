@@ -354,6 +354,8 @@ mod tests {
             target_account: AccountId(to.into()),
             active_prompt: None,
             recent_turns: vec![],
+            last_final_answer_index: None,
+            background_note: None,
             redacted_screen_tail: String::new(),
             staged_transcript_path: None,
             watermark: None,

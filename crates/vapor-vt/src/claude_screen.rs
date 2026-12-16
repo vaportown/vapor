@@ -365,6 +365,15 @@ fn is_rule(line: &str) -> bool {
         && dashes * 2 >= line.chars().filter(|c| !c.is_whitespace()).count()
 }
 
+/// A long session name can leave only the final dash of the top rule.
+/// Accept that shape only beside the client's own inline limit notice.
+fn named_limit_rule(above: &[String], row: usize) -> bool {
+    let title = above[row].trim_end();
+    title.ends_with('─')
+        && title.trim_end_matches('─').ends_with("… ")
+        && inline_limit_notice(&above[..row])
+}
+
 fn is_pointer_row(line: &str) -> bool {
     line.trim_start()
         .strip_prefix(POINTERS)
@@ -559,7 +568,7 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
         .find(|row| is_rule(&lines[*row]))?;
     let top = (bottom.saturating_sub(DRAFT_ROWS)..bottom)
         .rev()
-        .find(|row| is_rule(&lines[*row]))?;
+        .find(|row| is_rule(&lines[*row]) || named_limit_rule(lines, *row))?;
     Some((top, bottom, last))
 }
 

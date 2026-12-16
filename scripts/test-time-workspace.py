@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("time-workspace.py")
@@ -404,6 +405,41 @@ class WorkspaceTiming(unittest.TestCase):
         self.assertIn("left 1 entries", errors.getvalue())
         self.assertIn("stuck-dir", errors.getvalue())
         self.assertIn("could not remove temporary test directory", errors.getvalue())
+
+    def test_hosted_scratch_requires_space_execution_and_no_override(self):
+        fs = SimpleNamespace(f_frsize=4096, f_bavail=1024**2, f_flag=0)
+        with patch.object(sys, "platform", "linux"), \
+                patch.object(os, "access", return_value=True) as access, \
+                patch.object(os, "ST_NOEXEC", 8, create=True), \
+                patch.object(os, "statvfs", return_value=fs, create=True) as stat:
+            self.assertIsNone(timer.hosted_scratch())
+            os.environ["RUNNER_ENVIRONMENT"] = "github-hosted"
+            self.assertEqual(timer.hosted_scratch(), "/dev/shm")
+            with patch.dict(os.environ, {"TMPDIR": "/other"}):
+                self.assertIsNone(timer.hosted_scratch())
+            fs.f_flag = os.ST_NOEXEC
+            self.assertIsNone(timer.hosted_scratch())
+            fs.f_flag, fs.f_bavail = 0, 1024
+            self.assertIsNone(timer.hosted_scratch())
+            fs.f_bavail, access.return_value = 1024**2, False
+            self.assertIsNone(timer.hosted_scratch())
+            stat.side_effect = FileNotFoundError()
+            self.assertIsNone(timer.hosted_scratch())
+
+    def test_sqlite_workers_share_cpus_only_for_the_warm_binary_run(self):
+        sqlite = ["vapor-store unit tests", "vapord unit tests", "vapord test daemon_api"]
+        other = ["vapor unit tests", None, "vapor test e2e_pty_rotation"]
+        jobs = [([str(i)], None, label) for i, label in enumerate(sqlite + other)]
+        for cpus, override, expected in [(4, {}, "2"), (1, {}, "1"), (4, {"RUST_TEST_THREADS": "3"}, "3")]:
+            env = dict(override, TMPDIR="/example")
+            with patch.object(os, "cpu_count", return_value=cpus), \
+                    patch.object(timer, "run", return_value=(0, [])) as run:
+                timer.run_suites(jobs[:-1], jobs[-1], env=env)
+            self.assertEqual(run.call_count, len(jobs))
+            self.assertEqual(env, dict(override, TMPDIR="/example"))
+            for call in run.call_args_list:
+                wanted = dict(env, RUST_TEST_THREADS=expected) if call.kwargs["label"] in sqlite else env
+                self.assertEqual(call.kwargs["env"], wanted)
 
     def test_test_temp_dir_shortens_long_posix_temp_roots(self):
         long_root = "/var/folders/aa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/T"

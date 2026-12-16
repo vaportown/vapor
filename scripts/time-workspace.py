@@ -209,6 +209,24 @@ def plan_suites(cargo, targets, expected):
     return groups, (cargo + ["--test", PTY, "--", "--quiet"], None, None)
 
 
+def hosted_scratch():
+    # The SQLite fixtures compete with the hosted runner's build volume.
+    # Only use the runner's disposable RAM filesystem when it is large
+    # enough and can also run the script fixtures. Respect an explicit root.
+    if (sys.platform != "linux" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or any(os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP"))):
+        return None
+    path = "/dev/shm"
+    try:
+        space = os.statvfs(path)
+        if (space.f_bavail * space.f_frsize >= 2 * 1024**3
+                and not space.f_flag & os.ST_NOEXEC and os.access(path, os.W_OK | os.X_OK)):
+            return path
+    except OSError:
+        pass
+    return None
+
+
 def test_temp_dir():
     # macOS sets TMPDIR to a ~49-byte /var/folders/... path, leaving little room
     # under the 104-byte Unix socket sun_path limit once a subfolder is added.
@@ -216,8 +234,10 @@ def test_temp_dir():
     base = (
         "/tmp"
         if os.name == "posix" and len(parent) > 40 and os.access("/tmp", os.W_OK | os.X_OK)
-        else None
+        else hosted_scratch()
     )
+    if base == "/dev/shm":
+        print("Using the hosted runner's RAM filesystem for temporary test files.")
     return tempfile.TemporaryDirectory(prefix="vws-", dir=base)
 
 
@@ -232,8 +252,16 @@ def temp_env(temp_dir):
 def run_suites(groups, pty, *, env=None):
     def invoke(job):
         command, cwd, label = job
+        # libtest defaults to one worker per CPU *per binary*. In the
+        # three-way warm run, let the two SQLite suites share those CPUs
+        # while the third runs. Leave Cargo, explicit counts and PTYs alone.
+        child_env = env
+        if env is not None and "RUST_TEST_THREADS" not in env and label in (
+            "vapor-store unit tests", "vapord unit tests", "vapord test daemon_api",
+        ):
+            child_env = dict(env, RUST_TEST_THREADS=str(max(1, (os.cpu_count() or 2) // 2)))
         try:
-            return run(command, cwd=cwd, label=label, env=env)
+            return run(command, cwd=cwd, label=label, env=child_env)
         except OSError as exc:
             # Cargo arguments can contain private inline configuration.
             reason = os.strerror(exc.errno) if exc.errno else "launch failed"
@@ -259,10 +287,14 @@ def main():
     cleanup_error = None
     try:
         env = temp_env(tmp.name)
+        before = os.times()
         start = time.monotonic()
         groups, pty = plan_suites(cargo, targets, expected)
         results = run_suites(groups, pty, env=env)
         elapsed = time.monotonic() - start
+        after = os.times()
+        print(f"Test processes: {after.children_user - before.children_user:.2f}s user CPU, "
+              f"{after.children_system - before.children_system:.2f}s system CPU")
         leaks = sorted(os.listdir(tmp.name))
     finally:
         try:

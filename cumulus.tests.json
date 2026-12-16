@@ -3673,9 +3673,9 @@
       "expect": ["rotation.handoff"]
     },
     "handoff.codex-eviction": {
-      "path": "crates/vapor-providers/src/codex.rs",
-      "before": "turns.pop_front();",
-      "after": "turns.pop_back();",
+      "path": "crates/vapor-providers/src/stage.rs",
+      "before": "self.turns.remove(oldest);",
+      "after": "self.turns.pop();",
       "expect": ["rotation.handoff"]
     },
     "handoff.claude-roles": {
@@ -4318,8 +4318,14 @@
     },
     "rotation.log-provider": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "if self.provider != ProviderKind::Codex || failure.kind != FailureKind::UsageLimit {",
-      "after": "if failure.kind != FailureKind::UsageLimit {",
+      "before": "ProviderKind::Antigravity => return None,",
+      "after": "ProviderKind::Antigravity => (),",
+      "expect": ["rotation.signals"]
+    },
+    "rotation.log-ownership": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "if !idle || self.native_id.as_deref().is_some_and(|named| named != id) {",
+      "after": "if !idle {",
       "expect": ["rotation.signals"]
     },
     "rotation.agy-message": {
@@ -7801,6 +7807,13 @@
       "path": "budgets.json",
       "before": "\"imageMiB\": 18.75",
       "after": "\"imageMiB\": 17.25",
+      "expect": ["release.archive"],
+      "expectBroken": ["release.archive"]
+    },
+    "release.gnu-total": {
+      "path": "budgets.json",
+      "before": "\"executablesMiB\": 25.25",
+      "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
