@@ -11,6 +11,7 @@ mod enrollment;
 pub mod fixture;
 mod group;
 mod journal;
+mod pairing;
 mod wire;
 
 #[cfg(test)]
@@ -20,6 +21,7 @@ pub use crypto::DeviceKeys;
 pub use enrollment::{HistoryGrant, Participant};
 pub use group::{Reader, Writer};
 pub use journal::SealedProgress;
+pub use pairing::{PairedGroup, Pairing};
 pub use wire::{Advertisement, Field, Item, new_key};
 
 use vapor_device::Hash;

@@ -1,14 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+//! The personal sync subset of signed device groups. The client and the
+//! Wasm verifier consume the same records, capabilities, and limits.
+
+use crate::{Cap, Chain, Change, Hash, ServedAt, ServedVersion, Signer, Verified, verify_fetch};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ring::signature::{ED25519, UnparsedPublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write;
-use vapor_device::{
-    Cap, Chain, Change, Hash, ServedAt, ServedVersion, Signer, Verified, verify_fetch,
-};
 
 pub const LIMIT: usize = 96 * 1024;
 const XWING_BOX: usize = 1120 + 12 + 32 + 16;
@@ -29,41 +30,48 @@ struct Packet {
     advertisements: Vec<Advertisement>,
 }
 
-#[derive(Deserialize)]
+pub const CAPABILITY: &str = "sealed-sync-v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Advertisement {
-    group_id: String,
-    head: String,
-    author: String,
-    capability: String,
-    sig: String,
+pub struct Advertisement {
+    pub group_id: String,
+    pub head: String,
+    pub author: String,
+    pub capability: String,
+    pub sig: String,
+}
+
+impl Advertisement {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "vapor.sync.capability.v1",
+            &self.group_id,
+            &self.head,
+            &self.author,
+            &self.capability,
+        ))
+        .expect("fixed tuple of strings")
+    }
 }
 
 // spec[impl sync.sealed.companion-cutover]
-fn supports_all(head: &Verified, ads: &[Advertisement]) -> bool {
+pub fn supports_all(head: &Verified, ads: &[Advertisement]) -> bool {
     let group = hex(&head.group_id().0);
     let anchor = hex(&head.hash().0);
-    head.active().count() == ads.len()
+    !ads.is_empty()
+        && head.active().count() == ads.len()
         && head.active().all(|member| {
             let id = member.device.as_str();
-            let Ok(input) = serde_json::to_vec(&(
-                "vapor.sync.capability.v1",
-                &group,
-                &anchor,
-                id,
-                "sealed-sync-v1",
-            )) else {
-                return false;
-            };
             ads.iter().any(|ad| {
                 ad.group_id == group
                     && ad.head == anchor
                     && ad.author == id
-                    && ad.capability == "sealed-sync-v1"
+                    && ad.capability == CAPABILITY
                     && ad.sig.len() == 86
                     && B64.decode(&ad.sig).is_ok_and(|sig| {
                         UnparsedPublicKey::new(&ED25519, member.sign.0)
-                            .verify(&input, &sig)
+                            .verify(&ad.signing_bytes(), &sig)
                             .is_ok()
                     })
             })
@@ -95,6 +103,9 @@ impl Replay {
 
     // spec[impl crypto.device.hybrid-box]
     pub fn accept(&mut self, wire: &[u8]) -> Option<Vec<u8>> {
+        if !(1..=LIMIT).contains(&wire.len()) {
+            return None;
+        }
         let packet: Packet = serde_json::from_slice(wire).ok()?;
         let chain = self.check(&packet.record)?;
         let head = chain.head();
@@ -203,4 +214,21 @@ impl Replay {
         self.cutoff = legacy_off;
         Some(output)
     }
+}
+
+/// Replay a complete history. Any invalid packet aborts the import. The
+/// caller must authenticate the expected group and head independently.
+/// No valid prefix, even a signed one, can substitute for the full history.
+pub fn sealed_chain(packets: &[&[u8]]) -> Option<Chain> {
+    if !(1..=32).contains(&packets.len()) {
+        return None;
+    }
+    let mut replay = Replay::default();
+    for packet in packets {
+        replay.accept(packet)?;
+    }
+    if !replay.cutoff {
+        return None;
+    }
+    replay.chain
 }

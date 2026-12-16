@@ -55,9 +55,9 @@
   },
   "event.forum": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, state.rs, forum_events.rs, and the Mission supervisor. The daemon connects the store switch before processing changes. A synced answer records the transition after applying the change. The replay produced zero events with the switch off and one with it on, without author or message text. Two restarts kept the count. Enabling the switch recovered the missing event for an active Mission waiting for fuel and none for a paused Mission. Both spec statements are proposals.",
-    "fingerprint": "4ace5bef963b5843fa4f037ee3de0ec3434973600f1b04cfca06dc773ad01cfe"
+    "date": "2026-12-16",
+    "evidence": "forum_answers.rs 42701f74805b keeps the event in the transaction with the answer. Store tests covered the disabled trigger, local and synced answers, absence of names and messages, rollback, and startup reconciliation. The relay version records a clock and an optional ID without copying an answer.",
+    "fingerprint": "28da1ba603fc2c60ef380472cac719976707d78663e964ab7463d04745f09742"
   },
   "event.log": {
     "assessment": "supported",
@@ -103,9 +103,9 @@
   },
   "field.management": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At a4945c8 the person routes and pass checks separated grant management from reads. A temporary Rust store accepted a grant retry before revocation and refused it after revocation and reopening. The primary restore tests denied the earlier pass, quarantined the old observation, and accepted a new one.",
-    "fingerprint": "f476d09772382cc7869d4255a50438004753e4253ac43206489bef0a339ce3d6"
+    "date": "2026-12-16",
+    "evidence": "session_views.rs blob 9fe19a00f3d3 preserves the Field grant reset on a mismatched stamp. The workspace tests exercised person and pass routes, replay after revocation, completed passes, and quarantine after restoring only the primary. A new observation succeeded while the earlier one stayed unavailable.",
+    "fingerprint": "2c09b65c5562db0ce0fc80cc28baccd9bdc539570615db8988d5380368fa0d42"
   },
   "field.portable-app": {
     "assessment": "supported",
@@ -295,9 +295,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294, notification_cli.rs, mission_checkpoint.rs, missions.rs, schema_inputs.rs, and the lifecycle replay. The guide command and two retries through ask and ask-question returned the same ID. Adding --no-wait to --forum failed. An unrelated project could neither read nor answer the question. The next pass received the answer once after resume with the switch off and on. A grant after recovery delivered it once. Store tests cover stale answers, cursor replay, and concurrent answers.",
-    "fingerprint": "918b59c8400e51dc5ffe922050b27d827854b30773778bb29243955d91a25d0d"
+    "date": "2026-12-16",
+    "evidence": "forum_answers.sql 3e3f65ddcd54 and receipts.rs adeab60aabc0. Store tests exercised competing and rejected choices, pauses, signed cutoff, both wake paths, and lost receipts. In a database from 6bc01e3b the pending answer survived upgrade and the relay merge function accepted its successor after confirmation. The lifecycle replay resumed with one successor after a paused answer.",
+    "fingerprint": "4f644a767a2a4ce42faf688479facc633b5fe33520d1df4554a6181b599b768e"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -427,9 +427,9 @@
   },
   "pool.ranking": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "crates/vapor-core/src/ranking.rs, proofs/VaporProofs/Ranking.lean; cargo test -p vapor-core (326 passed), proofs/check.sh (axiom audit and differential oracle passed), cargo test -p vapor --lib readme_claude_launch (passed): expired quota windows rank as Unknown instead of Spare while active pacing, 90% 5-hour demotion, drain vs spread, and missing-usage eligibility stay unchanged.",
-    "fingerprint": "3cff3c187bd88e1c7ee40730aa49aee2a3513531bfeeb1033dbb1be2d3632535"
+    "date": "2026-12-16",
+    "evidence": "state.rs blob 634539a2b610 records lease origin after the ledger choice. health.rs and lease.rs retain the eligibility, provider, and usage checks. Both Claude harness orders at 35, 89, 90, and 95 percent under sequential and spread, plus reset, unknown usage, and an active session passed. Workspace launcher tests and the daemon_api hook replay passed.",
+    "fingerprint": "28931bb468b0b7d49cb8b85a9ad4e6e610ee6daf9cb17639f006f8ce6fd62806"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -451,21 +451,21 @@
   },
   "recovery.queue": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Compared the guide with the built sync help. The CLI parser and private export tests passed, including an occupied file. Both vapord management tests rejected scoped access and a stale answer choice. The queue test showed a scrubbed export, a retry, and disabled sync. Status omits answer text. The status test for malformed edits and packages held for review showed manual review without an export action. Two devices choosing the same answer unblocked one Mission after receipt and pull in either order. A second choice could not replace the pending base.",
-    "fingerprint": "8264460f7e7157a0abab241ecf904b4e92b25a6a54527f3ff4f26d87c5553646"
+    "date": "2026-12-16",
+    "evidence": "management.rs 1b67f4037bb7 and sync_cli.rs 08a5cebbe430. The 20 daemon sync and 12 CLI tests covered scoped refusal, private export, stale choices, retry, status with sync off, and hiding answer text. Separate tests blocked a preview write and removed the grant table. Live content remained visible in status. A moved database made its permission unknown.",
+    "fingerprint": "2450d8313c1126ebd615f5d379d422f17fb4f9073cb2029a1bbc9f4c4cf9bada"
   },
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I compared the four releaseTargets and Trail’s 6 MiB limit with docs/mission-delivery.md and ran release_limits. Both archive modes verify sizes before consumer tests. With hard-linked commands and a separate plugin host, all four targets passed at their caps. Each runtime, combined size and Trail size failed individually one byte over. CI run 49816356909 supplied the x86_64 Linux measurements.",
-    "fingerprint": "a04f15b212cf26cf2b68d03bbfc6bed53435d972445f60cbe1d5905d48ca5e82"
+    "evidence": "At fd2b3745 with sizes from CI run 49687560536 (72adb3e5), scripts/runtime-sizes.py accepted synthetic GNU, both musl, and Apple silicon packages at each updated limit and rejected one byte above each runtime, combined, or 6 MiB Trail cap. The synthetic command names shared one inode and the plugin host used another. cargo test -p vapor --test release_limits passed 2 of 2 and the guide table matches the jq output. The GNU runtime and plugin host measured 25,959,256 bytes, within 25 MiB. Historical measurements are unchanged. The limits include headroom for commits after the measured run and are confirmed by CI on the pushed commit.",
+    "fingerprint": "09a1b8c9ca08a94c82cccdddb4c56f1849adaf1e957ba2764abffd023efffd26"
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At 2a15e774 with sizes from CI run 49611259759, checked the guide against budgets.json, scripts/check-budgets.sh, and scripts/runtime-sizes.py. The CLI share limit is 7.625 MiB and the daemon share limit is 10.875 MiB. With separate builds saving 11 and 12 bytes, the fixture subtracted 5 and 6 bytes respectively from each role. It counted the shared image once and the separate plugin host once.",
-    "fingerprint": "eb32e4f99878b8876bb7b6327eb6a9f48e6bab9cf104dedfc19042cdb150d2d9"
+    "date": "2026-12-16",
+    "evidence": "At fd2b3745 with sizes from CI run 49687560536, compared docs/mission-delivery.md with budgets.json: the CLI share limit is 7.625 MiB and the daemon share limit is 11.25 MiB (10.942318 MiB measured). scripts/check-budgets.sh and the share arithmetic in scripts/runtime-sizes.py are unchanged from the previous review, which exercised odd and even savings.",
+    "fingerprint": "93569acdc69157e0a27b521300f72c6d4f828a4f089375f5dce1178eed5be0de"
   },
   "reset.background": {
     "assessment": "supported",
@@ -545,11 +545,23 @@
     "evidence": "Against 29b4f7de, traced the terminal reader and confirmed request paths. The workspace tests covered invitations, private copies, offers, addresses, audience changes, and retries. The final_departure_warns regression failed on 9d2d9cbc and passed with the last-member warning. The deletion matches the departure trigger in vaportown/vaportown at acbc749f, migration 0008. bash scripts/test-cumulus-field.sh verified the isolated Field evidence claims.",
     "fingerprint": "d9a6b8778a5d1d53351497fa4ce8779c0a01366de7afb0ed5bbe493d80a7a0bf"
   },
+  "sync.live-relay": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "relay.rs blob 3474432b4d55 and privacy.rs 2a272bb84366 read authority after worker handoff. The 44 relay tests covered WebSocket discovery, private edits, lag, reconnect, cutoff between polls, and RPCs. Service tests checked a different installation and changed identity. Disposable launchd and systemd fixtures covered reinstall, restart, and withdrawal.",
+    "fingerprint": "cd349c7dfca11943ddb437c047640eb8dc43f9cd8934d969b84bf9a9730a0d84"
+  },
+  "sync.reviewed-uploads": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "uploads.rs blob 0811c1cb0ba5, uploads.sql 336ffbcf9ec9, and push.rs apply the preview high-water and recheck the stamp, sources, and exact rows before each object and page. Store tests passed 4,000 generated histories, late classification, a split request with a retried source, pause, file replacement, and restore. CLI and daemon tests exercised choice, refusal, preview failure, and a separate live permission read in management.rs 1b67f4037bb7.",
+    "fingerprint": "0ac0f119d586a9bcaf7e3d366cbb231b42ce277abf2b291aded8d701111c118f"
+  },
   "sync.session-row": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor 059435b5 with the icon repair change passed 38 store tests, including sent_text_tests, the shared facet fixture, and blob tests. The relay session filters at vaportown 84a9af4a passed 40 tests. Compared scrub.rs, sync_blobs.rs, session-fields.ts, and the Cloud Relay guide on December 15, 2026. The local pinned title stays local. The stored row uses the neutral title with the pin off and omits free text. Session art admits a typed digest, glyph, and accent. Live traffic and separate uploads can carry data absent from the row.",
-    "fingerprint": "db361cfd65d29041248d2c510a4489e4232960fe500ad468b93e128a67bf6332"
+    "date": "2026-12-16",
+    "evidence": "At fd2b3745. cargo test -p vapor-store --lib sent_text passed 14 of 14, including the pinned title replaced by 'Session on another computer' in the outgoing row. cargo test -p vapord --lib relay::privacy passed 15 of 15: a connection without --relay-content sends IDs, status, and usage, publishes a local hostname under the host ID, and returns 403 for dispatch. The README rows for --relay and --relay-content were compared with Reply::for_request and vapord --help. The hosted Cloud Relay guide was not rechecked.",
+    "fingerprint": "d0ba53faf9440b1fca2c4c9ac7b3d7f5901ec2cc694f4fe785ef2f68293a2720"
   },
   "telemetry.consent": {
     "assessment": "supported",

@@ -21,6 +21,7 @@ use crate::state::{DaemonState, local_hostname};
 use tokio::sync::watch;
 use vapor_core::RoutingPolicy;
 use vapor_proto::HostId;
+use vapor_providers::host_identity::RelayGrant;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7845";
 const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(5);
@@ -39,9 +40,35 @@ struct CliConfig {
     plugins_dir: Option<PathBuf>,
     reset_hook: Option<String>,
     relay: bool,
+    relay_content: bool,
+    grant: Option<RelayGrant>,
     relay_url: Option<String>,
     show_help: bool,
     sync: bool,
+}
+
+impl CliConfig {
+    fn sharing(
+        &self,
+        supervised: bool,
+        saved: Option<&crate::relay::CloudConfig>,
+        installation: &str,
+    ) -> bool {
+        if !self.relay_content {
+            return false;
+        }
+        let Some(expected) = self.grant else {
+            // A bare flag is a choice for one foreground launch. An older
+            // service has no record of which account the person approved.
+            return !supervised;
+        };
+        let current = saved
+            .filter(|saved| saved.host_id.as_deref() == Some(installation))
+            .and_then(|saved| {
+                RelayGrant::for_account(&saved.relay_url, installation, saved.user_id.as_deref()?)
+            });
+        current == Some(expected)
+    }
 }
 
 fn parse_args<I>(args: I) -> Result<CliConfig, String>
@@ -109,6 +136,12 @@ where
             "--relay" => {
                 cfg.relay = true;
             }
+            "--relay-content" if !cfg.relay_content => cfg.relay_content = true,
+            value if value.starts_with("--relay-content=") && !cfg.relay_content => {
+                cfg.grant =
+                    Some(RelayGrant::parse(value).ok_or("Invalid installed relay choice.")?);
+                cfg.relay_content = true;
+            }
             "--relay-url" => {
                 let val = iter
                     .next()
@@ -126,7 +159,83 @@ where
             }
         }
     }
+    if cfg.relay_content && !cfg.relay {
+        return Err("Use --relay-content only with --relay or --sync.".into());
+    }
     Ok(cfg)
+}
+
+/// The line logged when the relay starts, so the log shows which mode this host runs in.
+fn relay_notice(content: bool) -> &'static str {
+    if content {
+        "--relay-content lets the relay read live prompts, paths, and other content. Restart without it to share status only."
+    } else {
+        "this host shares status only through the relay. Remote dispatch, Forum answers, and Mission steering need --relay-content."
+    }
+}
+
+#[test]
+fn relay_start_logs_one_line_for_either_mode() {
+    let status = relay_notice(false);
+    assert!(status.contains("shares status only"), "{status}");
+    assert!(status.contains("--relay-content"), "{status}");
+    let content = relay_notice(true);
+    assert!(content.contains("read live prompts"), "{content}");
+    assert_ne!(status, content);
+    for line in [status, content] {
+        assert!(!line.contains('\n'));
+    }
+}
+
+#[test]
+fn a_supervised_content_choice_requires_the_same_saved_sign_in() {
+    use vapor_providers::host_identity::RelayGrant;
+    let grant = RelayGrant::for_account("https://relay.invalid", "host", "user").unwrap();
+    let arg = grant.argument();
+    let config = parse_args(["--relay".to_string(), arg.clone()]).unwrap();
+    let mut saved = crate::relay::CloudConfig {
+        relay_url: "https://relay.invalid".into(),
+        token: "fixture".into(),
+        host_id: Some("host".into()),
+        user_id: Some("user".into()),
+        device_id: None,
+        email: None,
+    };
+    let allowed = |saved: &crate::relay::CloudConfig| config.sharing(true, Some(saved), "host");
+    assert!(allowed(&saved));
+    assert!(!config.sharing(true, None, "host"));
+    // An environment override cannot carry a copied service to a new host.
+    assert!(!config.sharing(true, Some(&saved), "different-host"));
+    saved.user_id = Some("another-user".into());
+    assert!(!allowed(&saved));
+    saved.user_id = None;
+    assert!(!allowed(&saved));
+    saved.user_id = Some("user".into());
+    saved.host_id = Some("another-host".into());
+    assert!(!allowed(&saved));
+    saved.host_id = Some("host".into());
+    saved.relay_url = "https://other.invalid".into();
+    assert!(!allowed(&saved));
+    let direct = parse_args(["--relay".to_string(), "--relay-content".to_string()]).unwrap();
+    assert!(!direct.sharing(true, Some(&saved), "host"));
+    assert!(direct.sharing(false, None, "host"));
+    for repeated in ["--relay-content".to_string(), arg.clone()] {
+        assert!(parse_args(["--relay".to_string(), arg.clone(), repeated]).is_err());
+    }
+    assert!(parse_args([arg]).is_err());
+}
+
+#[test]
+fn relay_content_requires_a_separate_explicit_choice() {
+    let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
+    assert!(parse(&["--relay-content"]).is_err());
+    assert!(parse(&["--relay-url", "https://relay.invalid", "--relay-content"]).is_err());
+    for mode in ["--relay", "--sync"] {
+        assert!(!parse(&[mode]).unwrap().relay_content);
+        assert!(parse(&[mode, "--relay-content"]).unwrap().relay_content);
+        assert!(parse(&["--relay-content", mode]).is_ok());
+        assert!(parse(&[mode, "--relay-content", "--relay-content"]).is_err());
+    }
 }
 
 fn print_help() {
@@ -142,8 +251,9 @@ fn print_help() {
              --plugins-dir <path>          Directory containing lifecycle plugin manifests\n    \
              --probe-interval-secs <secs>  Background usage probe interval in seconds (default: {DEFAULT_PROBE_INTERVAL_SECS}, 0 disables)\n    \
              --auth-token <token>          Require Authorization: Bearer <token> on /v1/* endpoints (env: VAPOR_AUTH_TOKEN)\n    \
-             --relay                       Connect outbound to Vapor Cloud Relay (auto-reads ~/.config/vapor/cloud.json)\n    \
-             --sync                        Replicate local tasks and Forum data to your linked Pro account\n    \
+             --relay                       Share IDs, status, and usage through Vapor Cloud Relay, and accept harness and fuel pool commands\n    \
+             --relay-content               Allow the relay to read live prompts, paths, and other content for this launch with --relay or --sync\n    \
+             --sync                        Connect to the relay and pull account edits. Review uploads with vapor sync preview\n    \
              --relay-url <url>             Cloud Relay base URL (env: VAPOR_RELAY_URL, default: {DEFAULT_RELAY_URL})\n    \
              --relay-token <token>         Cloud Relay Bearer token (env: VAPOR_RELAY_TOKEN)\n    \
              -h, --help                    Print help\n    \
@@ -235,7 +345,7 @@ mod shutdown {
 
 /// Serves until a stop signal (`Ok(false)`) or until the daemon should restart into an
 /// installed release (`Ok(true)`).
-async fn run(cfg: CliConfig) -> Result<bool, String> {
+async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -254,6 +364,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
 
     let auth_token = cfg
         .auth_token
+        .take()
         .or_else(|| std::env::var("VAPOR_AUTH_TOKEN").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -284,6 +395,14 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
         None
     };
 
+    // A command-line or environment credential has no saved account to
+    // compare with an installed choice. Never infer one from a nearby file.
+    let from_saved = cfg.relay_token.is_none() && env_relay_token.is_none();
+    let content = cfg.sharing(
+        std::env::var_os(crate::update::SUPERVISOR_ENV).is_some(),
+        cloud_cfg.as_ref().filter(|_| from_saved),
+        &install_host_id.0,
+    );
     // Whether the relay token came from cloud.json, which a later `vapor login` rewrites.
     let mut token_from_cloud = false;
     let relay_config = if relay_requested {
@@ -294,7 +413,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
             .filter(|url| !url.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_RELAY_URL.to_string());
         let origin = crate::relay::http_to_ws_origin(&relay_url)?;
-        token_from_cloud = cfg.relay_token.is_none() && env_relay_token.is_none();
+        token_from_cloud = from_saved;
         let token = cfg
             .relay_token
             .or(env_relay_token)
@@ -353,6 +472,15 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
 
     if let Some(ref relay) = relay_config {
         state = state.with_host_id(HostId(relay.host_id.clone()));
+        let mut activity = state.sync_activity();
+        activity.relay_enabled = true;
+        activity.relay_content = content;
+        if cfg.relay_content && !content {
+            eprintln!(
+                "vapord: The installed relay choice does not match this sign-in. Run `vapor daemon install --relay-content` to allow content for this account."
+            );
+        }
+        eprintln!("vapord: {}", relay_notice(content));
     }
     let plugins_dir = cfg
         .plugins_dir

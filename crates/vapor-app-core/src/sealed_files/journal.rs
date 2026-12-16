@@ -74,7 +74,7 @@ fn attached(anchor: &Anchor) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 impl Client<'_> {
-    fn check_writer(&self, writer: &Writer<'_>) -> Result<()> {
+    pub(super) fn check_writer(&self, writer: &Writer<'_>) -> Result<()> {
         self.current().ok_or(Error::Denied)?;
         if writer.author() != self.reader.author() || writer.head() != self.reader.head() {
             return Err(Error::Denied);
@@ -245,6 +245,29 @@ impl Client<'_> {
             id,
             &encoded,
         )
+    }
+
+    pub(super) fn upload_target(&self, origin: Origin<'_>, anchor: &Anchor) -> Result<Field> {
+        let field = self.attachment_target(origin, anchor)?;
+        if field.table_name != "file" || field.col_name != "manifest" {
+            return Err(Error::Invalid);
+        }
+        Ok(field)
+    }
+
+    pub(super) fn attachment_target(&self, origin: Origin<'_>, anchor: &Anchor) -> Result<Field> {
+        let bytes = self.cache.target(
+            &Sender {
+                client: self,
+                origin,
+                prior: None,
+                review: None,
+            },
+            anchor,
+        )?;
+        let (field, _) = Target::decode(&bytes)?;
+        destination(&field, &self.reader.author())?;
+        Ok(field)
     }
 
     /// Repair a lost cache receipt offline, even after a key rotation or

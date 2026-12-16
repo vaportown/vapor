@@ -1594,13 +1594,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
-      "after": "| Linux ARM64 (musl) | 15 | 22.5 |",
+      "before": "| Linux ARM64 (musl) | 16.25 | 22.75 |",
+      "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 15.875",
+      "before": "\"imageMiB\": 16.25",
       "after": "\"imageMiB\": 14.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -2966,7 +2966,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 22.5",
+      "before": "\"executablesMiB\": 22.75",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -4394,7 +4394,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 10.875",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 11.25",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -5648,8 +5648,8 @@
     },
     "field.grant-restore": {
       "path": "crates/vapor-store/src/session_views.rs",
-      "before": "if fresh || tx.query(VALID_EPOCH, &[])?.is_empty()",
-      "after": "if fresh",
+      "before": "let reset = fresh || tx.query(VALID_EPOCH, &[])?.is_empty();",
+      "after": "let reset = fresh;",
       "expect": ["field.management"],
       "expectBroken": ["field.management"]
     },
@@ -7805,14 +7805,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.5",
+      "before": "\"imageMiB\": 18.75",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.25",
+      "before": "\"executablesMiB\": 27.5",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -7840,7 +7840,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
+      "before": "| Linux ARM64 (musl) | 16.25 | 22.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
@@ -7868,7 +7868,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "10.875 MiB for the daemon share",
+      "before": "11.25 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"
@@ -8883,6 +8883,55 @@
       "before": "typing or deciding",
       "after": "asleep or deciding",
       "expect": ["messaging.fallback"]
+    },
+    "sync.choices-before-push": {
+      "path": "crates/vapor-store/src/replication/push.rs",
+      "before": "permit.check(db, &request.ops)?;",
+      "after": "drop(&request.ops);",
+      "expect": ["sync.reviewed-uploads"],
+      "expectBroken": ["sync.reviewed-uploads"]
+    },
+    "sync.choices-before-object": {
+      "path": "crates/vapor-store/src/replication/push.rs",
+      "before": "permit.check_blob(db, &request.ops[..i], op)?;",
+      "after": "drop(&request.ops[..i]);",
+      "expect": ["sync.reviewed-uploads"],
+      "expectBroken": ["sync.reviewed-uploads"]
+    },
+    "sync.choice-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "A copied database needs a new review.",
+      "after": "A copied database keeps every approval.",
+      "expect": ["sync.reviewed-uploads"]
+    },
+    "sync.choices-nearby": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "To compare answers, run",
+      "after": "To list the competing answers, run",
+      "expect": ["recovery.queue"]
+    },
+    "sync.account-comparison": {
+      "path": "crates/vapord/src/command.rs",
+      "before": "current == Some(expected)",
+      "after": "current.is_some()",
+      "expect": ["sync.live-relay"],
+      "expectBroken": ["sync.live-relay"]
+    },
+    "sync.account-qualifier": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "for the same Vapor sign-in, relay, and host",
+      "after": "for any account on this host",
+      "expect": ["sync.live-relay"]
+    },
+    "sync.account-nearby": {
+      "kind": "document",
+      "path": "README.md",
+      "before": "Its repository, URL, and detail are empty.",
+      "after": "It omits the URL.",
+      "expect": ["sync.session-row"]
     },
     "integration.relay-title": {
       "path": "crates/vapor-store/src/scrub.rs",

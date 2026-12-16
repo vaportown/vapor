@@ -29,6 +29,18 @@ pub struct SyncIssue {
     pub retryable: bool,
 }
 
+const INVALID_KEY: &str = "invalid queued key";
+
+/// Reasons that a retry cannot clear. The stored row has to change first.
+const PERMANENT: &str = "('package needs review','invalid queued columns','invalid queued envelope','invalid queued key')";
+
+fn facet_key(pk: &str) -> bool {
+    serde_json::from_str::<[String; 3]>(pk).is_ok_and(|[kind, id, name]| {
+        crate::facets::validate_key(&kind, &id, &name).is_ok()
+            && serde_json::to_string(&[&kind, &id, &name]).is_ok_and(|canonical| canonical == pk)
+    })
+}
+
 // spec[impl sync.never.prompt]
 pub(crate) fn queued_op(row: &SqlRow) -> Result<SyncOp, &'static str> {
     let columns: Vec<String> = row.json(7).map_err(|_| "invalid queued columns")?;
@@ -40,6 +52,11 @@ pub(crate) fn queued_op(row: &SqlRow) -> Result<SyncOp, &'static str> {
     let table = row.get_string(2);
     let pk = row.get_string(3);
     let op = row.get_string(4);
+    // A key is sent as written. Rows queued before facet keys were checked
+    // can hold a local path where an identifier belongs.
+    if namespace == "core" && table == "core_record_facets" && !facet_key(&pk) {
+        return Err(INVALID_KEY);
+    }
     let hlc = HlcStamp(row.get_string(5));
     if namespace == "plugin:forum" && op == "upsert" {
         // Some v1 triggers encoded the per-field clock object as JSON text.
@@ -165,12 +182,13 @@ impl VaporStore {
     ) -> Result<Vec<SyncIssue>, String> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let rows = guard.conn.query(
-            "SELECT q.local_seq,q.namespace,q.table_name,q.pk,d.reason,
-                    d.reason NOT IN ('package needs review','invalid queued columns','invalid queued envelope')
+            &format!(
+                "SELECT q.local_seq,q.namespace,q.table_name,q.pk,d.reason,d.reason NOT IN {PERMANENT}
              FROM _vapor_sync_deferred d JOIN _vapor_outbox q USING(local_seq) WHERE q.local_seq>?2
              UNION ALL
              SELECT local_seq,namespace,table_name,pk,reason,0 FROM _vapor_sync_conflicts WHERE local_seq>?2
-             ORDER BY 1 LIMIT ?1",
+             ORDER BY 1 LIMIT ?1"
+            ),
             &[i64::try_from(limit).unwrap_or(i64::MAX).into(), after_seq.into()],
         )?;
         Ok(rows
@@ -217,13 +235,15 @@ impl VaporStore {
     pub fn retry_sync_issue(&self, seq: i64) -> Result<bool, String> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let count = guard.conn.execute(
-            "DELETE FROM _vapor_sync_deferred
-             WHERE reason NOT IN ('package needs review','invalid queued columns','invalid queued envelope')
+            &format!(
+                "DELETE FROM _vapor_sync_deferred
+             WHERE reason NOT IN {PERMANENT}
              AND (local_seq=?1 OR local_seq IN (
                 SELECT local_seq FROM _vapor_sync_flags WHERE deferred_group=(
                     SELECT deferred_group FROM _vapor_sync_flags WHERE local_seq=?1
                 )
-             ))",
+             ))"
+            ),
             &[seq.into()],
         )?;
         Ok(count > 0)

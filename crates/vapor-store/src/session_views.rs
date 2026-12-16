@@ -72,8 +72,15 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
         // A restored primary store might predate a launch. Keep spent hashes separate
         // from the resettable grants. Never put prompt or task data in the witness.
         tx.exec_batch("CREATE TABLE IF NOT EXISTS view_witness.spent_launch_v1(
-                       digest TEXT PRIMARY KEY) WITHOUT ROWID;")?;
-        if fresh || tx.query(VALID_EPOCH, &[])?.is_empty() {
+                       digest TEXT PRIMARY KEY) WITHOUT ROWID;
+                       CREATE TABLE IF NOT EXISTS view_witness.sync_denials_v1(
+                       key TEXT PRIMARY KEY) WITHOUT ROWID;")?;
+        let reset = fresh || tx.query(VALID_EPOCH, &[])?.is_empty();
+        tx.exec_batch(ADVANCE_WITNESS)?;
+        if !anonymous {
+            crate::replication::uploads::reopen(tx, reset)?;
+        }
+        if reset {
             // This is also how a fresh database, a missing witness or an interrupted commit
             // recovers. Forget both prepared and accepted interests before issuing new grants.
             // On an empty store there is nothing to revoke. Preparing these
@@ -90,7 +97,6 @@ pub(super) fn open_authority(conn: &SqliteConn) -> Result<(), String> {
             }
             tx.exec_batch(RESET_EPOCH)?;
         }
-        tx.exec_batch(ADVANCE_WITNESS)?;
         Ok(())
     })
 }

@@ -16,7 +16,8 @@ use zeroize::Zeroizing;
 
 const MAX_CLEAR: usize = 4096;
 const MAX_COUNTER: u64 = (1 << 53) - 1;
-const CAPABILITY: &str = "sealed-sync-v1";
+pub use vapor_device::sealed_profile::Advertisement;
+use vapor_device::sealed_profile::CAPABILITY;
 
 /// Allocate once when creating a private record. Retain the opaque key in the
 /// local mapping even when the title, folder, or project is renamed.
@@ -240,45 +241,6 @@ impl Reader<'_> {
     /// An idle or windowed replica is still a member. Consent is specific to
     /// this group head. Never infer a capability from an empty cursor set.
     pub fn all_support_sealing(&self, members: &[Advertisement]) -> bool {
-        let active = self.chain.head();
-        if active.active().count() != members.len() || members.is_empty() {
-            return false;
-        }
-        active.active().all(|m| {
-            members.iter().any(|adv| {
-                adv.capability == CAPABILITY
-                    && adv.author == m.device.as_str()
-                    && adv.group_id == self.group_id()
-                    && adv.head == self.head()
-                    && adv.sig.len() == 86
-                    && B64.decode(&adv.sig).is_ok_and(|sig| {
-                        UnparsedPublicKey::new(&ED25519, m.sign.0)
-                            .verify(&adv.signing_bytes(), &sig)
-                            .is_ok()
-                    })
-            })
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Advertisement {
-    pub group_id: String,
-    pub head: String,
-    pub author: String,
-    pub capability: String,
-    pub sig: String,
-}
-
-impl Advertisement {
-    fn signing_bytes(&self) -> Vec<u8> {
-        bytes((
-            "vapor.sync.capability.v1",
-            &self.group_id,
-            &self.head,
-            &self.author,
-            &self.capability,
-        ))
+        vapor_device::sealed_profile::supports_all(self.chain.head(), members)
     }
 }

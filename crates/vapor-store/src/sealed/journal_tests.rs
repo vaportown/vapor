@@ -4,6 +4,86 @@
 use super::*;
 use crate::sealed::tests::Fixture;
 
+// spec[verify crypto.sync.opaque-keys-and-blobs]
+#[test]
+fn detached_primary_cannot_keep_authorizing_sealed_access() {
+    let fixture = Fixture::new();
+    let dir = std::env::temp_dir().join(format!(
+        "vapor-detached-{}-{}",
+        std::process::id(),
+        crate::now_ms_system()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("primary.db");
+    {
+        let db = VaporStore::open(&file, "device").unwrap();
+        bind(&db, &fixture);
+        let reader = fixture.reader();
+        assert!(db.sealed_head_matches(&reader));
+        // Some platforms prevent moving a database that has an open handle.
+        if std::fs::rename(&file, dir.join("moved.db")).is_ok() {
+            assert!(!db.sealed_head_matches(&reader));
+            assert!(db.sealed_progress(&reader).is_err());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+// spec[verify sync.sealed.companion-cutover]
+#[test]
+fn verified_cutover_blocks_legacy_in_the_same_transaction_as_the_head() {
+    use crate::replication::UploadKind;
+    use crate::sealed::fixture::{clock, pair};
+    use vapor_device::ServedAt;
+    let (chain, a, b) = pair();
+    let first = Writer::new(&chain, &a).unwrap();
+    let second = Writer::new(&chain, &b).unwrap();
+    let ads = [first.advertise(), second.advertise()];
+    let cutoff = first.end_legacy(&ads, clock(3), ServedAt(3)).unwrap();
+    let sealed = Reader::new(&cutoff, &a).unwrap();
+    let db = VaporStore::open_in_memory("journal").unwrap();
+    db.bind_sync_account("https://relay.invalid/", "test")
+        .unwrap();
+    let is_off = || {
+        let guard = db.inner.lock().unwrap();
+        !guard
+            .conn
+            .query("SELECT 1 FROM _vapor_meta WHERE key='sync_legacy_off'", &[])
+            .unwrap()
+            .is_empty()
+    };
+    db.pin_sealed_head(first.reader(), None).unwrap();
+    db.forum_post("fixture", None, "title", "author", "private body", 4)
+        .unwrap();
+    let prior = db.sync_upload_preview().unwrap();
+    assert!(!prior.legacy_off);
+    let selection = db
+        .set_sync_uploads(&prior.revision, &[UploadKind::Forum], &[])
+        .unwrap();
+    assert!(db.has_approved_ops().unwrap());
+    assert!(!is_off());
+    assert!(db.pin_sealed_head(&sealed, Some("stale")).is_err());
+    assert!(!is_off());
+    db.pin_sealed_head(&sealed, Some(&first.head())).unwrap();
+    assert!(is_off());
+    let protected = db.sync_upload_preview().unwrap();
+    assert!(protected.legacy_off);
+    assert!(!db.has_approved_ops().unwrap());
+    assert!(!db.has_sendable_ops().unwrap());
+    assert_eq!(db.outbox_len().unwrap(), 2);
+    for revision in [&selection.revision, &protected.revision] {
+        assert!(
+            db.set_sync_uploads(revision, &[UploadKind::Forum], &[])
+                .is_err()
+        );
+    }
+    assert!(
+        db.pin_sealed_head(first.reader(), Some(&sealed.head()))
+            .is_err()
+    );
+    assert!(is_off());
+}
+
 fn bind(db: &VaporStore, f: &Fixture) {
     db.bind_sync_account("https://relay.invalid/", "test")
         .unwrap();
@@ -14,6 +94,72 @@ fn store(f: &Fixture) -> VaporStore {
     let db = VaporStore::open_in_memory("journal").unwrap();
     bind(&db, f);
     db
+}
+
+// spec[verify files.sync.encrypted-blocks+2]
+#[test]
+fn only_the_winning_file_in_a_verified_prefix_is_delivered() {
+    let f = Fixture::new();
+    let db = store(&f);
+    let reader = f.reader();
+    let stage = |key: &str, ms| {
+        let field = Field {
+            table_name: "file".into(),
+            col_name: "manifest".into(),
+            pk: key.repeat(64),
+            blob_refs: vec!["1".repeat(64)],
+            ..f.field(ms)
+        };
+        db.queue_sealed_field(&f.writer(), field, b"reference")
+            .unwrap()
+    };
+    let b = stage("b", 1);
+    let a = stage("a", 2);
+    assert!(!db.sealed_delivered(&reader, &b).unwrap());
+    assert!(db.sealed_files_after(&reader, None, 1).unwrap().is_empty());
+    assert!(db.receive_sealed(&reader, &[(2, a.clone())], 5, 5).is_err());
+    assert!(!db.sealed_delivered(&reader, &a).unwrap());
+    db.receive_sealed(&reader, &[(1, b.clone()), (2, a.clone())], 5, 5)
+        .unwrap();
+    assert!(db.sealed_delivered(&reader, &b).unwrap());
+    let mut wrong = b.clone();
+    wrong.sig.clear();
+    assert!(!db.sealed_delivered(&reader, &wrong).unwrap_or(false));
+    assert_eq!(
+        db.sealed_files_after(&reader, None, 1).unwrap(),
+        std::slice::from_ref(&a)
+    );
+    assert_eq!(
+        db.sealed_files_after(&reader, Some(&a.field.pk), 2)
+            .unwrap(),
+        std::slice::from_ref(&b)
+    );
+    assert!(db.sealed_files_after(&reader, None, 0).is_err());
+    assert!(db.sealed_files_after(&reader, None, 101).is_err());
+    assert!(db.sealed_files_after(&reader, Some("a"), 1).is_err());
+    let next = stage("a", 3);
+    assert!(!db.sealed_delivered(&reader, &a).unwrap());
+    assert!(!db.sealed_delivered(&reader, &next).unwrap());
+    assert_eq!(db.sealed_files_after(&reader, None, 10).unwrap(), [b]);
+    db.receive_sealed(&reader, &[(3, next.clone())], 5, 5)
+        .unwrap();
+    assert!(db.sealed_delivered(&reader, &next).unwrap());
+    assert_eq!(
+        db.sealed_files_after(&reader, None, 1).unwrap(),
+        std::slice::from_ref(&next)
+    );
+    // A tombstone hides the old manifest without consuming a slot.
+    let mut retired = next.field;
+    retired.blob_refs.clear();
+    retired.col_hlc = f.field(4).col_hlc;
+    let delete = db
+        .queue_sealed_field(&f.writer(), retired, b"retired")
+        .unwrap();
+    db.receive_sealed(&reader, &[(4, delete)], 5, 5).unwrap();
+    assert_eq!(
+        db.sealed_files_after(&reader, None, 1).unwrap()[0].field.pk,
+        "b".repeat(64)
+    );
 }
 
 fn peer(f: &Fixture, ms: u64, previous: Option<&Item>) -> Item {

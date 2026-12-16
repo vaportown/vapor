@@ -316,6 +316,21 @@ pub fn is_private(metadata: &Metadata) -> Option<bool> {
     }
 }
 
+/// The device and inode of a regular file, where the platform exposes both.
+/// Writes to that file keep its identity. Copying the bytes creates another file.
+pub fn file_identity(metadata: &Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -345,6 +360,23 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn a_regular_file_keeps_its_identity_across_writes_but_a_copy_has_its_own() {
+        let root = temp("identity");
+        let id = |path: &Path| file_identity(&std::fs::metadata(path).unwrap());
+        let source = root.0.join("original");
+        let copy = root.0.join("copy");
+        let mut file = open(&source, Create::New).unwrap();
+        file.write_all(b"one").unwrap();
+        let first = id(&source).unwrap();
+        file.write_all(b"two").unwrap();
+        let mut other = open(&copy, Create::New).unwrap();
+        std::io::copy(&mut File::open(&source).unwrap(), &mut other).unwrap();
+        assert_eq!(id(&source), Some(first));
+        assert_ne!(id(&copy).unwrap(), first);
+        assert_eq!(id(&root.0), None);
     }
 
     #[test]

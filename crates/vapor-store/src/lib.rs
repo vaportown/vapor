@@ -191,6 +191,10 @@ struct StoreInner {
     fuel_previews: fuel_field::Previews,
 }
 
+/// The refusal for a store pinned to another relay or account. A caller can
+/// tell it from a storage failure, which says nothing about the account.
+pub const OTHER_SYNC_ACCOUNT: &str = "this database belongs to a different sync account or relay";
+
 // Replace the trigger atomically. Keep the v2 marker so an older installation
 // reuses these triggers without installing a second, conflicting one.
 fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
@@ -227,11 +231,15 @@ fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
         before_landings,
         after_triggers,
     ] = schema::scripts()?;
+    let fresh = conn
+        .query("SELECT 1 FROM sqlite_schema WHERE name='_vapor_meta'", &[])?
+        .is_empty();
     conn.exec_batch(initial)?;
     migrate_forum_clocks(conn)?;
     for sql in before_price_basis.split('\0') {
         conn.exec_batch(sql)?;
     }
+    replication::uploads::migrate(conn, fresh)?;
     missions::migrate_price_basis(conn)?;
     replication::prepare_icon_recovery(conn)?;
     for sql in before_landings.split('\0') {
@@ -990,17 +998,28 @@ impl VaporStore {
 
     /// Reads up to `limit` pending deduplicated [`SyncOp`]s from `_vapor_outbox` ordered by `local_seq ASC`.
     pub fn pending_outbox_ops(&self, limit: usize) -> Result<Vec<SyncOp>, String> {
+        self.pending_ops(limit, false)
+    }
+
+    fn pending_ops(&self, limit: usize, approved_only: bool) -> Result<Vec<SyncOp>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let query = if approved_only {
+            "SELECT q.local_seq, q.namespace, q.table_name, q.pk, q.op, q.hlc, q.fence,
+                    q.changed_cols_json, q.envelope_json
+             FROM _vapor_upload_dispatch r CROSS JOIN _vapor_outbox q ON r.local_seq=q.local_seq
+             WHERE r.local_seq>?2 ORDER BY r.local_seq LIMIT ?1"
+        } else {
+            "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
+             FROM _vapor_outbox WHERE local_seq > ?2 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+             ORDER BY local_seq LIMIT ?1"
+        };
         let mut ops = Vec::new();
         let mut after = 0_i64;
         while ops.len() < limit {
             let remaining = i64::try_from(limit - ops.len()).unwrap_or(i64::MAX);
-            let rows = guard.conn.query(
-                "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
-                 FROM _vapor_outbox WHERE local_seq > ?2 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
-                 ORDER BY local_seq ASC LIMIT ?1",
-                &[remaining.into(), after.into()],
-            )?;
+            let rows = guard
+                .conn
+                .query_cached(query, &[remaining.into(), after.into()])?;
             let Some(last) = rows.last() else { break };
             after = last.get_i64(0);
             let mut deferred = false;
@@ -1031,19 +1050,6 @@ impl VaporStore {
         Ok(())
     }
 
-    /// Cheap scheduling predicate, excluding rows held for a smaller replacement.
-    pub fn has_sendable_ops(&self) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(!guard
-            .conn
-            .query(
-                "SELECT 1 FROM _vapor_outbox q WHERE NOT EXISTS
-            (SELECT 1 FROM _vapor_sync_deferred d WHERE d.local_seq=q.local_seq) LIMIT 1",
-                &[],
-            )?
-            .is_empty())
-    }
-
     /// Returns the total number of rows currently buffered in `_vapor_outbox`.
     pub fn outbox_len(&self) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1057,6 +1063,23 @@ impl VaporStore {
     pub fn bind_sync_account(&self, origin: &str, account: &str) -> Result<(), String> {
         let key = serde_json::to_string(&(origin, account)).map_err(|e| e.to_string())?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            // The usual cycle finds its own pin and takes no write lock. A pin
+            // from an earlier release stays valid whatever its shape.
+            let _snapshot = guard.conn.read_snapshot()?;
+            let pin = guard.conn.query_cached(
+                "SELECT value=?1 FROM _vapor_meta WHERE key='sync_account'",
+                &[SqlVal::from(key.as_str())],
+            )?;
+            match pin.first().map(|r| r.get_i64(0)) {
+                Some(1) => return Ok(()),
+                Some(_) => return Err(OTHER_SYNC_ACCOUNT.into()),
+                None => {}
+            }
+        }
+        if !replication::uploads::account_id(account) {
+            return Err("The relay returned an account ID that Vapor cannot use.".into());
+        }
         guard.conn.with_tx(|conn| {
             conn.execute(
                 "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('sync_account',?1)",
@@ -1070,7 +1093,7 @@ impl VaporStore {
                 .first()
                 .is_none_or(|r| r.get_string(0) != key)
             {
-                return Err("this database belongs to a different sync account or relay".into());
+                return Err(OTHER_SYNC_ACCOUNT.into());
             }
             Ok(())
         })
@@ -1091,10 +1114,12 @@ impl VaporStore {
 
     /// Acknowledges pushed outbox entries up to `max_local_seq` (removing only rows that were not
     /// superseded by a newer `local_seq` mutation while the push was in flight).
+    /// Reviewed stores require an exact receipt because a batch can skip rows.
     pub fn ack_pushed_ops(&self, max_local_seq: i64) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.execute(
-            "DELETE FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)",
+            "DELETE FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+             AND NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_review_required')",
             &[SqlVal::from(max_local_seq)],
         )
     }
@@ -1170,7 +1195,8 @@ impl VaporStore {
         loop {
             let n = guard.conn.execute(
                 "DELETE FROM _vapor_outbox WHERE local_seq IN (
-                    SELECT local_seq FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred) LIMIT 128
+                    SELECT local_seq FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
+                    AND NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_review_required') LIMIT 128
                  )",
                 &[SqlVal::from(acked_local_seq)],
             )?;
@@ -1410,17 +1436,24 @@ impl VaporStore {
                     created_at_secs: row.get_u64(5),
                     updated_at_secs: now_secs,
                 };
-                let mut env = serde_json::to_value(&t).unwrap_or_default();
-                scrub_secrets(&mut env);
-                guard.conn.execute(
-                "UPDATE plugin_forum__threads SET updated_at_secs = ?2, hlc = ?3, envelope_json = ?4 WHERE id = ?1",
-                &[
-                    SqlVal::from(t.id.as_str()),
-                    SqlVal::from(now_secs),
-                    SqlVal::from(hlc_thread.as_str()),
-                    SqlVal::from(env.to_string()),
-                ],
-            )?;
+                // A reply carries its own activity time. Replacing the reviewed
+                // thread solely for that time would strand its earlier posts.
+                if replication::uploads::keep_thread(&guard.conn, &t.id)? {
+                    guard
+                        .conn
+                        .execute("UPDATE _vapor_sync_suppress SET suppress=1 WHERE id=1", &[])?;
+                    record_reply_time(&guard.conn, &t.id, &t.project, now_secs)?;
+                    guard
+                        .conn
+                        .execute("UPDATE _vapor_sync_suppress SET suppress=0 WHERE id=1", &[])?;
+                } else {
+                    let mut env = serde_json::to_value(&t).unwrap_or_default();
+                    scrub_secrets(&mut env);
+                    guard.conn.execute_cached(
+                        "UPDATE plugin_forum__threads SET updated_at_secs=?2, hlc=?3, envelope_json=?4 WHERE id=?1",
+                        &[t.id.as_str().into(), now_secs.into(), hlc_thread.as_str().into(), env.to_string().into()],
+                    )?;
+                }
                 t
             } else {
                 if thread_id.is_some() {
@@ -2911,7 +2944,9 @@ fn apply_remote_forum_thread(
     }
     conn.execute(
         "INSERT INTO plugin_forum__threads (id, project, title, status, created_by, hlc, envelope_json, created_at_secs, updated_at_secs)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+            max(?9,coalesce((SELECT created_at_secs FROM plugin_forum__posts
+                WHERE thread_id=?1 AND project=?2 ORDER BY created_at_secs DESC LIMIT 1),?9)))
          ON CONFLICT(id) DO UPDATE SET
            project = excluded.project,
            title = excluded.title,
@@ -2935,6 +2970,23 @@ fn apply_remote_forum_thread(
     Ok(())
 }
 
+// The activity shown in the list includes only posts this device has.
+// Keep the signed or queued thread envelope and its field clocks intact.
+// Both callers suppress the outbox in the surrounding write transaction.
+fn record_reply_time(
+    conn: &SqliteConn,
+    thread: &str,
+    project: &str,
+    at: u64,
+) -> Result<(), String> {
+    conn.execute_cached(
+        "UPDATE plugin_forum__threads SET updated_at_secs=?3
+         WHERE id=?1 AND project=?2 AND updated_at_secs<?3",
+        &[thread.into(), project.into(), at.into()],
+    )?;
+    Ok(())
+}
+
 fn apply_remote_forum_post(
     conn: &SqliteConn,
     fts5_enabled: bool,
@@ -2946,7 +2998,7 @@ fn apply_remote_forum_post(
     if p.id != ch.pk {
         return Err("Forum key mismatch".into());
     }
-    conn.execute(
+    let inserted = conn.execute_cached(
         "INSERT OR IGNORE INTO plugin_forum__posts (id, thread_id, project, author, body, hlc, envelope_json, created_at_secs)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         &[
@@ -2960,6 +3012,9 @@ fn apply_remote_forum_post(
             SqlVal::from(p.created_at_secs),
         ],
     )?;
+    if inserted == 1 {
+        record_reply_time(conn, &p.thread_id, &p.project, p.created_at_secs)?;
+    }
     index_doc_locked(
         conn,
         fts5_enabled,

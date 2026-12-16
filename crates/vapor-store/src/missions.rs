@@ -606,6 +606,19 @@ fn release_unclaimed(db: &SqliteConn, host: &str, ledger: &mut Ledger) -> Result
     Ok(())
 }
 
+// The wait is durable even if an upload choice committed in another process
+// or the first attempt to reschedule a Mission could not read the answer.
+fn parked_question(db: &SqliteConn, host: &str) -> Result<bool, String> {
+    Ok(!db
+        .query_cached(
+            "SELECT 1 FROM mission_records INDEXED BY mission_question
+         WHERE waiting_question IS NOT NULL AND host=?1 AND due IS NULL
+           AND affordable_at IS NOT NULL LIMIT 1",
+            &[host.into()],
+        )?
+        .is_empty())
+}
+
 fn admit(db: &SqliteConn, host: &str, now: u64) -> Result<Option<MissionRun>, String> {
     let Some(row) = db.query(DUE, &[host.into(), now.into()])?.pop() else {
         return Ok(None);
@@ -803,11 +816,22 @@ impl VaporStore {
         Ok(rows.first().map(|row| row.get_u64(0)))
     }
 
+    /// A waiting Forum answer can become local without a notification.
+    pub fn mission_waiting_for_answer(&self, host: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        parked_question(&guard.conn, host)
+    }
+
     pub fn mission_admit(&self, host: &str, now: u64) -> Result<Option<MissionRun>, String> {
         validate_time(now)?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.clock.device_hex16() != super::normalize_device_hex16(host) {
             return Ok(None);
+        }
+        if parked_question(&guard.conn, host)? {
+            // A damaged answer must not prevent other due Missions from running.
+            // Admission checks the selected answer again in its own transaction.
+            let _ = crate::forum_answers::wake_local(&guard.conn, host);
         }
         guard.conn.with_tx(|db| admit(db, host, now))
     }

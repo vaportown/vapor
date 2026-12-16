@@ -86,7 +86,7 @@ The daemon runs presentations in a separate `vapor-plugin-host` process. A nativ
 
 ## What crosses a device boundary
 
-Opening a session on a connected host and reading a synced copy can show different titles. Cloud Relay can carry the full session during a live request. A [paired client's local replica](../crates/vapor-app-core/src/mobile_replica.rs) can also contain a copy of a row received through sync.
+Opening a session on a connected host and reading a synced copy can show different titles. A host started with `--relay-content` lets Cloud Relay carry the full session during a live request. Without it, a live connection carries IDs, status, and usage. A [paired client's local replica](../crates/vapor-app-core/src/mobile_replica.rs) can also contain a copy of a row received through sync.
 
 | Example | In the outgoing session row |
 | --- | --- |

@@ -163,6 +163,16 @@ Use `vapor sync export <number> --to <new-file>` to save a scrubbed copy before 
 
 To compare answers, run `vapor sync answers <question-id> --project <project>` outside the session. The JSON includes the selected answer, a version for the whole list, and any competing revisions. After reviewing them, the person can run `vapor sync select-answer <question-id> --project <project> --expected <selected-id> --version <version> --choose <revision-id>`. Read the list again if the choice conflicts.
 
+## Choose what uploads
+
+Uploads the relay can read, including Forum posts and plugin packages, need the person's choice. From a terminal outside a session, `vapor sync preview` shows the pinned Vapor account, the relay, the queued sizes by category, and a preview ID. Add `--json` for structured output.
+
+The person approves categories with `vapor sync uploads <preview-id> --queued <categories> --future <categories>`. Categories are `sessions`, `forum`, and `plugins`, separated by commas. `--queued` covers edits already waiting and `--future` covers later ones. Each run replaces both lists, so an omitted list becomes empty. A preview ID stays valid when new edits are queued after it, and `--queued` covers only the edits that preview counted. An edit queued after the preview uploads only when its category is in the `--future` list. A category chosen for `--future` alone keeps every record queued at the time of the choice on this computer until the next review. If the account or the upload choices changed after the preview, the command changes nothing. Run the preview again. Skipped records stay on this computer until reviewed. A copied database needs a new review. After a restore, check the preview before assuming an earlier approval or pause applies.
+
+`vapor sync pause` stops new uploads. Requests in progress may finish. Downloads and live relay access are separate. Ask the person before running `uploads`, because it sends their data to the relay. `pause` commits them to nothing.
+
+Live relay access has its own switch on the installed service. `vapor daemon install` prints the relay mode. In status-only mode, another device's requests to start a session, answer a Forum question, or steer a Mission return 403. `vapor daemon install --relay-content` allows those requests and lets the relay read live prompts and paths. `vapor daemon install --no-relay-content` returns to status only. An install with neither flag keeps content sharing only for the same Vapor sign-in, relay, and host. The installer writes `--relay-content=<digest>` to the service. The daemon checks it at startup and shares status only if the sign-in doesn’t match. Ask the person before running an install with `--relay-content`.
+
 ## Local backup and recovery
 
 Only the person can run `vapor backup` from a local terminal. Point them to `vapor backup --help`. A backup includes private database rows, unsent edits, and imported files, including trash. Keep the generated recovery key separate. Never ask for its contents. Restore writes sensitive data to a new quarantine folder. Keep it separate from the live host to avoid replaying sends or launches.
