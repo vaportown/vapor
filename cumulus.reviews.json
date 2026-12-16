@@ -549,7 +549,7 @@
     "assessment": "supported",
     "date": "2026-12-16",
     "evidence": "relay.rs blob a1cb8d2e9bdc and privacy.rs check authority at send time. Real WebSocket tests covered the first private edit, lag, timer, recovery, the signed cutoff, and RPCs. Isolated launchd and systemd fixtures kept content on a matching reinstall and returned to status on a changed or missing identity or withdrawal.",
-    "fingerprint": "b6be9696351f8c2a03377e6bce5e1b3864015c816c8f81126be14df4c03c0f0f"
+    "fingerprint": "84f0b8026be6acd178dd5fb5b19856f5b5c436a79898aa281105d5369ea21f0b"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",

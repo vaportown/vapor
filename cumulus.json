@@ -2348,7 +2348,7 @@
     },
     "sync.live-relay": {
       "maxAgeDays": 120,
-      "statement": "Live access shares status by default. The installed content choice belongs to the linked account, relay, and host. A signed cutover ends live content.",
+      "statement": "Live access shares status by default. The installed content choice belongs to the same Vapor sign-in, relay, and host. A signed cutover ends live content.",
       "sources": [
         {"path": "crates/vapord/src/relay/privacy.rs"},
         {"path": "crates/vapord/src/relay.rs", "range": {"start": "async fn opening_access<'a>(cfg: &'a RelayConfig, state: &'a DaemonState) -> (Access<'a>, bool) {", "end": "async fn send_live<S>("}},
