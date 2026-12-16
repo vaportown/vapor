@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+mod delivery;
 use std::{cell::Cell, collections::BTreeMap};
 use vapor_device::{Freeze, Hash, ServedAt};
 use vapor_files::{

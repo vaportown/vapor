@@ -157,7 +157,10 @@ fn scoped_router(
         .route("/v1/accounts/{id}/hold", post(hold_account))
         .route("/v1/accounts/{id}/unhold", post(unhold_account))
         .route("/v1/accounts/{id}/claim-reset", post(claim_reset))
-        .route("/v1/leases/acquire", post(acquire_lease))
+        .route(
+            "/v1/leases/acquire",
+            post(acquire_lease).layer(axum::Extension(LeaseCaller(local))),
+        )
         .route("/v1/leases/renew", post(renew_lease))
         .route("/v1/leases/release", post(release_lease))
         .route("/v1/handoffs", post(commit_handoff))
@@ -706,12 +709,16 @@ async fn remove_account(
     }
 }
 
+#[derive(Clone, Copy)]
+struct LeaseCaller(bool);
+
 async fn acquire_lease(
     State(state): State<DaemonState>,
+    axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
     Json(req): Json<AcquireLeaseRequest>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
     state
-        .acquire_lease(req)
+        .acquire_from(req, local)
         .await
         .map(Json)
         .map_err(internal_error)

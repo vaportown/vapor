@@ -92,7 +92,25 @@ impl Cache<'_> {
         id: &FileId,
         destination: &[u8],
     ) -> Result<Anchor> {
-        self.stage_revision(auth, library, source, id, destination, None)
+        self.stage_revision(auth, library, source, id, (random()?, destination), None)
+    }
+
+    /// Allocate a random transfer once. Use it as the initial record key
+    /// inside the encrypted target so a crash needs no separate name index.
+    pub fn stage_by_transfer(
+        &self,
+        auth: &impl PublishAuthority,
+        library: &Library,
+        source: &Connection,
+        id: &FileId,
+        encode: impl FnOnce(Digest) -> Result<Zeroizing<Vec<u8>>>,
+    ) -> Result<Anchor> {
+        let transfer = random()?;
+        let destination = encode(transfer)?;
+        if destination.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.stage_revision(auth, library, source, id, (transfer, &destination), None)
     }
 
     /// Rotate an unlinked destination locally. Authenticate the prior root
@@ -178,7 +196,7 @@ impl Cache<'_> {
             library,
             source,
             &old.meta.id,
-            target,
+            (random()?, target),
             Some((source_revision, &old.meta)),
         )
     }
@@ -189,7 +207,7 @@ impl Cache<'_> {
         library: &Library,
         source: &Connection,
         id: &FileId,
-        destination: &[u8],
+        (transfer, destination): (Digest, &[u8]),
         prior: Option<(Prior<'_>, &FileMeta)>,
     ) -> Result<Anchor> {
         if destination.len() > 2048 {
@@ -203,10 +221,7 @@ impl Cache<'_> {
         if prior.is_some_and(|(_, old)| !meta.same_transfer(old)) {
             return Err(Error::Changed);
         }
-        let scope = Scope {
-            epoch,
-            transfer: random()?,
-        };
+        let scope = Scope { epoch, transfer };
         let dir = self.directory(&scope.transfer)?;
         let _guard = dir.lock()?;
         let mut attempt = self.begin_staging(&dir, scope.transfer)?;

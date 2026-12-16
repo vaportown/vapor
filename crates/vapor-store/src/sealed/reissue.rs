@@ -107,7 +107,7 @@ impl VaporStore {
         writer: &Writer<'_>,
         reviewed_digest: &str,
     ) -> Result<Item, String> {
-        self.sealed_tx(writer.group_id(), writer.head(), |conn| {
+        self.sealed_tx(writer.reader(), |conn| {
             let review = Review::load(conn, writer, reviewed_digest)?;
             if review.copy.is_some() {
                 return Err(STALE.into());
@@ -130,7 +130,7 @@ impl VaporStore {
         {
             return Err(STALE.into());
         }
-        self.sealed_tx(writer.group_id(), writer.head(), |conn| {
+        self.sealed_tx(writer.reader(), |conn| {
             let review = Review::load(conn, writer, &reviewed.hash())?;
             if review.original != *reviewed {
                 return Err(BAD_CHAIN.into());
@@ -156,7 +156,7 @@ impl VaporStore {
         clear: &[u8],
         edit: impl FnOnce(&SqliteConn) -> Result<(), String>,
     ) -> Result<Item, String> {
-        self.sealed_tx(writer.group_id(), writer.head(), |conn| {
+        self.sealed_tx(writer.reader(), |conn| {
             let review = Review::load(conn, writer, reviewed_digest)?;
             let original = &review.original;
             if !matches!(field.col_name.as_str(), "attachment" | "manifest")

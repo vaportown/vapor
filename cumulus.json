@@ -1480,8 +1480,7 @@
         {"path": "crates/vapor-store/src/field_memory/schema.sql", "range": {"start": "CREATE TRIGGER field_memory_epoch_reset_v1 AFTER INSERT ON _vapor_view_epoch BEGIN", "end": "UPDATE _field_memory_revisions SET quarantined=1 WHERE quarantined=0;"}},
         {"path": "crates/vapor-store/src/session_views.rs", "line": "const VALID_EPOCH: &str = \"SELECT 1 FROM _vapor_view_epoch e JOIN view_witness.session_view_witness_v1 w ON w.slot=e.slot AND w.stamp=e.stamp WHERE e.slot=1\";"},
         {"path": "crates/vapor-store/src/session_views.rs", "range": {"start": "const RESET_EPOCH: &str = \"INSERT OR REPLACE INTO _vapor_view_epoch VALUES(1,lower(hex(randomblob(16))));", "end": "UPDATE session_view_witness_v1 SET stamp=NEW.stamp WHERE slot=1 AND stamp=OLD.stamp;"}},
-        {"path": "crates/vapor-store/src/session_views.rs", "line": "if fresh || tx.query(VALID_EPOCH, &[])?.is_empty() {"},
-        {"path": "crates/vapor-store/src/session_views.rs", "range": {"start": "tx.exec_batch(RESET_EPOCH)?;", "end": "tx.exec_batch(ADVANCE_WITNESS)?;"}},
+        {"path": "crates/vapor-store/src/session_views.rs", "range": {"start": "let reset = fresh || tx.query(VALID_EPOCH, &[])?.is_empty();", "end": "tx.exec_batch(RESET_EPOCH)?;"}},
         {"path": "crates/vapor-store/src/missions/tests.rs", "range": {"start": "assert!(db.revoke_field_memory(HOST, \"vapor\", &second).unwrap());", "end": "assert!(lookup(Some(&second), &q, 115).is_none());"}},
         {"path": "crates/vapor-store/src/missions/tests.rs", "range": {"start": "let saved = std::fs::read(&path).unwrap();", "end": "assert_eq!(act(&restored), MemoryWriteResult::Unavailable);"}},
         {"path": "crates/vapor-store/src/field_memory/tests.rs", "range": {"start": "assert!(read(&db, &query(\"observation/saw\")).is_some());", "end": "assert!(matches!(person(&copy, &fresh, 10), Saved { .. }));"}}
@@ -1979,14 +1978,14 @@
       "maxAgeDays": 365,
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.375},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 24.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 19.625},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.125},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 15.875},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 19.625},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 25.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 20.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 16.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 20.0},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
@@ -2007,7 +2006,7 @@
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
         {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 7.625},
-        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 10.875},
+        {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 11.25},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
         {"path": "scripts/check-budgets.sh", "line": "ok = actual <= limit"},
@@ -2322,6 +2321,55 @@
         {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Every mode waits while the person", "context": "line"}
       ],
       "review": "Compare each delivery mode in the messaging tests with the recipient capability and readiness passed to the inbox. Verify the guide and CLI help."
+    },
+    "sync.reviewed-uploads": {
+      "maxAgeDays": 120,
+      "statement": "The desktop previews a destination and queued sizes. Only the selected categories and revisions upload. Pausing, a different file, or a mismatched permission record retires prior choices.",
+      "sources": [
+        {"path": "crates/vapor-store/src/replication/uploads.rs"},
+        {"path": "crates/vapor-store/src/replication/uploads.sql"},
+        {"path": "crates/vapor-store/src/replication/queue.sql"},
+        {"path": "crates/vapor-store/src/replication/push.rs", "line": "permit.check(db, &request.ops)?;"},
+        {"path": "crates/vapor-store/src/replication/push.rs", "line": "permit.check_blob(db, &request.ops[..i], op)?;"},
+        {"path": "crates/vapor-store/src/session_views.rs", "line": "crate::replication::uploads::reopen(tx, reset)?;"},
+        {"path": "crates/vapor-store/src/sqlite_ffi.rs", "range": {"start": "pub(crate) fn upload_instance(&self) -> Option<String> {", "end": "Some(crate::hex_encode(&Sha256::digest(bytes)))"}},
+        {"path": "crates/vapor-store/src/replication.rs", "line": "db.require_upload_review()?;"},
+        {"path": "crates/vapord/src/sync/management.rs"},
+        {"path": "crates/vapor/src/sync_cli/uploads.rs"}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "A preview ID stays valid", "context": "line"},
+        {"path": "README.md", "quote": "Upload approval belongs to the database", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Uploads the relay can read", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "The person approves categories", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "stops new uploads", "context": "line"}
+      ],
+      "review": "Check the preview high-water, category and source rules, permission stamp, file identity, and pre-send checks. Run the upload histories, CLI tests, and pause and restore fixtures."
+    },
+    "sync.live-relay": {
+      "maxAgeDays": 120,
+      "statement": "Live access shares status by default. The installed content choice belongs to the same Vapor sign-in, relay, and host. A signed cutover ends live content.",
+      "sources": [
+        {"path": "crates/vapord/src/relay/privacy.rs"},
+        {"path": "crates/vapord/src/relay.rs", "range": {"start": "async fn opening_access<'a>(cfg: &'a RelayConfig, state: &'a DaemonState) -> (Access<'a>, bool) {", "end": "async fn send_live<S>("}},
+        {"path": "crates/vapord/src/state/lease_origins.rs"},
+        {"path": "crates/vapord/src/command.rs", "line": "current == Some(expected)"},
+        {"path": "crates/vapor-providers/src/host_identity.rs", "range": {"start": "fn saved_identity<T: serde::de::DeserializeOwned>(home: &Path) -> Option<T> {", "end": "fn read_id(path: &Path) -> std::io::Result<HostId> {"}},
+        {"path": "crates/vapor/src/daemon.rs", "range": {"start": "pub fn relay_mode(", "end": "pub struct LaunchAgentConfig {"}},
+        {"path": "crates/vapor/src/daemon.rs", "line": "let current = RelayGrant::saved(&home);"},
+        {"path": "crates/vapor/src/systemd.rs", "range": {"start": "pub fn unit_relay_content(unit: &str) -> Option<vapor_providers::host_identity::RelayGrant> {", "end": "fn systemctl_ok(args: &[&str]) -> Result<(), String> {"}},
+        {"path": "crates/vapor-store/src/sealed/journal.rs", "range": {"start": "pub(super) fn pin_group(", "end": "pub fn sealed_progress(&self, reader: &Reader<'_>) -> Result<SealedProgress, String> {"}},
+        {"path": "crates/vapor-store/src/replication/uploads.rs", "range": {"start": "fn legacy(conn: &SqliteConn) -> Result<(bool, Option<String>), String> {", "end": "Ok((state.get_i64(0) == 1 || !valid || verified != head, head))"}}
+      ],
+      "targets": [
+        {"path": "README.md", "quote": "Connected host through Cloud Relay", "context": "line"},
+        {"path": "README.md", "quote": "Connected host with", "context": "line"},
+        {"path": "README.md", "quote": "On a linked host, a service installed", "context": "line"},
+        {"path": "README.md", "quote": "The service checks that choice at startup.", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Live relay access has its own switch", "context": "line"},
+        {"path": "docs/unified-architecture.md", "quote": "Opening a session on a connected host", "context": "line"}
+      ],
+      "review": "Inspect discovery, events, and RPCs on both modes. Compare an explicit service choice with a reinstall, a changed sign-in, a withdrawal, and a signed cutoff."
     },
     "sync.session-row": {
       "maxAgeDays": 365,

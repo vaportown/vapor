@@ -110,6 +110,60 @@ fn step<const N: usize>(client: &JournalSync<'_>, now: u64, calls: [Call; N]) ->
     outcome
 }
 
+// spec[verify files.placement.by-kind]
+#[test]
+fn ordinary_sync_cannot_publish_a_staged_file_after_permission_changed() {
+    let (chain, a, b) = fixture::cutover_pair();
+    let a = Writer::new(&chain, &a).unwrap();
+    let b = Writer::new(&chain, &b).unwrap();
+    let ads = [a.advertise(), b.advertise()];
+    let gate = Gate(Cell::new(true));
+    let db = store(a.reader());
+    let client = JournalSync::new(&db, &a, &gate, &ads).unwrap();
+    let mut file = field(&a, NOW);
+    file.table_name = "file".into();
+    file.col_name = "manifest".into();
+    file.blob_refs.push("e".repeat(64));
+    let pending = db.queue_sealed_field(&a, file, b"staged").unwrap();
+    let first = step(&client, NOW, [pull(0, reply(page(&a, 1, &[], 0)))]).unwrap();
+    assert_eq!((first.pushed, first.journal.pending), (0, 1));
+    assert!(!first.more);
+    assert_eq!(db.pending_sealed(&a, 1).unwrap(), [pending]);
+}
+
+// spec[verify files.placement.by-kind]
+#[test]
+fn an_ordinary_push_stops_at_a_mission_or_forum_attachment() {
+    let (chain, a, b) = fixture::cutover_pair();
+    let a = Writer::new(&chain, &a).unwrap();
+    let b = Writer::new(&chain, &b).unwrap();
+    let ads = [a.advertise(), b.advertise()];
+    let gate = Gate(Cell::new(true));
+    for table in ["mission", "forum_post", "forum_thread"] {
+        let db = store(a.reader());
+        let client = JournalSync::new(&db, &a, &gate, &ads).unwrap();
+        let first = queue(&db, &a, 1);
+        let mut attachment = field(&a, 2);
+        attachment.table_name = table.into();
+        attachment.col_name = "attachment".into();
+        attachment.blob_refs.push("e".repeat(64));
+        let pending = db.queue_sealed_field(&a, attachment, b"staged").unwrap();
+        let tail = db.queue_sealed_field(&a, field(&a, 3), b"tail").unwrap();
+        let outcome = step(
+            &client,
+            NOW,
+            [
+                pull(0, reply(page(&a, 1, &[], 0))),
+                push(&first, reply(receipts(&a, 1, &first))),
+                pull(0, reply(page(&a, 1, &first, 1))),
+            ],
+        )
+        .unwrap();
+        assert_eq!(outcome.pushed, 1);
+        assert_eq!(db.pending_sealed(&a, 2).unwrap(), [pending, tail]);
+    }
+}
+
 // spec[verify crypto.sync.column-sealed]
 #[test]
 fn concurrent_writer_delays_last_echo_and_an_empty_poll_releases_the_held_value() {
@@ -216,18 +270,24 @@ fn a_full_page_of_maximum_size_attachment_fields_fits_both_directions() {
             db.queue_sealed_field(&writer, target, &[7; 4096]).unwrap()
         })
         .collect();
-    let result = step(
-        &client,
-        NOW,
+    // These synthetic worst-case fields have no backing objects. Exercise
+    // the wire bounds directly, without granting a generic poll permission.
+    let mut http = Script(
         [
-            pull(0, reply(page(&writer, 1, &[], 0))),
             push(&items, reply(receipts(&writer, 1, &items))),
             pull(0, reply(page(&writer, 1, &items, 40))),
-        ],
-    )
-    .unwrap();
+        ]
+        .into(),
+    );
+    let accepted = client.push(&mut http, 0, &items).unwrap();
+    let result = client.pull(&mut http, NOW, 0, Some(&accepted)).unwrap();
+    assert!(http.0.is_empty());
     assert_eq!(
-        (result.pushed, result.pulled, result.journal.pending),
+        (
+            accepted.receipts.len(),
+            result.pulled,
+            result.journal.pending
+        ),
         (40, 40, 0)
     );
 }

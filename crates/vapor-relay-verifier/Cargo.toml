@@ -12,11 +12,7 @@ publish = false
 wasm-verifier = ["dep:getrandom"]
 
 [dependencies]
-vapor-device.workspace = true
-base64.workspace = true
-ring.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+vapor-device = { workspace = true, features = ["sealed-profile"] }
 
 # The verifier checks signatures and never generates keys. Only the explicit
 # verifier build enables the custom backend. It supplies no random provider.

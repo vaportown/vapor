@@ -127,7 +127,7 @@ pub(super) fn json_reply<T: DeserializeOwned + Serialize>(reply: Reply, max: usi
     Ok(decoded)
 }
 
-fn decode<const N: usize>(text: &str) -> Result<[u8; N]> {
+pub(super) fn decode<const N: usize>(text: &str) -> Result<[u8; N]> {
     if text.len() != N * 2
         || !text
             .bytes()
@@ -195,6 +195,10 @@ pub struct FilesHttp<'a, H> {
 }
 
 impl<'a, H: RelayHttp> FilesHttp<'a, H> {
+    pub(super) fn check_binding(&self) -> Result<()> {
+        self.http.check_binding(self.db, self.reader)
+    }
+
     pub fn new(
         http: &'a mut H,
         anchor: &Anchor,

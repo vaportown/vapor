@@ -34,7 +34,7 @@ x-wing = { version = "=0.1.1", features = ["getrandom", "zeroize"], optional = t
 libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 
 [features]
-sealed-sync = ["dep:vapor-device", "dep:x-wing", "dep:zeroize"]
+sealed-sync = ["dep:vapor-device", "vapor-device/sealed-profile", "dep:x-wing", "dep:zeroize"]
 # Test builds only: every new store is a copy of one migrated database (see `template`).
 test-template = ["vapor-os/sqlite-backup"]
 

@@ -176,6 +176,42 @@ impl<'a> Cache<'a> {
         Manifest::open(anchor, key, root, |hash| self.object(anchor.root, hash))
     }
 
+    /// Release ciphertext only for a member of this authenticated graph.
+    /// A caller must independently authorize the link and recipient.
+    pub fn ciphertext(
+        &self,
+        auth: &impl Authority,
+        anchor: &Anchor,
+        hash: Digest,
+        max: usize,
+    ) -> Result<Object> {
+        anchor.allowed(auth)?;
+        if !(super::crypto::OVERHEAD..=super::SYNC_BLOCK + super::crypto::OVERHEAD).contains(&max) {
+            return Err(Error::Limit);
+        }
+        let dir = self.directory(&anchor.transfer)?;
+        let _guard = dir.lock()?;
+        if !matches!(
+            self.recorded_state(anchor)?,
+            CacheState::Published | CacheState::Ready { .. }
+        ) {
+            return Err(Error::Incomplete);
+        }
+        let manifest = self.load(auth, anchor)?;
+        let object = if hash == anchor.root {
+            manifest.root
+        } else if let Some(page) = manifest.pages.into_iter().find(|p| p.digest() == hash) {
+            page
+        } else if manifest.hashes.contains(&hash) {
+            cached(&dir, hash, max)?.ok_or(Error::Incomplete)?
+        } else {
+            return Err(Error::Denied);
+        };
+        object.validate(hash, max)?;
+        anchor.allowed(auth)?;
+        Ok(object)
+    }
+
     /// Only a complete, authenticated manifest can repair the local rows.
     /// No transaction spans a transport call.
     pub(super) fn receive_manifest(
@@ -231,6 +267,41 @@ impl<'a> Cache<'a> {
     /// Discovery grants no authority to read or send their contents.
     pub fn pending(&self, auth: &impl Authority) -> Result<Vec<Anchor>> {
         self.pending_after(auth, None)
+    }
+
+    /// Follow replacements of an upload's original random transfer. The
+    /// encrypted destination must independently confirm this lookup before
+    /// use. UNION terminates even on a cycle in restored SQLite rows.
+    pub fn upload_for(&self, auth: &impl Authority, transfer: Digest) -> Result<Anchor> {
+        let (epoch, _) = auth.current().ok_or(Error::Denied)?;
+        let anchor = self
+            .db
+            .query_row(
+                "WITH RECURSIVE attempts(root) AS (
+                 SELECT root FROM sealed_file_transfer WHERE group_id=?1 AND transfer=?2
+                 UNION
+                 SELECT replacement FROM sealed_file_restage JOIN attempts ON prior=attempts.root
+             )
+             SELECT f.root,f.transfer,f.epoch FROM attempts
+             JOIN sealed_file_transfer f USING(root) JOIN sealed_file_target t USING(root)
+             WHERE f.group_id=?1 AND f.state IN ('staged','published')
+               AND NOT EXISTS(SELECT 1 FROM sealed_file_restage WHERE prior=f.root)",
+                params![epoch.group, transfer],
+                |row| {
+                    Ok(Anchor {
+                        epoch: Epoch {
+                            group: epoch.group,
+                            epoch: row.get(2)?,
+                        },
+                        root: row.get(0)?,
+                        transfer: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Error::Incomplete)?;
+        anchor.allowed(auth)?;
+        Ok(anchor)
     }
 
     /// Fetch up to 64 uploads after the previous page's final root.

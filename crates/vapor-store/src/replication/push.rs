@@ -3,7 +3,7 @@
 
 //! The relay commits a request atomically. Split a rejected request only
 //! between independent mutations, and acknowledge only the exact sent rows.
-use super::{ReplicaTransport, SyncPushRequest, SyncPushResponse, VaporStore};
+use super::{ReplicaTransport, SyncPushRequest, SyncPushResponse, VaporStore, uploads::Permit};
 use crate::sync_blobs;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -28,8 +28,10 @@ pub(super) fn icon_digest<'a>(
             return None;
         }
         value.pointer("/value/icon_sha256")
-    } else {
+    } else if namespace == "core" && table == "core_tasks" {
         value.pointer("/facets/session-art/icon_sha256")
+    } else {
+        return None;
     };
     icon?.as_str().filter(|s| crate::scrub::is_icon_digest(s))
 }
@@ -65,6 +67,7 @@ fn related(a: &SyncOp, b: &SyncOp) -> bool {
             && b.envelope["thread_id"].as_str() == Some(&a.pk))
 }
 
+#[cfg(test)]
 pub(super) fn make_push(
     db: &VaporStore,
     device: &str,
@@ -101,7 +104,9 @@ pub(super) fn pack_push(
         let mut delta = group.len() - usize::from(request.ops.is_empty());
         let mut reason = None;
         for op in &mut *group {
-            if sync_blobs::column_refs(&op.envelope).is_err() {
+            // Only this packer can turn a reviewed value into a reference.
+            // A stored pointer could name bytes belonging to a different edit.
+            if !matches!(sync_blobs::column_refs(&op.envelope), Ok(refs) if refs.is_empty()) {
                 reason = Some("invalid queued blob reference");
                 break;
             }
@@ -168,9 +173,10 @@ async fn publish(
     client: &impl ReplicaTransport,
     db: &VaporStore,
     request: &SyncPushRequest,
-    uploaded: &mut BTreeSet<String>,
+    uploaded: &mut BTreeSet<(String, Option<usize>)>,
+    permit: &Permit,
 ) -> Result<(), Failure> {
-    for op in &request.ops {
+    for (i, op) in request.ops.iter().enumerate() {
         let mut refs = sync_blobs::column_refs(&op.envelope)?
             .into_iter()
             .map(|r| (r.sha256, Some(r.bytes)))
@@ -179,15 +185,28 @@ async fn publish(
             refs.push((sha.to_owned(), None));
         }
         for (sha, len) in refs {
-            if uploaded.contains(&sha) {
+            let reference = (sha.clone(), len);
+            if uploaded.contains(&reference) {
                 continue;
             }
             let blob = db.get_blob(&sha)?.ok_or(Failure::Refused(
                 "missing outgoing blob",
                 Some(op.local_seq),
             ))?;
+            let expected_mime = if len.is_some() {
+                "application/json"
+            } else {
+                "image/png"
+            };
+            if blob.mime != expected_mime {
+                return Err(Failure::Refused(
+                    "blob metadata differs",
+                    Some(op.local_seq),
+                ));
+            }
             verify_bytes(&sha, len, &blob.data)
                 .map_err(|_| Failure::Refused("damaged outgoing blob", Some(op.local_seq)))?;
+            permit.check_blob(db, &request.ops[..i], op)?;
             client
                 .call(
                     "PUT",
@@ -215,10 +234,11 @@ async fn publish(
                         transient => transient,
                     }
                 })?;
-            uploaded.insert(sha);
+            uploaded.insert(reference);
         }
     }
     let raw = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    permit.check(db, &request.ops)?;
     let body = client
         .call("POST", "/api/relay/v1/sync/push", raw, "application/json")
         .await
@@ -248,7 +268,11 @@ pub(super) async fn push(
     device: &str,
     cursor: i64,
 ) -> Result<(), String> {
-    let request = make_push(db, device, cursor)?;
+    let Some(permit) = Permit::begin(db)? else {
+        return Ok(());
+    };
+    let candidates = db.pending_ops(PAGE + LOOKAHEAD, permit.reviewed())?;
+    let request = pack_push(db, device, cursor, candidates)?;
     if request.ops.is_empty() {
         return Ok(());
     }
@@ -260,7 +284,7 @@ pub(super) async fn push(
         let Some(mut request) = stack.pop() else {
             break;
         };
-        let failure = match publish(client, db, &request, &mut uploaded).await {
+        let failure = match publish(client, db, &request, &mut uploaded, &permit).await {
             Ok(()) => continue,
             Err(Failure::Retry(error)) => return Err(error),
             Err(failure) => failure,

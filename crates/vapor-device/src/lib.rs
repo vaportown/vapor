@@ -24,6 +24,8 @@
 mod canon;
 mod check;
 mod record;
+#[cfg(feature = "sealed-profile")]
+pub mod sealed_profile;
 mod verify;
 
 #[cfg(test)]

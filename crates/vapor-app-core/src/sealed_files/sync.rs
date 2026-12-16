@@ -7,7 +7,7 @@
 //! an item or advance the delivery cursor.
 
 use super::http::{RelayHttp, bound_request, json_reply};
-use super::{Advertisement, Error, Item, Policy, Reader, Result, VaporStore};
+use super::{Advertisement, Client, Error, Item, Origin, Policy, Reader, Result, VaporStore, hex};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use vapor_store::sealed::{SealedProgress, Writer};
 
@@ -29,7 +29,7 @@ pub struct SyncStep {
     pub head_seq: u64,
     pub pulled: usize,
     pub pushed: usize,
-    /// More positions were advertised or this writer has unsent items.
+    /// More positions were advertised or this writer can make progress.
     /// A future stamp can also require another poll after time advances.
     pub more: bool,
 }
@@ -263,8 +263,57 @@ impl<'a> JournalSync<'a> {
 
     /// Run on a worker thread. Call again while `more` is true, subject to
     /// the caller's budget. A turn performs at most two pulls and one push.
-    /// If interrupted, resume from the same store without saving this value.
+    /// Pending file references stop the batch until the host rechecks
+    /// placement through [Client::send_file] or [Client::sync_attachments].
     pub fn step(&self, http: &mut impl RelayHttp, device_now_ms: u64) -> Result<SyncStep> {
+        self.advance(http, device_now_ms, |items| {
+            Ok(items
+                .iter()
+                .take_while(|item| item.field.blob_refs.is_empty())
+                .count())
+        })
+    }
+
+    fn for_upload(client: &'a Client<'_>, writer: &'a Writer<'_>) -> Result<Self> {
+        client.check_writer(writer)?;
+        if !client.reader.legacy_ended() {
+            return Err(Error::Denied);
+        }
+        Ok(Self {
+            db: client.db,
+            reader: client.reader,
+            writer: Some(writer),
+            policy: client.policy,
+        })
+    }
+
+    // One file action cannot authorize preceding or following edits. A
+    // writer's counter must stay contiguous even after an uncertain push.
+    pub(super) fn send_file(
+        client: &'a Client<'_>,
+        writer: &'a Writer<'_>,
+        item: &Item,
+        http: &mut impl RelayHttp,
+        device_now_ms: u64,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let journal = Self::for_upload(client, writer)?;
+        journal.advance(http, device_now_ms, |items| {
+            if items.first() != Some(item) {
+                return Ok(0);
+            }
+            authorize()?;
+            Ok(1)
+        })?;
+        Ok(())
+    }
+
+    fn advance(
+        &self,
+        http: &mut impl RelayHttp,
+        device_now_ms: u64,
+        permitted_prefix: impl FnOnce(&[Item]) -> Result<usize>,
+    ) -> Result<SyncStep> {
         self.qualified()?;
         let cursor = self
             .db
@@ -278,10 +327,11 @@ impl<'a> JournalSync<'a> {
         if first.more || first.journal.pending == 0 {
             return Ok(first);
         }
-        let items = self
+        let mut items = self
             .db
             .pending_sealed(writer, PAGE)
             .map_err(|_| Error::Changed)?;
+        items.truncate(permitted_prefix(&items)?);
         if items.is_empty() {
             return Ok(first);
         }
@@ -297,5 +347,40 @@ impl<'a> JournalSync<'a> {
                 .map_err(|_| Error::Storage)?
                 .is_empty();
         Ok(step)
+    }
+}
+
+impl Client<'_> {
+    /// Run a signed sync turn including Mission and Forum attachments.
+    /// Before posting, verify the exact local destination, winning version,
+    /// placement, and live permission for each attachment in the page.
+    /// A standalone file requires an explicit [Client::send_file] call.
+    // spec[impl files.placement.by-kind]
+    pub fn sync_attachments(
+        &self,
+        origin: Origin<'_>,
+        writer: &Writer<'_>,
+        http: &mut impl RelayHttp,
+        now_ms: u64,
+    ) -> Result<SyncStep> {
+        let journal = JournalSync::for_upload(self, writer)?;
+        self.origin_current(origin).ok_or(Error::Denied)?;
+        journal.advance(http, now_ms, |items| {
+            for (index, item) in items.iter().enumerate() {
+                if item.field.blob_refs.is_empty() {
+                    continue;
+                }
+                if item.field.table_name == "file" {
+                    return Ok(index);
+                }
+                let reference = self.resolve(&item.field)?;
+                let mut field = self.attachment_target(origin, reference.anchor())?;
+                field.blob_refs.push(hex(reference.anchor.root));
+                if reference.item != *item || field != item.field {
+                    return Err(Error::Changed);
+                }
+            }
+            Ok(items.len())
+        })
     }
 }

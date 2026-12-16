@@ -35,13 +35,33 @@ mod icons;
 mod push;
 mod queue;
 mod receipts;
+pub(crate) mod uploads;
 pub(crate) use icons::prepare_icon_recovery;
 #[cfg(test)]
 use push::{MAX_PUSH, make_push, pack_push};
 use push::{icon_digest, push, verify_bytes};
 pub(crate) use queue::queued_op;
 pub use queue::{SyncIssue, SyncQueueStatus};
+pub use uploads::{
+    UPLOADS_CHANGED, UPLOADS_ENCRYPTED, UPLOADS_MOVED, UPLOADS_UNLINKED, UploadCategory,
+    UploadKind, UploadPreview,
+};
 
+/// Desktop account sync. A fresh or upgraded store can pull before the
+/// person approves any uploads, including edits queued by older clients.
+pub async fn exchange_reviewed(
+    client: &impl ReplicaTransport,
+    db: &VaporStore,
+    device: &str,
+    pull: bool,
+    send: bool,
+) -> Result<ExchangePage, String> {
+    db.require_upload_review()?;
+    exchange(client, db, device, pull, send).await
+}
+
+/// Paired replica sync. A desktop's choices and any end to legacy writes
+/// apply through both entry points.
 pub async fn exchange(
     client: &impl ReplicaTransport,
     db: &VaporStore,

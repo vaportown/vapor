@@ -4,9 +4,8 @@
 //! The pilot accepts a strict subset of the group's canonical records. A
 //! fresh Wasm instance replays the complete bounded chain for every update.
 
-mod profile;
-
 use std::cell::RefCell;
+use vapor_device::sealed_profile as profile;
 
 #[derive(Default)]
 struct Instance {

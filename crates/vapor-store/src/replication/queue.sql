@@ -5,6 +5,32 @@ CREATE TABLE IF NOT EXISTS _vapor_sync_flags (
     deferred_group INTEGER
 );
 
+-- The first desktop exchange adopts review with both sets empty. Each decision
+-- replaces the entire policy. The sequence ceiling separates the queued edits
+-- from future ones, even when the last sent row has left the outbox.
+CREATE TABLE IF NOT EXISTS _vapor_upload_grant (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    binding TEXT,
+    generation TEXT NOT NULL DEFAULT (hex(randomblob(32))),
+    changes INTEGER NOT NULL DEFAULT 0 CHECK(typeof(changes)='integer'),
+    through INTEGER NOT NULL DEFAULT 0 CHECK(through>=0),
+    seen INTEGER NOT NULL DEFAULT 0,
+    queued INTEGER NOT NULL DEFAULT 0 CHECK(queued BETWEEN 0 AND 7),
+    future INTEGER NOT NULL DEFAULT 0 CHECK(future BETWEEN 0 AND 7)
+);
+
+-- A replacement carries the full row. Keep a skipped record local across
+-- coalescing, deferred retries, and restarts, until the next decision.
+CREATE TABLE IF NOT EXISTS _vapor_upload_skip (
+    record TEXT PRIMARY KEY
+) WITHOUT ROWID;
+
+-- A scheduling index, never authority. A skipped backlog must not be walked
+-- at every poll. Every read from this index rechecks the current selection.
+CREATE TABLE IF NOT EXISTS _vapor_upload_ready (
+    local_seq INTEGER PRIMARY KEY REFERENCES _vapor_outbox(local_seq) ON DELETE CASCADE
+);
+
 -- One small receipt per missing icon in this account. Keep neither payloads
 -- nor session identifiers. Repeated pages do not restart the retry timer.
 CREATE TABLE IF NOT EXISTS _vapor_icon_repairs (

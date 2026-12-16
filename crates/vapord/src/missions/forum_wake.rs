@@ -148,7 +148,10 @@ mod tests {
             expected_revision: 0,
             action: MissionAction::Create { brief },
         };
+        assert_eq!(state.mission_tick(100).await.unwrap(), 3600);
         db.mission_command(&host, &create, 100).unwrap();
+        // A different process can resolve the wait without sending a notification.
+        assert!(state.mission_tick(100).await.unwrap() <= 5);
         // The route's handler is the released one; the switch adds nothing to it.
         let app = crate::http::router_with_auth(state.clone(), Some("local-test".into()));
         let response = app

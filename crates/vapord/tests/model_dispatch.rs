@@ -97,6 +97,8 @@ esac
     let state = DaemonState::new(policy, Some(home.join("state.json")), None)
         .with_home_dir(home.clone())
         .with_host_id(host.clone())
+        // Dispatch sends a prompt and a folder, so the host must share content.
+        .with_relay_content()
         .with_plugins(vapord::plugins::PluginRegistry::load_from_dir(
             &home.join("none"),
         ))

@@ -861,12 +861,19 @@ impl DaemonState {
                 eprintln!("vapord: Mission pass pending: {error}");
             }
         }
+        // A sync helper can release a local answer without sharing this
+        // process's Notify. Only hosts with a parked question need to poll.
+        let limit = if db.mission_waiting_for_answer(host)? {
+            5
+        } else {
+            3600
+        };
         Ok(
             [db.mission_next_due(host)?, db.mission_next_recovery(host)?]
                 .into_iter()
                 .flatten()
                 .min()
-                .map_or(3600, |due| due.saturating_sub(now).clamp(1, 3600)),
+                .map_or(limit, |due| due.saturating_sub(now).clamp(1, limit)),
         )
     }
 }
