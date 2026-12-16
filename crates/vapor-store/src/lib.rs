@@ -315,8 +315,11 @@ fn migrate(conn: &SqliteConn) -> Result<bool, String> {
 /// available. The steps after the scripts run on every open.
 fn migrate_unless_current(conn: &SqliteConn, current: bool) -> Result<bool, String> {
     if current {
-        // A journal an older build filled after this one migrated needs its guards.
-        conn.with_tx(selection_effects::guard_filled_journal)?;
+        // A journal an older build filled after this one migrated needs its guards. Take
+        // the write lock only when there is a selection to guard.
+        if selection_effects::journal_has_rows(conn)? {
+            conn.with_tx(selection_effects::guard_filled_journal)?;
+        }
     } else {
         #[cfg(test)]
         SCHEMA_RUNS.with(|runs| runs.set(runs.get() + 1));

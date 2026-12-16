@@ -326,13 +326,17 @@ pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
 /// Installs the journal's guards once it holds a selection, as the first selection's
 /// own transaction does.
 pub(super) fn guard_filled_journal(conn: &SqliteConn) -> std::result::Result<(), String> {
-    if !conn
-        .query("SELECT 1 FROM _vapor_selection_effects LIMIT 1", &[])?
-        .is_empty()
-    {
+    if journal_has_rows(conn)? {
         conn.exec_batch(JOURNAL_GUARDS)?;
     }
     Ok(())
+}
+
+/// Whether the journal holds any selection.
+pub(super) fn journal_has_rows(conn: &SqliteConn) -> std::result::Result<bool, String> {
+    Ok(!conn
+        .query("SELECT 1 FROM _vapor_selection_effects LIMIT 1", &[])?
+        .is_empty())
 }
 
 impl VaporStore {
