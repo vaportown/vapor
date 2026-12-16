@@ -313,6 +313,55 @@ fn a_bound_choice_cannot_replace_its_pending_base() {
 }
 
 #[test]
+fn a_missing_relay_revision_cannot_enter_a_selection_the_person_never_saw() {
+    let (db, id, pending) = waiting_on_answer_choice(4_000_000_010);
+    db.sync_upload_preview().unwrap();
+    let mut unknown = change(&pending, 2);
+    unknown.envelope["answer_revision_id"] = json!("0".repeat(64));
+    db.apply_remote_changes(&[unknown], 1).unwrap();
+    let before = db.pending_outbox_ops(10).unwrap();
+    assert!(choose(&db, &id, "Blue", 4_000_000_011).is_err());
+    assert_eq!(db.pending_outbox_ops(10).unwrap(), before);
+    db.apply_remote_changes(&[change(&pending, 3)], 1).unwrap();
+    choose(&db, &id, "Blue", 4_000_000_012).unwrap();
+}
+
+#[test]
+fn an_answer_receipt_advances_the_base_only_until_a_later_pull() {
+    for (status, accepted) in [("applied", 1), ("identical", 0)] {
+        for pull_first in [true, false] {
+            let (db, id, pending, peer) = competing_choices(4_000_000_010);
+            peer.apply_remote_changes(&[change(&pending, 4)], 1)
+                .unwrap();
+            choose(&peer, &id, "Blue", 4_000_000_011).unwrap();
+            let winner = peer.pending_outbox_ops(1).unwrap().remove(0);
+            let page = run(&db, false, true, |_, _, _| {
+                if pull_first {
+                    db.apply_remote_changes(&[change(&winner, 3)], 1).unwrap();
+                }
+                Ok(
+                    json!({"accepted":accepted,"serverSeq":2,"outcomes":[{"status":status,
+                    "localSeq":pending.local_seq,"serverSeq":2,"fence":0}]})
+                    .to_string()
+                    .into_bytes(),
+                )
+            });
+            assert_eq!(page.write_error, None);
+            let (base, color) = if pull_first {
+                (&winner, "Green")
+            } else {
+                (&pending, "Blue")
+            };
+            choose(&db, &id, color, 4_000_000_012).unwrap();
+            let next = db.pending_outbox_ops(1).unwrap().remove(0);
+            let selection = &next.envelope["answer_selection"];
+            assert_eq!(selection["from_hlc"], base.hlc.as_str());
+            assert_eq!(selection["from"], base.envelope["answer_revision_id"]);
+        }
+    }
+}
+
+#[test]
 fn the_clock_of_a_rejected_choice_cannot_hide_a_following_choice() {
     let (db, id, pending, peer) = competing_choices(4_000_000_010);
     let page = run(&db, false, true, |_, _, _| {

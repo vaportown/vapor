@@ -178,17 +178,13 @@ async fn status(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut activity = state.sync_activity().clone();
-    with_store(state, move |store| {
+    with_store(state.clone(), move |store| {
         let queue = store.sync_queue_status()?;
         // A preview that cannot be read must not hide the queue and its issues.
         let (uploads, uploads_problem) = match store.sync_upload_preview() {
             Ok(view) => (Some(view), None),
             Err(error) => (None, Some(preview_problem(&error))),
         };
-        // Report what a content send can do at this snapshot, including
-        // while an idle connection has yet to discover a signed cutoff.
-        activity.relay_content &= uploads.as_ref().is_some_and(|view| !view.legacy_off);
         let mut issues = store.sync_issues_after(page.after, 101)?;
         let next_after = (issues.len() > 100).then(|| issues[99].local_seq);
         issues.truncate(100);
@@ -196,8 +192,16 @@ async fn status(
         let next_question_after =
             (questions.len() > 100).then(|| questions[99].question_id.clone());
         questions.truncate(100);
+        // A failed upload preview does not stop the independent live relay.
+        // Read the same cutoff as a send. A failed read leaves the launch
+        // choice intact and reports unknown until the store is available.
+        let activity = state.sync_activity().clone();
+        let mut reported = json!(activity);
+        if activity.relay_content {
+            reported["relay_content"] = json!(store.legacy_content_allowed().ok());
+        }
         Ok(Json(json!({
-            "activity": activity, "queue": queue,
+            "activity": reported, "queue": queue,
             "uploads": uploads, "uploads_problem": uploads_problem,
             "issues": issues, "next_after": next_after,
             "unresolved_answers": questions, "next_question_after": next_question_after
@@ -795,6 +799,8 @@ mod tests {
     #[tokio::test]
     async fn status_reports_the_queue_when_the_upload_preview_fails() {
         let broken = review(Some("owner"));
+        broken.state.sync_activity().relay_enabled = true;
+        broken.state.sync_activity().relay_content = true;
         broken.sql("DROP TABLE _vapor_upload_grant");
         let (status, page) = broken.status().await;
         assert_eq!(status, StatusCode::OK);
@@ -802,8 +808,14 @@ mod tests {
         assert_eq!(page["uploads_problem"], UPLOADS_UNREADABLE);
         assert_eq!(page["queue"]["pending"], 2);
         assert!(!page.to_string().contains("_vapor_upload_grant"));
+        // Live content can leave even when the separate upload preview fails.
+        assert_eq!(page["activity"]["relay_content"], true);
+        broken.sql("INSERT INTO _vapor_meta(key,value) VALUES ('sync_legacy_off','1')");
+        assert_eq!(broken.status().await.1["activity"]["relay_content"], false);
 
         let moved = review(Some("owner"));
+        moved.state.sync_activity().relay_enabled = true;
+        moved.state.sync_activity().relay_content = true;
         let (status, page) = moved.status().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(page["uploads"]["account"], "owner");
@@ -816,6 +828,8 @@ mod tests {
         assert!(page["uploads"].is_null());
         assert_eq!(page["uploads_problem"], UPLOADS_MOVED);
         assert_eq!(page["queue"]["pending"], 2);
+        assert_eq!(page["activity"].get("relay_content"), Some(&Value::Null));
+        assert!(moved.state.sync_activity().relay_content);
     }
 
     // spec[verify ui.local.origin-check+2]

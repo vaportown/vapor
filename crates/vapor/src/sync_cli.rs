@@ -515,6 +515,17 @@ mod tests {
         );
         assert!(!text.contains("does not report upload choices"), "{text}");
         assert!(!text.contains("Review with"), "{text}");
+        for (content, expected) in [
+            (json!(true), "Live relay   content enabled"),
+            (Value::Null, "Live relay   unknown"),
+        ] {
+            let report = report(json!({
+                "activity":{"enabled":true,"relay_enabled":true,"relay_content":content},
+                "uploads":null
+            }));
+            assert!(report.contains(expected), "{report}");
+            assert!(!report.contains("status and IDs"), "{report}");
+        }
         // A daemon from an earlier release reports neither.
         assert!(report(json!({})).contains("does not report upload choices"));
         assert!(report(json!({"uploads":null})).contains("does not report upload choices"));

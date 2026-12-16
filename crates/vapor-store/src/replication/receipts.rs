@@ -160,6 +160,9 @@ impl VaporStore {
                 if let Some(reason) = conflict {
                     keep_conflict(conn, &original, reason, seq, fence)?;
                 } else {
+                    if matches!(status, "applied" | "identical") {
+                        crate::forum_answers::confirmed(conn, &original, seq)?;
+                    }
                     conn.execute_cached("DELETE FROM _vapor_sync_conflicts WHERE rebase_seq=?1", &[op.local_seq.into()])?;
                 }
                 conn.execute_cached(

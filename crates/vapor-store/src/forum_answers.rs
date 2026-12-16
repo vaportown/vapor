@@ -20,6 +20,7 @@ pub(crate) const ANSWER_FIELDS: &[&str] = &[
 ];
 
 const MAX_SEEN: usize = 64;
+const CHANGED: &str = "The answers changed. Review the revisions and choose again.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForumAnswerRevision {
@@ -199,10 +200,69 @@ fn remember_projection(conn: &SqliteConn, env: &Value, stamp: &HlcStamp) -> Resu
     Ok(())
 }
 
+/// A conditional selection must name the relay register. A local projection
+/// can be newer than a pull, and a committed edit can remain in the outbox
+/// after a lost receipt. Order the observations by relay sequence, not HLC.
+fn observe(
+    conn: &SqliteConn,
+    id: &str,
+    seq: i64,
+    stamp: &str,
+    revision: Option<&str>,
+    pulled: bool,
+) -> Result<(), String> {
+    conn.execute_cached(
+        "INSERT INTO _vapor_forum_answer_base(question_id,server_seq,stamp,revision)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(question_id) DO UPDATE SET
+             server_seq=excluded.server_seq,stamp=excluded.stamp,revision=excluded.revision
+         WHERE excluded.server_seq>server_seq OR (?5 AND excluded.server_seq=server_seq)",
+        &[
+            id.into(),
+            seq.into(),
+            stamp.into(),
+            revision.map(str::to_owned).into(),
+            i64::from(pulled).into(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Only a per-edit success identifies a committed choice. A later pull of
+/// the same sequence supplies the stored field clock even for a legacy edit.
+pub(super) fn confirmed(
+    conn: &SqliteConn,
+    op: &vapor_proto::SyncOp,
+    seq: i64,
+) -> Result<(), String> {
+    if op.namespace == "plugin:forum" && op.table == "questions" && op.op == "upsert" {
+        let stamp = op.envelope["_col_hlcs"]["answer"]
+            .as_str()
+            .unwrap_or(op.hlc.as_str());
+        observe(
+            conn,
+            &op.pk,
+            seq,
+            stamp,
+            op.envelope["answer_revision_id"].as_str(),
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 /// Merge the selected answer as one register. A client that predates answer
 /// revisions omits a missing promotion. Its winning answer clears the old link.
 // spec[impl forum.migrate.older-devices]
 pub(super) fn merge(conn: &SqliteConn, change: &mut SyncChange) -> Result<bool, String> {
+    observe(
+        conn,
+        &change.pk,
+        change.server_seq,
+        answer_stamp(change).as_str(),
+        change.envelope["answer_revision_id"].as_str(),
+        true,
+    )?;
     let local = conn.query_cached(
         "SELECT q.envelope_json,coalesce(f.stamp,q.hlc),q.hlc FROM plugin_forum__questions q
          LEFT JOIN _vapor_forum_fields f ON f.table_name='questions' AND f.pk=q.id AND f.field='answer'
@@ -290,17 +350,21 @@ pub(super) fn merge(conn: &SqliteConn, change: &mut SyncChange) -> Result<bool, 
     Ok(true)
 }
 
-fn read_state(
-    conn: &SqliteConn,
-    project: &str,
-    id: &str,
-) -> Result<(ForumAnswerState, Value, HlcStamp), String> {
+struct AnswerReview {
+    state: ForumAnswerState,
+    env: Value,
+    previous: HlcStamp,
+    relay: Option<(Option<String>, HlcStamp)>,
+}
+
+fn read_state(conn: &SqliteConn, project: &str, id: &str) -> Result<AnswerReview, String> {
     let rows = conn.query(
         "SELECT q.envelope_json, coalesce(f.stamp,q.hlc), q.selected_id,
                 q.answer IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM _vapor_resolved_answers a WHERE a.id=q.id AND a.project=q.project
-                )
+                ),b.stamp,b.revision
          FROM _vapor_forum_questions q
+         LEFT JOIN _vapor_forum_answer_base b ON b.question_id=q.id
          LEFT JOIN _vapor_forum_fields f ON f.table_name='questions' AND f.pk=q.id AND f.field='answer'
          WHERE q.project=?1 AND q.id=?2",
         &[project.into(),id.into()],
@@ -330,18 +394,24 @@ fn read_state(
         }
     }
     let ids = revisions.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
-    let version = digest(&(&selected_id, &stamp, ids))?;
+    let base = row
+        .get_opt_string(4)
+        .map(|stamp| (row.get_opt_string(5), HlcStamp(stamp)));
+    // An echo can consume the previous base without changing the selected
+    // text, the local clock, or the alternatives the person reviewed.
+    let version = digest(&(&selected_id, &stamp, ids, &base))?;
     let unresolved = row.get_i64(3) != 0;
-    Ok((
-        ForumAnswerState {
+    Ok(AnswerReview {
+        state: ForumAnswerState {
             selected_id,
             version,
             unresolved,
             revisions,
         },
         env,
-        stamp,
-    ))
+        previous: stamp,
+        relay: base,
+    })
 }
 
 /// A selection can confirm the displayed text without changing that text.
@@ -413,7 +483,7 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .conn
-            .with_tx(|conn| Ok(read_state(conn, project, question_id)?.0))
+            .with_tx(|conn| Ok(read_state(conn, project, question_id)?.state))
     }
 
     pub fn forum_answer_revisions(
@@ -439,14 +509,19 @@ impl VaporStore {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         forum_mutation(&mut guard, |guard| {
             let conn = &guard.conn;
-            let (state, mut env, previous) = read_state(conn, project, question_id)?;
+            let AnswerReview {
+                state,
+                mut env,
+                previous,
+                relay,
+            } = read_state(conn, project, question_id)?;
             if !state.unresolved && state.selected_id.as_deref() == Some(chosen_id) {
                 return Ok(state);
             }
             if state.selected_id.as_deref() != Some(expected_id)
                 || state.version != expected_version
             {
-                return Err("The answers changed. Review the revisions and choose again.".into());
+                return Err(CHANGED.into());
             }
             if state.revisions.len() > MAX_SEEN {
                 return Err("This question has more than 64 answer revisions.".into());
@@ -486,17 +561,19 @@ impl VaporStore {
                 .map(|r| r.id.clone())
                 .collect::<Vec<_>>();
             seen.sort();
-            // Coalescing discards a held choice. Its local clock is not a
-            // version the relay has seen. Carry forward its original base,
-            // but only while that exact choice is the displayed register.
-            // A newer winner from a pull supplies its own base instead.
-            let held = env["answer_selection"].is_object() && !conn.query_cached(
+            // A store from before relay observations may already have a held
+            // or rejected selection. Preserve its original condition until a
+            // pull or an explicit receipt establishes the relay register.
+            let (from, from_hlc) = if let Some(base) = relay {
+                base
+            } else if env["answer_selection"].is_object() && !conn.query_cached(
                 "SELECT 1 FROM _vapor_outbox WHERE namespace='plugin:forum' AND table_name='questions'
                  AND pk=?1 AND coalesce(json_extract(envelope_json,'$._col_hlcs.answer'),hlc)=?2
-                 AND json_type(envelope_json,'$.answer_selection')='object'",
+                 UNION ALL SELECT 1 FROM _vapor_sync_conflicts
+                 WHERE namespace='plugin:forum' AND table_name='questions' AND pk=?1
+                 AND json_extract(op_json,'$.hlc')=?2 LIMIT 1",
                 &[question_id.into(), previous.as_str().into()],
-            )?.is_empty();
-            let (from, from_hlc) = if held {
+            )?.is_empty() {
                 let prior: Selection = serde_json::from_value(env["answer_selection"].clone())
                     .map_err(|e| e.to_string())?;
                 (prior.from, prior.from_hlc)
@@ -506,6 +583,13 @@ impl VaporStore {
                     previous.clone(),
                 )
             };
+            // A relay row can arrive before the immutable revision it names.
+            // Its condition cannot be part of the person's reviewed set yet.
+            if from_hlc.parse_parts().is_none()
+                || from.as_ref().is_some_and(|id| !seen.contains(id))
+            {
+                return Err(CHANGED.into());
+            }
             let selection = Selection {
                 from,
                 from_hlc,
@@ -568,7 +652,7 @@ impl VaporStore {
                 )?;
             }
             wake_ready(conn, question_id)?;
-            Ok(read_state(conn, project, question_id)?.0)
+            Ok(read_state(conn, project, question_id)?.state)
         })
     }
 }

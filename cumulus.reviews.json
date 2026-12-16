@@ -56,8 +56,8 @@
   "event.forum": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "forum_answers.rs blob 46ed6c8cdf2c retains each event in its answer transaction. Store tests covered the disabled trigger, local and synced answers, absence of names and messages, rollback, and startup reconciliation. Coalescing a held choice kept its original relay base.",
-    "fingerprint": "93e6c467dbeb1dd22a48a5774181c15ba33b79d144de045387246ce3ac5aeb1b"
+    "evidence": "forum_answers.rs 4d1b7e7a4d8f keeps the event in the transaction with the answer. Store tests covered the disabled trigger, local and synced answers, absence of names and messages, rollback, and startup reconciliation. The relay version records a clock and an optional ID without copying an answer.",
+    "fingerprint": "92970d3045d713a3e8691e53d509b2301b4ab5995c9c048cbc0625b95c39eee9"
   },
   "event.log": {
     "assessment": "supported",
@@ -296,8 +296,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "forum_answers.sql blob 93085322085e excludes a rejected selection at the displayed answer clock. Store tests covered competing and superseded choices, paused and deferred uploads, signed cutoff, interruption, both wake paths, and replay. The lifecycle fixture resumed with one successor after a paused answer.",
-    "fingerprint": "0614828d75aca263cb8f6d0a70b26ca90cc00ea8205657fc8129378f022d76b0"
+    "evidence": "forum_answers.sql dc33fa05f8e5 and receipts.rs adeab60aabc0. Store tests exercised competing and superseded choices, pauses, signed cutoff, both wake paths, delayed receipts, and a pulled echo after interruption. A replay through the relay merge function accepted the retry and rejected a stale base. The lifecycle fixture resumed with one successor after a paused answer.",
+    "fingerprint": "4ea219eb739c01344120bb87779132f50e9101d6bf2394b38df2820574d7fa7d"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -452,8 +452,8 @@
   "recovery.queue": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "management.rs blob 0ced9b01b7f0 and sync_cli.rs. The help and 12 CLI tests covered preview, uploads, pause, export, retry, answers, and selection. The 20 daemon sync tests covered scoped refusal, occupied export destination, stale choices, retry, keeping sync off, and status after cutoff without copying answer text.",
-    "fingerprint": "f24d427caf99dc3c88fefd2fe808506078ac9e9c9e51dd4e5a60f6b1497f1d61"
+    "evidence": "management.rs 1b67f4037bb7 and sync_cli.rs 08a5cebbe430. The 20 daemon sync and 12 CLI tests covered scoped refusal, private export, stale choices, retry, status with sync off, and hiding answer text. Separate tests blocked a preview write and removed the grant table. Live content remained visible in status. A moved database made its permission unknown.",
+    "fingerprint": "2450d8313c1126ebd615f5d379d422f17fb4f9073cb2029a1bbc9f4c4cf9bada"
   },
   "release.archive": {
     "assessment": "supported",
@@ -554,8 +554,8 @@
   "sync.reviewed-uploads": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "uploads.rs blob 0811c1cb0ba5, uploads.sql 336ffbcf9ec9, and push.rs apply the preview high-water and recheck the stamp, sources, and exact rows before each object and page. Store tests passed 4,000 generated histories, late classification, a split request with a retried source, pause, file replacement, and restore. CLI and daemon tests exercised choice and refusal.",
-    "fingerprint": "6df1e9f5a478dd73eeb3f5bb4d4f4c3c811d73bbc034e60e074963ea9ab9298d"
+    "evidence": "uploads.rs blob 0811c1cb0ba5, uploads.sql 336ffbcf9ec9, and push.rs apply the preview high-water and recheck the stamp, sources, and exact rows before each object and page. Store tests passed 4,000 generated histories, late classification, a split request with a retried source, pause, file replacement, and restore. CLI and daemon tests exercised choice, refusal, preview failure, and a separate live permission read in management.rs 1b67f4037bb7.",
+    "fingerprint": "0ac0f119d586a9bcaf7e3d366cbb231b42ce277abf2b291aded8d701111c118f"
   },
   "sync.session-row": {
     "assessment": "supported",

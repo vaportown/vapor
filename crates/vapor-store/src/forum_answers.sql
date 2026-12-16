@@ -13,6 +13,15 @@ CREATE INDEX IF NOT EXISTS idx_legacy_answer_revisions_seq
     ON _vapor_sync_envelopes(server_seq)
     WHERE namespace='plugin:forum' AND table_name='answer_revisions';
 
+-- The answer register the relay last reported, before any local merge.
+-- Store only its identity. The version a person sees can be an unsent edit.
+CREATE TABLE IF NOT EXISTS _vapor_forum_answer_base (
+    question_id TEXT PRIMARY KEY,
+    server_seq INTEGER NOT NULL,
+    stamp TEXT NOT NULL,
+    revision TEXT
+) WITHOUT ROWID;
+
 -- Hide a broken pre-upgrade link without rewriting the old question or
 -- decision. A matching decision delivered on a subsequent page lights it up.
 CREATE VIEW IF NOT EXISTS _vapor_forum_questions AS

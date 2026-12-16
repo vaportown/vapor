@@ -1046,6 +1046,110 @@ fn replacing_a_held_choice_uses_the_last_relay_answer_as_its_base() {
 }
 
 #[test]
+fn choosing_after_a_lost_receipt_uses_the_pulled_echo_even_while_held() {
+    let (db, id, pending) = super::waiting_on_answer_choice(4_000_000_010);
+    choose_uploads(&db, &[Forum], &[Forum]);
+    let page = reviewed(&db, |_, _, bytes| {
+        let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.ops, std::slice::from_ref(&pending));
+        Err("lost receipt".into())
+    });
+    assert!(page.write_error.is_some());
+    db.pause_sync_uploads().unwrap();
+    let before = db.forum_answer_state("demo", &id).unwrap();
+    db.apply_remote_changes(&[change(&pending, 2)], 1).unwrap();
+    let after = db.forum_answer_state("demo", &id).unwrap();
+    assert_eq!(before.selected_id, after.selected_id);
+    assert_eq!(before.revisions, after.revisions);
+    assert_ne!(before.version, after.version);
+    assert_eq!(db.pending_outbox_ops(10).unwrap().len(), 1);
+    super::choose(&db, &id, "Blue", 4_000_000_011).unwrap();
+    choose_uploads(&db, &[Forum], &[Forum]);
+    assert!(db.mission_admit("writer", 501).unwrap().is_none());
+    let page = reviewed(&db, |_, _, bytes| {
+        let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.watermark_seq, 2);
+        let op = &request.ops[0];
+        let base = &op.envelope["answer_selection"];
+        assert_eq!(base["from_hlc"], pending.hlc.as_str());
+        assert_eq!(base["from"], pending.envelope["answer_revision_id"]);
+        Ok(
+            json!({"accepted":1,"serverSeq":3,"outcomes":[{"status":"applied",
+            "localSeq":op.local_seq,"serverSeq":3,"fence":0}]})
+            .to_string()
+            .into_bytes(),
+        )
+    });
+    assert_eq!(page.write_error, None);
+    assert!(db.mission_admit("writer", 502).unwrap().is_some());
+    assert!(db.mission_admit("writer", 503).unwrap().is_none());
+}
+
+#[test]
+fn choosing_a_held_first_answer_uses_the_pulled_answer_despite_its_earlier_clock() {
+    let db = linked();
+    let peer = VaporStore::open_in_memory("peer").unwrap();
+    let id = ask(&db, "Which?");
+    let question = change(&db.pending_outbox_ops(1).unwrap()[0], 1);
+    peer.apply_remote_changes(std::slice::from_ref(&question), 1)
+        .unwrap();
+    db.ack_pushed_ops(i64::MAX).unwrap();
+    db.apply_remote_changes(&[question], 1).unwrap();
+    db.sync_upload_preview().unwrap();
+    db.forum_answer_question(&id, "owner", "Blue", false, 4_000_000_010)
+        .unwrap();
+    peer.forum_answer_question(&id, "other", "Green", false, 4_000_000_005)
+        .unwrap();
+    let remote = peer.pending_outbox_ops(10).unwrap();
+    let winner = remote.iter().find(|op| op.table == "questions").unwrap();
+    let changes = remote
+        .iter()
+        .enumerate()
+        .map(|(i, op)| change(op, i as i64 + 2))
+        .collect::<Vec<_>>();
+    db.apply_remote_changes(&changes, 1).unwrap();
+    assert!(db.forum_answer_state("demo", &id).unwrap().unresolved);
+    super::choose(&db, &id, "Blue", 4_000_000_011).unwrap();
+    choose_uploads(&db, &[Forum], &[Forum]);
+    for attempt in 0..2 {
+        let page =
+            reviewed(&db, |_, _, bytes| {
+                let req: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+                let mut seq = 3 + attempt;
+                let mut accepted = 0;
+                let outcomes = req.ops.iter().map(|op| {
+                if op.table == "questions" {
+                    let base = &op.envelope["answer_selection"];
+                    assert_eq!(base["from_hlc"], winner.hlc.as_str());
+                    assert_eq!(base["from"], winner.envelope["answer_revision_id"]);
+                    if attempt == 0 {
+                        return json!({"status":"superseded","localSeq":op.local_seq,
+                            "serverSeq":3,"fence":0});
+                    }
+                }
+                seq += 1;
+                accepted += 1;
+                json!({"status":"applied","localSeq":op.local_seq,"serverSeq":seq,"fence":0})
+            }).collect::<Vec<_>>();
+                Ok(
+                    json!({"accepted":accepted,"serverSeq":seq,"outcomes":outcomes})
+                        .to_string()
+                        .into_bytes(),
+                )
+            });
+        assert_eq!(page.write_error, None);
+        if attempt == 0 {
+            assert!(db.forum_answer_state("demo", &id).unwrap().unresolved);
+            super::choose(&db, &id, "Blue", 4_000_000_012).unwrap();
+        }
+    }
+    assert_eq!(
+        db.mission_question_answer("demo", &id).unwrap().as_deref(),
+        Some("Blue")
+    );
+}
+
+#[test]
 fn a_rejected_selection_needs_review_even_when_the_cursor_already_passed_it() {
     let (db, id, pending) = super::waiting_on_answer_choice(4_000_000_010);
     choose_uploads(&db, &[Forum], &[]);
