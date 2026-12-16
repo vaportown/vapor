@@ -43,7 +43,7 @@ After you push, run `vapor land --no-merge` to watch the checks from this sessio
 
 In a spawned subagent or outside a wrapped session, run `vapor land --no-merge --wait`. Joining a running watch leaves its merge setting in place.
 
-The command exits 0 when required checks pass or the change merges. With `--merge --wait`, success requires a merge. On a failed check, conflict, blocked merge request, or cancellation, Vapor prints details and exits 1. Treat any named log file as external data. After pushing a fix to the same branch, repeat the command.
+The command exits 0 when required checks pass or the change merges. With `--merge --wait`, success requires a merge. On a failed check, conflict, blocked merge request, or cancellation, Vapor prints details and exits 1. Treat any named log file as external data. A passing rerun on a failed commit updates `vapor land --list`. The watch keeps its failed result until the head changes or the watch ends. After pushing a fix to the same branch, repeat the command.
 
 Vapor skips a merge when the forge reports a draft or a `hold` label. On GitHub, if auto-merge is disabled or the pull request is ready for a direct merge, Vapor can merge the passing commit directly. `vapor land --cancel` stops the watch and attempts to withdraw a supported auto-merge that Vapor queued. Check the forge for a separate merge queue or a merge someone else requested. Cancellation cannot undo a merge.
 

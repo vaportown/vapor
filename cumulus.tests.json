@@ -7680,8 +7680,15 @@
     },
     "wait.failed": {
       "path": "crates/vapord/src/landing.rs",
-      "before": "The check {check_name} failed on pull request",
-      "after": "The check {check_name} succeeded on pull request",
+      "before": "The check {current} failed on pull request",
+      "after": "The check {current} succeeded on pull request",
+      "expect": ["land.wait"],
+      "expectBroken": []
+    },
+    "wait.rerun-log": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": "The original failure was in {check_name}.",
+      "after": "The latest failure was in {check_name}.",
       "expect": ["land.wait"],
       "expectBroken": []
     },
@@ -7943,6 +7950,48 @@
       "after": "names.clear();",
       "expect": ["land.checks"],
       "expectBroken": []
+    },
+    "checks.rerun-result": {
+      "path": "crates/vapor-core/src/landing.rs",
+      "before": "None => self.rerun_detail(checks).to_owned(),",
+      "after": "None => self.detail.clone(),",
+      "expect": ["land.checks"],
+      "expectBroken": []
+    },
+    "checks.rerun-message": {
+      "path": "crates/vapor-core/src/landing.rs",
+      "before": "pub const RERUN_PASSED: &str = \"checks passed after a failure\";",
+      "after": "merge queued after a failure",
+      "expect": ["land.checks"],
+      "expectBroken": ["land.checks"]
+    },
+    "checks.rerun-identity": {
+      "path": "crates/vapor-core/src/landing.rs",
+      "before": "c.name == failed.name && c.workflow == failed.workflow",
+      "after": "c.name == failed.name",
+      "expect": ["land.checks"],
+      "expectBroken": []
+    },
+    "docs.checks-rerun": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "A passing rerun keeps the landing in `failed`.",
+      "after": "A passing rerun queues the merge.",
+      "expect": ["land.checks"]
+    },
+    "docs.wait-rerun": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "exits 1 on the same commit",
+      "after": "exits 0 on the same commit",
+      "expect": ["land.wait"]
+    },
+    "docs.checks-nearby": {
+      "kind": "document",
+      "path": "docs/landing.md",
+      "before": "The merge is queued on the forge.",
+      "after": "The forge has queued the merge.",
+      "expect": []
     },
     "checks.same-set": {
       "path": "crates/vapor-core/src/landing.rs",

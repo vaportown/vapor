@@ -2056,20 +2056,25 @@
     },
     "land.checks": {
       "maxAgeDays": 365,
-      "statement": "Without named requirements, Vapor needs the same nonempty set of passing check names on two reads. During checking, a poll with no checks and no conflict ends the watch at least five minutes after Vapor first sees the head.",
+      "statement": "Without named requirements, Vapor needs the same nonempty set of passing check names on two reads. During checking, a poll with no checks and no conflict ends the watch at least five minutes after Vapor first sees the head. After a failure, the list reports subsequent results on that commit, and the landing stays failed while the change remains open and the watch continues.",
       "sources": [
         {"path": "crates/vapor-core/src/landing.rs", "line": "pub const NO_CHECKS_SECS: u64 = 300;"},
+        {"path": "crates/vapor-core/src/landing.rs", "line": "pub const RERUN_PASSED: &str = \"checks passed after a failure\";"},
         {"path": "crates/vapor-core/src/landing.rs", "line": "pub const MERGE_ATTEMPTS: u32 = 3;"},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "pub fn failed(self) -> bool {", "end": "matches!(self, Self::Pass | Self::Skipping)"}},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "pub fn required_set(checks: &[Check], required: &[String]) -> RequiredSet {", "end": "fallback: true,"}},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "self.sha_since = now;", "end": "self.merge_attempts = 0;"}},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "if pr.head_sha != self.head_sha {", "end": "let live = checks.iter().filter(|c| c.bucket != Bucket::Skipping);"}},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "if self.phase == LandingPhase::Failed {", "end": "if self.phase == LandingPhase::Merging {"}},
+        {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "fn rerun_detail(&self, checks: &[Check]) -> &'static str {", "end": "RERUN_INCOMPLETE"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "fn record(row: &LandingRow) -> LandingRecord {", "end": "detail: state.map_or_else(String::new, |s| s.detail),"}},
+        {"path": "crates/vapor/src/land_cli.rs", "range": {"start": "fn line(landing: &Value) -> String {", "end": "out.push_str(&detail);"}},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "fn ready(&mut self, checks: &[Check]) -> bool {", "end": "same"}},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "Observation::MergeFailed { sha } => {", "end": "state.notify(key, NotifyKind::MergeFailed, &mut out);"}},
         {"path": "crates/vapord/src/landing.rs", "range": {"start": "NotifyKind::NoChecks => format!(", "end": "NotifyKind::MergeFailed => merge_failed_line(label, sha, false),"}}
       ],
       "targets": [
+        {"path": "docs/landing.md", "quote": "A check failed or was cancelled.", "context": "line"},
         {"path": "docs/landing.md", "quote": "Vapor starts a five-minute timer", "context": "line"},
         {"path": "docs/landing.md", "quote": "The change must be open", "context": "line"},
         {"path": "docs/landing.md", "quote": "A check Vapor classifies", "context": "line"},
@@ -2079,7 +2084,7 @@
         {"path": "docs/landing.md", "quote": "If the head moved", "context": "line"}
       ],
       "terms": ["no required checks", "no checks during"],
-      "review": "Exercise the reducer with missing, skipped, cancelled, and status-only checks. Change the set and the head between polls. Test empty results at 299 and 300 seconds and repeat with a merge conflict."
+      "review": "Exercise the reducer with missing, skipped, cancelled, and status-only checks. Change the set and the head between polls. Test empty results at 299 and 300 seconds and repeat with a merge conflict. After a failure, compare the list and session with a pending, passing, and incomplete rerun. Confirm that the same commit gets no second notice or new merge request."
     },
     "telemetry.delivery": {
       "maxAgeDays": 365,

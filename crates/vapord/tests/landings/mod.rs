@@ -599,6 +599,31 @@ async fn a_failing_check_sends_one_message_and_a_new_commit_merges_once() {
     assert_eq!(world.inbox(&record).len(), 1);
     assert!(world.forge.merges().is_empty());
 
+    // A successful rerun on the same commit updates the session and list,
+    // without sending another message or requesting a merge.
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    let (status, body) = world.call("GET", "/v1/landings", None).await;
+    assert_eq!(status, 200);
+    let listed = serde_json::from_str::<Vec<Value>>(&body).unwrap().remove(0);
+    let (phase, detail) = world.phase(&record);
+    assert_eq!(phase, LandingPhase::Failed);
+    assert_eq!(detail, "checks passed after a failure");
+    assert_eq!(listed["detail"], detail);
+    assert_eq!(listed["checks_passed"], 1);
+    assert_eq!(listed["checks_total"], 1);
+
+    // spec[verify sync.facets.readable-blank]
+    // The local explanation stays on the host. A paired reader gets the counts.
+    let task = world.state.get_task(&record).unwrap();
+    let mut sent = serde_json::to_value(task.landing().unwrap()).unwrap();
+    vapor_store::blank_session_facet(vapor_proto::LANDING_FACET, &mut sent);
+    assert_eq!(sent["detail"], "");
+    assert_eq!(sent["checks_passed"], 1);
+    assert_eq!(sent["checks_total"], 1);
+    assert!(world.forge.merges().is_empty());
+    assert_eq!(world.inbox(&record).len(), 1);
+
     // A new head commit is watched again, and nothing merges while its check runs.
     world.forge.head(SHA_B, Bucket::Pending);
     world.tick().await;
@@ -793,6 +818,44 @@ async fn a_landing_that_only_watches_and_a_draft_queue_no_merge() {
     world.forge.set(|a| a.pr.as_mut().unwrap().labels.clear());
     world.tick().await;
     assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
+}
+
+#[tokio::test]
+async fn a_rerun_keeps_the_delivery_note_only_for_the_same_commit() {
+    let mut world = World::new("unattended-rerun").await;
+    let record = world.session("w1").await;
+    world.land("w1").await;
+    world.end_session("w1");
+
+    for (sha, result, detail) in [
+        (
+            SHA_A,
+            Bucket::Fail,
+            "Required failed; no live session to message",
+        ),
+        (
+            SHA_A,
+            Bucket::Pending,
+            "checks running after a failure; no live session to message",
+        ),
+        (
+            SHA_A,
+            Bucket::Pass,
+            "checks passed after a failure; no live session to message",
+        ),
+        (SHA_B, Bucket::Pending, ""),
+    ] {
+        world.forge.head(sha, result);
+        // No session can act on the failure. The next poll can be five minutes away.
+        world.now += 240;
+        world.tick().await;
+        let (_, list) = world.call("GET", "/v1/landings", None).await;
+        let list: Vec<vapor_proto::LandingRecord> = serde_json::from_str(&list).unwrap();
+        assert_eq!(list[0].head_sha.as_deref(), Some(sha));
+        assert_eq!(list[0].detail, detail);
+    }
+    assert!(world.inbox(&record).is_empty());
+    assert!(world.forge.merges().is_empty());
 }
 
 #[tokio::test]

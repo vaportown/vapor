@@ -53,7 +53,7 @@ vapor land --no-merge --wait
 This command starts a watch without requesting a merge. Joining a running watch preserves its merge setting. A merge requested by another caller can proceed.
 
 <!-- claim[land.wait] -->
-Exit 0 means the required checks passed or the change merged. With `--merge --wait`, exit 0 confirms the merge. Vapor exits 1 on a failed check, conflict, blocked merge request, or cancellation. After pushing a fix, run the command again.
+Exit 0 means the required checks passed or the change merged. With `--merge --wait`, exit 0 confirms the merge. Vapor exits 1 on a failed check, conflict, blocked merge request, or cancellation. For a failed landing, `--wait` exits 1 on the same commit even if the check passes on a rerun. After pushing a fix, run the command again.
 
 ### What a cancel does to a queued merge
 
@@ -106,7 +106,7 @@ A landing follows a change for up to 24 hours. To track a longer review or recor
 | Phase | Meaning | Leaves when |
 | --- | --- | --- |
 | `checking` | The daemon watches the checks of the head commit. | A check fails, the merge is queued, or the pull request merges or closes. |
-| `failed` | A check failed or was cancelled on the head commit, and the session was told. | A new head commit is pushed. |
+| `failed` | A check failed or was cancelled. If the checks run again, `vapor land --list` shows the latest results. A passing rerun keeps the landing in `failed`. | You push a new commit, or the pull request merges or closes. |
 | `merging` | The merge is queued on the forge. | The pull request merges, or a new commit is pushed. |
 | `advisory` | The pull request merged while checks that are not required run. Lasts at most three hours. | Those checks end. A failure among them is reported once. |
 | `merged` | The pull request merged. Final. | |

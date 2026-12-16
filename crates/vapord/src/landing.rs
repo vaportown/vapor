@@ -38,9 +38,9 @@ use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, Effect, LandingNow, LandingState, Line, LineFate,
-    MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, facet, job_ref, judge_lines,
-    message_key, next_poll_secs, sanitize_check_name, split_message_key, step, valid_repo,
-    valid_sha,
+    MESSAGE_SOURCE, NotifyKind, Observation, PrState, PrView, RERUN_INCOMPLETE, RERUN_PASSED,
+    RERUN_PENDING, facet, job_ref, judge_lines, message_key, next_poll_secs, sanitize_check_name,
+    split_message_key, step, valid_repo, valid_sha,
 };
 use vapor_proto::{
     LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeMethod,
@@ -2646,9 +2646,13 @@ impl DaemonState {
                 .failed_check
                 .as_ref()
                 .map_or_else(|| "check".to_owned(), |c| sanitize_check_name(&c.name));
-            let mut summary = format!(
-                "The check {check_name} failed on pull request {repo}#{pr} at commit {sha}."
-            );
+            let latest = state.rerun_failure_name.as_deref().map(sanitize_check_name);
+            let current = latest.as_ref().unwrap_or(&check_name);
+            let mut summary =
+                format!("The check {current} failed on pull request {repo}#{pr} at commit {sha}.");
+            if latest.is_some() {
+                summary.push_str(&format!("\nThe original failure was in {check_name}."));
+            }
             if let Some(link) = state
                 .failed_check
                 .as_ref()
@@ -2680,9 +2684,20 @@ impl DaemonState {
                     summary.push_str("\nNo log was saved. Inspect the failed check on the forge.");
                 }
             }
-            summary.push_str(&format!(
-                "\nFix the failure, push to the same branch, and run `{rerun}` again."
-            ));
+            match core_detail {
+                RERUN_PENDING => summary.push_str(
+                    "\nChecks are running again. Vapor waits for a new commit.",
+                ),
+                RERUN_PASSED => summary.push_str(&format!(
+                    "\nThe {core_detail}. Vapor keeps the landing marked as failed until you push a new commit."
+                )),
+                RERUN_INCOMPLETE => summary.push_str(
+                    "\nThe latest results are incomplete. Vapor waits for a new commit.",
+                ),
+                _ => summary.push_str(&format!(
+                    "\nFix the failure, push to the same branch, and run `{rerun}` again."
+                )),
+            }
             return Ok((Some((1, summary)), record));
         }
 
@@ -3219,14 +3234,20 @@ impl DaemonState {
         state.merge = row.merge;
         state.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
         state.merge_queued = row.merge_sha.is_some();
+        // A rerun refreshes the check text. The delivery note belongs to the
+        // earlier message on this commit, even if the next poll sends nothing.
+        let missed_failure =
+            state.phase == LandingPhase::Failed && state.detail.ends_with(UNDELIVERED);
         let effects = step(&mut state, seen, at);
         let (queued, pending_notifies) =
             self.carry_out(forge, &row, &mut state, effects, at).await?;
-        if !pending_notifies.is_empty()
+        let same_failure = missed_failure
+            && state.phase == LandingPhase::Failed
+            && row.head_sha.as_deref() == Some(&state.head_sha);
+        let no_recipient = !pending_notifies.is_empty()
             && self.landing_message_target(&row).is_none()
-            && !notes.has_active_waiter(id, at)
-            && !state.detail.contains(UNDELIVERED)
-        {
+            && !notes.has_active_waiter(id, at);
+        if (same_failure || no_recipient) && !state.detail.ends_with(UNDELIVERED) {
             state.detail = match state.detail.as_str() {
                 "" => UNDELIVERED.to_owned(),
                 detail => format!("{detail}; {UNDELIVERED}"),
@@ -5518,5 +5539,52 @@ mod tests {
         assert_eq!(row.next_poll, Some(step_at + 20));
         let state: LandingState = serde_json::from_str(&row.state_json).unwrap();
         assert!(!state.detail.contains(UNDELIVERED), "{}", state.detail);
+
+        // A later wait keeps the failed exit code and the original log, but
+        // describes the latest results before asking for another commit.
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state.landing_tick(step_at + 21).await.unwrap();
+        let (outcome, _) = h
+            .state
+            .evaluate_wait(&db, &landing_id, None, false)
+            .unwrap();
+        let (code, summary) = outcome.unwrap();
+        assert_eq!(code, 1);
+        assert!(summary.contains("Saved log tail: "), "{summary}");
+        assert!(
+            summary.contains("checks passed after a failure"),
+            "{summary}"
+        );
+        assert!(summary.contains("new commit"), "{summary}");
+        assert!(!summary.contains("Fix the failure"), "{summary}");
+
+        // The latest failure has a different name and URL. Its name is
+        // untrusted. The only saved log belongs to the original job.
+        h.forge.update(|f| {
+            let mut lint = f.checks[0].clone();
+            lint.name = "Lint\n`$shell`".into();
+            lint.bucket = Bucket::Fail;
+            lint.link = "https://github.com/vaportown/vapor/actions/runs/7002/job/9002".into();
+            f.checks.push(lint);
+        });
+        h.state.landing_tick(step_at + 42).await.unwrap();
+        let (outcome, _) = h
+            .state
+            .evaluate_wait(&db, &landing_id, None, false)
+            .unwrap();
+        let (code, summary) = outcome.unwrap();
+        assert_eq!(code, 1);
+        assert!(summary.contains("The check Lint-shell failed"), "{summary}");
+        assert!(!summary.contains("$shell"), "{summary}");
+        assert!(
+            summary.contains("The original failure was in Required."),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!("Check URL: {JOB_URL}")),
+            "{summary}"
+        );
+        assert!(summary.contains("Saved log tail: "), "{summary}");
+        assert!(!summary.contains("job/9002"), "{summary}");
     }
 }

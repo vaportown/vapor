@@ -247,9 +247,9 @@
   },
   "land.checks": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 3dfbaa23 all 30 landing reducer tests passed. The fallback needs the same nonempty set on two reads. Tests covered missing and skipped required checks, optional failures, a changed set and head, and conflicts. An empty poll after 299 seconds kept the watch. At 300 seconds it ended without a conflict.",
-    "fingerprint": "6adf499b4e83cac56ca868e0599bb1bce6b91be4f78d8eee8cc58bc99b3ae468"
+    "date": "2026-12-16",
+    "evidence": "On d7cd7d47 with the follow-up, 31 reducer, 4 property, 32 API, 27 daemon, and 2 simulation tests passed. Verified missed, pending, skipped, cancelled, and status-only jobs, different workflows, a new head, and the 299 and 300 second boundary with and without conflict. Same-head reruns refreshed the session and list without queuing another merge or sending another notice.",
+    "fingerprint": "295645788e4dc1bc1bf7c84b9604077d8aa9635a3bf5f38d8e55d3694c97b606"
   },
   "land.duration": {
     "assessment": "supported",
@@ -271,9 +271,9 @@
   },
   "land.wait": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 3dfbaa23 all ten daemon wait tests passed, including a draft, merge in progress, conflict, cancellation, new commit, and disconnect. The source CLI waited outside a session on loopback. The fixture confirmed exit 0 on success, exit 1 on failure, and rejection of a malformed result, a missing waiter ID, and an interrupted poll. An incompatible flag pair made no request.",
-    "fingerprint": "affa8669252f224d5703a99770e833d42d932d918547c9ac25cd2d34679fae7c"
+    "date": "2026-12-16",
+    "evidence": "At d7cd7d47 with the follow-up, register_waiting_landing and landing_join preserve a joined watch. The CLI and daemon loopback tests covered both exit codes, draft, concurrent merge, conflict, cancelled watch, disconnect, and a new head. On the same commit evaluate_wait kept exit 1 through a pass and a different failure. Only the first job owned the saved log and URL.",
+    "fingerprint": "30fb427c092abd09eeafaad0a414264039e55c570bd920118bcb4eec24c2b78b"
   },
   "land.watch": {
     "assessment": "supported",

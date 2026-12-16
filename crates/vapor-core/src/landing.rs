@@ -53,6 +53,13 @@ pub const HOLD_LABEL: &str = "hold";
 /// session carries the whole name, so the daemon's line budget counts on this.
 pub const CHECK_NAME_MAX: usize = 80;
 
+/// The latest results for a commit whose landing remains failed.
+pub const RERUN_PENDING: &str = "checks running after a failure";
+/// All reported checks passed or skipped, including a pass for the original failure.
+pub const RERUN_PASSED: &str = "checks passed after a failure";
+/// Some results needed to confirm a recovery are missing.
+pub const RERUN_INCOMPLETE: &str = "earlier failure · results incomplete";
+
 const MERGED_KEY: &str = "merged";
 const ADVISORY_FAILED_KEY: &str = "advisory_failed";
 const NO_CHECKS_KEY: &str = "no_checks";
@@ -474,6 +481,10 @@ pub struct LandingState {
     /// The check the last failure message names.
     #[serde(default)]
     pub failed_check: Option<Check>,
+    /// Name for a later failed job on this head. The saved log and URL
+    /// remain with `failed_check`. Older stored rows have only that job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerun_failure_name: Option<String>,
     /// Every name the forge called required on `head_sha`.
     #[serde(default)]
     required_seen: BTreeSet<String>,
@@ -525,6 +536,7 @@ impl LandingState {
             checks_total: 0,
             detail: String::new(),
             failed_check: None,
+            rerun_failure_name: None,
             required_seen: BTreeSet::new(),
             required_ready: false,
             seen_heads: BTreeSet::new(),
@@ -678,6 +690,7 @@ impl LandingState {
         self.stable = None;
         self.unconfirmed_failure = false;
         self.failed_check = None;
+        self.rerun_failure_name = None;
         self.merge_attempts = 0;
         self.merge_blocked = false;
         self.detail.clear();
@@ -717,14 +730,23 @@ impl LandingState {
         if self.expire(now, out) || self.phase == LandingPhase::Advisory {
             return;
         }
+        let failure = worst(checks);
         if self.phase == LandingPhase::Failed {
+            // Refresh the explanation alongside the counts. A new commit alone
+            // can reopen the landing. Keep the original notification and log.
             self.required_ready = false;
+            self.rerun_failure_name = failure
+                .filter(|check| self.failed_check.as_ref() != Some(*check))
+                .map(|check| sanitize_check_name(&check.name));
+            self.detail = match failure {
+                Some(check) => failure_detail(check, checks),
+                None => self.rerun_detail(checks).to_owned(),
+            };
             return;
         }
-        if let Some(check) = worst(checks) {
+        if let Some(check) = failure {
             self.stable = None;
             self.required_ready = false;
-            let count = checks.iter().filter(|c| c.bucket.failed()).count();
             // A failure with no log to read may be a status that is still settling:
             // it has to be there on two polls in a row.
             if job_ref(&check.link).is_none() && !self.unconfirmed_failure {
@@ -732,7 +754,7 @@ impl LandingState {
                 return;
             }
             self.phase = LandingPhase::Failed;
-            self.detail = failure_detail(&check.name, count);
+            self.detail = failure_detail(check, checks);
             let key = format!("{}/{}", NotifyKind::Failed.as_str(), self.head_sha);
             if !self.notify_failure(key, NotifyKind::Failed, check, out) {
                 self.failed_check = Some(check.clone());
@@ -794,6 +816,29 @@ impl LandingState {
             return;
         };
         self.detail = wait.to_owned();
+    }
+
+    /// A poll with no failures can be partial, even when both counts match.
+    /// A rerun can change the job URL but keeps its workflow and check name.
+    fn rerun_detail(&self, checks: &[Check]) -> &'static str {
+        if checks.iter().any(|c| c.bucket == Bucket::Pending) {
+            return RERUN_PENDING;
+        }
+        let passed = self.failed_check.as_ref().is_some_and(|failed| {
+            checks.iter().any(|c| {
+                c.bucket == Bucket::Pass && c.name == failed.name && c.workflow == failed.workflow
+            })
+        });
+        if passed
+            && self
+                .required_seen
+                .iter()
+                .all(|name| checks.iter().any(|c| c.name == *name))
+        {
+            RERUN_PASSED
+        } else {
+            RERUN_INCOMPLETE
+        }
     }
 
     /// Whether every member of the required set passed on this poll. Without a
@@ -880,7 +925,9 @@ fn label(name: &str) -> String {
     }
 }
 
-fn failure_detail(name: &str, count: usize) -> String {
+fn failure_detail(check: &Check, checks: &[Check]) -> String {
+    let name = &check.name;
+    let count = checks.iter().filter(|c| c.bucket.failed()).count();
     match count.saturating_sub(1) {
         0 => format!("{} failed", label(name)),
         more => format!("{} and {more} more failed", label(name)),
@@ -1579,6 +1626,58 @@ mod tests {
             [notify(&format!("failed/{A}"), NotifyKind::Failed)]
         );
         assert_eq!(s.phase, Failed);
+    }
+
+    #[test]
+    fn rerun_updates_the_visible_checks_without_rearming_the_merge() {
+        let mut state = new();
+        let fail = check("tests", Bucket::Fail);
+        let pass = Check {
+            link: "https://github.com/o/r/actions/runs/7/job/42".into(),
+            ..check("tests", Bucket::Pass)
+        };
+        let lint = check("lint", Bucket::Pass);
+        let start = poll(open(A), &[fail.clone(), lint.clone()], &["lint"]);
+        assert_eq!(go(&mut state, start, 1_010).len(), 2);
+        let mut state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        let running = [check("tests", Bucket::Pending), lint.clone()];
+        assert!(go(&mut state, poll(open(A), &running, &[]), 1_030).is_empty());
+        assert_eq!(facet(&state).detail, "checks running after a failure");
+        let passed = [pass.clone(), lint.clone(), check("docs", Bucket::Skipping)];
+        assert!(go(&mut state, poll(open(A), &passed, &[]), 1_050).is_empty());
+        assert_eq!(facet(&state).detail, "checks passed after a failure");
+        assert_eq!((state.checks_passed, state.checks_total), (2, 2));
+        assert!(go(&mut state, Observation::ForgeError, 1_060).is_empty());
+        assert_eq!(facet(&state).detail, "checks passed after a failure");
+
+        // A partial result set can also have equal counts. The original check
+        // and every required name must be accounted for before reporting success.
+        for checks in [
+            vec![],
+            vec![pass.clone()],
+            vec![lint.clone()],
+            vec![lint.clone(), status("tests", Bucket::Pass)],
+            vec![lint, check("tests", Bucket::Skipping)],
+        ] {
+            assert!(go(&mut state, poll(open(A), &checks, &[]), 1_070).is_empty());
+            assert_eq!(facet(&state).detail, "earlier failure · results incomplete");
+        }
+        let next = [pass, check("lint", Bucket::Fail)];
+        assert!(go(&mut state, poll(open(A), &next, &[]), 1_090).is_empty());
+        assert_eq!(facet(&state).detail, "lint failed");
+        assert_eq!(state.rerun_failure_name.as_deref(), Some("lint"));
+        let mut replay = state.clone();
+        assert!(go(&mut replay, poll(open(A), &passed, &[]), 1_100).is_empty());
+        assert_eq!(replay.rerun_failure_name, None);
+        assert_eq!(state.failed_check.as_ref(), Some(&fail));
+        assert_eq!(state.phase, Failed);
+        assert!(!state.required_ready);
+        assert_eq!(
+            go(&mut state, poll(open(B), &passed, &["lint"]), 1_110),
+            [queue(B)]
+        );
+        assert!(facet(&state).detail.is_empty());
+        assert_eq!(state.rerun_failure_name, None);
     }
 
     #[test]
