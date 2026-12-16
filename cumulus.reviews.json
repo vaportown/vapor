@@ -488,14 +488,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "CI 49892130689 measured all four packages. The table matches the updated limits. Both release_limits tests passed. On each target the linked CLI and daemon, plugin host and separate Trail fixture passed at the cap and failed one byte over it.",
-    "fingerprint": "5fd952f99f22d35d2b645b36d1c823c67a4e47c7fa757fe17c0031b11edcc6ff"
+    "evidence": "CI 49904247531 measured all four release archives. I replayed each target with vapor and vapord hard-linked, a separate plugin host and Trail 0.6.11. Exact image, executable and Trail limits passed. One byte over each individual limit failed. The release_limits integration tests passed.",
+    "fingerprint": "b2364e7d496df5fc3a5a61132a76976afe78d810c4622fc62bee81bf2d58b2fa"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "CI 49892130689 reported CLI 7.891346 MiB and daemon 11.806324 MiB. Compared the 8 and 12 MiB limits with the guide and checked the runtime report for odd and even shared savings.",
-    "fingerprint": "1ddad7fc8fe48f230e65d3dfa3066dfbc8c01f9e2af94766044bffd2c3d91d75"
+    "evidence": "Linux Fast on CI 49904247531 measured the CLI share at 8.235542 MiB and the daemon at 11.827690 MiB. With 900 and 1100 byte standalone inputs I checked that each share was reduced by 50 bytes for both 100 and 101 bytes of savings. The shared runtime measured 20.063232 MiB and installed executables 26.415253 MiB.",
+    "fingerprint": "09c836226904a158cf95b4758b0692ba29db49e418d8b06c5dffdf5c8ad1cb35"
   },
   "reset.background": {
     "assessment": "supported",
