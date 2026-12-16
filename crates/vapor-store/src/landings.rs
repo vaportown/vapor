@@ -32,8 +32,9 @@ pub const INBOX_READER_KEEP_SECS: u64 = 90 * 24 * 60 * 60;
 const LANDING_COLUMNS: &str = "id, host, repo, pr, url, merge, merge_method, phase, head_sha, \
     merge_sha, state_json, created, updated, next_poll, cancel_requested";
 
-/// Adds the `cancel_requested` and `merge_method` columns to a `landings` table
-/// and the `carrier` column to a `session_inbox` table made before them.
+/// Adds the `cancel_requested` and `merge_method` columns to a `landings` table,
+/// the `carrier` column to a `session_inbox` table, and the `muted` column to a
+/// `landing_sessions` table made before them.
 /// Another process opening the same file may add it first, between the check and
 /// this: the column is there either way.
 pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
@@ -43,6 +44,9 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
         // The message whose typed line carries this one's news: set while both
         // are claimed, so settling that message settles this one.
         "ALTER TABLE session_inbox ADD COLUMN carrier TEXT",
+        // Set when a wrapper resets its conversation (/new or /clear) so earlier
+        // in-flight landings keep running without messaging the new conversation.
+        "ALTER TABLE landing_sessions ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
     ] {
         match conn.exec_batch(column) {
             Err(err) if err.contains("duplicate column") => {}
@@ -63,6 +67,9 @@ pub struct LandingSession {
     /// The wrapper session it ran as when it registered.
     pub wrapper_session: Option<String>,
     pub registered: u64,
+    /// Set when the wrapper started a new conversation (`/new` or `/clear`) so
+    /// this earlier landing stops messaging that terminal without cancelling.
+    pub muted: bool,
 }
 
 /// One stored landing.
@@ -221,7 +228,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
     let id = row.get_string(0);
     let sessions = conn
         .query(
-            "SELECT session, wrapper_session, registered FROM landing_sessions \
+            "SELECT session, wrapper_session, registered, muted FROM landing_sessions \
              WHERE landing_id = ?1 ORDER BY registered, session",
             &[id.as_str().into()],
         )?
@@ -230,6 +237,7 @@ fn landing_row(conn: &SqliteConn, row: &SqlRow) -> Result<LandingRow, String> {
             session: s.get_string(0),
             wrapper_session: s.get_opt_string(1),
             registered: s.get_u64(2),
+            muted: s.get_i64(3) != 0,
         })
         .collect();
     Ok(LandingRow {
@@ -424,9 +432,9 @@ impl VaporStore {
             };
             if let Some((session, wrapper)) = new.session {
                 conn.execute(
-                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered) \
-                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT(landing_id, session) DO UPDATE SET \
-                     wrapper_session = excluded.wrapper_session, registered = excluded.registered",
+                    "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted) \
+                     VALUES (?1, ?2, ?3, ?4, 0) ON CONFLICT(landing_id, session) DO UPDATE SET \
+                     wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0",
                     &[
                         id.as_str().into(),
                         session.into(),
@@ -852,6 +860,54 @@ impl VaporStore {
                 )?;
             }
             Ok(changed > 0)
+        })
+    }
+
+    /// Retires every waiting or claimed inbox message for `wrapper_session` and mutes
+    /// its earlier `landing_sessions` registrations (including any registration still
+    /// addressed by `session_record` after a task re-attach) so a fresh conversation
+    /// started in the same terminal (`/new` or `/clear`) does not receive notifications
+    /// from the previous conversation.
+    ///
+    /// Provably untyped `requeue = 0` mission-effect prompts transition to `cancelled`;
+    /// remaining waiting or claimed rows transition to `failed`/`stale`. Running
+    /// landings keep polling and merging, and re-registering a landing from the new
+    /// conversation clears `muted`.
+    pub fn inbox_reset(
+        &self,
+        wrapper_session: &str,
+        session_record: Option<&str>,
+        now: u64,
+    ) -> Result<usize, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            let has_requeue = !conn
+                .query_cached(
+                    "SELECT 1 FROM pragma_table_info('session_inbox') WHERE name = 'requeue'",
+                    &[],
+                )?
+                .is_empty();
+            let cancelled = if has_requeue {
+                conn.execute(
+                    "UPDATE session_inbox SET state = 'cancelled', outcome = 'cancelled', \
+                     settled_at = ?2, carrier = NULL \
+                     WHERE wrapper_session = ?1 AND state = 'queued' AND requeue = 0",
+                    &[wrapper_session.into(), now.into()],
+                )?
+            } else {
+                0
+            };
+            let retired = conn.execute(
+                "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3, \
+                 carrier = NULL WHERE wrapper_session = ?1 AND state IN ('queued', 'claimed')",
+                &[wrapper_session.into(), INBOX_STALE.into(), now.into()],
+            )?;
+            conn.execute(
+                "UPDATE landing_sessions SET muted = 1 \
+                 WHERE wrapper_session = ?1 OR (?2 IS NOT NULL AND session = ?2)",
+                &[wrapper_session.into(), opt_text(session_record)],
+            )?;
+            Ok(cancelled + retired)
         })
     }
 
@@ -1634,5 +1690,139 @@ mod tests {
             }
             other => panic!("unexpected join outcome: {other:?}"),
         }
+    }
+
+    #[test]
+    fn inbox_reset_retires_waiting_messages_and_mutes_earlier_landings_until_reregistered() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let (row, created) = store
+            .landing_register(&new("l-1", 81, "record-1"), 100)
+            .unwrap();
+        assert!(created);
+        assert!(!row.sessions[0].muted);
+
+        // Queue a delivered row, a claimed row, a queued row for wrapper-1, and one for wrapper-2.
+        let put_for = |id, session, wrapper, text| InboxPut {
+            id,
+            session,
+            wrapper_session: wrapper,
+            text,
+            source: "landing",
+        };
+        assert!(
+            store
+                .inbox_put(
+                    &put_for("landing/l-0/merged", "record-1", "wrapper-1", "done"),
+                    100
+                )
+                .unwrap()
+        );
+        assert!(store.inbox_claim("wrapper-1", 101).unwrap().is_some());
+        assert!(
+            store
+                .inbox_settle("wrapper-1", "landing/l-0/merged", "sent", 102)
+                .unwrap()
+        );
+
+        assert!(
+            store
+                .inbox_put(
+                    &put_for("landing/l-1/failed/aaa", "record-1", "wrapper-1", "fail"),
+                    110
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .inbox_put(
+                    &put_for("landing/l-1/merged", "record-1", "wrapper-1", "merged"),
+                    111
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .inbox_put(
+                    &put_for("landing/l-2/merged", "record-2", "wrapper-2", "other"),
+                    112
+                )
+                .unwrap()
+        );
+        // Claim one message on wrapper-1 before resetting.
+        assert_eq!(
+            store.inbox_claim("wrapper-1", 120).unwrap().unwrap().0,
+            "landing/l-1/failed/aaa"
+        );
+
+        let retired = store
+            .inbox_reset("wrapper-1", Some("record-1"), 130)
+            .unwrap();
+        assert_eq!(retired, 2);
+        assert_eq!(store.inbox_claim("wrapper-1", 131).unwrap(), None);
+        // Earlier delivered row stays delivered; queued and claimed rows become failed/stale.
+        let rows = store.inbox("record-1").unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.id.as_str(), r.state.as_str(), r.outcome.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("landing/l-0/merged", "delivered", Some("sent")),
+                ("landing/l-1/failed/aaa", "failed", Some(INBOX_STALE)),
+                ("landing/l-1/merged", "failed", Some(INBOX_STALE)),
+            ]
+        );
+        // Stale retirements do not pollute landing failure details.
+        assert!(store.landing_failed_lines("l-1").unwrap().is_empty());
+        // Other wrappers are unaffected.
+        assert_eq!(
+            store.inbox_claim("wrapper-2", 131).unwrap().unwrap().0,
+            "landing/l-2/merged"
+        );
+        // Landing keeps running, with wrapper-1's registration muted.
+        let muted_row = store.landing("l-1").unwrap().unwrap();
+        assert!(muted_row.sessions[0].muted);
+        // Re-registering in the new conversation unmutes it.
+        let (reregistered, created) = store
+            .landing_register(&new("l-1", 81, "record-1"), 140)
+            .unwrap();
+        assert!(!created);
+        assert!(!reregistered.sessions[0].muted);
+        // A re-attached wrapper (`wrapper-reattached`) for `record-1` still mutes `record-1`.
+        store
+            .inbox_reset("wrapper-reattached", Some("record-1"), 150)
+            .unwrap();
+        assert!(store.landing("l-1").unwrap().unwrap().sessions[0].muted);
+
+        // A never-claimed `requeue = 0` mission-effect row cancels cleanly rather than `stale`.
+        store.enable_mission_shadow(HOST).unwrap();
+        store.enable_mission_effects().unwrap();
+        {
+            let guard = store.inner.lock().unwrap();
+            guard
+                .conn
+                .execute(
+                    "INSERT INTO session_inbox \
+                     (id, session, wrapper_session, text, source, state, created, requeue) \
+                     VALUES ('mission/m1#fx=k1', 'record-1', 'wrapper-1', 'hi', 'mission', 'queued', 160, 0)",
+                    &[],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .inbox_reset("wrapper-1", Some("record-1"), 165)
+                .unwrap(),
+            1
+        );
+        let cancelled = store
+            .inbox("record-1")
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == "mission/m1#fx=k1")
+            .unwrap();
+        assert_eq!(
+            (cancelled.state.as_str(), cancelled.outcome.as_deref()),
+            ("cancelled", Some("cancelled"))
+        );
     }
 }

@@ -231,7 +231,10 @@ fn scoped_router(
             .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding))
-            .route("/v1/sessions/{id}/inbox", get(crate::inbox::claim))
+            .route(
+                "/v1/sessions/{id}/inbox",
+                get(crate::inbox::claim).delete(crate::inbox::reset),
+            )
             .route(
                 "/v1/sessions/{id}/inbox/{message}",
                 post(crate::inbox::settle),

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS landing_sessions (
     session TEXT NOT NULL,
     wrapper_session TEXT,
     registered INTEGER NOT NULL,
+    muted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(landing_id, session)
 ) WITHOUT ROWID;
 -- One row per message. The id is the sender's key: a message stored twice under

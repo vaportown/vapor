@@ -358,10 +358,14 @@ proptest! {
                     LineFate::Type => {
                         match Line::parse(key) {
                             Some(Line::Failed { sha }) => {
-                                prop_assert!(matches!(
-                                    state.phase,
-                                    LandingPhase::Failed | LandingPhase::Merged | LandingPhase::Advisory
-                                ) || state.timed_out());
+                                prop_assert!(
+                                    state.phase == LandingPhase::Failed
+                                        || (matches!(
+                                            state.phase,
+                                            LandingPhase::Merged | LandingPhase::Advisory
+                                        ) && state.merged_with_failure())
+                                        || state.timed_out()
+                                );
                                 prop_assert_eq!(&state.head_sha, sha);
                             }
                             Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
@@ -427,10 +431,10 @@ proptest! {
         // A failure that stays true on the final head is typed in the end. A head
         // that was left and taken again had its failure judged on the way.
         let head_failure = format!("failed/{}", state.head_sha);
-        let true_at_end = matches!(
-            state.phase,
-            LandingPhase::Failed | LandingPhase::Merged | LandingPhase::Advisory
-        ) || state.timed_out();
+        let true_at_end = state.phase == LandingPhase::Failed
+            || (matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory)
+                && state.merged_with_failure())
+            || state.timed_out();
         let returned = heads.iter().filter(|h| **h == state.head_sha).count() > 1;
         if state.notified(&head_failure) && true_at_end && !returned {
             prop_assert!(typed.contains(&head_failure), "{} never typed: {:?}", head_failure, typed);

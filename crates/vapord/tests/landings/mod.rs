@@ -2045,6 +2045,95 @@ async fn a_failure_on_the_merged_commit_is_typed_with_the_merge_in_one_line() {
 }
 
 #[tokio::test]
+async fn a_pre_merge_failure_that_passed_before_merge_types_only_the_merge() {
+    let mut world = World::new("rerun-passed-merge").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.tick().await;
+    // The failed check is rerun on the same commit, passes, and the pull request merges.
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().state = PrState::Merged;
+        a.checks = Ok(vec![check("Required", Bucket::Pass)]);
+    });
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    assert_eq!(world.inbox(&record).len(), 2);
+
+    let (key, text) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/merged"));
+    assert_eq!(text, "Pull request vaportown/vapor#84 merged.");
+    world.settle("w1", &key, "sent").await;
+    assert_eq!(world.claim("w1").await, None);
+    assert_eq!(
+        settled(&world.inbox(&record)),
+        [
+            ("failed".to_owned(), Some("stale".to_owned())),
+            ("delivered".to_owned(), Some("sent".to_owned())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn conversation_reset_retires_queued_messages_and_mutes_earlier_landings_without_stopping_merge()
+ {
+    let mut world = World::new("conversation-reset").await;
+    let record = world.session("w1").await;
+    let first = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Fail);
+    world.tick().await;
+    assert_eq!(world.inbox(&record).len(), 1);
+
+    // User starts a new conversation in the same terminal pane: queued messages retire as
+    // stale, and the earlier landing is muted for this wrapper.
+    let (status, _) = world.call("DELETE", "/v1/sessions/w1/inbox", None).await;
+    assert_eq!(status, 204);
+    assert_eq!(world.claim("w1").await, None);
+    assert_eq!(
+        settled(&world.inbox(&record)),
+        [("failed".to_owned(), Some("stale".to_owned()))]
+    );
+
+    // The earlier landing still finishes polling and merges on the forge, without
+    // messaging the new conversation.
+    world.forge.head(SHA_B, Bucket::Pass);
+    world.tick().await;
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().state = PrState::Merged;
+        a.checks = Ok(vec![check("Required", Bucket::Pass)]);
+    });
+    world.tick().await;
+    let landing = world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing(&first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(landing.phase, "merged");
+    assert_eq!(world.claim("w1").await, None);
+
+    // A new pull request registered after the reset delivers normally to the new conversation.
+    world.forge.head(SHA_A, Bucket::Pending);
+    let body = json!({
+        "repo": "vaportown/vapor",
+        "pr": 85,
+        "url": "",
+        "session_id": "w1",
+    });
+    let (status, body) = world.call("POST", "/v1/landings", Some(body)).await;
+    assert_eq!(status, 200, "{body}");
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().state = PrState::Merged;
+        a.checks = Ok(vec![check("Required", Bucket::Pass)]);
+    });
+    world.tick().await;
+    let (key, text) = world.claim("w1").await.unwrap();
+    assert!(key.ends_with("/merged"), "{key}");
+    assert_eq!(text, "Pull request vaportown/vapor#85 merged.");
+}
+
+#[tokio::test]
 async fn a_failure_is_typed_after_its_landing_timed_out_on_that_commit() {
     let mut world = World::new("timed-out").await;
     let record = world.session("w1").await;

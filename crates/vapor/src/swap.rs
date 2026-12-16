@@ -342,10 +342,22 @@ struct InputRouter {
     input: Arc<InputProgress>,
     /// Enters by which the person submitted a new turn ([`TurnKeys`]).
     enters: Arc<AtomicU64>,
+    /// Submitted `/new` slash commands from the person.
+    new_resets: Arc<AtomicU64>,
+    /// Submitted `/clear` slash commands from the person.
+    clear_resets: Arc<AtomicU64>,
     /// What the person's keys have drafted since the last submit.
     keys: Arc<Mutex<TurnKeys>>,
     /// Whether the screen last read is a limit screen or a limit picker, set by the loop.
     at_limit: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Result of scanning a chunk of host keystrokes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TurnKeysRead {
+    submits: u64,
+    new_resets: u64,
+    clear_resets: u64,
 }
 
 /// Reads the person's keys for the one thing the limit latch needs: whether an Enter
@@ -373,12 +385,60 @@ struct TurnKeys {
     escape: u8,
     /// The CSI parameters read so far, to find the paste markers `200~` and `201~`.
     csi: [u8; 4],
+    /// Single-line ASCII draft buffer for recognizing `/new` and `/clear` submits.
+    line: [u8; 16],
+    line_len: u8,
+    line_dirty: bool,
 }
 
 impl TurnKeys {
-    /// Reads `bytes` from the person and returns how many Enters in them submit a turn.
-    fn read(&mut self, bytes: &[u8], at_limit: bool) -> u64 {
-        let mut submits = 0;
+    fn clear_line(&mut self) {
+        self.line_len = 0;
+        self.line_dirty = false;
+    }
+
+    fn push_line_byte(&mut self, b: u8) {
+        if self.in_paste {
+            self.line_dirty = true;
+            return;
+        }
+        if self.line_dirty {
+            return;
+        }
+        let len = usize::from(self.line_len);
+        if len < self.line.len() {
+            self.line[len] = b;
+            self.line_len += 1;
+        } else {
+            self.line_dirty = true;
+        }
+    }
+
+    fn classify_reset(&self) -> (u64, u64) {
+        if self.line_dirty {
+            return (0, 0);
+        }
+        let raw = &self.line[..usize::from(self.line_len)];
+        let trimmed = raw
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .and_then(|start| {
+                raw.iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .map(|end| &raw[start..=end])
+            })
+            .unwrap_or(&[]);
+        match trimmed {
+            b"/new" => (1, 0),
+            b"/clear" => (0, 1),
+            _ => (0, 0),
+        }
+    }
+
+    /// Reads `bytes` from the person and returns how many Enters submitted a turn
+    /// or an in-place conversation reset (`/new` or `/clear`).
+    fn read(&mut self, bytes: &[u8], at_limit: bool) -> TurnKeysRead {
+        let mut out = TurnKeysRead::default();
         for &b in bytes {
             if self.mouse_bytes > 0 {
                 self.mouse_bytes -= 1;
@@ -387,35 +447,81 @@ impl TurnKeys {
             match self.escape {
                 0 => match b {
                     0x1b => self.escape = 1,
-                    b'\r' | b'\n' if self.in_paste => self.drafted = true,
+                    b'\r' | b'\n' if self.in_paste => {
+                        self.drafted = true;
+                        self.line_dirty = true;
+                    }
                     b'\r' | b'\n' => {
                         if self.drafted && !at_limit {
-                            submits += 1;
+                            out.submits += 1;
+                            let (new_reset, clear_reset) = self.classify_reset();
+                            out.new_resets += new_reset;
+                            out.clear_resets += clear_reset;
                         }
                         self.drafted = false;
+                        self.clear_line();
                     }
-                    0x03 | 0x15 if !self.in_paste => self.drafted = false,
-                    0x20..=0x7e | 0x80..=0xff | b'\t' => self.drafted = true,
-                    _ => {}
+                    0x03 | 0x15 if !self.in_paste => {
+                        self.drafted = false;
+                        self.clear_line();
+                    }
+                    0x7f | 0x08 if !self.in_paste => {
+                        if !self.line_dirty && self.line_len > 0 {
+                            self.line_len -= 1;
+                        }
+                    }
+                    0x20..=0x7e => {
+                        self.drafted = true;
+                        self.push_line_byte(b);
+                    }
+                    0x80..=0xff | b'\t' => {
+                        self.drafted = true;
+                        self.line_dirty = true;
+                    }
+                    _ => {
+                        if self.line_len > 0 {
+                            self.line_dirty = true;
+                        }
+                    }
                 },
                 1 => {
-                    self.escape = match b {
-                        b'[' => 2,
-                        b'O' => SS3,
-                        _ => 0,
-                    };
+                    match b {
+                        b'[' => self.escape = 2,
+                        b'O' => self.escape = SS3,
+                        // Pressing Esc to interrupt a turn and then typing `/new` or `/clear`
+                        // arrives as `0x1b` followed by `/`: no CSI/SS3 sequence starts with `/`.
+                        b'/' => {
+                            self.escape = 0;
+                            self.drafted = true;
+                            self.push_line_byte(b);
+                        }
+                        _ => {
+                            if self.line_len > 0 {
+                                self.line_dirty = true;
+                            }
+                            self.escape = 0;
+                        }
+                    }
                     self.csi = [0; 4];
                 }
-                SS3 => self.escape = 0,
+                SS3 => {
+                    if self.line_len > 0 {
+                        self.line_dirty = true;
+                    }
+                    self.escape = 0;
+                }
                 _ => {
                     if (0x40..=0x7e).contains(&b) {
                         let params = &self.csi[..usize::from(self.escape - 2).min(4)];
                         if b == b'~' && params == b"200" {
                             self.in_paste = true;
+                            self.line_dirty = true;
                         } else if b == b'~' && params == b"201" {
                             self.in_paste = false;
                         } else if b == b'M' && params.is_empty() && !self.in_paste {
                             self.mouse_bytes = 3;
+                        } else if self.line_len > 0 {
+                            self.line_dirty = true;
                         }
                         self.escape = 0;
                     } else {
@@ -428,7 +534,7 @@ impl TurnKeys {
                 }
             }
         }
-        submits
+        out
     }
 }
 
@@ -469,8 +575,20 @@ impl InputRouter {
             last_typed_ms: Arc::new(AtomicU64::new(0)),
             input,
             enters: Arc::new(AtomicU64::new(0)),
+            new_resets: Arc::new(AtomicU64::new(0)),
+            clear_resets: Arc::new(AtomicU64::new(0)),
             keys: Arc::new(Mutex::new(TurnKeys::default())),
             at_limit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Number of conversation-reset commands submitted by the person for `provider`.
+    fn conversation_resets(&self, provider: ProviderKind) -> u64 {
+        match provider {
+            ProviderKind::Claude => self.clear_resets.load(Ordering::Relaxed),
+            ProviderKind::Codex | ProviderKind::Antigravity => {
+                self.new_resets.load(Ordering::Relaxed)
+            }
         }
     }
 
@@ -486,6 +604,7 @@ impl InputRouter {
             && self.input_current(generation)
         {
             keys.drafted = false;
+            keys.clear_line();
         }
     }
 
@@ -508,8 +627,16 @@ impl InputRouter {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
             if let Ok(mut keys) = self.keys.lock() {
-                let submitted = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
-                self.enters.fetch_add(submitted, Ordering::Relaxed);
+                let read = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
+                self.enters.fetch_add(read.submits, Ordering::Relaxed);
+                if read.new_resets > 0 {
+                    self.new_resets
+                        .fetch_add(read.new_resets, Ordering::Relaxed);
+                }
+                if read.clear_resets > 0 {
+                    self.clear_resets
+                        .fetch_add(read.clear_resets, Ordering::Relaxed);
+                }
             }
         }
         let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
@@ -851,6 +978,8 @@ struct ApprovalProgress {
 struct LivePty {
     session_access: Option<crate::client::session_access::Active>,
     trail_source: Option<crate::trail::NativeSource>,
+    /// Lightweight Codex rollout watcher active even for resumed or default-profile sessions.
+    conversation_source: Option<crate::trail::NativeSource>,
     /// The client's own conversation id, when it is known at launch.
     native_id: Option<String>,
     master: Box<dyn MasterPty + Send>,
@@ -1139,10 +1268,29 @@ impl LivePty {
         } else {
             None
         };
+        let conversation_source = (provider == ProviderKind::Codex)
+            .then(|| {
+                child
+                    .process_id()
+                    .zip(provider_config_dir(&account, provider))
+                    .map(|(pid, profile)| crate::trail::NativeSource {
+                        harness: account.id.0.clone(),
+                        mission_run_id: mission_run_id.map(str::to_owned),
+                        bin: spec.program.clone(),
+                        profile_key: String::new(),
+                        kind: provider,
+                        profile,
+                        cwd: spec.cwd.clone(),
+                        explicit_id: None,
+                        pid,
+                    })
+            })
+            .flatten();
         Ok(Self {
             session_access: None,
             native_id,
             trail_source,
+            conversation_source,
             master: pair.master,
             writer: Arc::new(Mutex::new(writer)),
             child,
@@ -2150,9 +2298,33 @@ struct CopyTakenBack {
 pub(crate) struct InboxWatch {
     recipient: Mutex<InboxRecipient>,
     pub(crate) wake: Arc<tokio::sync::Notify>,
+    reset_epoch: AtomicU64,
+    synced_reset: AtomicU64,
 }
 
 impl InboxWatch {
+    pub(crate) fn request_reset(&self) {
+        if let Ok(mut current) = self.recipient.lock() {
+            current.claim = None;
+            current.revision = current.revision.wrapping_add(1);
+        }
+        self.reset_epoch.fetch_add(1, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn current_reset_epoch(&self) -> u64 {
+        self.reset_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn pending_reset(&self) -> Option<u64> {
+        let desired = self.reset_epoch.load(Ordering::Acquire);
+        (desired > self.synced_reset.load(Ordering::Acquire)).then_some(desired)
+    }
+
+    pub(crate) fn complete_reset(&self, epoch: u64) {
+        self.synced_reset.fetch_max(epoch, Ordering::Release);
+    }
+
     pub(crate) fn accept_claim(&self, seen: &InboxRecipient, id: &str) -> bool {
         let mut current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
         if !current.idle || *current != *seen || current.claim.is_some() {
@@ -2213,10 +2385,24 @@ impl InboxRecipient {
     }
 }
 
+enum InboxReceiver {
+    Plain(mpsc::Receiver<InboxMessage>),
+    Stamped(mpsc::Receiver<(u64, InboxMessage)>),
+}
+
+impl InboxReceiver {
+    fn try_recv(&self) -> Result<(Option<u64>, InboxMessage), mpsc::TryRecvError> {
+        match self {
+            Self::Plain(rx) => rx.try_recv().map(|m| (None, m)),
+            Self::Stamped(rx) => rx.try_recv().map(|(epoch, m)| (Some(epoch), m)),
+        }
+    }
+}
+
 /// Where the session gets the daemon's messages for it, and reports what became of them.
 struct InboxLink {
     inbox_recipient: Option<Arc<InboxWatch>>,
-    messages: mpsc::Receiver<InboxMessage>,
+    messages: InboxReceiver,
     settle: Box<dyn Fn(String, &'static str) + Send + Sync>,
     /// Set while the session would take a message.
     idle: Arc<AtomicBool>,
@@ -2227,8 +2413,40 @@ struct InboxLink {
 }
 
 impl InboxLink {
+    fn request_reset(&self) {
+        if let Some(watch) = &self.inbox_recipient {
+            watch.request_reset();
+        }
+    }
+
     fn receive(&self, inbox: &mut Inbox) {
-        while let Ok(message) = self.messages.try_recv() {
+        while let Ok((claim_epoch, message)) = self.messages.try_recv() {
+            // A conversation reset supersedes any queued message claimed before the
+            // reset (even if `DELETE /v1/sessions/{id}/inbox` already completed).
+            let reset_stale = self.inbox_recipient.as_ref().is_some_and(|watch| {
+                watch.pending_reset().is_some()
+                    || claim_epoch.is_some_and(|epoch| epoch < watch.current_reset_epoch())
+            });
+            if reset_stale {
+                let is_person = message
+                    .id
+                    .starts_with(vapor_proto::session_input::INBOX_REF);
+                if is_person && let Some(watch) = &self.inbox_recipient {
+                    let _ = watch.take_claim(&message.id);
+                }
+                let outcome = if is_person
+                    || message
+                        .id
+                        .starts_with(vapor_proto::selection_effects::INBOX_REF)
+                    || message.selection_binding.is_some()
+                {
+                    crate::autopilot::INBOX_REFUSED
+                } else {
+                    crate::autopilot::INBOX_STALE
+                };
+                (self.settle)(message.id, outcome);
+                continue;
+            }
             // A busy frame can retire the prompt after the poller hands off a reply.
             if message
                 .id
@@ -2571,7 +2789,7 @@ impl Drop for InboxAtExit<'_> {
         if let Some(readiness) = &link.readiness {
             readiness.store(SessionDeliveryState::HumanActive.to_u8(), Ordering::Relaxed);
         }
-        while let Ok(message) = link.messages.try_recv() {
+        while let Ok((_, message)) = link.messages.try_recv() {
             self.inbox.offer(message);
         }
         for (id, outcome) in self.inbox.session_ended() {
@@ -2881,7 +3099,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     {
         self.inbox = Some(InboxLink {
             inbox_recipient: None,
-            messages,
+            messages: InboxReceiver::Plain(messages),
             settle: Box::new(settle),
             idle,
             readiness: None,
@@ -2895,7 +3113,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// messages while a turn is active without interrupting main-turn work.
     pub fn with_inbox_readiness<F>(
         mut self,
-        messages: mpsc::Receiver<InboxMessage>,
+        messages: mpsc::Receiver<(u64, InboxMessage)>,
         settle: F,
         idle: Arc<AtomicBool>,
         readiness: Arc<AtomicU8>,
@@ -2906,7 +3124,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     {
         self.inbox = Some(InboxLink {
             inbox_recipient: None,
-            messages,
+            messages: InboxReceiver::Stamped(messages),
             settle: Box::new(settle),
             idle,
             readiness: Some(readiness),
@@ -3161,7 +3379,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.lease_ttl_secs,
             initial_lease.token,
             self.config.session_id.clone(),
-            active.trail_source.clone(),
+            (
+                active.trail_source.clone(),
+                active.conversation_source.clone(),
+            ),
             self.health.native(initial_lease.token),
         );
 
@@ -3187,6 +3408,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Human input from the first display of a limit owns its menu until the limit ends.
         let mut limit_input = None;
         let mut last_work_input = router.input_generation();
+        let mut seen_conversation_resets = router.conversation_resets(active.provider);
+        let mut seen_conversation_enters = router.enters();
+        let mut check_conversation_at: Option<Instant> = None;
+        let mut check_conversation_retry_at: Option<Instant> = None;
+        let mut reset_from_native_id: Option<String> = None;
         let mut pending_output = None;
         let mut last_resize_check = Instant::now();
 
@@ -3699,6 +3925,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 heartbeat.follow(
                     rotation.active_lease().map(|lease| lease.token),
                     active.trail_source.clone(),
+                    active.conversation_source.clone(),
                 );
                 if outcome == WalkOutcome::Withdrawn {
                     // The last check can consume EOF. Let the normal exit path
@@ -3751,6 +3978,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     followup.client_replaced(unix_ms(active.started_at));
                     followup_cancel.cancel();
                     inbox.client_replaced();
+                    seen_conversation_resets = router.conversation_resets(active.provider);
+                    seen_conversation_enters = router.enters();
+                    check_conversation_at = None;
+                    check_conversation_retry_at = None;
+                    reset_from_native_id = None;
                     failures = FailureReader::new(&active, &self.config.cwd);
                     tracker = StatusTracker::new(
                         self.config.session_id.clone(),
@@ -3912,13 +4144,83 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
+            let current_resets = router.conversation_resets(active.provider);
+            if current_resets != seen_conversation_resets {
+                seen_conversation_resets = current_resets;
+                reset_from_native_id = matches!(
+                    active.provider,
+                    ProviderKind::Codex | ProviderKind::Antigravity
+                )
+                .then(|| active.native_id.clone())
+                .flatten();
+                inbox.conversation_reset();
+                if let Some(link) = inbox_link {
+                    link.request_reset();
+                }
+                if active.conversation_source.is_some() {
+                    check_conversation_at = Some(now + Duration::from_millis(300));
+                    check_conversation_retry_at = Some(now + Duration::from_millis(1200));
+                }
+            }
+            let current_conv_enters = router.enters();
+            if current_conv_enters != seen_conversation_enters {
+                seen_conversation_enters = current_conv_enters;
+                if active.conversation_source.is_some() {
+                    check_conversation_at = Some(now + Duration::from_millis(300));
+                    check_conversation_retry_at = Some(now + Duration::from_millis(1200));
+                }
+            }
+            if check_conversation_at.is_some_and(|at| now >= at) {
+                check_conversation_at = None;
+                heartbeat.check_conversation();
+            } else if check_conversation_retry_at.is_some_and(|at| now >= at) {
+                check_conversation_retry_at = None;
+                // If a typed `/new` did not switch conversations (for example inside a
+                // modal), do not suppress a later picker-based switch from the same id.
+                if reset_from_native_id.as_deref() == active.native_id.as_deref() {
+                    reset_from_native_id = None;
+                }
+                heartbeat.check_conversation();
+            }
             let copied = self.record_native_copy(&mut active, now);
-            let discovered = if active.native_id.is_none()
-                && let Some(lease) = rotation.active_lease()
-                && let Some(source) = &active.trail_source
-                && let Some(id) = heartbeat.conversation(lease.token, source.pid)
+            if copied
+                && let (Some(lease), Some(pid), Some(id)) = (
+                    rotation.active_lease(),
+                    active.child.process_id(),
+                    active.native_id.as_deref(),
+                )
             {
-                active.native_id = Some(id);
+                heartbeat.sync_conversation(lease.token, pid, id);
+            }
+            let observed_conv = rotation
+                .active_lease()
+                .zip(
+                    active
+                        .conversation_source
+                        .as_ref()
+                        .or(active.trail_source.as_ref())
+                        .map(|source| source.pid),
+                )
+                .and_then(|(lease, pid)| heartbeat.take_conversation_change(lease.token, pid));
+            let discovered = if let Some(id) = observed_conv
+                && active.native_id.as_deref() != Some(id.as_str())
+            {
+                let prior = active.native_id.replace(id);
+                if let Some(old) = prior
+                    && matches!(
+                        active.provider,
+                        ProviderKind::Codex | ProviderKind::Antigravity
+                    )
+                {
+                    check_conversation_at = None;
+                    check_conversation_retry_at = None;
+                    if reset_from_native_id.take().as_deref() != Some(old.as_str()) {
+                        inbox.conversation_reset();
+                        if let Some(link) = inbox_link {
+                            link.request_reset();
+                        }
+                    }
+                }
                 true
             } else {
                 false
@@ -4429,15 +4731,38 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.approval_control.earlier_terminal.get(),
                         &mut host_out,
                     ) && active.native_id.as_ref() != Some(&id)
-                        && let Some(cb) = &self.on_spawn
                     {
-                        cb(
-                            std::process::id(),
-                            &self.config.session_id,
-                            &active.account.id,
-                            active.provider,
-                            Some(&id),
-                        );
+                        let prior = active.native_id.replace(id.clone());
+                        failures.set_native_id(active.native_id.as_deref());
+                        if let (Some(lease), Some(pid)) =
+                            (rotation.active_lease(), active.child.process_id())
+                        {
+                            heartbeat.sync_conversation(lease.token, pid, &id);
+                        }
+                        if let Some(old) = prior
+                            && matches!(
+                                active.provider,
+                                ProviderKind::Codex | ProviderKind::Antigravity
+                            )
+                        {
+                            check_conversation_at = None;
+                            check_conversation_retry_at = None;
+                            if reset_from_native_id.take().as_deref() != Some(old.as_str()) {
+                                inbox.conversation_reset();
+                                if let Some(link) = inbox_link {
+                                    link.request_reset();
+                                }
+                            }
+                        }
+                        if let Some(cb) = &self.on_spawn {
+                            cb(
+                                std::process::id(),
+                                &self.config.session_id,
+                                &active.account.id,
+                                active.provider,
+                                Some(&id),
+                            );
+                        }
                     }
                 }
                 let screen_settled = active.screen.drawn_since_resize()
@@ -6968,16 +7293,46 @@ struct LeaseHeartbeat {
 
 struct HeartbeatState {
     source: Option<crate::trail::NativeSource>,
+    conversation_source: Option<crate::trail::NativeSource>,
     conversation: Option<(LeaseToken, u32, String)>,
+    delivered: Option<(LeaseToken, u32, String)>,
+    sync_seq: u64,
     turn_completed: bool,
+    check_conversation: bool,
     token: Option<LeaseToken>,
     stop: bool,
 }
 
 impl HeartbeatState {
+    #[cfg(test)]
     fn conversation_for(&self, active: LeaseToken, pid: u32) -> Option<String> {
         let (token, observed_pid, id) = self.conversation.as_ref()?;
         (self.token == Some(active) && *token == active && *observed_pid == pid).then(|| id.clone())
+    }
+
+    /// Returns the observed conversation id only when it belongs to `(active, pid)` and
+    /// differs from the last value delivered or synced, preventing competing writers
+    /// (`recorder.observe`, `record_native_copy`) from ping-ponging back to a cached id.
+    fn take_conversation_change(&mut self, active: LeaseToken, pid: u32) -> Option<String> {
+        let (token, observed_pid, id) = self.conversation.as_ref()?;
+        if self.token != Some(active) || *token != active || *observed_pid != pid {
+            return None;
+        }
+        if self.delivered.as_ref() == self.conversation.as_ref() {
+            return None;
+        }
+        let id = id.clone();
+        self.delivered = self.conversation.clone();
+        Some(id)
+    }
+
+    fn sync_conversation(&mut self, active: LeaseToken, pid: u32, id: &str) {
+        if self.token == Some(active) {
+            let entry = Some((active, pid, id.to_owned()));
+            self.conversation = entry.clone();
+            self.delivered = entry;
+            self.sync_seq = self.sync_seq.wrapping_add(1);
+        }
     }
 }
 
@@ -7011,22 +7366,31 @@ impl LeaseHeartbeat {
         ttl_secs: u64,
         token: LeaseToken,
         session: SessionId,
-        source: Option<crate::trail::NativeSource>,
+        (source, conversation_source): (
+            Option<crate::trail::NativeSource>,
+            Option<crate::trail::NativeSource>,
+        ),
         health: Option<crate::health::NativeTiming>,
     ) -> Self {
-        let mission = source.as_ref().is_some_and(|s| s.mission_run_id.is_some());
         let shared = Arc::new((
             Mutex::new(HeartbeatState {
                 token: Some(token),
                 source,
+                conversation_source,
                 conversation: None,
+                delivered: None,
+                sync_seq: 0,
                 turn_completed: false,
+                check_conversation: false,
                 stop: false,
             }),
             Condvar::new(),
         ));
         let mut tracker = crate::trail::Tracker::new(health);
-        if mission || tracker.is_some() {
+        // Spawn unconditionally so a rotation from Claude or Antigravity onto Codex
+        // activates rollout watching even when Trail and Health were inactive at start.
+        // While nothing needs sampling, the thread blocks on the condvar with zero work.
+        {
             let trail_state = Arc::clone(&shared);
             let trail_client = Arc::clone(&transport);
             // SQLite, transcript scans, and external processes must never delay renewal
@@ -7036,14 +7400,30 @@ impl LeaseHeartbeat {
                 let mut sampled = None;
                 let Ok(mut state) = lock.lock() else { return };
                 loop {
+                    let has_work = |s: &HeartbeatState, has_tracker: bool| {
+                        s.conversation_source.is_some()
+                            || s.source
+                                .as_ref()
+                                .is_some_and(|src| has_tracker || src.mission_run_id.is_some())
+                    };
+                    let has_tracker = tracker.is_some();
+                    let Ok(ready) =
+                        wake.wait_while(state, |s| !s.stop && !has_work(s, has_tracker))
+                    else {
+                        return;
+                    };
+                    state = ready;
                     if state.stop {
                         return;
                     }
                     state.turn_completed = false;
+                    state.check_conversation = false;
                     let token = state.token;
+                    let sync_seq = state.sync_seq;
                     let source = state.source.clone();
+                    let conv_source = state.conversation_source.clone();
                     drop(state);
-                    let conversation = token.zip(source).and_then(|(token, source)| {
+                    let trail_conv = token.zip(source).and_then(|(token, source)| {
                         let first = sampled.replace(token) != Some(token);
                         if source.mission_run_id.is_some()
                             && let Some(home) = std::env::var_os("HOME")
@@ -7070,20 +7450,30 @@ impl LeaseHeartbeat {
                         tracker.sample(trail_client.as_ref(), token, &session, &source);
                         Some((token, source.pid, tracker.take_native_conversation()?))
                     });
+                    let direct_conv = token.zip(conv_source).and_then(|(token, conv)| {
+                        Some((token, conv.pid, conv.codex_conversation_id()?))
+                    });
+                    let conversation = direct_conv.or(trail_conv);
                     let Ok(mut relocked) = lock.lock() else {
                         return;
                     };
-                    if relocked.token == token {
+                    if relocked.token == token
+                        && relocked.sync_seq == sync_seq
+                        && conversation.is_some()
+                    {
                         relocked.conversation = conversation;
                     }
-                    // Short turns request one extra timing read between the
-                    // same periodic endpoints. Neither this wake nor its I/O
-                    // restarts the 15 s interval or the renewal clock.
+                    // Short turns and `/new` checks request one extra read between
+                    // the same periodic endpoints. Neither wake nor its I/O restarts
+                    // the 15 s interval or the renewal clock.
                     let deadline = Instant::now() + Duration::from_secs(15);
                     loop {
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         let Ok((mut next, _)) = wake.wait_timeout_while(relocked, remaining, |s| {
-                            !s.stop && s.token == token && !s.turn_completed
+                            !s.stop
+                                && s.token == token
+                                && !s.turn_completed
+                                && !s.check_conversation
                         }) else {
                             return;
                         };
@@ -7091,11 +7481,15 @@ impl LeaseHeartbeat {
                             state = next;
                             break;
                         }
-                        next.turn_completed = false;
+                        let run_turn = std::mem::take(&mut next.turn_completed);
+                        let run_conv = std::mem::take(&mut next.check_conversation);
+                        let inner_sync = next.sync_seq;
                         let source = next.source.clone();
+                        let conv_source = next.conversation_source.clone();
                         drop(next);
-                        if let (Some(tracker), Some(token), Some(source)) =
-                            (tracker.as_mut(), token, source)
+                        if run_turn
+                            && let (Some(tracker), Some(token), Some(source)) =
+                                (tracker.as_mut(), token, source)
                         {
                             tracker.sample_completed_turn(
                                 trail_client.as_ref(),
@@ -7104,7 +7498,20 @@ impl LeaseHeartbeat {
                                 &source,
                             );
                         }
-                        let Ok(current) = lock.lock() else { return };
+                        let refreshed = if run_conv {
+                            token.zip(conv_source).and_then(|(token, conv)| {
+                                Some((token, conv.pid, conv.codex_conversation_id()?))
+                            })
+                        } else {
+                            None
+                        };
+                        let Ok(mut current) = lock.lock() else { return };
+                        if current.token == token
+                            && current.sync_seq == inner_sync
+                            && refreshed.is_some()
+                        {
+                            current.conversation = refreshed;
+                        }
                         relocked = current;
                     }
                 }
@@ -7138,8 +7545,18 @@ impl LeaseHeartbeat {
         }
     }
 
-    fn conversation(&self, active: LeaseToken, pid: u32) -> Option<String> {
-        self.shared.0.lock().ok()?.conversation_for(active, pid)
+    fn take_conversation_change(&self, active: LeaseToken, pid: u32) -> Option<String> {
+        self.shared
+            .0
+            .lock()
+            .ok()?
+            .take_conversation_change(active, pid)
+    }
+
+    fn sync_conversation(&self, active: LeaseToken, pid: u32, id: &str) {
+        if let Ok(mut state) = self.shared.0.lock() {
+            state.sync_conversation(active, pid, id);
+        }
     }
 
     /// Coalesce idle notifications, leaving all provider I/O on the sampler.
@@ -7155,13 +7572,35 @@ impl LeaseHeartbeat {
         }
     }
 
+    /// Coalesce conversation-change checks off the PTY loop.
+    fn check_conversation(&self) {
+        if let Ok(mut state) = self.shared.0.lock()
+            && !state.stop
+            && !state.check_conversation
+            && state.token.is_some()
+            && state.conversation_source.is_some()
+        {
+            state.check_conversation = true;
+            self.shared.1.notify_all();
+        }
+    }
+
     /// Renew `token` from now on (the lease changes on every account switch).
-    fn follow(&self, token: Option<LeaseToken>, source: Option<crate::trail::NativeSource>) {
+    fn follow(
+        &self,
+        token: Option<LeaseToken>,
+        source: Option<crate::trail::NativeSource>,
+        conversation_source: Option<crate::trail::NativeSource>,
+    ) {
         if let Ok(mut state) = self.shared.0.lock() {
             state.token = token;
             state.source = source;
+            state.conversation_source = conversation_source;
             state.conversation = None;
+            state.delivered = None;
+            state.sync_seq = state.sync_seq.wrapping_add(1);
             state.turn_completed = false;
+            state.check_conversation = false;
             self.shared.1.notify_all();
         }
     }
@@ -8009,19 +8448,94 @@ mod tests {
     fn chapter_observation_belongs_to_the_current_lease_and_child() {
         let mut state = HeartbeatState {
             source: None,
+            conversation_source: None,
             token: Some(LeaseToken(1)),
             conversation: Some((LeaseToken(1), 23, "verified".into())),
+            delivered: None,
+            sync_seq: 0,
             turn_completed: false,
+            check_conversation: false,
             stop: false,
         };
         assert_eq!(
             state.conversation_for(LeaseToken(1), 23).as_deref(),
             Some("verified")
         );
+        // `take_conversation_change` delivers a fresh id once and does not ping-pong after sync.
+        assert_eq!(
+            state.take_conversation_change(LeaseToken(1), 23).as_deref(),
+            Some("verified")
+        );
+        assert_eq!(state.take_conversation_change(LeaseToken(1), 23), None);
+        let before = state.sync_seq;
+        state.sync_conversation(LeaseToken(1), 23, "next-conv");
+        assert_ne!(state.sync_seq, before);
+        assert_eq!(state.take_conversation_change(LeaseToken(1), 23), None);
         assert!(state.conversation_for(LeaseToken(1), 24).is_none());
         state.token = Some(LeaseToken(2));
         assert!(state.conversation_for(LeaseToken(1), 23).is_none());
         assert!(state.conversation_for(LeaseToken(2), 23).is_none());
+    }
+
+    #[test]
+    fn inbox_reset_clears_recipient_claim_and_retires_pre_reset_stamped_messages() {
+        let watch = Arc::new(InboxWatch::default());
+        {
+            let mut rec = watch.recipient.lock().unwrap();
+            rec.observe(42, ProviderKind::Codex, "codex:a", true);
+        }
+        let seen = watch.snapshot();
+        assert!(watch.accept_claim(&seen, "person/req-1"));
+
+        let (tx, rx) = mpsc::channel();
+        let settled = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&settled);
+        let link = InboxLink {
+            inbox_recipient: Some(Arc::clone(&watch)),
+            messages: InboxReceiver::Stamped(rx),
+            settle: Box::new(move |id, outcome| sink.lock().unwrap().push((id, outcome))),
+            idle: Arc::new(AtomicBool::new(true)),
+            readiness: None,
+            supports_btw: None,
+        };
+
+        // Queue three pre-reset messages stamped at epoch 0: person input, selection, and landing.
+        let epoch0 = watch.current_reset_epoch();
+        tx.send((epoch0, InboxMessage::simple("person/req-1", "hi")))
+            .unwrap();
+        tx.send((epoch0, InboxMessage::simple("selection/req-2", "choose")))
+            .unwrap();
+        tx.send((epoch0, InboxMessage::simple("landing/l-1/merged", "merged")))
+            .unwrap();
+
+        // Request reset AND complete the daemon DELETE before `receive` runs.
+        link.request_reset();
+        let epoch1 = watch.pending_reset().unwrap();
+        watch.complete_reset(epoch1);
+        assert_eq!(watch.pending_reset(), None);
+        // Recipient claim must be cleared and revision bumped so new person input is accepted.
+        let after = watch.snapshot();
+        assert_ne!(after.revision, seen.revision);
+        assert!(watch.accept_claim(&after, "person/req-new"));
+
+        // Drain pre-reset messages: person/selection settle as `refused` (Untyped), landing as `stale`.
+        let mut inbox = Inbox::new(Pace::default());
+        link.receive(&mut inbox);
+        assert!(!inbox.holding());
+        assert_eq!(
+            *settled.lock().unwrap(),
+            vec![
+                ("person/req-1".to_owned(), crate::autopilot::INBOX_REFUSED),
+                (
+                    "selection/req-2".to_owned(),
+                    crate::autopilot::INBOX_REFUSED
+                ),
+                (
+                    "landing/l-1/merged".to_owned(),
+                    crate::autopilot::INBOX_STALE
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -8242,7 +8756,10 @@ mod tests {
     fn only_an_enter_that_submits_a_drafted_turn_away_from_a_limit_counts() {
         let submits = |chunks: &[&[u8]], at_limit: bool| {
             let mut keys = TurnKeys::default();
-            chunks.iter().map(|c| keys.read(c, at_limit)).sum::<u64>()
+            chunks
+                .iter()
+                .map(|c| keys.read(c, at_limit).submits)
+                .sum::<u64>()
         };
         assert_eq!(submits(&[b"go\r"], false), 1);
         assert_eq!(submits(&[b"g", b"o", b"\r"], false), 1);
@@ -8270,7 +8787,7 @@ mod tests {
         let mut drawn = VtScreen::new(24, 80, SCREEN_SCROLLBACK);
         drawn.feed(before.as_bytes());
         let at_limit = is_limit_state(classify(provider, &drawn)).is_some();
-        let enters = SET.enters_at + TurnKeys::default().read(keys, at_limit);
+        let enters = SET.enters_at + TurnKeys::default().read(keys, at_limit).submits;
         let bytes = limit.as_bytes();
         (0..=bytes.len())
             .map(|split| {
@@ -9733,6 +10250,45 @@ mod tests {
                 assert_eq!(router.enters(), 0);
             }
         }
+    }
+
+    #[test]
+    fn input_router_detects_new_and_clear_conversation_reset_commands() {
+        let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
+        let router = InputRouter::new(sink);
+
+        // Plain `/new` and padded `/new`, plus Backspace correction and standalone Esc before `/new`.
+        router.forward(b"/new\r");
+        assert_eq!(router.conversation_resets(ProviderKind::Codex), 1);
+        assert_eq!(router.conversation_resets(ProviderKind::Antigravity), 1);
+        assert_eq!(router.conversation_resets(ProviderKind::Claude), 0);
+
+        router.forward(b"  /nex\x7fw  \r");
+        assert_eq!(router.conversation_resets(ProviderKind::Codex), 2);
+
+        // Pressing Esc to interrupt a turn and then typing `/new` still counts.
+        router.forward(b"\x1b");
+        router.forward(b"/new\r");
+        assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
+
+        // Claude uses `/clear`.
+        router.forward(b"/clear\r");
+        assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
+        assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
+
+        // Longer prompts, cancelled drafts, editing controls, bracketed paste, and limit pickers do not trigger resets.
+        router.forward(b"/new feature\r");
+        router.forward(b"/new\x03\r");
+        router.forward(b"/new\x15hello\r");
+        router.forward(b"/new\x17\r");
+        router.forward(b"/new\x1b\x7f\r");
+        router.forward(b"\x1b[200~/new\x1b[201~\r");
+        router.set_at_limit(true);
+        router.forward(b"/new\r");
+        router.forward(b"/clear\r");
+        router.set_at_limit(false);
+        assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
+        assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
     }
 
     fn sample_step(
@@ -14828,7 +15384,7 @@ esac
         let (settle, outcomes) = mpsc::channel();
         let link = InboxLink {
             inbox_recipient: Some(watch.clone()),
-            messages,
+            messages: InboxReceiver::Plain(messages),
             settle: Box::new(move |id, outcome| settle.send((id, outcome)).unwrap()),
             idle: Arc::new(AtomicBool::new(false)),
             readiness: None,

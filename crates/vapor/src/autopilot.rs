@@ -1467,6 +1467,9 @@ pub const INBOX_WRITE_FAILED: &str = "write_failed";
 pub const INBOX_SESSION_ENDED: &str = "session_ended";
 /// Outcome of a message the typing rules refused; nothing of it was typed.
 pub const INBOX_REFUSED: &str = "refused";
+/// Outcome of a message retired untyped because the person started a new
+/// conversation (`/new` or `/clear`) inside the same terminal.
+pub const INBOX_STALE: &str = "stale";
 /// Outcome of a message longer than the inline typing limit; nothing of it was typed.
 pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
 /// Outcome of a message whose Enter went in, after which the screen showed neither a
@@ -1744,6 +1747,21 @@ impl Inbox {
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
             self.settle(typing.message.id, INBOX_SESSION_ENDED);
+        }
+    }
+
+    /// The person started a new conversation (`/new` or `/clear`) inside the same
+    /// terminal. Retire every message held from the previous conversation so it is
+    /// never typed into the fresh prompt.
+    pub fn conversation_reset(&mut self) {
+        self.drop_selections(|m| m.selection_binding.is_some());
+        self.unconfirmed = None;
+        self.idle_since = None;
+        if let Some(typing) = self.typing.take() {
+            self.settle(typing.message.id, INBOX_STALE);
+        }
+        while let Some(message) = self.waiting.pop_front() {
+            self.settle(message.id, INBOX_STALE);
         }
     }
 
@@ -4449,6 +4467,26 @@ mod tests {
         assert_eq!(inbox.session_ended(), []);
         assert_eq!(
             blind(&mut inbox, quiet(start, entered + Duration::from_secs(60))),
+            InboxAction::Nothing
+        );
+
+        // Starting a fresh conversation (`/new` or `/clear`) retires every waiting and
+        // in-flight message from the previous conversation as stale.
+        let (mut inbox, start, at) = inbox_typed();
+        inbox.offer(message("queued-before-new", "Pull request o/r#81 merged."));
+        inbox.conversation_reset();
+        assert!(!inbox.typing());
+        assert_eq!(
+            blind(&mut inbox, quiet(start, at + ENTER_DELAY)),
+            settled(INBOX_ID, INBOX_STALE)
+        );
+        assert_eq!(
+            blind(&mut inbox, quiet(start, at + ENTER_DELAY)),
+            settled("queued-before-new", INBOX_STALE)
+        );
+        assert!(!inbox.holding());
+        assert_eq!(
+            blind(&mut inbox, quiet(start, at + Duration::from_secs(60))),
             InboxAction::Nothing
         );
     }

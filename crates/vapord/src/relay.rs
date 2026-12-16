@@ -1095,6 +1095,7 @@ mod tests {
             ("POST", "/v1/missions/checkpoint"),
             ("POST", "/v1/missions/runs/run/checkpoint"),
             ("GET", "/v1/sessions/id/inbox"),
+            ("DELETE", "/v1/sessions/id/inbox"),
             ("POST", "/v1/sessions/id/inbox/message"),
             ("GET", "/v1/landings"),
             ("POST", "/v1/landings"),
