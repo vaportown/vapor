@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "command.rs (361a4a7a) keeps the local_apps path behind the personal host guard. vlint walk native-apps passed all six steps from an empty library through sharing and signed review to an empty second copy. The two-library test kept private items while reviewing partial design edits.",
-    "fingerprint": "9d6fbed162236f18d8ba849522f2d28f4404a555dfd03d91e45e407637518391"
+    "date": "2026-12-16",
+    "evidence": "Replayed native_apps_share_a_design_between_devices and inspected the emitted empty, pinned, item, design, signing, receiving and review states. Sharing creates a second design without private items. The local directory and item stay on the originating device, and suggestions include only selected changes.",
+    "fingerprint": "3b16887c0449881b6b085ec39d9e3b6d4ffc4e30142c3a878007f50259808e60"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -13,9 +13,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "On 95cc12e7, Cumulus 0.18.0 found field.evidence at docs/field-memory.md line 118 and the one-trail rule at behaviour/trail.md line 9. Both trusted checks accepted bafa013e. A local checksum accepted the same index paired with 96dcc8ce in a disposable copy. Both trusted checks rejected that pairing. The two guides and justfile pin vlint 0.10.0. With just 1.29 and 1.59, the default replay matched all 19 terminal goals and 163 images. Both first-run and native-apps invoke vapor-tui. Changing either command reopened review. Editing the native-apps title left the claim unchanged. Selecting three goals ran those three. One invalid name containing a space exited 2.",
-    "fingerprint": "a6b8f68ee1209d73fa1b4f632a6a724b90b7bc03f11bc262116c5a603d4eaabe"
+    "date": "2026-12-16",
+    "evidence": "Cumulus traced field.evidence to the eight-observation limit in docs/field-memory.md. The pinned statement for one trail per session matches the accepted index. In a disposable copy a c843d8b lock alone passed local checks, while --verify-pin and the historical gate refused the moved index. Both guides and the recipe pin vlint 0.10.0. The recipe selects the same 19 terminal goals as the map. A named subset passed and a missing goal exited 2.",
+    "fingerprint": "a62220409616343aff58c487d0169a65407814e2b1ac6290420f027ba2c628f1"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -145,9 +145,9 @@
   },
   "forum.navigation": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At 09db94e the vlint 0.9.1 read-forum replay passed 65 terminal tests, including the shared project selection. Compared 3, Enter, bracket paging, Esc, and Tab with the actions and screens. MainWindowView.swift and IOSForumPage.swift both call answerForumQuestion at the Mac and iOS release source 7b31ad6.",
-    "fingerprint": "aab6e5653216bb1895b8cb9b625f4fde030b0c04291d6d0be505aa7d09415d39"
+    "date": "2026-12-16",
+    "evidence": "The pinned read-forum journey exercised opening, paging, source view and back navigation. Compared the keys with the terminal handler. In Vapor for Mac and iOS v0.14.56 the full Forum connects Your answer and Answer in MainWindowView.swift and IOSForumPage.swift. The inline preview has separate controls.",
+    "fingerprint": "21048134d4e41e571f32b1072ce44ad5b7484733aab48959e1e5578cf557c5ab"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -203,11 +203,23 @@
     "evidence": "Vapor 0ae7648e with the coverage change. In a temporary home, vapor health --json omitted screen_label_coverage with capture off and reported a null percent with capture on and no samples. The health and autopilot tests passed. They cover 979 ms unclassified, 21 ms classified out of 1,000, both upper bounds, overflow, and a newer Codex status replacing an older label.",
     "fingerprint": "8c04e30586371a4a3e84e67efb8c66a481ea99f7bde7b4e9dc162d8df2ec297b"
   },
+  "history.automatic": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "Ran both packaged digest and automatic cases with disposable subscriptions and synthetic transcripts. The default-kernel opt-in skipped a prior conversation, created two chapters from three calls and ignored duplicate reports. A malformed response became an excerpt and processing continued. Withdrawal blocked publication and 2.7 fuel including late usage stayed charged on reactivation. The manual case retained the per-turn grant.",
+    "fingerprint": "5182e6c8e8251777e21d859d4360ca0258019d34b66d86e56b1eb7ab92993aae"
+  },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Reviewed docs/prompt-history.md against client.rs and history_cli.rs on 5d33c2fe plus the session access changes. The link marker alone refused history import in a disposable home. test-prompt-history-limits.py and test-prompt-history-package.py passed with the pinned Trail 0.6.7 reader and synthetic exchanges. Verified the 64-entry and 5 MiB limits and the original-ID retry loop in backfill-prompt-history.py. The marker does not change plan or apply behavior.",
-    "fingerprint": "0ced28a95377da0417b62d2689a7cc246e635b849553df2af49d31219c887659"
+    "date": "2026-12-16",
+    "evidence": "The packaged importer refused a session caller, a mismatched digest and a 0.6.9 reader. With two 0.6.10 pages of 65 prompts of 45,000 quotes each, escaped batches split into 32, 32 and 1. The plan admitted 65. After interruption at 32 the next runs changed 33 then zero. A rewrite retried the original 65 IDs, excluding replies and a new turn.",
+    "fingerprint": "7f50457bd0047708b8858c914a2189f60ec8fa1fea7a07429dda7afba876e108"
+  },
+  "history.original": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "The packaged reader expanded a synthetic 41,617-character reply and fetched its PNG separately. The exact host, task, session, turn and source bindings and attachment digest are checked in chapters/media.rs and chapter_media.rs. The reader tests refused changes, missing or forgotten material and session callers. No prompt or inline payload was in the expanded reply.",
+    "fingerprint": "b2033fb292e941f24dbe07ea0d5f36ef65580aa1e2e3ab3bdcbdcf5688582403"
   },
   "install.directory": {
     "assessment": "supported",
@@ -413,6 +425,12 @@
     "evidence": "Vapor fae2294, mission.rs and missions.rs. In a temporary host a manual save did not launch, a zero interval failed, and 14400 scheduled the first visit four hours out. A wrong event key failed. Four signals across two release IDs while paused kept the latest distinct ID through restart. Store tests cover interval jumps and phase. The lifecycle replay forwarded the event to one later pass.",
     "fingerprint": "74c7e2b566070ce9a069f85cd3b08545e6f892d2a23d2f9c3ba1ef1d4a379d06"
   },
+  "panel.tabs": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "The synthetic daemon exercised session and mission subjects, replay, stale edits and refused target URLs. Reviewed the store restart and unrelated-session test, the active Mission pass check and the session credential path in vapor/src/panel.rs. The CLI sends the acting session and refuses a missing session token.",
+    "fingerprint": "15d2041b46d2d678ca7f5eb7e951c93d50b66a0cea3d686f2380ebfd6fb1e35d"
+  },
   "plugin.output": {
     "assessment": "supported",
     "date": "2026-12-14",
@@ -589,27 +607,27 @@
   },
   "terminal.replay": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "On c6317f50, the Bun and npm installs of vlint 0.10.0 produced identical find-session captures. At 110 columns Search receipts appeared under Needs you before Working and Review sidebar. At 54 columns the detail showed the prompt, the empty search offered Escape, and both sessions returned. The four search captures also matched VLINT_WALK_DIR and RA_WALK_DIR. All 21 journeys passed with 163 images. One temporary failure in the shared command kept both test targets running, preserved all images, and produced one exit message for 19 goals.",
-    "fingerprint": "2cb867860370e241bc66c99b508a9641e1084c5da8dd25140f429d64217082af"
+    "date": "2026-12-16",
+    "evidence": "The pinned find-session replay showed the approval above the working session at 110 columns. At 54 columns the selected session showed its prompt and headline. Empty search and Esc restored both titles. Replayed the compiled journey using VLINT_WALK_DIR and RA_WALK_DIR and byte-compared all four SVGs.",
+    "fingerprint": "9150d4c4fc3d6e40592cb3f2261945a34fd4a88d2e78efab7c92ba2e5ebb1ca5"
   },
   "trail.approvals": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Traced the writer and capability probe on 6ebd2cf1 with vapord state.rs and approvals.rs at SHA-256 prefixes 61bbb3e1 and f297b0b7. The host requests --include-text for reports and session closures. A late request for attention after exit produces no Trail entry. A confirmed answer can follow the exit. A skipped or failed write can leave a gap. Tested Trail 0.6.7 (SHA-256 prefix 214133a3) in 34 disposable databases. The flag controlled all four text fields. Replays preserved the handoff reason with text enabled. The reader ignored the optional closing event. Missing and open escalations gave unknown waits. An immediate answer took zero seconds. Answered, withdrawn, and overlapping waits took 12, 7, and 12 seconds.",
-    "fingerprint": "51eaac15fe1573fca9739de30938b00dcfe56e5090ebdf9dd185902f69104657"
+    "date": "2026-12-16",
+    "evidence": "Traced the deferred writer through the five-second capability probe, transient retries and unsupported skip. Distinct synthetic approvals omitted summary, client_reason, cwd and rationale by default and kept them with --include-text. An absent escalation and an open wait gave unknown durations. An immediate answer gave zero.",
+    "fingerprint": "f87b4e6fc37c9822b24aeb16a55633ea73f6a2c045fdef8480d2a9bcf4c4a551"
   },
   "trail.bundle": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "All four Trail 0.6.7 readers in the verified Vapor 0.7.29 archives match the pins for a21248a. The staging script accepted each reader and rejected substituted bytes without replacing it. The installer requires a single companion. The provider, history importer, and package check name 0.6.7. A CLI launched through the current release link found that reader in its own directory.",
-    "fingerprint": "5559d05e26d1f3103fc338b641dbf2fe35c2af5e5eae01bb2fc7369c19180a85"
+    "date": "2026-12-16",
+    "evidence": "Compared the 0.6.10 release SHA-256 for all four native assets to scripts/trail-release.sha256. Staged the matching Mac reader beside the CLI. The CLI reported 0.6.10 and rejected a different sibling digest. The archive and installer fixtures exercise the same pin.",
+    "fingerprint": "5a1195667922e9e412cf1892bb02be1ed53fdd895d633d1778990047a8c8f4ec"
   },
   "trail.record": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "The 0.6.7 binary matched the staged digest. Two synthetic exchanges had no stored text after default sync and on-demand show. An opt-in rebuild saved the text and a default rebuild retained it. The published rates gave 0.924 USD for one call, or 92.4 fuel. The unknown model had no price. Status and UTC filters matched the fixture and a sparse forecast reported unknown.",
-    "fingerprint": "61dcca0ab7fb10350efdf5392f59baf826e8a9c879572692886698372426e900"
+    "date": "2026-12-16",
+    "evidence": "A disposable 0.6.10 index stayed text-free after sync and on-demand show. Opt-in text survived a default rebuild. UTC filters returned three turns in one session, two priced and one missing a rate. Two 0.4 fuel calls totaled 0.8. One quota reading gave no runway. The Mission guide defines one fuel as one US cent.",
+    "fingerprint": "7b6b900d110eb3e6cdb7e143cbf22913c220941da4e5584aa706b0f777875eff"
   },
   "trigger.output": {
     "assessment": "supported",

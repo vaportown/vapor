@@ -3,6 +3,11 @@
 
 //! Select the history of a local Vapor record using the identity its caller observed.
 
+mod media;
+pub use media::{
+    AttachmentQuery, AttachmentRef, AttachmentReport, MAX_ATTACHMENT_BYTES, MAX_ORIGINAL_BYTES,
+    ORIGINAL_FEATURE, TurnQuery, TurnReport,
+};
 use serde::{Deserialize, Serialize};
 
 /// This local daemon serves verified session chapters through its person transport.

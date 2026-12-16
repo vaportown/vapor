@@ -1,7 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Observe future completed turns under local consent. Production has no unattended model route.
+//! These observation grants can never spend. Generation requires separate consent.
+#[path = "automatic_summaries.rs"]
+pub(crate) mod automatic;
 use super::{Origin, chapters, refusal};
 use crate::{events_v2::Guard, state::DaemonState, trail::revisions::pipe};
 use axum::{
@@ -23,6 +25,7 @@ use vapor_store::{
 
 pub(super) fn routes() -> Router<DaemonState> {
     Router::new()
+        .merge(automatic::routes())
         .route("/v1/history/summary-grants", post(create))
         .route(
             "/v1/history/summary-grants/{id}",

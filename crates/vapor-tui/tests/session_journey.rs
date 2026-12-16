@@ -2584,6 +2584,49 @@ fn native_apps_share_a_design_between_devices() {
         "{received}"
     );
     assert!(!received.contains("Private title"));
+
+    use vapor_app_core::local_apps::{AppsCommand, AppsRequest, execute};
+    use vapor_proto::panel::{App, Panel, Tab as PanelTab};
+    use vapor_tui::app::panel::{Answer, Request};
+    let directory = folder.path().join("sender");
+    let library = execute(
+        &directory,
+        AppsRequest {
+            revision: None,
+            command: AppsCommand::List,
+        },
+    )
+    .unwrap();
+    let mut conversation =
+        compact_sessions(vec![host_session("studio")]).with_local_apps(directory);
+    conversation.handle_key(Enter);
+    let now = Instant::now();
+    let query = conversation.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*query else {
+        panic!()
+    };
+    let panel = Panel {
+        subject: subject.clone(),
+        revision: 1,
+        focus: Some("books".into()),
+        tabs: vec![PanelTab {
+            id: "books".into(),
+            title: "Reading".into(),
+            app: App::Custom,
+            pinned: true,
+            target: Some(library.apps[0].id.clone()),
+        }],
+    };
+    conversation.finish_panel(&query, Some(Answer::Panel(panel)));
+    assert!(conversation.panel_request(now, true).is_none());
+    conversation.handle_key(Char('v'));
+    conversation.handle_key(Enter);
+    conversation.wait_for_apps();
+    let pinned = checkpoint(&conversation, 54, "apps-pinned.svg");
+    assert!(
+        pinned.contains("Books") && pinned.contains("Private title"),
+        "{pinned}"
+    );
 }
 
 // spec[verify session.timeline.chapter-reader]
@@ -4083,7 +4126,7 @@ fn launch_session_reply_is_bound_across_resize_recovery_and_replacement() {
     ));
 }
 
-// spec[verify summary.reader.disclosure]
+// spec[verify summary.reader.disclosure] spec[verify summary.media.render]
 #[test]
 fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     use vapor_proto::chapters::{SessionSummaries, TurnReport};
@@ -4100,14 +4143,42 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
             "latest_turn":{"turn":2,"exchange_id":"e_22635b11502532f4bbc60355","summary":"Two alternatives are ready."}
         }]
     })).unwrap();
-    assert!(state.apply_session_summaries(&read, Some(rows)));
+    let mut local = rows.clone();
+    local.sessions[0].chapter.summary = "The first turn has no generated summary.".into();
+    local.sessions[0].chapter.title = Some("Summary unavailable".into());
+    local.sessions[0].latest_turn.summary = "Excerpt · Two alternatives are ready.".into();
+    assert!(state.apply_session_summaries(&read, Some(local)));
+    let list = checkpoint(&state, 54, "original-excerpt-list.svg");
+    assert!(
+        !list.contains("✦") && list.contains("Excerpt ·") && list.contains("studio"),
+        "{list}"
+    );
+    state.handle_key(KeyCode::Enter);
+    let detail = checkpoint(&state, 54, "original-excerpt-detail.svg");
+    assert!(
+        !detail.contains("✦") && detail.contains("Excerpt ·") && detail.contains("x Original"),
+        "{detail}"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
     state.handle_key(KeyCode::Enter);
     let folded = checkpoint(&state, 54, "original-ready.svg");
     assert!(
         folded.contains("✦") && folded.contains("x Original"),
         "{folded}"
     );
-    let Some(TuiAction::ReadOriginal(query)) = state.handle_key(KeyCode::Char('x')) else {
+    let (y, line) = folded
+        .lines()
+        .enumerate()
+        .find(|(_, s)| s.contains("Two alternatives"))
+        .unwrap();
+    let x = line.find("Two alternatives").unwrap() as u16;
+    let Some(TuiAction::ReadOriginal(query)) = state.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: x,
+        row: y as u16,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    }) else {
         panic!()
     };
     let report = |exchange: &str| -> TurnReport {
@@ -4140,16 +4211,70 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
             && top.contains("i Reply"),
         "{top}"
     );
+    use base64::Engine;
+    use vapor_proto::chapters::AttachmentReport;
+    use vapor_tui::app::original::preview_png;
+    state.graphics_mode = GraphicsMode::KittyGraphics;
+    let Some(TuiAction::ReadAttachment {
+        request,
+        save: false,
+    }) = state.handle_key(KeyCode::Char('m'))
+    else {
+        panic!()
+    };
+    let pixels = tiny_skia::Pixmap::new(4, 3).unwrap().encode_png().unwrap();
+    let mut media: AttachmentReport = serde_json::from_value(serde_json::json!({
+        "state":"ready","host_id":"studio","task_id":"shared","session_id":"wrapper",
+        "trail_session_id":"codex:22635b11502532f4bbc60355","turn":2,
+        "exchange_id":"e_22635b11502532f4bbc60355",
+        "source_revision":"0".repeat(64),"id":"f".repeat(64),
+        "kind":"image","media_type":"image/png",
+        "base64":base64::engine::general_purpose::STANDARD.encode(&pixels)
+    }))
+    .unwrap();
+    assert!(preview_png(&request, &media).is_none());
+    media.source_revision = request.expected_revision.clone();
+    let preview = preview_png(&request, &media).unwrap();
+    state.finish_attachment(&request, preview);
+    state.set_terminal_width(39);
+    let kitty = checkpoint(&state, 39, "original-kitty.svg");
+    assert!(
+        kitty.contains("First alternative") && kitty.contains("s Save"),
+        "{kitty}"
+    );
+    let bounds = ratatui::layout::Rect::new(0, 0, 39, 22);
+    assert!(
+        ui::render_kitty_overlay(&state, bounds)
+            .unwrap()
+            .contains("a=T,f=100")
+    );
+    state.graphics_mode = GraphicsMode::UnicodeTruecolor;
+    let fallback = checkpoint(&state, 39, "original-fallback.svg");
+    assert!(fallback.contains("s Save copy"), "{fallback}");
+    assert!(ui::render_kitty_overlay(&state, bounds).is_none());
+    state.set_terminal_width(54);
     state.handle_key(KeyCode::End);
     let bottom = checkpoint(&state, 54, "original-end.svg");
     assert!(bottom.contains("Last alternative."), "{bottom}");
     state.set_terminal_width(100);
     let wide = checkpoint(&state, 100, "original-resized.svg");
     assert!(wide.contains("Last alternative."), "{wide}");
-    click_label(&mut state, &wide, "Collapse");
+    let mut newer = rows;
+    newer.sessions[0].chapter.last_turn = 3;
+    newer.sessions[0].latest_turn.turn = 3;
+    newer.sessions[0].latest_turn.exchange_id = "e_22635b11502532f4bbc60356".into();
+    newer.sessions[0].latest_turn.summary = "Third alternative added.".into();
+    let refreshed = state.summary_query("studio", &["shared".into()]).unwrap();
+    assert!(state.apply_session_summaries(&refreshed, Some(newer)));
+    let current = checkpoint(&state, 100, "original-newer.svg");
+    assert!(
+        current.contains("Last alternative.") && current.contains("New turn"),
+        "{current}"
+    );
+    click_label(&mut state, &current, "Collapse");
     let closed = checkpoint(&state, 100, "original-closed.svg");
     assert!(
-        closed.contains("Two alternatives are ready.") && !closed.contains("Evidence."),
+        closed.contains("Third alternative added.") && !closed.contains("Evidence."),
         "{closed}"
     );
     let Some(TuiAction::ReadOriginal(last)) = state.handle_key(KeyCode::Char('x')) else {
@@ -4191,6 +4316,7 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     state.finish_panel(&forum,Some(Answer::Forum(vapor_proto::ViewNode::SectionList{
         sections:vec![serde_json::from_value(serde_json::json!({"id":"threads","title":"Threads","items":[{"id":"proof","title":"Design review"}]})).unwrap()]
     })));
+    state.enable_session_input(true);
     let initial = checkpoint(&state, 54, "panel-initial.svg");
     assert!(
         initial.contains("Design review")
@@ -4224,6 +4350,19 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
         taller.find("studio").unwrap() > opened.find("studio").unwrap(),
         "{taller}"
     );
+    assert!(taller.contains("i Reply to session"), "{taller}");
+    assert!(matches!(
+        state.handle_key(KeyCode::Char('i')),
+        Some(TuiAction::SessionInput(_))
+    ));
+    state.paste_reply("Review the design.");
+    let draft = checkpoint(&state, 54, "panel-reply.svg");
+    assert!(
+        draft.contains("Review the design.") && draft.contains("Design review"),
+        "{draft}"
+    );
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('v'));
     state.set_terminal_width(134);
     let wide = checkpoint(&state, 134, "panel-reflow.svg");
     assert!(
@@ -4269,5 +4408,169 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     assert!(
         !changed.contains("Studio") && !changed.contains("Ready for review."),
         "{changed}"
+    );
+}
+
+// spec[verify mission.reader.composer]
+#[test]
+fn launch_mission_question_keeps_the_target_and_never_wakes_a_pass() {
+    use vapor_proto::missions::MissionStatus;
+    use vapor_tui::app::mission_chat::Delivery;
+    let mut state = compact_sessions(vec![host_session("studio")]);
+    state.enable_session_input(true);
+    state.handle_key(KeyCode::Char('5'));
+    state.missions.push(serde_json::from_value(serde_json::json!({
+        "id":"guides","host":"studio","revision":7,"status":"paused",
+        "brief":{"title":"Care for the guides","instructions":"Check onboarding.","project":"Guides",
+            "cwd":"/demo/guides","work_class":"taste","daily_microfuel":20000000,"capacity_microfuel":60000000,
+            "estimate_microfuel":10000000,"wake":{"kind":"manual"}},
+        "balance_microfuel":0,"goals":[],"pending_wake":false
+    })).unwrap());
+    state.handle_key(KeyCode::Enter);
+    let ready = checkpoint(&state, 62, "mission-chat.svg");
+    assert!(
+        ready.contains("schedule") && ready.contains("fuel"),
+        "{ready}"
+    );
+    click_label(&mut state, &ready, "Ask about");
+    state.paste_reply("What would a Friday schedule change?");
+    let draft = checkpoint(&state, 62, "mission-chat-draft.svg");
+    assert!(
+        draft.contains("Friday") && draft.contains("Enter"),
+        "{draft}"
+    );
+    state.missions[0].revision += 1;
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    let stale = checkpoint(&state, 62, "mission-chat-stale.svg");
+    assert!(
+        stale.contains("changed") && stale.contains("Friday"),
+        "{stale}"
+    );
+    state.handle_key(KeyCode::Esc);
+    state.missions[0].status = MissionStatus::Ended;
+    state.missions[0].active_run_id = Some("historic".into());
+    state.handle_key(KeyCode::Char('i'));
+    let ended = checkpoint(&state, 62, "mission-chat-ended.svg");
+    assert!(ended.contains("read only"), "{ended}");
+    let Some(TuiAction::MissionChat(request)) = state.handle_key(KeyCode::Enter) else {
+        panic!()
+    };
+    assert_eq!(
+        (request.host.as_str(), request.id.as_str(), request.revision),
+        ("studio", "guides", 8)
+    );
+    assert!(request.prompt.contains("Friday"));
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    state.finish_mission_chat(&request, Delivery::Unknown);
+    let uncertain = checkpoint(&state, 62, "mission-chat-unknown.svg");
+    assert!(uncertain.contains("Check Sessions"), "{uncertain}");
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('i'));
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    state.handle_modified_key(KeyCode::Char('z'), crossterm::event::KeyModifiers::CONTROL);
+    state.paste_reply("What was completed?");
+    let Some(TuiAction::MissionChat(fresh)) = state.handle_key(KeyCode::Enter) else {
+        panic!()
+    };
+    let mut started = host_session("studio");
+    started.id = "dedicated".into();
+    started.title = "Guides question".into();
+    state.finish_mission_chat(&fresh, Delivery::Opened(Box::new(started)));
+    let chat = checkpoint(&state, 62, "mission-chat-opened.svg");
+    assert!(
+        chat.contains("Guides question") && chat.contains("i Reply to session"),
+        "{chat}"
+    );
+    assert_eq!(state.selected_task().unwrap().id, "dedicated");
+    assert_eq!(state.missions[0].status, MissionStatus::Ended);
+}
+
+#[test]
+fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
+    use vapor_proto::panel::{App, Panel, Tab};
+    use vapor_tui::app::panel::{
+        Answer, Request,
+        files::{self, Action},
+    };
+    let mut state = compact_sessions(vec![host_session("studio")]);
+    state.handle_key(KeyCode::Enter);
+    let now = Instant::now();
+    let query = state.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*query else {
+        panic!()
+    };
+    let id = format!("f_{}", "0".repeat(26));
+    state.finish_panel(
+        &query,
+        Some(Answer::Panel(Panel {
+            subject: subject.clone(),
+            revision: 1,
+            focus: None,
+            tabs: vec![Tab {
+                id: "docs".into(),
+                title: "Guides".into(),
+                app: App::Files,
+                pinned: true,
+                target: Some(id.clone()),
+            }],
+        })),
+    );
+    let read = state.panel_request(now, true).unwrap();
+    assert!(
+        matches!(&*read,Request::Files(files::Request::Read{id:asked,action:Action::Preview}) if *asked==id)
+    );
+    let display = |id: String| {
+        Some(Answer::Files(files::Answer::File {
+            id,
+            name: "plan.md".into(),
+            bytes: 42,
+            text: Some("**Second** review.\n\nNext step.".into()),
+            png: None,
+            can_open: true,
+        }))
+    };
+    state.finish_panel(&read, display(id.clone()));
+    let page = checkpoint(&state, 54, "file-preview.svg");
+    assert!(
+        page.contains("Second review.") && page.contains("Open copy"),
+        "{page}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &page, "Open copy");
+    let open = state.panel_request(now, true).unwrap();
+    assert!(
+        matches!(&*open,Request::Files(files::Request::Read{id:asked,action:Action::Open}) if *asked==id)
+    );
+    state.finish_panel(
+        &open,
+        Some(Answer::Files(files::Answer::Copied {
+            id: id.clone(),
+            notice: "Opened ./vapor-guide.txt".into(),
+        })),
+    );
+    assert!(checkpoint(&state, 54, "file-copy.svg").contains("Opened ./vapor-guide.txt"));
+    state.handle_key(KeyCode::Esc);
+    let list = state.panel_request(now, true).unwrap();
+    assert!(matches!(
+        &*list,
+        Request::Files(files::Request::List { after: None })
+    ));
+    state.finish_panel(
+        &list,
+        Some(Answer::Files(files::Answer::List {
+            rows: vec![(id, "plan.md".into())],
+            next: None,
+        })),
+    );
+    let names = checkpoint(&state, 54, "file-index.svg");
+    assert!(names.contains("plan.md") && !names.contains("Second review."));
+    click_label(&mut state, &names, "plan.md");
+    let recheck = state.panel_request(now, true).unwrap();
+    state.finish_panel(&recheck, display("another".into()));
+    let lost = checkpoint(&state, 54, "file-gone.svg");
+    assert!(
+        lost.contains("File unavailable") && !lost.contains("Second review."),
+        "{lost}"
     );
 }

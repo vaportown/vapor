@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vapor_proto::ProviderKind;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub session_id: String,
@@ -54,7 +54,7 @@ pub struct CapacityQuote {
     pub charged_since: u64,
 }
 
-fn charged_since(
+pub(super) fn charged_since(
     db: &crate::sqlite_ffi::SqliteConn,
     host: &str,
     observed_at: u64,
@@ -66,6 +66,25 @@ fn charged_since(
         &[host.into(), observed_at.into()],
     )?;
     Ok(rows[0].get_u64(0))
+}
+
+pub(super) fn identity(
+    host: &str,
+    grant: &Request,
+    generation: u64,
+    previous: u64,
+) -> Result<String, String> {
+    request_digest(
+        "turn.summarize@1",
+        &json!([
+            host,
+            grant.session_id,
+            grant.exchange_id,
+            grant.source_revision,
+            generation,
+            previous
+        ]),
+    )
 }
 
 pub enum Reserved {
@@ -152,17 +171,7 @@ impl VaporStore {
             return Ok(Reserved::Refused("claim_lost"));
         };
         let digest = request_digest("turn.summarize", &effect.args)?;
-        let identity = request_digest(
-            "turn.summarize@1",
-            &json!([
-                host,
-                grant.session_id,
-                grant.exchange_id,
-                grant.source_revision,
-                generation,
-                previous
-            ]),
-        )?;
+        let identity = identity(host, &grant, generation, previous)?;
         inner.conn.with_tx(|db| {
             let allowed = db.query_cached(
                 "SELECT 1 FROM mission_effects e JOIN mission_actors a ON a.id=e.mission
@@ -420,4 +429,51 @@ mod tests {
         let budget=inner.conn.query_cached("SELECT spent,reserved FROM mission_budgets WHERE owner=?1 AND budget_id='turn.summarize'",&[mission.into()]).unwrap();
         assert_eq!((budget[0].get_u64(0), budget[0].get_u64(1)), (12345, 0));
     }
+}
+
+#[test]
+// spec[verify summary.turn.automatic]
+fn opt_in_only_observes_new_local_events_and_revocation_survives_restart() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let path = fixture.path();
+    let open = || VaporStore::open(&path, "fixture").unwrap();
+    let db = open();
+    let event = |db: &VaporStore, trust: &str, host: &str, record: &str| {
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute_cached(
+                "INSERT INTO events(source,type,class,time,received,host,subject,trust,data)
+             VALUES('test','session.updated','state',1,1,?1,?2,?3,'{}')",
+                &[
+                    host.into(),
+                    format!("session/{record}").into(),
+                    trust.into(),
+                ],
+            )
+            .unwrap();
+    };
+    event(&db, "internal", "fixture", "old");
+    assert!(!db.auto_summary_status("fixture", 100).unwrap().enabled);
+    assert!(db.next_summary("fixture", 100).unwrap().is_none());
+    assert!(db.set_auto_summary("fixture", "all", 0, 1, 100).is_err());
+    db.set_auto_summary("fixture", "claude", 20, 2, 100)
+        .unwrap();
+    event(&db, "internal", "other", "imported");
+    event(&db, "session", "fixture", "external");
+    event(&db, "internal", "fixture", "new");
+    let job = db.next_summary("fixture", 101).unwrap().unwrap();
+    assert_eq!(job.record, "new");
+    assert_eq!(job.policy.per_turn_microfuel, 2_000_000);
+    assert!(!db.mission_effects_enabled());
+    assert!(db.next_summary("fixture", 101).unwrap().is_none());
+    event(&db, "internal", "fixture", "new");
+    db.finish_summary(&job, None).unwrap();
+    assert!(db.next_summary("fixture", 103).unwrap().is_some());
+    db.set_auto_summary("fixture", "off", 0, 0, 104).unwrap();
+    drop(db);
+    let db = open();
+    assert!(db.next_summary("fixture", 999).unwrap().is_none());
+    assert!(!db.auto_summary_status("fixture", 999).unwrap().enabled);
 }

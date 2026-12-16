@@ -153,6 +153,12 @@ const COMMANDS: &[CommandSpec] = &[
         flags: &["--stdin", "--markdown", "--app", "--digest", "-h", "--help"],
     },
     CommandSpec {
+        name: "panel",
+        description: "Read or arrange tabs in a conversation",
+        subcommands: &["read", "set"],
+        flags: &["--json-stdin", "-h", "--help"],
+    },
+    CommandSpec {
         name: "history",
         description: "Search and manage local prompt history and chapters",
         subcommands: &[
@@ -160,7 +166,10 @@ const COMMANDS: &[CommandSpec] = &[
             "import",
             "embed",
             "chapters",
+            "turn",
+            "attachment",
             "session-summaries",
+            "auto-summaries",
         ],
         flags: &["--query-stdin", "--after", "--next-batch", "-h", "--help"],
     },

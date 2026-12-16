@@ -127,6 +127,55 @@ impl AppsPage {
         page
     }
 
+    pub(crate) fn from_tab(directory: PathBuf, target: String, worker: &mut Worker) -> Self {
+        let mut page = Self::empty(directory);
+        page.transport = worker.transport;
+        worker.submit(&mut page, Operation::FromTab(target));
+        page
+    }
+
+    fn select_target(&mut self, target: &str) -> Result<(), String> {
+        let index = self
+            .library
+            .iter()
+            .position(|app| app.id == target)
+            .or_else(|| {
+                let mut matches = self
+                    .library
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, app)| app.view.id == target);
+                let (index, _) = matches.next()?;
+                matches.next().is_none().then_some(index)
+            })
+            .ok_or("Choose an installed app from the library.")?;
+        self.app = index;
+        self.item = 0;
+        self.screen = Screen::Items;
+        Ok(())
+    }
+
+    pub(crate) fn tab_lines(&self, rows: usize) -> Vec<String> {
+        if self.waiting() {
+            return vec!["Loading app…".into()];
+        }
+        if !matches!(self.screen, Screen::Items) {
+            return vec!["App unavailable · Enter for library".into()];
+        }
+        let app = self.current();
+        let mut lines = vec![format!(
+            "{} · Enter open",
+            crate::forum_panel::clean(&app.view.name, false)
+        )];
+        lines.extend(
+            app.items
+                .iter()
+                .take(rows.saturating_sub(1))
+                .map(|item| crate::forum_panel::clean(&item.values.title, false)),
+        );
+        lines
+    }
+
     pub(crate) fn editing(&self) -> bool {
         matches!(self.screen, Screen::Form(_))
             || (matches!(self.screen, Screen::Spaces) && self.spaces.editing())

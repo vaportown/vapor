@@ -581,6 +581,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         eprintln!("vapord: failed to reconcile the event log: {err}");
     }
     let mission_shadow = crate::mission_shadow::start(&state)?;
+    let summaries = crate::spawn_background(
+        crate::prompt_history::summary_policy::automatic::worker(state.clone()),
+    );
     let retention = crate::events_v2::spawn_retention(state.clone());
     // With the `connections` switch on, the secret store opens and the display copy
     // is checked against it. Off, nothing happens.
@@ -696,6 +699,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if let Some(worker) = mission_shadow {
         worker.abort();
     }
+    summaries.abort();
     mission_supervisor.abort();
     landing_supervisor.abort();
     shepherd_supervisor.abort();

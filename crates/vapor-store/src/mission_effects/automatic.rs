@@ -1,0 +1,348 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Local automatic summaries have separate authority from observation grants.
+//! Only the receipt and deduplication ledger are shared with manual calls.
+use super::{
+    SqliteConn, VaporStore,
+    digest::{self, CapacityQuote, Measured, Request, Reserved},
+};
+use crate::history::{ChapterBinding, chapter_binding_from};
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Policy {
+    pub enabled: bool,
+    pub source: String,
+    pub daily_microfuel: u64,
+    pub per_turn_microfuel: u64,
+    pub used_microfuel: u64,
+    pub since: u64,
+    #[serde(skip)]
+    epoch: u64,
+}
+#[derive(Clone, Debug)]
+pub struct Work {
+    pub host: String,
+    pub record: String,
+    pub policy: Policy,
+    pub attempts: u64,
+    seq: u64,
+}
+#[derive(Clone)]
+pub struct Approval {
+    pub job: Work,
+    pub binding: ChapterBinding,
+    pub session: String,
+}
+
+fn installed(db: &SqliteConn) -> Result<bool, String> {
+    Ok(!db
+        .query_cached(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_summaries'",
+            &[],
+        )?
+        .is_empty())
+}
+fn used(db: &SqliteConn, host: &str, now: u64) -> Result<u64, String> {
+    let day = now - now % 86400;
+    Ok(db.query_cached(
+        "SELECT COALESCE(SUM(COALESCE(amount,reserved)),0) FROM mission_digest_calls
+        WHERE host=?1 AND mission='automatic-summaries' AND begun>=?2",
+        &[host.into(), day.into()],
+    )?[0]
+        .get_u64(0))
+}
+fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
+    if installed(db)?
+        && let Some(r) = db
+            .query_cached(
+                "SELECT epoch,since,source,daily,per_turn FROM automatic_summaries WHERE host=?1",
+                &[host.into()],
+            )?
+            .first()
+    {
+        return Ok(Policy {
+            enabled: r.get_string(2) != "off",
+            source: r.get_string(2),
+            daily_microfuel: r.get_u64(3),
+            per_turn_microfuel: r.get_u64(4),
+            used_microfuel: used(db, host, now)?,
+            since: r.get_u64(1),
+            epoch: r.get_u64(0),
+        });
+    }
+    Ok(Policy {
+        enabled: false,
+        source: "off".into(),
+        daily_microfuel: 0,
+        per_turn_microfuel: 0,
+        used_microfuel: 0,
+        since: 0,
+        epoch: 0,
+    })
+}
+impl Approval {
+    fn current(&self, db: &SqliteConn, device: &str, now: u64) -> Result<bool, String> {
+        let job = &self.job;
+        let p = policy(db, &job.host, now)?;
+        Ok(p.enabled
+            && p.epoch == job.policy.epoch
+            && p.since < now
+            && (p.source == "all" || p.source == self.binding.provider)
+            && self.binding.wrapper.is_some()
+            && chapter_binding_from(db, device, &job.host, &job.record)?.as_ref()
+                == Some(&self.binding))
+    }
+}
+
+// spec[impl summary.turn.automatic]
+impl VaporStore {
+    pub fn auto_summary_status(&self, host: &str, now: u64) -> Result<Policy, String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        policy(&inner.conn, host, now)
+    }
+    pub fn set_auto_summary(
+        &self,
+        host: &str,
+        source: &str,
+        daily: u64,
+        turn: u64,
+        now: u64,
+    ) -> Result<Policy, String> {
+        if host.is_empty()
+            || !matches!(
+                (source, daily, turn),
+                ("off", 0, 0) | ("claude" | "all", 1..=10000, 1..=100)
+            )
+            || turn > daily
+        {
+            return Err("Invalid automatic summary settings".into());
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.conn.with_tx(|db| {
+            db.exec_batch(include_str!("../digest_calls.sql"))?;
+            db.exec_batch(include_str!("../automatic_summaries.sql"))?;
+            db.execute_cached("DELETE FROM automatic_summary_queue WHERE host=?1", &[host.into()])?;
+            db.execute_cached(
+                "INSERT INTO automatic_summaries(host,epoch,since,source,daily,per_turn,cursor)
+                VALUES(?1,1,?2,?3,?4,?5,(SELECT COALESCE(MAX(seq),0) FROM events))
+                ON CONFLICT(host) DO UPDATE SET epoch=epoch+1,since=excluded.since,source=excluded.source,
+                daily=excluded.daily,per_turn=excluded.per_turn,cursor=excluded.cursor",
+                &[
+                    host.into(),
+                    now.into(),
+                    source.into(),
+                    (daily * 1_000_000).into(),
+                    (turn * 1_000_000).into(),
+                ],
+            )?;
+            policy(db, host, now)
+        })
+    }
+    pub fn next_summary(&self, host: &str, now: u64) -> Result<Option<Work>, String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !installed(&inner.conn)? {
+            return Ok(None);
+        }
+        inner.conn.with_tx(|db| {
+            let p = policy(db, host, now)?;
+            if !p.enabled {
+                return Ok(None);
+            }
+            let rows = db.query_cached("SELECT e.seq,e.subject,e.type,e.trust,e.host FROM events e
+                 WHERE e.seq>(SELECT cursor FROM automatic_summaries WHERE host=?1) ORDER BY e.seq LIMIT 512", &[host.into()])?;
+            for row in &rows {
+                if row.get_string(3) != "internal"
+                    || row.get_string(4) != host
+                    || !matches!(
+                        row.get_string(2).as_str(),
+                        "session.updated" | "session.activity.changed" | "session.ended"
+                    )
+                {
+                    continue;
+                }
+                let subject = row.get_string(1);
+                let Some(task) = subject.strip_prefix("session/").filter(|t| !t.is_empty()) else {
+                    continue;
+                };
+                db.execute_cached(
+                    "INSERT INTO automatic_summary_queue(host,task,seq,due) VALUES(?1,?2,?3,?4)
+                    ON CONFLICT(host,task) DO UPDATE SET seq=excluded.seq,due=excluded.due,attempts=0",
+                    &[host.into(), task.into(), row.get_u64(0).into(), now.into()],
+                )?;
+            }
+            if let Some(last) = rows.last() {
+                db.execute_cached("UPDATE automatic_summaries SET cursor=?2 WHERE host=?1", &[host.into(), last.get_u64(0).into()])?;
+            }
+            if p.used_microfuel.saturating_add(p.per_turn_microfuel) > p.daily_microfuel {
+                return Ok(None);
+            }
+            let rows = db.query_cached("SELECT task,seq,attempts FROM automatic_summary_queue WHERE host=?1 AND due<=?2 ORDER BY due,seq LIMIT 1", &[host.into(), now.into()])?;
+            let Some(row) = rows.first() else {
+                return Ok(None);
+            };
+            let record = row.get_string(0);
+            db.execute_cached(
+                "UPDATE automatic_summary_queue SET due=?3,attempts=attempts+1 WHERE host=?1 AND task=?2",
+                &[
+                    host.into(),
+                    record.as_str().into(),
+                    now.saturating_add(180).into(),
+                ],
+            )?;
+            Ok(Some(Work {
+                host: host.into(),
+                record,
+                policy: p,
+                seq: row.get_u64(1),
+                attempts: row.get_u64(2),
+            }))
+        })
+    }
+    pub fn finish_summary(&self, w: &Work, retry: Option<u64>) -> Result<(), String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = [
+            w.host.as_str().into(),
+            w.record.as_str().into(),
+            w.seq.into(),
+        ];
+        if let Some(at) = retry {
+            inner.conn.execute_cached(
+                "UPDATE automatic_summary_queue SET due=?4 WHERE host=?1 AND task=?2 AND seq=?3",
+                &[
+                    w.host.as_str().into(),
+                    w.record.as_str().into(),
+                    w.seq.into(),
+                    at.into(),
+                ],
+            )?;
+        } else {
+            inner.conn.execute_cached(
+                "DELETE FROM automatic_summary_queue WHERE host=?1 AND task=?2 AND seq=?3",
+                &key,
+            )?;
+        }
+        Ok(())
+    }
+    pub fn summary_capacity(&self, host: &str, observed_at: u64) -> Result<CapacityQuote, String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(CapacityQuote {
+            observed_at,
+            charged_since: digest::charged_since(&inner.conn, host, observed_at)?,
+        })
+    }
+    pub fn with_summary_approval<T>(
+        &self,
+        approval: &Approval,
+        now: u64,
+        action: impl FnOnce() -> T,
+    ) -> Result<Option<T>, String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.conn.with_tx(|db| {
+            Ok(approval
+                .current(db, inner.clock.device_hex16(), now)?
+                .then(action))
+        })
+    }
+    /// Only an automatic reservation for this exact source and predecessor can
+    /// recover via an excerpt. Manual and observation grants are separate.
+    pub fn attempted_summary(
+        &self,
+        host: &str,
+        grant: &Request,
+        generation: u64,
+        previous: u64,
+    ) -> Result<bool, String> {
+        let key = digest::identity(host, grant, generation, previous)?;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!inner
+            .conn
+            .query_cached("SELECT 1 FROM mission_digest_calls WHERE identity=?1 AND host=?2 AND mission='automatic-summaries'", &[key.into(), host.into()])?
+            .is_empty())
+    }
+
+    pub fn reserve_summary(
+        &self,
+        approval: &Approval,
+        grant: &Request,
+        lineage: (u64, u64),
+        model: &str,
+        quote: CapacityQuote,
+        at: u64,
+    ) -> Result<Reserved, String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let host = &*approval.job.host;
+        let key = digest::identity(host, grant, lineage.0, lineage.1)?;
+        inner.conn.with_tx(|db| {
+            if !approval.current(db, inner.clock.device_hex16(), at)?
+                || grant.session_id != approval.session
+                || grant.max_microfuel != approval.job.policy.per_turn_microfuel
+                || grant.vendors != [vapor_proto::ProviderKind::Claude]
+            {
+                return Ok(Reserved::Refused("withdrawn"));
+            }
+            if !db.query_cached("SELECT 1 FROM mission_digest_calls WHERE identity=?1", &[key.as_str().into()])?.is_empty() {
+                return Ok(Reserved::Refused("duplicate"));
+            }
+            let since = quote.observed_at;
+            if since > at
+                || at - since > 300
+                || digest::charged_since(db, host, since)? != quote.charged_since
+                || !db
+                    .query_cached("SELECT 1 FROM mission_digest_calls WHERE host=?1 AND amount IS NULL AND begun>=?2 LIMIT 1", &[host.into(), since.saturating_sub(120).into()])?
+                    .is_empty()
+            {
+                return Ok(Reserved::Refused("capacity"));
+            }
+            if used(db, host, at)?.saturating_add(grant.max_microfuel)
+                > approval.job.policy.daily_microfuel
+            {
+                return Ok(Reserved::Refused("budget"));
+            }
+            db.execute_cached(
+                "INSERT INTO mission_digest_calls(identity,host,mission,effect,model,begun,reserved) VALUES(?1,?2,'automatic-summaries',?1,?3,?4,?5)",
+                &[
+                    key.into(),
+                    host.into(),
+                    model.into(),
+                    at.into(),
+                    grant.max_microfuel.into(),
+                ],
+            )?;
+            Ok(Reserved::Granted)
+        })
+    }
+    pub fn charge_summary(
+        &self,
+        host: &str,
+        grant: &Request,
+        lineage: (u64, u64),
+        cost: Measured<'_>,
+        at: u64,
+    ) -> Result<bool, String> {
+        if cost.microfuel > i64::MAX as u64 || cost.basis.is_empty() || cost.basis.len() > 128 {
+            return Ok(false);
+        }
+        let key = digest::identity(host, grant, lineage.0, lineage.1)?;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.conn.with_tx(|db| {
+            let rows = db.query_cached("SELECT amount,basis FROM mission_digest_calls WHERE identity=?1 AND mission='automatic-summaries' AND host=?2", &[key.as_str().into(), host.into()])?;
+            let Some(r) = rows.first() else {
+                return Ok(false);
+            };
+            if r.0[0].as_i64().is_some() {
+                return Ok(r.get_u64(0) == cost.microfuel && r.get_string(1) == cost.basis);
+            }
+            db.execute_cached(
+                "UPDATE mission_digest_calls SET amount=?2,basis=?3 WHERE identity=?1",
+                &[
+                    key.as_str().into(),
+                    cost.microfuel.into(),
+                    cost.basis.into(),
+                ],
+            )?;
+            db.execute_cached("INSERT INTO mission_budget_entries(owner,budget_id,effect,movement,amount,at) VALUES('automatic-summaries','turn.summarize',?1,'charge',?2,?3)", &[key.into(), cost.microfuel.into(), at.into()])?;
+            Ok(true)
+        })
+    }
+}

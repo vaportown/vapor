@@ -45,6 +45,7 @@ impl VaporStore {
                     ))?;
                 }
             }
+            conn.exec_batch(include_str!("digest_calls.sql"))?;
             conn.exec_batch(SCHEMA)
         })?;
         inner.mission_effects_enabled = true;
@@ -90,6 +91,7 @@ fn migrate_inbox(conn: &SqliteConn) -> Result<(), String> {
 
 mod admission;
 pub(crate) mod adopt;
+pub mod automatic;
 pub mod browser;
 pub mod digest;
 mod executor;

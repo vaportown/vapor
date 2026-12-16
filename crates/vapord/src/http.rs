@@ -215,6 +215,7 @@ fn scoped_router(
         protected = protected
             .merge(crate::events_v2::guarded_read(
                 crate::prompt_history::routes()
+                    .merge(crate::panel::routes())
                     .merge(crate::forum_quotes::routes(state.clone()))
                     .merge(crate::forum_claims::routes(state.clone())),
                 state.clone(),

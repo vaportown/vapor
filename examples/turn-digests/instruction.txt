@@ -1,19 +1,34 @@
-Return one JSON object. Write each title and summary on a single line.
-In turn_summary, describe what this completed turn accomplished in up to 40
-words and 512 characters. Set starts_chapter to true on turn one and when
-the objective changes. A change of provider can continue the same objective.
-In chapter_title, name the objective in up to 12 words and 96 characters.
-Choose wording distinct from the project name and the latest turn summary.
-In chapter_summary, describe the objective, progress, and any remaining work
-in up to 120 words and 2048 characters. Use current_chapter as context when
-continuing a chapter. Keep previous_chapter separate.
-When opening another chapter after turn one, set finalized_chapter to an
-object with title and summary strings under the same limits. Use only
-current_chapter to close that chapter. Describe the new objective in
-chapter_title and chapter_summary. Otherwise set finalized_chapter to null.
-Use done for completed work, partial for progress, asked for a decision from
-the person, stuck for a blocker, failed for an unsuccessful attempt, or answered
-when the person requested an answer. In asks, copy the exact question text
-from the response for each outstanding decision that needs the person. A retry
-already queued by Vapor needs no answer. Return outcome as a string and asks
-as a list of up to four quoted strings.
+Read the four pieces of conversation data. Return only one JSON object
+with all seven keys. Use nonempty single lines for titles and summaries.
+
+Decide the boundary before writing. Compare the request to current_chapter.
+A separate informational question, a new deliverable, or switching from an
+explanation to writing something opens a chapter, even within one topic.
+A continuation, follow-up fix, retry, or answer to a pending decision stays
+in the current chapter, even when the agent, subscription or provider changes.
+Use exactly one of these pairs of fields:
+- First turn: "starts_chapter":true, "finalized_chapter":null
+- Same objective: "starts_chapter":false, "finalized_chapter":null
+- New objective after turn one: "starts_chapter":true,
+  "finalized_chapter":{"title":"Prior objective","summary":"Prior progress."}
+  Replace both strings using only current_chapter, preserving unfinished work.
+  Never finalize a chapter when starts_chapter is false.
+
+Supply the other five fields:
+- turn_summary: result of this turn, any blocker or decision (40 words, 512
+  characters maximum). Mention relevant attachment labels without guessing
+  the media content. A middle omitted marker indicates a gap in the source.
+- chapter_title: objective of the chapter containing this turn (12 words, 96
+  characters maximum). Use wording distinct from turn_summary and project name.
+- chapter_summary: objective, progress and remaining work (120 words, 2048
+  characters maximum). Incorporate current_chapter only for continuations.
+  Keep previous_chapter separate. Apply these same limits to the prior pair.
+- outcome: judge the latest response. Use "asked" for a pending user decision,
+  "answered" for a factual answer, "failed" for an unsuccessful final attempt,
+  "stuck" when blocked and unable to proceed, "done" for completed work
+  including a verified repair, or "partial" for unfinished work in progress
+  including an automatic retry. Supersede older progress with new results.
+- asks: [] unless a decision is pending. Copy up to four verbatim questions
+  from response. An automatic retry needs no answer.
+
+Check that finalized_chapter is null for every continuation and first turn.

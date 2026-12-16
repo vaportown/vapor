@@ -77,9 +77,9 @@ impl ChapterReads {
         reservation: impl Future<Output = Result<Reserved, &'static str>>,
         infer: impl FnOnce() -> F,
     ) -> Result<T, &'static str> {
-        // Match the digest provider's input ceiling. Never register a prefix
-        // that a later connection-value check could no longer recognize.
-        if request.len().saturating_add(response.len()) > 32 * 1024 {
+        // Keep the entire scrubbed Trail input and up to 32 captions for local
+        // connection checks. Only the provider sees a bounded excerpt.
+        if request.len().saturating_add(response.len()) > 80 * 1024 {
             return Err("unqualified");
         }
         match reservation.await? {
@@ -280,7 +280,22 @@ mod tests {
             assert!(reads.pending("chosen").is_some());
         }
         assert!(reads.pending("chosen").is_none());
-        let oversized = "字".repeat(11_000);
+        let long = format!("{}Which plan?", "字".repeat(14_000));
+        reads
+            .call_digest(
+                &source,
+                0,
+                ("request", &long),
+                async { Ok(Reserved::Granted) },
+                || async {
+                    assert_eq!(reads.pending("chosen").unwrap().turn.response, long);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(reads.pending("chosen").is_none());
+        let oversized = "a".repeat(80 * 1024 + 1);
         assert_eq!(
             reads
                 .call_digest(

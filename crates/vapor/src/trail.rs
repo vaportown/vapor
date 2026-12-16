@@ -444,6 +444,82 @@ impl Observation {
     }
 }
 
+/// Keep the local index current for the verified writer even when metering is
+/// unavailable. Only a file identity survives between observations.
+#[derive(Default)]
+pub(crate) struct MetadataIndex {
+    last: Option<(std::path::PathBuf, vapor_os::import_file::FileVersion)>,
+}
+
+// spec[impl summary.turn.automatic]
+impl MetadataIndex {
+    pub(crate) fn observe(&mut self, source: &NativeSource) -> Option<String> {
+        let Ok(helper) = vapor_providers::trail::executable_path() else {
+            return source.codex_conversation_id();
+        };
+        self.observe_with(source, &helper, |cmd| {
+            // The sampler runs off the PTY and lease renewal threads. A busy
+            // index can miss this wake, but must leave the next one eligible.
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return false;
+            };
+            runtime.block_on(async {
+                let mut child = tokio::process::Command::from(cmd);
+                let attempt = child.kill_on_drop(true).status();
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(10), attempt).await,
+                    Ok(Ok(status)) if status.success()
+                )
+            })
+        })
+    }
+
+    fn observe_with(
+        &mut self,
+        source: &NativeSource,
+        helper: &std::path::Path,
+        run: impl FnOnce(std::process::Command) -> bool,
+    ) -> Option<String> {
+        let (id, path) = source.open_source(false)?;
+        if source.profile_key.is_empty() {
+            // A newly created Codex profile can still identify its own writer
+            // for conversation switching, even without a launch-time identity.
+            return (source.kind == ProviderKind::Codex).then_some(id);
+        }
+        // Never widen a missing file into a directory scan, follow a redirect,
+        // or attribute a transcript in a replacement profile to this child.
+        let profile = source.profile.canonicalize().ok()?;
+        if !path.starts_with(&profile)
+            || vapor_providers::trail::profile_key(&profile).as_ref() != Some(&source.profile_key)
+        {
+            return None;
+        }
+        let Ok(version) = vapor_os::import_file::file_version(&path, 128 * 1024 * 1024) else {
+            return Some(id);
+        };
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|(old, v)| old != &path || v != &version)
+        {
+            let option = match source.kind {
+                ProviderKind::Claude => "--claude",
+                ProviderKind::Codex => "--codex",
+                ProviderKind::Antigravity => "--agy",
+            };
+            let mut cmd = Tracker::command(helper);
+            cmd.args(["sync", option]).arg(&path);
+            if run(cmd) {
+                self.last = Some((path, version));
+            }
+        }
+        Some(id)
+    }
+}
+
 pub(crate) struct Tracker {
     previous: Option<Observation>,
     native_conversation: Option<String>,
@@ -616,19 +692,8 @@ impl Tracker {
             ])
             .status()
             .is_ok_and(|s| s.success());
-        if ok {
-            if let Some(last) = &mut self.previous {
-                last.since = until;
-            }
-            let option = match source.kind {
-                ProviderKind::Claude => "--claude",
-                ProviderKind::Codex => "--codex",
-                ProviderKind::Antigravity => return,
-            };
-            let _ = Self::command(executable)
-                .args(["sync", option])
-                .arg(path)
-                .status();
+        if ok && let Some(last) = &mut self.previous {
+            last.since = until;
         }
     }
 
@@ -1026,6 +1091,91 @@ mod tests {
 
     fn writer_for(pid: u32, path: Option<std::path::PathBuf>) -> RestoreWriter {
         RestoreWriter(WRITER.replace(Some((pid, path))))
+    }
+
+    // spec[verify summary.turn.automatic]
+    #[test]
+    fn metadata_reads_only_the_owned_writer_without_a_billing_observation() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        for (kind, flag, path) in [
+            (
+                ProviderKind::Codex,
+                "--codex",
+                profile.join(format!("sessions/rollout-fixture-{id}.jsonl")),
+            ),
+            (
+                ProviderKind::Claude,
+                "--claude",
+                profile
+                    .join("projects")
+                    .join(vapor_providers::claude::slug_for_cwd("/sample"))
+                    .join(format!("{id}.jsonl")),
+            ),
+            (
+                ProviderKind::Antigravity,
+                "--agy",
+                profile.join(format!(
+                    "brain/{id}/.system_generated/logs/transcript.jsonl"
+                )),
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/sample","model_provider":"fixture"}})).unwrap();
+            let _writer = writer_for(0, Some(path.clone()));
+            let mut src = NativeSource {
+                harness: "demo".into(),
+                pid: 0,
+                profile: profile.clone(),
+                bin: "fixture".into(),
+                cwd: "/sample".into(),
+                profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+                kind,
+                mission_run_id: None,
+                explicit_id: (kind == ProviderKind::Claude).then(|| id.to_owned()),
+            };
+            let mut seen = MetadataIndex::default();
+            let calls = std::cell::Cell::new(0);
+            let inspect = |cmd: std::process::Command| {
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    [
+                        std::ffi::OsStr::new("sync"),
+                        std::ffi::OsStr::new(flag),
+                        path.as_os_str(),
+                    ]
+                );
+                calls.set(calls.get() + 1);
+                true
+            };
+            let helper = std::path::Path::new("synthetic-trail");
+            if kind == ProviderKind::Codex {
+                assert!(src.receipt_source().is_none());
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    seen.observe_with(&src, helper, inspect).as_deref(),
+                    Some(id)
+                );
+            }
+            assert_eq!(calls.get(), 1);
+            writeln!(file, "{{}}").unwrap();
+            seen.observe_with(&src, helper, |_| false);
+            seen.observe_with(&src, helper, inspect);
+            assert_eq!(calls.get(), 2);
+            src.profile_key = "replacement".into();
+            writeln!(file, "{{}}").unwrap();
+            assert!(seen.observe_with(&src, helper, inspect).is_none());
+            src.profile_key.clear();
+            assert_eq!(
+                seen.observe_with(&src, helper, inspect).as_deref(),
+                (kind == ProviderKind::Codex).then_some(id)
+            );
+            assert_eq!(calls.get(), 2);
+        }
     }
 
     // spec[verify health.measurement.content]

@@ -3,6 +3,7 @@
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, encode_path_segment};
 use std::io::Read;
+use vapor_proto::chapters::{AttachmentQuery, TurnQuery};
 use vapor_search::history;
 
 fn input(cap: u64) -> Result<Vec<u8>, String> {
@@ -87,7 +88,23 @@ pub(crate) async fn read(
     mode: &str,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    if mode == "chapters" {
+    let mut original = None;
+    let mut media = None;
+    if mode == "turn" {
+        original = Some(
+            serde_json::from_value::<TurnQuery>(request.clone())
+                .ok()
+                .filter(TurnQuery::valid)
+                .ok_or("Invalid original reply query")?,
+        );
+    } else if mode == "attachment" {
+        media = Some(
+            serde_json::from_value::<AttachmentQuery>(request.clone())
+                .ok()
+                .filter(AttachmentQuery::valid)
+                .ok_or("Invalid attachment query")?,
+        );
+    } else if mode == "chapters" {
         let query: vapor_proto::chapters::ChapterQuery =
             serde_json::from_value(request.clone()).map_err(|_| "Invalid chapter query")?;
         if !query.valid() {
@@ -113,7 +130,7 @@ pub(crate) async fn read(
             .ok_or("Invalid history query")?;
         pairs.push(format!("{k}={}", encode_path_segment(&value)));
     }
-    client
+    let answer = client
         .actor_request(
             "GET",
             &format!("/v1/history/{mode}?{}", pairs.join("&")),
@@ -122,11 +139,32 @@ pub(crate) async fn read(
             None,
             || crate::trigger_cli::write_token(true, None, None, Some(home)),
         )
-        .await
+        .await?;
+    if original.is_none() && media.is_none() {
+        return Ok(answer);
+    }
+    if answer["state"] == "unavailable" {
+        // A refusal cannot carry cached bytes or stale text.
+        let reason = answer["reason"]
+            .as_str()
+            .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            .unwrap_or("withheld");
+        return Ok(serde_json::json!({"state":"unavailable","reason":reason}));
+    }
+    let valid = if let Some(q) = original {
+        serde::Deserialize::deserialize(&answer).is_ok_and(|row| q.accepts(&row))
+    } else {
+        media.is_some_and(|q| {
+            serde::Deserialize::deserialize(&answer).is_ok_and(|row| q.accepts(&row))
+        })
+    };
+    valid
+        .then_some(answer)
+        .ok_or_else(|| "The reply does not match this turn.".into())
 }
 
 pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
-    let usage = "usage: vapor history (prompts|chapters|session-summaries) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
+    let usage = "usage: vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N) | (prompts|chapters|session-summaries|turn|attachment) --query-stdin | embed --next-batch | (plan|apply) --batch-stdin | import --after SECONDS [--before SECONDS] [--refresh-changed-sources] [--apply] | forget SESSION_ID";
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     if args.as_slice() == ["import", "--help"] {
         println!("{IMPORT_HELP}");
@@ -139,6 +177,51 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let person = || crate::trigger_cli::write_token(true, None, None, Some(&home));
     let answer = match args.as_slice() {
+        ["auto-summaries", "status"] => {
+            client
+                .actor_request(
+                    "GET",
+                    "/v1/history/auto-summaries",
+                    None,
+                    None,
+                    None,
+                    person,
+                )
+                .await?
+        }
+        ["auto-summaries", options @ ..] => {
+            let settings = match options {
+                ["off"] => serde_json::json!({"action":"off"}),
+                [
+                    "on",
+                    "--source",
+                    source @ ("claude" | "all"),
+                    "--daily-fuel",
+                    daily,
+                    "--turn-fuel",
+                    turn,
+                ] => {
+                    let daily = daily.parse::<u64>().map_err(|_| usage)?;
+                    let turn = turn.parse::<u64>().map_err(|_| usage)?;
+                    if !(1..=10000).contains(&daily) || !(1..=100.min(daily)).contains(&turn) {
+                        return Err(usage.into());
+                    }
+                    serde_json::json!({"action":"on","source":source,"daily_fuel":daily,"turn_fuel":turn})
+                }
+                _ => return Err(usage.into()),
+            };
+            let body = serde_json::to_vec(&settings).map_err(|_| usage)?;
+            client
+                .actor_request(
+                    "POST",
+                    "/v1/history/auto-summaries",
+                    Some(&body),
+                    None,
+                    None,
+                    person,
+                )
+                .await?
+        }
         ["session-summaries", "--query-stdin"] => {
             let query: vapor_proto::chapters::SessionSummaryQuery =
                 serde_json::from_slice(&input(32768)?)
@@ -149,7 +232,10 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
             serde_json::to_value(client.session_summaries(&query, &home).await?)
                 .map_err(|_| "Invalid session summaries")?
         }
-        [mode @ ("prompts" | "chapters"), "--query-stdin"] => {
+        [
+            mode @ ("prompts" | "chapters" | "turn" | "attachment"),
+            "--query-stdin",
+        ] => {
             let request: serde_json::Value =
                 serde_json::from_slice(&input(8192)?).map_err(|_| "Invalid history query")?;
             read(&client, &home, mode, request).await?

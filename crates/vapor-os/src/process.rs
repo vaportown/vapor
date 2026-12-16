@@ -15,6 +15,28 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Prepare the desktop viewer for a local copy the person explicitly chose to
+/// open. Pass the absolute file name as a single argument, never to a shell.
+pub fn file_viewer(path: &std::path::Path) -> io::Result<Command> {
+    #[cfg(target_os = "macos")]
+    let mut viewer = Command::new("/usr/bin/open");
+    #[cfg(windows)]
+    let mut viewer =
+        Command::new(std::path::PathBuf::from(system_windows_directory()?).join("explorer.exe"));
+    #[cfg(target_os = "linux")]
+    let mut viewer = Command::new("xdg-open");
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        viewer.arg(std::path::absolute(path)?);
+        Ok(viewer)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// The only environment entry needed by a packaged network helper after
 /// `env_clear`. Windows locates socket providers under the OS installation
 /// directory, so obtain it directly instead of inheriting `SystemRoot`.
