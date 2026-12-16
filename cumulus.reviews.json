@@ -500,7 +500,7 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I followed the public filters, HandoffHistory, watermark and 80-line tail into the JSON and compared the README and caption. The tests kept the request and final answer within 20 messages through a second refusal and a partial recap. Claude grouped reply fragments. Codex skipped records over 2 MiB and copied a rollout only to Codex. A header, request or spinner alone allowed a recap without repeating work.",
+    "evidence": "For 0.7.42 I followed the public filters, HandoffHistory, watermark and 80-line tail into the JSON and compared the README and caption. The tests kept the request and final answer within 20 messages through a second refusal and a partial recap. Claude grouped reply fragments. Codex skipped records over 2 MiB and copied a rollout only to Codex. A header, request or spinner alone allowed a recap without repeating work. The interrupted Codex handoff kept the prior Claude background job ID once and omitted the old file path. A new request or answer dropped the old reminder.",
     "fingerprint": "0c87f4247fa4cb9b7e44c51f6065ccd74a578593c59558581797277d7d1ff8cb"
   },
   "rotation.order": {

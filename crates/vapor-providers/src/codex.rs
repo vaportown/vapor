@@ -455,7 +455,7 @@ pub fn build_session_handoff(
         }
     }
 
-    history
+    let background_note = history
         .public
         .inherit(&mut source, &mut history.active_prompt);
     let (recent_turns, last_final_answer_index) = history.public.finish();
@@ -475,9 +475,11 @@ pub fn build_session_handoff(
         None
     };
 
-    let continuation_prompt = source
-        .action
-        .prompt(cwd, &handoff_path, extra_note.as_deref());
+    let continuation_prompt = source.action.prompt(
+        cwd,
+        &handoff_path,
+        &[extra_note.as_deref(), background_note.as_deref()],
+    );
 
     let bundle = HandoffBundle {
         handoff_id,
@@ -490,7 +492,7 @@ pub fn build_session_handoff(
         active_prompt,
         recent_turns,
         last_final_answer_index,
-        background_note: None,
+        background_note,
         redacted_screen_tail: screen_tail.to_string(),
         staged_transcript_path,
         watermark,

@@ -239,17 +239,20 @@ impl HandoffHistory {
     /// A replacement can start work and then hit a second limit. Splice its
     /// public progress onto the history the person saw, only when the last
     /// request is the exact handoff and no newer answer has superseded it.
-    pub fn inherit(&mut self, source: &mut HandoffSource<'_>, request: &mut Option<String>) {
-        let Some(prior) = source.previous else { return };
-        let Some(i) = self.turns.iter().rposition(|(t, _)| t.role == "user") else {
-            return;
-        };
+    /// The job reminder belongs to the same request, never to its staged file.
+    pub fn inherit(
+        &mut self,
+        source: &mut HandoffSource<'_>,
+        request: &mut Option<String>,
+    ) -> Option<String> {
+        let prior = source.previous?;
+        let i = self.turns.iter().rposition(|(t, _)| t.role == "user")?;
         let prompt = &self.turns[i].0.text;
         if self.answer_index().is_some_and(|answer| answer > i)
             || request.as_ref() != Some(prompt)
             || *prompt != vapor_core::typed_input::join_lines(&prior.continuation_prompt)
         {
-            return;
+            return None;
         }
         if is_recap_prompt(prompt) {
             source.action = HandoffAction::Recap;
@@ -263,6 +266,7 @@ impl HandoffHistory {
         for (turn, complete) in progress {
             self.push(turn, complete);
         }
+        prior.background_note.clone()
     }
 
     pub fn finish(self) -> (Vec<PublicTurn>, Option<usize>) {
@@ -305,7 +309,7 @@ pub fn build_continuation_prompt(
     handoff_path: &Path,
     extra_note: Option<&str>,
 ) -> String {
-    HandoffAction::Resume.prompt(cwd, handoff_path, extra_note)
+    HandoffAction::Resume.prompt(cwd, handoff_path, &[extra_note])
 }
 
 impl HandoffAction {
@@ -334,13 +338,17 @@ impl HandoffAction {
             redacted_screen_tail: prior.redacted_screen_tail.clone(),
             staged_transcript_path: None,
             watermark: None,
-            continuation_prompt: self.prompt(&prior.cwd, &path, prior.background_note.as_deref()),
+            continuation_prompt: self.prompt(
+                &prior.cwd,
+                &path,
+                &[prior.background_note.as_deref()],
+            ),
         };
         write_handoff_json(dir, &bundle).map_err(|e| format!("Could not save the handoff: {e}"))?;
         Ok(bundle)
     }
 
-    pub(crate) fn prompt(self, cwd: &str, handoff_path: &Path, extra_note: Option<&str>) -> String {
+    pub(crate) fn prompt(self, cwd: &str, handoff_path: &Path, notes: &[Option<&str>]) -> String {
         let instruction = match self {
             Self::Resume => {
                 "Briefly recap the previous final answer if available. Resume only the interrupted request from the last confirmed result. Check completed steps before repeating any action. A Vapor status notice adds no new request. Stop if finished or waiting for the person.".to_owned()
@@ -356,9 +364,16 @@ impl HandoffAction {
             vapor_core::typed_input::quote_path(&handoff_path.to_string_lossy())
         );
 
-        if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
-            prompt.push_str("\n\nNote: ");
+        let mut separator = "\n\nNote: ";
+        for note in notes
+            .iter()
+            .flatten()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            prompt.push_str(separator);
             prompt.push_str(note);
+            separator = " ";
         }
 
         prompt
@@ -492,6 +507,7 @@ mod tests {
             text: "First result".into(),
         });
         prior.last_final_answer_index = Some(1);
+        prior.background_note = Some("Check the build.".into());
         for (request, answered, inherit) in [
             ("continue", false, true),
             ("continue", true, false),
@@ -520,7 +536,8 @@ mod tests {
                 );
             }
             let mut active = history.last_request();
-            history.inherit(&mut source, &mut active);
+            let reminder = history.inherit(&mut source, &mut active);
+            assert_eq!(reminder.is_some(), inherit);
             let (turns, index) = history.finish();
             assert_eq!(turns.len(), 4);
             assert_eq!(turns[3].text, "step 7");

@@ -1164,26 +1164,22 @@ impl ClaudeAdapter {
         }
 
         let mut active_prompt = history.last_request();
-        history.inherit(&mut source, &mut active_prompt);
+        let inherited = history.inherit(&mut source, &mut active_prompt);
+        // Prefer the current client's bounded job list when it has one.
+        let background = background.or(inherited);
         let (recent_turns, last_final_answer_index) = history.finish();
 
-        let extra_note = [
-            staged_transcript_path.as_ref().map(|staged| {
-                format!(
-                    "Staged Claude transcript available at {}.",
-                    vapor_core::typed_input::quote_path(staged)
-                )
-            }),
-            background.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-        let extra_note = (!extra_note.is_empty()).then(|| extra_note.join(" "));
-
-        let continuation_prompt = source
-            .action
-            .prompt(cwd, &handoff_path, extra_note.as_deref());
+        let staged_note = staged_transcript_path.as_ref().map(|staged| {
+            format!(
+                "Staged Claude transcript available at {}.",
+                vapor_core::typed_input::quote_path(staged)
+            )
+        });
+        let continuation_prompt = source.action.prompt(
+            cwd,
+            &handoff_path,
+            &[staged_note.as_deref(), background.as_deref()],
+        );
 
         let bundle = HandoffBundle {
             handoff_id,
@@ -2374,11 +2370,46 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(decoded, bundle);
         assert!(bundle.continuation_prompt.contains("build_9"));
+        let replacement = AccountRecord {
+            provider: ProviderKind::Codex,
+            ..claude_account("codex:next", None)
+        };
         let next = HandoffAction::Resume
-            .forward(&bundle, &claude_account("claude:next", None), &handoff_dir)
+            .forward(&bundle, &replacement, &handoff_dir)
             .unwrap();
         assert!(next.continuation_prompt.contains("build_9"));
         assert!(!next.continuation_prompt.contains(staged));
         assert!(next.staged_transcript_path.is_none());
+
+        // A second refusal after progress must still tell the next client to
+        // check the original job before repeating a potentially expensive step.
+        let rollout = dir.join("rollout-2026-12-04.jsonl");
+        let prompt = vapor_core::typed_input::join_lines(&next.continuation_prompt);
+        let header = serde_json::json!({"type":"session_meta","payload":{"cwd":cwd,"source":"cli","thread_source":"user"}});
+        let request = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":prompt}});
+        let step = serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"commentary","content":"Found the build log."}});
+        fs::write(&rollout, format!("{header}\n{request}\n{step}\n")).unwrap();
+        let continued = crate::codex::build_session_handoff(
+            &next.session_id,
+            cwd,
+            &replacement,
+            &dst_account,
+            "limit",
+            &handoff_dir,
+            HandoffSource {
+                path: Some(&rollout),
+                action: HandoffAction::Resume,
+                previous: Some(&next),
+            },
+        )
+        .unwrap();
+        assert_eq!(continued.active_prompt, bundle.active_prompt);
+        assert_eq!(
+            continued.recent_turns.last().unwrap().text,
+            "Found the build log."
+        );
+        assert_eq!(continued.background_note, bundle.background_note);
+        assert_eq!(continued.continuation_prompt.matches("build_9").count(), 1);
+        assert!(!continued.continuation_prompt.contains(staged));
     }
 }
