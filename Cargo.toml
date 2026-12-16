@@ -184,6 +184,21 @@ opt-level = 2
 [profile.dev.package.vapor-search]
 opt-level = 2
 
+# The store and daemon tests repeatedly prepare SQLite statements and
+# construct HTTP routers. Speed up those dependencies for tests while
+# retaining debug assertions, overflow checks and the native SQLite build.
+[profile.test.package.rusqlite]
+opt-level = 2
+
+[profile.test.package.axum]
+opt-level = 2
+
+[profile.test.package.matchit]
+opt-level = 2
+
+[profile.test.package.http]
+opt-level = 2
+
 [profile.release]
 # Keep the I/O code small. Optimize routing and approval checks for speed.
 # Size optimization in the terminal parser keeps the shared image within
