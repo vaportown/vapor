@@ -1860,13 +1860,25 @@ impl VaporClient {
         id: &str,
         after: Option<&str>,
     ) -> Result<serde_json::Value, String> {
+        self.mission_pass_page(host, id, after)
+            .await
+            .map_err(String::from)
+    }
+
+    pub(crate) async fn mission_pass_page(
+        &self,
+        host: &str,
+        id: &str,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value, MissionFailure> {
         let mut path = format!("/v1/missions/{}/passes?limit=32", encode_path_segment(id));
         if let Some(after) = after {
             path.push_str("&after=");
             path.push_str(&encode_path_segment(after));
         }
-        let result: serde_json::Value =
-            self.mission_request("GET", &path, Some(host), None).await?;
+        let result: serde_json::Value = self
+            .mission_exchange("GET", &path, Some(host), None)
+            .await?;
         if result["host"].as_str() != Some(host)
             || !result["passes"].as_array().is_some_and(|rows| {
                 rows.len() <= 32
@@ -2120,7 +2132,16 @@ impl VaporClient {
             });
             path.push_str(&encode_path_segment(host));
         }
-        let response = self.req_async(ep, method, &path, body).await?;
+        let response = self
+            .req_async(ep, method, &path, body)
+            .await
+            .map_err(|message| {
+                if method == "GET" {
+                    MissionFailure::Interrupted(message)
+                } else {
+                    MissionFailure::Other(message)
+                }
+            })?;
         if !(200..300).contains(&response.status) {
             if let Some(hint) = mission_project_hint(method, resource, &response) {
                 return Err(MissionFailure::Project(format!(
@@ -2147,10 +2168,14 @@ impl VaporClient {
                 403 | 401 => "Check the selected host and its authorization.",
                 _ => "The host could not complete the Mission request.",
             };
-            return Err(MissionFailure::Other(format!(
-                "{message} (HTTP {})",
-                response.status
-            )));
+            let message = format!("{message} (HTTP {})", response.status);
+            return Err(
+                if method == "GET" && matches!(response.status, 408 | 429 | 502..=504) {
+                    MissionFailure::Interrupted(message)
+                } else {
+                    MissionFailure::Other(message)
+                },
+            );
         }
         serde_json::from_slice(&response.body)
             .map_err(|e| MissionFailure::Other(format!("Invalid Mission response: {e}")))
@@ -3574,7 +3599,14 @@ pub(crate) struct HttpResponse {
 #[derive(Debug)]
 pub(crate) enum MissionFailure {
     Project(String),
+    Interrupted(String),
     Other(String),
+}
+
+impl From<&str> for MissionFailure {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
 }
 
 impl From<String> for MissionFailure {
@@ -3586,7 +3618,9 @@ impl From<String> for MissionFailure {
 impl From<MissionFailure> for String {
     fn from(error: MissionFailure) -> Self {
         match error {
-            MissionFailure::Project(message) | MissionFailure::Other(message) => message,
+            MissionFailure::Project(message)
+            | MissionFailure::Interrupted(message)
+            | MissionFailure::Other(message) => message,
         }
     }
 }

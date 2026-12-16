@@ -4624,8 +4624,8 @@
     },
     "forum.neighboring-mission": {
       "path": "crates/vapor-tui/src/app/navigation.rs",
-      "before": "Tab::Missions if self.mission_detail => self.scroll_page(key),",
-      "after": "Tab::Missions if self.mission_detail => self.scroll_page(Key::Home),",
+      "before": "self.mission_history.reverse(key);",
+      "after": "self.mission_history.reverse(Key::Home);",
       "expect": []
     },
     "forum.mission-source": {

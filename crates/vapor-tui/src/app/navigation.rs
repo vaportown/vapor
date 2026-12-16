@@ -94,7 +94,31 @@ impl TuiState {
                     )?;
                 }
             }
-            Tab::Missions if self.mission_detail => self.scroll_page(key),
+            Tab::Missions if self.mission_detail => {
+                self.mission_history.reverse(key);
+                if let Some(view) = self.viewport(Pane::Page)
+                    && self.page_scroll.get() == view.first
+                {
+                    let start = self.mission_history.top.get().min(view.last);
+                    match key {
+                        Key::Down | Key::PageDown if view.first == view.last => {
+                            return self.pass_key(key);
+                        }
+                        Key::Up | Key::PageUp if self.mission_history.newer() => {
+                            if view.first == start {
+                                return self.pass_key(key);
+                            }
+                            if view.first > start {
+                                self.scroll_page(key);
+                                self.page_scroll.set(self.page_scroll.get().max(start));
+                                return None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.scroll_page(key);
+            }
             Tab::Missions => {
                 let next = select(Pane::Missions, self.mission_selection, self.missions.len())?;
                 if next == self.mission_selection
@@ -186,8 +210,11 @@ impl TuiState {
         } else {
             0
         };
+        let revised = old
+            .zip(position)
+            .is_some_and(|(old, pos)| old.revision != missions[pos].revision);
         self.mission_detail &= same && position.is_some();
-        if !self.mission_detail {
+        if !self.mission_detail || revised {
             self.mission_history.clear();
         }
         self.missions = missions;
@@ -195,7 +222,7 @@ impl TuiState {
         self.mission_cursors = cursors;
         self.mission_notice = None;
         self.recheck_mission_workflows();
-        if self.workspace == Tab::Missions && !same {
+        if self.workspace == Tab::Missions && (!same || revised || position.is_none()) {
             self.frame.borrow_mut().clear();
         }
     }

@@ -501,10 +501,15 @@
         {"action":"Read its detail to the end and resize across the grid breakpoint.","expect":"The grid and last line refer to the same session. Narrowing the window keeps the last line visible.","image":"scroll-detail-wide.svg"},
         {"action":"Scroll a long prompt back to the top, then type a letter.","expect":"Scrolling leaves the draft and caret intact. Typing returns to the caret without sending.","image":"scroll-draft.svg"},
         {"action":"Scroll the Mission list, press End, and choose a Mission.","expect":"The selected row opens only when its host, ID, and revision match the drawn item.","image":"scroll-missions.svg"},
+        {"action":"Press End in the Mission reader.","expect":"The last pass on the current page and the shortcut for older passes are visible.","image":"scroll-pass-edge.svg"},
+        {"action":"Scroll down once more while the host is unavailable.","expect":"The current passes remain visible. Retry requires a click or Enter.","image":"scroll-pass-retry.svg"},
+        {"action":"Click Retry and widen the terminal.","expect":"The next page starts at the first older pass, with a way back to newer passes.","image":"scroll-pass-older.svg"},
+        {"action":"Scroll up from the first older pass.","expect":"The last pass from the newer page returns to view.","image":"scroll-pass-return.svg"},
+        {"action":"Press End on the oldest page.","expect":"End of passes marks the final entry. Further scrolling sends no request.","image":"scroll-pass-end.svg"},
         {"action":"Scroll to the last workspace page and switch to lifecycle plugins with Tab.","expect":"Each list keeps its position. Enter on a plugin cannot open a workspace page.","image":"scroll-plugins.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs"]
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs"]
     }
   }
 }

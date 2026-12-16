@@ -361,9 +361,9 @@
   },
   "mission.history": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Compared show with show --json on a waiting, paused, and reserved Mission. Each JSON reply included brief.wake. The paused and reserved summaries showed status instead. The host returned the latest pass first. Passing its ID after --after returned the older entry. The store orders equal start times by descending row ID. The client checks the host and Mission ID. Renaming brief or wake and reversing the returned passes reopened the guide.",
-    "fingerprint": "f2ee9b3f1761117ec6661cdfadaf47d613076a71eda5bc32e0a921dccde9fd54"
+    "date": "2026-12-16",
+    "evidence": "On 1600e733 with the pass reader change, the show command and JSON still use brief.wake and the latest pass for waiting, paused, and reserved Missions as verified at d453545. The CLI and panel share the same request, identity checks, and returned order. All five mission_panel tests and 14 Mission journey tests passed. The fixture verified a host-bound request with an encoded --after cursor, equal start times, all 32 passes and 128 routes, a retry on 503, and rejection of the wrong host, Mission, or cursor.",
+    "fingerprint": "fb3a7f1202a5f0c865f8d6714ac9f9f406b9285fe46831b876d380db977db2aa"
   },
   "mission.private": {
     "assessment": "supported",

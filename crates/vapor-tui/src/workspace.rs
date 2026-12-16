@@ -1483,17 +1483,53 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             content.append(wrap(heading("Instructions", MUTED)));
             content.indexed(page.brief.for_width(width), &rows.brief);
         }
-        if !state.mission_history.is_empty() {
-            let mut history = heading("Recent passes", ACCENT);
-            history.extend(
-                state
-                    .mission_history
-                    .iter()
-                    .map(|s| Line::from(clean(s, false))),
-            );
-            content.append(wrap(history));
+        let history = &state.mission_history;
+        let (passes, starts) = history.layout(width);
+        let mut buttons = Vec::new();
+        if let Some((label, key)) = history.footer() {
+            history.top.set(content.rows + 1);
+            if history.reveal.replace(false) {
+                state.page_scroll.set(history.top.get());
+            }
+            content.append(wrap(heading("Pass history", ACCENT)));
+            let mut button =
+                |start: usize, label: &'static str, key: Option<crossterm::event::KeyCode>| {
+                    let mut style = Style::new().fg(MUTED);
+                    let target = key.map(WidgetId::MissionKey);
+                    if let Some(target) = &target {
+                        style = style.fg(ACCENT);
+                        if state.hovered(target) {
+                            style = style.add_modifier(Modifier::UNDERLINED);
+                        }
+                    }
+                    let part = wrap(vec![Line::styled(label, style)]);
+                    if let Some(target) = target {
+                        buttons.push((start, start + part.rows, label, target));
+                    }
+                    part
+                };
+            if let Some((label, key)) = history.header() {
+                content.append(button(content.rows, label, key));
+            }
+            if !history.is_empty() {
+                content.indexed(passes, &starts);
+            }
+            content.append(button(content.rows, label, key));
         }
         draw_wrapped(frame, inner, state, content);
+        for (start, end, label, target) in buttons {
+            let y = start.saturating_sub(state.page_scroll.get());
+            let end = end
+                .saturating_sub(state.page_scroll.get())
+                .min(usize::from(inner.height));
+            if y < end {
+                let width = inner.width.min(label.chars().count() as u16);
+                state.record(
+                    Rect::new(inner.x, inner.y + y as u16, width, (end - y) as u16),
+                    target,
+                );
+            }
+        }
         if page.excerpt.is_some() && !reading.expanded.get() {
             let offset = state.page_scroll.get();
             let y = result_start.saturating_sub(offset);

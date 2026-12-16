@@ -161,6 +161,38 @@ fn forum_index_wheel_is_read_only_and_only_a_painted_thread_can_open() {
 
 // spec[verify ui.terminal.reflow]
 #[test]
+fn short_detail_never_retargets_the_hidden_session_list() {
+    let mut s = state('1');
+    s.update_tasks(
+        (0..3)
+            .map(|i| task(&format!("{i}"), &format!("Route {i}"), "working"))
+            .collect(),
+    );
+    s.handle_key(Key::Down);
+    let selected = s.selected_task().unwrap().id.clone();
+    s.handle_key(Key::Enter);
+    let before = screen(&s, 56, 40);
+    assert!(s.detail_open);
+    for key in [
+        Key::End,
+        Key::Home,
+        Key::PageDown,
+        Key::PageUp,
+        Key::Down,
+        Key::Up,
+    ] {
+        assert_eq!(s.handle_key(key), None);
+        assert_eq!(s.selected_task().unwrap().id, selected, "{key:?}");
+        assert_eq!(screen(&s, 56, 40), before, "{key:?}");
+    }
+    s.handle_key(Key::Esc);
+    assert!(!s.detail_open);
+    s.handle_key(Key::End);
+    assert_ne!(s.selected_task().unwrap().id, selected);
+}
+
+// spec[verify ui.terminal.reflow]
+#[test]
 fn session_pages_follow_the_grid_and_detail_arrows_do_not_switch_conversations() {
     let mut s = state('1');
     s.update_tasks(

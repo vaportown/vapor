@@ -6,6 +6,8 @@ use ratatui::{Terminal, backend::TestBackend, style::Modifier};
 use vapor_proto::{ThreadPostNode, ViewNode};
 use vapor_tui::{GraphicsMode, TuiState, ui};
 
+mod mission_passes;
+
 fn screen(state: &TuiState, width: u16) -> (String, impl Fn(&str) -> Modifier + use<>) {
     let mut terminal = Terminal::new(TestBackend::new(width, 31)).unwrap();
     terminal.draw(|f| ui::draw_frame(f, state)).unwrap();
@@ -176,7 +178,7 @@ fn forum_styles_survive_wrapping_and_native_failures_keep_the_fence() {
 #[test]
 fn mission_titles_and_pass_labels_stay_on_one_line() {
     let mut work = mission("Run the check.");
-    work.mission_history = vec!["pass\nok\u{202e}1".to_string()];
+    work.mission_history.push("pass\nok\u{202e}1".to_string());
     let (view, _) = screen(&work, 68);
     assert!(
         view.contains("pass ok 1") && !view.contains('\u{202e}'),

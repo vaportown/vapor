@@ -368,12 +368,12 @@ impl TuiState {
                 }
                 None
             }
-            (WidgetId::MissionKey(KeyCode::Char('x')), _)
+            (WidgetId::MissionKey(key @ (KeyCode::Char('x' | '[' | ']') | KeyCode::Enter)), _)
                 if left
                     && self.workspace == vapor_app_core::WorkspaceTab::Missions
                     && self.mission_detail =>
             {
-                self.handle_key(KeyCode::Char('x'))
+                self.handle_key(*key)
             }
             (WidgetId::Attachment(key, id), _) if left => self.attachment_click(*key, id),
             (WidgetId::Chat, _) if left => {

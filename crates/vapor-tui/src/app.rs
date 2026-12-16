@@ -9,6 +9,7 @@ pub mod mission_chat;
 mod navigation;
 pub mod original;
 pub mod panel;
+pub mod passes;
 pub mod reply;
 
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -137,7 +138,7 @@ pub struct TuiState {
     pub mission_selection: usize,
     pub mission_detail: bool,
     pub(crate) mission_reading: crate::document::MissionReading,
-    pub mission_history: Vec<String>,
+    pub mission_history: passes::History,
     pub mission_notice: Option<String>,
     pub mission_cursors: Vec<String>,
     pub mission_has_next: bool,
@@ -399,7 +400,7 @@ impl TuiState {
             mission_selection: 0,
             mission_detail: false,
             mission_reading: Default::default(),
-            mission_history: Vec::new(),
+            mission_history: Default::default(),
             mission_notice: Some("Loading Missions…".into()),
             mission_cursors: Vec::new(),
             mission_has_next: false,
@@ -1582,6 +1583,8 @@ impl TuiState {
             && self.editor == InputMode::Normal
             && modifiers.is_empty()
         {
+            let compact_reader =
+                self.detail_open && self.sessions.viewport == ViewportClass::Compact;
             if key == KeyCode::Char('i') {
                 return self.begin_reply();
             }
@@ -1607,15 +1610,17 @@ impl TuiState {
             if key == KeyCode::Char('o') {
                 return self.open_in_rex();
             }
-            if self.detail_open
-                && self.sessions.viewport == ViewportClass::Compact
-                && matches!(key, KeyCode::Up | KeyCode::Down)
-            {
+            if compact_reader && matches!(key, KeyCode::Up | KeyCode::Down) {
                 self.detail_reader
                     .wheel(if key == KeyCode::Up { -1 } else { 1 });
                 return None;
             }
-            if self.detail_reader.key(key) || self.move_grid(key) {
+            // A short detail owns page keys too. Only an explicit session
+            // command such as j/k should change the reply target.
+            if self.detail_reader.key(key)
+                || (compact_reader && scroll::page_key(key))
+                || self.move_grid(key)
+            {
                 return None;
             }
         }
@@ -1698,6 +1703,9 @@ impl TuiState {
                     return None;
                 }
                 KeyCode::Char('n') => return Some(TuiAction::SetupMission),
+                KeyCode::Char(']' | '[') if self.mission_detail => {
+                    return self.pass_key(key);
+                }
                 KeyCode::Char(']') if !self.mission_detail && self.mission_has_next => {
                     return Some(TuiAction::NextMissions);
                 }
@@ -1939,14 +1947,13 @@ impl TuiState {
                     return None;
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Missions => {
-                    let m = self.missions.get(self.mission_selection)?;
+                    if self.mission_detail {
+                        return self.pass_key(KeyCode::Enter);
+                    }
+                    self.missions.get(self.mission_selection)?;
                     self.mission_detail = true;
-                    self.mission_history.clear();
                     self.page_scroll.set(0);
-                    return Some(TuiAction::MissionHistory {
-                        id: m.id.clone(),
-                        host: m.host.clone(),
-                    });
+                    return self.refresh_passes();
                 }
                 KeyIntent::Dismiss if self.workspace == WorkspaceTab::Missions => {
                     self.mission_detail = false;
