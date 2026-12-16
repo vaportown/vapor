@@ -4,6 +4,7 @@
 //! Produce one scrubbed turn digest and chapter update under a scoped person grant.
 
 use crate::{
+    prompt_history::summary_policy::automatic,
     state::DaemonState,
     trail::revisions::{self, SourceRevision},
 };
@@ -27,6 +28,7 @@ use vapor_store::{
     VaporStore,
     mission_effects::{
         MissionEffect,
+        automatic::Approval,
         digest::{self, CapacityQuote, Measured, Published, Request, Reserved},
     },
 };
@@ -35,6 +37,74 @@ use vapor_store::{
 struct Segment {
     prompt: Option<String>,
     final_reply: Option<String>,
+    #[serde(default)]
+    attachments: Vec<Attachment>,
+}
+#[derive(Deserialize)]
+struct Attachment {
+    id: String,
+    kind: String,
+    label: String,
+}
+impl Attachment {
+    fn caption(&self) -> Result<String, &'static str> {
+        if self.id.len() != 64
+            || !self
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || !matches!(
+                self.kind.as_str(),
+                "image" | "video" | "document" | "audio" | "diagram"
+            )
+            || self.label.len() > 384
+            || self.label.trim().is_empty()
+            || self.label.chars().any(char::is_control)
+        {
+            return Err("source");
+        }
+        Ok(format!("[Attached {}: {}]", self.kind, self.label))
+    }
+}
+
+fn excerpt(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.into();
+    }
+    const GAP: &str = "\n[… middle omitted …]\n";
+    let half = (limit - GAP.len()) / 2;
+    let start = text.floor_char_boundary(half);
+    let end = text.ceil_char_boundary(text.len() - half);
+    format!("{}{GAP}{}", &text[..start], &text[end..])
+}
+
+// The full scrubbed selection stays available to the local reader. Keep the
+// question at the end and the initial request in the bounded provider input.
+fn model_text(
+    request: &str,
+    response: &str,
+    captions: &str,
+    max_microfuel: u64,
+) -> (String, String) {
+    // Leave room for the system prompt and chapter output under small caps.
+    // This only guides selection. The provider still receives the actual cap.
+    let available = match max_microfuel {
+        0..=1_000_000 => 2048,
+        1_000_001..=2_000_000 => 8192,
+        _ => 32768,
+    };
+    let labels = excerpt(captions, available / 3);
+    let remaining = available - labels.len() - 1;
+    let request_max = remaining - response.len().min(remaining * 3 / 4);
+    let prompt = excerpt(request, request_max);
+    let mut answer = excerpt(response, remaining - prompt.len());
+    if !labels.is_empty() {
+        if !answer.is_empty() {
+            answer.push('\n')
+        }
+        answer.push_str(&labels);
+    }
+    (prompt, answer)
 }
 
 #[derive(Deserialize)]
@@ -70,7 +140,7 @@ async fn trail(path: &Path, command: &str, body: &Value) -> Option<Value> {
     let data = serde_json::to_vec(body).ok()?;
     let mut cmd = tokio::process::Command::new(path);
     cmd.arg(command);
-    serde_json::from_slice(&revisions::pipe(cmd, Some(&data), 256 * 1024).await?).ok()
+    serde_json::from_slice(&revisions::pipe(cmd, Some(&data), 512 * 1024).await?).ok()
 }
 
 async fn history_op<T: Send + 'static>(
@@ -161,7 +231,7 @@ async fn qualified(
     state: &DaemonState,
     db: &VaporStore,
     grant: &Request,
-    effect: &MissionEffect,
+    session_id: SessionId,
 ) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
     if !grant.vendors.contains(&ProviderKind::Claude) {
         return Err("unqualified");
@@ -204,7 +274,7 @@ async fn qualified(
             continue;
         }
         let req = AcquireLeaseRequest {
-            session_id: SessionId(format!("system-digest-{}-{}", effect.mission, effect.key)),
+            session_id: session_id.clone(),
             host_id: state.host_id().clone(),
             provider: ProviderKind::Claude,
             tier: ModelTier::Hydrogen,
@@ -252,7 +322,8 @@ async fn headroom(
     let path = crate::trail::executable()?;
     let model = mission_routing::forecast_model(account.provider, model)?;
     let db = db.clone();
-    let quote = crate::blocking::run(move || db.digest_capacity(observed))
+    let host = state.host_id().0.clone();
+    let quote = crate::blocking::run(move || db.summary_capacity(&host, observed))
         .await
         .ok()?
         .ok()?;
@@ -285,10 +356,15 @@ async fn headroom(
     fits.then_some(quote)
 }
 
+#[derive(Clone)]
+enum Authority {
+    Manual(MissionEffect),
+    Automatic(Approval),
+}
 struct Job<'a> {
     state: &'a DaemonState,
     db: &'a VaporStore,
-    effect: &'a MissionEffect,
+    authority: Authority,
     grant: Request,
     path: PathBuf,
     history: PathBuf,
@@ -343,8 +419,47 @@ impl Job<'_> {
         }
     }
 
+    async fn selection(
+        &self,
+        selected: Selected,
+    ) -> Result<(String, String, String), &'static str> {
+        let (mut prompts, mut answers, mut captions) = (Vec::new(), Vec::new(), Vec::new());
+        for segment in selected.segments {
+            if let Some(s) = segment.prompt {
+                prompts.push(s)
+            }
+            if let Some(s) = segment.final_reply {
+                answers.push(s)
+            }
+            for a in segment.attachments {
+                if captions.len() >= 32 {
+                    return Err("source");
+                }
+                captions.push(a.caption()?);
+            }
+        }
+        let prompt = cleaned(self.state, &prompts.join("\n")).await?;
+        let answer = cleaned(self.state, &answers.join("\n")).await?;
+        let labels = cleaned(self.state, &captions.join("\n")).await?;
+        if prompt.trim().is_empty() || (answer.trim().is_empty() && labels.trim().is_empty()) {
+            return Err("withheld");
+        }
+        Ok((prompt, answer, labels))
+    }
+
     async fn produce(&self, receipt: &mut Option<Published>) -> Result<(), &'static str> {
+        if let Authority::Automatic(approval) = &self.authority
+            && !automatic::current(self.state, approval).await
+        {
+            return Err("withdrawn");
+        }
         let meta = source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+        if let Authority::Automatic(approval) = &self.authority
+            && (meta.started_at_secs <= approval.job.policy.since
+                || meta.started_at_secs > DaemonState::now_secs())
+        {
+            return Err("withdrawn");
+        }
         let record = meta.record();
         let host = self.host.clone();
         let key = record.clone();
@@ -366,27 +481,32 @@ impl Job<'_> {
             ),
         };
         let selected = source(&self.path, &self.history, &self.host, &self.grant, false).await?;
-        let (mut prompts, mut answers) = (Vec::new(), Vec::new());
-        for segment in selected.segments {
-            if let Some(s) = segment.prompt {
-                prompts.push(s)
-            }
-            if let Some(s) = segment.final_reply {
-                answers.push(s)
-            }
-        }
-        let prompt = cleaned(self.state, &prompts.join("\n")).await?;
-        let answer = cleaned(self.state, &answers.join("\n")).await?;
+        let (prompt, answer, labels) = self.selection(selected).await?;
+        let (model_request, model_answer) =
+            model_text(&prompt, &answer, &labels, self.grant.max_microfuel);
+        // Keep the local preview independent of helper truncation.
+        let preview = if labels.is_empty() {
+            answer
+        } else {
+            format!("{answer}\n{labels}")
+        };
         let current = cleaned(self.state, &current).await?;
         let old = cleaned(self.state, &old).await?;
+        let session_id = match &self.authority {
+            Authority::Manual(effect) => format!("system-digest-{}-{}", effect.mission, effect.key),
+            Authority::Automatic(_) => format!(
+                "system-summary-{}-{}",
+                self.grant.exchange_id, self.grant.source_revision
+            ),
+        };
         let (route, account, lease, quote) =
-            qualified(self.state, self.db, &self.grant, self.effect).await?;
+            qualified(self.state, self.db, &self.grant, SessionId(session_id)).await?;
         let input = Input {
             turn: meta.turn,
             previous_chapter: &old,
             current_chapter: &current,
-            request: &prompt,
-            response: &answer,
+            request: &model_request,
+            response: &model_answer,
         };
         let observations = self.state.begin_observation().await;
         let result = match self.verify_context(&record, generation, prev).await {
@@ -396,7 +516,7 @@ impl Job<'_> {
                     .call_digest(
                         &record,
                         prev,
-                        (&prompt, &answer),
+                        (&prompt, &preview),
                         self.reserve(&route, generation, prev, quote),
                         || self.infer(&account, &route, &input),
                     )
@@ -416,28 +536,39 @@ impl Job<'_> {
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .ok_or("usage")?;
         let db = self.db.clone();
-        let effect = self.effect.clone();
+        let authority = self.authority.clone();
+        let grant = self.grant.clone();
+        let host = self.host.clone();
         let basis = basis.to_owned();
         let measurements = observations.map(|permit| (permit, self.grant.session_id.clone()));
         let charged = crate::blocking::run(move || {
-            let charged = db.charge_digest(
-                &effect,
-                Measured {
-                    microfuel: amount,
-                    basis: &basis,
-                },
-                DaemonState::now_secs(),
-            )?;
+            let cost = Measured {
+                microfuel: amount,
+                basis: &basis,
+            };
+            let at = DaemonState::now_secs();
+            let (charged, mission, operation) = match &authority {
+                Authority::Automatic(_) => (
+                    db.charge_summary(&host, &grant, (generation, prev), cost, at)?,
+                    None,
+                    format!("summary/{}/{}", grant.exchange_id, grant.source_revision),
+                ),
+                Authority::Manual(effect) => (
+                    db.charge_digest(effect, cost, at)?,
+                    Some(effect.mission.as_str()),
+                    format!("digest/{}/{}", effect.mission, effect.key),
+                ),
+            };
             if charged && let Some((permit, session)) = measurements {
                 use vapor_store::local_health::{Purpose, Sample, Scope};
                 let scope = Scope {
                     session: Some(&session),
-                    mission: Some(&effect.mission),
+                    mission,
                     harness: Some(&account.id.0),
                     model: Some(&route.model),
                     client: None,
                 };
-                let operation = format!("digest/{}/{}", effect.mission, effect.key);
+
                 permit.record(
                     scope,
                     Sample::Fuel {
@@ -490,12 +621,7 @@ impl Job<'_> {
                 None => None,
             },
         };
-        let host = self.host.clone();
-        match history_op(&self.history, move |db| {
-            db.commit_digest(&host, &record, generation, prev, text)
-        })
-        .await?
-        {
+        match self.publish(record, generation, prev, text).await? {
             DigestCommit::Applied { revision } => {
                 *receipt = Some(Published {
                     revision,
@@ -512,6 +638,121 @@ impl Job<'_> {
         }
     }
 
+    async fn publish(
+        &self,
+        record: DigestSource,
+        generation: u64,
+        prev: u64,
+        text: DigestText,
+    ) -> Result<DigestCommit, &'static str> {
+        let host = self.host.clone();
+        let store = self.db.clone();
+        let authority = self.authority.clone();
+        if let Authority::Automatic(approval) = &authority
+            && !automatic::current(self.state, approval).await
+        {
+            return Err("withdrawn");
+        }
+        history_op(&self.history, move |db| {
+            let commit = || db.commit_digest(&host, &record, generation, prev, text);
+            match authority {
+                Authority::Manual(_) => commit(),
+                Authority::Automatic(approval) => store
+                    .with_summary_approval(&approval, DaemonState::now_secs(), commit)
+                    .map_err(vapor_search::SearchError::Store)?
+                    .unwrap_or(Ok(DigestCommit::Withheld)),
+            }
+        })
+        .await
+    }
+
+    // spec[impl summary.final.fallback]
+    // A paid call with no usable output must not strand all later turns.
+    // Revalidate the source and entire prefix, preserve the last chapter and
+    // label the short local extract explicitly. Never resend the failed input.
+    async fn recover(&self) -> Result<(), &'static str> {
+        let Authority::Automatic(approval) = &self.authority else {
+            return Err("withdrawn");
+        };
+        if !automatic::current(self.state, approval).await {
+            return Err("withdrawn");
+        }
+        let meta = source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+        let record = meta.record();
+        let host = self.host.clone();
+        let key = record.clone();
+        let prep = history_op(&self.history, move |db| db.prepare_digest(&host, &key)).await?;
+        let DigestState::Ready {
+            generation,
+            expected_previous_revision: prev,
+            ..
+        } = prep
+        else {
+            return Err("source");
+        };
+        let store = self.db.clone();
+        let host = self.host.clone();
+        let grant = self.grant.clone();
+        if !matches!(
+            crate::blocking::run(move || store.attempted_summary(&host, &grant, generation, prev))
+                .await,
+            Ok(Ok(true))
+        ) {
+            return Err("unqualified");
+        }
+        let selected = source(&self.path, &self.history, &self.host, &self.grant, false).await?;
+        let (_, answer, captions) = self.selection(selected).await?;
+        let line = vapor_core::activity::shorten_message(if answer.trim().is_empty() {
+            &captions
+        } else {
+            &answer
+        });
+        let line = line
+            .split_whitespace()
+            .take(38)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = cleaned(self.state, &line).await?;
+        let short_turn = if line.trim().is_empty() {
+            "Summary unavailable. Open the original reply.".to_string()
+        } else {
+            format!("Excerpt · {}", line.chars().take(480).collect::<String>())
+        };
+        let host = self.host.clone();
+        let sid = self.grant.session_id.clone();
+        let mut lane = history_op(&self.history, move |db| db.digest_lane(&host, &sid))
+            .await?
+            .ok_or("withheld")?;
+        let chapter = match lane.pop() {
+            Some(last) if last.revision == prev => ChapterText {
+                title: last.chapter_title.ok_or("source")?,
+                summary: last.chapter_so_far,
+            },
+            None if prev == 0 => ChapterText {
+                title: "Summary unavailable".into(),
+                summary: "The first turn has no generated summary.".into(),
+            },
+            _ => return Err("source"),
+        };
+        self.verify_context(&record, generation, prev).await?;
+        match self
+            .publish(
+                record,
+                generation,
+                prev,
+                DigestText {
+                    short_turn,
+                    chapter,
+                    finalized: None,
+                },
+            )
+            .await?
+        {
+            DigestCommit::Cached | DigestCommit::Applied { .. } => Ok(()),
+            _ => Err("withheld"),
+        }
+    }
+
     async fn reserve(
         &self,
         route: &ModelRoute,
@@ -520,17 +761,24 @@ impl Job<'_> {
         quote: CapacityQuote,
     ) -> Result<Reserved, &'static str> {
         let db = self.db.clone();
-        let effect = self.effect.clone();
+        let authority = self.authority.clone();
+        let grant = self.grant.clone();
         let m = route.model.clone();
+        if let Authority::Automatic(a) = &authority
+            && !automatic::current(self.state, a).await
+        {
+            return Err("withdrawn");
+        }
         crate::blocking::run(move || {
-            db.reserve_digest(
-                &effect,
-                generation,
-                previous,
-                &m,
-                quote,
-                DaemonState::now_secs(),
-            )
+            let at = DaemonState::now_secs();
+            match authority {
+                Authority::Manual(effect) => {
+                    db.reserve_digest(&effect, generation, previous, &m, quote, at)
+                }
+                Authority::Automatic(a) => {
+                    db.reserve_summary(&a, &grant, (generation, previous), &m, quote, at)
+                }
+            }
         })
         .await
         .ok()
@@ -589,7 +837,7 @@ pub(super) async fn run(
         let job = Job {
             state: &state,
             db: &db,
-            effect: &effect,
+            authority: Authority::Manual(effect.clone()),
             grant,
             path,
             history: history::path(&history_path),
@@ -604,4 +852,54 @@ pub(super) async fn run(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+pub(crate) async fn generate(
+    state: &DaemonState,
+    db: &VaporStore,
+    approval: Approval,
+    grant: Request,
+) -> Result<(), &'static str> {
+    let job = Job {
+        state,
+        db,
+        authority: Authority::Automatic(approval),
+        grant,
+        path: crate::trail::executable().ok_or("source")?,
+        history: history::path(&state.database_path().ok_or("source")?),
+        host: state.host_id().0.clone(),
+    };
+    match job.produce(&mut None).await {
+        Err(reason @ ("unqualified" | "usage" | "duplicate" | "budget")) => {
+            job.recover().await.map_err(|_| reason)
+        }
+        other => other,
+    }
+}
+#[test]
+fn long_replies_preserve_the_ask_and_captions() {
+    let label = Attachment {
+        id: "a".repeat(64),
+        kind: "diagram".into(),
+        label: "Latest topology".into(),
+    }
+    .caption()
+    .unwrap();
+    let (q, a) = model_text(
+        &"🍙".repeat(5300),
+        &format!("Start {} Which plan?", "🌀".repeat(10240)),
+        &label,
+        5_000_000,
+    );
+    assert!(q.len() + a.len() <= 32768);
+    assert!(
+        a.starts_with("Start ")
+            && a.ends_with("Which plan?\n[Attached diagram: Latest topology]")
+            && a.contains("middle omitted")
+    );
+    assert!(q.contains("middle omitted"));
+    assert_eq!(
+        model_text("Q", "A", "", 2_000_000),
+        ("Q".into(), "A".into())
+    );
 }

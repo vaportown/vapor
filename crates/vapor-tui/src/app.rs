@@ -5,6 +5,10 @@
 
 pub(crate) mod chapters;
 pub(crate) mod mission;
+pub mod mission_chat;
+pub mod original;
+pub mod panel;
+pub mod reply;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
@@ -62,6 +66,14 @@ pub enum TuiAction {
     LoadPlugins,
     OpenWorkspacePage(vapor_proto::WorkspacePage),
     Dispatch(String),
+    SessionInput(std::sync::Arc<reply::InputRequest>),
+    ReadOriginal(std::sync::Arc<vapor_proto::chapters::TurnQuery>),
+    OpenPanelDocs,
+    MissionChat(std::sync::Arc<mission_chat::Question>),
+    ReadAttachment {
+        request: std::sync::Arc<vapor_proto::chapters::AttachmentQuery>,
+        save: bool,
+    },
     /// Open the earned-reset claim URL for the selected account.
     OpenResetUrl(String),
 }
@@ -100,6 +112,11 @@ pub struct TuiState {
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
+    allow_session_input: bool,
+    reply: reply::Reply,
+    chat: mission_chat::Chat,
+    original: Option<original::Original>,
+    panel: panel::Shared,
     pub(crate) chapters: Option<Box<chapters::Reader>>,
     pub(crate) detail_reader: crate::session_detail::Reader,
     forum_project: String,
@@ -350,6 +367,11 @@ impl TuiState {
             detail_open: false,
             chapters: None,
             detail_reader: Default::default(),
+            allow_session_input: false,
+            reply: Default::default(),
+            chat: Default::default(),
+            original: None,
+            panel: Default::default(),
             forum_project: String::new(),
             forum: None,
             forum_view: None,
@@ -555,6 +577,7 @@ impl TuiState {
                     .chapter
                     .title
                     .as_deref()
+                    .filter(|title| *title != "Summary unavailable")
             });
         let changed = self.selected_task().is_none_or(|old| {
             !self.browser.is_selected(old)
@@ -573,10 +596,51 @@ impl TuiState {
         }
         self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
         self.sessions = next;
+        self.recheck_reply();
+        self.recheck_original();
         self.check_chapters();
         if changed {
             self.restrict_detail();
         }
+    }
+
+    /// Arrows move by screen position. j and k keep their linear order.
+    fn move_grid(&mut self, key: KeyCode) -> bool {
+        let columns = self.frame.borrow().grid_columns;
+        if columns < 2
+            || !matches!(
+                key,
+                KeyCode::Left | KeyCode::Right | KeyCode::Down | KeyCode::Up
+            )
+        {
+            return false;
+        }
+        let mut bands = self
+            .sessions
+            .sections
+            .iter()
+            .flat_map(|s| s.rows.chunks(columns));
+        let mut previous = None;
+        while let Some(band) = bands.next() {
+            let Some(column) = band.iter().position(|cell| cell.selected) else {
+                previous = Some(band);
+                continue;
+            };
+            let target = match key {
+                KeyCode::Left => band.get(column.wrapping_sub(1)),
+                KeyCode::Right => band.get(column + 1),
+                KeyCode::Down => bands.next().map(|row| &row[column.min(row.len() - 1)]),
+                KeyCode::Up => previous.map(|row| &row[column.min(row.len() - 1)]),
+                _ => None,
+            };
+            if let Some(cell) = target {
+                self.status_message = None;
+                self.browser.select_record(&cell.task);
+                self.present();
+            }
+            break;
+        }
+        true
     }
 
     pub(crate) fn open_session_detail(&mut self) {
@@ -887,6 +951,7 @@ impl TuiState {
         let next = Some(next);
         if self.summaries != next {
             self.summaries = next;
+            self.recheck_original();
             if self.browser.query().is_empty() {
                 self.drop_stale_summaries();
             } else {
@@ -912,10 +977,12 @@ impl TuiState {
                 row.reply_excerpt = None;
             }
         }
+        self.recheck_original();
     }
 
     pub fn clear_session_summaries(&mut self) {
         self.close_chapters();
+        self.original = None;
         if !self.summary_sources.is_empty() {
             let menu = self.current_menu();
             self.summary_generation = self.summary_generation.wrapping_add(1);
@@ -1415,6 +1482,9 @@ impl TuiState {
         key: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<TuiAction> {
+        if self.replying() {
+            return self.reply_key(key, modifiers);
+        }
         // Esc and Enter may be queued together before the prompt has been repainted.
         if self.returning_to_prompt.get() && matches!(key, KeyCode::Enter | KeyCode::Esc) {
             return None;
@@ -1452,6 +1522,20 @@ impl TuiState {
             self.frame.borrow_mut().clear();
             return None;
         }
+        if self.panel_focused() && modifiers.is_empty() && matches!(key, KeyCode::Char('i' | 'x')) {
+            self.panel_key(KeyCode::Char('v'));
+        }
+        if self.editor == InputMode::Normal
+            && (modifiers.is_empty()
+                || (key == KeyCode::Char('+') && modifiers == KeyModifiers::SHIFT))
+            && (self.panel_focused() || matches!(key, KeyCode::Char('+' | 'v')))
+        {
+            if self.panel_focused() && key == KeyCode::Char('q') {
+                self.should_quit = true;
+                return None;
+            }
+            return self.panel_key(key);
+        }
         if self.editor == InputMode::Normal
             && modifiers.is_empty()
             && key == KeyCode::Char('6')
@@ -1468,10 +1552,29 @@ impl TuiState {
             && self.editor == InputMode::Normal
             && modifiers.is_empty()
         {
+            if key == KeyCode::Char('i') {
+                return self.begin_reply();
+            }
+            if key == KeyCode::Char('x') {
+                return self.toggle_original();
+            }
+            if self.original.is_some()
+                && matches!(
+                    key,
+                    KeyCode::Esc
+                        | KeyCode::Home
+                        | KeyCode::End
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Char('[' | ']' | 's' | 'm')
+                )
+            {
+                return self.original_key(key);
+            }
             if key == KeyCode::Char('o') {
                 return self.open_in_rex();
             }
-            if self.detail_reader.key(key) {
+            if self.detail_reader.key(key) || self.move_grid(key) {
                 return None;
             }
         }
@@ -1546,6 +1649,30 @@ impl TuiState {
             && modifiers.is_empty()
         {
             match key {
+                KeyCode::Char('i') if self.mission_detail => {
+                    self.begin_chat();
+                    return None;
+                }
+                KeyCode::Char('x') if self.mission_detail => {
+                    let mission = self.missions.get(self.mission_selection)?;
+                    if self.mission_reading.toggle_result(mission) {
+                        self.page_scroll.set(0);
+                    }
+                    return None;
+                }
+                KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
+                    if self.mission_detail =>
+                {
+                    let step = self.mission_reading.step.get().max(1);
+                    let offset = self.page_scroll.get();
+                    self.page_scroll.set(match key {
+                        KeyCode::End => usize::MAX,
+                        KeyCode::PageUp => offset.saturating_sub(step),
+                        KeyCode::PageDown => offset.saturating_add(step),
+                        _ => 0,
+                    });
+                    return None;
+                }
                 KeyCode::Char('n') => return Some(TuiAction::SetupMission),
                 KeyCode::Char(']') if !self.mission_detail && self.mission_has_next => {
                     return Some(TuiAction::NextMissions);
@@ -1704,6 +1831,7 @@ impl TuiState {
         }
         match intent {
             KeyIntent::SwitchTab(tab) => {
+                self.original = None;
                 self.detail_reader.clear();
                 self.status_message = None;
                 let entering = self.workspace != tab;
@@ -1726,6 +1854,7 @@ impl TuiState {
                 };
             }
             KeyIntent::OpenComposer | KeyIntent::OpenSearch => {
+                self.original = None;
                 self.status_message = None;
                 self.workspace = WorkspaceTab::Sessions;
                 if intent == KeyIntent::OpenSearch {

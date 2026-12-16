@@ -411,6 +411,10 @@ fn handle_event(
     }
     let composer = state.editor == vapor_app_core::InputMode::Composer;
     match event {
+        Event::Paste(text) if state.replying() => {
+            state.paste_reply(&text);
+            vec![]
+        }
         Event::Paste(text) if state.apps.is_some() => {
             if let Some(apps) = &mut state.apps {
                 apps.paste(&text);

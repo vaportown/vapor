@@ -20,6 +20,11 @@ pub(crate) enum WidgetId {
     Pages,
     Session(Option<vapor_proto::HostId>, String),
     DetailBody,
+    Chapter,
+    Reply,
+    Chat,
+    Original,
+    Panel(crate::app::panel::Control),
     DetailPage(KeyCode),
     Page(String, String),
     NewPrompt,
@@ -32,12 +37,18 @@ pub(crate) enum WidgetId {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameCtx {
+    pub grid_columns: usize,
+    pub attachment: Option<Rect>,
+    pub file: Option<Rect>,
     regions: Vec<(Rect, WidgetId)>,
     pub provider_marks: Vec<crate::provider_marks::Mark>,
 }
 
 impl FrameCtx {
     pub fn clear(&mut self) {
+        self.grid_columns = 0;
+        self.attachment = None;
+        self.file = None;
         self.regions.clear();
         self.provider_marks.clear();
     }
@@ -94,6 +105,9 @@ impl TuiState {
             return self
                 .handle_modified_key(KeyCode::Char('n'), crossterm::event::KeyModifiers::CONTROL);
         }
+        if self.replying() && left && !matches!(target, Some(WidgetId::Reply | WidgetId::Chat)) {
+            return self.handle_key(KeyCode::Esc);
+        }
         if self.reviewing_mission() {
             return match (target, event.kind) {
                 (Some(WidgetId::MissionKey(KeyCode::Char('s'))), _) if left => self
@@ -141,7 +155,11 @@ impl TuiState {
             return None;
         }
         let target = target?;
+        if left && !matches!(target, WidgetId::Panel(_)) && self.panel_focused() {
+            self.panel_key(KeyCode::Char('v'));
+        }
         match (&target, event.kind) {
+            (WidgetId::Panel(control), _) if left => self.panel_control(control.clone()),
             (WidgetId::PoolRow(pane, index), kind)
                 if self.workspace == vapor_app_core::WorkspaceTab::Pool =>
             {
@@ -162,8 +180,26 @@ impl TuiState {
                 self.active_pane = *pane;
                 self.handle_key(key)
             }
+            (WidgetId::MissionKey(KeyCode::Char('x')), _)
+                if left
+                    && self.workspace == vapor_app_core::WorkspaceTab::Missions
+                    && self.mission_detail =>
+            {
+                self.handle_key(KeyCode::Char('x'))
+            }
+            (WidgetId::Original, MouseEventKind::ScrollUp) => self.original_key(KeyCode::Up),
+            (WidgetId::Original, MouseEventKind::ScrollDown) => self.original_key(KeyCode::Down),
+            (WidgetId::Chat, _) if left => {
+                self.begin_chat();
+                None
+            }
+            (WidgetId::Reply, _) if left => self.begin_reply(),
+            (WidgetId::Chapter, _) if left => self.open_chapters(),
             (WidgetId::DetailPage(key), _) if left => self.handle_key(*key),
-            (WidgetId::DetailBody, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) => {
+            (
+                WidgetId::DetailBody | WidgetId::Chapter | WidgetId::DetailPage(KeyCode::Char('x')),
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown,
+            ) => {
                 self.detail_reader
                     .wheel(if event.kind == MouseEventKind::ScrollDown {
                         1

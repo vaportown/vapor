@@ -31,10 +31,12 @@ use vapor_tui::{TuiAction, TuiConfig, run_tui_with_updates};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 use crate::mission_panel;
+mod conversation;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Trail(Vec<String>),
+    Panel(Vec<String>),
     History(Vec<String>),
     Field(Vec<String>),
     Sync(Vec<String>),
@@ -212,6 +214,7 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "panel" => Ok(Command::Panel(iter.collect())),
         "history" => Ok(Command::History(iter.collect())),
         "workflow" => Ok(Command::Workflow(iter.collect())),
         "field" => Ok(Command::Field(iter.collect())),
@@ -1317,7 +1320,11 @@ USAGE:
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
+  vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
+  vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
   vapor history chapters --query-stdin    Read chapters for a local session
+  vapor history turn --query-stdin        Open a local reply and its attachment list
+  vapor history attachment --query-stdin  Read one attachment from a verified turn
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor routing --help                    Choose models for your work
   vapor mission --help                    Create and steer a project Mission
@@ -1538,6 +1545,7 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::Panel(args) => crate::panel::run(&args).await,
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::Workflow(args) => crate::workflow_cli::run(&args),
         Command::Field(args) => crate::field_cli::run(&args).await,
@@ -1659,6 +1667,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 });
                 let feed = std::cell::RefCell::new(feed.take());
                 let mut refresh_after_setup = first_run;
+                let inputs = std::cell::RefCell::new(conversation::Requests::default());
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
                 let rex_panel = std::cell::RefCell::new(crate::rex_panel::RexPanel::default());
                 let summary_panel =
@@ -1800,6 +1809,24 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 }
                             }
                         }
+                        Some(TuiAction::ReadOriginal(request)) => {
+                            inputs.borrow_mut().original(request, &handle);
+                        }
+                        Some(TuiAction::ReadAttachment { request, save }) => {
+                            inputs.borrow_mut().media(request, save, &handle);
+                        }
+                        Some(TuiAction::OpenPanelDocs) => {
+                            let url="https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel";
+                            if open_url_via_rex(url).is_err(){
+                                state.status_message=Some(url.into());
+                            }
+                        }
+                        Some(TuiAction::MissionChat(question)) => {
+                            inputs.borrow_mut().chat(question,&client,&handle);
+                        }
+                        Some(TuiAction::SessionInput(request)) => {
+                            inputs.borrow_mut().start(request, &handle);
+                        }
                         Some(TuiAction::Dispatch(prompt)) => {
                             rex_panel
                                 .borrow_mut()
@@ -1835,6 +1862,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         {
                             status.set(session.drain(state, &client));
                         }
+                        state.enable_session_input(
+                            manual_missions && status.get() != FeedStatus::Denied,
+                        );
+                        inputs.borrow_mut().collect(state);
+                        inputs.borrow_mut().refresh_tabs(state,manual_missions && status.get()!=FeedStatus::Denied,&client,&handle);
                         if status.get() == FeedStatus::Denied {
                             state.set_session_slots(None, &[], Default::default());
                         }

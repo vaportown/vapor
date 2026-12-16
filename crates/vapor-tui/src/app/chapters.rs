@@ -213,7 +213,7 @@ impl TuiState {
         self.chapter_source().is_some()
     }
 
-    pub(super) fn open_chapters(&mut self) -> Option<TuiAction> {
+    pub(crate) fn open_chapters(&mut self) -> Option<TuiAction> {
         let selected = self.chapter_source()?.clone();
         self.editor = vapor_app_core::InputMode::Normal;
         self.chapters = Some(Box::new(Reader {

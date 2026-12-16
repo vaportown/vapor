@@ -16,6 +16,7 @@ use std::sync::{
 pub(super) enum Operation {
     Space(super::spaces::Job),
     Run(Command),
+    FromTab(String),
     ReviewFile(String),
     ReviewShare(Option<Vec<AppProperty>>),
     SaveFile(String),
@@ -25,7 +26,7 @@ impl Operation {
     fn label(&self) -> &'static str {
         match self {
             Self::Space(job) => job.label(),
-            Self::Run(Command::List) => "Loading apps…",
+            Self::Run(Command::List) | Self::FromTab(_) => "Loading apps…",
             Self::ReviewFile(_) => "Opening app…",
             Self::ReviewShare(_) => "Preparing preview…",
             Self::SaveFile(_) => "Saving file…",
@@ -37,6 +38,10 @@ impl Operation {
         match self {
             Self::Space(job) => job.run(page),
             Self::Run(command) => page.run(command),
+            Self::FromTab(target) => {
+                page.run(Command::List)?;
+                page.select_target(&target)
+            }
             Self::ReviewFile(path) => page.review(Some(files::read(&path)?), None),
             Self::ReviewShare(selection) => page.review(None, selection),
             Self::SaveFile(path) => page.save(&path),
@@ -155,12 +160,20 @@ impl TuiState {
 
     fn receive_apps(&mut self, wait: bool) {
         let Some(page) = &mut self.apps else { return };
+        if self.apps_worker.collect_page(page, wait) {
+            self.frame.borrow_mut().clear();
+        }
+    }
+}
+
+impl Worker {
+    pub(crate) fn collect_page(&mut self, page: &mut AppsPage, wait: bool) -> bool {
         let Screen::Pending(pending) = &page.screen else {
-            return;
+            return false;
         };
         let result = {
             let Ok(receiver) = pending.reply.try_lock() else {
-                return;
+                return false;
             };
             if wait {
                 receiver.recv().map_err(|_| TryRecvError::Disconnected)
@@ -170,14 +183,14 @@ impl TuiState {
         };
         match result {
             Ok(next) => *page = next,
-            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => {
-                self.apps_worker.sender = None;
+                self.sender = None;
                 page.screen = Screen::Library;
                 page.notice = Some(Err(UNAVAILABLE.into()));
             }
         }
-        self.frame.borrow_mut().clear();
+        true
     }
 }
 

@@ -10,6 +10,7 @@ use vapor_store::mission_shadow::{KernelLevel, ShadowWorker};
 
 #[path = "mission_executor.rs"]
 mod executor;
+pub(crate) use executor::digest::generate;
 
 pub(crate) fn start(state: &DaemonState) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
     let level = KernelLevel::configured(&state.effective_home_dir());

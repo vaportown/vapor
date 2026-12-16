@@ -427,3 +427,25 @@ proptest! {
         prop_assert!(state.apps.is_some() && !state.should_quit);
     }
 }
+
+#[test]
+fn custom_tab_resolves_only_an_installation_or_a_unique_definition() {
+    let folder = folder();
+    let mut state = open(folder.path(), "local");
+    keys(&mut state, &[Char('n')]);
+    enter(&mut state, "Books");
+    let page = state.apps.as_mut().unwrap();
+    let installation = page.current().id.clone();
+    let definition = page.current().view.id.clone();
+    page.select_target(&installation).unwrap();
+    assert!(matches!(page.screen, Screen::Items));
+    page.library[0].id = "installation-a".into();
+    page.select_target(&definition).unwrap();
+    let mut other = page.current().clone();
+    other.id = "installation-b".into();
+    page.library.push(other);
+    assert!(page.select_target(&definition).is_err());
+    assert!(page.select_target("missing").is_err());
+    page.select_target("installation-b").unwrap();
+    assert_eq!(page.current().id, "installation-b");
+}

@@ -25,10 +25,11 @@
         {"action":"Edit the app and choose Cards.","expect":"The design editor offers to save the new layout.","image":"apps-design.svg"},
         {"action":"Save the design and press s.","expect":"The preview shows the layout and reuse terms. The item stays private.","image":"apps-share.svg"},
         {"action":"Save a new file and open it on the second device.","expect":"The recipient reviews the app before adding it.","image":"apps-review.svg"},
-        {"action":"Add the app on the second device.","expect":"The app opens empty with the same name and an option to add an item.","image":"apps-received.svg"}
+        {"action":"Add the app on the second device.","expect":"The app opens empty with the same name and an option to add an item.","image":"apps-received.svg"},
+        {"action":"On the first device, focus the pinned reading tab and press Enter.","expect":"The correct local installation opens with its own private item.","image":"apps-pinned.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "mission-lifecycle": {
       "title": "Start a Mission and return after a Forum answer",
@@ -61,10 +62,21 @@
         {"action":"Pause the displayed revision and load the reply.","expect":"The row shows paused. Resume replaces pause and wake.","image":"mission-paused.svg"},
         {"action":"Receive the ended revision.","expect":"Pause, resume, and wake are unavailable.","image":"mission-ended.svg"},
         {"action":"Disconnect the host.","expect":"The error names the host and the footer offers refresh.","image":"mission-offline.svg"},
-        {"action":"Refresh after reconnecting.","expect":"The host reports no Missions. The n shortcut names the setup interview.","image":"mission-recovery.svg"}
+        {"action":"Refresh after reconnecting.","expect":"The host reports no Missions. The n shortcut names the setup interview.","image":"mission-recovery.svg"},
+        {"action":"Open a Mission with a 40 KiB report and a question near the end.","expect":"An excerpt shows the outcome and question above the brief. Show result opens the full text.","image":"result-folded.svg"},
+        {"action":"Click Show result.","expect":"The expanded result includes the evidence and a collapse action.","image":"result-open.svg"},
+        {"action":"Press End, then narrow the window to 30 columns.","expect":"The last line and collapse action remain accessible.","image":"result-end.svg"},
+        {"action":"Press x to collapse and restore the window width.","expect":"The original compact view returns.","image":"result-return.svg"},
+        {"action":"Expand again and receive a different result.","expect":"The new result opens folded without the old text.","image":"result-replaced.svg"},
+        {"action":"Open a paused Mission with no available fuel.","expect":"The bottom prompt invites a question or schedule or fuel edit.","image":"mission-chat.svg"},
+        {"action":"Click the prompt and draft a schedule question.","expect":"The question remains below the Mission. Opening chat requires Enter.","image":"mission-chat-draft.svg"},
+        {"action":"Receive a newer revision before pressing Enter.","expect":"The draft remains visible and no request leaves the terminal.","image":"mission-chat-stale.svg"},
+        {"action":"Review the ended Mission and reopen the draft.","expect":"The same question is available in read-only mode.","image":"mission-chat-ended.svg"},
+        {"action":"Send the question and lose the response.","expect":"The terminal directs the person to Sessions and blocks repeated Enter.","image":"mission-chat-unknown.svg"},
+        {"action":"Ask a new question and receive a dedicated conversation.","expect":"The new session opens with a reply action. The ended Mission stays ended.","image":"mission-chat-opened.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
+      "sources":["crates/vapor-tui/src/app/mission_chat.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
     },
     "trail-budget": {
       "title": "Check a fuel budget against a verified provider login meter",
@@ -111,10 +123,49 @@
         {"action":"Open a working session with an unrecognized status.","expect":"The list and detail show Working without the original status text.","image":"summary-legacy.svg"},
         {"action":"Pause while searching for tablet.","expect":"Both generated titles remain visible after a refresh.","image":"search-titles.svg"},
         {"action":"Withdraw the northern session’s summaries.","expect":"Only the southern session matches the search.","image":"search-withdrawal.svg"},
-        {"action":"Press r, then open the session menu with the period key.","expect":"The title stays automatic and the menu offers no title editor.","image":"automatic-title.svg"}
+        {"action":"Press r, then open the session menu with the period key.","expect":"The title stays automatic and the menu offers no title editor.","image":"automatic-title.svg"},
+        {"action":"Open six sessions at 100 columns.","expect":"Two cells share a row beside the selected conversation.","image":"grid-wide.svg"},
+        {"action":"Move across and down through a short final row and between groups. Narrow to 99 columns.","expect":"The grid becomes a single list with the selected session preserved.","image":"grid-compact.svg"},
+        {"action":"Resize to 152 columns.","expect":"Three cells fit across with the current detail on the right.","image":"grid-pointer.svg"},
+        {"action":"Click the middle cell and narrow to 54 columns.","expect":"The chosen conversation fills the window. Escape returns to the same selected row.","image":"grid-return.svg"},
+        {"action":"Open a local connected session.","expect":"Reply to session appears below the conversation.","image":"reply-idle.svg"},
+        {"action":"Press i and paste a multiline reply, then widen to 118 columns.","expect":"The same draft stays focused below the selected detail.","image":"reply-draft.svg"},
+        {"action":"Press Enter with two lines.","expect":"The one-line delivery limit is shown. No message is sent.","image":"reply-invalid.svg"},
+        {"action":"Press Escape and resize to 42 columns.","expect":"Edit reply returns to the draft on the same session.","image":"reply-kept.svg"},
+        {"action":"Reopen the draft, undo the paste and type a single question.","expect":"A busy session offers to queue the question.","image":"reply-queue.svg"},
+        {"action":"Queue the reply and lose the receipt.","expect":"Enter now checks the status of that delivery.","image":"reply-unknown.svg"},
+        {"action":"Receive a queued receipt for the same request.","expect":"The queued question offers cancellation.","image":"reply-waiting.svg"},
+        {"action":"Cancel and replace the session before its receipt arrives.","expect":"The replacement displays neither the prior draft nor its delivery state.","image":"reply-replaced.svg"},
+        {"action":"Receive an excerpt after automatic summarization fails.","expect":"The list keeps the session title and labels the excerpt without a generated summary marker.","image":"original-excerpt-list.svg"},
+        {"action":"Open the session.","expect":"The excerpt remains labeled and the original is still available.","image":"original-excerpt-detail.svg"},
+        {"action":"Open a session with a generated turn digest.","expect":"The summary marker and Original action distinguish generated text.","image":"original-ready.svg"},
+        {"action":"Click the latest turn summary but receive a different exchange.","expect":"The reader reports an unavailable source without its text.","image":"original-refused.svg"},
+        {"action":"Collapse and reopen while the first request finishes late.","expect":"Only the new request can fill the reader.","image":"original-pending.svg"},
+        {"action":"Receive a matching long reply and image.","expect":"An attachment label, full response and reply control are visible.","image":"original-open.svg"},
+        {"action":"Preview the PNG in a 39-column Kitty terminal.","expect":"The caption and save action surround a reserved image area. Only matching source pixels reach the Kitty overlay.","image":"original-kitty.svg"},
+        {"action":"Switch off terminal graphics.","expect":"The attachment stays labeled and offers Save copy.","image":"original-fallback.svg"},
+        {"action":"Press End.","expect":"The final paragraph and collapse control stay visible.","image":"original-end.svg"},
+        {"action":"Widen the terminal past the grid breakpoint.","expect":"The same original remains open at its last paragraph.","image":"original-resized.svg"},
+        {"action":"Receive another turn while reading the last paragraph.","expect":"A new turn indicator appears without losing the open paragraph.","image":"original-newer.svg"},
+        {"action":"Click Collapse.","expect":"The new digest replaces the older original.","image":"original-closed.svg"},
+        {"action":"Withdraw the digest during another read.","expect":"The late original cannot restore withdrawn text.","image":"original-withdrawn.svg"},
+        {"action":"Read an ordered panel with a pinned Forum and a Music tab.","expect":"The selected project threads appear above the title.","image":"panel-initial.svg"},
+        {"action":"Click the design review.","expect":"The Forum post opens inside the shared panel.","image":"panel-thread.svg"},
+        {"action":"Press = to grow the panel.","expect":"The session title moves down and the same post remains open.","image":"panel-height.svg"},
+        {"action":"Press i while reading the thread and draft a reply.","expect":"The compact panel and bottom prompt remain visible together. Escape keeps the draft.","image":"panel-reply.svg"},
+        {"action":"Resize to the grid.","expect":"The post, selection and keyboard focus follow the conversation.","image":"panel-reflow.svg"},
+        {"action":"Click Collapse.","expect":"The tab strip stays visible with an expand control.","image":"panel-collapse.svg"},
+        {"action":"Click + Apps.","expect":"The picker lists the built-in apps, custom apps and documentation.","image":"panel-apps.svg"},
+        {"action":"Add Links and lose confirmation.","expect":"Refresh is offered without assuming the change was saved.","image":"panel-stale.svg"},
+        {"action":"Refresh after a concurrent reorder and rename.","expect":"The latest host order replaces the unconfirmed edit.","image":"panel-revised.svg"},
+        {"action":"Replace the conversation with another host using the same session record ID.","expect":"No previous tabs or posts remain.","image":"panel-replaced.svg"},
+        {"action":"Open a pinned Files tab for a saved Markdown document.","expect":"The reader renders the authorized text and offers explicit copy actions.","image":"file-preview.svg"},
+        {"action":"Select Open copy and receive a successful viewer handoff.","expect":"The panel reports the copy location. The replay uses a synthetic receipt.","image":"file-copy.svg"},
+        {"action":"Press Escape to browse the host file library.","expect":"The document body is replaced by a list of permitted names.","image":"file-index.svg"},
+        {"action":"Reopen the document but receive a different ID.","expect":"The panel withholds the file contents and offers refresh.","image":"file-gone.svg"}
       ],
       "run": ["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources": ["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources": ["crates/vapor-tui/src/app/panel/files.rs","crates/vapor/src/file_cli/panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/original.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "dictate-prompt": {
       "title": "Dictate, review, and send a terminal prompt",

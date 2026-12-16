@@ -173,10 +173,14 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
     }
 
     if state.workspace != WorkspaceTab::Pool {
-        if area.width < 48 {
-            return None;
+        let mut out = state.attachment_overlay().unwrap_or_default();
+        if let Some(file) = state.file_overlay() {
+            out.push_str(&file);
         }
-        let mut out = state.canvas.borrow().overlay().unwrap_or_default();
+        if area.width < 48 {
+            return (!out.is_empty()).then_some(out);
+        }
+        out.push_str(&state.canvas.borrow().overlay().unwrap_or_default());
         for (col, row, sha) in crate::workspace::visible_icons(state, area) {
             if let Some(encoded) = state.icons.get(sha) {
                 use std::fmt::Write;
@@ -779,6 +783,35 @@ fn wrap_composer_controls(state: &TuiState, width: u16) -> bool {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool) {
+    if state.replying() {
+        frame.render_widget(
+            shortcuts(
+                area.width,
+                &["Esc keep draft", "Ctrl+Z undo", "Ctrl+Y redo"],
+            ),
+            area,
+        );
+        return;
+    }
+    if state.panel_focused() {
+        frame.render_widget(
+            shortcuts(
+                area.width,
+                &[
+                    "Esc back",
+                    "←→ tab",
+                    "↑↓ select",
+                    "Enter open",
+                    "p pin",
+                    "[] move",
+                    "Del close",
+                    "- = resize",
+                ],
+            ),
+            area,
+        );
+        return;
+    }
     let tab_height = tab_rows(state, frame.area());
     let area = if area.height == 2 + tab_height
         && let Some(status) = state.keep_awake
@@ -980,6 +1013,9 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                     keys.push(if width < 35 { "/" } else { "/ search" });
                 }
                 if state.sessions.total_matching > 1 {
+                    if state.frame.borrow().grid_columns > 1 {
+                        keys.push("←↑↓→ move");
+                    }
                     keys.push("j/k select");
                 }
             } else if !state.tasks.is_empty() {

@@ -14,6 +14,7 @@ pub mod fuel_views;
 pub mod local_apps;
 pub mod messaging_shepherd;
 pub mod missions;
+pub mod panel;
 pub mod pool_governor;
 pub mod portable_app;
 

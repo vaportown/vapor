@@ -24,6 +24,7 @@ pub mod landing;
 mod mission_commands;
 mod mission_shadow;
 mod missions;
+mod panel;
 mod prompt_history;
 mod routing_preview;
 mod selection_effects;

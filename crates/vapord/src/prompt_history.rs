@@ -30,6 +30,8 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .merge(summary_policy::routes())
         .route("/v1/history/prompts", get(read))
         .route("/v1/history/chapters", get(chapters::read))
+        .route("/v1/history/turn", get(chapters::media::turn))
+        .route("/v1/history/attachment", get(chapters::media::attachment))
         .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/apply", post(apply))
         .route("/v1/history/plan", post(plan))
@@ -433,6 +435,32 @@ mod tests {
             app.clone().oneshot(req)
         };
         let target = history::path(&state.database_path().unwrap());
+        let change = json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2});
+        assert_eq!(
+            send("/v1/history/auto-summaries", &token, change.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send("/v1/history/auto-summaries", "owner-fixture", change)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                "/v1/history/auto-summaries",
+                "owner-fixture",
+                json!({"action":"off"})
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK
+        );
         let reply = send("/v1/history/embed", "owner-fixture", json!({}))
             .await
             .unwrap();
@@ -547,6 +575,8 @@ mod tests {
             assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
             assert_eq!(meta.has_feature("history-session-summaries-v2"), expected);
             assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
+            assert_eq!(meta.has_feature("history-turn-original-v1"), expected);
+            assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected

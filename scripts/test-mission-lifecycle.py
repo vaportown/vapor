@@ -48,7 +48,7 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
-def replay(directory, spare=False, digest=False):
+def replay(directory, spare=False, digest=False, automatic=False):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
@@ -107,6 +107,8 @@ elif "--max-budget-usd" in args:
     result={"turn_summary":"Checked the sample.","chapter_summary":"The sample passed verification.",
         "chapter_title":"Sample verification","finalized_chapter":None,
         "starts_chapter":material["turn"]==1,"outcome":"done","asks":[]}
+    if material["turn"]==1 and (home/"missing-title").exists():
+        result["chapter_title"]=""
     if material["turn"]==2:
         result.update(turn_summary="The second sample passed.",chapter_title="Sample rerun",chapter_summary="The sample passed both checks.")
     if material["turn"]==3:
@@ -190,9 +192,9 @@ else:
                     return request(sock, "GET", "/v1/missions/sample")
                 def history():
                     return request(sock, "GET", "/v1/missions/sample/passes")["passes"]
-                if digest:
+                if digest or automatic:
                     runpy.run_path(str(Path(__file__).with_name("test-turn-system-mission.py")))["replay"](
-                        directory, home, env, sock, host, profile, seed_calibration, eventually, http["UnixHTTP"])
+                        directory, home, env, sock, host, profile, seed_calibration, eventually, http["UnixHTTP"], automatic=automatic)
                     return
                 if spare:
                     replay_spare(directory, home, env, sock, host, brief, profile)
@@ -225,7 +227,7 @@ else:
                     return passes[0] if passes and passes[0]["actual_microfuel"] is not None else None
                 completed=eventually(settled, "terminal wrapper and complete receipts did not settle", 75)
                 assert completed["state"] == "measured" and completed["actual_microfuel"] > 0
-                assert completed["price_basis"] == "models.dev/2026-12-06/standard-text-v1", completed
+                assert completed["price_basis"] == "models.dev/2026-12-13/standard-text-v1", completed
                 assert completed["checkpoint"]["goals"][0]["done"]
                 assert completed["routes"][0]["requested_model"] == "claude-fable-5"
                 assert completed["routes"][0]["observed_model"] == "claude-fable-5"
@@ -426,7 +428,7 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 
     receipt = eventually(measured, "qualified spare-capacity pass did not launch and settle", 75)
     assert receipt["actual_microfuel"] > 0, receipt
-    assert receipt["price_basis"] == "models.dev/2026-12-06/standard-text-v1", receipt
+    assert receipt["price_basis"] == "models.dev/2026-12-13/standard-text-v1", receipt
     assert receipt["routes"][0]["requested_model"] == receipt["routes"][0]["observed_model"] == "claude-fable-5", receipt
     assert len((home / "wrappers").read_text().splitlines()) == 1
     print("Verified calibrated spare-capacity launch and measured settlement. Stale usage, a distant reset, "
@@ -436,7 +438,7 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
-    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "all"), default="all")
+    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "all"), default="all")
     options = parser.parse_args()
     if options.case in ("lifecycle", "all"):
         replay(options.directory)
@@ -444,3 +446,5 @@ if __name__ == "__main__":
         replay(options.directory, spare=True)
     if options.case in ("digest", "all"):
         replay(options.directory, digest=True)
+    if options.case in ("automatic", "all"):
+        replay(options.directory, automatic=True)

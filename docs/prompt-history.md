@@ -51,7 +51,7 @@ The generation identifies the model revision, tokenizer, inference library, inpu
 ## Import native prompts
 
 <!-- claim[trail.bundle] -->
-Vapor ships with Trail 0.6.7. Run `vapor trail --version` to check the bundled reader.
+Vapor ships with Trail 0.6.10. Run `vapor trail --version` to check the bundled reader.
 
 <!-- claim[history.import] -->
 Run the command on the host that owns the sessions. The importer verifies the reader's release checksum and checks that the local daemon accepts your request. It uses Python 3.9 or later with SQLite support for reading a write-ahead log (WAL) in read-only mode. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
@@ -132,6 +132,23 @@ One model call produces a short turn summary, a chapter title, and a longer chap
 
 To recover a lost reply, [read the receipt](mission-actor.md#read-a-request-on-its-host). It records the model’s assessment, measured fuel, and price basis when available. It omits protected source text. An interruption with unknown usage leaves the reservation open for reconciliation. For a way to test the quality of these summaries, see [Evaluate turn and chapter decisions](turn-digest-evaluation.md).
 
+## Automatically summarize new conversations
+
+On a host that advertises `history-auto-summaries-v1`, the person can opt in locally. This works with the default Mission settings. Check your allowance first.
+
+```sh
+vapor history auto-summaries status
+vapor history auto-summaries on --source claude --daily-fuel 20 --turn-fuel 2
+```
+
+**Claude Sonnet receives the selected text.** The example covers local Claude conversations that start after you enable it. Choose `--source all` to also send selected text from Codex and Antigravity to Claude. The host checks the beginning of the conversation, even if the first turn appears in the index much later. Changing the settings starts a new eligibility period.
+
+After a completed turn, the host sends the scrubbed request and reply, attachment labels, turn number and up to two chapter summaries. It keeps media bytes local. Long turns include the beginning and end with a gap marker. A qualified helper with enough subscription capacity can update the turn and chapter summaries in one call. When a helper is unavailable, the reader can still show the previous chapter and a permitted reply excerpt. If a reserved automatic call loses its reply or returns unusable text, the host can retain a short, labeled excerpt after verifying the source again. Later turns can continue without paying to repeat the failed call.
+
+The example reserves two fuel per call and allows 20 fuel per UTC day. Status reports millionths of a fuel, including reservations with no receipt yet. The host releases any unused part of a reservation when it receives measured usage. Enabling summaries again preserves today's spending. A lost response leaves its reservation in place and blocks another call for that input.
+
+Use `vapor history auto-summaries off` to stop processing. A call already sent can still consume fuel. A late answer cannot publish after you turn summaries off. Existing summaries stay available until you [forget the session](#forget-a-session).
+
 ## Observe future turns
 
 A local person can ask a host to record which future turns qualify for a summary. Observation saves the exchange ID, source revision, and event sequence. It reserves zero fuel. The worker records an intent and stops before unattended vendor dispatch.
@@ -152,7 +169,7 @@ Each verified local session update wakes a worker. Each pass checks up to eight 
 
 Use `GET /v1/history/summary-grants/{id}` for the observed count and last processed event sequence. Send `DELETE` to the same path to withdraw permission and remove the intents. Forgetting the session or suppressing an exchange also withdraws the session grant.
 
-The one-turn helper requires the person’s authorization. Unattended delivery would need verification against a live provider, recovery in a labeled short-lived Rex pane, and tests of routing and spend on each subscription. Use the local API for these grants.
+Observation grants stay separate from [automatic summaries](#automatically-summarize-new-conversations). Creating an observation grant never authorizes a model call.
 
 ## Forget a session
 
@@ -178,10 +195,25 @@ Clients can discover each feature through `GET /v2/meta` on the local host.
 | Feature | How to read the result |
 | --- | --- |
 | `history-chapters-v1` | Each chapter has its first and last turn, a summary through the last turn, and a title if available. The latest chapter can name the session. |
+| `history-turn-original-v1` | Read a complete scrubbed reply and its attachment references. Request each captured attachment separately. |
 | `history-turn-completion-v1` | Add `"completion_only":true` with a current wrapper and omit `expand`. A ready result has the bound Trail session. `latest_completed` is null or names an exchange with its original finish time in Unix milliseconds, `ended_at_ms`. A bell can use that timestamp without reading the text. |
 | `history-session-summaries-v1` | Ask for the [visible rows](#read-summaries-for-visible-sessions) in one request. |
 
 For a collapsed chapter, the reply also includes the latest summarized turn. Set `expand` to the chapter’s `first_turn` to read the individual short summaries and canonical exchange IDs. An expanded chapter contains the latest turn only once, under `turns`. `pending_from` marks the first turn awaiting a verified summary.
+
+To read an original reply, supply the same three IDs, the returned `trail_session_id`, and the selected turn’s `turn` and `exchange_id`. Send these six fields together on standard input.
+
+```sh
+vapor history turn --query-stdin < selected-turn.json
+```
+
+A ready result contains `response`, `source_revision`, and an ordered `attachments` list. A reply can contain only media. Add the returned revision as `expected_revision` and one attachment’s `id` as `attachment_id` to the six fields above.
+
+```sh
+vapor history attachment --query-stdin < selected-attachment.json
+```
+
+The local host checks your access and the original turn on each request. It returns the attachment’s `media_type` and up to 12 MiB of captured bytes encoded in `base64`. Treat the content as untrusted. Keep it out of logs. Discard the result when the selection changes or the source becomes unavailable.
 
 The host needs to match the wrapper to its native conversation. For a Mission with several source segments, those segments must agree. Read the source or reason before choosing what to display.
 

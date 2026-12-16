@@ -295,6 +295,68 @@
       ],
       "review": "Try the commands in AGENTS.md with the CI release. Use the Field replay to compare the old and new heading with the reviewed export. Stage a new guide with words from a marked passage. Check the old and new locations, then move the selector and repeat. Stage a move from .md to .txt. Compare an exact move with an edited move and a move between registered guides. Probe the trigger, checkout, failure policy, and base commit. Check the installation path, minimum version, and output file. In a disposable copy, compare both affected reports and the required check after the rollback edit and a heading edit. Expire or remove the pro.monthly review. Change each fenced and inline command separately."
     },
+    "history.automatic": {
+      "dependsOn": ["trail.bundle"],
+      "maxAgeDays": 120,
+      "statement": "The local person can enable Claude Sonnet for eligible future conversations with separate per-turn and daily allowances. Observation grants never authorize model calls. Revocation prevents late publication and preserves measured charges.",
+      "sources": [
+        {"path": "crates/vapord/src/automatic_summaries.rs"},
+        {"path": "crates/vapor-store/src/mission_effects/automatic.rs"},
+        {"path": "crates/vapord/src/mission_digest.rs"},
+        {"path": "crates/vapor-providers/src/digest.rs"},
+        {"path": "crates/vapor/src/history_cli.rs", "contains": "[\"auto-summaries\", options @ ..] => {"},
+        {"path": "crates/vapord/src/events_v2.rs", "line": "\"history-auto-summaries-v1\","}
+      ],
+      "targets": [
+        {"path": "docs/prompt-history.md", "quote": "Automatically summarize new conversations"},
+        {"path": "docs/prompt-history.md", "quote": "On a host that advertises"},
+        {"path": "docs/prompt-history.md", "quote": "vapor history auto-summaries on --source"},
+        {"path": "docs/prompt-history.md", "quote": "**Claude Sonnet receives the selected text.**"},
+        {"path": "docs/prompt-history.md", "quote": "After a completed turn, the host sends"},
+        {"path": "docs/prompt-history.md", "quote": "The example reserves two fuel"},
+        {"path": "docs/prompt-history.md", "quote": "Use `vapor history auto-summaries off`"},
+        {"path": "docs/prompt-history.md", "quote": "Observation grants stay separate"},
+        {"path": "crates/vapor/src/guide.md", "quote": "The person can check `vapor history auto-summaries status`"}
+      ],
+      "review": "Run the synthetic automatic and digest cases. Verify that pre-consent conversations stay excluded, that two chapters appear without a per-turn grant, and that late costs settle without publishing after revocation."
+    },
+    "panel.tabs": {
+      "maxAgeDays": 120,
+      "statement": "A session can read its own tabs and conditionally replace their order, titles, references and focus request. A pin grants no content access.",
+      "sources": [
+        {"path": "crates/vapor-store/src/panel.rs"},
+        {"path": "crates/vapor-proto/src/panel.rs"},
+        {"path": "crates/vapord/src/panel.rs"},
+        {"path": "crates/vapor/src/panel.rs"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor panel read` in a session"}
+      ],
+      "review": "Check panel tests for restart, stale revision, session isolation and duplicate delivery. Verify the local client sends its session identity and changes cannot supply URLs as content targets."
+    },
+    "history.original": {
+      "dependsOn": ["trail.bundle"],
+      "maxAgeDays": 120,
+      "statement": "The local reader returns a scrubbed final reply with attachment references. A separate request checks the same turn revision before returning one captured attachment.",
+      "sources": [
+        {"path": "crates/vapor-proto/src/chapters/media.rs"},
+        {"path": "crates/vapord/src/chapter_media.rs"},
+        {"path": "crates/vapord/src/events_v2.rs", "line": "vapor_proto::chapters::ORIGINAL_FEATURE,"},
+        {"path": "crates/vapord/src/prompt_history.rs", "line": ".route(\"/v1/history/turn\", get(chapters::media::turn))"},
+        {"path": "crates/vapord/src/prompt_history.rs", "line": ".route(\"/v1/history/attachment\", get(chapters::media::attachment))"},
+        {"path": "crates/vapor/src/history_cli.rs", "range": {"start": "let mut original = None;", "end": "let mut pairs = Vec::new();"}},
+        {"path": "crates/vapor/src/history_cli.rs", "contains": "mode @ (\"prompts\" | \"chapters\" | \"turn\" | \"attachment\"),\n            \"--query-stdin\","}
+      ],
+      "targets": [
+        {"path": "docs/prompt-history.md", "quote": "| `history-turn-original-v1`", "context": "line"},
+        {"path": "docs/prompt-history.md", "quote": "To read an original reply,"},
+        {"path": "docs/prompt-history.md", "quote": "vapor history turn --query-stdin"},
+        {"path": "docs/prompt-history.md", "quote": "A ready result contains `response`"},
+        {"path": "docs/prompt-history.md", "quote": "vapor history attachment --query-stdin"},
+        {"path": "docs/prompt-history.md", "quote": "The local host checks your access"}
+      ],
+      "review": "Run the packaged chapter reader with a synthetic long reply and image. Check the six selection fields, missing and changed sources, a changed revision, session credentials, and withdrawal. Ensure the reply omits prompts and binary payloads."
+    },
     "history.import": {
       "dependsOn": ["trail.bundle"],
       "maxAgeDays": 120,
@@ -1995,15 +2057,15 @@
       "maxAgeDays": 365,
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 18.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 25.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 20.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 27.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 16.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 22.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 20.0},
-        {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 19.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 25.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 20.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 28.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 16.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 23.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 14.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 20.25},
+        {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.25},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def archive(target, stage):", "end": "if trail > config[\"trailExecutableMiB\"] * 1024**2:"}},
@@ -2022,7 +2084,7 @@
       "maxAgeDays": 365,
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 7.625},
+        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 8.0},
         {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 11.25},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
@@ -2287,8 +2349,8 @@
       "statement": "Vapor stages a versioned Trail reader beside the CLI. The staging script and history importer use the release checksums for the selected target.",
       "sources": [
         {"path": "scripts/stage-trail.sh", "range": {"start": "name=vapor-trail-$version", "end": "mv -f \"$stage\" \"$dest/$name\""}},
-        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.7\""},
-        {"path": "scripts/stage-trail.sh", "line": "version=0.6.7"},
+        {"path": "scripts/test-release-archive.py", "line": "assert subprocess.check_output([str(extracted / \"vapor\"), \"trail\", \"--version\"], text=True, timeout=10).strip() == \"vapor-trail 0.6.10\""},
+        {"path": "scripts/stage-trail.sh", "line": "version=0.6.10"},
         {"path": "scripts/trail-release.sha256"},
         {"path": "crates/vapor-providers/src/trail.rs", "range": {"start": "/// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.", "end": "if !path.is_file() {"}}
       ],
