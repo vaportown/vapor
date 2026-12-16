@@ -85,26 +85,22 @@ pub fn unit_relay_content(unit: &str) -> bool {
     unit.lines()
         .filter_map(|line| line.trim_start().strip_prefix("ExecStart"))
         .filter_map(|rest| rest.trim_start().strip_prefix('='))
-        .any(|command| {
-            arguments(command)
-                .iter()
-                .any(|arg| arg == "--relay-content")
-        })
+        .any(|command| crate::daemon::content_flag(arguments(command).iter().map(String::as_str)))
 }
 
 /// Splits an `ExecStart=` command into arguments, keeping a quoted value whole.
 fn arguments(command: &str) -> Vec<String> {
     let (mut args, mut current) = (Vec::new(), String::new());
-    let (mut quoted, mut started) = (false, false);
+    let (mut quoted, mut started) = (None, false);
     let mut chars = command.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '"' => {
-                quoted = !quoted;
+            '"' | '\'' if quoted.is_none_or(|open| open == ch) => {
+                quoted = quoted.xor(Some(ch));
                 started = true;
             }
-            '\\' if quoted => current.extend(chars.next()),
-            ch if ch.is_whitespace() && !quoted => {
+            '\\' if quoted == Some('"') => current.extend(chars.next()),
+            ch if ch.is_whitespace() && quoted.is_none() => {
                 if started {
                     args.push(std::mem::take(&mut current));
                     started = false;
@@ -356,6 +352,16 @@ echo "$*" >> "$HOME/calls"
         assert!(!unit_relay_content(&named));
         assert!(!unit_relay_content(
             "# ExecStart=vapord --relay --relay-content\n"
+        ));
+        // A state path that spells the flag is a value. A flag quoted by hand counts.
+        assert!(!unit_relay_content(
+            "ExecStart=/usr/bin/vapord --listen 127.0.0.1:7845 --state --relay-content --relay\n"
+        ));
+        assert!(unit_relay_content(
+            "ExecStart=/usr/bin/vapord --state '/home/dev/a b' --relay '--relay-content'\n"
+        ));
+        assert!(!unit_relay_content(
+            "ExecStart=/usr/bin/vapord --state '/home/dev/a --relay-content' --relay\n"
         ));
         assert!(!unit_relay_content("Description=--relay-content\n"));
         assert!(!unit_relay_content(""));

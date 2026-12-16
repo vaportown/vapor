@@ -192,6 +192,30 @@ async fn held_edits_that_appear_later_are_named_once_each_time() {
     tokio::join!(fx.sync(), drive);
 }
 
+// A queue that empties and fills again between two previews still names
+// the edits held after it.
+#[tokio::test(start_paused = true)]
+async fn held_edits_after_a_quick_upload_are_named_when_the_pause_ends() {
+    let fx = fixture();
+    let drive = async {
+        fx.exchanges(1).await;
+        fx.post();
+        tokio::time::sleep(HELD_CHECK + IDLE * 2).await;
+        assert_eq!(fx.notices(), 1);
+
+        fx.approve_queued();
+        fx.state.sync_wake().notify_one();
+        fx.exchanges(2).await;
+        tokio::time::sleep(IDLE * 2).await;
+        assert_eq!(fx.db.outbox_len().unwrap(), 0);
+        fx.post();
+        tokio::time::sleep(HELD_CHECK + IDLE * 2).await;
+        assert_eq!(fx.notices(), 2);
+        fx.stop.send(true).unwrap();
+    };
+    tokio::join!(fx.sync(), drive);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_device_mismatch_forgets_the_cached_device() {
     let fx = fixture();

@@ -156,7 +156,9 @@ fn failure(status: u16, path: &str, write: bool, body: &[u8]) -> String {
     let uploads = route == "/v2/sync/uploads" || route.starts_with("/v2/sync/uploads/");
     match status {
         401 | 403 => "Run this command as the person who owns the local daemon.".into(),
-        _ if uploads => uploads::failure(status, write, body),
+        // Only a choice leaves the uploads as they were. A pause takes effect
+        // before the reply is built, so its failure promises nothing.
+        _ if uploads => uploads::failure(status, write && route == "/v2/sync/uploads", body),
         404 => "The local daemon could not find that edit or command.".into(),
         409 => "The edit changed or cannot be retried. Read the latest status or answers.".into(),
         _ => format!("The local daemon returned HTTP {status}."),
@@ -443,7 +445,9 @@ mod tests {
         assert!(failure(410, uploads, true, &code("encrypted")).contains("Retrying will not"));
         // A read changes nothing, so it does not claim to have kept anything.
         assert!(!failure(503, uploads, false, &code("busy")).contains("unchanged"));
-        assert!(failure(503, "/v2/sync/uploads/pause", true, &code("moved")).contains("Restart"));
+        // A pause takes effect before its reply, so a failure there keeps no promise.
+        let paused = failure(503, "/v2/sync/uploads/pause", true, &code("moved"));
+        assert!(paused.contains("Restart") && !paused.contains("unchanged"));
 
         // A daemon from an earlier release, or a code this command does not know.
         let earlier =

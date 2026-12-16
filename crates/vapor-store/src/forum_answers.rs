@@ -355,6 +355,18 @@ pub(super) fn wake_ready(conn: &SqliteConn, question_id: &str) -> Result<(), Str
     Ok(())
 }
 
+/// A change to the approved uploads can turn a choice that waited for the
+/// relay into a local one. Schedule every Mission whose answer became ready.
+pub(crate) fn wake_local(conn: &SqliteConn) -> Result<(), String> {
+    conn.execute(
+        "UPDATE mission_records SET due=affordable_at WHERE waiting_question IS NOT NULL
+         AND EXISTS (SELECT 1 FROM _vapor_mission_answers a
+            WHERE a.id=waiting_question AND a.project=mission_records.project)",
+        &[],
+    )?;
+    Ok(())
+}
+
 impl VaporStore {
     /// Return no answer text on the queue health surface. A late competing
     /// answer can need review even when both writers received an applied receipt.
@@ -445,7 +457,8 @@ impl VaporStore {
                  AND table_name='questions' AND pk=?1 AND EXISTS
                  (SELECT 1 FROM _vapor_meta WHERE key='sync_account')
                  AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
-                    OR local_seq IN (SELECT local_seq FROM _vapor_upload_dispatch))",
+                    OR EXISTS (SELECT 1 FROM _vapor_upload_selection s
+                        WHERE s.local_seq=_vapor_outbox.local_seq AND s.approved))",
                     &[question_id.into()],
                 )?
                 .is_empty()

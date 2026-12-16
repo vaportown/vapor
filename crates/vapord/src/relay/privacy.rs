@@ -48,6 +48,8 @@ impl From<Refused> for String {
 // A wrapper can record "name.local" or a fully qualified name where the
 // daemon reads "name". The first label decides, compared without case. Two
 // names that each carry a domain other than "local" must share that domain.
+// A wrapper on another computer whose name has the same first label and no
+// domain is read as this host, so its lease is published under this host ID.
 fn same_machine(a: &str, b: &str) -> bool {
     fn split(name: &str) -> (&str, &str) {
         let name = name.trim_end_matches('.');

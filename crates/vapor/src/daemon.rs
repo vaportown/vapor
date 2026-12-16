@@ -75,7 +75,7 @@ pub fn relay_summary(mode: RelayMode) -> String {
     match mode {
         RelayMode::Off => "off. Run `vapor login` to link this host.",
         RelayMode::StatusOnly => {
-            "status only (--relay). Run `vapor daemon install --relay-content` to allow remote dispatch, Forum answers, and Mission steering."
+            "status only (--relay). `vapor daemon install --relay-content` allows remote dispatch, Forum answers, and Mission steering, and lets the relay read live prompts and paths."
         }
         RelayMode::Content => {
             "status and content (--relay --relay-content). The relay can read live prompts and paths. Run `vapor daemon install --no-relay-content` to share status only."
@@ -92,9 +92,25 @@ pub fn plist_relay_content(xml: &str) -> bool {
     let Some((arguments, _)) = after.split_once("</array>") else {
         return false;
     };
-    arguments
-        .lines()
-        .any(|line| line.trim() == "<string>--relay-content</string>")
+    content_flag(arguments.lines().filter_map(|line| {
+        line.trim()
+            .strip_prefix("<string>")?
+            .strip_suffix("</string>")
+    }))
+}
+
+/// Whether `vapord`'s arguments, in order, carry the content flag. The value
+/// after a flag that takes one is a value, whatever it spells.
+pub fn content_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--listen" | "--state" => drop(args.next()),
+            "--relay-content" => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Configuration rendered into `~/Library/LaunchAgents/town.vapor.vapord.plist`.
@@ -1011,6 +1027,15 @@ mod tests {
             "    <string>--relay-content</string>\n    <string>--listen</string>",
         );
         assert!(plist_relay_content(&by_hand));
+        // A state path that spells the flag is a value, in a plist and in a unit.
+        let value = render_launch_agent_plist(&LaunchAgentConfig {
+            state_path: PathBuf::from("--relay-content"),
+            ..sample_config()
+        });
+        assert!(value.contains("<string>--relay-content</string>"));
+        assert!(!plist_relay_content(&value));
+        assert!(!content_flag(["--listen", "--relay-content", "--relay"]));
+        assert!(content_flag(["--state", "--state", "--relay-content"]));
     }
 
     #[test]

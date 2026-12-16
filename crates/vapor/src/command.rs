@@ -705,7 +705,11 @@ where
                         opts.listen = next_flag_value(&mut iter, "--listen")?;
                     }
                     "--state" => {
-                        opts.state = Some(next_flag_value(&mut iter, "--state")?);
+                        let path = next_flag_value(&mut iter, "--state")?;
+                        if path.starts_with("--") {
+                            return Err("flag `--state` requires a path".into());
+                        }
+                        opts.state = Some(path);
                     }
                     "--force" => {
                         opts.force = true;
@@ -4324,6 +4328,8 @@ mod tests {
             assert!(relay(both).is_err(), "{both:?}");
         }
         assert!(relay(&["--relay"]).is_err());
+        // A forgotten path must not turn the next flag into the state file.
+        assert!(relay(&["--state", "--relay-content"]).is_err());
         assert_eq!(
             parse_args(vec_s(&["daemon", "start"])).unwrap(),
             Command::DaemonStart

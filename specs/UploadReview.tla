@@ -23,6 +23,13 @@
  * governs the rest. Every record queued in a category chosen for future
  * and not for queued is held until the next decision.
  *
+ * With "child" in Acts, record "b" is a child of record "a": a reply, an
+ * answer, or a facet whose source is "a". A hold on the parent record holds
+ * the child. A child also waits while the parent's own queued edit is not
+ * chosen for the child's category: the queued set decides when the parent's
+ * sequence is at or below the ceiling, and the future set decides otherwise.
+ * A choice that holds a child holds its parent record too.
+ *
  * A store that never adopted review sends its whole queue. Adoption is one
  * way. A moved or replaced database file authorizes nothing until restart.
  * The reopened store keeps its durable state here: another file at the same
@@ -34,9 +41,9 @@
  *
  * Acts names the optional parts a configuration turns on: "open" starts
  * the store before it adopted review, "unpinned" starts it with no pinned
- * identity, and "repair", "reuse", "defer", "identity", "cut", and "move"
- * enable the action of that name. Fault names the one rule a weakened
- * configuration leaves out.
+ * identity, "child" makes record "b" a child of record "a", and "repair",
+ * "reuse", "defer", "identity", "cut", and "move" enable the action of that
+ * name. Fault names the one rule a weakened configuration leaves out.
  *
  * `want` and `violation` are history variables. `want` records what the
  * person approved, taken from the preview they looked at and not from the
@@ -61,6 +68,9 @@ vars == <<queue, review, world, preview, helper, want, violation>>
 On(a) == a \in Acts
 Cats == {"sessions", "forum"}
 CatOf(r) == IF r = "c" THEN "forum" ELSE "sessions"
+\* The source of a record: its parent for a child, and itself otherwise.
+Src(r) == IF On("child") /\ r = "b" THEN "a" ELSE r
+ASSUME On("child") => {"a", "b"} \subseteq Recs
 Seqs == 1..MaxSeq
 MaxChanges == 1
 
@@ -192,7 +202,7 @@ Decide(q, f) ==
     /\ (q \cup f = {} \/ (~cut /\ idn # "none"))
     /\ grant' = [gen |-> grant.gen + 1, binding |-> idn, through |-> through,
                  queued |-> q, future |-> f, changes |-> 0]
-    /\ skip' = IF Fault = "skip" THEN {} ELSE held
+    /\ skip' = IF Fault = "skip" THEN {} ELSE held \cup {Src(r): r \in held}
     /\ forced' = {}
     /\ want' = [live |-> TRUE, idn |-> tok.idn, through |-> tok.through,
                 ok |-> {<<r, preview.rows[r][1], preview.rows[r][2]>>:
@@ -246,11 +256,24 @@ Mode == IF adopted THEN "reviewed" ELSE "open"
 FileOk == Fault = "moved" \/ ~moved
 Bound == Fault = "identity" \/ (idn # "none" /\ grant.binding = idn)
 
+\* The set that governs sequence s names category c.
+Chosen(s, c) ==
+    IF Fault = "merged" THEN InSet(c, grant.queued \cup grant.future)
+    ELSE IF s <= grant.through THEN InSet(c, grant.queued)
+    ELSE InSet(c, grant.future)
+
+\* A child waits while its parent record is held, and while the parent's
+\* own queued edit is not chosen for the child's category.
+ParentReady(r) ==
+    LET p == Src(r) IN
+    p # r =>
+        /\ Fault = "source" \/ p \notin skip
+        /\ Fault = "parent" \/ (row[p] # 0 => Chosen(row[p], CatOf(r)))
+
 Selected(r) ==
     /\ row[r] # 0 /\ r \notin skip
-    /\ IF Fault = "merged" THEN InSet(CatOf(r), grant.queued \cup grant.future)
-       ELSE IF row[r] <= grant.through THEN InSet(CatOf(r), grant.queued)
-       ELSE InSet(CatOf(r), grant.future)
+    /\ Chosen(row[r], CatOf(r))
+    /\ ParentReady(r)
 
 Dispatch(r) ==
     /\ row[r] # 0
@@ -286,6 +309,11 @@ Legit ==
        THEN <<staged.rec, staged.seq, staged.ver>> \in want.ok
        ELSE CatOf(staged.rec) \in want.future
 
+\* The staged edit is a child, and its parent's queued edit is held.
+Orphaned ==
+    LET p == Src(staged.rec) IN
+    p # staged.rec /\ row[p] # 0 /\ ~Selected(p)
+
 Verdict ==
     CASE cut -> "cut"
       [] moved -> "moved"
@@ -298,6 +326,7 @@ Verdict ==
       [] staged.gen # grant.gen -> "generation"
       [] ~Legit -> "unapproved"
       [] staged.rec \in want.declined -> "declined"
+      [] Orphaned -> "parent"
       [] OTHER -> violation
 
 HandOff ==
@@ -362,6 +391,8 @@ DeferredWaits == violation # "deferred"
 ReviewedOnceAdopted == violation # "unreviewed"
 \* Nothing is sent from a moved or replaced file.
 FileStops == violation # "moved"
+\* A child is not sent while its parent's queued edit is held.
+ParentFirst == violation # "parent"
 \* The ceiling never passes the highest previewed sequence.
 CeilingSeen == grant.through <= seen /\ seen <= high
 \* Adoption is one way.
@@ -381,4 +412,18 @@ NeverSplitDelivery ==
       /\ \E r \in Recs: row[r] > grant.through /\ ~Selected(r) /\ r \notin skip)
 \* A choice holds a record queued after the preview.
 NeverHeldLate == ~(\E r \in skip: row[r] > grant.through)
+\* A sequence above the highest previewed one is reused while the ID of a
+\* preview that counted an edit is outstanding.
+NeverReusedLate ==
+    [][~(/\ preview.live /\ seen > 0
+         /\ \E r \in Recs, s \in Seqs: s > seen /\ Reuse(r, s))]_vars
+\* A child whose own category is chosen waits for its parent's queued edit.
+NeverChildWaits ==
+    ~(\E r \in Recs: /\ row[r] # 0 /\ r \notin skip
+                     /\ Chosen(row[r], CatOf(r))
+                     /\ Src(r) \notin skip /\ ~ParentReady(r))
+\* A child goes out while its parent's queued edit is chosen.
+NeverChildDelivered ==
+    ~(/\ progress = "sent" /\ staged.mode = "reviewed"
+      /\ Src(staged.rec) # staged.rec /\ Selected(Src(staged.rec)))
 =============================================================================

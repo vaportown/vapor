@@ -228,7 +228,8 @@ fn initialize(conn: &SqliteConn) -> Result<(), String> {
         "INSERT OR IGNORE INTO _vapor_upload_grant(id) VALUES(1)",
         &[],
     )?;
-    Ok(())
+    // Adoption holds every queued edit, so a waiting choice became local.
+    crate::forum_answers::wake_local(conn)
 }
 
 const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
@@ -242,29 +243,44 @@ const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT 
 /// `CREATE ... IF NOT EXISTS` keeps the body a store was created with. Replace
 /// the compiled views and triggers whenever their text changes, so a later
 /// category or a corrected rule reaches every store at its next open.
-pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
+///
+/// `fresh` marks a database this open created: its bodies are this build's.
+pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
     let scripts = [
         include_str!("queue.sql"),
         include_str!("../forum_answers.sql"),
     ];
-    let version = hex_encode(&Sha256::digest([scripts[0], scripts[1], READY].concat()));
-    let stored = conn.query(
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let version = VERSION
+        .get_or_init(|| hex_encode(&Sha256::digest([scripts[0], scripts[1], READY].concat())));
+    let record = |conn: &SqliteConn| {
+        conn.execute_cached(
+            "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
+            &[version.as_str().into()],
+        )
+        .map(drop)
+    };
+    if fresh {
+        return record(conn);
+    }
+    let stored = conn.query_cached(
         "SELECT 1 FROM _vapor_meta WHERE key='upload_schema' AND value=?1",
         &[version.as_str().into()],
     )?;
     if !stored.is_empty() {
         return Ok(());
     }
-    conn.exec_batch(
-        "DROP TRIGGER IF EXISTS trg_upload_repair;
-         DROP TRIGGER IF EXISTS trg_upload_reuse;
-         DROP TRIGGER IF EXISTS trg_upload_ready;
-         DROP VIEW IF EXISTS _vapor_mission_answers;
-         DROP VIEW IF EXISTS _vapor_upload_dispatch;
-         DROP VIEW IF EXISTS _vapor_upload_selection;
-         DROP VIEW IF EXISTS _vapor_upload_sources;
-         DROP VIEW IF EXISTS _vapor_upload_categories;",
-    )?;
+    // Every view and trigger the scripts define, so none keeps an earlier body.
+    let mut drops = String::new();
+    for line in scripts.iter().chain([&READY]).flat_map(|sql| sql.lines()) {
+        let mut words = line.split_whitespace();
+        if let (Some("CREATE"), Some(kind @ ("VIEW" | "TRIGGER")), Some(name)) =
+            (words.next(), words.next(), words.nth(3))
+        {
+            drops.push_str(&format!("DROP {kind} IF EXISTS {name};"));
+        }
+    }
+    conn.exec_batch(&drops)?;
     if conn
         .query(
             "SELECT 1 FROM pragma_table_info('_vapor_upload_grant') WHERE name='seen'",
@@ -286,11 +302,7 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
     {
         conn.exec_batch(READY)?;
     }
-    conn.execute(
-        "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
-        &[version.as_str().into()],
-    )?;
-    Ok(())
+    record(conn)
 }
 
 const HIGH: &str = "coalesce((SELECT seq FROM sqlite_sequence WHERE name='_vapor_outbox'),0)";
@@ -485,6 +497,7 @@ impl VaporStore {
             if future != 0 {
                 conn.exec_batch(READY)?;
             }
+            crate::forum_answers::wake_local(conn)?;
             issue(conn)
         })
     }
@@ -496,13 +509,12 @@ impl VaporStore {
             initialize(conn)?;
             conn.execute(
                 "UPDATE _vapor_upload_grant SET binding=NULL,generation=hex(randomblob(32)),
-                 changes=0,queued=0,future=0 WHERE id=1 AND (binding IS NOT NULL
-                     OR EXISTS(SELECT 1 FROM _vapor_meta WHERE key='sync_account'))",
+                 changes=0,queued=0,future=0 WHERE id=1",
                 &[],
             )?;
             conn.execute("DELETE FROM _vapor_upload_skip", &[])?;
             conn.execute("DELETE FROM _vapor_upload_ready", &[])?;
-            Ok(())
+            crate::forum_answers::wake_local(conn)
         })?;
         // An unreadable destination must not roll back a withdrawal.
         guard.conn.with_tx(issue)

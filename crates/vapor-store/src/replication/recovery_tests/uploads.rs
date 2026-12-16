@@ -665,6 +665,10 @@ fn an_earlier_upload_schema_is_replaced_at_open() {
         "DROP TRIGGER trg_upload_repair; DROP TRIGGER trg_upload_reuse;
          DROP VIEW _vapor_upload_dispatch; DROP VIEW _vapor_upload_selection;
          DROP VIEW _vapor_mission_answers; DROP TABLE _vapor_upload_grant;
+         DROP VIEW _vapor_resolved_answers; DROP TRIGGER trg_claim_title_base;
+         CREATE VIEW _vapor_resolved_answers AS SELECT 1 AS stale;
+         CREATE TRIGGER trg_claim_title_base BEFORE UPDATE OF title ON plugin_forum__tasks
+         BEGIN SELECT 'stale'; END;
          CREATE TABLE _vapor_upload_grant (
             id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT,
             generation TEXT NOT NULL DEFAULT (hex(randomblob(32))),
@@ -680,7 +684,22 @@ fn an_earlier_upload_schema_is_replaced_at_open() {
          DELETE FROM _vapor_meta WHERE key='upload_schema';",
     )
     .unwrap();
+    // A database this open creates records the version without the replacement.
+    let recorded = |conn: &crate::SqliteConn| {
+        conn.query(
+            "SELECT value FROM _vapor_meta WHERE key='upload_schema'",
+            &[],
+        )
+        .unwrap()
+        .first()
+        .map(|row| row.get_string(0))
+    };
+    let created = crate::SqliteConn::open_in_memory().unwrap();
+    crate::migrate(&created).unwrap();
+    let current = recorded(&created);
+    assert!(current.is_some());
     let db = VaporStore::from_conn(conn, "writer").unwrap();
+    assert_eq!(recorded(&db.inner.lock().unwrap().conn), current);
     db.bind_sync_account("https://relay.invalid", "owner")
         .unwrap();
     ask(&db, "counted");
@@ -699,7 +718,8 @@ fn an_earlier_upload_schema_is_replaced_at_open() {
         .conn
         .query(
             "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%upload%' AND sql LIKE '%stale%'
-             OR name='_vapor_mission_answers' AND sql LIKE '%stale%'
+             OR name IN ('_vapor_mission_answers','_vapor_resolved_answers','trg_claim_title_base')
+                AND sql LIKE '%stale%'
              OR name='trg_upload_ready' AND sql NOT LIKE '%_vapor_upload_selection%'",
             &[],
         )
@@ -806,6 +826,61 @@ fn a_held_answer_choice_counts_as_local_until_forum_uploads_are_approved() {
     );
     db.pause_sync_uploads().unwrap();
     pick(&blue, &green, 6).unwrap();
+}
+
+// A choice approved for upload keeps its Mission waiting for the relay, also
+// while a retry is pending. A choice the review holds is local: the Mission
+// reads it and is scheduled when the hold begins.
+#[test]
+fn a_reviewed_store_blocks_a_mission_on_an_approved_choice_and_wakes_it_when_held() {
+    let (db, id, pending) = super::waiting_on_answer_choice(4_000_000_010);
+    let answer = || db.mission_question_answer("demo", &id).unwrap();
+    choose_uploads(&db, &[Forum], &[Forum]);
+    assert_eq!(answer(), None);
+    // The relay could not confirm the choice. The retry must keep blocking.
+    let page = run(&db, false, true, |_, _, _| {
+        Ok(json!({"accepted":1,"serverSeq":2}).to_string().into_bytes())
+    });
+    assert_eq!(page.write_error, None);
+    assert!(pending.local_seq > 0);
+    assert_eq!(db.sync_queue_status().unwrap().deferred, 1);
+    assert_eq!(answer(), None);
+    assert!(super::choose(&db, &id, "Blue", 4_000_000_011).is_err());
+    assert!(db.mission_admit("writer", 500).unwrap().is_none());
+
+    db.pause_sync_uploads().unwrap();
+    assert!(answer().is_some());
+    assert!(db.mission_admit("writer", 500).unwrap().is_some());
+
+    // Each way a waiting choice becomes local schedules its Mission.
+    for cause in 0..3 {
+        let (db, id, _) = super::waiting_on_answer_choice(4_000_000_010);
+        if cause > 0 {
+            choose_uploads(&db, &[Forum], &[Forum]);
+        }
+        assert_eq!(db.mission_question_answer("demo", &id).unwrap(), None);
+        assert!(db.mission_admit("writer", 500).unwrap().is_none());
+        match cause {
+            // The first preview adopts review, which holds the queue.
+            0 => db.sync_upload_preview().unwrap(),
+            1 => db.pause_sync_uploads().unwrap(),
+            _ => choose_uploads(&db, &[Sessions], &[]),
+        };
+        assert!(
+            db.mission_admit("writer", 500).unwrap().is_some(),
+            "cause {cause}"
+        );
+    }
+}
+
+// A pause retires every preview ID, also on a store with no account.
+#[test]
+fn a_pause_without_an_account_retires_the_preview_id() {
+    let db = VaporStore::open_in_memory("writer").unwrap();
+    ask(&db, "held");
+    let before = db.sync_upload_preview().unwrap().revision;
+    assert_ne!(db.pause_sync_uploads().unwrap().revision, before);
+    assert!(db.set_sync_uploads(&before, &[], &[]).is_err());
 }
 
 // A thread replaced after the choice waits with the future set. Its queued

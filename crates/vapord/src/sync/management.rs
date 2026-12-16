@@ -67,10 +67,24 @@ struct UploadChoice {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
-async fn preview(State(state): State<DaemonState>) -> Result<Json<UploadPreview>, StatusCode> {
-    with_store(state, VaporStore::sync_upload_preview)
-        .await
-        .map(Json)
+async fn preview(State(state): State<DaemonState>) -> Response {
+    reviewed(state, VaporStore::sync_upload_preview).await
+}
+
+/// Run one upload review call and name the cause of a failure by its code.
+async fn reviewed(
+    state: DaemonState,
+    work: impl FnOnce(&VaporStore) -> Result<UploadPreview, String> + Send + 'static,
+) -> Response {
+    let done =
+        crate::blocking::run(move || work(&state.vapor_store().map_err(|e| e.to_string())?)).await;
+    match done.unwrap_or_else(|_| Err(String::new())) {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => {
+            let (status, code) = refusal(&error);
+            (status, Json(json!({ "code": code }))).into_response()
+        }
+    }
 }
 
 /// Name the cause of a refused choice so the caller can say what to do next.
@@ -123,35 +137,20 @@ async fn choose(State(state): State<DaemonState>, Json(choice): Json<UploadChoic
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let store = state.clone();
-    let saved = match crate::blocking::run(move || {
-        store
-            .vapor_store()
-            .map_err(|e| e.to_string())?
-            .set_sync_uploads(&choice.revision, &choice.queued, &choice.future)
+    let reply = reviewed(state.clone(), move |store| {
+        store.set_sync_uploads(&choice.revision, &choice.queued, &choice.future)
     })
-    .await
-    .unwrap_or_else(|_| Err(String::new()))
-    {
-        Ok(saved) => saved,
-        Err(error) => {
-            let (status, code) = refusal(&error);
-            return (status, Json(json!({ "code": code }))).into_response();
-        }
-    };
-    state.sync_wake().notify_one();
-    Json(saved).into_response()
+    .await;
+    if reply.status() == StatusCode::OK {
+        state.sync_wake().notify_one();
+    }
+    reply
 }
 
 // Pausing must work even when edits arrive faster than the person can
 // review them. An already submitted request may finish.
-async fn pause(
-    State(state): State<DaemonState>,
-    Json(_): Json<Empty>,
-) -> Result<Json<UploadPreview>, StatusCode> {
-    with_store(state, VaporStore::pause_sync_uploads)
-        .await
-        .map(Json)
+async fn pause(State(state): State<DaemonState>, Json(_): Json<Empty>) -> Response {
+    reviewed(state, VaporStore::pause_sync_uploads).await
 }
 
 #[derive(serde::Deserialize)]
@@ -723,6 +722,20 @@ mod tests {
         assert_eq!(
             review.choose(&revision).await,
             (StatusCode::SERVICE_UNAVAILABLE, json!({"code":"moved"}))
+        );
+        // A preview and a pause name the same cause, so the CLI can say to restart.
+        let moved = (StatusCode::SERVICE_UNAVAILABLE, json!({"code":"moved"}));
+        assert_eq!(
+            review
+                .call(Request::get("/v2/sync/uploads"), Body::empty())
+                .await,
+            moved
+        );
+        assert_eq!(
+            review
+                .call(Request::post("/v2/sync/uploads/pause"), Body::from("{}"))
+                .await,
+            moved
         );
     }
 

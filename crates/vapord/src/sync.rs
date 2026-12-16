@@ -149,11 +149,16 @@ impl Held {
     /// Runs on every poll. A preview takes the write lock, so ask for one
     /// only after the queue or the approval changed, and never in a burst.
     fn poll(&mut self, db: &vapor_store::VaporStore) -> Option<String> {
+        let queue = db.sync_queue_status().ok()?;
+        // An emptied queue ends the wait, so edits held after it are named
+        // again even inside the pause between previews.
+        if queue.pending == 0 {
+            self.waiting = false;
+        }
         let now = tokio::time::Instant::now();
         if now < self.next {
             return None;
         }
-        let queue = db.sync_queue_status().ok()?;
         let approved = db.has_approved_ops().ok()?;
         let seen = Some((
             queue.pending,

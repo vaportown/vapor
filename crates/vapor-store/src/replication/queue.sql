@@ -112,6 +112,10 @@ SELECT q.local_seq, CASE WHEN q.source IS NULL THEN 0 ELSE q.category END AS cat
         AND q.source NOT IN (SELECT record FROM _vapor_upload_skip)
         -- A reply, answer, or facet waits while its parent's own queued edit
         -- waits, so the relay never receives a child without its parent.
+        -- The store keeps no record of what the relay holds, so the wait
+        -- also applies when an earlier form of the parent was sent: a reply
+        -- queued after a choice of queued edits alone moves its thread past
+        -- the choice and holds that thread's replies until the next choice.
         AND NOT EXISTS (SELECT 1 FROM _vapor_outbox p
             WHERE q.source<>q.record AND p.local_seq<>q.local_seq
             AND p.namespace=json_extract(q.source,'$[0]')
