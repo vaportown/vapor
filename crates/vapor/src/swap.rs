@@ -9669,44 +9669,99 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct FakeChild;
+
+    impl portable_pty::ChildKiller for FakeChild {
+        fn kill(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(FakeChild)
+        }
+    }
+
+    impl Child for FakeChild {
+        fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+        }
+
+        fn wait(&mut self) -> io::Result<portable_pty::ExitStatus> {
+            Ok(portable_pty::ExitStatus::with_exit_code(0))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
     fn idle_handoff_client() -> (LivePty, ScriptedReader, BufWriter, Pace) {
-        let dir = tempfile::tempdir().unwrap();
-        let account = claude_account("claude:fixture", dir.path(), AccountReadiness::Ready);
-        let spec = SpawnSpec {
-            program: "/usr/bin/true".into(),
-            argv: Vec::new(),
-            env: Vec::new(),
-            cwd: dir.path().to_string_lossy().into_owned(),
-            initial_prompt_via_queue: false,
-        };
-        let mut pty = LivePty::spawn(
-            &spec,
-            account,
-            ProviderKind::Claude,
-            TermSize {
+        let account = claude_account(
+            "claude:fixture",
+            Path::new("/nonexistent/vapor-idle-handoff-fixture"),
+            AccountReadiness::Ready,
+        );
+        let pair = native_pty_system()
+            .openpty(PtySize {
                 rows: 24,
                 cols: 100,
-            },
-            ClientIdentity {
-                session: "pending-menu",
-                ..Default::default()
-            },
-            None,
-            false,
-        )
-        .unwrap();
-        let _ = pty.child.wait().unwrap();
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        drop(pair.slave);
         let (tx, rx) = mpsc::channel();
-        pty.rx = rx;
-        // The script replaces the OS reader. Count each completed read,
-        // including a read whose output has not reached the channel yet.
-        pty.reads = Arc::new(AtomicU64::new(0));
-        let tx = ScriptedReader {
-            reads: Arc::clone(&pty.reads),
-            tx,
-        };
+        let wake_tx = tx.clone();
+        let reads = Arc::new(AtomicU64::new(0));
         let written = BufWriter::default();
-        pty.writer = Arc::new(Mutex::new(Box::new(written.clone())));
+        let now = Instant::now();
+        let mut pty = LivePty {
+            session_access: None,
+            native_id: vapor_providers::trail::new_claude_id(&[]),
+            trail_source: None,
+            conversation_source: None,
+            master: pair.master,
+            writer: Arc::new(Mutex::new(Box::new(written.clone()))),
+            child: Box::new(FakeChild),
+            rx,
+            wake_tx,
+            reads: Arc::clone(&reads),
+            absorbed_reads: 0,
+            eof_seen: false,
+            screen: VtScreen::new(24, 100, SCREEN_SCROLLBACK),
+            account,
+            provider: ProviderKind::Claude,
+            modes: TermModes::default(),
+            started: now,
+            started_at: SystemTime::now(),
+            last_output: now,
+            last_change: now,
+            approval_progress: None,
+            screen_digest: 0,
+            digest_epoch: 0,
+            native_status: false,
+            report_epoch: 0,
+            progress_seq: 0,
+            native_progress: None,
+            native_dialog_progress: None,
+            reported: None,
+            screen_reset: false,
+            blocked_handoff: None,
+            enters_written: Cell::new(0),
+            copier: AccountCopier::new(false, None, now, Pace::default()),
+            copy_watch: None,
+            known_conversations: None,
+            login_lookup: None,
+            placement: None,
+            redraw_restore: None,
+            resumed: None,
+            forks: false,
+            copy_asked_at: None,
+            choice_audit: Default::default(),
+            review_route: ReviewRoute::Terminal,
+        };
+        let tx = ScriptedReader { reads, tx };
         pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
         let pace = Pace {
             enter_delay: Duration::from_millis(1),
