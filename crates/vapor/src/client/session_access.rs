@@ -17,8 +17,8 @@ use vapor_os::local_reply::Listener;
 use vapor_os::secrets::{Zeroizing, fill_random};
 
 pub(crate) const LINK_ENV: &str = "VAPOR_SESSION_LINK_CREDENTIAL";
-pub(crate) const PENDING: &str = "Files and Forum are waiting for a session credential. Keep this session open and run 'vapor files ls' after the host connects.";
-pub(crate) const MISSING: &str = "This session started without access to the host. Files and Forum need a session credential. Keep your work open and use a new Vapor session on this host for delivery.";
+pub(crate) const PENDING: &str = "The session is waiting for a session credential. Keep this session open and run 'vapor files ls' after the host connects.";
+pub(crate) const MISSING: &str = "This session started without access to the host. Delivery needs a session credential. Keep your work open and use a new Vapor session on this host for delivery.";
 const MISMATCH: &str = "Vapor could not verify this session’s connection to the host. Run the command from the original session on its host.";
 const MAX_PACKET: u64 = 256;
 
@@ -207,7 +207,7 @@ impl Drop for Active {
     }
 }
 
-/// Only the Files and Forum transports consult this link. An explicitly
+/// The Files, Forum, panel and Links clients consult this link. An explicitly
 /// empty credential stays a refusal. A missing link keeps old clients working.
 pub(crate) async fn for_delivery(ep: &DaemonEndpoint) -> Result<Zeroizing<String>, String> {
     if !ep.is_local() {

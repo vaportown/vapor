@@ -174,6 +174,29 @@ impl SearchIndex {
         now_ms: u64,
         host: &str,
     ) -> Result<SearchPage, SearchError> {
+        self.query_scoped(query, vector, now_ms, host, false)
+    }
+
+    /// Filter before ranking. Questions and decisions share the Post document
+    /// kind but do not have a thread cursor, so cannot displace readable hits.
+    pub fn forum_posts(
+        &self,
+        query: &SearchQuery,
+        vector: Option<QueryVector<'_>>,
+        now_ms: u64,
+        host: &str,
+    ) -> Result<SearchPage, SearchError> {
+        self.query_scoped(query, vector, now_ms, host, true)
+    }
+
+    fn query_scoped(
+        &self,
+        query: &SearchQuery,
+        vector: Option<QueryVector<'_>>,
+        now_ms: u64,
+        host: &str,
+        posts_only: bool,
+    ) -> Result<SearchPage, SearchError> {
         let invalid = |m: String| Err(SearchError::Invalid(m));
         if query.v != SEARCH_WIRE_VERSION {
             return invalid(format!("unsupported search query version {}", query.v));
@@ -199,7 +222,10 @@ impl SearchIndex {
         let ranking: &Ranking = &RANKING_V1;
         let limit = query.limit as usize;
         let want = offset + limit;
-        let (filter, params) = filter_sql(query);
+        let (mut filter, params) = filter_sql(query);
+        if posts_only {
+            filter += " AND d.source_kind = 'forum_post'";
+        }
         let with = |extra: &[SqlVal]| -> Vec<SqlVal> {
             let mut all = params.clone();
             all.extend_from_slice(extra);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Authenticated native workspace endpoints. SQLite and plugin evaluation run outside Tokio workers.
+mod post_search;
 use crate::DaemonState;
 use axum::{
     Json, Router,
@@ -28,6 +29,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/v1/forum/snapshot", get(snapshot))
         .route("/v1/forum/threads", get(threads))
         .route("/v1/forum/search", get(search))
+        .route("/v1/forum/search/posts", get(post_search::search))
         .route(
             "/v1/search/media",
             post(index_media).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -1117,7 +1119,11 @@ mod tests {
         assert!(decode_embeddings(&serde_json::to_vec(&reply).unwrap(), 1, &[0], None).is_some());
     }
 
-    async fn call(app: &Router, path: &str, input: Option<Value>) -> (StatusCode, Bytes) {
+    pub(super) async fn call(
+        app: &Router,
+        path: &str,
+        input: Option<Value>,
+    ) -> (StatusCode, Bytes) {
         let mut request = Request::builder()
             .uri(path)
             .header("authorization", "Bearer local-test");

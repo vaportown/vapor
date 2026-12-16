@@ -415,6 +415,10 @@ fn handle_event(
             state.paste_reply(&text);
             vec![]
         }
+        Event::Paste(text) if state.editing_reader() => {
+            state.paste_reading(&text);
+            vec![]
+        }
         Event::Paste(text) if state.apps.is_some() => {
             if let Some(apps) = &mut state.apps {
                 apps.paste(&text);

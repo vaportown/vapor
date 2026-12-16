@@ -21,6 +21,7 @@ pub enum App {
     Browser,
     Music,
     Links,
+    Notes,
     Files,
     Custom,
 }

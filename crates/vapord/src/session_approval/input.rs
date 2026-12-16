@@ -13,7 +13,43 @@ use vapor_proto::{
 };
 use vapor_store::{VaporStore, selection_effects::Refusal};
 
+// Pending keys stay in the live recipient's memory. Losing that recipient
+// or receiving an ambiguous receipt cannot save a draft.
+struct Candidate {
+    request: String,
+    epoch: u64,
+    selection: vapor_library::capture::Selection,
+}
+
+impl Sessions {
+    pub(crate) fn reading_choices(
+        &self,
+        scope: &vapor_store::reading::Scope,
+        epoch: u64,
+    ) -> Vec<String> {
+        let Ok(sessions) = self.0.lock() else {
+            return vec![];
+        };
+        sessions
+            .values()
+            .find_map(|live| {
+                if scope.kind != "session"
+                    || live.subject.host_id != scope.host
+                    || live.subject.task_id != scope.id
+                    || live.seen.elapsed() >= FRESH
+                {
+                    return None;
+                }
+                let (version, urls) = live.input.as_ref()?.choices.as_ref()?;
+                (*version == epoch).then(|| urls.clone())
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub(super) struct Offer {
+    candidate: Option<Candidate>,
+    choices: Option<(u64, Vec<String>)>,
     target: Target,
     lease: LeaseToken,
     wrapper_generation: String,
@@ -219,6 +255,8 @@ async fn handle(
                         };
                         db.register_input_target(&target, now).map_err(storage)?;
                         live.input = Some(Offer {
+                            candidate: None,
+                            choices: None,
                             target,
                             lease: lease.token,
                             wrapper_generation: generation,
@@ -344,14 +382,64 @@ impl Offer {
                     .map_err(|_| Error::SERVICE_UNAVAILABLE)?
                     .map_err(storage)?;
                 self.reply = None;
+                if let Some(turn) = &claim {
+                    use vapor_library::capture::{self, Source};
+                    self.candidate = db
+                        .reading_enabled(&self.target.subject.host_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|epoch| {
+                            let selection = capture::select(&turn.text, Source::SentByPerson, true);
+                            (!selection.items.is_empty()).then(|| Candidate {
+                                request: turn.request_id.clone(),
+                                epoch,
+                                selection,
+                            })
+                        });
+                }
                 self.waiting = claim.is_some();
                 self.idle = claim.is_none();
                 Ok(answer(claim))
             }
-            Action::Settle(done) => db
-                .settle_input(&self.target, &done)
-                .map(answer)
-                .map_err(storage),
+            Action::Settle(done) => {
+                use vapor_library::capture::Decision;
+                let receipt = db.settle_input(&self.target, &done).map_err(storage)?;
+                if self
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|v| v.request == receipt.request_id)
+                    && let Some(pending) = self.candidate.take()
+                    && receipt.phase == Phase::Submitted
+                {
+                    let subject = &self.target.subject;
+                    let scope = vapor_store::reading::Scope {
+                        host: subject.host_id.clone(),
+                        kind: "session".into(),
+                        id: subject.task_id.clone(),
+                    };
+                    // Capturing a URL is secondary. Never replay an accepted
+                    // prompt when the library is full or its policy changed.
+                    match pending.selection.decision {
+                        Decision::Save => {
+                            let _ =
+                                db.reading_capture(&scope, &pending.selection, pending.epoch, now);
+                        }
+                        Decision::Choose => {
+                            self.choices = Some((
+                                pending.epoch,
+                                pending
+                                    .selection
+                                    .items
+                                    .iter()
+                                    .map(|v| v.canonical_url().as_str().to_owned())
+                                    .collect(),
+                            ));
+                        }
+                        Decision::Ignore => {}
+                    }
+                }
+                Ok(answer(receipt))
+            }
         }
     }
 }
@@ -479,8 +567,18 @@ mod tests {
         assert_eq!(offered["idle"], false);
         let id = "a".repeat(32);
         assert_eq!(offered["prompt_revision"], 1);
+        // spec[verify library.capture.prompt-links+2]
+        use vapor_store::reading::{Filter, Scope};
+        let db = state.vapor_store().unwrap();
+        let scope = Scope {
+            host: subject["host_id"].as_str().unwrap().into(),
+            kind: "session".into(),
+            id: subject["task_id"].as_str().unwrap().into(),
+        };
+        db.set_reading_enabled(&scope.host, true).unwrap();
+        let links = || db.reading_list(&scope, &Filter::default()).unwrap().len();
         let mut send = json!({"request_id":id,"target":offered["target"],
-            "prompt_revision":offered["prompt_revision"],"text":"Keep  both examples","timing":"reply"});
+            "prompt_revision":offered["prompt_revision"],"text":"Keep  both examples https://example.org/a https://example.org/b","timing":"reply"});
         assert_eq!(call("send", person, &send).await.0, StatusCode::CONFLICT);
         send["timing"] = json!("queue");
         for _ in 0..2 {
@@ -510,7 +608,10 @@ mod tests {
         let ready = frame(true, 2);
         let (code, claimed) = call("receive", &second, &ready).await;
         assert_eq!(code, StatusCode::OK);
-        assert_eq!(claimed["text"], "Keep  both examples");
+        assert_eq!(
+            claimed["text"],
+            "Keep  both examples https://example.org/a https://example.org/b"
+        );
         assert_eq!(claimed["request_id"], id);
         for replay in [&ready, &busy] {
             assert_eq!(
@@ -523,10 +624,15 @@ mod tests {
             call("status", person, &key).await.1["phase"],
             "outcome_unknown"
         );
+        assert_eq!(links(), 0);
         let done = json!({"request_id":id,"observation":"submitted"});
         assert_eq!(call("settle", &first, &done).await.0, StatusCode::NOT_FOUND);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
         assert_eq!(call("cancel", person, &key).await.1["phase"], "submitted");
+        assert_eq!(links(), 2);
+        assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
+        assert_eq!(links(), 2);
+        db.set_reading_enabled(&scope.host, false).unwrap();
         let mut revision = 4;
         assert_eq!(
             call("receive", &second, &frame(true, revision)).await,

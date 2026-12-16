@@ -984,6 +984,56 @@
       "after": "For a collapsed chapter, each reply also includes",
       "expect": []
     },
+    "links.saved-source": {
+      "path": "crates/vapor-store/src/reading.rs",
+      "before": "if enabled(db, &scope.host)? != Some(epoch)",
+      "after": "if false",
+      "expect": [
+        "links.saved"
+      ],
+      "expectBroken": []
+    },
+    "links.saved-doc": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Saving does not fetch the page.",
+      "after": "Saving fetches the page.",
+      "expect": [
+        "links.saved"
+      ]
+    },
+    "links.saved-control": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "For a collapsed chapter, the reply also includes",
+      "after": "For a collapsed chapter, each reply also includes",
+      "expect": []
+    },
+    "notes.private-source": {
+      "path": "crates/vapor-store/src/meeting_notes.rs",
+      "before": "self.transcript.len() <= 1024 * 1024",
+      "after": "self.transcript.len() <= 4096",
+      "expect": [
+        "notes.private"
+      ],
+      "expectBroken": []
+    },
+    "notes.private-doc": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Closing the tab leaves the note in place.",
+      "after": "Closing the tab deletes the note.",
+      "expect": [
+        "notes.private"
+      ]
+    },
+    "notes.private-control": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "For a collapsed chapter, the reply also includes",
+      "after": "For a collapsed chapter, each reply also includes",
+      "expect": []
+    },
     "panel.tabs-source": {
       "path": "crates/vapor-store/src/panel.rs",
       "before": "if next.revision != panel.revision",

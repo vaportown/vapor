@@ -1,0 +1,774 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Session and mission reading tabs. Save a transcript only on an explicit
+//! confirmation. No note contents or private URLs belong in shared tab titles.
+
+mod microphone;
+mod view;
+pub(super) use view::tail;
+
+use super::{App, Control, Kind, Shared, Subject, TuiState};
+use crate::{app::original::Reading, document::Document, forum_panel::clean};
+use crossterm::event::{KeyCode as Key, KeyModifiers as Mods};
+use ratatui::style::Style;
+use serde_json::{Value, json};
+use std::{cell::RefCell, sync::Arc};
+
+const MAX_TEXT: usize = 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Query {
+    subject: Subject,
+    action: Action,
+}
+
+// Requests and editors contain private text. Never include it in debug output.
+impl std::fmt::Debug for Query {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Query").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Action {
+    List(App, Filter),
+    Open(App, String, usize),
+    Choices,
+    SaveLink(String),
+    SaveNote(Arc<Note>),
+}
+
+#[derive(Clone, PartialEq, Eq, Default)]
+struct Filter {
+    q: String,
+    meaning: bool,
+    format: Option<&'static str>,
+    kept: Option<bool>,
+    offset: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, Default)]
+struct Note {
+    id: String,
+    title: String,
+    transcript: String,
+    started_at: Option<u64>,
+    duration_secs: Option<u64>,
+}
+
+impl Query {
+    // spec[impl library.reader.search]
+    pub fn post(&self) -> Option<(&'static str, Vec<u8>)> {
+        let s = &self.subject;
+        let (path, body) = match &self.action {
+            Action::List(App::Notes, f) => {
+                ("/v1/notes/list", json!({"subject":s,"offset":f.offset}))
+            }
+            Action::List(App::Links, f) => (
+                if f.q.is_empty() {
+                    "/v1/links/list"
+                } else {
+                    "/v1/links/search"
+                },
+                json!({"subject":s,"semantic":f.meaning && !f.q.is_empty(),"filter":{"q":f.q,"format":f.format,"kept":f.kept,"offset":f.offset,"limit":25}}),
+            ),
+            Action::Open(App::Notes, id, _) => ("/v1/notes/read", json!({"subject":s,"id":id})),
+            Action::Open(App::Links, id, _) => ("/v1/links/read", json!({"subject":s,"id":id})),
+            Action::Choices => ("/v1/links/choices", json!({"subject":s})),
+            Action::SaveLink(url) => ("/v1/links/save", json!({"subject":s,"url":url})),
+            Action::SaveNote(note) => (
+                "/v1/notes/save",
+                json!({"subject":s,"id":note.id,"title":note.title,"source":"terminal","started_at":note.started_at,"duration_secs":note.duration_secs,"transcript":note.transcript}),
+            ),
+            _ => return None,
+        };
+        let bytes = serde_json::to_vec(&body).ok()?;
+        (bytes.len() <= 2 * MAX_TEXT).then_some((path, bytes))
+    }
+
+    pub fn answer(&self, bytes: &[u8]) -> Option<Answer> {
+        if bytes.len() > 3 * MAX_TEXT {
+            return None;
+        }
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        self.decode(&value)
+            .map(|data| Answer(data, value["mode"] == "semantic"))
+    }
+
+    fn note(&self, row: &Value) -> Option<Row> {
+        if row["subject"] != json!(self.subject) {
+            return None;
+        }
+        let mut info = clean(row["source"].as_str()?, false);
+        if let Some(seconds) = row["duration_secs"].as_u64() {
+            info.push_str(&format!(" · {}m {:02}s", seconds / 60, seconds % 60));
+        }
+        let at = row["started_at"]
+            .as_u64()
+            .or_else(|| row["created_at"].as_u64())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let minutes = now.saturating_sub(at) / 60;
+        let age = match minutes {
+            0 => "now".to_string(),
+            1..=59 => format!("{minutes}m ago"),
+            60..=1439 => format!("{}h ago", minutes / 60),
+            _ => format!("{}d ago", minutes / 1440),
+        };
+        info.push_str(&format!(" · {age}"));
+        Some(Row {
+            id: id(row)?,
+            title: clean(row["title"].as_str()?, false),
+            info,
+            page: 0,
+        })
+    }
+
+    fn decode(&self, v: &Value) -> Option<Data> {
+        let (app, asked, page) = match &self.action {
+            Action::Choices => {
+                let rows = v["urls"]
+                    .as_array()?
+                    .iter()
+                    .take(256)
+                    .map(|s| {
+                        let url = s.as_str()?;
+                        if !(url.starts_with("https://") || url.starts_with("http://"))
+                            || url.len() > 8192
+                            || clean(url, false) != url
+                        {
+                            return None;
+                        }
+                        Some(Row {
+                            id: url.into(),
+                            title: url.into(),
+                            info: String::new(),
+                            page: 0,
+                        })
+                    })
+                    .collect::<Option<_>>()?;
+                return Some(Data::Rows(rows));
+            }
+            Action::List(App::Notes, _) => {
+                return Some(Data::Rows(
+                    v["notes"]
+                        .as_array()?
+                        .iter()
+                        .take(100)
+                        .map(|n| self.note(n))
+                        .collect::<Option<_>>()?,
+                ));
+            }
+            Action::List(App::Links, _) => {
+                let rows = v["hits"]
+                    .as_array()?
+                    .iter()
+                    .take(25)
+                    .map(|hit| {
+                        let item = &hit["item"];
+                        let page = hit["page"]
+                            .as_u64()
+                            .unwrap_or(1)
+                            .saturating_sub(1)
+                            .min(1023) as usize;
+                        let fmt = if item["format"] == "pdf" {
+                            format!("PDF p{}", page + 1)
+                        } else {
+                            "Article".into()
+                        };
+                        let title = marked_title(item)?;
+                        let excerpt = hit["excerpt"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| item["url"].as_str())?;
+                        Some(Row {
+                            id: id(item)?,
+                            title: format!("{fmt} · {title}"),
+                            info: clean(excerpt, false),
+                            page,
+                        })
+                    })
+                    .collect::<Option<_>>()?;
+                return Some(Data::Rows(rows));
+            }
+            Action::Open(app, asked, page) => (*app, Some(asked), *page),
+            Action::SaveNote(note) => {
+                if v["title"] != note.title
+                    || v["transcript"] != note.transcript
+                    || v["source"] != "terminal"
+                {
+                    return None;
+                }
+                (App::Notes, Some(&note.id), 0)
+            }
+            Action::SaveLink(_) => {
+                if v["kept"] != true {
+                    return None;
+                }
+                (App::Links, None, 0)
+            }
+            _ => return None,
+        };
+        let id = id(v)?;
+        if asked.is_some_and(|a| a != &id) {
+            return None;
+        }
+        let mut title = marked_title(v)?;
+        let (doc, pages) = if app == App::Notes {
+            let row = self.note(v)?;
+            title.push_str(&format!(" · {}", row.info));
+            let text = v["transcript"].as_str()?;
+            if text.len() > MAX_TEXT || text.trim().is_empty() {
+                return None;
+            }
+            let mut doc = Document::default();
+            doc.push(&clean(text, true), Style::default());
+            (doc, 1)
+        } else {
+            let text = v["markdown"].as_str()?;
+            if text.len() > MAX_TEXT {
+                return None;
+            }
+            let pages = if v["format"] == "pdf" {
+                text.split('\u{c}').collect::<Vec<_>>()
+            } else {
+                vec![text]
+            };
+            if pages.len() > 1024 {
+                return None;
+            }
+            let body = pages.get(page)?;
+            let url = clean(v["url"].as_str()?, false);
+            let summary = clean(v["summary"].as_str()?, true);
+            let intro = if !summary.is_empty() && page == 0 {
+                format!("✦ {summary}\n\n")
+            } else {
+                String::new()
+            };
+            let body = if body.trim().is_empty() {
+                "Text unavailable for this page."
+            } else {
+                body
+            };
+            (
+                Document::read(&format!("{intro}{}\n\n{url}", clean(body, true))),
+                pages.len(),
+            )
+        };
+        Some(Data::Page(Page {
+            id,
+            title,
+            doc: Arc::new(doc),
+            page,
+            pages,
+        }))
+    }
+}
+
+fn marked_title(row: &Value) -> Option<String> {
+    let label = if row["proposal_for"].is_string() {
+        "Suggested edit · "
+    } else if row["kept"] == false {
+        "Unsaved · "
+    } else {
+        ""
+    };
+    Some(format!("{label}{}", clean(row["title"].as_str()?, false)))
+}
+fn id(row: &Value) -> Option<String> {
+    let id = row["id"].as_str()?;
+    (!id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)))
+    .then(|| id.into())
+}
+
+pub struct Answer(Data, bool);
+enum Data {
+    Rows(Vec<Row>),
+    Page(Page),
+}
+
+#[derive(Clone)]
+struct Row {
+    id: String,
+    title: String,
+    info: String,
+    page: usize,
+}
+
+#[derive(Clone)]
+struct Page {
+    id: String,
+    title: String,
+    doc: Arc<Document>,
+    page: usize,
+    pages: usize,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Reader {
+    mic: microphone::Microphone,
+    semantic: bool,
+    filter: Filter,
+    rows: Vec<Row>,
+    selected: usize,
+    choices: bool,
+    page: Option<Page>,
+    scroll: RefCell<Reading>,
+    editing: Option<Edit>,
+    busy: bool,
+    retry: Option<Action>,
+    notice: Option<&'static str>,
+}
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reader").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+enum Edit {
+    Search(String),
+    Meeting {
+        note: Arc<Note>,
+        body: bool,
+        frozen: bool,
+    },
+    Confirm(String),
+}
+
+fn fresh_id() -> Option<String> {
+    let mut bytes = [0; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).ok()?;
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+impl Shared {
+    fn fetch(&mut self, action: Action) {
+        let Some(owner) = self.owner.as_ref() else {
+            return;
+        };
+        if matches!(self.pending.as_deref(), Some(super::Request::Set(_)))
+            || matches!(self.next, Some(super::Request::Set(_)))
+        {
+            return;
+        }
+        if matches!(action, Action::SaveNote(_) | Action::SaveLink(_)) && self.reader.busy {
+            return;
+        }
+        self.pending = None;
+        self.error = None;
+        self.reader.busy = true;
+        self.reader.retry = None;
+        self.reader.notice = None;
+        self.reader.rows.clear();
+        self.reader.page = None;
+        self.reader.choices = matches!(action, Action::Choices);
+        self.next = Some(super::Request::Reader(Query {
+            subject: owner.subject.clone(),
+            action,
+        }));
+    }
+
+    fn list(&mut self, app: App) {
+        self.fetch(Action::List(app, self.reader.filter.clone()))
+    }
+
+    // spec[impl app.notes.open]
+    pub(super) fn read_tab(&mut self, app: App, target: Option<String>) {
+        if app == App::Notes
+            && self
+                .owner
+                .as_ref()
+                .is_none_or(|o| o.subject.kind != Kind::Session)
+        {
+            self.reader.notice = Some("Open a session for meeting notes");
+            return;
+        }
+        if let Some(id) = target {
+            self.fetch(Action::Open(app, id, 0))
+        } else {
+            self.list(app)
+        }
+    }
+
+    pub(super) fn refresh_reading(&mut self) {
+        if self.reader.busy || self.reader.editing() || self.next.is_some() || self.picker.is_some()
+        {
+            return;
+        }
+        let Some(app @ (App::Notes | App::Links)) = self.active().map(|tab| tab.app) else {
+            return;
+        };
+        let Some(owner) = &self.owner else { return };
+        let Some(open) = self.reader.page.as_ref() else {
+            return;
+        };
+        self.next = Some(super::Request::Reader(Query {
+            subject: owner.subject.clone(),
+            action: Action::Open(app, open.id.clone(), open.page),
+        }));
+    }
+
+    pub(super) fn receive_reading(&mut self, q: &Query, answer: Option<Answer>) {
+        let r = &mut self.reader;
+        r.busy = false;
+        r.semantic = answer.as_ref().is_some_and(|a| a.1);
+        match answer.map(|a| a.0) {
+            Some(Data::Rows(rows)) => {
+                r.selected = r.selected.min(rows.len().saturating_sub(1));
+                r.rows = rows;
+            }
+            Some(Data::Page(page)) => {
+                let id = page.id.clone();
+                if !r.page.as_ref().is_some_and(|prior| {
+                    prior.id == id && prior.page == page.page && prior.doc.text() == page.doc.text()
+                }) {
+                    r.page = Some(page);
+                    r.scroll = RefCell::default();
+                } else if let Some(old) = r.page.as_mut() {
+                    old.pages = page.pages;
+                    old.title = page.title;
+                }
+                r.editing = None;
+                if matches!(q.action, Action::SaveNote(_) | Action::SaveLink(_)) {
+                    self.edit(|panel, i| {
+                        if let Some(tab) = panel.tabs.get_mut(i) {
+                            tab.target = Some(id);
+                            tab.pinned = true;
+                            panel.focus = Some(tab.id.clone());
+                        }
+                    });
+                }
+            }
+            None => {
+                r.page = None;
+                r.notice = Some(match &q.action {
+                    Action::SaveNote(_) => "Save unconfirmed · Ctrl-S retry",
+                    Action::SaveLink(_) => "Save unconfirmed · Enter retries",
+                    _ => {
+                        r.retry = Some(q.action.clone());
+                        "Unavailable · Esc list · r retry"
+                    }
+                });
+            }
+        }
+    }
+
+    pub(super) fn open_row(&mut self, app: App, index: usize) {
+        let Some(row) = self.reader.rows.get(index) else {
+            return;
+        };
+        self.reader.selected = index;
+        if self.reader.choices {
+            self.reader.editing = Some(Edit::Confirm(row.id.clone()))
+        } else {
+            self.fetch(Action::Open(app, row.id.clone(), row.page))
+        }
+    }
+
+    pub(super) fn reader_key(&mut self, key: Key) -> bool {
+        let Some(app) = self.active().map(|tab| tab.app) else {
+            return false;
+        };
+        let notes = app == App::Notes;
+        if notes
+            && self
+                .owner
+                .as_ref()
+                .is_none_or(|o| o.subject.kind != Kind::Session)
+        {
+            return false;
+        }
+        let r = &mut self.reader;
+        if key == Key::Char('r')
+            && let Some(action) = r.retry.take()
+        {
+            self.fetch(action);
+            return true;
+        }
+        if key == Key::Esc && (r.page.is_some() || r.choices || r.notice.is_some()) {
+            self.list(app);
+            return true;
+        }
+        if let Some(p) = &r.page {
+            let page = match key {
+                Key::Char('>') if p.page + 1 < p.pages => p.page + 1,
+                Key::Char('<') if p.page > 0 => p.page - 1,
+                Key::Char('r') => p.page,
+                _ => return r.scroll.borrow_mut().key(key),
+            };
+            let id = p.id.clone();
+            self.fetch(Action::Open(app, id, page));
+            return true;
+        }
+        if r.busy {
+            return matches!(key, Key::Enter | Key::Char('n' | '/' | 'f' | 'k' | 'c'));
+        }
+        let step = if notes { 100 } else { 25 };
+        match key {
+            Key::Up => r.selected = r.selected.saturating_sub(1),
+            Key::Down => r.selected = (r.selected + 1).min(r.rows.len().saturating_sub(1)),
+            Key::Enter => {
+                let index = r.selected;
+                self.open_row(app, index)
+            }
+            Key::Char('n') if notes => {
+                let Some(id) = fresh_id() else {
+                    r.notice = Some("Cannot create a note ID");
+                    return true;
+                };
+                r.notice = None;
+                r.mic = microphone::Microphone::default();
+                r.editing = Some(Edit::Meeting {
+                    note: Arc::new(Note {
+                        id,
+                        ..Note::default()
+                    }),
+                    body: false,
+                    frozen: false,
+                });
+                self.collapsed = false;
+                self.adjust(0);
+                self.height = Some(self.height.unwrap_or(7).max(7));
+            }
+            Key::Char('/') if !notes && !r.choices => {
+                r.editing = Some(Edit::Search(r.filter.q.clone()))
+            }
+            Key::Char('c') if !notes && !r.choices => {
+                r.selected = 0;
+                self.fetch(Action::Choices)
+            }
+            Key::Char('f' | 'k' | 'm') if !notes && !r.choices => {
+                if key == Key::Char('m') {
+                    r.filter.meaning = !r.filter.meaning;
+                    if r.filter.q.is_empty() {
+                        r.editing = Some(Edit::Search(String::new()));
+                        return true;
+                    }
+                } else if key == Key::Char('f') {
+                    r.filter.format = match r.filter.format {
+                        None => Some("pdf"),
+                        Some("pdf") => Some("article"),
+                        _ => None,
+                    };
+                } else {
+                    r.filter.kept = match r.filter.kept {
+                        None => Some(true),
+                        Some(true) => Some(false),
+                        _ => None,
+                    };
+                }
+                r.filter.offset = 0;
+                r.selected = 0;
+                self.list(app);
+            }
+            Key::PageDown if !r.choices && r.rows.len() == step => {
+                r.filter.offset += step;
+                r.selected = 0;
+                self.list(app);
+            }
+            Key::PageUp if !r.choices && r.filter.offset > 0 => {
+                r.filter.offset = r.filter.offset.saturating_sub(step);
+                r.selected = 0;
+                self.list(app);
+            }
+            Key::Char('r') if r.choices => self.fetch(Action::Choices),
+            Key::Char('r') if r.notice.is_none() => self.list(app),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn reading_control(&mut self, key: Key) {
+        if self.reader.editing.is_some() {
+            self.edit_key(
+                key,
+                if key == Key::Char('s') {
+                    Mods::CONTROL
+                } else {
+                    Mods::empty()
+                },
+            );
+        } else {
+            self.reader_key(key);
+        }
+    }
+
+    // spec[impl app.notes.save]
+    fn edit_key(&mut self, key: Key, mods: Mods) {
+        let r = &mut self.reader;
+        if r.busy {
+            return;
+        }
+        if key == Key::F(2) || (key == Key::Esc && r.mic.active()) {
+            r.record(std::time::Instant::now());
+            return;
+        }
+        if r.mic.active() {
+            return;
+        }
+        if key == Key::Esc {
+            r.editing = None;
+            r.notice = None;
+            if r.choices && r.rows.is_empty() {
+                self.fetch(Action::Choices)
+            }
+            return;
+        }
+        match r.editing.as_mut() {
+            Some(Edit::Search(s)) if key == Key::Enter => {
+                r.filter.q = s.trim().to_owned();
+                r.filter.offset = 0;
+                r.selected = 0;
+                r.editing = None;
+                self.list(App::Links)
+            }
+            Some(Edit::Confirm(url)) if key == Key::Enter => {
+                let url = url.clone();
+                self.fetch(Action::SaveLink(url))
+            }
+            Some(Edit::Meeting { note, frozen, .. })
+                if key == Key::Char('s') && mods == Mods::CONTROL =>
+            {
+                if note.title.trim().is_empty() || note.transcript.trim().is_empty() {
+                    r.notice = Some("Enter a title and transcript");
+                    return;
+                }
+                if !*frozen {
+                    if note.transcript.len() > MAX_TEXT - 4096
+                        && serde_json::to_vec(&note.transcript)
+                            .is_ok_and(|b| b.len() > 2 * MAX_TEXT - 4096)
+                    {
+                        r.notice = Some("Encoded text too large · edit to save");
+                        return;
+                    }
+                    Arc::make_mut(note).title = note.title.trim().into();
+                    *frozen = true;
+                }
+                let action = Action::SaveNote(note.clone());
+                self.fetch(action)
+            }
+            Some(Edit::Meeting {
+                body,
+                frozen: false,
+                ..
+            }) if key == Key::Tab || (key == Key::Enter && !*body) => {
+                *body = !*body;
+                r.notice = None;
+            }
+            Some(Edit::Meeting { body: true, .. }) if key == Key::Enter => r.append("\n"),
+            _ if key == Key::Backspace || (mods == Mods::CONTROL && key == Key::Char('u')) => {
+                if let Some(field) = r.field() {
+                    if key == Key::Backspace {
+                        field.pop();
+                    } else {
+                        field.clear()
+                    }
+                    r.notice = None;
+                }
+            }
+            _ if mods.is_empty() || mods == Mods::SHIFT => {
+                if let Key::Char(c) = key {
+                    r.append(&c.to_string())
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TuiState {
+    pub(crate) fn editing_reader(&self) -> bool {
+        self.panel_focused()
+            && (self.panel.reader.editing.is_some() || self.panel.forum.find.editing())
+    }
+    pub fn paste_reading(&mut self, text: &str) {
+        if self.panel_focused() && self.panel.forum.find.editing() {
+            self.panel.forum.find.append(text);
+        } else if self.editing_reader() && !self.panel.reader.busy && !self.recording_note() {
+            self.panel.reader.append(text);
+        }
+    }
+    pub(crate) fn edit_reading_key(&mut self, key: Key, mods: Mods) {
+        if self.panel.forum.find.editing() {
+            self.panel.find_edit(key, mods)
+        } else {
+            self.panel.edit_key(key, mods)
+        }
+    }
+}
+
+impl Reader {
+    pub(super) fn editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn field(&mut self) -> Option<&mut String> {
+        match self.editing.as_mut()? {
+            Edit::Search(s) => Some(s),
+            Edit::Meeting {
+                note,
+                body,
+                frozen: false,
+            } => {
+                let note = Arc::make_mut(note);
+                if *body {
+                    Some(&mut note.transcript)
+                } else {
+                    Some(&mut note.title)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn append(&mut self, text: &str) {
+        let search = matches!(self.editing, Some(Edit::Search(_)));
+        let body = matches!(self.editing, Some(Edit::Meeting { body: true, .. }));
+        let Some(field) = self.field() else { return };
+        let max = if body { MAX_TEXT } else { 512 };
+        if field.len().saturating_add(text.len()) > max {
+            self.notice = Some(if body {
+                "Over 1 MiB · paste skipped"
+            } else {
+                "Too long · paste skipped"
+            });
+            return;
+        }
+        if text
+            .chars()
+            .any(|c| c.is_control() && !(body && matches!(c, '\n' | '\r' | '\t')))
+            || (!body && clean(text, false) != text)
+        {
+            self.notice = Some("Control characters · paste skipped");
+            return;
+        }
+        if !search && !body && field.chars().count() + text.chars().count() > 128 {
+            self.notice = Some("Title limit · 128 characters");
+            return;
+        }
+        if search && format!("{field}{text}").split_whitespace().count() > 16 {
+            self.notice = Some("Search limit · 16 words");
+            return;
+        }
+        field.push_str(text);
+        self.notice = None
+    }
+}

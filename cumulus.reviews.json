@@ -133,9 +133,9 @@
   },
   "files.session": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Compared the guide and Files help with 5d33c2fe plus this change. scripts/test-session-approval.py checked byte readback, Forum lookup, idle enrollment, one launch event, filtered shells, cross-session denial, and socket cleanup. The same idle client recovered after five private host restarts. A 0.7.35 wrapper that missed its grant required a new session. Workspace tests covered a lost later reply, mismatched host, process, lifetime, and role, a blank credential, --auth-token exclusion, and stale settings. Rex recovered across an upgrade.",
-    "fingerprint": "ba5fc76257ebfe694fc7c33cb697055d8d60caec1825a56f653ed24607bd5f1c"
+    "date": "2026-12-16",
+    "evidence": "At 856eb0d5 the isolated wrapper imported Markdown, listed its single record, read its metadata, paged past the last ID and compared the bytes. A second session could read neither metadata nor bytes. Tests covered filtered launch values, a missed grant, host restart, a blank value and the wrong session. Repeated the check with a real project and rendered WAV from the packed Music CLI.",
+    "fingerprint": "6966f5752d5c84340efbb11c553e1ec04fee6b3383553a4b4ae6b0ac1c078c0c"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -206,14 +206,14 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Ran both packaged digest and automatic cases with disposable subscriptions and synthetic transcripts. The default-kernel opt-in skipped a prior conversation, created two chapters from three calls and ignored duplicate reports. A malformed response became an excerpt and processing continued. Withdrawal blocked publication and 2.7 fuel including late usage stayed charged on reactivation. The manual case retained the per-turn grant.",
-    "fingerprint": "5182e6c8e8251777e21d859d4360ca0258019d34b66d86e56b1eb7ab92993aae"
+    "evidence": "Packaged digest and automatic passed on 856eb0d5 using synthetic conversations. Older turns stayed excluded. Duplicate delivery kept one charge. The second chapter appeared without a per-turn grant. Revoking access during a call retained its receipt and withheld its text. These checks cover delivery and consent. Live summary accuracy still needs evaluation.",
+    "fingerprint": "3c12258ef0477cccbcf40dd3bfd3f67a93424972a32baef4aaa5f1b94f995877"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The packaged importer refused a session caller, a mismatched digest and a 0.6.9 reader. With two 0.6.10 pages of 65 prompts of 45,000 quotes each, escaped batches split into 32, 32 and 1. The plan admitted 65. After interruption at 32 the next runs changed 33 then zero. A rewrite retried the original 65 IDs, excluding replies and a new turn.",
-    "fingerprint": "7f50457bd0047708b8858c914a2189f60ec8fa1fea7a07429dda7afba876e108"
+    "evidence": "Replayed the packaged importer and test-prompt-history-limits.py. The local plan, apply, interrupted replay, duplicate, byte and order checks passed. The packaged command refused the session caller and excluded the assistant reply. Compared the previous 65-prompt and rewrite evidence with the diff. The new document scan leaves the existing import limit and source selection unchanged.",
+    "fingerprint": "17da6e824f3eb62c0e89057fa55c3c0c54232344e9e5931d662b09b1a6b008e2"
   },
   "history.original": {
     "assessment": "supported",
@@ -292,6 +292,12 @@
     "date": "2026-12-14",
     "evidence": "At 3dfbaa23, land_cli sends an upgrade only for --merge. The store and daemon tests confirmed that a background --no-merge join turns off merge requests, a waiting --no-merge join preserves an active merge, an unqualified join preserves the mode, and an explicit --merge upgrades it. The loopback fixture verified both waiting request bodies.",
     "fingerprint": "55551fe21c8042c9a1d7741bff4cda9fdd9f3a57fc16bda2ec42445108afa3d2"
+  },
+  "links.saved": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "On 856eb0d5 the private host stored the confirmed address only. Tested a draft, duplicate, interrupted input and a disabled or replaced capture epoch. The two-page PDF matched its second page and Stars heading. A competing edit was refused. Tested local ranking and lexical fallback. The Browser fixture pinned a 455 kB reading for review in the originating session.",
+    "fingerprint": "137bd69eab7eee95110556adeab77b1371656b34331c989378e8af659b43a27b"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -425,11 +431,17 @@
     "evidence": "Vapor fae2294, mission.rs and missions.rs. In a temporary host a manual save did not launch, a zero interval failed, and 14400 scheduled the first visit four hours out. A wrong event key failed. Four signals across two release IDs while paused kept the latest distinct ID through restart. Store tests cover interval jumps and phase. The lifecycle replay forwarded the event to one later pass.",
     "fingerprint": "74c7e2b566070ce9a069f85cd3b08545e6f892d2a23d2f9c3ba1ef1d4a379d06"
   },
+  "notes.private": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "The packaged host stored a synthetic 7,300-second meeting with distinct opening, middle and closing lines. Retrying returned the same transcript. Another host and a session caller were refused. Listings omitted the transcript and the tab held the opaque note ID. The spoken URL was absent from Links. Removal made the note unavailable.",
+    "fingerprint": "ac2cfbb9753a36348026fc2b940e9e017fcc6652ef1b684d41d9869dd133a32e"
+  },
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The synthetic daemon exercised session and mission subjects, replay, stale edits and refused target URLs. Reviewed the store restart and unrelated-session test, the active Mission pass check and the session credential path in vapor/src/panel.rs. The CLI sends the acting session and refuses a missing session token.",
-    "fingerprint": "15d2041b46d2d678ca7f5eb7e951c93d50b66a0cea3d686f2380ebfd6fb1e35d"
+    "evidence": "Packaged wrapper and host checks used the current local session after restart. Concurrent updates, a different session, duplicate writes and a URL as a tab target were tested. The installed Music command pinned one project and audio pair on two saves. The Browser fixture recovered the same Browser and Links tabs on the private host.",
+    "fingerprint": "4e45d45db8732c137532f575e1cbc5b9c9e6c6745668cb60a3f0fdf51f919083"
   },
   "plugin.output": {
     "assessment": "supported",
