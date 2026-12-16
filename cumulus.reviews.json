@@ -434,8 +434,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The 0.7.45 fixture host saved a 7,300-second meeting and replayed a lost answer. Removing a synthetic session blocked saves and pins but preserved local discovery, read and removal by exact subject and ID. Two same-ID meetings remained separate. The index omitted text and the CLI refused agent callers. The terminal tested host changes, pages, timing mismatches, lost receipts, discard and a session-bound new save. Escaped and multibyte transcripts at 1 MiB reopened and one extra byte failed.",
-    "fingerprint": "2dccdaaab32b812ac736658ebab474f379b3f46c374a5ac2e7e0668cb9d8d6d1"
+    "evidence": "The 0.7.45 fixture host saved a 7,300-second meeting and replayed a lost answer. Closing the tab preserved the note. Removing a synthetic session blocked saves and pins but preserved local discovery, read and removal by exact subject and ID. Two same-ID meetings remained separate. The index omitted text and the CLI refused agent callers. The terminal tested host changes, pages, timing mismatches, lost receipts, discard and a session-bound new save. Escaped and multibyte transcripts at 1 MiB reopened and one extra byte failed.",
+    "fingerprint": "9a4277f11c14873c64a9d002e2b9a192aedb68ae19a393e65775da997562a420"
   },
   "panel.tabs": {
     "assessment": "supported",

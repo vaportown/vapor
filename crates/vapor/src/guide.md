@@ -117,7 +117,7 @@ The person controls automatic saving with `vapor links status`, `vapor links on`
 
 A Notes tab points to a private transcript. Its presence grants no reading permission to an agent. The person can save a completed meeting from the composer or use `vapor notes save --json-stdin` locally. Include the session `subject`, a lowercase UUID as `id`, a `title`, `transcript` and `source` (`menu`, `mac`, `ios` or `terminal`). Optional `started_at` is in Unix seconds and `duration_secs` measures the recording. Retry a lost save with the same ID and contents.
 
-On the local personal client, `vapor notes list --json-stdin` accepts the session `subject`. To find a meeting after removing its session, run `vapor notes library --json-stdin` with the local `host_id`. Both lists accept an optional `offset` and return up to 100 meetings per page without transcript text. Use the original `subject` and note `id` from that list with `vapor notes read --json-stdin` or `vapor notes forget --json-stdin`. Removing a session leaves its notes in the library. Saving a new note or pinning a tab requires a session.
+On the local personal client, `vapor notes list --json-stdin` accepts the session `subject`. To find a meeting after removing its session, run `vapor notes library --json-stdin` with the local `host_id`. Both lists accept an optional `offset` and return up to 100 meetings per page without transcript text. Use the original `subject` and note `id` from that list with `vapor notes read --json-stdin` or `vapor notes forget --json-stdin`. Closing the tab leaves the note in place. Removing a session leaves its notes in the library. Saving a new note or pinning a tab requires a session.
 
 ## Resume a conversation
 
