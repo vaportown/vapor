@@ -577,6 +577,8 @@ mod tests {
             assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
             assert_eq!(meta.has_feature("history-turn-original-v1"), expected);
             assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
+            assert_eq!(meta.has_feature("notes-v1"), expected);
+            assert_eq!(meta.has_feature("notes-library-v1"), expected);
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected

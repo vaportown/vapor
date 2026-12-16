@@ -1017,6 +1017,7 @@ async fn meta(
             "history-auto-summaries-v1",
             vapor_proto::panel::FEATURE,
             "notes-v1",
+            "notes-library-v1",
             "links-v1",
             vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {

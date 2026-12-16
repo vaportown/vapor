@@ -242,14 +242,18 @@ If `vapor claude` cannot reach `vapord`, it can rank eligible harnesses from `~/
 
 ## Missions
 
+<!-- claim[mission.sessions] -->
 A Mission gives one or more sessions a goal. A session is one conversation with a harness. Its Trail records what happened, even if you switch harnesses.
 
+<!-- claim[mission.sessions] -->
 Suppose you want to keep the first exercise in a synthesizer guide playable. One session might fix a renamed preset. Give the Mission a trigger to check the exercise after each release. The Mission keeps your brief and the progress from each pass. A [Workflow](docs/public-workflows.md) describes the steps you can reuse across guides.
 
 In [Vapor for Mac](https://github.com/vaportown/vapor-mac/releases/latest), open **Sessions**. With an empty prompt, choose **New Mission** above the grid for a blank brief. To copy a draft into the brief, open **New session** and type a prompt without attachments. Then choose **New Mission**. [Review the project, fuel, and trigger](docs/missions.md#start-the-first-pass) before saving.
 
+<!-- claim[mission.start] -->
 Missions require Vapor 0.7.0 or later on the project’s host. To run a pass, the daemon needs Rex and an eligible harness.
 
+<!-- claim[mission.start] -->
 Run `vapor mission setup` in your project directory. The agent asks about the brief and budget. Wait for it to save the Mission, then run `vapor mission list` to find its ID. You can inspect the model choice for a creative decision with `vapor routing preview taste`.
 
 Set a daily fuel allowance, a savings cap, and an estimate for each pass. One fuel represents one cent of API-equivalent usage at Trail’s standard rates. If a pass spends more than estimated, it can finish. Future passes wait until the allowance covers their estimate. For a one-time allowance, set the daily rate to zero. To share an allowance across Missions, use `vapor mission share` with a weight for each member.

@@ -977,6 +977,13 @@
         "history.automatic"
       ]
     },
+    "history.automatic-interruption": {
+      "kind": "document",
+      "path": "docs/prompt-history.md",
+      "before": "This step uses no fuel.",
+      "after": "This step uses fuel.",
+      "expect": ["history.automatic"]
+    },
     "history.automatic-control": {
       "kind": "document",
       "path": "docs/prompt-history.md",
@@ -1001,6 +1008,19 @@
       "expect": [
         "links.saved"
       ]
+    },
+    "links.saved-pdf": {
+      "path": "crates/vapor/src/panel/pdf.rs",
+      "before": "const PDF_LIMIT: usize = 8 * 1024 * 1024;",
+      "after": "const PDF_LIMIT: usize = 2 * 1024 * 1024;",
+      "expect": ["links.saved"]
+    },
+    "links.saved-extract": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "for a local excerpt of up to two complete sentences",
+      "after": "for a local excerpt of three sentences",
+      "expect": ["links.saved"]
     },
     "links.saved-control": {
       "kind": "document",
@@ -1082,7 +1102,7 @@
     },
     "history.reader-version": {
       "path": "scripts/backfill-prompt-history.py",
-      "before": "!= b\"vapor-trail 0.6.10\"",
+      "before": "!= b\"vapor-trail 0.6.11\"",
       "after": "!= b\"vapor-trail 0.6.5\"",
       "expect": ["history.import"],
       "expectBroken": []
@@ -1090,7 +1110,7 @@
     "trail.package-guide": {
       "kind": "document",
       "path": "docs/prompt-history.md",
-      "before": "Vapor ships with Trail 0.6.10",
+      "before": "Vapor ships with Trail 0.6.11",
       "after": "Vapor ships with Trail 0.6.5",
       "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"]
     },
@@ -1715,14 +1735,14 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17 | 23.75 |",
+      "before": "| Linux ARM64 (musl) | 17.25 | 24 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 17.0",
-      "after": "\"imageMiB\": 15.25",
+      "before": "\"imageMiB\": 17.25",
+      "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
@@ -3087,7 +3107,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 23.75",
+      "before": "\"executablesMiB\": 24.0",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -4969,21 +4989,21 @@
     },
     "trail.stage": {
       "path": "scripts/stage-trail.sh",
-      "before": "version=0.6.10",
+      "before": "version=0.6.11",
       "after": "version=0.6.6",
       "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": ["trail.bundle"]
     },
     "trail.digest": {
       "path": "scripts/trail-release.sha256",
-      "before": "5fd4d73c035e5e76",
-      "after": "0fd4d73c035e5e76",
+      "before": "ead6397f87812b42",
+      "after": "0ad6397f87812b42",
       "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
     },
     "trail.path": {
       "path": "crates/vapor-providers/src/trail.rs",
-      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.10\";",
+      "before": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.11\";",
       "after": "pub const EXECUTABLE: &str = \"vapor-trail-0.6.6\";",
       "expect": ["history.automatic", "history.import", "history.original", "trail.approvals", "trail.bundle", "trail.record"],
       "expectBroken": []
@@ -8023,21 +8043,21 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 19.75",
+      "before": "\"imageMiB\": 20.25",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 26.25",
+      "before": "\"executablesMiB\": 26.5",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 28.75",
+      "before": "\"executablesMiB\": 29.0",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8065,14 +8085,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17 | 23.75 |",
+      "before": "| Linux ARM64 (musl) | 17.25 | 24 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.0",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.5",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

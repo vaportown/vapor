@@ -74,6 +74,7 @@ pub(crate) enum Control {
     File(String),
     SaveFile,
     OpenFile,
+    RetryFile,
     Music(music::Action),
 }
 
@@ -261,11 +262,18 @@ impl Shared {
         });
     }
 
+    fn expanded_height(&self) -> u16 {
+        if self.reader.reviewing() {
+            self.height.unwrap_or(9).max(5)
+        } else {
+            self.height.unwrap_or(7)
+        }
+    }
+
     fn adjust(&mut self, delta: i16) {
         self.collapsed = false;
         self.height = Some(
-            self.height
-                .unwrap_or(7)
+            self.expanded_height()
                 .saturating_add_signed(delta)
                 .clamp(4, 128),
         );
@@ -310,6 +318,46 @@ impl TuiState {
             session,
             project: project.clone(),
         })
+    }
+
+    pub(super) fn can_pin_reference(&self) -> bool {
+        self.owns_panel()
+            && self.panel.panel.is_some()
+            && !self.panel.reader.editing()
+            && !self.panel.forum.find.editing()
+            && !matches!(self.panel.pending.as_deref(), Some(Request::Set(_)))
+            && !matches!(self.panel.next, Some(Request::Set(_)))
+    }
+
+    // spec[impl files.preview.panel]
+    pub(super) fn pin_referenced_file(&mut self, file: String) {
+        if !self.can_pin_reference() {
+            return;
+        }
+        let shared = &mut self.panel;
+        shared.collapsed = false;
+        shared.focused = true;
+        shared.picker = None;
+        shared.edit(|panel, _| {
+            if let Some(tab) = panel
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.app == App::Files && tab.target.as_ref() == Some(&file))
+            {
+                tab.pinned = true;
+                panel.focus = Some(tab.id.clone());
+                return;
+            }
+            let id = format!("ui-{}-{}", panel.revision, panel.tabs.len());
+            panel.tabs.push(Tab {
+                id: id.clone(),
+                app: App::Files,
+                title: "Files".into(),
+                target: Some(file),
+                pinned: true,
+            });
+            panel.focus = Some(id);
+        });
     }
 
     fn owns_panel(&self) -> bool {
@@ -392,8 +440,7 @@ impl TuiState {
                     Answer::Files(data) => panel.files.receive(req, data),
                     _ => false,
                 }) {
-                    panel.files = files::Files::default();
-                    panel.error = Some("File unavailable · r refresh");
+                    panel.files = files::Files::unavailable();
                 }
             }
             (Request::Read(_) | Request::Set(_), Some(Answer::Panel(page)))
@@ -462,6 +509,9 @@ impl TuiState {
         }
         let panel = &mut self.panel;
         panel.focused = true;
+        if matches!(control, Control::Add | Control::Toggle) && panel.reader.reviewing() {
+            panel.review_key(Key::Esc);
+        }
         match control {
             Control::FindKey(key) if panel.active().is_some_and(|t| t.app == App::Forum) => {
                 if panel.forum.find.editing() {
@@ -515,6 +565,11 @@ impl TuiState {
                     id,
                     action: files::Action::Preview,
                 });
+            }
+            Control::RetryFile
+                if !panel.collapsed && panel.active().is_some_and(|tab| tab.app == App::Files) =>
+            {
+                panel.file_key(Key::Char('r'));
             }
             Control::Music(action) if !panel.collapsed => panel.music_action(action),
             Control::OpenFile | Control::SaveFile
@@ -712,7 +767,7 @@ impl TuiState {
         } else if panel.picker.is_some() {
             10
         } else {
-            panel.height.unwrap_or(7)
+            panel.expanded_height()
         };
         let height = desired.min(area.height.saturating_sub(4).max(1));
         let viewport = Rect::new(area.x, area.y, area.width, height);

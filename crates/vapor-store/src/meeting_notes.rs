@@ -145,23 +145,54 @@ impl VaporStore {
     }
 
     pub fn meetings(&self, s: &Subject, offset: u64) -> Result<Vec<SavedMeeting>, String> {
-        if !s.valid() || s.kind != Kind::Session || offset > i64::MAX as u64 {
+        if !s.valid() || s.kind != Kind::Session {
+            return Err("invalid".into());
+        }
+        self.meeting_page(&s.host_id, Some(&s.id), offset)
+    }
+
+    /// Metadata only. The local person can find the original subject even
+    /// when the conversation has been removed from the session index.
+    // spec[impl writing.meeting.recovery]
+    pub fn meeting_library(&self, host: &str, offset: u64) -> Result<Vec<SavedMeeting>, String> {
+        self.meeting_page(host, None, offset)
+    }
+
+    fn meeting_page(
+        &self,
+        host: &str,
+        session: Option<&str>,
+        offset: u64,
+    ) -> Result<Vec<SavedMeeting>, String> {
+        if host.is_empty() || host.len() > 256 || offset > i64::MAX as u64 {
             return Err("invalid".into());
         }
         self.notes_tx(|db| {
-            let rows = db.query(
-                "SELECT metadata FROM meeting_notes WHERE host=?1 AND session=?2
-                       ORDER BY created DESC,id LIMIT 100 OFFSET ?3",
-                &[
-                    s.host_id.as_str().into(),
-                    s.id.as_str().into(),
-                    offset.into(),
-                ],
-            )?;
+            let rows = match session {
+                Some(id) => db.query(
+                    "SELECT metadata, session, id, created FROM meeting_notes WHERE host=?1 AND session=?2
+                           ORDER BY created DESC,id LIMIT 100 OFFSET ?3",
+                    &[host.into(), id.into(), offset.into()],
+                )?,
+                None => db.query(
+                    "SELECT metadata, session, id, created FROM meeting_notes WHERE host=?1
+                           ORDER BY created DESC,session,id LIMIT 100 OFFSET ?2",
+                    &[host.into(), offset.into()],
+                )?,
+            };
             rows.iter()
                 .map(|row| {
                     let note = row.json::<SavedMeeting>(0).map_err(|_| "storage")?;
-                    if note.meeting.subject != *s || !note.meeting.transcript.is_empty() {
+                    let subject = &note.meeting.subject;
+                    if !subject.valid()
+                        || subject.kind != Kind::Session
+                        || subject.host_id != host
+                        || subject.id != row.get_string(1)
+                        || note.meeting.id != row.get_string(2)
+                        || !valid_id(&note.meeting.id)
+                        || i64::try_from(note.created_at).ok() != Some(row.get_i64(3))
+                        || !note.meeting.transcript.is_empty()
+                    {
                         return Err("storage".into());
                     }
                     Ok(note)
@@ -183,6 +214,47 @@ impl VaporStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    // spec[verify writing.meeting.recovery]
+    fn personal_library_pages_only_this_hosts_metadata_without_a_session() {
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        let note = |host: &str, session: String| Meeting {
+            subject: Subject {
+                host_id: host.into(),
+                kind: Kind::Session,
+                id: session,
+            },
+            id: "33333333-4444-5555-6666-777777777777".into(),
+            title: "Review".into(),
+            source: "terminal".into(),
+            started_at: Some(5),
+            duration_secs: Some(17),
+            transcript: "Private words".into(),
+        };
+        // Even equal timestamps and IDs must have a stable page boundary.
+        for index in 0..101 {
+            db.save_meeting(note("fixture", format!("gone-{index:03}")), 30)
+                .unwrap();
+        }
+        db.save_meeting(note("elsewhere", "gone-000".into()), 50)
+            .unwrap();
+        let latest = note("fixture", "latest".into());
+        db.save_meeting(latest.clone(), 40).unwrap();
+        let page = db.meeting_library("fixture", 0).unwrap();
+        assert_eq!(page.len(), 100);
+        assert_eq!(page[0].meeting.subject, latest.subject);
+        assert_eq!(page[99].meeting.subject.id, "gone-098");
+        assert!(
+            page.iter()
+                .all(|v| v.meeting.transcript.is_empty() && v.meeting.subject.host_id == "fixture")
+        );
+        let page = db.meeting_library("fixture", 100).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].meeting.subject.id, "gone-099");
+        assert_eq!(page[1].meeting.subject.id, "gone-100");
+        assert!(db.meeting_library("fixture", u64::MAX).is_err());
+    }
+
     #[test]
     // spec[verify app.notes.save]
     fn save_replay_read_and_remove_a_long_meeting_only_in_its_session() {

@@ -364,9 +364,31 @@ fn save(
             return Ok(prior);
         }
     }
+    // If automatic capture already kept the exact address, let the person
+    // compare this copy and fill that bookmark. URL aliases and prior full
+    // articles keep their own identity. A proposal changes no kept content.
+    let proposal = if agent.is_some() && !input.markdown.trim().is_empty() {
+        db.query(
+            "SELECT id,revision FROM reading_items WHERE host=?1 AND kind=?2 AND owner=?3
+             AND address_key=?4 AND url=?5 AND format=?6 AND agent IS NULL AND markdown=''",
+            &[
+                h.clone(),
+                k.clone(),
+                s.clone(),
+                address.key().into(),
+                url.as_str().into(),
+                format.into(),
+            ],
+        )?
+        .first()
+        .map(|row| (row.get_string(0), row.get_i64(1)))
+    } else {
+        None
+    };
     let inserted = db.query(
         "INSERT INTO reading_items(host,kind,owner,address_key,url,title,format,summary,markdown,
-         folded,agent,created,updated) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)
+         folded,agent,created,updated,proposal_for,proposal_revision)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14)
          RETURNING id,revision,url,title,format,summary,markdown,agent IS NULL,created,updated,
          proposal_for,proposal_revision",
         &[
@@ -382,6 +404,8 @@ fn save(
             folded(url.as_str(), title, &input.summary).into(),
             agent.map(str::to_owned).into(),
             now.into(),
+            proposal.as_ref().map(|(id, _)| id.clone()).into(),
+            proposal.map_or(SqlVal::Null, |(_, rev)| rev.into()),
         ],
     )?;
     let saved = item(inserted.first().ok_or("storage")?);
@@ -698,6 +722,7 @@ impl VaporStore {
         ];
         let mut terms_sql = String::new();
         let mut meta = String::new();
+        let mut score = Vec::new();
         for term in terms {
             args.push(term.into());
             let i = args.len();
@@ -705,13 +730,20 @@ impl VaporStore {
                 " AND (instr(i.folded,?{i}) OR instr(x.folded,?{i}))"
             ));
             meta.push_str(&format!(" AND instr(i.folded,?{i})"));
+            // A term quoted in the summary must still lead to the matching PDF page.
+            score.push(format!("(instr(substr(x.folded,x.prefix+1),?{i}) > 0)"));
         }
+        let order = if score.is_empty() {
+            String::new()
+        } else {
+            format!("{} DESC, ", score.join(" + "))
+        };
         let sql = format!(
             "SELECT i.id,i.revision,i.url,i.title,i.format,i.summary,'',i.agent IS NULL,
                 i.created,i.updated,i.proposal_for,i.proposal_revision,c.page,c.headings,
                 COALESCE(substr(c.body,max(1,instr(c.folded,?8)-c.prefix-80),240),substr(i.summary,1,240))
             FROM reading_items i LEFT JOIN reading_chunks c ON c.item=i.id AND c.ordinal=(
-                SELECT x.ordinal FROM reading_chunks x WHERE x.item=i.id {terms_sql} ORDER BY x.ordinal LIMIT 1
+                SELECT x.ordinal FROM reading_chunks x WHERE x.item=i.id {terms_sql} ORDER BY {order}x.ordinal LIMIT 1
             )
             WHERE i.host=?1 AND i.kind=?2 AND i.owner=?3
               AND (?4 IS NULL OR i.format=?4) AND (?5 IS NULL OR (i.agent IS NULL)=?5)
@@ -807,6 +839,40 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_agent_can_fill_a_bookmark_only_after_review_and_preserve_pdf_page() {
+        let (db, scope) = fixture();
+        let url = "https://example.org/plan.pdf";
+        let saved = db
+            .reading_save(
+                &scope,
+                &Save {
+                    url: url.into(),
+                    ..Save::default()
+                },
+                None,
+                1,
+            )
+            .unwrap();
+        let paper = Save {
+            url: url.into(),
+            title: "Seagrass".into(),
+            summary: "Seagrass returned to the cove.".into(),
+            markdown: "First page.\x0c\x0cSeagrass returned to the cove.".into(),
+            ..Save::default()
+        };
+        let draft = db.reading_save(&scope, &paper, Some("writer"), 2).unwrap();
+        assert_eq!(draft.proposal_for.as_deref(), Some(saved.id.as_str()));
+        assert!(db.reading_read(&scope, &saved.id).unwrap() == Some(saved.clone()));
+        let approved = db
+            .reading_keep(&scope, &draft.id, draft.revision, 3)
+            .unwrap();
+        assert_eq!(approved.id, saved.id);
+        assert_eq!(approved.revision, saved.revision + 1);
+        assert_eq!(approved.markdown, paper.markdown);
+        assert_eq!(search(&db, &scope, "seagrass")[0].page, Some(3));
     }
 
     #[test]
