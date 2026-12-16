@@ -488,14 +488,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Vapor a21a167d and CI 49882505582 measured 6,322,048 bytes for Trail 0.6.10 on x86-64 musl. The new shared 6.25 MiB limit covers it. Ran scripts/test-sync-budgets-from-run.py and checked each hard-linked target at the exact runtime, installation and Trail limits and one byte above each. All four targets accepted the boundaries and refused each excess. The release table matches budgets.json.",
-    "fingerprint": "d0fe646730547674e60e56e57fe80314b9ec2cb7f882bbd78154548c5efda605"
+    "evidence": "CI 49892130689 measured all four packages. The table matches the updated limits. Both release_limits tests passed. On each target the linked CLI and daemon, plugin host and separate Trail fixture passed at the cap and failed one byte over it.",
+    "fingerprint": "5fd952f99f22d35d2b645b36d1c823c67a4e47c7fa757fe17c0031b11edcc6ff"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The Linux release job recorded a 7.878555 MiB CLI share and 11.227776 MiB daemon share. Compared the 8 and 11.25 MiB limits with the guide and ran runtime-sizes.py measure with 900 and 1,100 byte programs, preserving 100 and 101 bytes of link savings. Both cases charged 850 and 1,050 bytes.",
-    "fingerprint": "0e85257dc82b0ecacee198c0d803aa9716919f960546c7417e6a63b3595d9f5a"
+    "evidence": "CI 49892130689 reported CLI 7.891346 MiB and daemon 11.806324 MiB. Compared the 8 and 12 MiB limits with the guide and checked the runtime report for odd and even shared savings.",
+    "fingerprint": "1ddad7fc8fe48f230e65d3dfa3066dfbc8c01f9e2af94766044bffd2c3d91d75"
   },
   "reset.background": {
     "assessment": "supported",
