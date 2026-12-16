@@ -5675,6 +5675,16 @@ printf x >> attempts"#,
             r#"new_turn=$(printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_started","turn_id":"new"}}}}' "$({STAMP})")"#
         );
         let finish = "sleep 0.6\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0";
+        // A slow setup can let the idle reader see the structured failure
+        // before the first frame. Only the fallback cases start with a live
+        // writer. Publish a closed file for cases that start in the gap.
+        let pending = root_rollout.with_extension("pending");
+        let live = matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
+        let publish = format!(
+            "exec 3>&-\nmv '{}' '{}'",
+            pending.display(),
+            root_rollout.display()
+        );
         let screen = match case {
             RolloutLimit::DuringAdmission | RolloutLimit::ResumedDuringAdmission
             | RolloutLimit::MessageOnly | RolloutLimit::WarningResumed
@@ -5703,7 +5713,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 };
                 let limit = if warning { samples::CODEX_RATE_WARNING } else { samples::CODEX_USAGE_LIMIT };
                 format!(
-                    "exec 3>&-\ncat '{}'\nIFS= read -r ack < open.fifo || exit 6\n\
+                    "{publish}\ncat '{}'\nIFS= read -r ack < open.fifo || exit 6\n\
                      exec 3>>'{}'\n{progress}\nprintf 'ready\\n' > ready.fifo\n{wait}",
                     frame_file(&dir, "limit", limit),
                     root_rollout.display()
@@ -5712,25 +5722,25 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             // Publish the new turn before the writer can be observed. An
             // append after it opens exercises the admission case above.
             RolloutLimit::ResumedWhileWaiting => format!(
-                "exec 3>&-\ncat '{}'\nsleep 0.12\n{start_turn}\n\
+                "{publish}\ncat '{}'\nsleep 0.12\n{start_turn}\n\
                  cp '{root}' resumed.jsonl\nprintf '%s\\n' \"$new_turn\" >> resumed.jsonl\n\
                  mv resumed.jsonl '{root}'\nexec 3>>'{root}'\n{finish}",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root = root_rollout.display()
             ),
             RolloutLimit::Person => format!(
-                "stty raw -echo\nexec 3>&-\ncat '{refusal}'\n\
+                "stty raw -echo\n{publish}\ncat '{refusal}'\n\
                  dd bs=1 count=1 of=person-input 2>/dev/null\nsleep 0.22\n\
                  exec 3>>'{}'\ncat '{refusal}'\n{finish}",
                 root_rollout.display(),
                 refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
             RolloutLimit::Reopens => format!(
-                "exec 3>&-\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
+                "{publish}\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
             ),
-            _ => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
+            RolloutLimit::UnknownScreen | RolloutLimit::Resumed => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
         };
         let child_client = dir.join("mock_codex_child.sh");
         let result = if warning {
@@ -5756,7 +5766,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  {screen}\n\
                  IFS= read -r ack < retired.fifo || exit 8\n\
                  printf 'ORIGINAL_FINISHED\\r\\n'\n",
-                root = root_rollout.display(),
+                root = if live { &root_rollout } else { &pending }.display(),
                 sub = subagent_rollout.display(),
                 side = side_chat_rollout.display(),
                 cwd = cwd_str,
