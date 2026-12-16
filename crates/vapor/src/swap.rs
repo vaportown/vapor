@@ -230,22 +230,46 @@ impl PromptDelivery {
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Both a picker over a final answer and a replacement refusing a handoff
-/// can arrive between closing and reopening the rollout. Allow two extra
-/// observations in those cases. An ordinary hard refusal gets one quiet
-/// interval so a short-lived refusal still has time to redeem a reset.
-fn writer_recheck_delay(
-    attempt: usize,
-    preserving_turn: bool,
-    quiet: Duration,
-) -> Option<Duration> {
-    let floor = match (attempt, preserving_turn) {
-        (0, _) => POLL_INTERVAL,
-        (1, true) => Duration::from_millis(160),
-        (2, true) => Duration::from_millis(320),
-        _ => return None,
-    };
-    Some(quiet.max(floor))
+/// Codex can close its rollout while drawing any limit, including the first
+/// refusal. Keep the retry count across pieces of that redraw. A retry only
+/// permits another observation, never a switch on a previous frame.
+#[derive(Clone, Copy)]
+struct WriterRecheck {
+    next: Instant,
+    misses: usize,
+    generation: u64,
+    screen: ScreenClassification,
+}
+
+impl WriterRecheck {
+    const LAST_DELAY: Duration = Duration::from_millis(320);
+
+    fn after_miss(
+        misses: usize,
+        quiet: Duration,
+        generation: u64,
+        screen: ScreenClassification,
+    ) -> Option<Self> {
+        let floor = match misses {
+            0 => POLL_INTERVAL,
+            1 => Duration::from_millis(160),
+            2 => Self::LAST_DELAY,
+            _ => return None,
+        };
+        Some(Self {
+            next: Instant::now() + quiet.max(floor),
+            misses: misses + 1,
+            generation,
+            screen,
+        })
+    }
+
+    fn applies(self, now: Instant, generation: u64, screen: ScreenClassification) -> bool {
+        self.generation == generation
+            && (self.screen == screen
+                || (screen == ScreenClassification::Codex(CodexState::Unknown)
+                    && now.saturating_duration_since(self.next) < Self::LAST_DELAY))
+    }
 }
 
 /// How long to wait, once the client has exited, for the reader to deliver the rest of
@@ -2070,9 +2094,7 @@ impl LivePty {
         answer_query: bool,
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
-        let checked = typed_input::typed_line(line, self.modes.bracketed_paste)
-            .and_then(|collapsed| Ok((self.modes.typed_text(&collapsed)?, collapsed)));
-        let (typed, collapsed) = match checked {
+        let collapsed = match typed_input::typed_line(line, self.modes.bracketed_paste) {
             Ok(checked) => checked,
             Err(refused) => return Ok(PromptDelivery::Refused(refused)),
         };
@@ -2088,6 +2110,7 @@ impl LivePty {
             now.duration_since(settle_from) >= step * PROMPT_SETTLE_STEPS
                 && now.duration_since(pty.last_output) >= step * PROMPT_SETTLE_STEPS
                 && pty.screen.frame_complete()
+                && pty.output_current()
                 && (is_admitted_state(classify(provider, &pty.screen))
                     || person_typed()
                     || pty.delivery_refusal(false, false).is_some()
@@ -2108,6 +2131,11 @@ impl LivePty {
         if !is_admitted_state(classify(provider, &self.screen)) {
             return Ok(PromptDelivery::EditorChanged { typed: false });
         }
+        // A welcome redraw can change bracketed paste after admission.
+        let typed = match self.modes.typed_text(&collapsed) {
+            Ok(bytes) => bytes,
+            Err(refused) => return Ok(PromptDelivery::Refused(refused)),
+        };
         let empty_epoch = self.screen.screen_epoch();
         if !self
             .send_keys_if(&typed, || !person_typed())
@@ -2123,12 +2151,25 @@ impl LivePty {
         let drawn = self.pump(host_out, answer_query, step * PROMPT_DRAWN_STEPS, |pty| {
             let now = Instant::now();
             let quiet = now.duration_since(pty.last_output) >= step;
-            let echoed = pty.last_output > output_before;
-            quiet
-                && pty.screen.frame_complete()
-                && pty.screen.drawn_since_resize()
-                && now.duration_since(typed_at) >= step
-                && (echoed || now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS)
+            if !quiet
+                || !pty.output_current()
+                || !pty.screen.frame_complete()
+                || !pty.screen.drawn_since_resize()
+                || now.duration_since(typed_at) < step
+            {
+                return false;
+            }
+            if pty.last_output == output_before {
+                return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
+            }
+            // Codex can paint its logo and an empty editor after taking
+            // the paste. Neither is an echo. Wait for the draft within this
+            // deadline, without pasting twice or submitting a blank editor.
+            pty.provider != ProviderKind::Codex
+                || person_typed()
+                || pty.delivery_refusal(true, false).is_some()
+                || at_work(classify(provider, &pty.screen))
+                || shows_draft(provider, &pty.screen)
         })?;
 
         let mut status_at_enter = self.report_epoch;
@@ -3497,7 +3538,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Human input from the first display of a limit owns its menu until the limit ends.
         let mut limit_input = None;
         let mut warning_selection = None;
-        let mut writer_recheck: Option<(Instant, usize)> = None;
+        let mut writer_recheck: Option<WriterRecheck> = None;
         let mut pending_handoff: Option<PendingHandoff> = None;
         let mut last_work_input = router.input_generation();
         let mut seen_conversation_resets = router.conversation_resets(active.provider);
@@ -3698,6 +3739,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let cls = view.classification;
                     view.track_menu_input(&mut approver, before_selection.generation);
                     if active.native_progress != progress {
+                        writer_recheck = None;
                         park = None;
                         parked_transcript_failure = None;
                         limit = LimitLatch::default();
@@ -3838,14 +3880,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // on a screen layout the VT classifier did not recognize.
             let input_at_detection = router.input_generation();
             let screen_limit = is_limit_state(view.classification);
-            if screen_limit.is_none() {
-                writer_recheck = None;
-            }
             let now_for_limit = Instant::now();
             // The suggestion appears after completed turns too. Wait for the
             // whole picker to settle and yield if the person took it over.
             let warning = is_codex_warning(view.classification);
             let selection = router.selection();
+            writer_recheck = writer_recheck.filter(|retry| {
+                retry.applies(now_for_limit, selection.generation, view.classification)
+            });
             if pending_handoff
                 .as_ref()
                 .is_some_and(|p| p.generation != selection.generation)
@@ -3909,7 +3951,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
                         && warning_settled
-                        && writer_recheck.is_none_or(|(at, _)| now_for_limit >= at)
+                        && writer_recheck.is_none_or(|retry| now_for_limit >= retry.next)
                         && !limit.walked =>
                 {
                     Some((reason.to_string(), None))
@@ -3934,20 +3976,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // Before Enter the request cannot have run. After Enter a late
                 // writer distinguishes a refusal from partial or completed work.
                 // Recheck both the screen and the owner on each observation.
-                let attempt = writer_recheck.take().map_or(0, |(_, n)| n);
+                let misses = writer_recheck.take().map_or(0, |retry| retry.misses);
                 if transcript_failure_id.is_none()
                     && active_conversation.is_none()
                     && active.provider == ProviderKind::Codex
                     && !pending_handoff
                         .as_ref()
                         .is_some_and(|p| p.submission == Submission::BeforeEnter)
-                    && let Some(pause) = writer_recheck_delay(
-                        attempt,
-                        warning || pending_handoff.is_some(),
+                    && let Some(retry) = WriterRecheck::after_miss(
+                        misses,
                         self.config.pace.output_quiet,
+                        selection.generation,
+                        view.classification,
                     )
                 {
-                    writer_recheck = Some((Instant::now() + pause, attempt + 1));
+                    writer_recheck = Some(retry);
                     continue;
                 }
                 let source_watermark = active_conversation
@@ -5224,7 +5267,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // A handoff refusal can arrive before the client opens its log.
             // Give the writer its bounded window before reporting
             // that the person needs to act on a limit we can handle.
-            let checking_limit = writer_recheck.is_some_and(|(at, _)| now_for_limit < at);
+            let checking_limit = screen_limit.is_some()
+                && writer_recheck.is_some_and(|retry| now_for_limit < retry.next);
             if let Some(event) = tracker.poll(
                 now,
                 now_secs(),
@@ -5607,6 +5651,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         None => false,
                     };
 
+                    // A rollout can reopen while the replacement starts. A
+                    // handoff prepared without it has no watermark. Withdraw
+                    // that attempt and stage from the live writer on the next
+                    // observation, before sending the replacement any text.
+                    let writer_appeared = active.provider == ProviderKind::Codex
+                        && evidence.source.path.is_none()
+                        && evidence.reader.current_writer().is_some();
                     let transcript_confirmed = evidence
                         .failure_id
                         .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
@@ -5650,6 +5701,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let claude_changed = active.provider == ProviderKind::Claude
                         && evidence.reader.named_claude_path().as_deref() != evidence.source.path;
                     let transcript_advanced = claude_changed
+                        || writer_appeared
                         || rotation
                             .watermark()
                             .is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false));
@@ -7461,6 +7513,15 @@ impl FailureReader {
             .then(|| path.clone())
     }
 
+    fn current_writer(&self) -> Option<PathBuf> {
+        child_open_conversation(
+            self.child_pid?,
+            self.provider,
+            &self.cwd,
+            self.config_dir.as_deref(),
+        )
+    }
+
     // An earned reset can finish the session before another idle probe. Keep
     // the same ownership evidence for the outcome and for the limit decision.
     // A pending sample of an older frame must never overwrite this result.
@@ -7468,9 +7529,7 @@ impl FailureReader {
         self.probe = None;
         self.last = None;
         self.probed_output = Some(output);
-        self.tree_path = self.child_pid.and_then(|pid| {
-            child_open_conversation(pid, self.provider, &self.cwd, self.config_dir.as_deref())
-        });
+        self.tree_path = self.current_writer();
         self.probe_finished = Some(Instant::now());
     }
 
@@ -9205,6 +9264,32 @@ mod tests {
             assert_eq!(after.read(limit, 4), LimitHold::Leave);
             assert_eq!(after, LimitLatch::default(), "{run:?} then an Enter");
         }
+    }
+
+    #[test]
+    fn codex_writer_retries_survive_only_a_split_redraw_of_the_same_limit() {
+        // spec[verify session.rotation.at-limit]
+        let screen = ScreenClassification::Codex;
+        let refusal = screen(CodexState::UsageLimitRefusal);
+        let partial = screen(CodexState::Unknown);
+        let quiet = Pace::default().output_quiet;
+        let mut misses = 0;
+        for _ in 0..3 {
+            let retry = WriterRecheck::after_miss(misses, quiet, 1, refusal).unwrap();
+            assert!(retry.applies(retry.next, 1, partial));
+            assert!(retry.applies(retry.next, 1, refusal));
+            assert!(!retry.applies(retry.next + WriterRecheck::LAST_DELAY, 1, partial));
+            assert!(!retry.applies(retry.next, 2, refusal));
+            for state in [
+                CodexState::Working,
+                CodexState::EmptyInputBox,
+                CodexState::RateLimitWarning,
+            ] {
+                assert!(!retry.applies(retry.next, 1, screen(state)));
+            }
+            misses = retry.misses;
+        }
+        assert!(WriterRecheck::after_miss(misses, quiet, 1, refusal).is_none());
     }
 
     #[test]
@@ -12511,6 +12596,35 @@ mod tests {
             let frame = format!("\x1b[2J\x1b[H› {editor}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n");
             pty.draw(frame.as_bytes());
             assert_eq!(pty.shows_prompt("Check the guide"), matches, "{editor}");
+        }
+    }
+
+    #[test]
+    fn a_welcome_redraw_can_enable_or_disable_bracketed_paste_before_the_handoff() {
+        for enabled in [false, true] {
+            let (mut pty, tx, written, pace) = idle_handoff_client();
+            pty.provider = ProviderKind::Codex;
+            pty.modes.bracketed_paste = !enabled;
+            let mode = if enabled {
+                "\x1b[?2004h"
+            } else {
+                "\x1b[?2004l"
+            };
+            let idle = vapor_vt::samples::CODEX_IDLE;
+            tx.send(PtyEvent::Output(format!("{mode}{idle}").into_bytes()))
+                .unwrap();
+            let delivery = pty
+                .deliver_prompt("Check the build", &mut Vec::new(), &pace, false, || {
+                    !written.text().is_empty()
+                })
+                .unwrap();
+            assert_eq!(delivery, PromptDelivery::PersonTook { typed: true });
+            let expected = if enabled {
+                "\x1b[200~Check the build\x1b[201~"
+            } else {
+                "Check the build"
+            };
+            assert_eq!(written.text(), expected);
         }
     }
 

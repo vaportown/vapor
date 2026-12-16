@@ -506,8 +506,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "For 0.7.42 I traced admission through CheckOriginalBeforeStop, the input and output checks, and the final change of terminal. The rotation properties and progress_while_the_replacement_asks_for_capabilities_keeps_the_original passed. A new transcript write canceled the switch without announcing recovery over a refusal.",
-    "fingerprint": "ad265cea554a2a9cb73aa474dd3fd546597977d0968b17f340befc41aa8384a4"
+    "evidence": "I followed the 0.7.43 switch from replacement admission through CheckOriginalBeforeStop and the input and output checks. In the terminal tests, progress on the original canceled the switch. A writer that reopened during admission caused Vapor to discard the untyped replacement and stage the original answer and request before the next one received input.",
+    "fingerprint": "40bcd2ff4f699e1968cdf6c920fc8dbe49ebca3403c98f917b52050eae4acfbb"
   },
   "rotation.pane": {
     "assessment": "supported",
