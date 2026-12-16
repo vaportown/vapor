@@ -3,6 +3,9 @@
 
 """Offline private readers, run by the synthetic Mission lifecycle fixture."""
 
+import tempfile
+import uuid
+
 
 # spec[verify app.notes.save]
 # spec[verify library.reader.markdown]
@@ -19,6 +22,12 @@ def verify(api, host, session):
     def links(op, **data):
         return request("links/" + op, {"subject":subject, **data})
 
+    # spec[verify writing.meeting.recovery]
+    capabilities = {f["name"] for f in api("GET", "/v2/meta")["features"]}
+    assert {"notes-v1", "notes-library-v1"} <= capabilities
+    assert request("notes/library", {"host_id":host}) == {"notes":[]}
+    request("notes/library", {"host_id":"not-this-host"}, 400)
+    request("notes/library", {"host_id":host, "subject":subject}, 400)
     assert request("links/status", {}) == {"enabled":False}
     assert request("links/on", {}) == {"enabled":True}
     assert not notes("list")["notes"]
@@ -36,6 +45,8 @@ def verify(api, host, session):
     request("notes/save", dict(data, subject=subject, title="Replacement"), 409)
     request("notes/read", {"subject":dict(subject, host_id="another"),"id":note_id}, 400)
     assert notes("list")["notes"] == [{k:v for k,v in saved.items() if k!="transcript"}]
+    assert request("notes/library", {"host_id":host}) == notes("list")
+    assert request("notes/library", {"host_id":host,"offset":1}) == {"notes":[]}
     assert not links("list")["hits"]
     view = request("panel/read",subject)
     tab = {"id":"minutes","target":note_id,"app":"notes","title":"Meeting"}
@@ -44,6 +55,7 @@ def verify(api, host, session):
     assert "transcript" not in str(view)
     assert notes("forget", id=note_id)["removed"]
     request("notes/read", {"subject":subject,"id":note_id},404)
+    assert request("notes/library", {"host_id":host}) == {"notes":[]}
     assert not notes("list")["notes"]
     request("panel/set",dict(view,tabs=[],focus=None))
 
@@ -57,6 +69,31 @@ def verify(api, host, session):
     assert notes("forget", id=edge["id"])["removed"]
     request("notes/save", dict(edge, subject=subject, transcript="x" * (1024 * 1024 + 1)), 400)
     assert not notes("list")["notes"]
+
+    # Remove only a new synthetic destination. Recovery must not reopen it,
+    # allow new saves or restore its panel.
+    with tempfile.TemporaryDirectory(prefix="notes-") as cwd:
+        wrapper = "notes-" + str(uuid.uuid4())
+        task = request("sessions/adopt", dict(pid=0, host_id=host, session_id=wrapper,
+                       account_id="claude:fixture", provider="claude", native_session_id=str(uuid.uuid4()), cwd=cwd))
+        assert task["session_id"] == wrapper and task["id"] != session
+        original = dict(subject, id=task["id"])
+        short = dict(data, subject=original, transcript="Archived meeting words.")
+        note = request("notes/save", short)
+        assert api("DELETE", "/v1/tasks/" + task["id"]) == {"dismissed":True}
+        assert request("notes/library", {"host_id":host})["notes"] == [
+            {k:v for k,v in note.items() if k!="transcript"}]
+        exact = {"subject":original,"id":note_id}
+        assert request("notes/read", exact) == note
+        request("notes/read", dict(exact, subject=subject), 404)
+        request("notes/list", {"subject":original}, 403)
+        request("notes/save", dict(short, id=str(uuid.uuid4())), 403)
+        request("panel/read", original, 403)
+        assert request("notes/forget", exact) == {"removed":True}
+        request("notes/read", exact, 404)
+        assert request("notes/library", {"host_id":host}) == {"notes":[]}
+        assert not notes("list")["notes"]
+    print("Recovered and forgot a private note after removing only its synthetic session.")
 
     item = links("save", url="https://example.org/paper.pdf",title="Observations",
                  format="pdf",markdown="First page\f# Stars\n\nLight from a distant galaxy.")

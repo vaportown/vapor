@@ -309,6 +309,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     assert!(meta.has_feature("history-auto-summaries-v1"));
     assert!(meta.has_feature(vapor_proto::panel::FEATURE));
     assert!(meta.has_feature("notes-v1"));
+    assert!(meta.has_feature("notes-library-v1"));
     assert!(meta.has_feature("links-v1"));
     assert!(meta.has_feature(vapor_proto::dispatch::MODEL_SELECTION_FEATURE));
     assert!(meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE));

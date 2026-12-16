@@ -51,7 +51,13 @@ pub(crate) async fn library(app: &str, args: &[String]) -> Result<i32, String> {
             input.extend_from_slice(b"{}");
             *op
         }
-        ("notes", [op @ ("save" | "list" | "read" | "forget"), "--json-stdin"])
+        (
+            "notes",
+            [
+                op @ ("save" | "list" | "library" | "read" | "forget"),
+                "--json-stdin",
+            ],
+        )
         | (
             "links",
             [

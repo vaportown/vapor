@@ -154,8 +154,8 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "notes",
-        description: "Keep meeting transcripts in a session",
-        subcommands: &["save", "read", "list", "forget"],
+        description: "Manage private meeting transcripts",
+        subcommands: &["save", "read", "list", "library", "forget"],
         flags: &["--json-stdin", "-h", "--help"],
     },
     CommandSpec {
