@@ -4815,11 +4815,36 @@ exit 8
         check_rollout_limit(RolloutLimit::DuringAdmission);
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::ResumedDuringAdmission);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer() {
+        check_rollout_limit(RolloutLimit::ResumedWhileWaiting);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code() {
+        check_rollout_limit(RolloutLimit::MessageOnly);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
+        check_rollout_limit(RolloutLimit::Person);
+    }
+
+    #[derive(PartialEq, Eq)]
     enum RolloutLimit {
         UnknownScreen,
         Resumed,
         Reopens,
         DuringAdmission,
+        ResumedDuringAdmission,
+        ResumedWhileWaiting,
+        MessageOnly,
+        Person,
     }
 
     // Keep the original alive through the last recheck, even on a busy host.
@@ -4850,7 +4875,10 @@ exit 8
     }
 
     fn check_rollout_limit(case: RolloutLimit) {
-        let resumed = matches!(case, RolloutLimit::Resumed);
+        let resumed = case == RolloutLimit::Resumed;
+        let new_turn = case == RolloutLimit::ResumedDuringAdmission;
+        let resumed_early = case == RolloutLimit::ResumedWhileWaiting;
+        let person = case == RolloutLimit::Person;
         let dir = unique_temp_dir("rollout-limit-fallback");
         let signal = signal_fifo(&dir.join("retired.fifo"));
         let store = LocalPoolStore::in_memory();
@@ -4858,6 +4886,7 @@ exit 8
         let sessions_day = profile_a.join("sessions/2026/12/12");
         let cfg_b = dir.join("cfg-b");
         let handoff_dir = dir.join("handoffs");
+        fs::create_dir_all(&handoff_dir).unwrap();
         fs::create_dir_all(&sessions_day).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
 
@@ -4881,18 +4910,43 @@ exit 8
 
         // Only the grandchild writes the three logs. A hard refusal can
         // appear during the gap between closing and reopening the main one.
+        let start_turn = format!(
+            r#"new_turn=$(printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_started","turn_id":"new"}}}}' "$({STAMP})")"#
+        );
+        let finish = "sleep 0.6\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0";
         let screen = match case {
-            RolloutLimit::DuringAdmission => {
+            RolloutLimit::DuringAdmission | RolloutLimit::ResumedDuringAdmission | RolloutLimit::MessageOnly => {
                 for file in ["open.fifo", "ready.fifo"] {
                     drop(signal_fifo(&dir.join(file)));
                 }
+                let (progress, wait) = if new_turn {
+                    (format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3"), format!("IFS= read -r ack < retired.fifo || exit 7\n{finish}"))
+                } else {
+                    (String::new(), "sleep 12\nexit 9".to_string())
+                };
                 format!(
                     "exec 3>&-\ncat '{}'\nIFS= read -r ack < open.fifo || exit 6\n\
-                     exec 3>>'{}'\nprintf 'ready\\n' > ready.fifo\nsleep 12\nexit 9",
+                     exec 3>>'{}'\n{progress}\nprintf 'ready\\n' > ready.fifo\n{wait}",
                     frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                     root_rollout.display()
                 )
             }
+            // Publish the new turn before the writer can be observed. An
+            // append after it opens exercises the admission case above.
+            RolloutLimit::ResumedWhileWaiting => format!(
+                "exec 3>&-\ncat '{}'\nsleep 0.12\n{start_turn}\n\
+                 cp '{root}' resumed.jsonl\nprintf '%s\\n' \"$new_turn\" >> resumed.jsonl\n\
+                 mv resumed.jsonl '{root}'\nexec 3>>'{root}'\n{finish}",
+                frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
+                root = root_rollout.display()
+            ),
+            RolloutLimit::Person => format!(
+                "stty raw -echo\nexec 3>&-\ncat '{refusal}'\n\
+                 dd bs=1 count=1 of=person-input 2>/dev/null\nsleep 0.22\n\
+                 exec 3>>'{}'\ncat '{refusal}'\n{finish}",
+                root_rollout.display(),
+                refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
+            ),
             RolloutLimit::Reopens => format!(
                 "exec 3>&-\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
@@ -4901,6 +4955,11 @@ exit 8
             _ => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
         };
         let child_client = dir.join("mock_codex_child.sh");
+        let error = if case == RolloutLimit::MessageOnly {
+            r#"{"message":"You hit your usage limit."}"#
+        } else {
+            r#"{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
+        };
         write_executable_script(
             &child_client,
             &format!(
@@ -4910,7 +4969,7 @@ exit 8
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"You hit your usage limit.\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{error}}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
@@ -4924,13 +4983,15 @@ exit 8
             ),
         );
         let launcher_a = dir.join("mock_profile_launcher.sh");
-        write_executable_script(
-            &launcher_a,
-            &format!(
+        let launch = if person {
+            format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
+        } else {
+            format!(
                 "#!/bin/sh\n{WATCHDOG}\n'{}' &\nchild=$!\ntrap 'kill -TERM $child 2>/dev/null' TERM INT HUP EXIT\nwait $child\n",
                 child_client.display()
-            ),
-        );
+            )
+        };
+        write_executable_script(&launcher_a, &launch);
 
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         let script_b = dir.join("mock_codex_b.sh");
@@ -4964,8 +5025,27 @@ exit 8
         let replacement_attempted = Arc::new(AtomicBool::new(false));
         let attempted = replacement_attempted.clone();
         let (events, sink) = event_log();
+        let (tx, rx) = mpsc::channel();
+        let typing = person.then(|| {
+            let out = host_out.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !out.as_string().contains("hit your usage limit") {
+                    assert!(std::time::Instant::now() < deadline, "no refusal");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(90));
+                tx.send(b"x".to_vec()).unwrap();
+            })
+        });
+        let claims = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&claims);
         let outcome = PtySessionRunner::new(config, SignalOnRelease { store, signal })
             .with_event_callback(sink)
+            .with_claim_reset_callback(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                None
+            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
@@ -4985,16 +5065,30 @@ exit 8
                 spec.argv.clear();
                 spec
             })
-            .run_with_writer(host_out.clone(), None)
+            .run_with_writer(host_out.clone(), person.then_some(rx))
             .expect("session should run");
 
         let captured = host_out.as_string();
+        if let Some(typing) = typing {
+            typing.join().unwrap();
+            assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
+        }
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
-        assert!(
+        let attempted = !person && !resumed_early;
+        assert_eq!(
             replacement_attempted.load(Ordering::SeqCst),
+            attempted,
             "captured:\n{captured}"
         );
-        if resumed {
+        let hits = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| matches!(ev, PoolEvent::LimitHit { .. }))
+            .count();
+        assert_eq!(hits, usize::from(attempted), "one limit per refusal");
+        assert_eq!(claims.load(Ordering::SeqCst), u64::from(attempted));
+        if resumed || new_turn || person || resumed_early {
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
             assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
@@ -5760,6 +5854,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
         real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
+        real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
+        real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer,
+        real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code,
+        real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,

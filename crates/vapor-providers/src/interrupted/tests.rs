@@ -96,6 +96,57 @@ fn codex_recent(rows: &[Value]) -> Option<u32> {
 }
 
 #[test]
+fn a_visible_refusal_yields_to_more_recent_codex_work() {
+    let seen = NOW_MS - 2_000;
+    let error = failed(3_000, json!("usage_limit_exceeded"));
+    let metadata = codex(100, json!({"type":"token_count"}));
+    for activity in [
+        started(1_000),
+        codex(1_000, json!({"type":"agent_message"})),
+        codex(1_000, json!({"type":"exec_command_begin"})),
+        codex(
+            1_000,
+            json!({"type":"task_complete","last_agent_message":"done"}),
+        ),
+        json!({"timestamp":stamp(NOW_MS - 1_000),"type":"response_item","payload":{"type":"function_call"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started"}}),
+    ] {
+        let tail = lines(&[error.clone(), activity, metadata.clone()]);
+        assert!(!codex_refusal_still_current(&tail, seen), "{tail}");
+        assert!(codex_turn_failure(&tail).is_none(), "{tail}");
+        let unrelated = failed(100, json!("server_overloaded"));
+        assert!(!codex_refusal_still_current(
+            &format!("{tail}{unrelated}\n"),
+            seen
+        ));
+        let again = failed(50, json!("usage_limit_exceeded"));
+        assert!(codex_refusal_still_current(
+            &format!("{tail}{again}\n"),
+            seen
+        ));
+    }
+    let message = codex(
+        1_000,
+        json!({"type":"task_complete","error":{"message":"usage limit"}}),
+    );
+    let tail = lines(&[started(4_000), message, metadata]);
+    assert!(codex_refusal_still_current(&tail, seen));
+    assert!(codex_turn_failure(&tail).is_none());
+    let request = json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"check the build"}]}});
+    assert!(codex_refusal_still_current(
+        &lines(std::slice::from_ref(&request)),
+        seen
+    ));
+    assert!(!codex_refusal_still_current(
+        &lines(&[error, request]),
+        seen
+    ));
+    assert!(codex_refusal_still_current(&lines(&[started(4_000)]), seen));
+    assert!(!codex_refusal_still_current(&format!("{tail}{{"), seen));
+}
+
+#[test]
 fn codex_failures_that_asking_again_can_get_past() {
     for info in [
         json!("server_overloaded"),
@@ -1697,7 +1748,9 @@ proptest! {
         };
         for next in ["task_started", "turn_started", "turn_aborted", "user_message"] {
             let next = codex(1_000, json!({"type":next,"message":typed}));
-            prop_assert_eq!(codex_turn_failure(&format!("{codex_text}\n{next}\n")), None);
+            let updated = format!("{codex_text}\n{next}\n");
+            prop_assert_eq!(codex_turn_failure(&updated), None);
+            prop_assert!(!codex_refusal_still_current(&updated, NOW_MS - 2_000));
         }
 
         let agy_text = if failed_first {

@@ -35,7 +35,8 @@ use vapor_providers::completed_turn::{CompletedTurn, read_completed_turn};
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure, antigravity_turn_failure,
-    claude_session_failure, claude_turn_failure, codex_turn_failure, read_tail,
+    claude_session_failure, claude_turn_failure, codex_refusal_still_current, codex_turn_failure,
+    read_tail,
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
 use vapor_providers::mission_routing::{self, ModelRoute};
@@ -3879,12 +3880,33 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // structured rollout/transcript recorded an unresolved usage limit after settling
             // on a screen layout the VT classifier did not recognize.
             let input_at_detection = router.input_generation();
-            let screen_limit = is_limit_state(view.classification);
+            let selection = router.selection();
+            // Keep the first input boundary across writer retries and a
+            // second walk of the pool. A later key belongs to this client.
+            let hard =
+                view.classification == ScreenClassification::Codex(CodexState::UsageLimitRefusal);
+            if hard && limit.codex_refusal.is_none() {
+                limit.codex_refusal = Some(CodexRefusal {
+                    generation: before_selection.generation,
+                    seen_ms: unix_ms(SystemTime::now()),
+                    writer_seen: false,
+                });
+                limit.enters_at = router.enters() + active.enters_written.get();
+            }
+            let untouched = limit.codex_refusal.is_none_or(|first| {
+                first.generation == selection.generation
+                    && selection.current()
+                    && !router.has_draft()
+            });
+            // If newer work invalidated a refusal, a fresh structured
+            // failure can still confirm another limit on the same screen.
+            let screen_limit = is_limit_state(view.classification).filter(|_| {
+                !(hard && suppressed_limit_epoch == Some(active.screen.screen_epoch()))
+            });
             let now_for_limit = Instant::now();
             // The suggestion appears after completed turns too. Wait for the
             // whole picker to settle and yield if the person took it over.
             let warning = is_codex_warning(view.classification);
-            let selection = router.selection();
             writer_recheck = writer_recheck.filter(|retry| {
                 retry.applies(now_for_limit, selection.generation, view.classification)
             });
@@ -3917,6 +3939,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && view.at_empty_prompt
                     && failures.child_pid.is_some());
             let transcript_limit = if can_confirm_log
+                && untouched
                 && screen_limit.is_none()
                 && active.native_activity() == SessionActivity::Idle
                 && rotation.phase() == RotationPhase::Running
@@ -3950,6 +3973,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let detected_limit: Option<(String, Option<String>)> = match screen_limit {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
+                        && untouched
                         && warning_settled
                         && writer_recheck.is_none_or(|retry| now_for_limit >= retry.next)
                         && !limit.walked =>
@@ -3996,6 +4020,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let source_watermark = active_conversation
                     .as_deref()
                     .and_then(|path| stage::capture_watermark(path).ok());
+                // Refresh a reopened writer immediately, even if the screen
+                // stayed still. Keep its context or yield to newer work.
+                if hard
+                    && transcript_failure_id.is_none()
+                    && let Some(refusal) = &mut limit.codex_refusal
+                {
+                    refusal.writer_seen |= active_conversation.is_some();
+                    if refusal.writer_seen
+                        && !active_conversation.as_deref().is_some_and(|path| {
+                            source_watermark.is_some()
+                                && read_tail(path, DEFAULT_TAIL_BYTES).is_ok_and(|tail| {
+                                    codex_refusal_still_current(&tail, refusal.seen_ms)
+                                })
+                        })
+                    {
+                        suppressed_limit_epoch = Some(screen_epoch);
+                        continue;
+                    }
+                }
                 if let Some(fid) = &transcript_failure_id
                     && (source_watermark.is_none()
                         || !failures.verifies(active_conversation.as_deref(), fid))
@@ -4057,6 +4100,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 if active.provider == ProviderKind::Codex
                     && !advisory_only
+                    && !limit.reported
                     && (earned_reset_hint || self.on_claim_reset.is_some())
                     && claim_untried
                     && let Some(cb) = &self.on_claim_reset
@@ -4110,7 +4154,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only {
+                if !advisory_only && !limit.reported {
+                    limit.reported = true;
+                    limit.enters_at = router.enters() + active.enters_written.get();
                     self.emit_event(PoolEvent::LimitHit {
                         session_id: self.config.session_id.clone(),
                         account_id: active.account.id.clone(),
@@ -4182,8 +4228,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     park = None;
                     parked_transcript_failure = None;
                     suppressed_limit_epoch = None;
-                    limit = LimitLatch::default();
                     view = ScreenView::read(&active);
+                    if matches!(delivery, SwitchDelivery::RecheckLog)
+                        && let Some(refusal) = &mut limit.codex_refusal
+                    {
+                        refusal.writer_seen = true;
+                    }
+                    limit.read(
+                        view.classification,
+                        router.enters() + active.enters_written.get(),
+                    );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
                     if let Some(recorder) = &mut recovery {
@@ -5754,6 +5808,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     } else {
                         outcome = WalkOutcome::Withdrawn;
+                        if transcript_advanced && active.provider == ProviderKind::Codex {
+                            delivered = SwitchDelivery::RecheckLog;
+                        }
                     }
                     drop(destination);
                     queue.extend(next);
@@ -7309,6 +7366,8 @@ enum SwitchDelivery {
         bundle: Box<HandoffBundle>,
         submission: Submission,
     },
+    /// The original log changed while the replacement was starting.
+    RecheckLog,
     Other,
 }
 
@@ -8187,11 +8246,24 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
     }
 }
 
+/// The first sight of a refusal fences off later typing and work, even
+/// when the client briefly closes its log or redraws the same refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodexRefusal {
+    generation: u64,
+    seen_ms: u64,
+    writer_seen: bool,
+}
+
 /// What a session remembers about the limit on its screen until a new turn begins. A
 /// redraw of the same limit (the client's own repaint, a resize) is not a new limit, and a
 /// redraw can pass through screens that read as no state or even as a prompt.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct LimitLatch {
+    /// A person who takes over a hard refusal keeps the original editor.
+    codex_refusal: Option<CodexRefusal>,
+    /// Staging again for the same refusal must not report or claim twice.
+    reported: bool,
     /// A walk of the pool found no harness to take over. Another walk would retry every
     /// harness and hold the terminal again.
     walked: bool,
@@ -8329,7 +8401,7 @@ impl LimitLatch {
             *self = Self::default();
             return LimitHold::Release;
         }
-        if (self.walked || self.redeemed) && (at_work(cls) || enters != self.enters_at) {
+        if at_work(cls) || enters != self.enters_at {
             *self = Self::default();
         }
         match is_limit_state(cls) {
@@ -9221,6 +9293,12 @@ mod tests {
     ];
 
     const SET: LimitLatch = LimitLatch {
+        codex_refusal: Some(CodexRefusal {
+            generation: 1,
+            seen_ms: 1,
+            writer_seen: true,
+        }),
+        reported: true,
         walked: true,
         warning_only: false,
         redeemed: true,
@@ -9317,6 +9395,7 @@ mod tests {
             warning_only: false,
             redeemed: false,
             enters_at: 0,
+            ..LimitLatch::default()
         };
         for cls in NOT_AT_WORK {
             let expected = match is_limit_state(cls) {
