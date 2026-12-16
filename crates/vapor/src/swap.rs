@@ -31,11 +31,11 @@ use vapor_proto::{
     QueuedPrompt, SessionActivity, SessionDeliveryState, SessionId, SwapEpoch,
 };
 use vapor_providers::claude_auth::StatusLogin;
-use vapor_providers::completed_turn::{CompletedTurn, read_completed_turn};
+use vapor_providers::completed_turn::{CompletedTurn, codex_completed_turn, read_completed_turn};
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
 use vapor_providers::interrupted::{
     ContinuationPolicy, DEFAULT_TAIL_BYTES, FailureKind, TurnFailure, antigravity_turn_failure,
-    claude_session_failure, claude_turn_failure, codex_refusal_still_current, codex_turn_failure,
+    claude_session_failure, claude_turn_failure, codex_limit_still_current, codex_turn_failure,
     read_tail,
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
@@ -3883,17 +3883,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let selection = router.selection();
             // Keep the first input boundary across writer retries and a
             // second walk of the pool. A later key belongs to this client.
-            let hard =
-                view.classification == ScreenClassification::Codex(CodexState::UsageLimitRefusal);
-            if hard && limit.codex_refusal.is_none() {
-                limit.codex_refusal = Some(CodexRefusal {
+            let warning = is_codex_warning(view.classification);
+            let codex_limit = warning
+                || view.classification
+                    == ScreenClassification::Codex(CodexState::UsageLimitRefusal);
+            if codex_limit && limit.codex_limit.is_none() {
+                limit.codex_limit = Some(CodexLimit {
                     generation: before_selection.generation,
                     seen_ms: unix_ms(SystemTime::now()),
                     writer_seen: false,
                 });
                 limit.enters_at = router.enters() + active.enters_written.get();
             }
-            let untouched = limit.codex_refusal.is_none_or(|first| {
+            let untouched = limit.codex_limit.is_none_or(|first| {
                 first.generation == selection.generation
                     && selection.current()
                     && !router.has_draft()
@@ -3901,12 +3903,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // If newer work invalidated a refusal, a fresh structured
             // failure can still confirm another limit on the same screen.
             let screen_limit = is_limit_state(view.classification).filter(|_| {
-                !(hard && suppressed_limit_epoch == Some(active.screen.screen_epoch()))
+                !(codex_limit && suppressed_limit_epoch == Some(active.screen.screen_epoch()))
             });
             let now_for_limit = Instant::now();
             // The suggestion appears after completed turns too. Wait for the
             // whole picker to settle and yield if the person took it over.
-            let warning = is_codex_warning(view.classification);
             writer_recheck = writer_recheck.filter(|retry| {
                 retry.applies(now_for_limit, selection.generation, view.classification)
             });
@@ -4020,25 +4021,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let source_watermark = active_conversation
                     .as_deref()
                     .and_then(|path| stage::capture_watermark(path).ok());
-                // Refresh a reopened writer immediately, even if the screen
-                // stayed still. Keep its context or yield to newer work.
-                if hard
-                    && transcript_failure_id.is_none()
-                    && let Some(refusal) = &mut limit.codex_refusal
-                {
-                    refusal.writer_seen |= active_conversation.is_some();
-                    if refusal.writer_seen
-                        && !active_conversation.as_deref().is_some_and(|path| {
-                            source_watermark.is_some()
-                                && read_tail(path, DEFAULT_TAIL_BYTES).is_ok_and(|tail| {
-                                    codex_refusal_still_current(&tail, refusal.seen_ms)
-                                })
-                        })
-                    {
-                        suppressed_limit_epoch = Some(screen_epoch);
-                        continue;
-                    }
-                }
                 if let Some(fid) = &transcript_failure_id
                     && (source_watermark.is_none()
                         || !failures.verifies(active_conversation.as_deref(), fid))
@@ -4054,23 +4036,53 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
 
-                // A picker without a refusal is a reason to move this
-                // session, not evidence that the entire login is exhausted.
-                let advisory_only = warning
-                    && !active_conversation.as_deref().is_some_and(|path| {
-                        read_tail(path, DEFAULT_TAIL_BYTES)
-                            .ok()
-                            .and_then(|raw| {
-                                failures.fresh_limit(codex_turn_failure(&raw)?, raw.len() as u64)
-                            })
-                            .is_some()
-                    });
-                // An answer and a picker can arrive in the same read, with
-                // no intermediate working frame. A fresh answer wins.
-                let mut completed = active_conversation
+                // Decide whether to switch, claim a reset, and recap an
+                // answer from the same snapshot of the Codex conversation.
+                let codex_tail = active_conversation
                     .as_deref()
-                    .and_then(|path| read_completed_turn(active.provider, path))
-                    .filter(|turn| turn.at_ms >= unix_ms(active.started_at));
+                    .filter(|_| active.provider == ProviderKind::Codex)
+                    .and_then(|path| read_tail(path, DEFAULT_TAIL_BYTES).ok());
+                let mut completed = if active.provider == ProviderKind::Codex {
+                    codex_tail.as_deref().and_then(codex_completed_turn)
+                } else {
+                    active_conversation
+                        .as_deref()
+                        .and_then(|path| read_completed_turn(active.provider, path))
+                }
+                .filter(|turn| turn.at_ms >= unix_ms(active.started_at));
+                if codex_limit
+                    && transcript_failure_id.is_none()
+                    && let Some(observed) = &mut limit.codex_limit
+                {
+                    observed.writer_seen |= active_conversation.is_some();
+                    // A picker can arrive before the answer is logged.
+                    // Use that answer for the recap, but leave any work
+                    // after it in the original client.
+                    let recap_ms = completed
+                        .as_ref()
+                        .filter(|_| warning)
+                        .map(|turn| turn.at_ms);
+                    if observed.writer_seen
+                        && (source_watermark.is_none()
+                            || !codex_tail.as_deref().is_some_and(|tail| {
+                                codex_limit_still_current(tail, observed.seen_ms, recap_ms)
+                            }))
+                    {
+                        suppressed_limit_epoch = Some(screen_epoch);
+                        continue;
+                    }
+                }
+                // A picker alone moves this session without exhausting the login.
+                let advisory_only = warning
+                    && codex_tail
+                        .as_deref()
+                        .and_then(|raw| {
+                            failures.fresh_limit(codex_turn_failure(raw)?, raw.len() as u64)
+                        })
+                        .is_none();
+                if !router.input_current(input_at_detection) {
+                    continue;
+                }
                 let pending = pending_handoff
                     .as_ref()
                     .filter(|_| selection.current() && completed.is_none());
@@ -4230,9 +4242,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     suppressed_limit_epoch = None;
                     view = ScreenView::read(&active);
                     if matches!(delivery, SwitchDelivery::RecheckLog)
-                        && let Some(refusal) = &mut limit.codex_refusal
+                        && let Some(observed) = &mut limit.codex_limit
                     {
-                        refusal.writer_seen = true;
+                        observed.writer_seen = true;
                     }
                     limit.read(
                         view.classification,
@@ -8246,10 +8258,10 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
     }
 }
 
-/// The first sight of a refusal fences off later typing and work, even
-/// when the client briefly closes its log or redraws the same refusal.
+/// Remember when the refusal or picker first appeared across writer
+/// retries and redraws. Later input and work belong to the original.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CodexRefusal {
+struct CodexLimit {
     generation: u64,
     seen_ms: u64,
     writer_seen: bool,
@@ -8260,8 +8272,8 @@ struct CodexRefusal {
 /// redraw can pass through screens that read as no state or even as a prompt.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct LimitLatch {
-    /// A person who takes over a hard refusal keeps the original editor.
-    codex_refusal: Option<CodexRefusal>,
+    /// A person who takes over a limit screen keeps the original editor.
+    codex_limit: Option<CodexLimit>,
     /// Staging again for the same refusal must not report or claim twice.
     reported: bool,
     /// A walk of the pool found no harness to take over. Another walk would retry every
@@ -9293,7 +9305,7 @@ mod tests {
     ];
 
     const SET: LimitLatch = LimitLatch {
-        codex_refusal: Some(CodexRefusal {
+        codex_limit: Some(CodexLimit {
             generation: 1,
             seen_ms: 1,
             writer_seen: true,

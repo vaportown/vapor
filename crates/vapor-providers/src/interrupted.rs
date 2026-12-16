@@ -426,10 +426,52 @@ fn codex_summary(error: &Value) -> String {
     }
 }
 
+/// The client also reports user-message echoes as items. Those are
+/// handled separately when checking which request reached a replacement.
+fn codex_work_item(event: &Value) -> bool {
+    matches!(
+        event["type"].as_str(),
+        Some("item_started" | "item_completed")
+    ) && matches!(
+        event["item"]["type"].as_str(),
+        Some(
+            "AgentMessage"
+                | "CommandExecution"
+                | "FileChange"
+                | "McpToolCall"
+                | "DynamicToolCall"
+                | "CollabAgentToolCall"
+                | "SubAgentActivity"
+                | "WebSearch"
+                | "ImageView"
+                | "ImageGeneration"
+                | "Reasoning"
+                | "Plan"
+                | "ContextCompaction"
+        )
+    )
+}
+
+fn codex_response_work(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "reasoning"
+                | "agent_message"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+                | "web_search_call"
+        )
+    )
+}
+
 /// Activity that invalidates an earlier failure, on the screen or in the log.
 fn codex_turn_activity(row: &Value) -> bool {
     let item = &row["payload"];
     match (row["type"].as_str(), item["type"].as_str()) {
+        (Some("event_msg"), _) if codex_work_item(item) => true,
         (
             Some("event_msg"),
             Some(
@@ -440,16 +482,7 @@ fn codex_turn_activity(row: &Value) -> bool {
         (Some("response_item"), Some("message")) => {
             matches!(item["role"].as_str(), Some("user" | "assistant"))
         }
-        (
-            Some("response_item"),
-            Some(
-                "function_call"
-                | "function_call_output"
-                | "custom_tool_call"
-                | "custom_tool_call_output"
-                | "web_search_call",
-            ),
-        ) => true,
+        (Some("response_item"), _) => codex_response_work(item),
         _ => false,
     }
 }
@@ -546,10 +579,12 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
     latest
 }
 
-/// May an independently recognized Codex refusal still describe the current turn?
+/// May an independently recognized Codex limit still describe the current turn?
 /// A writer that reopens can reveal more recent work under a stale screen.
-/// This check can only veto a visible refusal. It never infers a limit from text.
-pub fn codex_refusal_still_current(tail: &str, seen_ms: u64) -> bool {
+/// A picker can recap a verified completion written after it appeared.
+/// Check record order as well as time. The next turn can start in the
+/// same millisecond as that completion. This check never infers a limit from text.
+pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>) -> bool {
     if !tail.is_empty() && !tail.ends_with('\n') {
         return false;
     }
@@ -571,6 +606,9 @@ pub fn codex_refusal_still_current(tail: &str, seen_ms: u64) -> bool {
                         return !undated_request;
                     }
                     continue;
+                }
+                if recap_ms.is_some() && record_ms(&row["timestamp"]) == recap_ms {
+                    return !undated_request;
                 }
                 // An older client follows an error with an empty completion.
                 if item["last_agent_message"]
@@ -640,13 +678,7 @@ pub fn handoff_progress(
                         Some("message") => crate::codex::response_request(&row)
                             .as_deref()
                             .map_or(Unknown, request),
-                        Some(
-                            "function_call"
-                            | "function_call_output"
-                            | "custom_tool_call"
-                            | "custom_tool_call_output"
-                            | "web_search_call",
-                        ) => progress,
+                        _ if codex_response_work(item) => progress,
                         _ => Unknown,
                     };
                 }
@@ -672,16 +704,7 @@ pub fn handoff_progress(
                     Some("agent_message" | "exec_command_begin" | "exec_command_end") => {
                         return progress;
                     }
-                    Some("item_completed")
-                        if matches!(
-                            item["item"]["type"].as_str(),
-                            Some(
-                                "AgentMessage" | "CommandExecution" | "FileChange" | "McpToolCall"
-                            )
-                        ) =>
-                    {
-                        return progress;
-                    }
+                    _ if codex_work_item(item) => return progress,
                     Some("task_complete" | "turn_complete")
                         if item["last_agent_message"]
                             .as_str()

@@ -4821,6 +4821,21 @@ exit 8
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::WarningResumed);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recaps_the_new_answer_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::WarningCompleted);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_a_command_in_the_reopened_log() {
+        check_rollout_limit(RolloutLimit::Command);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::ResumedWhileWaiting);
     }
@@ -4842,6 +4857,9 @@ exit 8
         Reopens,
         DuringAdmission,
         ResumedDuringAdmission,
+        WarningResumed,
+        WarningCompleted,
+        Command,
         ResumedWhileWaiting,
         MessageOnly,
         Person,
@@ -4876,7 +4894,16 @@ exit 8
 
     fn check_rollout_limit(case: RolloutLimit) {
         let resumed = case == RolloutLimit::Resumed;
-        let new_turn = case == RolloutLimit::ResumedDuringAdmission;
+        let warning = matches!(
+            case,
+            RolloutLimit::WarningResumed | RolloutLimit::WarningCompleted
+        );
+        let new_turn = matches!(
+            case,
+            RolloutLimit::ResumedDuringAdmission
+                | RolloutLimit::WarningResumed
+                | RolloutLimit::Command
+        );
         let resumed_early = case == RolloutLimit::ResumedWhileWaiting;
         let person = case == RolloutLimit::Person;
         let dir = unique_temp_dir("rollout-limit-fallback");
@@ -4915,19 +4942,36 @@ exit 8
         );
         let finish = "sleep 0.6\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0";
         let screen = match case {
-            RolloutLimit::DuringAdmission | RolloutLimit::ResumedDuringAdmission | RolloutLimit::MessageOnly => {
+            RolloutLimit::DuringAdmission | RolloutLimit::ResumedDuringAdmission
+            | RolloutLimit::MessageOnly | RolloutLimit::WarningResumed
+            | RolloutLimit::WarningCompleted | RolloutLimit::Command => {
                 for file in ["open.fifo", "ready.fifo"] {
                     drop(signal_fifo(&dir.join(file)));
                 }
-                let (progress, wait) = if new_turn {
-                    (format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3"), format!("IFS= read -r ack < retired.fifo || exit 7\n{finish}"))
-                } else {
-                    (String::new(), "sleep 12\nexit 9".to_string())
+                let progress = match case {
+                    RolloutLimit::Command => format!(
+                        r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"item_completed","item":{{"type":"CommandExecution","id":"activity-1"}}}}}}\n' "$({STAMP})" >&3"#
+                    ),
+                    RolloutLimit::WarningCompleted => format!(
+                        r#"{start_turn}
+printf '%s\n' "$new_turn" >&3
+next=$({STAMP})
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"user_message","message":"check latest build"}}}}\n' "$next" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","last_agent_message":"Latest build passed."}}}}\n' "$next" >&3"#
+                    ),
+                    _ if new_turn => format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3"),
+                    _ => String::new(),
                 };
+                let wait = if new_turn {
+                    format!("IFS= read -r ack < retired.fifo || exit 7\n{finish}")
+                } else {
+                    "sleep 12\nexit 9".to_string()
+                };
+                let limit = if warning { samples::CODEX_RATE_WARNING } else { samples::CODEX_USAGE_LIMIT };
                 format!(
                     "exec 3>&-\ncat '{}'\nIFS= read -r ack < open.fifo || exit 6\n\
                      exec 3>>'{}'\n{progress}\nprintf 'ready\\n' > ready.fifo\n{wait}",
-                    frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
+                    frame_file(&dir, "limit", limit),
                     root_rollout.display()
                 )
             }
@@ -4955,10 +4999,12 @@ exit 8
             _ => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
         };
         let child_client = dir.join("mock_codex_child.sh");
-        let error = if case == RolloutLimit::MessageOnly {
-            r#"{"message":"You hit your usage limit."}"#
+        let result = if warning {
+            r#""last_agent_message":"Ready to publish.""#
+        } else if case == RolloutLimit::MessageOnly {
+            r#""last_agent_message":null,"error":{"message":"You hit your usage limit."}"#
         } else {
-            r#"{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
+            r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
         };
         write_executable_script(
             &child_client,
@@ -4969,7 +5015,7 @@ exit 8
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{error}}}}}\\n' \"$now\" >&3\n\
+                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
@@ -5086,8 +5132,9 @@ exit 8
             .iter()
             .filter(|ev| matches!(ev, PoolEvent::LimitHit { .. }))
             .count();
-        assert_eq!(hits, usize::from(attempted), "one limit per refusal");
-        assert_eq!(claims.load(Ordering::SeqCst), u64::from(attempted));
+        let refused = attempted && !warning;
+        assert_eq!(hits, usize::from(refused), "one limit per refusal");
+        assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
         if resumed || new_turn || person || resumed_early {
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
@@ -5132,11 +5179,21 @@ exit 8
             )
         );
         assert!(!handoff_json.contains("sentinel from side chat"));
+        let answer = bundle.last_final_answer_index.expect("previous answer");
+        if warning {
+            assert_eq!(bundle.active_prompt.as_deref(), Some("check latest build"));
+            assert_eq!(bundle.recent_turns[answer].text, "Latest build passed.");
+            assert!(
+                bundle
+                    .continuation_prompt
+                    .contains("Recap the last final answer")
+            );
+            return;
+        }
         assert_eq!(
             bundle.active_prompt.as_deref(),
             Some("verify release budgets")
         );
-        let answer = bundle.last_final_answer_index.expect("previous answer");
         assert_eq!(bundle.recent_turns[answer].text, "First build passed.");
         assert!(
             bundle
@@ -5855,6 +5912,9 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
         real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
         real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
+        real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log,
+        real_pty_codex_warning_recaps_the_new_answer_in_the_reopened_log,
+        real_pty_codex_refusal_yields_to_a_command_in_the_reopened_log,
         real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer,
         real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code,
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,

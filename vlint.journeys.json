@@ -250,7 +250,8 @@
         {"action":"Draw the Claude limit menu, then redraw the replacement's welcome screen.","expect":"Vapor waits for a complete empty editor and sends the handoff once."},
         {"action":"Redraw the Codex welcome screen after the paste. Restore the handoff draft, then repeat with a blank editor.","expect":"Vapor sends Enter only for the matching draft. A blank editor keeps the saved handoff available."},
         {"action":"Close the main log at a Codex refusal. Reopen it while Vapor waits or while the replacement starts. Repeat without an error code.","expect":"The replacement gets the previous final answer and interrupted request from the main conversation. Vapor reports the refusal once."},
-        {"action":"Start another turn in the original client as its log reopens. Repeat by typing into the original editor.","expect":"Vapor keeps the original client and its input. The replacement receives nothing."},
+        {"action":"Start another turn or run a command as the log reopens under the refusal or model picker. Repeat by typing into the original editor.","expect":"Vapor keeps the original client and its input. The replacement receives nothing."},
+        {"action":"Let the new turn finish while the picker stays open.","expect":"The replacement recaps the newest completed answer without repeating the work."},
         {"action":"Redraw a refusal in pieces after a reset, then submit a new turn that also reaches a limit.","expect":"Vapor redeems one reset per refused turn. The redraw does not spend a reset."},
         {"action":"Let Claude redraw an empty editor after a refusal with two conversations in one folder. Repeat with --continue.","expect":"Only a current refusal in the idle client's own conversation can start the switch."},
         {"action":"Replace the admitted editor with a person's draft.","expect":"Vapor leaves the draft alone and shows the saved handoff path."}

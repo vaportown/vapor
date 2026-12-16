@@ -524,8 +524,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "I checked is_limit_state, fresh_limit, and the provider error readers. The Antigravity parser recognized quota errors, but the wrapper excluded them from rotation. Claude switched on the limit dialog and inline refusal. Codex switched on its picker and refused turn. An error message without a code could accompany a visible refusal but could not trigger a switch alone. Newer work in the verified log canceled the stale refusal.",
-    "fingerprint": "3b87ad3f2ee6eb91c708d5287c56c4011e0d28354854d9a65ea93d099e40a99e"
+    "evidence": "I checked is_limit_state, fresh_limit, and the provider error readers. Antigravity quota errors did not start a switch. Claude switched on the dialog and inline refusal. A Codex picker moved a completed answer without spending a reset. An error message without a code needed a visible refusal. New turns and commands in the reopened log canceled a switch, and a newer completed answer replaced the earlier recap.",
+    "fingerprint": "e8be48fcd0f4e8906ae290798e779f215f0a89db1201fe8c2c8363429e3e9163"
   },
   "routing.threshold": {
     "assessment": "supported",
