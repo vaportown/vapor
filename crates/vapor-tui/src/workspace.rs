@@ -721,7 +721,7 @@ impl<'a> SessionLine<'a> {
         }
     }
 
-    fn render(&self, state: &TuiState) -> ListItem<'a> {
+    fn render(&self, state: &TuiState, width: u16) -> ListItem<'a> {
         let line = match *self {
             Self::Section(name) => Line::styled(
                 name,
@@ -767,24 +767,15 @@ impl<'a> SessionLine<'a> {
                     S::SESSION_ROW_META,
                     &row.project_label,
                 );
-                let mut line = Line::from(vec![
-                    Span::styled(format!("   {status}"), Style::new().fg(tone)),
-                    Span::styled(format!(" · {provider}"), Style::new().fg(MUTED)),
-                ]);
-                if let Some(mission) = row.task.facets.get("vapor.mission")
-                    && mission["mission_id"]
+                let mission = row.task.facets.get("vapor.mission").is_some_and(|mission| {
+                    mission["mission_id"]
                         .as_str()
                         .is_some_and(|id| !id.is_empty())
-                    && mission["run_id"].as_str().is_some_and(|id| !id.is_empty())
-                {
-                    line.push_span(Span::styled(" · Mission", Style::new().fg(ACCENT)));
-                }
-                if !meta.is_empty() {
-                    line.push_span(Span::styled(
-                        format!(" · {}", crate::forum_panel::clean(&meta, false)),
-                        Style::new().fg(MUTED),
-                    ));
-                }
+                        && mission["run_id"].as_str().is_some_and(|id| !id.is_empty())
+                });
+                let mut line = Line::styled(format!("   {status}"), Style::new().fg(tone));
+                let project = crate::forum_panel::clean(&meta, false);
+                session_context(&mut line, width, provider, mission, project.trim());
                 line
             }
         };
@@ -801,6 +792,44 @@ impl<'a> SessionLine<'a> {
             }
         }
         ListItem::new(line).style(style)
+    }
+}
+
+// spec[impl session.grid.activity] spec[impl ui.chip.project-label]
+fn session_context(line: &mut Line<'_>, width: u16, provider: &str, mission: bool, project: &str) {
+    use unicode_width::UnicodeWidthStr;
+
+    // In a narrow split, keep the last label at the right edge as activity
+    // changes. A 41-column pane has 39 cells between borders, enough for
+    // the indent, "Running commands · Antigravity · app".
+    const SPACED_CONTEXT: u16 = 39;
+    let room = usize::from(width).saturating_sub(line.width());
+
+    // Prefer the Mission and project to repeating the provider. Detail
+    // includes the project and provider even when an entire label won't fit.
+    let mission = if mission { "Mission" } else { "" };
+    for (name, label) in [(provider, project), ("", project), (provider, ""), ("", "")] {
+        let fields = [(name, MUTED), (mission, ACCENT), (label, MUTED)];
+        let shown = fields.iter().filter(|(text, _)| !text.is_empty());
+        let (cells, gaps) = shown.clone().fold((0, 0), |(cells, gaps), (text, _)| {
+            (cells + text.width(), gaps + 1)
+        });
+        if cells + 2 * gaps > room {
+            continue;
+        }
+        let gap = if width >= SPACED_CONTEXT && cells + 3 * gaps <= room {
+            " · "
+        } else {
+            let padding = room - cells - 2 * gaps;
+            if gaps > 0 && padding > 0 {
+                line.push_span(Span::raw(" ".repeat(padding)));
+            }
+            "  "
+        };
+        for (text, ink) in shown {
+            line.push_span(Span::styled(format!("{gap}{text}"), Style::new().fg(*ink)));
+        }
+        break;
     }
 }
 
@@ -1057,7 +1086,8 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             [rows @ .., SessionLine::Section(_)] => rows,
             rows => rows,
         };
-        let list = List::new(visible.iter().map(|line| line.render(state))).block(border);
+        let list =
+            List::new(visible.iter().map(|line| line.render(state, inner.width))).block(border);
         frame.render_widget(list, rect);
         state.record(inner, WidgetId::Sessions);
         for (i, line) in visible.iter().enumerate() {
