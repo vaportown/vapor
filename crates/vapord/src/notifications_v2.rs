@@ -22,7 +22,7 @@
 //! `open` naming a session is recorded as that session's, while any other change
 //! sent with the local token is recorded as the person's.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -75,6 +75,26 @@ const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
 #[derive(Debug, Default)]
 pub(crate) struct NotificationNotes {
     seen: StdMutex<HashMap<String, Option<(Need, String)>>>,
+    browser_retries: StdMutex<BTreeSet<String>>,
+}
+
+impl NotificationNotes {
+    fn retry_browser(&self, id: &str) {
+        self.browser_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned());
+    }
+}
+
+pub(crate) fn browser_retries(state: &DaemonState) -> BTreeSet<String> {
+    std::mem::take(
+        &mut *state
+            .notifications()
+            .browser_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
 }
 
 pub(crate) fn now() -> Timestamp {
@@ -168,54 +188,54 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
                 })
         })
         .flatten();
-    {
-        let mut seen = state
-            .notifications()
-            .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    let notes = state.notifications();
+    let browser = {
+        let seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
         if !ended && seen.get(&task.id) == Some(&current) {
             return;
         }
-        if ended {
-            seen.remove(&task.id);
-        } else {
-            seen.insert(task.id.clone(), current.clone());
-        }
-    }
+        matches!(seen.get(&task.id), Some(Some((Need::Handoff, _))))
+            || matches!(current, Some((Need::Handoff, _)))
+    };
     let Ok(db) = state.vapor_store() else {
+        if browser {
+            notes.retry_browser(&task.id);
+        }
         return;
     };
-    let record = current.map(|(need, message)| {
+    let record = current.as_ref().map(|(need, message)| {
         (
-            vapor_notify::pause_key(&task.id, need),
-            detected(task, need, &message),
+            vapor_notify::pause_key(&task.id, *need),
+            detected(task, *need, message),
         )
     });
-    let written = db.sync_session_needs(
+    if let Err(err) = db.sync_session_needs(
         write(state, None, "", Trust::Internal),
         &task.id,
         record
             .as_ref()
             .map(|(key, content)| (key.as_str(), content.clone())),
         ended,
-    );
-    match written {
-        Ok(_) => wake_readers(state, &db),
-        Err(err) => {
-            // Forget what was noted, so the next report tries again.
-            state
-                .notifications()
-                .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&task.id);
-            eprintln!(
-                "vapord: the notification for session {} was not recorded: {err}",
-                task.id
-            );
+    ) {
+        if browser {
+            notes.retry_browser(&task.id);
         }
+        eprintln!(
+            "vapord: the notification for session {} was not recorded: {err}",
+            task.id
+        );
+        return;
     }
+    // Cache only committed records. A dismissal after a failed write must
+    // still find the Browser notification that is open in the database.
+    let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
+    if ended {
+        seen.remove(&task.id);
+    } else {
+        seen.insert(task.id.clone(), current);
+    }
+    drop(seen);
+    wake_readers(state, &db);
 }
 
 /// Serialize with wrapper reports. A Browser poll may finish after the
@@ -233,20 +253,23 @@ pub(crate) fn browser_changed(state: &DaemonState, id: &str) {
     }
     // A dismissed session can disappear without another status report.
     // Leave questions the person was asked through other channels alone.
-    let mut seen = state
-        .notifications()
-        .seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let notes = state.notifications();
+    let seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(seen.get(id), Some(Some((Need::Handoff, _)))) {
-        seen.remove(id);
         drop(seen);
         if let Ok(db) = state.vapor_store()
             && db
                 .sync_session_needs(write(state, None, "", Trust::Internal), id, None, false)
                 .is_ok()
         {
+            notes
+                .seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
             wake_readers(state, &db);
+        } else {
+            notes.retry_browser(id);
         }
     }
 }

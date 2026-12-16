@@ -1283,11 +1283,13 @@ impl DaemonState {
         ) {
             #[cfg(test)]
             self.event_log().note_wait("tasks");
-            self.inner
-                .tasks
-                .write()
-                .ok()
-                .and_then(|mut store| store.apply_pool_event(&event, Self::now_secs()))
+            self.inner.tasks.write().ok().and_then(|mut store| {
+                let task = store.apply_pool_event(&event, Self::now_secs())?;
+                if matches!(event, PoolEvent::HandoffCommitted(_)) {
+                    self.inner.runtime.browser.switching(&task);
+                }
+                Some(task)
+            })
         } else {
             None
         };
@@ -3384,7 +3386,17 @@ impl DaemonState {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
             let attached = store.attach(&id, &req, Some(state.host_id()), active_tier, now);
+            let invalidated = attached.as_ref().is_some_and(|task| {
+                state
+                    .inner
+                    .runtime
+                    .browser
+                    .registration(task, state.host_id())
+            });
             drop(store);
+            if invalidated {
+                crate::notifications_v2::browser_changed(&state, &id);
+            }
             // Older launches allow remote registration. It does not prove a
             // local wrapper started on this host.
             if local_wrapper && let Some(task) = &attached {
@@ -3415,7 +3427,7 @@ impl DaemonState {
                 .find(|l| l.session_id == req.session_id)
                 .map(|l| l.tier)
         };
-        let task = loop {
+        let (task, invalidated) = loop {
             let title = self
                 .inner
                 .tasks
@@ -3436,15 +3448,28 @@ impl DaemonState {
                     let prior = store.id_for_session(&req.session_id.0);
                     store.allow_pane_registration(req.rex_block.as_deref(), prior.as_deref())?;
                 }
-                break store.adopt_with_title(
+                let task = store.adopt_with_title(
                     &req,
                     Some(self.inner.host_id.clone()),
                     active_tier,
                     now,
                     checked,
                 );
+                let invalidated = self
+                    .inner
+                    .runtime
+                    .browser
+                    .registration(&task, self.host_id());
+                break (task, invalidated);
             }
         };
+        if invalidated {
+            let state = self.clone();
+            let id = task.id.clone();
+            crate::blocking::run(move || crate::notifications_v2::browser_changed(&state, &id))
+                .await
+                .map_err(io::Error::other)?;
+        }
         self.persist_tasks().await?;
         self.publish_if_present(task.clone());
         Ok(task)

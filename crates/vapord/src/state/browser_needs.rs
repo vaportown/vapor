@@ -12,10 +12,10 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     net::Ipv4Addr,
     sync::RwLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use vapor_os::paths::Platform;
 use vapor_proto::{AttentionKind, HostId, PoolEvent, TaskAttention, TaskRecord, TaskState};
@@ -117,18 +117,25 @@ struct Target {
     id: String,
     wrapper: String,
     created: u64,
+    pid: u32,
 }
 
 impl Target {
+    // Adoption stamps this daemon's host on remote sessions too. Only
+    // watched_pid retains a process for a wrapper registered on this host.
     fn live(task: &TaskRecord, host: &HostId) -> bool {
         task.host_id.as_ref() == Some(host)
+            && task.pid.is_some_and(|pid| pid != 0)
             && !matches!(task.state, TaskState::Exited | TaskState::Failed)
             && task.session_id.as_ref().is_some_and(|id| !id.0.is_empty())
     }
 
     fn matches(&self, task: &TaskRecord, host: &HostId) -> bool {
-        Self::live(task, host)
-            && task.id == self.id
+        Self::live(task, host) && task.pid == Some(self.pid) && self.same_session(task)
+    }
+
+    fn same_session(&self, task: &TaskRecord) -> bool {
+        task.id == self.id
             && task.created_at_secs == self.created
             && task
                 .session_id
@@ -145,11 +152,30 @@ struct Pending {
     count: usize,
     shared: bool,
     since_secs: u64,
+    switching_until: Option<Instant>,
+}
+
+impl Pending {
+    fn switching(&self) -> bool {
+        self.switching_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn can_notify(&self, task: &TaskRecord, host: &HostId) -> bool {
+        self.target.matches(task, host)
+            || (task.pid.is_none()
+                && task.host_id.as_ref() == Some(host)
+                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+                && self.target.same_session(task)
+                && self.switching())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct BrowserNeeds {
-    waiting: RwLock<BTreeMap<String, Pending>>,
+    // The Browser caps its snapshot at MAX_REQUESTS. Keep one compact
+    // list with the task ID already stored on each pending request.
+    waiting: RwLock<Vec<Pending>>,
 }
 
 impl BrowserNeeds {
@@ -157,27 +183,57 @@ impl BrowserNeeds {
         self.waiting
             .read()
             .ok()?
-            .get(&task.id)
-            .filter(|need| need.target.matches(task, host))
+            .iter()
+            .find(|need| need.target.matches(task, host))
             .cloned()
     }
 
-    fn replace(&self, mut next: BTreeMap<String, Pending>) -> BTreeSet<String> {
+    // Called while the task table is locked. A handoff clears the watched
+    // PID until the same wrapper registers again. Keep only its previous
+    // notification through that gap, with a bound for an interrupted switch.
+    pub(super) fn switching(&self, task: &TaskRecord) {
         let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
-        for (id, need) in &mut next {
-            if let Some(previous) = waiting.get(id)
-                && previous.target == need.target
-                && previous.request_id == need.request_id
-            {
-                need.since_secs = previous.since_secs;
+        if let Some(need) = waiting
+            .iter_mut()
+            .find(|need| need.target.same_session(task))
+        {
+            need.switching_until = Some(Instant::now() + PERIOD * 2);
+        }
+    }
+
+    pub(super) fn registration(&self, task: &TaskRecord, host: &HostId) -> bool {
+        let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
+        // An idle poll sampled during the gap may finish after registration.
+        // Let the next poll of this wrapper clear the handoff marker.
+        let before = waiting.len();
+        waiting.retain(|need| need.target.id != task.id || need.target.matches(task, host));
+        waiting.len() != before
+    }
+
+    fn replace(
+        &self,
+        mut next: Vec<Pending>,
+        retain: impl Fn(&Pending) -> bool,
+    ) -> BTreeSet<String> {
+        let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = BTreeSet::new();
+        for need in waiting.iter_mut() {
+            if let Some(current) = next.iter().find(|p| p.target.id == need.target.id) {
+                need.switching_until = None;
+                if need == current {
+                    continue;
+                }
+            } else if need.switching() && retain(need) {
+                next.push(need.clone());
+                continue;
+            }
+            changed.insert(need.target.id.clone());
+        }
+        for need in &next {
+            if !waiting.iter().any(|p| p.target.id == need.target.id) {
+                changed.insert(need.target.id.clone());
             }
         }
-        let changed = waiting
-            .keys()
-            .chain(next.keys())
-            .filter(|id| waiting.get(*id) != next.get(*id))
-            .cloned()
-            .collect();
         *waiting = next;
         changed
     }
@@ -185,12 +241,32 @@ impl BrowserNeeds {
 
 /// A digest keeps its first binding for the lifetime of the pause, even
 /// if a read fails or the session ends while Browser is waiting.
+struct Binding {
+    id: String,
+    target: Target,
+    kind: Kind,
+    since: u64,
+}
+
 #[derive(Default)]
 struct Poll {
-    bound: BTreeMap<String, (Target, Kind)>,
+    bound: Vec<Binding>,
 }
 
 impl Poll {
+    fn first_seen(&mut self, request: &Request, target: &Target, now: u64) -> Option<u64> {
+        if let Some(prior) = self.bound.iter().find(|p| p.id == request.request_id) {
+            return (prior.target == *target && prior.kind == request.kind).then_some(prior.since);
+        }
+        self.bound.push(Binding {
+            id: request.request_id.clone(),
+            target: target.clone(),
+            kind: request.kind,
+            since: now,
+        });
+        Some(now)
+    }
+
     fn update(
         &mut self,
         state: &DaemonState,
@@ -198,47 +274,66 @@ impl Poll {
         snapshot: Option<Vec<Request>>,
         now: u64,
     ) {
-        let mut next = BTreeMap::<String, Pending>::new();
-        if let Some(mut requests) = snapshot {
+        let mut next = Vec::<Pending>::new();
+        // No query ran when all wrappers were between registrations.
+        let skipped_or_succeeded = active.is_empty() || snapshot.is_some();
+        // Keep registration and replacement in the same lock order. A late
+        // reply cannot reinsert a pause after a remote takeover.
+        let tasks = state.inner.tasks.read().ok();
+        if let Some(requests) = snapshot {
             self.bound
-                .retain(|id, _| requests.iter().any(|r| r.request_id == *id));
-            // Prefer an explicitly shared tab. Stable ordering avoids a
-            // new alert when two requests change order between replies.
-            requests.sort_unstable_by(|a, b| {
-                b.shared
-                    .cmp(&a.shared)
-                    .then_with(|| a.request_id.cmp(&b.request_id))
-            });
-            let current = state.browser_targets();
+                .retain(|p| requests.iter().any(|r| r.request_id == p.id));
+            let current = tasks
+                .as_deref()
+                .map(|store| state.browser_targets_in(store))
+                .unwrap_or_default();
             for request in requests {
                 let Some(target) = request.link.target(active) else {
                     continue;
                 };
-                let (owner, kind) = self
-                    .bound
-                    .entry(request.request_id.clone())
-                    .or_insert_with(|| (target.clone(), request.kind));
-                if owner != target
-                    || *kind != request.kind
-                    || request.link.target(&current) != Some(target)
-                {
+                let Some(since_secs) = self.first_seen(&request, target, now) else {
+                    continue;
+                };
+                if request.link.target(&current) != Some(target) {
                     continue;
                 }
-                next.entry(target.id.clone())
-                    .and_modify(|p| p.count += 1)
-                    .or_insert_with(|| Pending {
+                if let Some(p) = next.iter_mut().find(|p| p.target.id == target.id) {
+                    p.count += 1;
+                    // Prefer the shared tab, then the lowest digest. A change
+                    // in listing order alone must not raise a second alert.
+                    if (!request.shared, &request.request_id) < (!p.shared, &p.request_id) {
+                        p.request_id = request.request_id;
+                        p.kind = request.kind;
+                        p.shared = request.shared;
+                        p.since_secs = since_secs;
+                    }
+                } else {
+                    next.push(Pending {
                         target: target.clone(),
                         kind: request.kind,
                         request_id: request.request_id,
                         count: 1,
                         shared: request.shared,
-                        since_secs: now,
+                        since_secs,
+                        switching_until: None,
                     });
+                }
             }
         }
-        let changed = state.inner.runtime.browser.replace(next);
+        let changed = state.inner.runtime.browser.replace(next, |p| {
+            skipped_or_succeeded
+                && self.bound.iter().any(|b| b.id == p.request_id)
+                && tasks
+                    .as_ref()
+                    .and_then(|store| store.get(&p.target.id))
+                    .is_some_and(|task| p.can_notify(&task, state.host_id()))
+        });
+        drop(tasks);
+        let retries = crate::notifications_v2::browser_retries(state);
+        for id in changed.union(&retries) {
+            crate::notifications_v2::browser_changed(state, id);
+        }
         for id in changed {
-            crate::notifications_v2::browser_changed(state, &id);
             // Re-read under the publication lock so a late reply cannot
             // revive a removed row. The notification records the transition
             // in the event log. The wrapper has made no new status report.
@@ -255,6 +350,10 @@ impl DaemonState {
         let Ok(tasks) = self.inner.tasks.read() else {
             return Vec::new();
         };
+        self.browser_targets_in(&tasks)
+    }
+
+    fn browser_targets_in(&self, tasks: &super::TaskStore) -> Vec<Target> {
         tasks
             .records()
             .filter(|task| Target::live(task, self.host_id()))
@@ -263,20 +362,17 @@ impl DaemonState {
                     id: task.id.clone(),
                     wrapper: task.session_id.as_ref()?.0.clone(),
                     created: task.created_at_secs,
+                    pid: task.pid?,
                 })
             })
             .collect()
     }
 
     pub(crate) fn browser_message(&self, task: &TaskRecord) -> Option<&'static str> {
-        Some(
-            self.inner
-                .runtime
-                .browser
-                .pending(task, self.host_id())?
-                .kind
-                .message(),
-        )
+        let waiting = self.inner.runtime.browser.waiting.read().ok()?;
+        let need = waiting.iter().find(|p| p.target.id == task.id)?;
+        need.can_notify(task, self.host_id())
+            .then(|| need.kind.message())
     }
 
     /// Reserve the facet on every outgoing row, including rows from a

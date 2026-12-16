@@ -5,25 +5,32 @@ use super::{Poll, decode, endpoint_allowed, query};
 use crate::DaemonState;
 use serde_json::{Value, json};
 use vapor_notify::{AnswerPath, Need, Reason};
-use vapor_proto::{AccountId, AdoptSessionRequest, PoolEvent, ProviderKind, SessionId, TaskRecord};
+use vapor_proto::{
+    AccountId, AdoptSessionRequest, AttachTaskRequest, HandoffReceipt, PoolEvent, ProviderKind,
+    SessionId, SwapEpoch, TaskRecord,
+};
 use vapor_proto::{AttentionKind, HostId, SessionActivity, TaskAttention, TaskState};
 use vapor_store::notifications::{ListQuery, NotificationRow};
 
 async fn adopted(state: &DaemonState, session: &str) -> TaskRecord {
     state
-        .adopt_session(AdoptSessionRequest {
-            pid: std::process::id(),
-            host_id: Some(state.host_id().clone()),
-            session_id: SessionId(session.into()),
-            account_id: AccountId("claude:work".into()),
-            provider: ProviderKind::Claude,
-            cwd: "/w".into(),
-            rex_session: None,
-            rex_block: None,
-            native_session_id: None,
-        })
+        .adopt_session(adoption(session, Some(state.host_id().clone())))
         .await
         .unwrap()
+}
+
+fn adoption(session: &str, host_id: Option<HostId>) -> AdoptSessionRequest {
+    AdoptSessionRequest {
+        pid: std::process::id(),
+        host_id,
+        session_id: SessionId(session.into()),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/w".into(),
+        rex_session: None,
+        rex_block: None,
+        native_session_id: None,
+    }
 }
 
 async fn tasks(state: &DaemonState) -> Value {
@@ -326,6 +333,209 @@ async fn both_identifiers_must_agree_and_an_open_request_cannot_move_to_a_new_se
         observe(&state, &mut poll, &request, 7);
         assert!(tasks(&state).await[0]["attention"].is_null());
     }
+}
+
+// spec[verify notification.browser.private]
+#[tokio::test]
+async fn a_daemon_stamp_does_not_make_a_remote_or_unidentified_wrapper_local() {
+    let state = DaemonState::new(Default::default(), None, None);
+    let mut poll = Poll::default();
+    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
+    let mut missing_pid = adoption("wrapper", Some(state.host_id().clone()));
+    missing_pid.pid = 0;
+    for req in [
+        adoption("wrapper", Some(HostId("elsewhere".into()))),
+        adoption("wrapper", None),
+        missing_pid,
+    ] {
+        let remote = state.adopt_session(req).await.unwrap();
+        assert_eq!(remote.host_id.as_ref(), Some(state.host_id()));
+        assert!(remote.pid.is_none());
+        observe(&state, &mut poll, &request, 1);
+        assert!(state.browser_targets().is_empty());
+        assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
+        assert!(rows(&state, false).is_empty());
+    }
+}
+
+fn handoff(state: &DaemonState) {
+    state.emit_event(PoolEvent::HandoffCommitted(HandoffReceipt {
+        session_id: SessionId("wrapper".into()),
+        swap_epoch: SwapEpoch(1),
+        from_account: AccountId("claude:work".into()),
+        to_account: AccountId("codex:work".into()),
+        to_provider: ProviderKind::Codex,
+        committed_at_secs: 2,
+        reason: None,
+    }));
+}
+
+// spec[verify notification.system.single]
+#[tokio::test]
+async fn a_committed_handoff_keeps_one_notification_and_the_first_observation() {
+    let state = DaemonState::new(Default::default(), None, None);
+    let task = adopted(&state, "wrapper").await;
+    let mut poll = Poll::default();
+    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
+    observe(&state, &mut poll, &request, 1);
+    let first = rows(&state, false)[0].id.clone();
+    handoff(&state);
+    assert_eq!(state.get_task(&task.id).unwrap().pid, None);
+    let active = state.browser_targets();
+    assert!(active.is_empty());
+    assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
+    poll.update(&state, &active, None, 2);
+    let mut req = adoption("wrapper", Some(state.host_id().clone()));
+    req.provider = ProviderKind::Codex;
+    req.account_id = AccountId("codex:work".into());
+    let resumed = state.adopt_session(req).await.unwrap();
+    assert_eq!(resumed.id, task.id);
+    assert_eq!(resumed.pid, task.pid);
+    // An idle poll that sampled the gap finishes after registration.
+    poll.update(&state, &active, None, 3);
+    observe(&state, &mut poll, &request, 4);
+    assert_eq!(
+        tasks(&state).await[0]["facets"]["vapor.browser"]["since_secs"],
+        1
+    );
+    let open = rows(&state, false);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, first);
+    assert_eq!(rows(&state, true).len(), 1);
+}
+
+// spec[verify notification.count.same-everywhere+3]
+#[tokio::test]
+async fn an_interrupted_switch_cannot_leave_a_browser_notification_open() {
+    let state = DaemonState::new(Default::default(), None, None);
+    let task = adopted(&state, "wrapper").await;
+    let mut poll = Poll::default();
+    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
+    observe(&state, &mut poll, &request, 1);
+    handoff(&state);
+    assert_eq!(rows(&state, false).len(), 1);
+    {
+        let mut waiting = state.inner.runtime.browser.waiting.write().unwrap();
+        waiting
+            .iter_mut()
+            .find(|p| p.target.id == task.id)
+            .unwrap()
+            .switching_until = Some(std::time::Instant::now());
+    }
+    poll.update(&state, &[], None, 2);
+    assert!(rows(&state, false).is_empty());
+}
+
+// spec[verify notification.count.same-everywhere+3]
+#[tokio::test]
+async fn dismissing_a_switching_session_ends_the_notification_without_waiting_for_registration() {
+    let state = DaemonState::new(Default::default(), None, None);
+    let task = adopted(&state, "wrapper").await;
+    let mut poll = Poll::default();
+    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
+    observe(&state, &mut poll, &request, 1);
+    handoff(&state);
+    state.hold_tasks().remove(&task.id);
+    poll.update(&state, &[], None, 2);
+    assert!(rows(&state, false).is_empty());
+}
+
+// spec[verify notification.browser.private]
+#[tokio::test]
+async fn a_remote_registration_invalidates_the_pending_pause_even_during_a_handoff() {
+    for dispatched in [false, true] {
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut task = adopted(&state, "wrapper").await;
+        if dispatched {
+            task.origin = vapor_proto::TaskOrigin::Dispatch;
+            state.hold_tasks().upsert(task.clone());
+        }
+        let mut poll = Poll::default();
+        let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
+        observe(&state, &mut poll, &request, 1);
+        let active = state.browser_targets();
+        handoff(&state);
+        let remote = adoption("wrapper", Some(HostId("elsewhere".into())));
+        let other = if dispatched {
+            state
+                .attach_task(
+                    &task.id,
+                    AttachTaskRequest {
+                        pid: remote.pid,
+                        host_id: remote.host_id,
+                        session_id: remote.session_id,
+                        account_id: remote.account_id,
+                        rex_block: None,
+                        native_session_id: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            state.adopt_session(remote).await.unwrap()
+        };
+        assert!(other.pid.is_none());
+        assert!(state.browser_targets().is_empty());
+        assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
+        assert!(rows(&state, false).is_empty());
+        poll.update(&state, &active, Some(reply(&request)), 3);
+        assert!(rows(&state, false).is_empty());
+        let mut replacement = adoption("wrapper", Some(state.host_id().clone()));
+        replacement.pid += 1;
+        state.adopt_session(replacement).await.unwrap();
+        observe(&state, &mut poll, &request, 4);
+        assert!(tasks(&state).await[0]["attention"].is_null());
+    }
+}
+
+// spec[verify notification.count.same-everywhere+3]
+#[tokio::test]
+async fn a_failed_write_is_retried_when_the_browser_snapshot_does_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+    adopted(&state, "wrapper").await;
+    let db = state.vapor_store().unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
+    let mut poll = Poll::default();
+    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
+    raw.execute_batch(
+        "CREATE TRIGGER refuse_open BEFORE INSERT ON notifications
+        BEGIN SELECT RAISE(ABORT, 'synthetic open failure'); END",
+    )
+    .unwrap();
+    observe(&state, &mut poll, &request, 1);
+    assert_eq!(db.needs_you_count().unwrap(), 0);
+    raw.execute_batch("DROP TRIGGER refuse_open").unwrap();
+    observe(&state, &mut poll, &request, 2);
+    assert_eq!(db.needs_you_count().unwrap(), 1);
+    assert_eq!(rows(&state, true).len(), 1);
+}
+
+// spec[verify notification.count.same-everywhere+3]
+#[tokio::test]
+async fn a_failed_clearance_is_retried_after_the_session_disappears() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+    let task = adopted(&state, "wrapper").await;
+    let db = state.vapor_store().unwrap();
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
+    let mut poll = Poll::default();
+    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
+    observe(&state, &mut poll, &request, 1);
+    assert_eq!(db.needs_you_count().unwrap(), 1);
+    raw.execute_batch(
+        "CREATE TRIGGER refuse_clear BEFORE UPDATE ON notifications
+        BEGIN SELECT RAISE(ABORT, 'synthetic clearance failure'); END",
+    )
+    .unwrap();
+    state.hold_tasks().remove(&task.id);
+    poll.update(&state, &[], None, 3);
+    assert_eq!(db.needs_you_count().unwrap(), 1);
+    raw.execute_batch("DROP TRIGGER refuse_clear").unwrap();
+    poll.update(&state, &[], None, 4);
+    assert_eq!(db.needs_you_count().unwrap(), 0);
+    assert_eq!(rows(&state, true).len(), 1);
 }
 
 // spec[verify session.turn.pause-notification+3]
