@@ -95,8 +95,8 @@ const PROMPT_SETTLE_STEPS: u32 = 3;
 const PROMPT_NO_ECHO_STEPS: u32 = 7;
 /// and this long after each Enter for the editor to empty.
 const PROMPT_SENT_STEPS: u32 = 14;
-/// Enter is pressed at most this often for one prompt.
-const PROMPT_ENTER_ATTEMPTS: u32 = 3;
+/// A single extra Enter is possible only for a first, delayed Claude echo.
+const PROMPT_ENTER_ATTEMPTS: u32 = 2;
 
 /// How a prompt typed into a client fared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1072,6 +1072,7 @@ struct NativeProgress {
 }
 
 struct LivePty {
+    cwd: String,
     agy: Option<agy_opus::Client>,
     session_access: Option<crate::client::session_access::Active>,
     trail_source: Option<crate::trail::NativeSource>,
@@ -1399,6 +1400,7 @@ impl LivePty {
             })
             .flatten();
         Ok(Self {
+            cwd: spec.cwd.clone(),
             agy: (provider == ProviderKind::Antigravity).then(|| agy_opus::Client::new(spec)),
             session_access: None,
             native_id,
@@ -1784,6 +1786,7 @@ impl LivePty {
                 && self.screen.frame_complete()
                 && self.screen.drawn_since_resize()
                 && working
+                && view.dialog.is_none()
                 && is_limit_state(view.classification).is_none()
                 && !offers_paid_usage(&self.screen)
                 && !shows_draft(to_vt_provider(self.provider), &self.screen)
@@ -1840,13 +1843,23 @@ impl LivePty {
         host_out: &mut W,
         last: &mut Option<TerminalNotice>,
     ) -> Result<(), String> {
-        if self.blocked_handoff.is_some() {
-            // Supervision owns this wait until the replacement shows progress.
-            // A menu cannot resolve an unsent handoff.
-            tracker.sync_permission(None, None, true);
+        let drawn = self.screen.frame_complete() && self.screen.drawn_since_resize();
+        if let Some(blocked) = &self.blocked_handoff
+            && question != Some(ScreenQuestion::Answer)
+        {
+            // A live question temporarily outranks the unsent handoff. A
+            // permission menu cannot resolve it, nor can a partial redraw.
+            tracker.sync_permission(None, None, drawn);
+            if drawn && matches!(last, Some(TerminalNotice::Question(_))) {
+                emit_osc_force(host_out, ProgramStatus::Blocked, &blocked.message, last)?;
+            }
             return Ok(());
         }
-        let drawn = self.screen.frame_complete() && self.screen.drawn_since_resize();
+        let approval = if question == Some(ScreenQuestion::Answer) {
+            None
+        } else {
+            approval
+        };
         tracker.sync_permission(question, approval, drawn);
         if self.native_status {
             return Ok(());
@@ -2165,8 +2178,8 @@ impl LivePty {
     /// The text goes in first, as the client expects typed-in text (one bracketed paste when
     /// it asked for those), and Enter only once the client has drawn it. Text and Enter in
     /// one burst read as a paste to Claude Code, which keeps the Enter as part of the text:
-    /// the prompt then sits in the editor, unsent, and the session waits on nobody. If the
-    /// editor still holds the text after Enter, Enter is pressed again, a few times at most.
+    /// the prompt then sits in the editor, unsent. A late first echo can require a
+    /// separate Enter. A repaint of a draft that was already visible cannot.
     ///
     /// Everything the client draws meanwhile goes to `host_out`.
     ///
@@ -2318,16 +2331,21 @@ impl LivePty {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }
             if !self
-                .send_turn_if(b"\r", || !person_typed())
+                .send_turn_if(b"\r", || {
+                    (attempt == 1 || self.may_retry_first_echo()) && !person_typed()
+                })
                 .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
             {
                 if person_typed() {
                     return Ok(PromptDelivery::PersonTook { typed: true });
                 }
-                return Ok(PromptDelivery::Withheld { typed: true });
+                return Ok(if attempt == 1 {
+                    PromptDelivery::Withheld { typed: true }
+                } else {
+                    PromptDelivery::Unconfirmed
+                });
             }
             let before_enter = self.screen.screen_epoch();
-            let erases_at_enter = self.screen.full_erases();
             let mut saw_our_draft = self.shows_prompt(&collapsed);
             let mut accepted = false;
             self.pump(host_out, answer_query, step * PROMPT_SENT_STEPS, |pty| {
@@ -2356,13 +2374,14 @@ impl LivePty {
             if accepted {
                 return Ok(PromptDelivery::Sent { enters: attempt });
             }
-            // Even a report cleared in the same chunk is evidence of activity.
-            // Only a first echo after Enter or a draft repainted after a full clear
-            // can justify retrying. A status bar tick never proves a missed key.
+            // A repaint, including a full clear, can arrive after an accepted
+            // request. Only a previously empty editor's first echo can justify
+            // retrying, and any new log or status vetoes that key.
             if self.report_epoch != status_at_enter
                 || self.screen.screen_epoch() == before_enter
-                || (!unchanged_editor && self.screen.full_erases() == erases_at_enter)
                 || !self.shows_prompt(&collapsed)
+                || !self.may_retry_first_echo()
+                || (attempt == 1 && !unchanged_editor)
             {
                 return Ok(PromptDelivery::Unconfirmed);
             }
@@ -4240,18 +4259,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
 
-                // Decide whether to switch, claim a reset, and recap an
-                // answer from the same snapshot of the Codex conversation.
-                let codex_tail = active_conversation
+                // Decide whether to switch, claim a reset and recap an
+                // answer from one snapshot. A visible end without its start
+                // can confirm a limit, but cannot authorize further work.
+                let window = active_conversation
                     .as_deref()
-                    .filter(|_| active.provider == ProviderKind::Codex)
+                    .filter(|_| active.provider != ProviderKind::Antigravity)
                     .and_then(|path| read_turn_tail(active.provider, path).ok());
-                let mut completed = if active.provider == ProviderKind::Codex {
-                    codex_tail.as_deref().and_then(codex_completed_turn)
-                } else {
-                    active_conversation
+                let turn = window.as_ref().and_then(|w| w.for_automation());
+                let unknown_start = active.provider != ProviderKind::Antigravity
+                    && active_conversation.is_some()
+                    && turn.is_none();
+                let codex_tail = window
+                    .as_ref()
+                    .filter(|_| active.provider == ProviderKind::Codex)
+                    .map(|w| w.records());
+                let mut completed = match active.provider {
+                    ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),
+                    ProviderKind::Claude => {
+                        turn.and_then(vapor_providers::completed_turn::claude_completed_turn)
+                    }
+                    ProviderKind::Antigravity => active_conversation
                         .as_deref()
-                        .and_then(|path| read_completed_turn(active.provider, path))
+                        .and_then(|path| read_completed_turn(active.provider, path)),
                 }
                 .filter(|turn| turn.at_ms >= unix_ms(active.started_at));
                 if codex_limit
@@ -4261,9 +4291,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     observed.writer_seen |= active_conversation.is_some();
                     if observed.writer_seen
                         && (source_watermark.is_none()
-                            || codex_tail
-                                .as_deref()
-                                .is_none_or(|s| !s.is_empty() && !s.ends_with('\n')))
+                            || codex_tail.is_none_or(|s| !s.is_empty() && !s.ends_with('\n')))
                     {
                         writer_recheck = Some(WriterRecheck::incomplete(
                             misses,
@@ -4285,7 +4313,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .filter(|_| warning)
                         .map(|turn| turn.at_ms);
                     if observed.writer_seen
-                        && !codex_tail.as_deref().is_some_and(|tail| {
+                        && !codex_tail.is_some_and(|tail| {
                             codex_limit_still_current(tail, observed.seen_ms, recap_ms)
                         })
                     {
@@ -4296,7 +4324,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // A picker alone moves this session without exhausting the login.
                 let advisory_only = warning
                     && codex_tail
-                        .as_deref()
                         .and_then(|raw| {
                             failures.fresh_limit(codex_turn_failure(raw)?, raw.len() as u64)
                         })
@@ -4305,11 +4332,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
                 limit_check.note(RecoveryOutcome::Verified, Instant::now());
+                if unknown_start {
+                    completed = None;
+                }
                 let pending = pending_handoff
                     .as_ref()
                     .filter(|_| selection.current() && completed.is_none());
                 let mut prior = None;
-                let action = if let Some(pending) = pending
+                let action = if unknown_start {
+                    stage::HandoffAction::Recap
+                } else if let Some(pending) = pending
                     && let Some((action, source)) =
                         pending.carry(&failures, active_conversation.as_deref())
                 {
@@ -4318,7 +4350,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     action
                 } else if advisory_only
                     || codex_tail
-                        .as_deref()
                         .is_some_and(|tail| vapor_providers::codex::turn_status(tail).waiting())
                     || completed.is_some()
                     || !self.config.auto_continue
@@ -5101,7 +5132,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.health.refresh_activity(&tracker);
                 refresh_work = true;
             }
-            let supervision = active.supervision_status(&view);
+            // A startup Idle or a stale editor repaint is not a delivery
+            // receipt. Never publish it between the switch and the first
+            // confirmation, question or request to check the saved handoff.
+            let supervision = active
+                .supervision_status(&view)
+                .filter(|status| !verifying_handoff || status.activity != SessionActivity::Idle);
             let fresh_status = supervision.is_some();
             if let Some(status) = supervision {
                 if had_blocked_handoff {
@@ -5142,7 +5178,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 &mut last_osc_status,
             )?;
             // A person who is typing, or a turn that is running, has taken it from here.
-            if tracker.hold_kind() == Some(AttentionKind::Error)
+            if (tracker.hold_kind() == Some(AttentionKind::Error) || tracker.wrapper_question())
                 && (tracker.is_working()
                     || typed_ago.is_some_and(|ago| ago < Duration::from_secs(2)))
             {
@@ -7849,13 +7885,15 @@ impl PendingHandoff {
         if self.submission == Submission::BeforeEnter {
             return original();
         }
-        if let Some(tail) = path.and_then(|path| read_turn_tail(reader.provider, path).ok()) {
+        if let Some(window) = path.and_then(|path| read_turn_tail(reader.provider, path).ok())
+            && let Some(tail) = window.for_automation()
+        {
             let start = unix_ms(reader.started_at);
             let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
-            match handoff_progress(reader.provider, &tail, &prompt, start) {
+            match handoff_progress(reader.provider, tail, &prompt, start) {
                 HandoffProgress::Advanced => return None,
                 HandoffProgress::PromptOnly
-                    if reader.parse_failure(&tail).is_some_and(|failure| {
+                    if reader.parse_failure(tail).is_some_and(|failure| {
                         failure.kind == FailureKind::UsageLimit && failure.at_ms > start
                     }) =>
                 {
@@ -8123,7 +8161,9 @@ impl FailureReader {
             return failure.clone().map(|f| (f, len));
         }
         let tail = read_turn_tail(self.provider, &path).ok()?;
-        let failure = self.parse_failure(&tail);
+        let failure = self.parse_failure(tail.records()).filter(|failure| {
+            failure.kind == FailureKind::UsageLimit || tail.for_automation().is_some()
+        });
         self.last = Some((path, len, modified, failure.clone()));
         failure.map(|f| (f, len))
     }
@@ -8351,7 +8391,10 @@ impl FailureReader {
         }
         read_turn_tail(self.provider, path)
             .ok()
-            .and_then(|raw| self.fresh_limit(self.parse_failure(&raw)?, raw.len() as u64))
+            .and_then(|tail| {
+                let raw = tail.records();
+                self.fresh_limit(self.parse_failure(raw)?, raw.len() as u64)
+            })
             .is_some_and(|failure| failure.id == expected_id)
     }
 }
@@ -11115,6 +11158,7 @@ mod tests {
         let written = BufWriter::default();
         let now = Instant::now();
         let mut pty = LivePty {
+            cwd: "/tmp/example".into(),
             agy: None,
             session_access: None,
             native_id: vapor_providers::trail::new_claude_id(&[]),

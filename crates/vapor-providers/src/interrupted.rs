@@ -939,6 +939,12 @@ pub fn antigravity_turn_failure(steps_text: &str) -> Option<TurnFailure> {
 /// treat an unfinished one as "not yet". Only a regular file is read, and a link is not
 /// followed. Bytes that are not UTF-8 are replaced rather than refused.
 pub fn read_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
+    read_tail_window(path, max_bytes).map(|(text, _)| text)
+}
+
+/// Report whether the read reached the beginning of the same open file.
+/// A later metadata query could instead see a shorter replacement.
+pub(crate) fn read_tail_window(path: &Path, max_bytes: usize) -> io::Result<(String, bool)> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -951,7 +957,7 @@ pub fn read_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
     let mut bytes = Vec::new();
     if start == 0 {
         file.take(max_bytes).read_to_end(&mut bytes)?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return Ok((String::from_utf8_lossy(&bytes).into_owned(), true));
     }
     // One byte earlier, so a tail that begins exactly at a line's start keeps that line.
     file.seek(SeekFrom::Start(start - 1))?;
@@ -961,7 +967,7 @@ pub fn read_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
         Some(end) => &bytes[end + 1..],
         None => &[],
     };
-    Ok(String::from_utf8_lossy(whole).into_owned())
+    Ok((String::from_utf8_lossy(whole).into_owned(), false))
 }
 
 /// When a dropped turn is asked again, and when it is left alone.

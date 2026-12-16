@@ -347,6 +347,9 @@
         {"action":"Ask a question over a logged refusal.","expect":"Vapor waits for the person and checks again when the panel closes."},
         {"action":"Change the title at startup. Finish the recap between frames or log it late.","expect":"A matching reply clears the warning and allows review without another paste."},
         {"action":"Clear a submitted handoff without starting work.","expect":"Vapor shows the saved file and asks you to check delivery. It sends nothing else."},
+        {"action":"Repaint the old draft after logging a matching reply. Repeat with the draft first shown after Enter.","expect":"Vapor recognizes the reply without another Enter or an instruction to resubmit."},
+        {"action":"Keep the draft visible with no evidence of submission. Then edit and submit it by hand.","expect":"Vapor sends one Enter and asks you to check the handoff. It shows no idle state before the warning. The new work clears the warning."},
+        {"action":"Let Claude consume Enter before painting its first draft, with no log or status change.","expect":"Vapor sends one separate Enter to submit that draft."},
         {"action":"Start work while a retry sits in the editor.","expect":"Vapor submits only for the original failure. New work leaves the draft alone."},
         {"action":"Hit another limit on the first replacement.","expect":"The next harness gets the original request and answer. The picker spends no reset or quota."},
         {"action":"Refuse after Enter. Try no log, a header, a request, a turn start or a spinner alone.","expect":"The next client recaps the saved answer. Vapor leaves the uncertain request alone."},
@@ -366,7 +369,7 @@
         {"action":"Open the Antigravity log during admission. Try fresh and older edits.","expect":"Fresh work keeps the client. Earlier work allows a switch after a second check."},
         {"action":"Replace the admitted editor with a draft.","expect":"Vapor preserves it and shows the saved handoff path."}
       ],
-      "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","codex_question","continuation_enter","replaced_continuation","continues_a_turn","follows_up_after","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","redeems_one_reset","limit_dialog_with_native","claude_rechecks","antigravity_quota","retains_an_untyped_handoff"],
+      "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","codex_warning","codex_question","continuation_enter","replaced_continuation","continues_a_turn","follows_up_after","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","redeems_one_reset","limit_dialog_with_native","claude_rechecks","antigravity_quota","retains_an_untyped_handoff","reports_an_unsent_handoff","sends_the_handoff_with_an_enter","gemini_limit_leaves_a_changed_draft"],
       "sources":["crates/vapor/src/swap.rs","crates/vapor/src/swap/delivery.rs","crates/vapor/src/followup.rs","crates/vapor/src/autopilot.rs","crates/vapor-vt/src/dialog.rs","crates/vapor-providers/src/completed_turn.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
     },
     "inspect-pool": {

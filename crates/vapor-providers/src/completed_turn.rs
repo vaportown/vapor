@@ -85,7 +85,7 @@ fn extract_claude_text(content: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-fn claude_has_tool_use(content: &Value) -> bool {
+pub(crate) fn claude_has_tool_use(content: &Value) -> bool {
     content
         .as_array()
         .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("tool_use")))
@@ -145,10 +145,9 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
     if final_row["type"] != "assistant"
         || final_row["isApiErrorMessage"] == true
         || final_row["message"]["model"] == "<synthetic>"
-        // A pause, refusal, token budget, or tool boundary can carry text.
-        // Older transcripts omit the field on otherwise complete messages.
-        || final_row["message"]["stop_reason"].as_str()
-            .is_some_and(|reason| !matches!(reason, "end_turn" | "stop_sequence"))
+        || final_row["isMeta"] == true
+        || final_row["isCompactSummary"] == true
+        || !crate::claude::final_message(final_row)
     {
         return None;
     }
@@ -574,22 +573,48 @@ pub fn antigravity_completed_turn(
     })
 }
 
-/// A long tool result can push a request, an open question or a subagent
-/// launch outside the normal tail. Widen only when a turn boundary is missing.
-/// Return one snapshot. Never splice two reads of a changing conversation.
+/// A terminal refusal can remain visible after a long result pushes the
+/// request, open questions and earlier work beyond both read windows.
+/// Keep the evidence for switching. Do not infer consent to continue.
+pub struct TurnTail {
+    records: String,
+    start_known: bool,
+}
+
+impl TurnTail {
+    /// Inspect the latest records for a refusal or progress after it.
+    pub fn records(&self) -> &str {
+        &self.records
+    }
+
+    /// A complete turn start is necessary for a retry or follow-up. Readers
+    /// still check the last line and the client's completion marker.
+    pub fn for_automation(&self) -> Option<&str> {
+        self.start_known.then_some(&self.records)
+    }
+}
+
+/// Widen only when a turn boundary is missing. Never splice two reads
+/// of a changing conversation.
 // spec[impl session.rotation.at-limit]
-pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<String> {
-    let tail = read_tail(path, DEFAULT_TAIL_BYTES)?;
-    if provider == ProviderKind::Antigravity
-        || fs::symlink_metadata(path)?.len() <= DEFAULT_TAIL_BYTES as u64
-    {
+pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<TurnTail> {
+    use crate::interrupted::read_tail_window;
+    let read = |size| -> std::io::Result<TurnTail> {
+        let (records, from_start) = read_tail_window(path, size)?;
+        let start_known = provider == ProviderKind::Antigravity
+            || from_start
+            || tail_has_boundary(provider, &records);
+        Ok(TurnTail {
+            records,
+            start_known,
+        })
+    };
+    let tail = read(DEFAULT_TAIL_BYTES)?;
+    if tail.start_known {
         return Ok(tail);
     }
-    if tail_has_boundary(provider, &tail) {
-        return Ok(tail);
-    }
-    let wider = read_tail(path, EXPANDED_TAIL_BYTES)?;
-    if wider.is_empty() && fs::symlink_metadata(path)?.len() > EXPANDED_TAIL_BYTES as u64 {
+    let wider = read(EXPANDED_TAIL_BYTES)?;
+    if !wider.start_known && wider.records.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "waiting for a complete conversation record",
@@ -642,10 +667,11 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
 /// Reads the latest completed turn from a verified conversation file `path` on disk.
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
-    let tail = read_turn_tail(provider, path).ok()?;
+    let window = read_turn_tail(provider, path).ok()?;
+    let tail = window.for_automation()?;
     match provider {
-        ProviderKind::Claude => claude_completed_turn(&tail),
-        ProviderKind::Codex => codex_completed_turn(&tail),
+        ProviderKind::Claude => claude_completed_turn(tail),
+        ProviderKind::Codex => codex_completed_turn(tail),
         ProviderKind::Antigravity => {
             let needs_full = tail
                 .lines()
@@ -669,7 +695,7 @@ pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<Comple
             } else {
                 None
             };
-            antigravity_completed_turn(&tail, full_tail.as_deref())
+            antigravity_completed_turn(tail, full_tail.as_deref())
         }
     }
 }
@@ -690,6 +716,31 @@ mod tests {
     }
 
     // spec[verify session.rotation.at-limit]
+    #[test]
+    fn native_questions_need_answers_for_the_same_call_and_every_item() {
+        let args = json!({"questions":[{"id":"first"},{"id":"second"}]});
+        let ask = json!({"type":"event_msg","payload":{"type":"request_user_input","call_id":"c","questions":args["questions"]}});
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c","arguments":args.to_string()}});
+        let panel = |kind: &str| json!({"type":"event_msg","payload":{"type":kind,"item":{"type":"RequestUserInput","id":"c","questions":args["questions"]}}});
+        let answer = |id: &str, second: &str| {
+            let data =
+                json!({"answers":{"first":{"answers":["one"]},"second":{"answers":[second]}}});
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":data.to_string()}})
+        };
+        let done = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Here is the status."}});
+        for form in [ask, call, panel("item_started")] {
+            let waiting = |response: Value| {
+                codex_completed_turn(&lines(&[form.clone(), response, done.clone()]))
+                    .unwrap()
+                    .has_pending_question
+            };
+            assert!(waiting(panel("item_completed")));
+            assert!(waiting(answer("other", "two")));
+            assert!(waiting(answer("c", " ")));
+            assert!(!waiting(answer("c", "two")));
+        }
+    }
+
     #[test]
     fn accepting_a_question_is_not_a_persons_reply() {
         let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"choice","arguments":
@@ -892,6 +943,16 @@ mod tests {
         let current = read_completed_turn(ProviderKind::Codex, &path).unwrap();
         assert!(current.has_pending_question);
         assert_eq!(current.user_prompt.as_deref(), Some("Check the build"));
+        // Even a single larger result can move both the open form and the
+        // turn start beyond the wider window. Never review the isolated end.
+        let large = log.replace(
+            &"x".repeat(DEFAULT_TAIL_BYTES),
+            &"x".repeat(EXPANDED_TAIL_BYTES + 1),
+        );
+        fs::write(&path, &large).unwrap();
+        assert!(
+            read_completed_turn(ProviderKind::Codex, &path).is_none_or(|t| t.has_pending_question)
+        );
         log.push_str(&"x".repeat(DEFAULT_TAIL_BYTES + 1));
         fs::write(&path, log).unwrap();
         assert!(read_completed_turn(ProviderKind::Codex, &path).is_none());

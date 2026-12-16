@@ -77,6 +77,41 @@
       "expect": ["health.recovery"],
       "expectBroken": ["health.recovery"]
     },
+    "health.recovery-truncated-turn": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "self.start_known.then_some(&self.records)",
+      "after": "Some(&self.records)",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-native-form": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "|| native.unknown",
+      "after": "|| false",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-question-heading": {
+      "path": "crates/vapor-vt/src/dialog.rs",
+      "before": "if header.ends_with(')') {",
+      "after": "if header.is_empty() {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "rotation.terminal-bytes": {
+      "path": "crates/vapor-core/src/typed_input.rs",
+      "before": "pub const MAX_CANONICAL_TEXT_BYTES: usize = 1024 -",
+      "after": "pub const MAX_CANONICAL_TEXT_BYTES: usize = 4096 -",
+      "expect": ["rotation.handoff"],
+      "expectBroken": ["rotation.handoff"]
+    },
+    "rotation.final-sequence": {
+      "path": "crates/vapor-providers/src/claude.rs",
+      "before": "Some(reason) => matches!(reason.as_str(), Some(\"end_turn\" | \"stop_sequence\")),",
+      "after": "Some(reason) => reason == \"end_turn\",",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
     "health.recovery-control": {
       "path": "crates/vapor-store/src/local_health/report.rs",
       "before": "pub struct RecoverySummary {",
@@ -1783,13 +1818,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.25 | 24 |",
+      "before": "| Linux ARM64 (musl) | 17.5 | 24 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 17.25",
+      "before": "\"imageMiB\": 17.5",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8104,7 +8139,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 26.5",
+      "before": "\"executablesMiB\": 26.75",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8139,7 +8174,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.25 | 24 |",
+      "before": "| Linux ARM64 (musl) | 17.5 | 24 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

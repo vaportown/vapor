@@ -5,7 +5,8 @@
 //! reply or include a question, its choices, or a draft in the result.
 
 use crate::rows::{
-    eq_norm_hint_rows, is_blank, is_decorative, menu_option, split_once_hint_sep, strip_box_frame,
+    eq_norm_compact_rows, eq_norm_hint_rows, is_blank, is_decorative, menu_option,
+    split_once_hint_sep, strip_box_frame,
 };
 use crate::{ProviderKind, codex_screen};
 
@@ -109,6 +110,28 @@ fn panel_footer(provider: ProviderKind, rows: &[&str]) -> Option<Panel> {
     }
 }
 
+// The report shortcut can start at the far right of the title. Reflowing
+// that line can insert several blank rows. Require the complete title and
+// explanation, in order, above the selected answer.
+fn exit_plan_heading(rows: &[String]) -> bool {
+    let mut heading = [""; 12];
+    for (i, row) in rows.iter().take(heading.len()).enumerate() {
+        heading[i] = strip_box_frame(row);
+        if heading[i].ends_with('e')
+            && (eq_norm_compact_rows(
+                &heading[..=i],
+                "Exit plan mode? Claude wants to exit plan mode",
+            ) || eq_norm_compact_rows(
+                &heading[..=i],
+                "Exit plan mode? ctrl+x r to report unwanted prompt Claude wants to exit plan mode",
+            ))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
     let pointer = match provider {
         ProviderKind::ClaudeCode => '❯',
@@ -137,7 +160,6 @@ fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
     };
     let body = &lines[start.saturating_sub(64)..start];
     let mut pointed = false;
-    let mut plan = false;
     for (i, line) in body.iter().enumerate().rev() {
         let row = strip_box_frame(line);
         if row.starts_with(pointer) && menu_option(row).is_some_and(|c| c.digit.is_some()) {
@@ -150,7 +172,9 @@ fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
             continue;
         }
         match kind {
-            Panel::Codex if row.starts_with("Question") => return numbered_question(&body[i..]),
+            Panel::Codex if row.starts_with("Question") && numbered_question(&body[i..]) => {
+                return true;
+            }
             Panel::Ask
                 if split_once_hint_sep(row).is_some_and(|(label, title)| {
                     label.trim() == "Ask" && !title.trim().is_empty()
@@ -158,13 +182,7 @@ fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
             {
                 return true;
             }
-            Panel::ExitPlan if row == "Claude wants to exit plan mode" => plan = true,
-            Panel::ExitPlan
-                if plan
-                    && row.strip_prefix("Exit plan mode?").is_some_and(|rest| {
-                        matches!(rest.trim(), "" | "ctrl+x r to report unwanted prompt")
-                    }) =>
-            {
+            Panel::ExitPlan if row.starts_with("Exit") && exit_plan_heading(&body[i..]) => {
                 return true;
             }
             _ => {}
@@ -191,6 +209,36 @@ mod tests {
     }
 
     #[test]
+    fn the_exit_plan_heading_and_hint_can_wrap_before_the_selected_option() {
+        let mut recorded = crate::VtScreen::new(40, 120, 0);
+        recorded.feed(include_bytes!(
+            "../tests/fixtures/claude-exit-plan-question-120x40.raw"
+        ));
+        let title = recorded.visible_lines().join("\r\n");
+        let short = "Exit plan mode?\r\nClaude wants to exit plan mode\r\n  1. Yes\r\n❯ 2. No\r\nEnter to confirm · Esc to cancel";
+        for width in 18..=120 {
+            for text in [title.trim_end(), short] {
+                let mut screen = crate::VtScreen::new(96, width, 0);
+                screen.feed(text.as_bytes());
+                assert_eq!(
+                    client_dialog_lines(ProviderKind::ClaudeCode, &screen.visible_lines()),
+                    Some(ClientDialog::Question),
+                    "width {width}"
+                );
+            }
+        }
+        for bad in [
+            short.replace("Exit plan mode?", "Exit plan mode? Unrelated"),
+            short.replace("Claude wants", "This text says Claude wants"),
+            short.replace('❯', " "),
+            format!("{short}\r\n❯"),
+        ] {
+            let lines = bad.lines().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(client_dialog_lines(ProviderKind::ClaudeCode, &lines), None);
+        }
+    }
+
+    #[test]
     fn a_question_needs_its_own_controls_and_cannot_be_history() {
         let text = "  Question 1/2 (2 unanswered)\n  Pick one.\n› 1. One\n  2. Two\n  tab to add notes | enter to\n  submit answer | esc to interrupt";
         let panel = |s: &str| {
@@ -200,6 +248,9 @@ mod tests {
             ) == Some(ClientDialog::Question)
         };
         assert!(panel(text));
+        assert!(panel(
+            &text.replace("Pick one.", "Question about the build?")
+        ));
         for s in [
             text.replace("1/2", "3/2"),
             text.replace("›", " "),

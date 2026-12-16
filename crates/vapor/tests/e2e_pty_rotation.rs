@@ -1704,6 +1704,17 @@ printf x >> attempts"#,
             _ => assert!(typed.is_empty(), "{typed}"),
         }
         assert_eq!(dir.join("moved").exists(), rotating);
+        if case == ChangedDraft {
+            let events = events.lock().unwrap();
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    PoolEvent::SessionStatus { activity: SessionActivity::NeedsYou, attention: Some(why), .. }
+                        if why.kind == AttentionKind::Question && why.message.contains("Check the Antigravity draft")
+                )),
+                "{events:?}"
+            );
+        }
         if case == Recap {
             let prompt = fs::read_to_string(dir.join("moved")).unwrap();
             assert!(prompt.contains("recap"), "{prompt}");
@@ -2723,8 +2734,9 @@ printf x >> attempts"#,
             ),
         );
         let script = dir.join("mock_claude_b.sh");
-        // Every automatic Enter leaves the draft in place. Once Vapor reports it to the
-        // menu, the test sends a person's key and the client starts working.
+        // The first Enter leaves a visible draft. Even a full repaint cannot
+        // prove it was missed. Require exactly one Enter before the person
+        // verifies the warning, edits the draft and submits it.
         write_executable_script(
             &script,
             &format!(
@@ -2740,7 +2752,7 @@ printf x >> attempts"#,
                c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                case $c in\n\
                  0d) if [ $editing = 1 ]; then cat '{working}'; break; fi; enters=$((enters+1)); cat '{draft}';;\n\
-                 72) [ $enters = 3 ] || exit 3; editing=1;;\n\
+                 72) [ $enters = 1 ] || exit 3; editing=1;;\n\
                  *) exit 2;;\n\
                esac\n\
              done\n\
@@ -2772,7 +2784,7 @@ printf x >> attempts"#,
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
-            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("Enter")),
+            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("check whether the handoff was submitted")),
             "status after the swap: {statuses:?}"
         );
     }
@@ -6013,6 +6025,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_flags_a_cleared_editor_without_started_work() {
         check_warning_recap(Replacement::SilentClear);
+        check_warning_recap(Replacement::RepaintAfterReceipt);
+        check_warning_recap(Replacement::FirstEchoAfterReceipt);
     }
 
     // spec[verify session.rotation.at-limit]
@@ -6149,6 +6163,8 @@ exit 0
         FirstResponseRefused,
         LateReceipt,
         SilentClear,
+        RepaintAfterReceipt,
+        FirstEchoAfterReceipt,
         Title,
         Repainting,
         PartialRecord,
@@ -6169,7 +6185,9 @@ exit 0
         let late = matches!(replacement, Replacement::LateReceipt);
         let instant = late || matches!(replacement, Replacement::InstantAnswer);
         let early_refusal = matches!(replacement, Replacement::FirstResponseRefused);
-        let silent = matches!(replacement, Replacement::SilentClear);
+        let deferred = matches!(replacement, Replacement::FirstEchoAfterReceipt);
+        let logged = deferred || matches!(replacement, Replacement::RepaintAfterReceipt);
+        let silent = logged || matches!(replacement, Replacement::SilentClear);
         let title = matches!(replacement, Replacement::Title);
         let chain = !matches!(
             replacement,
@@ -6374,9 +6392,16 @@ if {silent}; then
     stty raw -echo min 0 time 40
     {READ_HANDOFF}
     printf '%s' "$handoff" > received
-    cat '{held}'
+    if ! {deferred}; then cat '{held}'; fi
     {READ_ENTER}
-    cat '{idle}'
+    if {logged}; then
+        now=$({STAMP})
+        perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$handoff" > "{project}/$2.jsonl"
+        printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
+        cat '{held}'
+    else
+        cat '{idle}'
+    fi
     sleep 2.35
     stty raw -echo min 0 time 0
     dd bs=65536 count=1 of=unexpected 2>/dev/null
@@ -6546,7 +6571,18 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         let prompts: Vec<_> = rx.try_iter().collect();
         if silent {
             assert!(prompts.is_empty());
-            assert!(fs::read(dir.join("unexpected")).unwrap().is_empty());
+            let extra = fs::read(dir.join("unexpected")).unwrap();
+            assert!(
+                extra.is_empty(),
+                "logged={logged}, deferred={deferred}, extra input {extra:?}"
+            );
+            if logged {
+                assert!(
+                    !output.contains("Resume from the handoff file at"),
+                    "{output}"
+                );
+                return;
+            }
             assert!(events.lock().unwrap().iter().any(|e| matches!(
                 e, PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
                 if why.message.contains("check whether the handoff was submitted")

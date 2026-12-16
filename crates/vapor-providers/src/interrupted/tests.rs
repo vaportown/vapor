@@ -735,8 +735,16 @@ fn wide_claude_results_cannot_hide_a_question_from_the_retry_reader() {
     assert!(claude_session_failure(&short, SESSION).is_some());
     let seen =
         crate::completed_turn::read_turn_tail(vapor_proto::ProviderKind::Claude, &path).unwrap();
+    assert!(claude_session_failure(seen.for_automation().unwrap(), SESSION).is_none());
+    let wider = fs::read_to_string(&path)
+        .unwrap()
+        .replace(&"x".repeat(DEFAULT_TAIL_BYTES), &"x".repeat(2_100_000));
+    fs::write(&path, wider).unwrap();
+    let clipped =
+        crate::completed_turn::read_turn_tail(vapor_proto::ProviderKind::Claude, &path).unwrap();
+    assert!(claude_session_failure(clipped.records(), SESSION).is_some());
+    assert!(clipped.for_automation().is_none());
     fs::remove_dir_all(dir).unwrap();
-    assert!(claude_session_failure(&seen, SESSION).is_none());
 }
 
 // spec[verify session.rotation.at-limit]

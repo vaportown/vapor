@@ -93,6 +93,31 @@ fn screen_outcome(active: &LivePty, view: &ScreenView) -> Option<RecoveryOutcome
     }
 }
 
+impl LivePty {
+    /// Claude can consume Enter before displaying the first draft. A fresh
+    /// session with no log is the only one eligible for that compatibility
+    /// retry. Check again at the writer lock. Even an incomplete log might
+    /// already contain the accepted prompt.
+    pub(super) fn may_retry_first_echo(&self) -> bool {
+        if self.provider != super::ProviderKind::Claude || self.resumed.is_some() {
+            return false;
+        }
+        let reader = FailureReader::new(self, &self.cwd);
+        let (Some(root), Some((id, false))) = (&reader.config_dir, reader.claude_session()) else {
+            return false;
+        };
+        if !vapor_providers::trail::uuid(&id) || self.native_id.as_ref() != Some(&id) {
+            return false;
+        }
+        let path = root
+            .join("projects")
+            .join(super::claude::slug_for_cwd(&self.cwd))
+            .join(format!("{id}.jsonl"));
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
 impl PendingHandoff {
     pub(super) fn finish_check(&mut self, outcome: RecoveryOutcome) {
         if let Some(mut check) = self.check.take() {
@@ -115,8 +140,10 @@ impl PendingHandoff {
         };
         let warned = check.warned;
         let mut outcome = screen_outcome(active, view);
-        if outcome.is_none() && now >= check.next && view.at_empty_prompt && active.output_current()
-        {
+        // The client can repaint a stale copy of the draft even after
+        // logging the answer. An exact receipt is sufficient to close this
+        // observation. The independent editor checks still govern all input.
+        if outcome.is_none() && now >= check.next && active.output_current() {
             let delay = if warned {
                 pace.output_quiet * 5
             } else {

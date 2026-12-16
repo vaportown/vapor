@@ -1101,6 +1101,8 @@ pub struct StatusTracker {
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// Only a wait published for the client's panel belongs to its redraw.
+    panel_question: bool,
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
     /// and must be reported on the same tick without waiting out `needs_you_hold`.
     hold_immediate: bool,
@@ -1120,6 +1122,7 @@ impl StatusTracker {
             needs_you_hold: pace.needs_you_hold,
             base: None,
             hold: None,
+            panel_question: false,
             hold_immediate: false,
             last_approval: None,
             desired: None,
@@ -1139,6 +1142,7 @@ impl StatusTracker {
     }
 
     pub fn set_hold(&mut self, status: Option<Status>) {
+        self.panel_question = false;
         self.hold = status;
         self.hold_immediate = false;
     }
@@ -1146,8 +1150,13 @@ impl StatusTracker {
     /// Sets a wrapper-owned hold that is already confirmed (such as an approval request
     /// that Vapor explicitly escalated) and should be reported immediately with zero hold delay.
     pub fn set_hold_immediate(&mut self, status: Option<Status>) {
+        self.panel_question = false;
         self.hold_immediate = status.is_some();
         self.hold = status;
+    }
+
+    pub(crate) fn wrapper_question(&self) -> bool {
+        self.hold_kind() == Some(AttentionKind::Question) && !self.panel_question
     }
 
     /// One permission menu can replace another without an idle frame between
@@ -1159,10 +1168,12 @@ impl StatusTracker {
         approval: Option<ApprovalNotice>,
         drawn: bool,
     ) {
-        if !matches!(
-            self.hold_kind(),
-            None | Some(AttentionKind::Permission | AttentionKind::Question)
-        ) {
+        if self.wrapper_question()
+            || !matches!(
+                self.hold_kind(),
+                None | Some(AttentionKind::Permission | AttentionKind::Question)
+            )
+        {
             return;
         }
         if let Some(notice) = approval {
@@ -1209,6 +1220,7 @@ impl StatusTracker {
             return;
         }
         self.set_hold(Some(Status::needs_you(question.kind(), question.message())));
+        self.panel_question = question == ScreenQuestion::Answer;
     }
 
     /// The hold's kind, if one is set.
@@ -3111,7 +3123,11 @@ mod tests {
     #[test]
     fn approval_notice_during_review_preserves_unrelated_holds_and_the_client_status() {
         let now = Instant::now();
-        for kind in [AttentionKind::Error, AttentionKind::Limit] {
+        for kind in [
+            AttentionKind::Error,
+            AttentionKind::Limit,
+            AttentionKind::Question,
+        ] {
             let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
             tracker.set_base(Status::idle());
             tracker.set_hold(Some(Status::needs_you(kind, "Other hold")));

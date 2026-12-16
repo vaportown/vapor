@@ -345,6 +345,9 @@ pub fn parse_followup_verdict(output: &str) -> Result<FollowupVerdict, FollowupV
                 return Err(FollowupVerdictError::UnsafePrefix);
             }
             let line = format!("{FOLLOWUP_PREFIX}{prompt}");
+            if line.len() > typed_input::MAX_CANONICAL_TEXT_BYTES {
+                return Err(FollowupVerdictError::TooLong);
+            }
             if typed_input::typed_line(&line, false).is_err() {
                 return Err(FollowupVerdictError::HiddenText);
             }
@@ -401,6 +404,9 @@ pub fn format_followup_line(prompt: &str) -> Result<String, &'static str> {
         return Err("follow-up prompt starts with a client command prefix");
     }
     let line = format!("{FOLLOWUP_PREFIX}{cleaned}");
+    if line.len() > typed_input::MAX_CANONICAL_TEXT_BYTES {
+        return Err("follow-up prompt exceeds the terminal line limit");
+    }
     typed_input::typed_line(&line, false)
         .map_err(|_| "follow-up prompt was refused by typing rules")?;
     Ok(line)
@@ -670,6 +676,22 @@ mod tests {
             home: Some("/Users/dev"),
             branch: Some("feat/auto-followup"),
         }
+    }
+
+    #[test]
+    fn a_followup_must_fit_one_terminal_line_with_its_marker_and_enter() {
+        let validate = |prompt: &str| {
+            parse_followup_verdict(
+            &serde_json::json!({"decision":"followup","prompt":prompt,"rationale":"Work remains."})
+                .to_string(),
+        )
+        };
+        let wide = "𐍈".repeat(MAX_FOLLOWUP_PROMPT_CHARS);
+        assert_eq!(validate(&wide), Err(FollowupVerdictError::TooLong));
+        assert!(format_followup_line(&wide).is_err());
+        let fitting = "界".repeat(MAX_FOLLOWUP_PROMPT_CHARS);
+        assert!(validate(&fitting).is_ok());
+        assert!(format_followup_line(&fitting).is_ok());
     }
 
     #[test]

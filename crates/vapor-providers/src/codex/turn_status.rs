@@ -57,6 +57,77 @@ fn apply_reply(forms: &mut HashMap<String, Form>, text: &str) {
     }
 }
 
+// Older synchronous forms also appear as native events. They use question
+// identifiers instead of positions. A matching tool reply needs an actual
+// answer for every question. Completion of the panel alone isn't a reply.
+#[derive(Default)]
+struct NativeForms {
+    open: HashMap<String, HashSet<String>>,
+    unknown: bool,
+}
+
+impl NativeForms {
+    fn start(&mut self, id: &Value, data: &Value) {
+        let Some(id) = id.as_str().filter(|s| !s.is_empty()) else {
+            self.unknown = true;
+            return;
+        };
+        let parsed;
+        let data = if let Some(raw) = data.as_str() {
+            parsed = serde_json::from_str(raw).unwrap_or(Value::Null);
+            &parsed
+        } else {
+            data
+        };
+        let Some(questions) = data["questions"].as_array().filter(|q| !q.is_empty()) else {
+            self.unknown = true;
+            return;
+        };
+        let ids = self.open.entry(id.to_owned()).or_default();
+        for question in questions {
+            if let Some(key) = question["id"].as_str().filter(|s| !s.is_empty()) {
+                ids.insert(key.to_owned());
+            } else {
+                self.unknown = true;
+            }
+        }
+    }
+
+    fn answer(&mut self, id: &Value, data: &Value) {
+        let Some(id) = id.as_str() else { return };
+        let Some(pending) = self.open.get_mut(id) else {
+            return;
+        };
+        let parsed;
+        let data = if let Some(raw) = data.as_str() {
+            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                return;
+            };
+            parsed = value;
+            &parsed
+        } else {
+            data
+        };
+        if data["is_error"] == true || !data["error"].is_null() {
+            return;
+        }
+        if let Some(answers) = data["answers"].as_object() {
+            pending.retain(|key| {
+                !answers
+                    .get(key)
+                    .and_then(|a| a["answers"].as_array())
+                    .is_some_and(|list| {
+                        list.iter()
+                            .any(|a| a.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    })
+            });
+        }
+        if pending.is_empty() {
+            self.open.remove(id);
+        }
+    }
+}
+
 /// Only client records can show a question or background task in progress.
 #[derive(Default)]
 pub struct TurnStatus {
@@ -72,11 +143,12 @@ impl TurnStatus {
 }
 
 // spec[impl session.rotation.at-limit]
-/// Only a top-level user reply counts. Tool output, quoted replies, and a
-/// successful submission to the form service cannot resolve a decision.
+/// Only a top-level user reply resolves an asynchronous form. A synchronous
+/// tool has to return the corresponding answers, not just an acknowledgement.
 #[must_use]
 pub fn turn_status(tail: &str) -> TurnStatus {
-    if !tail.contains(ASK)
+    if !tail.contains("request_user_input")
+        && !tail.contains("RequestUserInput")
         && !tail.contains("SubAgentActivity")
         && !tail.contains("CollabAgentToolCall")
     {
@@ -85,6 +157,7 @@ pub fn turn_status(tail: &str) -> TurnStatus {
     let mut calls = HashSet::new();
     let mut running = HashSet::new();
     let mut forms = HashMap::new();
+    let mut native = NativeForms::default();
     let mut unknown = false;
     for line in tail.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -94,9 +167,32 @@ pub fn turn_status(tail: &str) -> TurnStatus {
         match (row["type"].as_str(), item["type"].as_str()) {
             (Some("event_msg"), Some("turn_started" | "task_started")) => {
                 forms.clear();
+                native = NativeForms::default();
                 calls.clear();
                 running.clear();
                 unknown = false;
+            }
+            (Some("event_msg"), Some("request_user_input")) => {
+                native.start(&item["call_id"], item);
+            }
+            (Some("event_msg"), Some("item_started" | "item_completed"))
+                if item["item"]["type"] == "RequestUserInput" =>
+            {
+                let record = &item["item"];
+                let id = &record["id"];
+                if item["type"] == "item_started" {
+                    native.start(id, record);
+                } else {
+                    native.answer(id, record);
+                }
+            }
+            (Some("response_item"), Some("function_call"))
+                if item["name"] == "request_user_input" =>
+            {
+                native.start(&item["call_id"], &item["arguments"]);
+            }
+            (Some("response_item"), Some("function_call_output")) if item["is_error"] != true => {
+                native.answer(&item["call_id"], &item["output"]);
             }
             // A side message also emits "interacted". Only a call that
             // started work can put a thread in the running set.
@@ -174,6 +270,8 @@ pub fn turn_status(tail: &str) -> TurnStatus {
     }
     TurnStatus {
         has_pending_question: unknown
+            || native.unknown
+            || !native.open.is_empty()
             || forms
                 .values()
                 .any(|f| f.questions.iter().any(|q| !q.answered)),

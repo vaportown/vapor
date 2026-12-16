@@ -858,11 +858,24 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     public_history(jsonl, max_turns).finish().0
 }
 
+/// Keep the completion reader and the handoff index on the same message.
+/// An explicit null is a streamed fragment. Older standalone messages can
+/// omit the field, but anonymous progress lines must not replace a final.
+pub(crate) fn final_message(row: &Value) -> bool {
+    let message = &row["message"];
+    match message.get("stop_reason") {
+        Some(reason) => matches!(reason.as_str(), Some("end_turn" | "stop_sequence")),
+        None => [&message["id"], &row["uuid"], &row["timestamp"]]
+            .into_iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.is_empty())),
+    }
+}
+
 fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
     let mut turns = HandoffHistory::new(max_turns);
     // Claude can split one answer across adjacent assistant records,
-    // setting end_turn only on its last part. Count it as one message.
-    let mut partial: Option<(String, PublicTurn)> = None;
+    // setting the stop reason only on its last part. Count it as one message.
+    let mut partial: Option<(String, PublicTurn, bool)> = None;
     for line in jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -871,7 +884,7 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
         let val = serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null);
         let mut public = parse_claude_turn(&val);
         let id = val["message"]["id"].as_str().filter(|s| !s.is_empty());
-        if let Some((previous, mut text)) = partial.take() {
+        if let Some((previous, mut text, done)) = partial.take() {
             if let Some(turn) = &mut public
                 && turn.role == "assistant"
                 && id == Some(previous.as_str())
@@ -880,23 +893,23 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
                 text.text.push_str(&turn.text);
                 *turn = text;
             } else {
-                turns.push(text, false);
+                turns.push(text, done && id != Some(previous.as_str()));
             }
         }
         if let Some(turn) = public {
-            let complete = val["message"]["stop_reason"] == "end_turn";
-            if !complete
-                && turn.role == "assistant"
+            let complete = final_message(&val)
+                && !crate::completed_turn::claude_has_tool_use(&val["message"]["content"]);
+            if turn.role == "assistant"
                 && let Some(id) = id
             {
-                partial = Some((id.to_owned(), turn));
+                partial = Some((id.to_owned(), turn, complete));
             } else {
                 turns.push(turn, complete);
             }
         }
     }
-    if let Some((_, turn)) = partial {
-        turns.push(turn, false);
+    if let Some((_, turn, complete)) = partial {
+        turns.push(turn, complete);
     }
     turns
 }
@@ -2329,6 +2342,41 @@ mod tests {
     }
 
     // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_and_completion_agree_on_the_last_claude_answer() {
+        use crate::completed_turn::claude_completed_turn;
+        for (reason, final_answer) in [
+            (r#","stop_reason":"stop_sequence""#, true),
+            (r#","stop_reason":"end_turn""#, true),
+            ("", true),
+            (r#","stop_reason":null"#, false),
+            (r#","stop_reason":0"#, false),
+            (r#","stop_reason":"pause_turn""#, false),
+            (r#","stop_reason":"max_tokens""#, false),
+        ] {
+            let rows = format!(
+                r#"{{"type":"user","message":{{"content":"Old request."}}}}
+{{"type":"assistant","message":{{"id":"o","stop_reason":"end_turn","content":"Old reply."}}}}
+{{"type":"user","message":{{"content":"New request."}}}}
+{{"type":"assistant","message":{{"id":"n","stop_reason":null,"content":"First part."}}}}
+{{"type":"assistant","message":{{"id":"n","content":"New reply."{reason}}}}}
+"#
+            );
+            let (turns, index) = public_history(&rows, 20).finish();
+            let expected = if final_answer {
+                "First part.\nNew reply."
+            } else {
+                "Old reply."
+            };
+            assert_eq!(turns[index.unwrap()].text, expected, "{reason}");
+            assert_eq!(
+                claude_completed_turn(&rows).map(|turn| turn.assistant_response),
+                final_answer.then(|| expected.to_owned()),
+                "{reason}"
+            );
+        }
+    }
+
     #[test]
     fn handoff_keeps_the_last_answer_past_progress_updates() {
         let rows = concat!(

@@ -253,7 +253,6 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
             pty.pending_question(&view, false),
             Some(ScreenQuestion::Answer)
         ));
-        pty.blocked_handoff = None;
         assert!(!view.at_empty_prompt && !view.at_empty_working_composer);
         assert!(!pty.ready_for_swap().unwrap());
         assert!(!pty.send_keys_if(b"\r", || true).unwrap());
@@ -283,13 +282,19 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
         assert!(poll(&mut pty, 0).is_none());
         assert!(matches!(poll(&mut pty, 3), Some(PoolEvent::SessionStatus {
             activity: SessionActivity::NeedsYou, attention: Some(why), ..
-        }) if why.kind == AttentionKind::Question));
+        }) if why.kind == AttentionKind::Question && why.message == ScreenQuestion::Answer.message()));
         pty.draw(b"\x1b[?2026h\x1b[2J\x1b[H");
         assert!(poll(&mut pty, 4).is_none());
         pty.draw(b"\x1b[?2026l");
         pty.draw(idle.as_bytes());
+        assert!(poll(&mut pty, 5).is_none());
+        assert!(matches!(poll(&mut pty, 8), Some(PoolEvent::SessionStatus {
+            activity: SessionActivity::NeedsYou, attention: Some(why), ..
+        }) if why.message != ScreenQuestion::Answer.message()));
+        assert!(pty.blocked_handoff.is_some());
+        pty.blocked_handoff = None;
         assert!(matches!(
-            poll(&mut pty, 5),
+            poll(&mut pty, 9),
             Some(PoolEvent::SessionStatus {
                 activity: SessionActivity::Idle,
                 attention: None,

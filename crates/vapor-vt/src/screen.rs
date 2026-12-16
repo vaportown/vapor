@@ -131,7 +131,6 @@ pub struct VtScreen {
     resize_epoch: Option<u64>,
     /// Monotonically incremented whenever the visible screen changes.
     pub screen_epoch: u64,
-    full_erases: u64,
 }
 
 impl VtScreen {
@@ -163,7 +162,6 @@ impl VtScreen {
             synchronized_since: None,
             resize_epoch: None,
             screen_epoch: 0,
-            full_erases: 0,
         }
     }
 
@@ -660,17 +658,7 @@ impl VtScreen {
         }
     }
 
-    /// Counts clears covering the entire visible editor. A cursor move, clock
-    /// update, or line erase does not establish that a draft was painted again.
-    #[must_use]
-    pub const fn full_erases(&self) -> u64 {
-        self.full_erases
-    }
-
     fn erase_in_display(&mut self, mode: u16) {
-        if matches!(mode, 2 | 3) || (mode == 0 && self.cursor() == (0, 0)) {
-            self.full_erases = self.full_erases.saturating_add(1);
-        }
         let mut changed = false;
         match mode {
             0 => {
