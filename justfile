@@ -3,7 +3,7 @@
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-vlint_pkg := "https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz"
+vlint_pkg := "https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz"
 
 # List available recipes.
 default:
@@ -51,32 +51,21 @@ onboarding *args:
     cargo run -p vapor -- {{args}}
 
 # Replay the pinned terminal UI vlint journeys (or pass specific goal names).
+[positional-arguments]
 vlint-walks *goals:
     #!/usr/bin/env bash
     set -euo pipefail
     bunx --package "{{vlint_pkg}}" vlint map --summary
-    if [[ -n "{{goals}}" ]]; then
-        bunx --package "{{vlint_pkg}}" vlint walk {{goals}}
-    else
-        bunx --package "{{vlint_pkg}}" vlint walk \
-            find-session \
-            start-session \
-            inspect-pool \
-            read-compact-projects \
-            edit-long-prompt \
-            read-forum \
-            read-markdown \
-            inspect-workflow \
-            review-sessions \
-            dictate-prompt \
-            terminal-voice \
-            session-lens \
-            edit-draft-with-lens \
-            view-plugin-canvas \
-            workspace-pages \
-            terminal-pointer \
-            steer-mission
+    goals=("$@")
+    if (( $# == 0 )); then
+        names=$(bun -e '
+            const { journeys } = require("./vlint.journeys.json");
+            const ids = Object.keys(journeys).filter(id => journeys[id].run.includes("vapor-tui"));
+            console.log(ids.join(" "));
+        ')
+        read -r -a goals <<< "$names"
     fi
+    bunx --package "{{vlint_pkg}}" vlint walk "${goals[@]}"
 
 # Check documentation claims and review evidence against origin/main.
 cumulus:

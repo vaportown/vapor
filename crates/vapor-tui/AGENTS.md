@@ -70,20 +70,15 @@ cargo test -p vapor-tui --test proptest_tui
 Replay terminal journeys with the pinned `vlint` package (SVGs are written to `.vlint/walks/` only when `VLINT_WALK_DIR` or `RA_WALK_DIR` is set):
 
 ```bash
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz vlint map --summary
-bunx --package https://github.com/vaportown/vlint/releases/download/v0.9.4/vaportown-vlint-0.9.4.tgz vlint walk find-session
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint map --summary
+bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vaportown-vlint-0.10.0.tgz vlint walk find-session
 ```
 
-Or run the full terminal journey group through `just`:
+With `just` 1.29 or later, run every journey that names `vapor-tui` in its replay command, or select goals by name.
 
 ```bash
 just vlint-walks
 just vlint-walks find-session inspect-pool read-forum
 ```
 
-Mapped terminal journeys in `vlint.journeys.json`:
-
-- Navigation and setup: `find-session`, `start-session`, `inspect-pool`, `read-compact-projects`, `terminal-pointer`
-- Composer and voice: `edit-long-prompt`, `edit-draft-with-lens`, `dictate-prompt`, `terminal-voice`
-- Forum, Markdown, and workflows: `read-forum`, `read-markdown`, `inspect-workflow`, `review-sessions`
-- Extensions and Missions: `session-lens`, `view-plugin-canvas`, `workspace-pages`, `steer-mission`
+The first command includes `first-run` and `native-apps`. For `mission-lifecycle` and `trail-budget`, [build the CLI and daemon and stage Trail](../../AGENTS.md#terminal-session-replays-and-ui-token-generation) before running `vlint walk --all`.
