@@ -8,7 +8,7 @@ pub(crate) mod mission;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use vapor_app_core::{
     InputMode, KeyIntent, KeyStroke, SessionBrowser, SessionPresentation, WorkspaceTab,
     resolve_key_intent,
@@ -226,6 +226,46 @@ pub struct SummaryRead {
 }
 
 impl SummaryRead {
+    pub const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
+
+    fn replies_in(&self, phase: vapor_proto::TaskState) -> impl Iterator<Item = &SessionSelection> {
+        self.query
+            .tasks
+            .iter()
+            .zip(&self.observed)
+            .filter_map(move |(row, &(state, _))| {
+                (row.reply_excerpt && phase == state).then_some(row)
+            })
+    }
+
+    // spec[impl session.timeline.chapter-reader]
+    /// A prompt can return before Trail has indexed the reply. Check the
+    /// conversation that became idle, even if the rows moved.
+    pub fn needs_completion_recheck(
+        &self,
+        previous: &Self,
+        state: &TuiState,
+        next: &SessionSummaries,
+    ) -> bool {
+        use vapor_proto::TaskState::{Idle, Working};
+
+        if self.query.host_id != previous.query.host_id {
+            return false;
+        }
+        self.replies_in(Idle).any(|task| {
+            if !previous.replies_in(Working).any(|old| old == task) {
+                return false;
+            }
+            let matches = |row: &&SessionSummary| row.task_id == task.task_id;
+            let received = next.sessions.iter().find(matches);
+            let shown = state
+                .summaries
+                .as_ref()
+                .and_then(|batch| batch.sessions.iter().find(matches));
+            received.is_none() || received == shown
+        })
+    }
+
     pub fn is_current(&self, state: &TuiState) -> bool {
         state.editor != InputMode::Composer && self.generation == state.summary_generation
     }
@@ -747,7 +787,14 @@ impl TuiState {
                     trail_session_id,
                 });
                 sources.push(source);
-                observed.push((task.state, task.updated_at_secs));
+                // Keep live status exact. As on Mac, group working timestamps
+                // only in the key that paces private summary reads.
+                let revision = if task.state == vapor_proto::TaskState::Working {
+                    task.updated_at_secs / SummaryRead::REFRESH_INTERVAL.as_secs()
+                } else {
+                    task.updated_at_secs
+                };
+                observed.push((task.state, revision));
                 if tasks.len() == MAX_SESSION_SUMMARIES {
                     break;
                 }
