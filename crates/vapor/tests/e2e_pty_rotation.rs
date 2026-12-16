@@ -881,6 +881,83 @@ mod unix_e2e {
         assert_eq!(json_files.len(), 1, "expected 1 staged handoff JSON file");
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rotates_claude_limit_dialog_with_native_dialog_open() {
+        let dir = unique_temp_dir("claude-dialog-open");
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        let handoff_dir = dir.join("handoffs");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+                 cat '{}'\n\
+                 printf '\\033]7501;state=working:app=claude-code\\007'\n\
+                 cat '{}'\n\
+                 printf '\\033]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\\007'\n\
+                 sleep 30\n",
+                frame_file(&dir, "working", samples::CLAUDE_WORKING),
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU),
+            ),
+        );
+
+        let script_b = dir.join("mock_claude_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+                 stty -echo\n\
+                 cat '{}'\n\
+                 IFS= read -r line\n\
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n' \"$line\"\n\
+                 exit 0\n",
+                frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .unwrap();
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-dialog-open-1".to_string());
+        config.pace = fast_pace();
+        config.handoff_dir = handoff_dir;
+        config.admission_timeout = Duration::from_secs(10);
+
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "claude:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("PtySessionRunner should rotate cleanly");
+
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured output:\n{captured}");
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.active_account_id, AccountId("claude:b".to_string()));
+        assert!(
+            captured.contains("RECEIVED_HANDOFF:"),
+            "expected handoff on Account B:\n{captured}"
+        );
+    }
+
     fn real_pty_resizes_the_attached_replacement_for_a_full_redraw() {
         use std::process::{Command, Stdio};
         use vapor::host_tty::TermSize;
@@ -4945,5 +5022,6 @@ mod unix_e2e {
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
+        real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
     ];
 }

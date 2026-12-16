@@ -441,17 +441,60 @@ fn inline_gutter_body(row: &str) -> Option<(usize, &str)> {
     (!body.is_empty() && body.len() < after_mark.len()).then_some((lead, body.trim_end()))
 }
 
-fn matches_inline_limit_words(first: &str, cont: Option<&str>) -> bool {
-    if cont.is_none() && limit_notice(first) {
+/// Maximum physical rows a single wrapped `⎿` inline limit notice can occupy across a
+/// narrow terminal pane (two sentences such as the reset time and the `/usage-credits` line).
+const INLINE_LIMIT_ROWS: usize = 6;
+
+fn matches_inline_limit_words(first: &str, cont: &[String]) -> bool {
+    if cont.is_empty() && limit_notice(first) {
         return true;
     }
     let Some(rest) = strip_prefix_norm_words(first, "You've hit your") else {
         return false;
     };
     let has =
-        |needle: &str| contains_ci(rest, needle) || cont.is_some_and(|c| contains_ci(c, needle));
+        |needle: &str| contains_ci(rest, needle) || cont.iter().any(|row| contains_ci(row, needle));
     has("limit")
         && (has("resets") || has("/upgrade") || has("/usage-credits") || has("/extra-usage"))
+}
+
+/// Right-aligned single-line status chrome Claude Code draws on the row touching the
+/// composer's top rule (for example, installed-update notices, clipboard hints, or effort
+/// badges).
+fn is_composer_top_banner(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷'])
+    {
+        return false;
+    }
+    let lead = indent(line);
+    lead >= 8
+        || (lead >= 2
+            && ((trimmed.starts_with(['✔', '✓']) && contains_ci(trimmed, "/restart"))
+                || contains_ci(trimmed, "image in clipboard")
+                || (trimmed.chars().any(is_hint_separator) && contains_ci(trimmed, "/effort"))))
+}
+
+fn inline_limit_notice_ending_at(above: &[String], end: usize) -> bool {
+    let earliest = end.saturating_sub(INLINE_LIMIT_ROWS - 1);
+    for start in (earliest..=end).rev() {
+        if let Some((lead, body)) = inline_gutter_body(&above[start]) {
+            let cont = &above[start + 1..=end];
+            let cont_valid = cont.iter().all(|row| {
+                let trimmed = row.trim();
+                let row_indent = indent(row);
+                !trimmed.is_empty()
+                    && row_indent >= lead + 2
+                    && row_indent <= lead + 6
+                    && !trimmed.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•', '∷'])
+            });
+            return cont_valid && matches_inline_limit_words(body, cont);
+        }
+        if is_blank(&above[start]) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Claude Code's `<synthetic>` usage-limit response drawn inline under `⎿` right above an
@@ -463,19 +506,19 @@ fn inline_limit_notice(above: &[String]) -> bool {
     else {
         return false;
     };
-    if let Some((_, body)) = inline_gutter_body(&above[end]) {
-        return matches_inline_limit_words(body, None);
+    if inline_limit_notice_ending_at(above, end) {
+        return true;
     }
-    let Some(prev) = end.checked_sub(1) else {
-        return false;
-    };
-    let Some((lead, body)) = inline_gutter_body(&above[prev]) else {
-        return false;
-    };
-    let cont = above[end].trim();
-    indent(&above[end]) >= lead + 2
-        && !cont.starts_with(['⏺', '❯', '›', '>', '⎿', '─', '•'])
-        && matches_inline_limit_words(body, Some(cont))
+    if end + 1 == above.len() && is_composer_top_banner(&above[end]) {
+        let before = &above[..end];
+        if let Some(prev_end) = (before.len().saturating_sub(4)..before.len())
+            .rev()
+            .find(|&r| !is_blank(&before[r]))
+        {
+            return inline_limit_notice_ending_at(before, prev_end);
+        }
+    }
+    false
 }
 
 /// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
@@ -1907,6 +1950,87 @@ mod tests {
         ]);
         assert_eq!(
             crate::classify_claude_code_lines(&superseded),
+            crate::ClaudeCodeState::EmptyInputBox
+        );
+
+        // Narrow panes wrap the two-sentence synthetic limit notice across three or four
+        // lines under `⎿`.
+        let narrow_wrapped = screen(&[
+            "❯ continue",
+            "  ⎿ \u{a0}Found 18 new diagnostic issues in 8 files (ctrl+o to",
+            "     expand)",
+            "  ⎿ \u{a0}You've hit your Fable limit · resets Dec 21 at 7pm",
+            "     (America/Puerto_Rico)",
+            "     /usage-credits to finish what you’re working on.",
+            "",
+            RULE,
+            "❯\u{a0}",
+            RULE,
+            "  week 52% (resets Mon 19:00)",
+        ]);
+        assert_eq!(
+            crate::classify_claude_code_lines(&narrow_wrapped),
+            crate::ClaudeCodeState::ClientResetWait
+        );
+
+        // Right-aligned chrome notices drawn directly above the composer's top rule (such
+        // as installed-update or clipboard hints) do not hide an inline limit notice.
+        for banner in [
+            "               ✔ Update installed · /restart to apply",
+            "  ✔ Update installed · /restart to apply",
+            "                       Image in clipboard · ctrl+v to paste",
+            "                                           ● high · /effort",
+        ] {
+            let with_banner = screen(&[
+                "❯ continue",
+                "  ⎿ \u{a0}You've hit your Fable limit · resets Dec 21 at 7pm (America/Puerto_Rico)",
+                "     /usage-credits to finish what you’re working on.",
+                banner,
+                RULE,
+                "❯\u{a0}",
+                RULE,
+                "  week 52% (resets Mon 19:00)",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&with_banner),
+                crate::ClaudeCodeState::ClientResetWait,
+                "banner directly below inline limit: {banner}"
+            );
+
+            let narrow_with_banner = screen(&[
+                "❯ continue",
+                "  ⎿ \u{a0}You've hit your Fable limit · resets Dec 21 at",
+                "     7pm (America/Puerto_Rico)",
+                "     /usage-credits to finish what you’re working",
+                "     on.",
+                "",
+                banner,
+                RULE,
+                "❯\u{a0}",
+                RULE,
+                "  week 52% (resets Mon 19:00)",
+            ]);
+            assert_eq!(
+                crate::classify_claude_code_lines(&narrow_with_banner),
+                crate::ClaudeCodeState::ClientResetWait,
+                "narrow wrapped inline limit above banner: {banner}"
+            );
+        }
+
+        // A subsequent reply ending in deeply indented text still supersedes an earlier
+        // inline limit notice.
+        let superseded_indented = screen(&[
+            "❯ ship the patch",
+            "  ⎿  You've hit your weekly limit · resets Dec 18 at 3pm",
+            "⏺ Resumed with an indented snippet:",
+            "          let ok = true;",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ? for shortcuts",
+        ]);
+        assert_eq!(
+            crate::classify_claude_code_lines(&superseded_indented),
             crate::ClaudeCodeState::EmptyInputBox
         );
     }
