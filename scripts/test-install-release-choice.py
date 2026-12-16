@@ -8,14 +8,17 @@ Stand-in `uname`, `getconf`, `ldd`, `ldconfig`, and `curl` come first in PATH; `
 temporary release folder and can fail a named asset. Every failure must exit nonzero and
 leave a working install byte for byte as it was.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
 import io
 import os
+import select
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 installer = Path(sys.argv[1] if len(sys.argv) > 1 else "scripts/install.sh").resolve()
 VERSION = "v0.7.7"
@@ -69,6 +72,23 @@ LDCONFIG = "\tlibsqlite3.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libsqlite3
 NO_SQLITE = "\tlibc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6\n"
 
 
+def terminal_output(screen, finished, timeout):
+    # Drain the terminal during the install so a full buffer cannot stall a write.
+    # Closing the slave can discard the last line on macOS. Signal completion on
+    # a separate pipe and read any queued output before closing the terminal.
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Installer terminal stayed open")
+        ready, _, _ = select.select([screen, finished], [], [], left)
+        if screen in ready:
+            output.extend(screen.read(16384))
+        elif finished in ready:
+            return output.decode(errors="replace")
+
+
 def run(root, release_folder, getconf="", ldd="", fail="", target="", ldconfig=LDCONFIG,
         args=(), terminal=False):
     tools = root / "tools"
@@ -107,13 +127,16 @@ exec cp "$TEST_RELEASE/$name" "$out"
     if target:
         env["VAPOR_TARGET"] = target
     if terminal:
+        timeout = 60
         master, slave = os.openpty()
-        try:
-            done = subprocess.run(["sh", "-c", installer.read_text(), "sh", *args], env=env,
-                                  stdin=slave, stdout=slave, stderr=subprocess.PIPE, text=True, timeout=60)
-        finally:
-            os.close(slave)
-            os.close(master)
+        with os.fdopen(master, "rb", buffering=0) as screen, os.fdopen(slave, "rb+", buffering=0) as tty:
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as finished, ThreadPoolExecutor(1) as reader:
+                with os.fdopen(write_fd, "wb"):
+                    output = reader.submit(terminal_output, screen, finished, timeout)
+                    done = subprocess.run(["sh", "-c", installer.read_text(), "sh", *args], env=env,
+                                          stdin=tty, stdout=tty, stderr=subprocess.PIPE, text=True, timeout=timeout)
+                done.stdout = output.result()
     else:
         done = subprocess.run(["sh", str(installer), *args], env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=60)
@@ -201,6 +224,9 @@ test "$0" = "$VAPOR_INSTALL_DIR/vapor"
 test "$(command -v vapor)" = "$0"
 test -f "$HOME/.config/vapor/install.json"
 for stage in "$VAPOR_INSTALL_DIR"/.vapor-install.*; do test ! -e "$stage"; done
+# The first screen can exceed a terminal buffer even with a short temporary path.
+printf '%65536s' ''
+echo "First screen"
 echo opened >> "$HOME/launches"
 exit 42
 """)
@@ -212,6 +238,7 @@ exit 42
     for attempt in (1, 2):
         done, _ = run(root, root / "release", args=["--open"], terminal=True)
         assert done.returncode == 42 and launches.read_text().splitlines() == ["opened"] * attempt, done
+        assert done.stdout.rstrip().endswith("First screen")
     done, _ = run(root, root / "release", terminal=True)
     assert done.returncode == 0 and launches.read_text().splitlines() == ["opened"] * 2, done
     release(root / "damaged", [STATIC], corrupt=STATIC)
