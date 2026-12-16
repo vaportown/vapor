@@ -6,12 +6,14 @@
 
 use super::{PromptDelivery, RunnerConfig, WalkOutcome};
 use crate::approvals::{ApprovalMode, Approver};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
 use vapor_store::local_health::{
-    Observer, ReviewCause, ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming,
-    Sample, Scope, SwitchOutcome, UnreadableReason, WithdrawalEvent,
+    LimitSignal, Observer, Recovery, RecoveryEvidence, RecoveryKind, RecoveryOutcome, ReviewCause,
+    ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming, Sample, SavedContext,
+    Scope, SwitchOutcome, UnreadableReason, WithdrawalEvent,
 };
 
 fn ms(duration: Duration) -> u64 {
@@ -42,7 +44,9 @@ impl Health {
                             .is_some_and(|s| !s.is_empty())
                 })
                 .map(str::to_owned),
-            id,
+            // A restored wrapper can reuse the session ID and start its
+            // sequence at one. Give each process its own operation namespace.
+            instance: vapor_providers::trail::random_conversation_id(),
             model: None,
             harness: None,
             work: Work::default(),
@@ -178,19 +182,19 @@ impl Health {
         });
     }
 
+    pub(super) fn watch(&self) -> RecoveryWatch {
+        RecoveryWatch {
+            health: self.clone(),
+            active: None,
+        }
+    }
+
     pub(super) fn switching(&self, input: u64) -> Switch<'_> {
         let mut origin = None;
         self.with(|state| {
             state.activity(None, Instant::now());
             state.pending = None;
-            state.sequence = state.sequence.saturating_add(1);
-            // Compare failures and successes against the same source. A successful
-            // handoff changes the active harness before the prompt is delivered.
-            origin = Some(SwitchOrigin {
-                key: format!("{}/{}", state.id, state.sequence),
-                harness: state.harness.clone(),
-                model: state.model.clone(),
-            });
+            origin = Some(state.origin());
         });
         Switch {
             origin,
@@ -198,6 +202,150 @@ impl Health {
             input,
             time: SwitchTime::new(Instant::now()),
             complete: false,
+        }
+    }
+}
+
+// spec[impl health.sample.evidence]
+/// Independently track the question, transient retry, handoff and follow-up.
+/// Lifetime and outcome are observations. They never authorize input.
+#[derive(Default)]
+pub(crate) struct RecoveryWatch {
+    health: Health,
+    active: Option<Attempt>,
+}
+
+struct Attempt {
+    origin: SwitchOrigin,
+    kind: RecoveryKind,
+    evidence: Option<RecoveryEvidence>,
+    since: Instant,
+    last: RecoveryOutcome,
+    retried: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for RecoveryWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecoveryWatch")
+            .field("last", &self.last())
+            .finish()
+    }
+}
+
+impl RecoveryWatch {
+    pub(crate) fn begin(&mut self, kind: RecoveryKind, now: Instant) {
+        self.begin_observed(kind, now, None);
+    }
+
+    fn begin_observed(
+        &mut self,
+        kind: RecoveryKind,
+        now: Instant,
+        evidence: Option<RecoveryEvidence>,
+    ) {
+        self.note(RecoveryOutcome::Withdrawn, now);
+        self.health.with(|s| {
+            self.active = Some(Attempt {
+                origin: s.origin(),
+                kind,
+                evidence,
+                since: now,
+                last: RecoveryOutcome::Waiting,
+                retried: Arc::default(),
+            });
+        });
+        self.note(RecoveryOutcome::Waiting, now);
+    }
+
+    pub(crate) fn note(&mut self, outcome: RecoveryOutcome, now: Instant) {
+        let Some(attempt) = &mut self.active else {
+            return;
+        };
+        if outcome == RecoveryOutcome::Retrying {
+            attempt.retried.store(true, Ordering::Relaxed);
+        }
+        attempt.last = outcome;
+        self.health.with(|s| {
+            let from = &attempt.origin;
+            s.send(
+                Sample::Recovery(Recovery {
+                    kind: attempt.kind,
+                    evidence: attempt.evidence,
+                    outcome,
+                    retried: attempt.retried.load(Ordering::Relaxed),
+                    elapsed_ms: ms(now.saturating_duration_since(attempt.since)),
+                }),
+                Some(&from.key),
+                from.harness.as_deref(),
+                from.model.as_deref(),
+            );
+        });
+        if !matches!(
+            outcome,
+            RecoveryOutcome::Waiting | RecoveryOutcome::Retrying | RecoveryOutcome::Submitted
+        ) {
+            self.active = None;
+        }
+    }
+
+    /// A single review can try multiple harnesses. The worker only has
+    /// access to this attempt's flag, even after a switch or cancellation.
+    pub(crate) fn judge_attempts(&self) -> impl FnMut() + use<> {
+        let flag = self.active.as_ref().map(|a| Arc::clone(&a.retried));
+        let mut first = true;
+        move || {
+            if !std::mem::take(&mut first)
+                && let Some(flag) = &flag
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Keep one sample across quiet periods and partial writes. A retry
+    /// means we checked again, even if there is another delay ahead.
+    pub(super) fn checking_limit(&mut self, now: Instant, signal: LimitSignal) {
+        match self.last() {
+            None => self.begin_observed(
+                RecoveryKind::LimitCheck,
+                now,
+                Some(RecoveryEvidence::Limit(signal)),
+            ),
+            Some(RecoveryOutcome::Waiting) => self.note(RecoveryOutcome::Retrying, now),
+            _ => {}
+        }
+    }
+
+    pub(super) fn handoff(
+        &mut self,
+        kind: RecoveryKind,
+        now: Instant,
+        request: bool,
+        answer: bool,
+    ) {
+        let saved = match (request, answer) {
+            (true, true) => SavedContext::RequestAndAnswer,
+            (true, false) => SavedContext::RequestOnly,
+            (false, true) => SavedContext::AnswerOnly,
+            (false, false) => SavedContext::Neither,
+        };
+        self.begin_observed(kind, now, Some(RecoveryEvidence::Handoff(saved)));
+    }
+
+    pub(crate) fn last(&self) -> Option<RecoveryOutcome> {
+        self.active.as_ref().map(|a| a.last)
+    }
+}
+
+impl Drop for RecoveryWatch {
+    fn drop(&mut self) {
+        if let Some(attempt) = &self.active {
+            let outcome = if attempt.kind == RecoveryKind::Question {
+                RecoveryOutcome::Withdrawn
+            } else {
+                RecoveryOutcome::Unconfirmed
+            };
+            self.note(outcome, Instant::now());
         }
     }
 }
@@ -400,7 +548,7 @@ impl Review {
 struct Session {
     observer: Observer,
     launch: Option<String>,
-    id: String,
+    instance: String,
     model: Option<String>,
     harness: Option<String>,
     work: Work,
@@ -423,6 +571,16 @@ struct Continuation {
 }
 
 impl Session {
+    /// Attribute every step to the same client, including across a swap.
+    fn origin(&mut self) -> SwitchOrigin {
+        self.sequence = self.sequence.saturating_add(1);
+        SwitchOrigin {
+            key: format!("{}/{}", self.instance, self.sequence),
+            harness: self.harness.clone(),
+            model: self.model.clone(),
+        }
+    }
+
     fn review_for(&mut self, request: &str) -> Option<&mut Review> {
         [&mut self.review, &mut self.next_review]
             .into_iter()
@@ -710,19 +868,11 @@ impl Drop for Switch<'_> {
 mod tests {
     use super::*;
 
-    fn observe_delivery(
-        input: u64,
-        events: &[SessionActivity],
-        first_detail: Option<&str>,
-    ) -> vapor_store::local_health::Switches {
-        use vapor_store::local_health::Development;
-        let directory = tempfile::tempdir().unwrap();
-        let store = Development::in_state(directory.path());
-        store.configure(true).unwrap();
+    fn client(store: &vapor_store::local_health::Development, instance: &str) -> Health {
         let health = Health(Some(Arc::new(Mutex::new(Session {
             observer: store.observe("synthetic".into()).unwrap(),
             launch: None,
-            id: "synthetic".into(),
+            instance: instance.into(),
             model: None,
             harness: None,
             work: Work::default(),
@@ -735,6 +885,141 @@ mod tests {
             session.harness = Some("from".into());
             session.model = Some("original".into());
         });
+        health
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn a_check_keeps_its_origin_and_retries_until_verified_or_interrupted() {
+        use vapor_store::local_health::Development;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let now = Instant::now();
+        for instance in ["first", "restored"] {
+            let health = client(&store, instance);
+            let mut limit = health.watch();
+            let mut question = health.watch();
+            limit.checking_limit(now, LimitSignal::Transcript);
+            for offset in 1..=8 {
+                limit.checking_limit(
+                    now + Duration::from_millis(offset * 100),
+                    LimitSignal::Screen,
+                );
+            }
+            health.with(|s| s.harness = Some("next".into()));
+            question.begin(RecoveryKind::Question, now);
+            if instance == "first" {
+                limit.note(RecoveryOutcome::Verified, now + Duration::from_secs(2));
+                question.note(RecoveryOutcome::Cleared, now + Duration::from_secs(4));
+            }
+            // Closing a wrapper leaves an unfinished check unconfirmed.
+            // A disappearing panel is neither a failure nor an answer.
+        }
+        let report = |harness| {
+            store
+                .report(Scope {
+                    harness: Some(harness),
+                    ..Scope::default()
+                })
+                .unwrap()
+                .current
+                .recovery
+        };
+        let checks = report("from");
+        assert_eq!(checks.len(), 1);
+        let row = &checks[&RecoveryKind::LimitCheck];
+        assert_eq!(row.detected_by.len(), 1);
+        assert_eq!(row.detected_by[&LimitSignal::Transcript], 2);
+        assert_eq!(
+            (row.attempts, row.retried, row.recovered_after_retry),
+            (2, 2, 1)
+        );
+        assert_eq!(row.count(RecoveryOutcome::Verified), 1);
+        assert_eq!(row.count(RecoveryOutcome::Unconfirmed), 1);
+        assert_eq!((row.problem.numerator, row.problem.denominator), (1, 2));
+        assert_eq!(row.confirmed_ms.count, 1);
+        let panels = report("next");
+        assert_eq!(panels.len(), 1);
+        let row = &panels[&RecoveryKind::Question];
+        assert_eq!(row.count(RecoveryOutcome::Cleared), 1);
+        assert_eq!(row.count(RecoveryOutcome::Withdrawn), 1);
+        assert_eq!(row.problem.denominator, 0);
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn a_start_is_separate_from_the_context_in_the_saved_handoff() {
+        use vapor_store::local_health::Development;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let now = Instant::now();
+        {
+            let health = client(&store, "saved");
+            let mut watch = health.watch();
+            for (request, answer) in [(true, true), (true, false), (false, true), (false, false)] {
+                watch.handoff(RecoveryKind::Resume, now, request, answer);
+                watch.note(RecoveryOutcome::Retrying, now);
+                watch.note(RecoveryOutcome::Started, now + Duration::from_secs(1));
+            }
+        }
+        let window = store.report(Scope::default()).unwrap().current;
+        let row = &window.recovery[&RecoveryKind::Resume];
+        assert_eq!(row.count(RecoveryOutcome::Started), 4);
+        assert_eq!(row.attempts, 4);
+        assert_eq!(row.saved.len(), 4);
+        assert!(row.saved.values().all(|count| *count == 1));
+        assert!(row.detected_by.is_empty());
+    }
+
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn a_second_judge_counts_as_a_retry_only_for_its_own_review() {
+        use vapor_store::local_health::Development;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        {
+            let health = client(&store, "one");
+            let mut watch = health.watch();
+            let start = Instant::now();
+            watch.begin(RecoveryKind::Followup, start);
+            let mut retired = watch.judge_attempts();
+            retired();
+            watch.note(RecoveryOutcome::Withdrawn, start);
+
+            watch.begin(RecoveryKind::Followup, start);
+            let mut single = watch.judge_attempts();
+            single();
+            retired();
+            watch.note(RecoveryOutcome::Done, start);
+
+            watch.begin(RecoveryKind::Followup, start);
+            let mut fallback = watch.judge_attempts();
+            fallback();
+            fallback();
+            fallback();
+            watch.note(RecoveryOutcome::NeedsPerson, start);
+        }
+        let report = store.report(Scope::default()).unwrap();
+        let row = &report.current.recovery[&RecoveryKind::Followup];
+        assert_eq!(
+            (row.attempts, row.retried, row.recovered_after_retry),
+            (3, 1, 1)
+        );
+    }
+
+    fn observe_delivery(
+        input: u64,
+        events: &[SessionActivity],
+        first_detail: Option<&str>,
+    ) -> vapor_store::local_health::Switches {
+        use vapor_store::local_health::Development;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        let health = client(&store, "synthetic");
         let mut switching = health.switching(7);
         // The committed lease is visible by the time delivery returns.
         health.with(|session| {
@@ -862,7 +1147,7 @@ mod tests {
         Session {
             observer: store.observe("s".into()).unwrap(),
             launch: None,
-            id: "s".into(),
+            instance: "s".into(),
             model: None,
             harness: None,
             work: Work::default(),

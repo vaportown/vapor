@@ -64,15 +64,38 @@
       ],
       "review": "Compare Health with the keys, approvals, and withdrawals in a disposable session. Try a prompt at the deadline, a shortcut, a flash, a stalled process, and a replacement. Count two attributed responses in one Codex turn, an unrelated response, and no eligible requests."
     },
+    "health.recovery": {
+      "maxAgeDays": 120,
+      "statement": "Local Health tracks limit signals, saved requests and answers by count, handoff delivery, unanswered client panels, retries and review decisions. A cleared editor alone cannot confirm that work began. Comparisons count confirmed results and observed problems.",
+      "sources": [
+        {"path": "crates/vapor-store/src/local_health/observations.rs", "range": {"start": "pub enum RecoveryKind {", "end": "pub struct Recovery {"}},
+        {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "Sample::Recovery(row) => {", "end": "record.recovered_after_retry += u64::from(row.retried);"}},
+        {"path": "crates/vapor-store/src/local_health/compare.rs", "range": {"start": "Sample::Recovery(row) => {", "end": "add(metric, u64::from(problem));"}},
+        {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "impl RecoveryWatch {", "end": "impl Drop for RecoveryWatch {"}},
+        {"path": "crates/vapor/src/swap/delivery.rs"},
+        {"path": "crates/vapor-providers/src/judge.rs", "line": "attempt();"},
+        {"path": "crates/vapor/src/swap.rs", "line": "limit_check.note(RecoveryOutcome::Verified, Instant::now());"},
+        {"path": "crates/vapor/src/swap.rs", "line": "question_watch.note(RecoveryOutcome::Cleared, now);"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let request = bundle", "end": "watch.handoff(kind, Instant::now(), request, answer);"}},
+        {"path": "crates/vapor/src/followup.rs", "range": {"start": "fn review_failed(&mut self, now: Instant, outcome: RecoveryOutcome) {", "end": "fn is_evaluated(&self, turn_id: &str) -> bool {"}},
+        {"path": "crates/vapor/src/health.rs", "contains": "fn recovery_text("}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Vapor can retry an unavailable review once", "context": "line"}
+      ],
+      "review": "Replay a cleared editor, a delayed receipt, an unanswered panel and a review retry. Check a handoff with no answer. Compare the local counts, denominators, attribution, elapsed time and build comparisons."
+    },
     "health.approval-retention": {
       "maxAgeDays": 120,
-      "statement": "The bounded Health window protects up to 1,024 recent approval rows and lends unused slots to other observations.",
+      "statement": "The local Health window protects 1,024 approvals, 512 switches and 512 recovery observations and lends unused slots to other observations.",
       "sources": [
         {"path": "crates/vapor-store/src/local_health/mod.rs", "line": "const MAX_ROWS: u64 = 8192;"},
         {"path": "crates/vapor-store/src/local_health/capture.rs", "line": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 8;"},
-        {"path": "crates/vapor-store/src/local_health/capture.rs", "range": {"start": "r#\"DELETE FROM samples WHERE seq = CASE", "end": "&[MAX_ROWS.into(), RESERVED_APPROVALS.into()],"}}
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "line": "const RESERVED_SWITCHES: u64 = MAX_ROWS / 16;"},
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "line": "const RESERVED_RECOVERIES: u64 = MAX_ROWS / 16;"},
+        {"path": "crates/vapor-store/src/local_health/capture.rs", "range": {"start": "let class = r#\"CASE WHEN data GLOB '{\"approval\":*' THEN 1", "end": "SELECT seq FROM ({candidates}) ORDER BY at_secs,seq LIMIT 1"}}
       ],
-      "review": "Fill the window, exceed the reserve, and add work observations. Check the total, an approval update, expiry, opt-out, and the eviction rule in the preceding writer."
+      "review": "Fill the window, exceed each reserve, and add work observations. Check the total, updates, expiry, opt-out and a previous writer inserting into the same database."
     },
     "health.screen-labels": {
       "maxAgeDays": 120,
@@ -1171,15 +1194,16 @@
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "let wm = capture_watermark(src_rollout)", "end": "watermark = Some(wm);"}},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "path: path.to_string_lossy().into_owned(),"},
         {"path": "crates/vapor-providers/src/stage.rs", "line": "let payload = serde_json::to_vec_pretty(bundle)"},
+        {"path": "crates/vapor-providers/src/stage.rs", "range": {"start": "pub(crate) fn save(self, dir: &Path, mut bundle: HandoffBundle) -> io::Result<HandoffBundle> {", "end": "fn instruction(self) -> String {"}},
         {"path": "crates/vapor/src/swap.rs", "line": "let screen_tail = active.screen.tail_text(80);"},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
         {"path": "crates/vapor-providers/src/claude.rs", "line": "redacted_screen_tail: screen_tail.to_string(),"},
         {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub struct HandoffBundle {", "end": "pub continuation_prompt: String,"}},
-        {"path": "crates/vapor-providers/src/codex.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
-        {"path": "crates/vapor-providers/src/claude.rs", "line": "write_handoff_json(handoff_dir, &bundle)"},
+        {"path": "crates/vapor-providers/src/codex.rs", "line": ".save(handoff_dir, bundle)"},
+        {"path": "crates/vapor-providers/src/claude.rs", "line": ".save(handoff_dir, bundle)"},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub fn build_session_handoff(", "end": "source.action,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);"},
-        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),", "end": "write_handoff_json(handoff_dir, &bundle)"}},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),", "end": ".save(handoff_dir, bundle)"}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "enum AgyStep<'a> {", "end": "Some(AgyStep::Answer) | None => return false,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let mut prompt = action.prompt(cwd, handoff_path, &[]);"},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "const RECORD_LIMIT: u64 = 2 * 1024 * 1024;"}
@@ -1493,7 +1517,7 @@
       "statement": "Claude Code, Codex, and Antigravity can trigger an in-place switch. Antigravity needs the individual quota notice, reset time, and error ID above an empty editor. A quota error in an Antigravity log alone cannot trigger a switch.",
       "sources": [
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn named_claude_path(&self) -> Option<PathBuf> {", "end": ".then(|| (id.to_owned(), record[\"status\"] == \"idle\"))"}},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {", "end": "Some(failure)"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn fresh_limit(&self, failure: TurnFailure, len: u64) -> Option<TurnFailure> {", "end": "/// At both decision points, re-read the exact held file. An asynchronous"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn can_leave_limit(&self, provider: ProviderKind) -> bool {", "end": ".is_ok_and(|keys| !keys.drafted && !keys.in_paste)"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {", "end": "/// What a session remembers about the limit on its screen until a new turn begins. A"}},
         {"path": "crates/vapor-vt/src/antigravity_screen.rs", "range": {"start": "fn quota_refusal(before: &[String]) -> bool {", "end": "pub(crate) struct ComposerRows<'a> {"}},
@@ -1551,16 +1575,16 @@
         {"path": "crates/vapor/src/command.rs", "range": {"start": "fn extract_autopilot_flags(", "end": "Ok(autopilot)"}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "/// The first retry waits this long after the failure. Each further failure of the", "end": "/// What kind of failure ended the latest turn."}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "use ContinuationDecision::{Continue, LeaveToPerson, WaitUntil};", "end": "WaitUntil(due)"}},
-        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if let Some((due, typed_ms)) = self.pending_enter {", "end": "return ContinueAction::Type(b\"\\r\".to_vec());"}},
+        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if let Some((due, typed_ms, expected)) = &self.pending_enter {", "end": "return ContinueAction::Type(b\"\\r\".to_vec());"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let draft_shown = |text: &str| {", "end": "continuation.tick_in_editor("}},
         {"path": "crates/vapor/src/command.rs", "line": "config.auto_continue = autopilot.continue_turns;"},
         {"path": "crates/vapor/src/swap.rs", "line": "Continuation::new(self.config.auto_continue, unix_ms(active.started_at))"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "line": "pub const CONTINUE_PROMPT: &str = \"Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.\";"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "first_wait_ms: FIRST_WAIT_MS,", "end": "most_failures: MOST_FAILURES,"}},
-        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if !at_empty_prompt || !self.turn_seen {", "end": "self.pending_enter = Some((now + self.pace.enter_delay, now_ms));"}},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let at_empty_prompt = view.at_empty_prompt", "end": "clear_to_submit: view.folder_question.is_none()"}},
-        {"path": "crates/vapor/src/swap.rs", "line": "at_empty_prompt: seen.at_empty_prompt && !inbox.typing(),"},
-        {"path": "crates/vapor/src/swap.rs", "line": "&mut || failures.read(active.last_output),"}
+        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "if !at_empty_prompt || !clear_to_submit || working || !self.turn_seen {", "end": "Some((now + self.pace.enter_delay, now_ms, failure.id));"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let at_empty_prompt = view.at_empty_prompt", "end": "&& checkpoint_check.elapsed() >= Duration::from_millis(400)"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "at_empty_prompt: seen.at_empty_prompt && !inbox.holding(),"},
+        {"path": "crates/vapor/src/swap.rs", "line": "&mut || failures.continuation_failure(active.last_change),"}
       ],
       "targets": [
         {"path": "docs/triggers.md", "quote": "| Retrying a turn |", "context": "line"},

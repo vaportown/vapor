@@ -617,6 +617,248 @@ fn busy_work_cannot_displace_the_last_approval_or_expand_the_window() {
     );
 }
 
+// spec[verify health.development.revisions]
+// spec[verify health.sample.evidence]
+#[test]
+fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let recovery = |outcome, retried| {
+        Sample::Recovery(Recovery {
+            kind: RecoveryKind::RecapReview,
+            evidence: None,
+            outcome,
+            retried,
+            elapsed_ms: 125,
+        })
+    };
+    use RecoveryOutcome::*;
+    for (build, result) in [("old", Started), ("new", Unavailable)] {
+        for n in 0..21 {
+            let operation = format!("attempt-{n}");
+            let append = |outcome, retry| {
+                writer
+                    .append(
+                        context(),
+                        &recovery(outcome, retry),
+                        Some(&operation),
+                        build,
+                        200,
+                    )
+                    .unwrap()
+            };
+            assert!(append(Waiting, false));
+            assert!(append(Retrying, true));
+            assert!(append(result, true));
+            assert!(!append(Waiting, false));
+            assert!(!append(Started, true));
+        }
+    }
+    for outcome in [Withdrawn, Capped, Limited, Withheld, Submitted] {
+        writer
+            .append(context(), &recovery(outcome, false), None, "new", 202)
+            .unwrap();
+    }
+    let report = host.read(context(), "new", 205).unwrap();
+    let record = &report.current.recovery[&RecoveryKind::RecapReview];
+    assert_eq!(
+        (
+            record.attempts,
+            record.retried,
+            record.recovered_after_retry
+        ),
+        (26, 21, 0)
+    );
+    assert_eq!(
+        (record.problem.numerator, record.problem.denominator),
+        (21, 21)
+    );
+    assert_eq!(record.confirmed_ms.p95, None);
+    let old = &report.previous.unwrap().recovery[&RecoveryKind::RecapReview];
+    assert_eq!(old.confirmed_ms.p95, Some(125));
+    assert_eq!(old.recovered_after_retry, 21);
+    assert_eq!(report.comparisons.len(), 1);
+    let comparison = &report.comparisons[0];
+    assert_eq!(comparison.metric, Metric::RecapReviewProblem);
+    assert_eq!(comparison.signal, Signal::Review);
+    assert_eq!(comparison.per_build, 21);
+    // Legacy payloads must remain readable and have no duration. Neither
+    // the operational key nor any of the lookup dimensions can appear here.
+    for row in writer
+        .db
+        .query("SELECT data,recovery FROM samples", &[])
+        .unwrap()
+    {
+        assert_eq!(
+            row.json::<Sample>(0).unwrap(),
+            Sample::Work {
+                tool_ms: 0,
+                model_ms: 0,
+                unknown_ms: 0
+            }
+        );
+        let payload = row.get_string(1);
+        assert!(!payload.contains("attempt-"));
+        assert!(serde_json::from_str::<Recovery>(&payload).is_ok());
+    }
+    host.configure(false).unwrap();
+    host.configure(true).unwrap();
+    assert!(
+        !writer
+            .append(context(), &recovery(Done, false), None, "new", 206)
+            .unwrap()
+    );
+    assert!(
+        host.read(context(), "new", 210)
+            .unwrap()
+            .current
+            .recovery
+            .is_empty()
+    );
+}
+
+// spec[verify health.local.bounded-records]
+// spec[verify health.sample.evidence]
+#[test]
+fn busy_work_keeps_switch_outcomes_even_across_a_rolling_update() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let work = Sample::Work {
+        tool_ms: 1,
+        model_ms: 0,
+        unknown_ms: 0,
+    };
+    writer
+        .append(
+            context(),
+            &switch(SwitchOutcome::Failed, 500),
+            Some("attempt"),
+            "v",
+            1,
+        )
+        .unwrap();
+    writer
+        .db
+        .execute(
+            "WITH RECURSIVE fill(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fill WHERE n < ?)
+         INSERT INTO samples(at_secs,build,stage,data)
+         SELECT 2,'v',1,? FROM fill",
+            &[
+                (MAX_ROWS - 1).into(),
+                serde_json::to_string(&work).unwrap().into(),
+            ],
+        )
+        .unwrap();
+    writer
+        .append(Scope::default(), &work, None, "v", 3)
+        .unwrap();
+    assert_eq!(
+        host.read(context(), "v", 3)
+            .unwrap()
+            .current
+            .switches
+            .failed,
+        1
+    );
+    // An already running wrapper inserts with the previous list of columns.
+    writer
+        .db
+        .execute(
+            "INSERT INTO samples(at_secs,build,stage,data) VALUES (4,'v',1,?)",
+            &[serde_json::to_string(&work).unwrap().into()],
+        )
+        .unwrap();
+    let counts = writer
+        .db
+        .query("SELECT COUNT(*), MIN(at_secs) FROM samples", &[])
+        .unwrap();
+    assert_eq!((counts[0].get_u64(0), counts[0].get_u64(1)), (MAX_ROWS, 1));
+    // A delayed older sample can be its own first victim. It must not
+    // reserve an ordinal for a build with zero retained observations.
+    writer
+        .db
+        .execute(
+            "INSERT INTO samples(at_secs,build,stage,data) VALUES (1,'late',1,?)",
+            &[serde_json::to_string(&work).unwrap().into()],
+        )
+        .unwrap();
+    assert!(
+        writer
+            .db
+            .query("SELECT ordinal FROM build_order WHERE build='late'", &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        host.read(context(), "v", 2 + WINDOW_SECS)
+            .unwrap()
+            .current
+            .observations,
+        0
+    );
+}
+
+// spec[verify health.local.bounded-records]
+#[test]
+fn switches_and_recovery_share_unused_capacity_and_retain_their_newest_samples() {
+    let fixture = Fixture::new();
+    let host = fixture.health();
+    host.configure(true).unwrap();
+    let writer = host.writer().unwrap().unwrap();
+    let work = Sample::Work {
+        tool_ms: 1,
+        model_ms: 0,
+        unknown_ms: 0,
+    };
+    let measurement = Recovery {
+        kind: RecoveryKind::Resume,
+        evidence: None,
+        outcome: RecoveryOutcome::Started,
+        retried: false,
+        elapsed_ms: 10,
+    };
+    writer
+        .db
+        .execute(
+            "WITH RECURSIVE fill(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fill WHERE n < ?)
+         INSERT INTO samples(at_secs,build,stage,data,recovery)
+         SELECT n,'v',1,CASE WHEN n<=513 THEN ? ELSE ? END,
+                CASE WHEN n>513 AND n<=1026 THEN ? END FROM fill",
+            &[
+                MAX_ROWS.into(),
+                serde_json::to_string(&switch(SwitchOutcome::Failed, 1))
+                    .unwrap()
+                    .into(),
+                serde_json::to_string(&work).unwrap().into(),
+                serde_json::to_string(&measurement).unwrap().into(),
+            ],
+        )
+        .unwrap();
+    for n in 1..=3 {
+        writer
+            .append(Scope::default(), &work, None, "v", MAX_ROWS + n)
+            .unwrap();
+    }
+    let window = host
+        .read(Scope::default(), "v", MAX_ROWS + 3)
+        .unwrap()
+        .current;
+    assert_eq!(window.observations as u64, MAX_ROWS);
+    assert_eq!(window.switches.failed, 512);
+    assert_eq!(window.recovery[&RecoveryKind::Resume].attempts, 512);
+    assert!(
+        writer
+            .db
+            .query("SELECT 1 FROM samples WHERE at_secs IN (1,514,1027)", &[])
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // spec[verify health.local.bounded-records]
 #[test]
 fn the_reserve_protects_the_newest_1024_approvals_within_the_total() {
@@ -740,7 +982,7 @@ fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
         || send(ReviewOutcome::Approved),
         || Duration::ZERO,
         |_| other.db.exec_batch("ROLLBACK").unwrap(),
-        WriteKind::SessionApproval {
+        WriteKind::SessionDecision {
             queued: Instant::now(),
             closing: &closing,
         },
@@ -766,7 +1008,7 @@ fn session_writer_finishes_a_contended_approval_in_the_same_consent_interval() {
             host.configure(false).unwrap();
             host.configure(true).unwrap();
         },
-        WriteKind::SessionApproval {
+        WriteKind::SessionDecision {
             queued: Instant::now(),
             closing: &closing,
         },
@@ -861,7 +1103,7 @@ fn busy_approval_in_a_running_session_outlasts_the_shutdown_window() {
                 other.db.exec_batch("ROLLBACK").unwrap();
             }
         },
-        WriteKind::SessionApproval {
+        WriteKind::SessionDecision {
             queued: Instant::now(),
             closing: &OnceLock::new(),
         },
@@ -896,7 +1138,7 @@ fn shutdown_gives_pending_approvals_one_shared_drain_window_within_the_live_limi
         elapsed.set(Duration::from_millis(age));
         closing.set(queued + elapsed.get()).unwrap();
         for _ in 0..64 {
-            wait(WriteKind::SessionApproval {
+            wait(WriteKind::SessionDecision {
                 queued,
                 closing: &closing,
             });

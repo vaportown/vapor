@@ -25,6 +25,27 @@ Suppose three sessions continued, one switch failed, and two attempts exhausted 
 
 The [calculation](../crates/vapor-store/src/local_health/report.rs) divides `failed` by `failed + continued`. Vapor counts `exhausted`, `withdrawn`, and `unconfirmed` separately. The same distinction applies to other figures in the report. A fraction with no denominator has a null percentage. An empty distribution has a count of zero and null statistics.
 
+## Did the new client pick up the request?
+
+<!-- claim[health.recovery] -->
+A replacement can clear its editor without starting your request. Check **Automatic recovery** in `vapor health`, or run the following command with the session ID from `vapor sessions`.
+
+```sh
+vapor health --session "$SESSION_ID" --json | jq '.development.current.recovery'
+```
+
+<!-- claim[health.recovery] -->
+Start with `limit_check`. This counts limits Vapor could act on. `detected_by` shows what started each check. Look for `picker` for a rate limit choice, `screen` for a limit on screen or `transcript` for a limit in the client’s log. A retry keeps the first signal. `retrying` means Vapor checked again while waiting for the client to finish writing. `verified` means Vapor had enough evidence to decide what to do. It can still run out of harnesses. Check `switches` to see whether one took over. A screen Vapor never recognized leaves no observation.
+
+<!-- claim[health.recovery] -->
+Look at `resume` for interrupted work and `recap` for a finished answer. `saved` counts handoffs that identify the request, the last final answer, both or neither. A first request might have no answer yet. Terminal lines can still help when both fields are missing. A submission stays at `submitted` until Vapor sees work begin or finds the matching answer in the new conversation. If the editor clears and neither signal arrives in time, the attempt counts as `unconfirmed`. Check the terminal and the saved handoff before repeating any work.
+
+<!-- claim[health.recovery] -->
+When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. For example, `done` means the reviewer found no work to continue and `needs_person` means the decision belongs to you. Both leave the editor alone. `followup` covers ordinary reviews. `transient` covers retries after temporary errors. Under `question`, a cleared panel means it left the screen. Vapor cannot tell which answer you gave from that change.
+
+<!-- claim[health.recovery] -->
+Each attempt keeps its latest outcome. Trying another reviewer or checking the same answer again updates the attempt. Compare `retried` with `recovered_after_retry`. Under `problem`, the numerator counts failed, timed out, unavailable and unconfirmed attempts. The denominator adds verified limit checks, confirmed starts and decisions for the group you’re reading. It excludes open attempts, withdrawals, withheld input, new limits, caps and question panels. This differs from the switch failure rate above. A missing group means Vapor has no matching observations for it.
+
 ## Capture an example
 
 Capture starts off. In Vapor for Mac, open **Settings** > **General** and select **Turn on measurements**. Expand **Advanced** if the control is hidden. You can also run this command in a terminal outside a Vapor session on the machine that runs the session.
@@ -172,12 +193,15 @@ Run `vapor health` to compare Auto across builds. In `vapor health --json`, look
 - `auto_review_latency` compares the median time for requests Vapor approved without a handoff. Fewer completed reviews can make that median fall. Check `withdrawn` and `untimed` alongside the handoff rate.
 - `auto_review_failure` compares the technical failure rate in Auto. A judge asking you to decide can raise the handoff rate without raising the error rate.
 
+<!-- claim[health.recovery] -->
+For automatic recovery, compare `limit_check_problem`, `resume_problem`, `recap_problem`, `recap_review_problem`, `followup_problem` and `transient_problem`. A lower rate means fewer observed problems. Look at unconfirmed attempts, the outcomes excluded from each rate and confirmation times alongside the comparison.
+
 With fewer than 20 matched observations per build, Vapor reports too few samples. With more data, it compares approximate intervals for median latency, handoff rate, withdrawal rate, or failure rate. Inspect the sample counts and the individual stages before acting on a regression. Repeated calls on the same machine can share a bottleneck. A signal never changes a route, approval setting, or installed build.
 
 ## Control local capture
 
 <!-- claim[health.approval-retention] -->
-Vapor protects up to 1,024 of the most recent approval observations within the 8,192 slots. When there are no approvals, work timings can use all 8,192 slots. Older wrappers sharing the database can evict approval rows when they write.
+Within the 8,192 slots, Vapor protects up to 1,024 recent approvals, 512 switches and 512 automatic recovery attempts. Other observations can use any unfilled slots. Once the updated writer opens the database, the limit applies to older wrappers that keep writing during the update too.
 
 Development capture starts off. Vapor stores at most 8,192 observations in a private database under the local state directory. The report covers seven days. Reads and writes expire older observations. Session, Mission, harness, model, and client filters use identifiers hashed with a value specific to this capture period. The observation payload contains counts, times, and fixed outcomes. It excludes prompt text, commands, paths, and replies. Observations stay out of sync and product analytics.
 

@@ -42,10 +42,58 @@
       "after": "pub struct WrittenAnswers {",
       "expect": []
     },
+    "health.recovery-keeps-retried-attempt": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "record.retried += u64::from(row.retried);",
+      "after": "record.retried += 1;",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-counts-problems": {
+      "path": "crates/vapor-store/src/local_health/observations.rs",
+      "before": "Self::Unconfirmed | Self::TimedOut | Self::Unavailable | Self::Failed => Some(true),",
+      "after": "Self::Unconfirmed | Self::TimedOut | Self::Unavailable | Self::Failed => Some(false),",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-delivery": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "&& turn.at_ms >= unix_ms(active.started_at)",
+      "after": "&& turn.at_ms > 0",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-saved-answer": {
+      "path": "crates/vapor/src/swap/health.rs",
+      "before": "(true, false) => SavedContext::RequestOnly,",
+      "after": "(true, false) => SavedContext::RequestAndAnswer,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-judge-fallback": {
+      "path": "crates/vapor-providers/src/judge.rs",
+      "before": "attempt();",
+      "after": "let _ = &attempt;",
+      "expect": ["health.recovery"],
+      "expectBroken": ["health.recovery"]
+    },
+    "health.recovery-control": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "pub struct RecoverySummary {",
+      "after": "pub struct AttemptTotals {",
+      "expect": []
+    },
     "health.approval-retention-size": {
       "path": "crates/vapor-store/src/local_health/capture.rs",
       "before": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 8;",
       "after": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 16;",
+      "expect": ["health.approval-retention"],
+      "expectBroken": ["health.approval-retention"]
+    },
+    "health.recovery-retention-size": {
+      "path": "crates/vapor-store/src/local_health/capture.rs",
+      "before": "const RESERVED_RECOVERIES: u64 = MAX_ROWS / 16;",
+      "after": "const RESERVED_RECOVERIES: u64 = MAX_ROWS / 64;",
       "expect": ["health.approval-retention"],
       "expectBroken": ["health.approval-retention"]
     },
@@ -3848,6 +3896,12 @@
       "after": "const MAX_RECENT_TURNS: usize = 12;",
       "expect": ["rotation.handoff"]
     },
+    "handoff.compact-prompt": {
+      "path": "crates/vapor-providers/src/stage.rs",
+      "before": "if join_lines(&bundle.continuation_prompt).len() > MAX_HANDOFF_LINE {",
+      "after": "if false {",
+      "expect": ["rotation.handoff"]
+    },
     "handoff.codex-eviction": {
       "path": "crates/vapor-providers/src/stage.rs",
       "before": "self.turns.remove(oldest);",
@@ -4848,15 +4902,15 @@
     },
     "continue.draft": {
       "path": "crates/vapor/src/autopilot.rs",
-      "before": "if now < due || !draft_shown(self.prompt) {",
-      "after": "if now < due {",
+      "before": "if now < *due || !draft_shown(self.prompt) {",
+      "after": "if now < *due {",
       "expect": ["session.continuation"],
       "expectBroken": []
     },
     "continue.trigger": {
       "path": "crates/vapor/src/autopilot.rs",
-      "before": "if !at_empty_prompt || !self.turn_seen {",
-      "after": "if !self.turn_seen {",
+      "before": "if !at_empty_prompt || !clear_to_submit || working || !self.turn_seen {",
+      "after": "if !clear_to_submit || working || !self.turn_seen {",
       "expect": ["session.continuation"]
     },
     "continue.env": {

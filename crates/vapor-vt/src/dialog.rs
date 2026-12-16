@@ -1,0 +1,213 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Distinguish a question for the person from a command approval. Never infer a
+//! reply or include a question, its choices, or a draft in the result.
+
+use crate::rows::{
+    eq_norm_hint_rows, is_blank, is_decorative, menu_option, split_once_hint_sep, strip_box_frame,
+};
+use crate::{ProviderKind, codex_screen};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientDialog {
+    /// An answer panel with the client's heading, choices and submit keys.
+    Question,
+    /// An editor underneath a menu is not safe for typing.
+    Other,
+}
+
+// spec[impl notification.needs-you.withdrawn]
+/// Inspect both panes, even if the other pane still shows a focused editor.
+#[must_use]
+pub fn client_dialog_lines(provider: ProviderKind, lines: &[String]) -> Option<ClientDialog> {
+    if provider == ProviderKind::Codex
+        && let Some((left, right, _)) = codex_screen::split_side_panes(lines)
+    {
+        let a = pane_dialog(provider, &left);
+        let b = pane_dialog(provider, &right);
+        if b == Some(ClientDialog::Question) {
+            return b;
+        }
+        return a.or(b);
+    }
+    pane_dialog(provider, lines)
+}
+
+fn pane_dialog(provider: ProviderKind, lines: &[String]) -> Option<ClientDialog> {
+    if answer_panel(provider, lines) {
+        Some(ClientDialog::Question)
+    } else if provider == ProviderKind::Codex && codex_screen::pane_has_dialog(lines) {
+        Some(ClientDialog::Other)
+    } else {
+        None
+    }
+}
+
+// The counter can wrap mid-word in a narrow pane. Only combine adjacent
+// header fragments and only above the selected answer.
+fn numbered_question(rows: &[String]) -> bool {
+    let mut header = String::new();
+    for line in rows.iter().take(3) {
+        let row = strip_box_frame(line);
+        if row.is_empty() || header.len() + row.len() > 80 {
+            return false;
+        }
+        header.extend(row.chars().filter(|c| !c.is_whitespace()));
+        if header.ends_with(')') {
+            break;
+        }
+    }
+    let Some((index, rest)) = header
+        .strip_prefix("Question")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    let Some((total, remaining)) = rest
+        .strip_suffix("unanswered)")
+        .and_then(|s| s.split_once('('))
+    else {
+        return false;
+    };
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    matches!((number(index), number(total), number(remaining)),
+        (Some(i), Some(n), Some(k)) if (1..=n).contains(&i) && (1..=n).contains(&k))
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum Panel {
+    Ask,
+    ExitPlan,
+    Codex,
+}
+
+fn panel_footer(provider: ProviderKind, rows: &[&str]) -> Option<Panel> {
+    match provider {
+        ProviderKind::ClaudeCode
+            if eq_norm_hint_rows(rows, "↑/↓ to navigate · Enter to select · Esc to cancel") =>
+        {
+            Some(Panel::Ask)
+        }
+        ProviderKind::ClaudeCode if eq_norm_hint_rows(rows, "Enter to confirm · Esc to cancel") => {
+            Some(Panel::ExitPlan)
+        }
+        ProviderKind::Codex
+            if eq_norm_hint_rows(
+                rows,
+                "tab to add notes | enter to submit answer | esc to interrupt",
+            ) =>
+        {
+            Some(Panel::Codex)
+        }
+        _ => None,
+    }
+}
+
+fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
+    let pointer = match provider {
+        ProviderKind::ClaudeCode => '❯',
+        ProviderKind::Codex => '›',
+        ProviderKind::Antigravity => return false,
+    };
+    let Some(last) = lines
+        .iter()
+        .rposition(|l| !is_blank(l) && !is_decorative(l))
+    else {
+        return false;
+    };
+    // A queued question has no submit keys. A quoted menu has a later editor.
+    let mut footer = [""; 5];
+    let mut panel = None;
+    for (i, row) in lines[..=last].iter().rev().take(footer.len()).enumerate() {
+        let at = footer.len() - 1 - i;
+        footer[at] = strip_box_frame(row);
+        if let Some(kind) = panel_footer(provider, &footer[at..]) {
+            panel = Some((kind, last - i));
+            break;
+        }
+    }
+    let Some((kind, start)) = panel else {
+        return false;
+    };
+    let body = &lines[start.saturating_sub(64)..start];
+    let mut pointed = false;
+    let mut plan = false;
+    for (i, line) in body.iter().enumerate().rev() {
+        let row = strip_box_frame(line);
+        if row.starts_with(pointer) && menu_option(row).is_some_and(|c| c.digit.is_some()) {
+            if pointed {
+                return false;
+            }
+            pointed = true;
+        }
+        if !pointed {
+            continue;
+        }
+        match kind {
+            Panel::Codex if row.starts_with("Question") => return numbered_question(&body[i..]),
+            Panel::Ask
+                if split_once_hint_sep(row).is_some_and(|(label, title)| {
+                    label.trim() == "Ask" && !title.trim().is_empty()
+                }) =>
+            {
+                return true;
+            }
+            Panel::ExitPlan if row == "Claude wants to exit plan mode" => plan = true,
+            Panel::ExitPlan
+                if plan
+                    && row.strip_prefix("Exit plan mode?").is_some_and(|rest| {
+                        matches!(rest.trim(), "" | "ctrl+x r to report unwanted prompt")
+                    }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_question_counter_and_submit_keys_can_both_wrap() {
+        for width in 18..=96 {
+            let mut screen = crate::VtScreen::new(40, width, 0);
+            screen.feed("  Question 1/2 (1 unanswered)\r\n  Pick one.\r\n › 1. First\r\n   2. Second\r\n  tab to add notes | enter to submit answer | esc to interrupt".as_bytes());
+            assert_eq!(
+                client_dialog_lines(ProviderKind::Codex, &screen.visible_lines()),
+                Some(ClientDialog::Question),
+                "width {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_needs_its_own_controls_and_cannot_be_history() {
+        let text = "  Question 1/2 (2 unanswered)\n  Pick one.\n› 1. One\n  2. Two\n  tab to add notes | enter to\n  submit answer | esc to interrupt";
+        let panel = |s: &str| {
+            client_dialog_lines(
+                ProviderKind::Codex,
+                &s.lines().map(str::to_owned).collect::<Vec<_>>(),
+            ) == Some(ClientDialog::Question)
+        };
+        assert!(panel(text));
+        for s in [
+            text.replace("1/2", "3/2"),
+            text.replace("›", " "),
+            text.replace("answer", "question"),
+            format!("{text}\n› \n\n  GPT-6 high · ~"),
+            "• Working (2s · esc to interrupt)\n? 1 question\n⇧← to answer".to_owned(),
+        ] {
+            assert!(!panel(&s), "{s}");
+        }
+    }
+}

@@ -169,9 +169,9 @@
   },
   "health.approval-retention": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "capture.rs 5483d350 on 062de4a2 protects the latest 1,024 rows by class. The SQLite tests filled 8,192 slots, crossed 1,025 approvals, completed an older request, expired it, and invalidated writes on opt-out. The preceding writer trims by sequence alone.",
-    "fingerprint": "acf7cdd5fab3d55ff06c4f0f0aecbc061086cbacc271eb77d5611ad9d7bafff3"
+    "date": "2026-12-16",
+    "evidence": "On 9377817b plus the 0.7.46 patch, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
+    "fingerprint": "2626d28ae6ce617b34c18bb55343ececd96f52411987cf2775ef669da2ccf107"
   },
   "health.approval-route": {
     "assessment": "supported",
@@ -196,6 +196,12 @@
     "date": "2026-12-15",
     "evidence": "vapord approvals.rs 9f57c26e on 062de4a2. Both synthetic clients approved by local rule and judge without a PTY write. With 80 seconds configured, each 62-second reply handed off at 55 seconds. Cancellation stopped the judge and each follow-up succeeded. The shared-deadline test bounded the third judge after two silent attempts.",
     "fingerprint": "0072413aaf74c1ed7d9569bba7b33debc4fe51f43da33f674d9df0e8c886dcba"
+  },
+  "health.recovery": {
+    "assessment": "supported",
+    "date": "2026-12-16",
+    "evidence": "In the 0.7.46 tree, a cleared editor left delivery unconfirmed. A matching response confirmed it later without another paste. The service replays counted the first signal, request and answer presence, and one follow-up after a reviewer outage. A pending form stopped before review. Health tests retained elapsed time and harness, excluded open and withheld attempts from the rate, and flagged a regression at 21 matches per build.",
+    "fingerprint": "89ac7cf5c6e9809bb652a8b5c9ffb318efead93e6308fba8b0f817c2b4fabd68"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -319,9 +325,9 @@
   },
   "mission.checkpoint": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Verified docs/missions.md and crates/vapor/src/guide.md against crates/vapor/src/swap.rs and checkpoint_reminder.rs; AutoFollowup is disabled on Mission runs and yields composer ownership to checkpoint_reminder; cargo test --workspace and scripts/long-tests.sh passed.",
-    "fingerprint": "d1ac4e55e9f779730c0b94c488758ae383a18e0c86fb31927803e5fc8e017528"
+    "date": "2026-12-16",
+    "evidence": "On 9377817b plus the 0.7.46 patch, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
+    "fingerprint": "3303732d2580ecb03e81370391fa9c992ef7a9bd5872de6f90442149a6ad94de"
   },
   "mission.commands": {
     "assessment": "supported",
@@ -530,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "I traced the 80-line screen copy, the 20-message Claude Code and Codex filters, and the oversized record guard. At antigravity.rs 85a149877279 the adapter kept the public request and answer only on an exact ongoing handoff, plus the visible edit. A different request inherited neither. The JSON omitted native log text, path, and watermark. Recap and resume prompts matched the saved files.",
-    "fingerprint": "cb2668ca194ef64af89bd2f06d0499ff7d778fe29e89817966f3aff02bb9778c"
+    "evidence": "On 9377817b plus the 0.7.46 patch, swap.rs takes 80 screen lines. The Claude Code and Codex readers retain up to 20 public messages. Text attached to a tool result cannot become a request. The oversized rollout test skips a record over 2 MiB and keeps the next turn. I checked the source watermark, the staged copies and the Antigravity screen path against the table. Line length tests keep the full JSON. All 106 live terminal cases passed, including the four Antigravity handoffs that keep the work above a quota notice in a bounded, quoted preview.",
+    "fingerprint": "956ec5477802c5a53f865a3c8bcf5becd2831bcc09f4a348a217a9238fded2f9"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -542,8 +548,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At swap.rs 5452713df19c and interrupted.rs 05a05614d6ea I traced the original check after admission. An append or a newly opened log with fresh work kept Antigravity active across redraws. A late writer with a completed earlier step permitted a second check and one switch. The parser rejected running and failed steps, and a timestamp overlapping the notice. Tests covered seconds and one, two, three, and six fractional digits. I also tested stale IDs and conflicting writers.",
-    "fingerprint": "616e1ea68cc83493cc6f3742d88246827b68978fe7b625fe5dad3fd17555598a"
+    "evidence": "On 9377817b plus the 0.7.46 patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
+    "fingerprint": "a21cc48e7ac90bf82ae254e10346470952ad0293bd22a7dcd5bf2dba8b73c95b"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -560,8 +566,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On eafc0dfd plus the 0.7.44 changes, classify.rs and antigravity_screen.rs require the full notice, reset time, and error ID above a blank editor. The byte split properties, interrupted log tests, and PTY tests for the 54-column refusal, draft, and new input passed. A log record alone cannot start a switch. A new notice above either a draft or blank prompt cancels the retry even when the footer changes or disappears. All four Kani checks passed.",
-    "fingerprint": "d431117a03ea981f05f363e56771529419732785b0d875b49c62764478aa52f1"
+    "evidence": "In the 0.7.46 tree I compared the screen and log parsers with the guide and replayed the quota cases. The wrapped Antigravity refusal with an empty editor switched. A draft, a quote and a log without the screen were insufficient. The Claude Code limit menu and the complete Codex picker switched. A live question blocked an otherwise verified refusal.",
+    "fingerprint": "3307b1606203c9b5b5ddc5a9c03bfd3a2340606860ea494f9084fff310ce2de0"
   },
   "routing.threshold": {
     "assessment": "supported",
@@ -572,8 +578,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "In the 0.7.44 tree, interrupted.rs keeps the 15-second first wait, 30-minute cap, and 12 attempts per six hours. The workspace policy tests, 64 autopilot tests, and PTY tests for changed input and disabled automatic continuation passed. The same Antigravity conversation can take one Opus turn on a quota notice outside that timed retry.",
-    "fingerprint": "ba4d0bafdf0ed2f151d42a19ca042f8e3e85be81319d3ef835fc71465d23aaad"
+    "evidence": "In the 0.7.46 tree the interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and PTY tests covered the opt-out, a usage limit, a changed request, a question and an edit before Enter. I compared the guide, client flags, trigger settings and retry prompt. The wrapper rechecks the failure before submitting.",
+    "fingerprint": "04f02156aa15630e669f9afe7ffd066acf2b06b2b4fca734744ddf695580a13d"
   },
   "spaces.terminal": {
     "assessment": "supported",

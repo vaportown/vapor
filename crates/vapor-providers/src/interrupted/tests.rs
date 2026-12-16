@@ -290,6 +290,46 @@ fn codex_response_items_can_supersede_a_refusal_without_a_user_event() {
     );
 }
 
+// spec[verify session.rotation.at-limit]
+#[test]
+fn activity_after_a_completion_invalidates_both_failure_and_followup() {
+    let completed = codex(
+        5_000,
+        json!({"type":"task_complete","last_agent_message":"Done."}),
+    );
+    let limit = failed(5_000, json!("usage_limit_exceeded"));
+    for next in [
+        json!({"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"A newer request."}]}}),
+        json!({"type":"item_started","item":{"type":"RequestUserInput"}}),
+        json!({"type":"item_completed","item":{"type":"Extension"}}),
+        json!({"type":"request_user_input"}),
+        json!({"type":"turn_started"}),
+    ] {
+        let event = codex(1_000, next);
+        let tail = lines(&[limit.clone(), event.clone()]);
+        assert!(codex_turn_failure(&tail).is_none(), "{event}");
+        assert!(
+            !codex_limit_still_current(&tail, NOW_MS - 4_000, None),
+            "{event}"
+        );
+        assert!(
+            crate::completed_turn::codex_completed_turn(&lines(&[
+                completed.clone(),
+                event.clone()
+            ]))
+            .is_none(),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn a_codex_failure_waits_for_its_record_terminator() {
+    let row = failed(5_000, json!("usage_limit_exceeded")).to_string();
+    assert!(codex_turn_failure(&row).is_none());
+    assert!(codex_turn_failure(&format!("{row}\n")).is_some());
+}
+
 #[test]
 fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
@@ -669,6 +709,46 @@ fn usage_limit() -> Value {
 
 fn claude_recent(rows: &[Value]) -> Option<u32> {
     transient(claude_turn_failure(&lines(rows)))
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn wide_claude_results_cannot_hide_a_question_from_the_retry_reader() {
+    let dir = temp_dir("question");
+    let path = dir.join("transcript.jsonl");
+    let ask = claude(
+        1500,
+        json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","name":"AskUserQuestion","id":"open"}
+        ]}}),
+    );
+    let result = claude(
+        1300,
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"other","content":"x".repeat(DEFAULT_TAIL_BYTES)},
+            {"type":"text","text":"Extra tool context"}
+        ]}}),
+    );
+    let failure = api_error(1000, "server_error", Value::Null, json!(503));
+    fs::write(&path, lines(&[prompt(1800), ask, result, failure])).unwrap();
+    let short = read_tail(&path, DEFAULT_TAIL_BYTES).unwrap();
+    assert!(claude_session_failure(&short, SESSION).is_some());
+    let seen =
+        crate::completed_turn::read_turn_tail(vapor_proto::ProviderKind::Claude, &path).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(claude_session_failure(&seen, SESSION).is_none());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn transient_failure_does_not_answer_an_open_claude_form() {
+    let failure = api_error(1000, "server_error", Value::Null, json!(503));
+    let ask = claude(
+        1500,
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","id":"choose"}]}}),
+    );
+    assert!(claude_turn_failure(&lines(&[ask.clone(), failure.clone()])).is_none());
+    assert!(claude_turn_failure(&lines(&[ask, prompt(1200), failure])).is_some());
 }
 
 #[test]

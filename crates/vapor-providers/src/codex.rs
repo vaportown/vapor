@@ -3,9 +3,12 @@
 
 //! OpenAI Codex CLI provider adapter (`codex` CLI + `CODEX_HOME` isolation).
 
+mod turn_status;
+pub use turn_status::{TurnStatus, turn_status};
+
 use crate::stage::{
     HandoffAction, HandoffHistory, HandoffSource, capture_watermark, generate_handoff_id,
-    handoff_json_path, stage_file_atomic, write_handoff_json,
+    handoff_json_path, stage_file_atomic,
 };
 use serde_json::Value;
 use std::fs;
@@ -499,10 +502,10 @@ pub fn build_session_handoff(
         continuation_prompt,
     };
 
-    write_handoff_json(handoff_dir, &bundle)
-        .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))?;
-
-    Ok(bundle)
+    source
+        .action
+        .save(handoff_dir, bundle)
+        .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))
 }
 
 impl ProviderAdapter for CodexAdapter {

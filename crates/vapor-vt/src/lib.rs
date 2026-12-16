@@ -9,6 +9,7 @@ pub mod approval;
 pub mod classify;
 mod claude_screen;
 mod codex_screen;
+mod dialog;
 pub mod folder_question;
 pub mod osc7501;
 mod rows;
@@ -34,6 +35,7 @@ pub use classify::{
     shows_draft, shows_draft_lines,
 };
 pub use codex_screen::{codex_dialog_visible, codex_model_change_lines, codex_reply_ambiguous};
+pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
 };

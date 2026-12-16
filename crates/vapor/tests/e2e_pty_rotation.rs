@@ -3434,14 +3434,19 @@ printf x >> attempts"#,
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
-        check_continuation(true);
+        check_continuation(true, false);
     }
 
     fn real_pty_does_not_submit_a_replaced_continuation() {
-        check_continuation(false);
+        check_continuation(false, false);
     }
 
-    fn check_continuation(matching: bool) {
+    // spec[verify typed-prompt.one-line]
+    fn real_pty_new_work_in_the_log_cancels_a_continuation_enter() {
+        check_continuation(true, true);
+    }
+
+    fn check_continuation(matching: bool, resumed: bool) {
         let dir = unique_temp_dir("auto-continue");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -3469,6 +3474,7 @@ printf x >> attempts"#,
                  stty raw -echo\n\
                  cat '{idle}'\n\
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
+                 if {resumed}; then printf '{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"Wait here.\"}}}}\\n' >> \"{project}/$2.jsonl\"; fi\n\
                  cat '{draft}'\n\
                  stty raw -echo min 0 time 9\n\
                  {read}\n\
@@ -3518,7 +3524,11 @@ printf x >> attempts"#,
             captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
             "the interrupted turn should be continued:\n{captured}"
         );
-        let expected = if matching { "ENTER=[0d]" } else { "ENTER=[]" };
+        let expected = if matching && !resumed {
+            "ENTER=[0d]"
+        } else {
+            "ENTER=[]"
+        };
         assert!(captured.contains(expected), "captured:\n{captured}");
         assert!(
             captured.contains("AFTER more=[]"),
@@ -5381,6 +5391,11 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once() {
+        check_cross_provider_rotation(false, CodexStartup::SlowEditor);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft() {
         check_cross_provider_rotation(false, CodexStartup::AfterPaste);
     }
@@ -5394,6 +5409,7 @@ printf x >> attempts"#,
     enum CodexStartup {
         Ready,
         BeforePaste,
+        SlowEditor,
         AfterPaste,
         Erased,
     }
@@ -5428,15 +5444,20 @@ printf x >> attempts"#,
             // Either the redraw starts before typing, or the client receives
             // the paste and redraws before showing it. Only a matching draft
             // can take Enter once the original editor is gone.
+            let pause = if startup == CodexStartup::SlowEditor {
+                "1.10"
+            } else {
+                "0.20"
+            };
             let welcome = format!(
                 "printf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'\n\
-                 sleep 0.20\ncat '{painted}'"
+                 sleep {pause}\ncat '{painted}'"
             );
             let echo = "printf '\\033[2J\\033[H› '\n\
                         printf '%s' \"$handoff\" | perl -pe 's/(.{68})/$1\\r\\n  /g'\n\
                         printf '\\r\\n\\r\\n  GPT-6.3-Astra persistent · ~/src/demo\\r\\n'";
             match startup {
-                CodexStartup::BeforePaste => {
+                CodexStartup::BeforePaste | CodexStartup::SlowEditor => {
                     format!("sleep 0.05\n{welcome}\n{READ_HANDOFF}\n{echo}\n{READ_ENTER}")
                 }
                 CodexStartup::AfterPaste => {
@@ -5535,6 +5556,12 @@ printf x >> attempts"#,
         check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
+    // spec[verify session.rotation.at-limit]
+    // spec[verify notification.needs-you.withdrawn]
+    fn real_pty_codex_question_holds_a_logged_limit_until_the_person_answers() {
+        check_rollout_limit(RolloutLimit::Question);
+    }
+
     fn real_pty_original_progress_during_admission_cancels_the_rotation() {
         check_rollout_limit(RolloutLimit::Resumed);
     }
@@ -5587,6 +5614,7 @@ printf x >> attempts"#,
     #[derive(PartialEq, Eq)]
     enum RolloutLimit {
         UnknownScreen,
+        Question,
         Resumed,
         Reopens,
         DuringAdmission,
@@ -5718,6 +5746,13 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root = root_rollout.display()
             ),
+            RolloutLimit::Question => format!(
+                "stty raw -echo min 0 time 6\ncat '{}'\n\
+                 dd bs=1 count=1 of=unexpected-input 2>/dev/null\n\
+                 cat '{}'\nsleep 0.15\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0",
+                frame_file(&dir, "question", "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\nPick one.\r\n  › 1. First\r\n    2. Second\r\n  tab to add notes | enter to\r\n  submit answer | esc to interrupt"),
+                frame_file(&dir, "resumed", samples::CODEX_WORKING)
+            ),
             RolloutLimit::Person => format!(
                 "stty raw -echo\nexec 3>&-\ncat '{refusal}'\n\
                  dd bs=1 count=1 of=person-input 2>/dev/null\nsleep 0.22\n\
@@ -5763,7 +5798,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             ),
         );
         let launcher_a = dir.join("mock_profile_launcher.sh");
-        let launch = if person {
+        let launch = if person || case == RolloutLimit::Question {
             format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
         } else {
             format!(
@@ -5854,7 +5889,23 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
         }
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
-        let attempted = !person && !resumed_early;
+        let question = case == RolloutLimit::Question;
+        if question {
+            assert!(fs::read(dir.join("unexpected-input")).unwrap().is_empty());
+            let log = events.lock().unwrap();
+            let waiting = log.iter().position(|event| matches!(event,
+                PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
+                if why.kind == AttentionKind::Question)).expect("the client needs an answer");
+            assert!(log[waiting + 1..].iter().any(|event| matches!(
+                event,
+                PoolEvent::SessionStatus {
+                    activity: SessionActivity::Working,
+                    attention: None,
+                    ..
+                }
+            )));
+        }
+        let attempted = !person && !resumed_early && !question;
         assert_eq!(
             replacement_attempted.load(Ordering::SeqCst),
             attempted,
@@ -5869,7 +5920,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
         assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
-        if resumed || new_turn || person || resumed_early {
+        if resumed || new_turn || person || resumed_early || question {
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
             assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
@@ -5945,6 +5996,31 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice() {
+        check_warning_recap(Replacement::LateReceipt);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged() {
+        check_warning_recap(Replacement::FirstResponseRefused);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_a_reply_between_screen_updates() {
+        check_warning_recap(Replacement::InstantAnswer);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_flags_a_cleared_editor_without_started_work() {
+        check_warning_recap(Replacement::SilentClear);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_settles_with_a_live_terminal_title() {
+        check_warning_recap(Replacement::Title);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recaps_then_reviews_the_original_answer() {
         check_warning_recap(Replacement::Ready);
     }
@@ -5992,6 +6068,16 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress() {
         check_warning_recap(Replacement::PartialReply);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw() {
+        check_warning_recap(Replacement::PartialRecord);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_across_repeated_split_frames() {
+        check_warning_recap(Replacement::Repainting);
     }
 
     // spec[verify session.rotation.at-limit]
@@ -6059,6 +6145,13 @@ exit 0
 
     enum Replacement {
         Ready,
+        InstantAnswer,
+        FirstResponseRefused,
+        LateReceipt,
+        SilentClear,
+        Title,
+        Repainting,
+        PartialRecord,
         Refuses,
         StartsThenRefuses,
         FinishesThenWarns,
@@ -6071,7 +6164,19 @@ exit 0
     }
 
     fn check_warning_recap(replacement: Replacement) {
-        let chain = !matches!(replacement, Replacement::Ready);
+        let repaint = matches!(replacement, Replacement::Repainting);
+        let partial_record = matches!(replacement, Replacement::PartialRecord);
+        let late = matches!(replacement, Replacement::LateReceipt);
+        let instant = late || matches!(replacement, Replacement::InstantAnswer);
+        let early_refusal = matches!(replacement, Replacement::FirstResponseRefused);
+        let silent = matches!(replacement, Replacement::SilentClear);
+        let title = matches!(replacement, Replacement::Title);
+        let chain = !matches!(
+            replacement,
+            Replacement::Ready | Replacement::Repainting | Replacement::PartialRecord
+        ) && !instant
+            && !silent
+            && !title;
         let answered = matches!(replacement, Replacement::FinishesThenWarns);
         let paid = matches!(replacement, Replacement::PaidBeforeEnter);
         let unverified = matches!(
@@ -6082,7 +6187,7 @@ exit 0
                 | Replacement::SpinnerWithoutLog
         );
         let partial = matches!(replacement, Replacement::PartialReply);
-        let recap_only = answered || unverified || partial;
+        let recap_only = answered || unverified || partial || early_refusal;
         let dir = unique_temp_dir("warning-recap");
         let cwd = dir.to_string_lossy().into_owned();
         let profile = dir.join("codex");
@@ -6115,7 +6220,24 @@ fi
 cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
 EOF
+if {partial_record}; then printf '{{"type":"event_msg","payload":{{"type":"token_count"}}}}' >&3; fi
 cat '{warning}'
+if {partial_record}; then
+    sleep 0.85
+    printf '\n' >&3
+    sleep 2.5
+    exit 8
+fi
+if {repaint}; then
+    for i in $(seq 1 16); do
+        sleep 0.1
+        [ -e admitted ] && break
+        printf '\033[2J\033[H  Approaching rate limits'
+        sleep 0.04
+        cat '{warning}'
+    done
+    [ -e admitted ] || exit 8
+fi
 if ! {chain}; then
     # Redraw the title without changing the choices.
     for i in $(seq 1 99); do
@@ -6172,7 +6294,9 @@ exit 8
             fs::create_dir_all(&day).unwrap();
             let log =
                 day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000002.jsonl");
-            let request = if matches!(replacement, Replacement::HeaderOnly) {
+            let request = if early_refusal {
+                r#"printf '{"type":"event_msg","payload":{"type":"task_started","turn_id":"second"}}\n' >&3"#
+            } else if matches!(replacement, Replacement::HeaderOnly) {
                 ""
             } else {
                 r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",payload=>{type=>"message",role=>"user",content=>[{type=>"input_text",text=>$ARGV[0]}]}}),"\n"' "$line" >&3"#
@@ -6238,23 +6362,54 @@ now=$({STAMP})
                 r#"#!/bin/sh
 {WATCHDOG}
 stty -echo
+if {repaint}; then : > admitted; fi
 cat '{idle}'
+if {title}; then
+    for i in $(seq 1 60); do
+        printf '\033]0;waiting %d\007' "$i"
+        sleep 0.02
+    done
+fi
+if {silent}; then
+    stty raw -echo min 0 time 40
+    {READ_HANDOFF}
+    printf '%s' "$handoff" > received
+    cat '{held}'
+    {READ_ENTER}
+    cat '{idle}'
+    sleep 2.35
+    stty raw -echo min 0 time 0
+    dd bs=65536 count=1 of=unexpected 2>/dev/null
+    exit 0
+fi
 IFS= read -r line || exit 2
 printf '%s' "$line" > received
-cat '{working}'
+if ! {instant}; then cat '{working}'; fi
+if {late}; then
+    cat '{idle}'
+    sleep 2.15
+    # The reader need not see a new screen to discover the answer.
+fi
 if {recap_only}; then exit 0; fi
 now=$({STAMP})
 perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
-stty raw -echo min 0 time 120
-cat '{idle}'
+stty raw -echo min 0 time 60
+if ! {late}; then cat '{idle}'; fi
 line=$(dd bs=1 count={size} 2>/dev/null)
+[ -n "$line" ] || exit 3
 cat '{draft}'
 {READ_ENTER}
 printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
 "#,
                 project = project.display(),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                held = frame_file(
+                    &dir,
+                    "held",
+                    &samples::CLAUDE_IDLE
+                        .replace("❯ ", "❯ You are continuing an active coding session")
+                ),
                 working = frame_file(&dir, "claude-working", samples::CLAUDE_WORKING),
                 draft = frame_file(&dir, "echo", &draft),
                 size = expected.len(),
@@ -6389,11 +6544,24 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let prompts: Vec<_> = rx.try_iter().collect();
+        if silent {
+            assert!(prompts.is_empty());
+            assert!(fs::read(dir.join("unexpected")).unwrap().is_empty());
+            assert!(events.lock().unwrap().iter().any(|e| matches!(
+                e, PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
+                if why.message.contains("check whether the handoff was submitted")
+            )), "{output}");
+            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
+            return;
+        }
         if partial {
             assert_eq!(bundle.recent_turns.len(), 3);
             assert_eq!(bundle.recent_turns[2].text, "Read the build report.");
         }
-        if unverified || partial {
+        if late {
+            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
+        }
+        if unverified || partial || early_refusal {
             assert!(prompts.is_empty());
             assert!(received.contains("Stop after the recap."));
             return;
@@ -6635,6 +6803,14 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log,
         real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress,
         real_pty_codex_warning_yields_to_navigation_during_redraw,
+        real_pty_codex_warning_recovers_across_repeated_split_frames,
+        real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw,
+        real_pty_codex_question_holds_a_logged_limit_until_the_person_answers,
+        real_pty_codex_warning_recovers_a_reply_between_screen_updates,
+        real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice,
+        real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged,
+        real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
+        real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
@@ -6643,6 +6819,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_a_provider_pin_applies_only_to_the_first_launch,
         real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw,
         real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft,
+        real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
         real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
         real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
@@ -6682,6 +6859,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
         // pacing waits, moved when the timed run neared its budget again.
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_new_work_in_the_log_cancels_a_continuation_enter,
         real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,

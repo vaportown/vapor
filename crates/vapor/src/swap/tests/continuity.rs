@@ -1,0 +1,381 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Real screen reads and synthetic clients for handoff and input races.
+
+use super::*;
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn picker_settle_excludes_gaps_and_preserves_navigation_through_a_split_frame() {
+    let start = Instant::now();
+    let mut pending = None;
+    let mut read = |at, state, input| {
+        let view = ScreenView {
+            classification: ScreenClassification::Codex(state),
+            ..ScreenView::default()
+        };
+        WarningSelection::observe(
+            &mut pending,
+            &view,
+            input,
+            start + Duration::from_millis(at),
+        )
+    };
+    use CodexState::{EmptyInputBox, RateLimitWarning, Unknown};
+    assert_eq!(read(0, RateLimitWarning, 7), Some((7, Duration::ZERO)));
+    assert_eq!(read(90, Unknown, 7), None);
+    assert_eq!(read(180, Unknown, 8), None);
+    assert_eq!(
+        read(210, RateLimitWarning, 8),
+        Some((7, Duration::from_millis(90)))
+    );
+    assert_eq!(
+        read(310, RateLimitWarning, 8),
+        Some((7, Duration::from_millis(190)))
+    );
+    assert_eq!(read(350, Unknown, 8), None);
+    assert_eq!(read(690, RateLimitWarning, 8), Some((8, Duration::ZERO)));
+    assert_eq!(read(720, EmptyInputBox, 8), None);
+    assert_eq!(read(740, RateLimitWarning, 9), Some((9, Duration::ZERO)));
+}
+
+#[test]
+fn a_person_who_types_before_the_writer_lock_cancels_the_handoff_enter() {
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let target = Arc::clone(&pty.writer);
+    let seen = std::cell::Cell::new(false);
+    let outcome = pty
+        .deliver_prompt(
+            "Resume the guide check",
+            &mut Vec::new(),
+            &pace,
+            false,
+            &mut health::RecoveryWatch::default(),
+            || {
+                // Simulate a person getting their text to the PTY just before Vapor
+                // takes the writer lock. An input check outside that lock misses it.
+                if !written.text().is_empty() && target.try_lock().is_err() {
+                    seen.set(true);
+                }
+                seen.get()
+            },
+        )
+        .unwrap();
+    assert_eq!(pty.enters_written.get(), 0);
+    assert_eq!(outcome, PromptDelivery::PersonTook { typed: true });
+}
+
+#[test]
+fn the_echo_must_be_in_the_focused_main_editor() {
+    let (mut pty, _tx, _out, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    for (main, side, matches) in [
+        ("» Check the guide", "›", true),
+        ("› Check the guide", "›", true),
+        ("›", "» Check the guide", false),
+        ("› Check the guide", "» Ask a follow-up question", false),
+        ("» Check the guide", "› Someone else's draft", false),
+        ("» Check the guide", "› 1. Yes, proceed (y)", false),
+        ("» Changed the guide", "›", false),
+    ] {
+        let footer = "  GPT-6.2-Astra high · ~/work";
+        let mut frame = String::from("\x1b[2J\x1b[H");
+        for (left, right) in [
+            ("• Done.", "• Done."),
+            ("", ""),
+            (main, side),
+            ("", ""),
+            (footer, footer),
+        ] {
+            frame.push_str(&format!("{left:44}│{right}\r\n"));
+        }
+        pty.draw(frame.as_bytes());
+        assert_eq!(
+            pty.shows_prompt("Check the guide"),
+            matches,
+            "{main} / {side}"
+        );
+    }
+}
+
+#[test]
+fn the_echo_cannot_join_or_split_words_inside_a_row() {
+    let (mut pty, _tx, _out, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    for (editor, matches) in [
+        ("Check the guide", true),
+        ("Check  the guide", true),
+        ("Check the\r\n  guide", true),
+        ("Check the gui\r\n  de", true),
+        ("Checkthe guide", false),
+        ("Check the gui de", false),
+        ("Check the gu", false),
+    ] {
+        let frame = format!("\x1b[2J\x1b[H› {editor}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n");
+        pty.draw(frame.as_bytes());
+        assert_eq!(pty.shows_prompt("Check the guide"), matches, "{editor}");
+    }
+}
+
+#[test]
+fn a_welcome_redraw_can_enable_or_disable_bracketed_paste_before_the_handoff() {
+    for enabled in [false, true] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.modes.bracketed_paste = !enabled;
+        let mode = if enabled {
+            "\x1b[?2004h"
+        } else {
+            "\x1b[?2004l"
+        };
+        let idle = vapor_vt::samples::CODEX_IDLE;
+        tx.send(PtyEvent::Output(format!("{mode}{idle}").into_bytes()))
+            .unwrap();
+        let delivery = pty
+            .deliver_prompt(
+                "Check the build",
+                &mut Vec::new(),
+                &pace,
+                false,
+                &mut health::RecoveryWatch::default(),
+                || !written.text().is_empty(),
+            )
+            .unwrap();
+        assert_eq!(delivery, PromptDelivery::PersonTook { typed: true });
+        let expected = if enabled {
+            "\x1b[200~Check the build\x1b[201~"
+        } else {
+            "Check the build"
+        };
+        assert_eq!(written.text(), expected);
+    }
+}
+
+#[test]
+fn a_question_cannot_reopen_the_editor_for_a_stale_handoff() {
+    let (mut pty, tx, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.draw("\x1b[2J\x1b[HApprove command?\r\n› 1. Yes\r\n  2. No\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.2-Astra ultra · ~/src/demo\r\n".as_bytes());
+    assert!(pty.delivery_refusal(false, false).is_some());
+    let sent = std::cell::Cell::new(false);
+    let outcome = pty
+        .deliver_prompt(
+            "Resume the guide check",
+            &mut Vec::new(),
+            &pace,
+            false,
+            &mut health::RecoveryWatch::default(),
+            || {
+                // The client clears the question between the final observation
+                // and the queue drain. The rejected frame still owns the turn.
+                if !sent.replace(true) {
+                    tx.send(PtyEvent::Output(
+                        vapor_vt::samples::CODEX_IDLE.as_bytes().to_vec(),
+                    ))
+                    .unwrap();
+                }
+                false
+            },
+        )
+        .unwrap();
+    assert!(written.text().is_empty());
+    assert_eq!(outcome, PromptDelivery::EditorChanged { typed: false });
+}
+
+#[test]
+fn a_dialog_above_the_echo_never_receives_a_handoff_enter() {
+    let (mut pty, tx, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+    let sent = std::cell::Cell::new(false);
+    let outcome = pty
+        .deliver_prompt("Resume the guide check", &mut Vec::new(), &pace, false, &mut health::RecoveryWatch::default(), || {
+            if !written.text().is_empty() && !sent.replace(true) {
+                tx.send(PtyEvent::Output(
+                    "\x1b[2J\x1b[HApprove command?\r\n› 1. Yes\r\n  2. No\r\n› Resume the guide check\r\n\r\n  GPT-6.2-Astra ultra · ~/src/demo\r\n".as_bytes().to_vec()
+                )).unwrap();
+            }
+            false
+        })
+        .unwrap();
+    assert!(sent.get());
+    assert_eq!(pty.enters_written.get(), 0);
+    assert_eq!(outcome, PromptDelivery::EditorChanged { typed: true });
+    assert_eq!(
+        pty.delivery_refusal(true, true),
+        Some(PromptDelivery::Unconfirmed)
+    );
+}
+
+// spec[verify notification.needs-you.withdrawn]
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
+    const CODEX: &str = "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Choose one option.\r\n  › 1. Yes, proceed  Do it.\r\n    2. No            Stop.\r\n  tab to add notes | enter to submit answer | esc to interrupt";
+    for (provider, bytes, idle) in [
+        (
+            ProviderKind::Claude,
+            include_bytes!(
+                "../../../../vapor-vt/tests/fixtures/claude-exit-plan-question-120x40.raw"
+            )
+            .as_slice(),
+            vapor_vt::samples::CLAUDE_IDLE,
+        ),
+        (
+            ProviderKind::Claude,
+            include_bytes!(
+                "../../../../vapor-vt/tests/fixtures/claude-ask-user-question-120x40.raw"
+            )
+            .as_slice(),
+            vapor_vt::samples::CLAUDE_IDLE,
+        ),
+        (
+            ProviderKind::Codex,
+            CODEX.as_bytes(),
+            vapor_vt::samples::CODEX_IDLE,
+        ),
+    ] {
+        let (mut pty, _reader, written, pace) = idle_handoff_client();
+        pty.screen = VtScreen::new(40, 120, SCREEN_SCROLLBACK);
+        pty.provider = provider;
+        pty.draw(bytes);
+        let view = ScreenView::read(&pty);
+        assert!(view.approval.is_none());
+        assert!(
+            pty.pending_question(&view, false).is_some(),
+            "{provider:?}: {:?}",
+            pty.screen.visible_lines()
+        );
+        // A delivery warning must not hide the client's live question.
+        pty.blocked_handoff = PromptDelivery::Unconfirmed.blocked("fixture", false);
+        assert!(matches!(
+            pty.pending_question(&view, false),
+            Some(ScreenQuestion::Answer)
+        ));
+        pty.blocked_handoff = None;
+        assert!(!view.at_empty_prompt && !view.at_empty_working_composer);
+        assert!(!pty.ready_for_swap().unwrap());
+        assert!(!pty.send_keys_if(b"\r", || true).unwrap());
+        assert_eq!(
+            pty.delivery_refusal(true, false),
+            Some(PromptDelivery::EditorChanged { typed: true })
+        );
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("fixture".into()), start, pace);
+        let mut last = None;
+        let mut out = Vec::new();
+        let mut poll = |pty: &mut LivePty, seconds| {
+            let view = ScreenView::read(pty);
+            if let Some(base) = pty.supervision_status(&view) {
+                tracker.set_base(base);
+            }
+            pty.sync_permission(
+                &mut tracker,
+                pty.pending_question(&view, false),
+                None,
+                &mut out,
+                &mut last,
+            )
+            .unwrap();
+            tracker.poll(start + Duration::from_secs(seconds), seconds, false)
+        };
+        assert!(poll(&mut pty, 0).is_none());
+        assert!(matches!(poll(&mut pty, 3), Some(PoolEvent::SessionStatus {
+            activity: SessionActivity::NeedsYou, attention: Some(why), ..
+        }) if why.kind == AttentionKind::Question));
+        pty.draw(b"\x1b[?2026h\x1b[2J\x1b[H");
+        assert!(poll(&mut pty, 4).is_none());
+        pty.draw(b"\x1b[?2026l");
+        pty.draw(idle.as_bytes());
+        assert!(matches!(
+            poll(&mut pty, 5),
+            Some(PoolEvent::SessionStatus {
+                activity: SessionActivity::Idle,
+                attention: None,
+                ..
+            })
+        ));
+        assert!(written.text().is_empty());
+    }
+}
+
+#[test]
+fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
+    struct Reports {
+        tx: ScriptedReader,
+        after_enter: &'static [u8],
+    }
+    impl Write for Reports {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let output = if bytes == b"\r" {
+                self.after_enter
+            } else {
+                "\x1b[2J\x1b[H› Resume the guide check\r\n\r\n  GPT-6.2-Astra ultra · ~/src/demo\r\n".as_bytes()
+            };
+            self.tx.send(PtyEvent::Output(output.to_vec())).unwrap();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let working = b"\x1b]7501;state=working:app=fixture\x07";
+    let blocked = b"\x1b]7501;state=blocked:kind=question\x07";
+    let done = b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07";
+    for (report, expected) in [
+        (working.as_slice(), PromptDelivery::Sent { enters: 1 }),
+        (blocked.as_slice(), PromptDelivery::Unconfirmed),
+        (done.as_slice(), PromptDelivery::Unconfirmed),
+        // A silent client or a title update leaves the previous pixels intact.
+        (b"".as_slice(), PromptDelivery::Unconfirmed),
+        (b"\x1b[3;25H1".as_slice(), PromptDelivery::Unconfirmed),
+        (
+            b"\x1b]0;new title\x07".as_slice(),
+            PromptDelivery::Unconfirmed,
+        ),
+    ] {
+        let (mut pty, tx, _, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        pty.writer = Arc::new(Mutex::new(Box::new(Reports {
+            tx,
+            after_enter: report,
+        })));
+        let delivery = pty
+            .deliver_prompt(
+                "Resume the guide check",
+                &mut Vec::new(),
+                &pace,
+                false,
+                &mut health::RecoveryWatch::default(),
+                || false,
+            )
+            .unwrap();
+        assert_eq!(pty.enters_written.get(), 1, "{delivery:?}");
+        assert_eq!(delivery, expected);
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, "/tmp/example");
+    let output = Instant::now();
+    let (_sender, result) = mpsc::sync_channel(1);
+    reader.set_native_id(Some("first"));
+    reader.tree_path = Some("previous.jsonl".into());
+    reader.last_verified_codex = reader.tree_path.clone();
+    reader.probed_output = Some(output);
+    reader.probe = Some(ConversationProbe { output, result });
+    reader.probe_finished = Some(output);
+    reader.last = Some(("previous.jsonl".into(), 3, UNIX_EPOCH, None));
+    reader.set_native_id(Some("first"));
+    assert!(reader.probe.is_some());
+    reader.set_native_id(Some("second"));
+    assert!(reader.tree_path.is_none() && reader.last_verified_codex.is_none());
+    assert!(reader.probe.is_none() && reader.probe_finished.is_none());
+    assert!(reader.probed_output.is_none() && reader.last.is_none());
+}

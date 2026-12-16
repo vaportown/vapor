@@ -5,7 +5,7 @@
 
 use crate::stage::{
     HandoffAction, HandoffHistory, HandoffSource, capture_watermark, generate_handoff_id,
-    handoff_json_path, stage_file_atomic, write_handoff_json,
+    handoff_json_path, stage_file_atomic,
 };
 use serde_json::Value;
 use std::fs;
@@ -901,6 +901,73 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
     turns
 }
 
+/// A client question can still be open after a tool interruption. Treat
+/// only a matching successful result in the main conversation as settled.
+/// This observes that the exchange ended. It never infers a choice.
+// spec[impl session.rotation.at-limit]
+pub(crate) fn question_pending(jsonl: &str) -> bool {
+    if !jsonl.contains("AskUserQuestion") && !jsonl.contains("ExitPlanMode") {
+        return false;
+    }
+    let mut pending = std::collections::HashSet::new();
+    let mut unknown = false;
+    for line in jsonl.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if row["isSidechain"] == true
+            || !row["agentId"].is_null()
+            || row["isMeta"] == true
+            || row["isCompactSummary"] == true
+        {
+            continue;
+        }
+        let content = &row["message"]["content"];
+        let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
+        let key = |id: &str| (row["sessionId"].as_str().map(str::to_owned), id.to_owned());
+        if row["type"] == "assistant" {
+            for block in blocks {
+                if block["type"] == "tool_use"
+                    && matches!(
+                        block["name"].as_str(),
+                        Some("AskUserQuestion" | "ExitPlanMode")
+                    )
+                {
+                    if let Some(id) = block["id"].as_str().filter(|s| !s.is_empty()) {
+                        pending.insert(key(id));
+                    } else {
+                        unknown = true;
+                    }
+                }
+            }
+        } else if row["type"] == "user" && (unknown || !pending.is_empty()) {
+            for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                if matches!(block.get("is_error"), None | Some(Value::Bool(false)))
+                    && let Some(id) = block["tool_use_id"].as_str()
+                    && extract_text_content(&block["content"]).is_some_and(|s| !s.trim().is_empty())
+                {
+                    pending.remove(&key(id));
+                }
+            }
+            if request_text(&row)
+                .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
+            {
+                pending.clear();
+                unknown = false;
+            }
+        }
+    }
+    unknown || !pending.is_empty()
+}
+
+pub(crate) fn request_text(row: &Value) -> Option<String> {
+    if row["type"] != "user" {
+        return None;
+    }
+    let turn = parse_claude_turn(row)?;
+    (turn.role == "user").then_some(turn.text)
+}
+
 fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     let msg = val.get("message").unwrap_or(val);
     // A worker's reply or Claude's own refusal is not the final answer.
@@ -924,6 +991,15 @@ fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     }
 
     let content = msg.get("content")?;
+    // Text attached to a tool result is tool context. Treating it as
+    // a request can hide an unresolved question or reset the retry cap.
+    if role == "user"
+        && content
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
+    {
+        return None;
+    }
     let text = extract_text_content(content)?;
     if text.is_empty()
         || (role == "user" && crate::completed_turn::is_claude_synthetic_user_text(&text))
@@ -1150,6 +1226,9 @@ impl ClaudeAdapter {
             let raw = fs::read_to_string(src_transcript)
                 .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
             history = public_history(&raw, MAX_RECENT_TURNS);
+            if question_pending(&raw) {
+                source.action = HandoffAction::Recap;
+            }
             background = background_note(&interrupted_background(&raw));
 
             if let Some(file_name) = src_transcript.file_name() {
@@ -1199,10 +1278,10 @@ impl ClaudeAdapter {
             continuation_prompt,
         };
 
-        write_handoff_json(handoff_dir, &bundle)
-            .map_err(|err| format!("failed to write Claude handoff JSON: {err}"))?;
-
-        Ok(bundle)
+        source
+            .action
+            .save(handoff_dir, bundle)
+            .map_err(|err| format!("failed to write Claude handoff JSON: {err}"))
     }
 }
 

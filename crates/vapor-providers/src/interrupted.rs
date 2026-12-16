@@ -348,6 +348,9 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
                 if kind == FailureKind::UsageLimit {
                     return Some(failure);
                 }
+                if crate::claude::question_pending(transcript_tail) {
+                    return None;
+                }
                 latest = Some(failure);
             }
             // The client's own notes on the turn that ended.
@@ -457,6 +460,8 @@ fn codex_work_item(event: &Value) -> bool {
                 | "Reasoning"
                 | "Plan"
                 | "ContextCompaction"
+                | "RequestUserInput"
+                | "Extension"
         )
     )
 }
@@ -477,10 +482,16 @@ fn codex_response_work(item: &Value) -> bool {
 }
 
 /// Activity that invalidates an earlier failure, on the screen or in the log.
-fn codex_turn_activity(row: &Value) -> bool {
+pub(crate) fn codex_turn_activity(row: &Value) -> bool {
     let item = &row["payload"];
     match (row["type"].as_str(), item["type"].as_str()) {
         (Some("event_msg"), _) if codex_work_item(item) => true,
+        (Some("event_msg"), Some("item_started" | "item_completed"))
+            if item["item"]["type"] == "UserMessage" =>
+        {
+            true
+        }
+        (Some("event_msg"), Some("request_user_input")) => true,
         (
             Some("event_msg"),
             Some(
@@ -513,7 +524,7 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
     let mut bare_completion = false;
     // An error that no completion followed came after whatever is found before it.
     let mut loose_error = false;
-    let lines = rollout_tail.split('\n').rev();
+    let lines = rollout_tail.strip_suffix('\n')?.rsplit('\n');
     for line in lines.filter(|line| !line.trim().is_empty()) {
         // The first record of a tail can be cut short. Nothing before it is read.
         let Ok(row) = serde_json::from_str::<Value>(line) else {
