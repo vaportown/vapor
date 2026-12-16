@@ -257,13 +257,25 @@ impl SummaryRead {
                 return false;
             }
             let matches = |row: &&SessionSummary| row.task_id == task.task_id;
-            let received = next.sessions.iter().find(matches);
+            let Some(received) = next.sessions.iter().find(matches) else {
+                return true;
+            };
             let shown = state
                 .summaries
                 .as_ref()
                 .and_then(|batch| batch.sessions.iter().find(matches));
-            received.is_none() || received == shown
+            // A chapter or pending range can advance before the reply.
+            // Preview and excerpt refreshes have their own shorter deadline.
+            shown.is_some_and(|old| {
+                old.latest_turn.turn == received.latest_turn.turn
+                    && old.latest_turn.exchange_id == received.latest_turn.exchange_id
+            })
         })
+    }
+
+    /// A change in public activity leaves the private read in flight.
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.query == other.query
     }
 
     pub fn is_current(&self, state: &TuiState) -> bool {
@@ -737,10 +749,7 @@ impl TuiState {
         } else {
             None
         };
-        let mut replies = [false; MAX_SESSION_SUMMARIES];
-        let mut tasks: Vec<SessionSelection> = Vec::new();
-        let mut sources = Vec::new();
-        let mut observed = Vec::new();
+        let mut selected: Vec<(&TaskRecord, SessionSource)> = Vec::new();
         // A typo can hide every match. Recheck the previous local selection
         // while editing so Backspace can recover titles that remain authorized.
         // The visible rows alone determine which plugin slots and icons load.
@@ -753,7 +762,9 @@ impl TuiState {
             })
             .map(|source| &source.task_id);
         for id in visible.iter().chain(prior) {
-            if detail.is_some_and(|only| only != id) || tasks.iter().any(|row| row.task_id == *id) {
+            if detail.is_some_and(|only| only != id)
+                || selected.iter().any(|(task, _)| task.id == *id)
+            {
                 continue;
             }
             if let Some(task) = unique_session(&self.tasks, host_id, id) {
@@ -761,44 +772,56 @@ impl TuiState {
                 // Bind the read to the native conversation the task feed actually
                 // showed. An older host can reject this read but cannot supply a
                 // different conversation through the same wrapper.
-                if !source.has_chapter_reference() {
-                    continue;
-                }
-                let trail_session_id = if let Some(native) = &source.native {
-                    Some(vapor_app_core::presenter::trail_session_id(
-                        source.provider.as_str(),
-                        native["id"].as_str()?,
-                    )?)
-                } else {
-                    None
-                };
-                // A search can retain hidden titles. Only visible rows with
-                // both identities may request the private reply text.
-                let reply_excerpt = self.showing_sessions()
-                    && self.chapters.is_none()
-                    && visible.contains(id)
-                    && trail_session_id.is_some()
-                    && task.session_id.is_some();
-                replies[tasks.len()] = reply_excerpt;
-                tasks.push(SessionSelection {
-                    task_id: id.clone(),
-                    session_id: task.session_id.as_ref().map(|id| id.0.clone()),
-                    reply_excerpt,
-                    trail_session_id,
-                });
-                sources.push(source);
-                // Keep live status exact. As on Mac, group working timestamps
-                // only in the key that paces private summary reads.
-                let revision = if task.state == vapor_proto::TaskState::Working {
-                    task.updated_at_secs / SummaryRead::REFRESH_INTERVAL.as_secs()
-                } else {
-                    task.updated_at_secs
-                };
-                observed.push((task.state, revision));
-                if tasks.len() == MAX_SESSION_SUMMARIES {
-                    break;
+                if source.has_chapter_reference() {
+                    selected.push((task, source));
+                    if selected.len() == MAX_SESSION_SUMMARIES {
+                        break;
+                    }
                 }
             }
+        }
+        // Pick the visible batch before sorting. Keep its first row for
+        // detail, and let the others move on screen without retiring the read.
+        if selected.len() > 2 {
+            selected[1..].sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
+        }
+        let mut replies = [false; MAX_SESSION_SUMMARIES];
+        let mut tasks = Vec::with_capacity(selected.len());
+        let mut sources = Vec::with_capacity(selected.len());
+        let mut observed = Vec::with_capacity(selected.len());
+        for (task, source) in selected {
+            let id = &task.id;
+            let trail_session_id = if let Some(native) = &source.native {
+                Some(vapor_app_core::presenter::trail_session_id(
+                    source.provider.as_str(),
+                    native["id"].as_str()?,
+                )?)
+            } else {
+                None
+            };
+            // A search can retain hidden titles. Only visible rows with
+            // both identities may request the private reply text.
+            let reply_excerpt = self.showing_sessions()
+                && self.chapters.is_none()
+                && visible.contains(id)
+                && trail_session_id.is_some()
+                && task.session_id.is_some();
+            replies[tasks.len()] = reply_excerpt;
+            tasks.push(SessionSelection {
+                task_id: id.clone(),
+                session_id: task.session_id.as_ref().map(|id| id.0.clone()),
+                reply_excerpt,
+                trail_session_id,
+            });
+            sources.push(source);
+            // Keep live status exact. As on Mac, group working timestamps
+            // only in the key that paces private summary reads.
+            let revision = if task.state == vapor_proto::TaskState::Working {
+                task.updated_at_secs / SummaryRead::REFRESH_INTERVAL.as_secs()
+            } else {
+                task.updated_at_secs
+            };
+            observed.push((task.state, revision));
         }
         let query = SessionSummaryQuery {
             host_id: host_id.into(),
@@ -1993,6 +2016,59 @@ fn default_reset_url(provider: ProviderKind) -> &'static str {
 mod side_panel {
     use super::*;
     use ratatui::layout::Rect;
+
+    // spec[verify session.grid.activity]
+    #[test]
+    fn working_rows_can_trade_places_without_dropping_a_pending_summary() {
+        let mut state = TuiState::new(
+            PoolSnapshot::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "",
+            "",
+        );
+        state.workspace = WorkspaceTab::Sessions;
+        let area = Rect::new(0, 0, 52, 24);
+        state.set_terminal_width(area.width);
+        let row = |id: &str, updated: u64| -> TaskRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "state":"working", "title":id, "project":"App", "provider":"codex",
+                "prompt":"Check the app.", "cwd":"/demo", "rex_session":"desk", "headline":"Reading files",
+                "created_at_secs":1, "updated_at_secs":updated, "host_id":"studio",
+                "session_id": (id != "c").then(|| format!("s{id}")),
+                "facets": {"vapor.native_session": {
+                    "provider": "codex", "id":format!("11111111-1111-1111-1111-11111111111{id}")
+                }}
+            })).unwrap()
+        };
+        let mut b = row("b", 22);
+        let visible = |state: &TuiState| state.visible_sessions(area).ids_for(Some("studio"));
+        state.update_tasks(vec![row("a", 39), b.clone(), row("c", 21)]);
+        assert_eq!(visible(&state), ["a", "b", "c"]);
+        let first = state.summary_query("studio", &visible(&state)).unwrap();
+        assert!(first.query.tasks[1].reply_excerpt);
+        assert!(!first.query.tasks[2].reply_excerpt);
+        state.update_tasks(vec![row("a", 39), b.clone(), row("c", 23)]);
+        assert_eq!(visible(&state), ["a", "c", "b"]);
+        let moved = state.summary_query("studio", &visible(&state)).unwrap();
+        assert!(first.is_current(&state));
+        assert!(first == moved);
+        assert!(state.apply_session_summaries(
+            &first,
+            Some(SessionSummaries {
+                host_id: "studio".into(),
+                sessions: vec![],
+            })
+        ));
+
+        // Even inside one time bucket, changing a wrapper retires the old read.
+        b.session_id = Some(vapor_proto::SessionId("other".into()));
+        state.update_tasks(vec![row("a", 39), b, row("c", 23)]);
+        let replaced = state.summary_query("studio", &visible(&state)).unwrap();
+        assert!(!moved.is_current(&state));
+        assert!(replaced != moved);
+        state.summary_query("studio", &["a".into()]).unwrap();
+        assert!(!replaced.is_current(&state));
+    }
 
     // spec[verify session.grid.activity]
     #[test]

@@ -6,8 +6,8 @@
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, local_history_home};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::{runtime::Handle, sync::oneshot};
 use vapor_proto::chapters::{self, ChapterQuery, SessionSummaries, SessionSummaryQuery};
 use vapor_tui::{
@@ -53,6 +53,7 @@ impl ChapterRead {
     }
 }
 
+#[cfg_attr(test, derive(Debug))]
 enum Projection {
     All(SessionSummaries),
     Receipts(
@@ -125,7 +126,7 @@ async fn read_projection(
 }
 
 struct PendingSummary {
-    answer: Receiver<Option<Projection>>,
+    answer: oneshot::Receiver<Option<Projection>>,
     read: SummaryRead,
     issued: Instant,
 }
@@ -215,20 +216,31 @@ impl SummaryPanel {
             return;
         };
         let home = home.clone();
-        let Some(tx) = self.request(&read, Instant::now()) else {
+        let Some(mut tx) = self.request(&read, Instant::now()) else {
             return;
         };
         let open = state.native_chapter_query();
         handle.spawn(async move {
-            let rows = match VaporClient::new(DEFAULT_DAEMON_URL, None) {
-                Ok(local) => read_projection(&local, &home, read.query, open).await,
-                Err(_) => None,
+            let Ok(local) = VaporClient::new(DEFAULT_DAEMON_URL, None) else {
+                return;
             };
-            let _ = tx.send(rows);
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {},
+                rows = read_projection(&local, &home, read.query, open) => { let _ = tx.send(rows); }
+            }
         });
     }
 
-    fn request(&mut self, read: &SummaryRead, now: Instant) -> Option<Sender<Option<Projection>>> {
+    fn request(
+        &mut self,
+        read: &SummaryRead,
+        now: Instant,
+    ) -> Option<oneshot::Sender<Option<Projection>>> {
+        // Dropping the receiver cancels the obsolete local read. Keep one
+        // request in flight through ordinary activity and row reordering.
+        self.pending
+            .take_if(|pending| !pending.read.same_scope(read));
         if self.pending.is_some()
             || self.retry_after.is_some_and(|retry| now < retry)
             || self
@@ -238,7 +250,7 @@ impl SummaryPanel {
         {
             return None;
         }
-        let (tx, rx) = channel();
+        let (tx, rx) = oneshot::channel();
         self.pending = Some(PendingSummary {
             answer: rx,
             read: read.clone(),
@@ -261,7 +273,7 @@ impl SummaryPanel {
             state.clear_pending_turns();
             self.preview_until = None;
         }
-        let Some(pending) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return;
         };
         let next = match pending.answer.try_recv() {
@@ -269,7 +281,7 @@ impl SummaryPanel {
                 self.pending = Some(pending);
                 return;
             }
-            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Closed) => None,
             Ok(update) => update,
         };
         let PendingSummary { read, issued, .. } = pending;
@@ -484,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn an_in_flight_recheck_cannot_replace_or_delay_another_conversation() {
+    fn a_late_recheck_cannot_replace_or_back_off_another_conversation() {
         let (mut state, working) = fixture();
         let mut panel = SummaryPanel::default();
         let start = Instant::now();
@@ -504,6 +516,49 @@ mod tests {
         panel.collect_at(&mut state, at(5));
         complete_read(&mut panel, &mut state, &replacement, at(5), None);
         assert!(panel.request(&replacement, at(7)).is_none());
+    }
+
+    #[test]
+    fn switching_conversations_cancels_a_slow_read_but_working_updates_do_not() {
+        let (mut state, working) = fixture();
+        let mut panel = SummaryPanel::default();
+        let start = Instant::now();
+        let slow = panel.request(&working, start).unwrap();
+        let later = next_read(&mut state, vapor_proto::TaskState::Working, 40);
+        assert!(panel.request(&later, start).is_none());
+
+        let mut task = state.selected_task().unwrap().clone();
+        task.session_id = Some(vapor_proto::SessionId("another".into()));
+        state.update_tasks(vec![task]);
+        let replacement = state.summary_query("station", &["task".into()]).unwrap();
+        complete_read(&mut panel, &mut state, &replacement, start, None);
+        assert!(slow.send(None).is_err());
+    }
+
+    // spec[verify summary.final.fallback]
+    #[test]
+    fn pending_metadata_is_not_a_new_reply_but_a_different_exchange_is() {
+        for same_exchange in [true, false] {
+            let (mut state, working) = fixture();
+            let mut panel = SummaryPanel::default();
+            let start = Instant::now();
+            let at = |seconds| start + Duration::from_secs(seconds);
+            complete_read(&mut panel, &mut state, &working, start, Some(1));
+            let idle = next_read(&mut state, vapor_proto::TaskState::Idle, 22);
+            let mut rows = visible_turn(Some(1));
+            rows.sessions[0].pending_from = Some(2);
+            if !same_exchange {
+                rows.sessions[0].latest_turn.exchange_id = "another".into();
+            }
+            assert!(idle.query.accepts(&rows));
+            panel
+                .request(&idle, at(2))
+                .unwrap()
+                .send(Some(Projection::All(rows)))
+                .unwrap();
+            panel.collect_at(&mut state, at(2));
+            assert_eq!(panel.request(&idle, at(4)).is_some(), same_exchange);
+        }
     }
 
     #[test]
