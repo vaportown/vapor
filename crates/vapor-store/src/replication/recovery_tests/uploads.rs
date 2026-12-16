@@ -105,6 +105,34 @@ fn malformed_metadata_cannot_turn_a_paired_store_into_an_unrestricted_writer() {
     }
 }
 
+// Binding an account the review cannot name would leave uploads off with
+// no way to approve them. Refuse the bind so the caller reports it.
+#[test]
+fn an_account_the_review_cannot_name_is_refused_when_binding() {
+    for account in [
+        "auth0|abc",
+        "a/b",
+        "user name",
+        "dXNlcg==",
+        "",
+        &"x".repeat(257),
+    ] {
+        let db = VaporStore::open_in_memory("host").unwrap();
+        let error = db
+            .bind_sync_account("https://relay.invalid/", account)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "The relay returned an account ID that Vapor cannot use."
+        );
+        assert_eq!(db.sync_upload_preview().unwrap().account, None);
+    }
+    let db = VaporStore::open_in_memory("host").unwrap();
+    db.bind_sync_account("https://relay.invalid/", "usr_42.a-b:c@d+e")
+        .unwrap();
+    assert!(db.sync_upload_preview().unwrap().account.is_some());
+}
+
 #[test]
 fn a_destination_with_url_credentials_or_a_path_cannot_be_previewed_or_approved() {
     for origin in [

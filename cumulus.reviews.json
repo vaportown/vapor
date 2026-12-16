@@ -547,9 +547,9 @@
   },
   "sync.session-row": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor 059435b5 with the icon repair change passed 38 store tests, including sent_text_tests, the shared facet fixture, and blob tests. The relay session filters at vaportown 84a9af4a passed 40 tests. Compared scrub.rs, sync_blobs.rs, session-fields.ts, and the Cloud Relay guide on December 15, 2026. The local pinned title stays local. The stored row uses the neutral title with the pin off and omits free text. Session art admits a typed digest, glyph, and accent. Live traffic and separate uploads can carry data absent from the row.",
-    "fingerprint": "db361cfd65d29041248d2c510a4489e4232960fe500ad468b93e128a67bf6332"
+    "date": "2026-12-16",
+    "evidence": "Worktree of feat/personal-sync-privacy, 2026-12-15. cargo test -p vapor-store --lib sent_text passed 14 of 14, including the pinned title replaced by 'Session on another computer' in the outgoing row (scrub.rs UNKNOWN_HOST_TITLE). cargo test -p vapord --lib relay::privacy passed 12 of 12: a connection without --relay-content sends IDs, status, and usage, titles a session with the same constant (relay/privacy.rs), and returns 403 for dispatch. The README rows for --relay and --relay-content were compared with Reply::for_request and vapord --help. The hosted Cloud Relay guide was not rechecked.",
+    "fingerprint": "e0e91047cce6dec65504cf92324e6a298052153d18a6731b141783b408857d3e"
   },
   "telemetry.consent": {
     "assessment": "supported",

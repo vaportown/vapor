@@ -1053,6 +1053,9 @@ impl VaporStore {
 
     /// Pins this local store to its relay origin and subscription account before sending any bytes.
     pub fn bind_sync_account(&self, origin: &str, account: &str) -> Result<(), String> {
+        if !replication::uploads::account_id(account) {
+            return Err("The relay returned an account ID that Vapor cannot use.".into());
+        }
         let key = serde_json::to_string(&(origin, account)).map_err(|e| e.to_string())?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {

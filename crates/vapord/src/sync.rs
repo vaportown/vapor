@@ -62,6 +62,40 @@ pub struct Job {
     #[serde(rename = "reviewed_push")]
     pub push: bool,
 }
+/// Edits that wait for the person's choice stay on this computer without an
+/// error. Say so once at start, so sync that worked before does not go quiet.
+fn held_notice(view: &vapor_store::replication::UploadPreview) -> Option<String> {
+    let held: u64 = view
+        .categories
+        .iter()
+        .map(|c| c.queued.saturating_sub(c.approved))
+        .sum::<u64>()
+        + view.unclassified;
+    (!view.legacy_off && held > 0).then(|| {
+        format!(
+            "{held} queued edits wait for your choice and stay on this computer. Run 'vapor sync preview' to review them."
+        )
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn queued_edits_without_a_choice_are_named_once_at_start() {
+    let db = vapor_store::VaporStore::open_in_memory("host").unwrap();
+    assert_eq!(held_notice(&db.sync_upload_preview().unwrap()), None);
+    db.forum_post("project", None, "title", "author", "body", 1)
+        .unwrap();
+    let view = db.sync_upload_preview().unwrap();
+    let notice = held_notice(&view).unwrap();
+    assert!(notice.contains("vapor sync preview"));
+    assert!(!notice.contains("body") && !notice.contains("title"));
+    let approved = vapor_store::replication::UploadPreview {
+        legacy_off: true,
+        ..view
+    };
+    assert_eq!(held_notice(&approved), None);
+}
+
 pub async fn run(
     config: RelayConfig,
     state: DaemonState,
@@ -76,6 +110,9 @@ pub async fn run(
     // default, and its counts follow a downgrade and upgrade.
     if let Err(err) = db.session_facets_dry_run() {
         eprintln!("vapord sync: session facets dry run: {err}");
+    }
+    if let Some(notice) = db.sync_upload_preview().ok().as_ref().and_then(held_notice) {
+        eprintln!("vapord sync: {notice}");
     }
     let mut job = Job {
         origin: config.relay_url,

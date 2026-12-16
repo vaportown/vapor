@@ -107,11 +107,17 @@ fn destination(raw: &str) -> Option<(String, String)> {
         && !origin.contains('#')
         && origin.len() <= 2048
         && !host.is_empty()
-        && (1..=256).contains(&account.len())
+        && account_id(&account))
+    .then_some((origin, account))
+}
+
+/// The account identifiers an upload review can name. Binding refuses any
+/// other, so a store never holds a pin that leaves uploads off for good.
+pub(crate) fn account_id(account: &str) -> bool {
+    (1..=256).contains(&account.len())
         && account
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:@+".contains(&b)))
-    .then_some((origin, account))
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:@+".contains(&b))
 }
 
 /// Snapshot held across network waits. A pause followed by reapproval of

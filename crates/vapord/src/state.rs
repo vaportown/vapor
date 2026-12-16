@@ -787,7 +787,11 @@ impl DaemonState {
     /// connection may carry prompts, paths, and other content until a signed
     /// cutover withdraws it. Without this call the relay reads status only.
     pub fn with_relay_content(self) -> Self {
-        self.sync_activity().relay_content = true;
+        {
+            let mut activity = self.sync_activity();
+            activity.relay_enabled = true;
+            activity.relay_content = true;
+        }
         self
     }
 

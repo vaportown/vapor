@@ -166,16 +166,63 @@ fn invalid_routing_ids_are_never_rewritten_to_colliding_keys() {
 fn wrapper_lease_hostnames_stay_local_without_losing_active_leases() {
     let (_, mut pool) = changing_private_text("");
     let expected = pool.leases[0].clone();
-    for host in ["local", "private-laptop.invalid", "private work station"] {
+    for host in [VIEW.host, "local", "private-laptop.invalid"] {
         pool.leases[0].host_id = HostId(host.into());
         assert_eq!(
-            VIEW.pool(pool.clone()).leases,
-            std::slice::from_ref(&expected)
+            VIEW.lease(pool.leases[0].clone(), "private-laptop.invalid"),
+            Some(expected.clone())
         );
+    }
+    pool.leases[0].host_id = HostId(crate::state::local_hostname());
+    assert_eq!(
+        VIEW.pool(pool.clone()).leases,
+        std::slice::from_ref(&expected)
+    );
+    assert_eq!(
+        VIEW.event(PoolEvent::LeaseAcquired(pool.leases[0].clone())),
+        Some(PoolEvent::LeaseAcquired(expected))
+    );
+}
+
+// A wrapper on another computer can lease from this daemon. Its session
+// runs there, so the lease must never appear under this host's ID.
+#[test]
+fn a_lease_from_another_host_is_never_published_as_this_hosts() {
+    let (_, mut pool) = changing_private_text("");
+    for host in ["another-host", "private work station", ""] {
+        pool.leases[0].host_id = HostId(host.into());
         assert_eq!(
-            VIEW.event(PoolEvent::LeaseAcquired(pool.leases[0].clone())),
-            Some(PoolEvent::LeaseAcquired(expected.clone()))
+            VIEW.lease(pool.leases[0].clone(), "private-laptop.invalid"),
+            None
         );
+        assert!(VIEW.pool(pool.clone()).leases.is_empty());
+        assert!(
+            VIEW.event(PoolEvent::LeaseAcquired(pool.leases[0].clone()))
+                .is_none()
+        );
+    }
+}
+
+// A token prefix inside a word is part of the name. A harness ID is a slug
+// of its sign-in, such as "desk-jones".
+#[test]
+fn a_token_prefix_inside_a_word_keeps_the_routing_id() {
+    for id in [
+        "claude:desk-jones-example-com",
+        "claude:task-runner-example-com",
+        "codex:ask-anything-team",
+        "risk-assessment-2026",
+        "task-0123456789abcdef",
+    ] {
+        assert!(routing_id(id), "{id}");
+    }
+    for id in [
+        "sk-ant-0123456789abcdef",
+        "claude:sk-ant-0123456789abcdef",
+        "host.sk-0123456789abcdef",
+        "vpt_example000000",
+    ] {
+        assert!(!routing_id(id), "{id}");
     }
 }
 

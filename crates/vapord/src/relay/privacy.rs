@@ -10,8 +10,8 @@ use axum::Router;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vapor_proto::{
-    AccountReadiness, AccountRecord, ClaimResetResponse, HostId, Lease, PoolEvent, PoolSnapshot,
-    RemoveAccountResponse, TaskAttention, TaskRecord, UsageSnapshot,
+    AccountReadiness, AccountRecord, ClaimResetResponse, HandoffReceipt, HostId, Lease, PoolEvent,
+    PoolSnapshot, RemoveAccountResponse, TaskAttention, TaskRecord, UsageSnapshot,
 };
 use vapor_store::scrub::{UNKNOWN_HOST_TITLE, scrub_text_secrets};
 
@@ -27,15 +27,27 @@ pub(super) struct Access<'a> {
 }
 
 // The relay uses these exact keys for selection. Never replace a rejected
-// key with a placeholder that could address a different record. The "sk-"
-// at the end of "task-" is part of Vapor's generated session IDs.
+// key with a placeholder that could address a different record.
 fn routing_id(id: &str) -> bool {
     (1..=256).contains(&id.len())
         && !matches!(id, "." | "..")
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
-        && scrub_text_secrets(id.strip_prefix("task-").unwrap_or(id)).1 == 0
+        && !holds_token(id)
+}
+
+// A token starts the ID or follows a separator. The same letters inside a
+// word, such as the "sk-" in "task-" or "desk-", are part of a name. The
+// scrubber leaves the first byte in place unless a token starts there.
+fn holds_token(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (0..bytes.len())
+        .filter(|&at| at == 0 || !bytes[at - 1].is_ascii_alphanumeric())
+        .any(|at| {
+            let (clean, hits) = scrub_text_secrets(&id[at..]);
+            hits > 0 && clean.as_bytes().first() != Some(&bytes[at])
+        })
 }
 
 // The relay percent-encodes the colon in a harness ID. Accept that spelling
@@ -125,12 +137,14 @@ impl Access<'_> {
         })
     }
 
-    // Every lease in this ledger belongs to a session on this host. A wrapper
-    // records the machine's hostname, or "local", in place of the relay host
-    // ID. Publish the lease under the connection's host ID and keep that name
-    // on the host.
-    fn lease(self, row: Lease) -> Option<Lease> {
-        if !routing_id(&row.account_id.0) || !routing_id(&row.session_id.0) {
+    // A wrapper on this computer records the machine's hostname, or "local",
+    // in place of the relay host ID. Publish its lease under the connection's
+    // host ID and keep that name on the host. A wrapper on another computer
+    // can lease from this daemon too. Its session runs there, so its lease
+    // stays out, as its session and harness rows do.
+    fn lease(self, row: Lease, hostname: &str) -> Option<Lease> {
+        let here = [self.host, hostname, "local"].contains(&row.host_id.0.as_str());
+        if !here || !routing_id(&row.account_id.0) || !routing_id(&row.session_id.0) {
             return None;
         }
         Some(Lease {
@@ -149,6 +163,7 @@ impl Access<'_> {
         if self.content {
             return pool;
         }
+        let hostname = crate::state::local_hostname();
         PoolSnapshot {
             generated_at_secs: pool.generated_at_secs,
             accounts: pool
@@ -159,7 +174,7 @@ impl Access<'_> {
             leases: pool
                 .leases
                 .into_iter()
-                .filter_map(|row| self.lease(row))
+                .filter_map(|row| self.lease(row, &hostname))
                 .collect(),
             metadata: Default::default(),
         }
@@ -223,7 +238,7 @@ impl Access<'_> {
             TaskRemoved { task_id } => {
                 return routing_id(&task_id).then_some(TaskRemoved { task_id });
             }
-            LeaseAcquired(row) => LeaseAcquired(self.lease(row)?),
+            LeaseAcquired(row) => LeaseAcquired(self.lease(row, &crate::state::local_hostname())?),
             LeaseReleased { token, session_id } => {
                 return routing_id(&session_id.0).then_some(LeaseReleased { token, session_id });
             }
@@ -267,15 +282,22 @@ impl Access<'_> {
                     resolved_by_reset,
                 }
             }
-            HandoffCommitted(mut receipt) => {
+            HandoffCommitted(receipt) => {
                 if !routing_id(&receipt.session_id.0)
                     || !routing_id(&receipt.from_account.0)
                     || !routing_id(&receipt.to_account.0)
                 {
                     return None;
                 }
-                receipt.reason = None;
-                HandoffCommitted(receipt)
+                HandoffCommitted(HandoffReceipt {
+                    session_id: receipt.session_id,
+                    swap_epoch: receipt.swap_epoch,
+                    from_account: receipt.from_account,
+                    to_account: receipt.to_account,
+                    to_provider: receipt.to_provider,
+                    committed_at_secs: receipt.committed_at_secs,
+                    reason: None,
+                })
             }
             SessionStatus { .. }
             | SessionTitle { .. }
@@ -303,7 +325,7 @@ impl Access<'_> {
         let Some(reply) = Reply::for_request(method, path) else {
             return (
                 403,
-                json!({"error":"This host shares status only. This action requires --relay-content on a host that allows v1 content."}),
+                json!({"error":"This host shares status only. To allow this action, restart vapord on the host with --relay-content."}),
             );
         };
         let (status, body) = execute_rpc(router, method, path, body).await;

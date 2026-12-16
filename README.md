@@ -489,12 +489,13 @@ VAPOR_DAEMON_URL=http://127.0.0.1:17845 vapor harness status
 
 | Connection | What another device can receive |
 | --- | --- |
-| Connected host through Cloud Relay | A live session record, including prompts, titles, folders, and extra fields called facets. Workspace traffic can also include project names, harness labels, usage readings, Forum posts, and answers. |
+| Connected host through Cloud Relay (`vapord --relay`) | Host, harness, and session IDs, status, and usage readings. A session shows the title **Session on another computer**. Prompts, titles, folders, project names, hostnames, and facets stay on the host, and requests that need them return 403. A harness ID is built from its sign-in name, and Mission and fuel pool IDs are names you chose. The device can hold, probe, or remove a harness and send fuel pool commands. |
+| Connected host with `vapord --relay --relay-content` | A live session record, including prompts, titles, folders, and extra fields called facets. Workspace traffic can also include project names, harness labels, usage readings, Forum posts, and answers. The device can also start sessions, answer Forum questions, and steer Missions. A switch to encrypted sync withdraws this permission. |
 | Stored session row through `vapord --sync` | The title **Session on another computer**, even if you pinned a title. The [host](crates/vapor-store/src/scrub.rs) removes the pin, prompt, folder, project, headline, terminal identifiers, and attention message in the outgoing row. Your local copy keeps them. |
 
 A stored row can identify the provider, model, tier, harness, host, session, and state. It can also include times, attention type, and whether you dispatched the session. A landing keeps its pull request number, phase, counts, and merge flags. Its repository, URL, and detail are empty. Session art can retain its icon digest, fallback glyph, and accent color.
 
-**A stored row is only part of the data.** The relay can carry full text during a live connection. Separate uploads and older stored records can retain data absent from a new row. See [what devices send and what the relay stores](https://vapor.town/docs/cloud-relay) for the other facets and the limits of this filtering.
+**A stored row is only part of the data.** With `--relay-content`, the relay can carry full text during a live connection. Stored rows upload only for the categories you approve with `vapor sync uploads`, after `vapor sync preview` shows the destination and sizes. Separate uploads and older stored records can retain data absent from a new row. See [what devices send and what the relay stores](https://vapor.town/docs/cloud-relay) for the other facets and the limits of this filtering.
 
 ## Telemetry
 
