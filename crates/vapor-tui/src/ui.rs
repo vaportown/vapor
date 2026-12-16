@@ -14,7 +14,7 @@ use vapor_app_core::{InputMode, WorkspaceTab};
 use vapor_proto::{AccountReadiness, AccountRecord, BasisPoints, ModelTier, ProviderKind};
 
 use crate::{
-    app::{ActivePane, TuiState},
+    app::{ActivePane, TuiState, observed_usage},
     graphics::{GraphicsMode, encode_kitty_png, render_capacity_gauge_pixmap, usage_gradient_rgb},
 };
 
@@ -149,11 +149,9 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     if state.workspace == WorkspaceTab::Pool {
         let ranked = state.ranked_accounts();
         can_reset = state.active_pane == ActivePane::Pool
-            && ranked.get(state.selected_account).is_some_and(|row| {
-                row.usage
-                    .as_ref()
-                    .is_some_and(|usage| usage.earned_reset_available)
-            });
+            && ranked
+                .get(state.selected_account)
+                .is_some_and(|row| state.can_reset(row));
         draw_main_split(frame, root[1], state, &ranked);
     } else {
         crate::workspace::draw(frame, root[1], state);
@@ -383,7 +381,12 @@ fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     draw_sessions_table(frame, chunks[1], state);
 }
 
-fn pool_block(title: &'static str, is_active: bool) -> Block<'static> {
+// A full session row needs 15 cells for the harness, 44 for the other
+// columns, five gaps, and two borders. In the side panel use horizontal
+// dividers so a sign-out can never squeeze a name or move either meter.
+const WIDE_POOL: u16 = 66;
+
+fn pool_block(title: &'static str, is_active: bool, width: u16) -> Block<'static> {
     let border_color = if is_active { ACCENT } else { BORDER_DIM };
 
     Block::default()
@@ -393,7 +396,12 @@ fn pool_block(title: &'static str, is_active: bool) -> Block<'static> {
                 .fg(if is_active { ACCENT } else { TEXT_PRIMARY })
                 .add_modifier(Modifier::BOLD),
         ))
-        .borders(Borders::ALL)
+        .title_style(Style::new().fg(if is_active { ACCENT } else { TEXT_MUTED }))
+        .borders(if width < WIDE_POOL {
+            Borders::TOP | Borders::BOTTOM
+        } else {
+            Borders::ALL
+        })
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(BG_PANEL))
@@ -401,7 +409,7 @@ fn pool_block(title: &'static str, is_active: bool) -> Block<'static> {
 
 fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&AccountRecord]) {
     let is_active = state.active_pane == ActivePane::Pool;
-    let block = pool_block(" Harnesses · quota left ", is_active);
+    let block = pool_block(" Harnesses · quota left ", is_active, area.width);
 
     if ranked.is_empty() {
         let empty = Paragraph::new(vec![
@@ -417,7 +425,8 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
 
     let selected = ranked[state.selected_account.min(ranked.len() - 1)];
     // Keep a two-cell icon even where the provider name moves to the selected row.
-    let named = area.width >= 39;
+    // Provider, harness, readiness, and two gaps take 14 + 15 + 10 + 2.
+    let named = area.width >= 41;
     let full = area.width >= 88;
     let meters = area.width >= 52;
     let reset = area.width >= 58;
@@ -436,14 +445,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
             remaining_text(week)
         ));
     }
-    if !reset
-        && meters
-        && is_active
-        && selected
-            .usage
-            .as_ref()
-            .is_some_and(|usage| usage.earned_reset_available)
-    {
+    if !reset && meters && is_active && state.can_reset(selected) {
         if !note.is_empty() {
             note.push_str(" · ");
         }
@@ -457,10 +459,6 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
     } else {
         block.title_bottom(format!(" {note} "))
     };
-    // Reserve the extra cell for SIGNED OUT only when a row needs it.
-    let signed_out = ranked
-        .iter()
-        .any(|account| account.readiness == AccountReadiness::SignedOut);
     let mut fields = Vec::with_capacity(8);
     fields.extend([
         (
@@ -468,10 +466,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
             Constraint::Length(if named { 14 } else { 2 }),
         ),
         ("Harness", Constraint::Min(10)),
-        (
-            "Readiness",
-            Constraint::Length(if signed_out { 10 } else { 9 }),
-        ),
+        ("Readiness", Constraint::Length(10)),
     ]);
     if meters {
         let size = Constraint::Length(if full { 14 } else { 4 });
@@ -516,30 +511,30 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&A
             );
         }
         if reset {
-            row.push(
-                if acc.usage.as_ref().is_some_and(|u| u.earned_reset_available) {
-                    Cell::from("RESET").style(
-                        Style::new()
-                            .fg(BG_SURFACE)
-                            .bg(WARN)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    Cell::from("·").style(Style::new().fg(TEXT_MUTED))
-                },
-            );
+            row.push(if state.can_reset(acc) {
+                Cell::from("RESET").style(
+                    Style::new()
+                        .fg(BG_SURFACE)
+                        .bg(WARN)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Cell::from("·").style(Style::new().fg(TEXT_MUTED))
+            });
         }
         Row::new(row)
     });
 
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     pool_table(
         frame,
-        area,
+        inner,
         state,
         ActivePane::Pool,
         ranked.len(),
         |i| ranked[i].provider,
-        Table::new(rows, widths).header(header).block(block),
+        Table::new(rows, widths).header(header),
     );
 }
 
@@ -566,11 +561,26 @@ fn table_header(labels: impl IntoIterator<Item = &'static str>) -> Row<'static> 
     Row::new(labels).style(Style::new().fg(TEXT_MUTED).add_modifier(Modifier::BOLD))
 }
 
+// RunnerConfig generates vapor-<pid>-<start>. In an eight-cell column
+// its common prefix hides all but two digits. Keep custom IDs intact.
+fn pool_session_label(id: &str) -> &str {
+    if let Some((pid, start)) = id.strip_prefix("vapor-").and_then(|s| s.split_once('-'))
+        && [pid, start]
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        pid
+    } else {
+        id
+    }
+}
+
 fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     let is_active = state.active_pane == ActivePane::Sessions;
-    let block = pool_block(" Active sessions ", is_active);
+    let mut block = pool_block(" Active sessions ", is_active, area.width);
+    let leases = &state.snapshot.leases;
 
-    if state.snapshot.leases.is_empty() {
+    if leases.is_empty() {
         let empty = Paragraph::new(Line::from(Span::styled(
             "No active sessions.",
             Style::default().fg(TEXT_MUTED),
@@ -581,90 +591,98 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
-    let compact = area.width < 63;
-    let named = area.width >= 45;
-    let columns: &[&str] = if !compact {
-        &["Provider", "Session", "Host", "Harness", "Tier", "TTL"]
-    } else if named {
-        &["Provider", "Session", "Harness", "TTL"]
-    } else {
-        &["", "Session", "Harness", "TTL"]
+    let compact = area.width < WIDE_POOL;
+    let named = area.width >= 46;
+    // Two icon cells, eight for the session, fifteen for the harness,
+    // six for TTL, and three gaps. Below that, follow the highlighted row.
+    let show_ttl = area.width >= 34;
+    let ttl = |expires_at: u64| {
+        let seconds = expires_at.saturating_sub(state.snapshot.generated_at_secs);
+        let tone = match seconds {
+            0 => LIMITED,
+            1..60 => WARN,
+            _ => READY,
+        };
+        Span::styled(format_ttl(seconds), Style::new().fg(tone))
     };
-    let header = table_header(columns.iter().copied());
-
-    let now = state.snapshot.generated_at_secs;
-    let rows: Vec<Row> = state
-        .snapshot
-        .leases
-        .iter()
-        .map(|lease| {
-            let ttl_secs = lease.expires_at_secs.saturating_sub(now);
-            let ttl_text = format_ttl(ttl_secs);
-            let ttl_color = if ttl_secs == 0 {
-                LIMITED
-            } else if ttl_secs < 60 {
-                WARN
-            } else {
-                READY
-            };
-
-            let label = |id: &str, tone| {
-                Cell::from(crate::forum_panel::clean(id, false)).style(Style::new().fg(tone))
-            };
-            let mut fields = Vec::with_capacity(columns.len());
-            fields.push(provider_cell(lease.provider, named));
-            fields.push(label(&lease.session_id.0, TEXT_PRIMARY));
-            if !compact {
-                fields.push(label(&lease.host_id.0, TEXT_MUTED));
-            }
-            fields.push(label(&lease.account_id.0, TEXT_PRIMARY));
-            if !compact {
-                let tier = match lease.tier {
-                    ModelTier::Frontier => "Frontier",
-                    ModelTier::Standard => "Standard",
-                    ModelTier::Hydrogen => "Hydrogen",
-                };
-                fields.push(Cell::from(tier).style(Style::new().fg(ACCENT)));
-            }
-            fields.push(Cell::from(ttl_text).style(Style::new().fg(ttl_color)));
-            Row::new(fields)
-        })
-        .collect();
-
-    let widths: &[Constraint] = if !named {
+    let selected = &leases[state.selected_session.min(leases.len() - 1)];
+    if !show_ttl {
+        block = block.title_top(
+            Line::from(vec![
+                " TTL ".into(),
+                ttl(selected.expires_at_secs),
+                " ".into(),
+            ])
+            .right_aligned(),
+        );
+    }
+    let id = &selected.session_id.0;
+    if id.len() > 8 {
+        block = block.title_bottom(format!(" {} ", crate::forum_panel::clean(id, false)));
+    }
+    let columns: &[(&str, Constraint)] = if !named {
         &[
-            Constraint::Length(2),
-            Constraint::Length(8),
-            Constraint::Min(9),
-            Constraint::Length(6),
+            ("", Constraint::Length(2)),
+            ("Session", Constraint::Length(8)),
+            ("Harness", Constraint::Min(9)),
+            ("TTL", Constraint::Length(6)),
         ]
     } else if compact {
         &[
-            Constraint::Length(14),
-            Constraint::Min(8),
-            // Leave eight cells for the session, plus provider, TTL, gaps, and borders.
-            Constraint::Length((area.width - 33).min(16)),
-            Constraint::Length(6),
+            ("Provider", Constraint::Length(14)),
+            ("Session", Constraint::Min(8)),
+            // Leave space for provider, session, TTL, and three gaps.
+            ("Harness", Constraint::Length((area.width - 31).min(16))),
+            ("TTL", Constraint::Length(6)),
         ]
     } else {
         &[
-            Constraint::Length(14),
-            Constraint::Min(8),
-            Constraint::Length(8),
-            Constraint::Min(12),
-            Constraint::Length(8),
-            Constraint::Length(6),
+            ("Provider", Constraint::Length(14)),
+            ("Session", Constraint::Min(8)),
+            ("Host", Constraint::Length(8)),
+            ("Harness", Constraint::Min(15)),
+            ("Tier", Constraint::Length(8)),
+            ("TTL", Constraint::Length(6)),
         ]
     };
+    let columns = if show_ttl { columns } else { &columns[..3] };
+    let header = table_header(columns.iter().map(|&(label, _)| label));
+    let widths = columns.iter().map(|&(_, width)| width);
+    let rows = leases.iter().map(|lease| {
+        let label = |id: &str, tone| {
+            Cell::from(crate::forum_panel::clean(id, false)).style(Style::new().fg(tone))
+        };
+        let mut fields = Vec::with_capacity(columns.len());
+        fields.push(provider_cell(lease.provider, named));
+        fields.push(label(pool_session_label(&lease.session_id.0), TEXT_PRIMARY));
+        if !compact {
+            fields.push(label(&lease.host_id.0, TEXT_MUTED));
+        }
+        fields.push(label(&lease.account_id.0, TEXT_PRIMARY));
+        if !compact {
+            let tier = match lease.tier {
+                ModelTier::Frontier => "Frontier",
+                ModelTier::Standard => "Standard",
+                ModelTier::Hydrogen => "Hydrogen",
+            };
+            fields.push(Cell::from(tier).style(Style::new().fg(ACCENT)));
+        }
+        if show_ttl {
+            fields.push(Cell::from(ttl(lease.expires_at_secs)));
+        }
+        Row::new(fields)
+    });
 
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
     pool_table(
         frame,
-        area,
+        inner,
         state,
         ActivePane::Sessions,
-        state.snapshot.leases.len(),
-        |i| state.snapshot.leases[i].provider,
-        Table::new(rows, widths).header(header).block(block),
+        leases.len(),
+        |i| leases[i].provider,
+        Table::new(rows, widths).header(header),
     );
 }
 
@@ -689,15 +707,10 @@ fn pool_table(
     let mut cursor = TableState::default().with_selected(selected.min(count - 1));
     frame.render_stateful_widget(table.row_highlight_style(style), area, &mut cursor);
     for (i, index) in (cursor.offset()..count)
-        .take(usize::from(area.height.saturating_sub(3)))
+        .take(usize::from(area.height.saturating_sub(1)))
         .enumerate()
     {
-        let row = Rect::new(
-            area.x + 1,
-            area.y + 2 + i as u16,
-            area.width.saturating_sub(2),
-            1,
-        );
+        let row = Rect::new(area.x, area.y + 1 + i as u16, area.width, 1);
         state.record(row, crate::pointer::WidgetId::PoolRow(pane, index));
         // Both tables lead with the provider. Use the actual scroll offset,
         // including selection changes, when positioning its image.
@@ -1173,11 +1186,7 @@ fn readiness_badge_cell(readiness: &AccountReadiness) -> Cell<'static> {
 
 // Follow AccountReading on Mac. A reset invalidates that meter alone.
 fn meter_values(account: &AccountRecord, now: u64) -> [Option<BasisPoints>; 2] {
-    let Some(usage) = account.usage.as_ref().filter(|usage| {
-        usage.observed_at_secs > 0
-            && usage.observed_at_secs <= now
-            && !matches!(account.readiness, AccountReadiness::SignedOut)
-    }) else {
+    let Some(usage) = observed_usage(account, now) else {
         return [None, None];
     };
     [usage.five_hour.as_ref(), usage.weekly.as_ref()].map(|window| {

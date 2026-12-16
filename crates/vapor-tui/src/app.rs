@@ -16,7 +16,9 @@ use vapor_core::rank_accounts;
 use vapor_proto::chapters::{
     MAX_SESSION_SUMMARIES, SessionSelection, SessionSummaries, SessionSummary, SessionSummaryQuery,
 };
-use vapor_proto::{AccountRecord, HostId, PoolSnapshot, ProviderKind};
+use vapor_proto::{
+    AccountReadiness, AccountRecord, HostId, PoolSnapshot, ProviderKind, UsageSnapshot,
+};
 use vapor_proto::{ForumPageCursor, PluginInfo, TaskRecord, ViewNode, ViewportClass};
 
 use crate::graphics::GraphicsMode;
@@ -1869,14 +1871,14 @@ impl TuiState {
         }
     }
 
+    pub(crate) fn can_reset(&self, account: &AccountRecord) -> bool {
+        observed_usage(account, self.snapshot.generated_at_secs)
+            .is_some_and(|usage| usage.earned_reset_available)
+    }
+
     fn try_open_reset_url(&mut self) -> Option<TuiAction> {
         let selected = self.selected_account_record()?;
-        let has_reset = selected
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.earned_reset_available);
-
-        if !has_reset {
+        if !self.can_reset(selected) {
             self.status_message = Some(format!("No earned reset available for {}", selected.label));
             return None;
         }
@@ -1892,6 +1894,16 @@ impl TuiState {
         self.status_message = Some(format!("Opening earned reset for {}", selected.label));
         Some(TuiAction::OpenResetUrl(url))
     }
+}
+
+// A refreshed snapshot can retain the previous reading after sign-out.
+// Use the same observation for the meters, earned reset, and keyboard action.
+pub(crate) fn observed_usage(account: &AccountRecord, now: u64) -> Option<&UsageSnapshot> {
+    account.usage.as_ref().filter(|usage| {
+        usage.observed_at_secs > 0
+            && usage.observed_at_secs <= now
+            && !matches!(account.readiness, AccountReadiness::SignedOut)
+    })
 }
 
 fn default_reset_url(provider: ProviderKind) -> &'static str {

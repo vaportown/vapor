@@ -721,7 +721,7 @@ fn pool_draws_the_provider_in_the_same_two_cells_as_its_text_fallback() {
     third.provider = ProviderKind::Antigravity;
     snapshot.accounts.push(third);
     let mut state = TuiState::new(snapshot, GraphicsMode::KittyGraphics, "Rex", "Local");
-    for width in [30, 54, 80, 132, 162] {
+    for width in [30, 52, 54, 58, 65, 66, 80, 132, 162] {
         let area = Rect::new(0, 0, width, 30);
         let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
         terminal.draw(|f| draw_frame(f, &state)).unwrap();
@@ -875,5 +875,234 @@ fn side_panel_keeps_personal_and_work_harnesses_distinct_at_52_columns() {
                 "Missing {name} at {width} columns in {text}"
             );
         }
+    }
+}
+
+// spec[verify harness.provider.grouping-everywhere]
+#[test]
+fn pool_keeps_names_and_columns_when_another_login_signs_out() {
+    let mut pool = sample_snapshot();
+    pool.accounts[1].label = "Claude personal".into();
+    pool.accounts[1].id = AccountId("claude-personal".into());
+    pool.leases[0].account_id = pool.accounts[1].id.clone();
+    let mut state = TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    for width in [
+        29, 30, 33, 34, 35, 39, 40, 41, 44, 45, 46, 47, 52, 54, 58, 63, 65, 66, 72, 88, 155, 157,
+        162,
+    ] {
+        state.set_terminal_width(width);
+        let mut view = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        let mut first = None;
+        for signed_out in [false, true, false] {
+            let mut update = pool.clone();
+            if signed_out {
+                update.accounts[0].readiness = AccountReadiness::SignedOut;
+            }
+            state.update_snapshot(update);
+            view.draw(|frame| draw_frame(frame, &state)).unwrap();
+            let text = buffer_to_string(&view);
+            let row = text
+                .lines()
+                .find(|s| s.contains("Claude personal"))
+                .unwrap_or_else(|| panic!("Harness name clipped at {width} columns\n{text}"));
+            assert!(text.contains("claude-personal"), "{width} columns\n{text}");
+            assert!(text.contains("5m05s"), "{width} columns\n{text}");
+            if signed_out {
+                let unavailable = text.lines().find(|s| s.contains("codex-beta")).unwrap();
+                assert!(
+                    unavailable.contains("SIGNED OUT"),
+                    "{width} columns\n{text}"
+                );
+                if width >= 52 {
+                    assert_eq!(unavailable.matches("n/a").count(), 2, "{unavailable}");
+                }
+            }
+            let positions = (
+                row.find("Claude personal"),
+                row.find("READY"),
+                row.find("75%"),
+            );
+            assert_eq!(
+                *first.get_or_insert(positions),
+                positions,
+                "{width} columns\n{text}"
+            );
+        }
+    }
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn pool_withholds_reset_hints_and_shortcuts_for_an_unavailable_reading() {
+    let pool = sample_snapshot();
+    for width in [30, 52, 58, 100] {
+        for (readiness, observed) in [
+            (AccountReadiness::SignedOut, NOW),
+            (pool.accounts[0].readiness.clone(), 0),
+            (pool.accounts[0].readiness.clone(), NOW + 1),
+        ] {
+            let mut state =
+                TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+            state.set_terminal_width(width);
+            state.handle_key(KeyCode::Down);
+            let mut view = Terminal::new(TestBackend::new(width, 26)).unwrap();
+            view.draw(|f| draw_frame(f, &state)).unwrap();
+            let mut newer = pool.clone();
+            newer.accounts[0].readiness = readiness;
+            newer.accounts[0].usage.as_mut().unwrap().observed_at_secs = observed;
+            state.update_snapshot(newer);
+            assert_eq!(state.selected_account_record().unwrap().label, "codex-beta");
+            assert_eq!(state.handle_key(KeyCode::Char('r')), None);
+            state.status_message = None;
+            let text = if width == 58 && observed == NOW {
+                let capture = checkpoint(&state, width, "pool-signed-out.svg");
+                assert!(
+                    capture.contains("SIGNED OUT") && capture.matches("n/a").count() == 2,
+                    "{capture}"
+                );
+                capture
+            } else {
+                view.draw(|f| draw_frame(f, &state)).unwrap();
+                buffer_to_string(&view)
+            };
+            assert!(
+                !text.contains("RESET") && !text.contains("r reset"),
+                "{text}"
+            );
+            state.update_snapshot(pool.clone());
+            view.draw(|f| draw_frame(f, &state)).unwrap();
+            assert!(matches!(
+                state.handle_key(KeyCode::Char('r')),
+                Some(TuiAction::OpenResetUrl(_))
+            ));
+        }
+    }
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn compact_pool_follows_the_selected_session_across_a_resize_and_expiry() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mut pool = sample_snapshot();
+    let mut second = pool.leases[0].clone();
+    second.session_id = SessionId("sess-02".into());
+    second.token = LeaseToken(8);
+    second.expires_at_secs = NOW + 47;
+    pool.leases.push(second);
+    let mut state = TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    let render = |state: &mut TuiState, width| {
+        state.set_terminal_width(width);
+        let mut view = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        view.draw(|f| draw_frame(f, state)).unwrap();
+        buffer_to_string(&view)
+    };
+    let click = |screen: &str, name, column| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        row: screen.lines().position(|line| line.contains(name)).unwrap() as u16,
+        column,
+        modifiers: KeyModifiers::NONE,
+    };
+    let narrow = render(&mut state, 30);
+    assert!(narrow.contains("TTL 5m05s"), "{narrow}");
+    state.handle_mouse(click(&narrow, "sess-02", 0));
+    assert_eq!(state.active_pane, ActivePane::Sessions);
+    let focused = render(&mut state, 30);
+    assert!(
+        focused.contains("TTL 47s") && !focused.contains("5m05s"),
+        "{focused}"
+    );
+    let wide = render(&mut state, 66);
+    assert!(
+        wide.lines()
+            .any(|s| s.contains("sess-02") && s.contains("47s")),
+        "{wide}"
+    );
+    state.handle_mouse(click(&wide, "codex-beta", 0));
+    assert_eq!(state.active_pane, ActivePane::Sessions);
+    state.handle_mouse(click(&wide, "codex-beta", 1));
+    assert_eq!(state.active_pane, ActivePane::Pool);
+    pool.generated_at_secs += 48;
+    state.update_snapshot(pool.clone());
+    let expired = render(&mut state, 33);
+    assert!(expired.contains("TTL exp"), "{expired}");
+    pool.leases.clear();
+    state.update_snapshot(pool);
+    let empty = render(&mut state, 30);
+    assert!(
+        empty.contains("No active sessions.") && !empty.contains("TTL"),
+        "{empty}"
+    );
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn pool_distinguishes_neighboring_vapor_sessions_and_keeps_the_selected_id() {
+    let mut pool = sample_snapshot();
+    pool.leases[0].session_id = SessionId("vapor-31415-1700000000".into());
+    for (token, id) in [(8, "vapor-31416-1700000000"), (9, "vapor-qa")] {
+        let mut lease = pool.leases[0].clone();
+        lease.session_id = SessionId(id.into());
+        lease.token = LeaseToken(token);
+        pool.leases.push(lease);
+    }
+    let mut state = TuiState::new(pool.clone(), GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    state.handle_key(KeyCode::Tab);
+    state.handle_key(KeyCode::Down);
+    for width in [29, 30, 34, 46, 54, 66, 100, 160] {
+        state.set_terminal_width(width);
+        pool.leases.rotate_left(1);
+        state.update_snapshot(pool.clone());
+        let text = if width == 30 {
+            checkpoint(&state, width, "pool-session-ids.svg")
+        } else {
+            let mut view = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            view.draw(|frame| draw_frame(frame, &state)).unwrap();
+            buffer_to_string(&view)
+        };
+        let sessions = text.split_once("Active sessions").unwrap().1;
+        for id in ["31415", "31416", "vapor-qa"] {
+            assert!(
+                sessions
+                    .lines()
+                    .any(|row| row.contains(id) && row.contains("claude-alpha")),
+                "{text}"
+            );
+        }
+        assert!(
+            sessions.contains("vapor-31416-1700000000") && sessions.contains("5m05s"),
+            "{text}"
+        );
+    }
+}
+
+// spec[verify ui.action.gesture]
+#[test]
+fn inactive_pool_details_use_the_text_color_in_both_panes() {
+    let mut pool = sample_snapshot();
+    pool.leases[0].session_id = SessionId("vapor-31415-1700000000".into());
+    let mut state = TuiState::new(pool, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+    state.set_terminal_width(30);
+    let mut view = Terminal::new(TestBackend::new(30, 24)).unwrap();
+    let [r, g, b] = vapor_proto::surface::MUTED.rgb;
+    for details in [&["TTL", "vapor-31415"][..], &["5h 75%"]] {
+        view.draw(|frame| draw_frame(frame, &state)).unwrap();
+        let text = buffer_to_string(&view);
+        for &detail in details {
+            let (x, y) = text
+                .lines()
+                .enumerate()
+                .find_map(|(y, row)| {
+                    let (before, _) = row.split_once(detail)?;
+                    Some((before.chars().count() as u16, y as u16))
+                })
+                .unwrap();
+            assert_eq!(
+                view.backend().buffer()[(x, y)].fg,
+                ratatui::style::Color::Rgb(r, g, b),
+                "{detail}"
+            );
+        }
+        state.handle_key(KeyCode::Tab);
     }
 }
