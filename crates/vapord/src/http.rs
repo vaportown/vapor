@@ -981,7 +981,7 @@ async fn dispatch_task(
 }
 
 async fn list_tasks(State(state): State<DaemonState>) -> Json<Vec<TaskRecord>> {
-    Json(state.list_tasks())
+    Json(state.presented_tasks())
 }
 
 async fn get_task(
@@ -989,7 +989,10 @@ async fn get_task(
     Path(id): Path<String>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
     match state.get_task(&id) {
-        Some(task) => Ok(Json(task)),
+        Some(mut task) => {
+            state.present_browser(&mut task);
+            Ok(Json(task))
+        }
         None => Err((StatusCode::NOT_FOUND, format!("session '{id}' not found"))),
     }
 }

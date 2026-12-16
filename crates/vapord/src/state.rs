@@ -4,6 +4,7 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
 pub(crate) mod archive;
+mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
 mod health;
@@ -478,6 +479,7 @@ struct RuntimeNotes {
     triggers: crate::triggers_v2::TriggerNotes,
     tokens: crate::tokens::TokenNotes,
     notifications: crate::notifications_v2::NotificationNotes,
+    browser: browser_needs::BrowserNeeds,
     /// Held while one wrapper report is checked and applied.
     reports: StdMutex<()>,
     /// Orders approval reports and inferred closures through publication.
@@ -562,6 +564,7 @@ impl Default for RuntimeNotes {
             triggers: crate::triggers_v2::TriggerNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
             notifications: crate::notifications_v2::NotificationNotes::default(),
+            browser: browser_needs::BrowserNeeds::default(),
             reports: StdMutex::default(),
             approval_order: StdMutex::default(),
             approvals: crate::approvals::ApprovalHistory::default(),
@@ -4452,8 +4455,10 @@ impl DaemonState {
     }
 
     pub(crate) async fn populate_event_facets(&self, event: &mut PoolEvent) {
-        if let PoolEvent::AccountUpdated(account) = event {
-            self.populate_account_facets(account).await;
+        match event {
+            PoolEvent::AccountUpdated(account) => self.populate_account_facets(account).await,
+            PoolEvent::TaskUpdated(task) => self.present_browser(task),
+            _ => {}
         }
     }
 

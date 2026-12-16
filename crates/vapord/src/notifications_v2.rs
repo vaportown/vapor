@@ -115,7 +115,12 @@ fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
         need: Some(need),
         origin: Origin {
             how: How::Detected,
-            signal: "terminal".into(),
+            signal: if need == Need::Handoff {
+                "browser"
+            } else {
+                "terminal"
+            }
+            .into(),
         },
         urgency: Urgency::Active,
         title: vapor_notify::detected_title(need).into(),
@@ -125,7 +130,11 @@ fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
         group: None,
         refs: Refs {
             session: Some(task.id.clone()),
-            harness: task.account_id.as_ref().map(|a| a.0.clone()),
+            harness: task
+                .account_id
+                .as_ref()
+                .filter(|_| need != Need::Handoff)
+                .map(|a| a.0.clone()),
             ..Refs::default()
         },
     }
@@ -134,8 +143,8 @@ fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
 /// Brings a session's records up to date with what it reports now: a need opens or
 /// updates its record, and a need that went away resolves as cleared. Called in the
 /// same call that applies the report, before the change is broadcast, so a reader
-/// that hears of the session finds its record. `TaskAttention` on the v1 wire is
-/// left exactly as it was.
+/// that hears of the session finds its record. A pending terminal request
+/// takes priority while the Browser action stays available in the session.
 // spec[impl notification.needs-you.detected]
 // spec[impl notification.system.single]
 pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
@@ -152,6 +161,11 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
             task.attention
                 .as_ref()
                 .map(|a| (need_of(a.kind), a.message.clone()))
+                .or_else(|| {
+                    state
+                        .browser_message(task)
+                        .map(|m| (Need::Handoff, m.to_owned()))
+                })
         })
         .flatten();
     {
@@ -200,6 +214,39 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
                 "vapord: the notification for session {} was not recorded: {err}",
                 task.id
             );
+        }
+    }
+}
+
+/// Serialize with wrapper reports. A Browser poll may finish after the
+/// person has answered a terminal request or the session has ended.
+/// The tab is the only place that accepts the browser action.
+// spec[impl session.turn.pause-notification+3]
+// spec[impl notification.needs-you.through-triggers]
+pub(crate) fn browser_changed(state: &DaemonState, id: &str) {
+    let _reports = state.report_lock();
+    if let Some(task) = state.get_task(id)
+        && task.host_id.as_ref() == Some(state.host_id())
+    {
+        session_changed(state, &task);
+        return;
+    }
+    // A dismissed session can disappear without another status report.
+    // Leave questions the person was asked through other channels alone.
+    let mut seen = state
+        .notifications()
+        .seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if matches!(seen.get(id), Some(Some((Need::Handoff, _)))) {
+        seen.remove(id);
+        drop(seen);
+        if let Ok(db) = state.vapor_store()
+            && db
+                .sync_session_needs(write(state, None, "", Trust::Internal), id, None, false)
+                .is_ok()
+        {
+            wake_readers(state, &db);
         }
     }
 }
