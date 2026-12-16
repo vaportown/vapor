@@ -1085,17 +1085,14 @@ fn choosing_after_a_lost_receipt_uses_the_pulled_echo_even_while_held() {
     assert!(db.mission_admit("writer", 503).unwrap().is_none());
 }
 
-#[test]
-fn choosing_a_held_first_answer_uses_the_pulled_answer_despite_its_earlier_clock() {
-    let db = linked();
+fn earlier_competing_answer(db: &VaporStore) -> (String, SyncOp) {
     let peer = VaporStore::open_in_memory("peer").unwrap();
-    let id = ask(&db, "Which?");
+    let id = ask(db, "Which?");
     let question = change(&db.pending_outbox_ops(1).unwrap()[0], 1);
     peer.apply_remote_changes(std::slice::from_ref(&question), 1)
         .unwrap();
     db.ack_pushed_ops(i64::MAX).unwrap();
     db.apply_remote_changes(&[question], 1).unwrap();
-    db.sync_upload_preview().unwrap();
     db.forum_answer_question(&id, "owner", "Blue", false, 4_000_000_010)
         .unwrap();
     peer.forum_answer_question(&id, "other", "Green", false, 4_000_000_005)
@@ -1109,34 +1106,94 @@ fn choosing_a_held_first_answer_uses_the_pulled_answer_despite_its_earlier_clock
         .collect::<Vec<_>>();
     db.apply_remote_changes(&changes, 1).unwrap();
     assert!(db.forum_answer_state("demo", &id).unwrap().unresolved);
+    (id, winner.clone())
+}
+
+#[test]
+fn an_upgrade_preserves_a_pending_answer_until_the_relay_confirms_its_clock() {
+    let dir = crate::TestDir::new("vapor-upgrade-choice");
+    let path = dir.join("writer.db");
+    let db = VaporStore::open(&path, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    let (id, _) = earlier_competing_answer(&db);
+    // The prior schema persisted both revisions and the pull cursor, but
+    // had no separate record of the answer that the relay had accepted.
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch(
+            "DROP TABLE _vapor_forum_answer_base;
+         DELETE FROM _vapor_meta WHERE key='upload_schema';",
+        )
+        .unwrap();
+    drop(db);
+
+    let db = VaporStore::open(&path, "writer").unwrap();
+    let before = db.pending_outbox_ops(10).unwrap();
+    assert_eq!(db.sync_watermark_seq().unwrap(), 3);
+    db.sync_upload_preview().unwrap();
+    assert!(super::choose(&db, &id, "Blue", 4_000_000_011).is_err());
+    assert_eq!(db.pending_outbox_ops(10).unwrap(), before);
+    reviewed(&db, denied);
+    choose_uploads(&db, &[Forum], &[]);
+    let page = reviewed(&db, |_, _, bytes| {
+        let req: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(req.ops, before);
+        assert_eq!(req.ops.len(), 2);
+        Ok(json!({"accepted":2,"serverSeq":5,"outcomes":[
+            {"status":"applied","localSeq":req.ops[0].local_seq,"serverSeq":4,"fence":0},
+            {"status":"applied","localSeq":req.ops[1].local_seq,"serverSeq":5,"fence":0}
+        ]})
+        .to_string()
+        .into_bytes())
+    });
+    assert_eq!(page.write_error, None);
+    super::choose(&db, &id, "Blue", 4_000_000_012).unwrap();
+    let choice = db.pending_outbox_ops(1).unwrap().remove(0);
+    let base = &choice.envelope["answer_selection"];
+    let confirmed = before.iter().find(|op| op.table == "questions").unwrap();
+    assert_eq!(base["from_hlc"], confirmed.hlc.as_str());
+    assert_eq!(base["from"], confirmed.envelope["answer_revision_id"]);
+    reviewed(&db, denied);
+}
+
+#[test]
+fn choosing_a_held_first_answer_uses_the_pulled_answer_despite_its_earlier_clock() {
+    let db = linked();
+    db.sync_upload_preview().unwrap();
+    let (id, winner) = earlier_competing_answer(&db);
     super::choose(&db, &id, "Blue", 4_000_000_011).unwrap();
     choose_uploads(&db, &[Forum], &[Forum]);
     for attempt in 0..2 {
-        let page =
-            reviewed(&db, |_, _, bytes| {
-                let req: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
-                let mut seq = 3 + attempt;
-                let mut accepted = 0;
-                let outcomes = req.ops.iter().map(|op| {
+        let page = reviewed(&db, |_, _, bytes| {
+            let req: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+            let mut seq = 3 + attempt;
+            let mut accepted = 0;
+            let mut outcomes = Vec::new();
+            for op in &req.ops {
                 if op.table == "questions" {
                     let base = &op.envelope["answer_selection"];
                     assert_eq!(base["from_hlc"], winner.hlc.as_str());
                     assert_eq!(base["from"], winner.envelope["answer_revision_id"]);
                     if attempt == 0 {
-                        return json!({"status":"superseded","localSeq":op.local_seq,
-                            "serverSeq":3,"fence":0});
+                        outcomes.push(json!({"status":"superseded","localSeq":op.local_seq,
+                                "serverSeq":3,"fence":0}));
+                        continue;
                     }
                 }
                 seq += 1;
                 accepted += 1;
-                json!({"status":"applied","localSeq":op.local_seq,"serverSeq":seq,"fence":0})
-            }).collect::<Vec<_>>();
-                Ok(
-                    json!({"accepted":accepted,"serverSeq":seq,"outcomes":outcomes})
-                        .to_string()
-                        .into_bytes(),
-                )
-            });
+                outcomes.push(json!({"status":"applied","localSeq":op.local_seq,
+                        "serverSeq":seq,"fence":0}));
+            }
+            Ok(
+                json!({"accepted":accepted,"serverSeq":seq,"outcomes":outcomes})
+                    .to_string()
+                    .into_bytes(),
+            )
+        });
         assert_eq!(page.write_error, None);
         if attempt == 0 {
             assert!(db.forum_answer_state("demo", &id).unwrap().unresolved);

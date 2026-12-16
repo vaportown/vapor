@@ -526,14 +526,22 @@ impl VaporStore {
             if state.revisions.len() > MAX_SEEN {
                 return Err("This question has more than 64 answer revisions.".into());
             }
-            // A second edit coalesces the first out of the outbox. Never
-            // condition a choice on a version the relay may never receive.
-            // A held edit never reaches the relay, so the store is local for
-            // this question until the person approves Forum uploads.
+            // A second edit coalesces the first out of the outbox. A held
+            // answer can be replaced against an observed relay version.
+            // An older store may have pulled a competing answer but kept
+            // only the newer local clock. Preserve that exact pending edit
+            // until a pull or a receipt supplies the missing condition.
             if !conn
                 .query_cached(
-                    "SELECT 1 FROM _vapor_pending_questions WHERE pk=?1",
-                    &[question_id.into()],
+                    "SELECT 1 FROM _vapor_pending_questions
+                     WHERE pk=?1 AND (ready OR (?2 AND stamp=?3 AND
+                         (SELECT CAST(value AS INTEGER) FROM _vapor_meta
+                          WHERE key='sync_watermark_seq')>0))",
+                    &[
+                        question_id.into(),
+                        i64::from(relay.is_none()).into(),
+                        previous.as_str().into(),
+                    ],
                 )?
                 .is_empty()
             {

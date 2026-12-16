@@ -86,13 +86,13 @@ WHERE q.answer IS NOT NULL AND q.requested_decision IS q.promoted_decision_id
 -- choice can reach the relay on retry. A choice for another account, or one
 -- made local by a signed cutover, cannot.
 CREATE VIEW IF NOT EXISTS _vapor_pending_questions AS
-SELECT o.pk FROM _vapor_outbox o
+SELECT o.pk, coalesce(json_extract(o.envelope_json,'$._col_hlcs.answer'),o.hlc) AS stamp,
+       NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
+       OR (o.local_seq IN (SELECT local_seq FROM _vapor_upload_ready)
+           AND a.value=(SELECT binding FROM _vapor_upload_grant)) AS ready
+FROM _vapor_outbox o JOIN _vapor_meta a ON a.key='sync_account'
 WHERE o.namespace='plugin:forum' AND o.table_name='questions'
-  AND NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_legacy_off')
-  AND EXISTS (SELECT 1 FROM _vapor_meta a WHERE a.key='sync_account'
-      AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
-           OR (o.local_seq IN (SELECT local_seq FROM _vapor_upload_ready)
-               AND a.value=(SELECT binding FROM _vapor_upload_grant))));
+  AND NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_legacy_off');
 
 -- A user choosing between known alternatives on two devices can race a second
 -- choice of the same revision. Wait for the relay's conditional write before a
@@ -106,4 +106,4 @@ SELECT a.id,a.project,a.answer FROM _vapor_resolved_answers a
 JOIN plugin_forum__questions q ON q.id=a.id
 WHERE json_extract(q.envelope_json,'$.answer_selection') IS NULL
    OR NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='sync_account')
-   OR NOT EXISTS (SELECT 1 FROM _vapor_pending_questions WHERE pk=q.id);
+   OR NOT EXISTS (SELECT 1 FROM _vapor_pending_questions WHERE pk=q.id AND ready);
