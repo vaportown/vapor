@@ -6070,16 +6070,25 @@ enum AdmissionResult {
     TimedOut,
 }
 
-/// Drops one-shot CLI initial prompts from `extra_args` on replacement launches so a
-/// rotated client opens at an empty prompt and takes Vapor's staged handoff instead of
-/// replaying the first turn's prompt.
+/// Drops one-shot CLI initial prompts and Codex `resume`/`fork` subcommand targets from
+/// `extra_args` on replacement launches so a rotated client opens at an empty prompt and
+/// takes Vapor's staged handoff instead of replaying the first turn's prompt or failing to
+/// resume another profile's conversation ID.
+// spec[impl session.rotation.at-limit]
 fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CodexSubcommand {
+        Resume,
+        Fork,
+    }
+
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let delimited_prompt = end + 1 < args.len();
     let args = &args[..end];
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
-    let mut removed_prompt = false;
+    let mut removed_positionals: usize = 0;
+    let mut codex_subcommand: Option<CodexSubcommand> = None;
     while i < args.len() {
         let arg = &args[i];
         if provider == ProviderKind::Antigravity {
@@ -6122,6 +6131,18 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
                 i += 2;
                 continue;
             }
+            if let Some(subcommand) = codex_subcommand {
+                let subcommand_only = matches!(arg.as_str(), "--last" | "--all")
+                    || arg.starts_with("--last=")
+                    || arg.starts_with("--all=")
+                    || (subcommand == CodexSubcommand::Resume
+                        && (arg == "--include-non-interactive"
+                            || arg.starts_with("--include-non-interactive=")));
+                if subcommand_only {
+                    i += 1;
+                    continue;
+                }
+            }
             if (arg.starts_with("--") && arg.contains('='))
                 || (arg.len() > 2
                     && matches!(
@@ -6135,6 +6156,7 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
                         | "--dangerously-bypass-approvals-and-sandbox"
                         | "--dangerously-bypass-hook-trust"
                         | "--approve-for-me"
+                        | "--yolo"
                         | "--not-so-yolo"
                         | "--search"
                         | "--oss"
@@ -6148,23 +6170,50 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
                 i += 1;
                 continue;
             }
-            // Codex accepts a single positional prompt before or after options.
+            // Codex accepts a single positional prompt before or after options, or an
+            // interactive `resume`/`fork` subcommand with optional session ID and prompt.
             if !arg.starts_with('-') {
-                if removed_prompt {
+                if codex_subcommand.is_none() && removed_positionals == 0 {
+                    match arg.as_str() {
+                        "resume" => {
+                            codex_subcommand = Some(CodexSubcommand::Resume);
+                            i += 1;
+                            continue;
+                        }
+                        "fork" => {
+                            codex_subcommand = Some(CodexSubcommand::Fork);
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let max_positionals = if codex_subcommand.is_some() { 2 } else { 1 };
+                if removed_positionals >= max_positionals {
                     return None;
                 }
-                removed_prompt = true;
+                removed_positionals += 1;
                 i += 1;
                 continue;
             }
-            // A word after an unfamiliar switch may be its value or the prompt.
-            // Copy the remaining options only when we know where the prompt went.
+            // A word after an unfamiliar switch may be its value, a subcommand, or a positional.
+            // Copy the switch and its value only when all possible positionals are accounted for
+            // and no later `resume`/`fork` subcommand could own the `--` delimiter.
             if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
-                if !removed_prompt && !delimited_prompt {
+                let positionals_known = if codex_subcommand.is_some() {
+                    removed_positionals >= 2 || (delimited_prompt && removed_positionals >= 1)
+                } else {
+                    !args[i + 1..]
+                        .iter()
+                        .any(|w| matches!(w.as_str(), "resume" | "fork"))
+                        && (removed_positionals >= 1 || delimited_prompt)
+                };
+                if !positionals_known {
                     return None;
                 }
-                out.extend_from_slice(&args[i..]);
-                break;
+                out.extend_from_slice(&args[i..i + 2]);
+                i += 2;
+                continue;
             }
         }
         out.push(arg.clone());
@@ -12124,12 +12173,28 @@ mod tests {
         for args in [
             ["--future", "value or prompt"],
             ["--sandbox", "--"],
-            ["resume", "conversation-id"],
+            ["exec", "run tests"],
         ] {
             let (initial, replacement) = build(&args, ApprovalMode::Review, false);
             assert_eq!(initial, args);
             assert!(replacement.is_err());
         }
+        let (initial, replacement) =
+            build(&["resume", "conversation-id"], ApprovalMode::Review, false);
+        assert_eq!(initial, ["resume", "conversation-id"]);
+        assert_eq!(replacement.unwrap(), Vec::<String>::new());
+        let (initial, replacement) =
+            build(&["resume", "conversation-id"], ApprovalMode::Auto, true);
+        let expected_initial = [permissions.as_slice(), &["resume", "conversation-id"]].concat();
+        assert_eq!(initial, expected_initial);
+        assert_eq!(replacement.unwrap(), permissions);
+        let (initial, replacement) = build(
+            &["resume", "-s", "read-only", "conversation-id"],
+            ApprovalMode::Auto,
+            true,
+        );
+        assert_eq!(initial, ["resume", "-s", "read-only", "conversation-id"]);
+        assert_eq!(replacement.unwrap(), ["-s", "read-only"]);
         assert_eq!(launch(&model_args, ApprovalMode::Review, true), model_args);
         assert_eq!(launch(&model_args, ApprovalMode::Auto, false), model_args);
     }
@@ -13824,6 +13889,329 @@ esac
         assert_eq!(argvs[1].1, expected_replacement);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_resume_and_fork_args_are_dropped_on_replacement_spawn() {
+        // spec[verify session.rotation.at-limit]
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let cases: &[(&[&str], Option<&[&str]>)] = &[
+            (
+                &["resume", "01a279d3-f01c-70c3-b379-18f73d546c51"],
+                Some(&[]),
+            ),
+            (
+                &[
+                    "-m",
+                    "gpt-6.3-astra",
+                    "resume",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                Some(&["-m", "gpt-6.3-astra"]),
+            ),
+            (
+                &[
+                    "resume",
+                    "-m",
+                    "gpt-6.3-astra",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "continue the session",
+                ],
+                Some(&["-m", "gpt-6.3-astra"]),
+            ),
+            (
+                &[
+                    "resume",
+                    "--last",
+                    "--all",
+                    "--include-non-interactive",
+                    "-c",
+                    "model_reasoning_effort=persistent",
+                    "continue",
+                ],
+                Some(&["-c", "model_reasoning_effort=persistent"]),
+            ),
+            (
+                &[
+                    "resume",
+                    "--include-non-interactive",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                Some(&[]),
+            ),
+            (
+                &[
+                    "resume",
+                    "--last=true",
+                    "--all=true",
+                    "--include-non-interactive=true",
+                    "--search",
+                ],
+                Some(&["--search"]),
+            ),
+            (
+                &[
+                    "resume",
+                    "--last",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "continue",
+                ],
+                Some(&[]),
+            ),
+            (
+                &["--yolo", "resume", "--last", "--", "continue"],
+                Some(&["--yolo"]),
+            ),
+            (
+                &["--yolo", "fork", "--last", "--", "continue"],
+                Some(&["--yolo"]),
+            ),
+            (
+                &[
+                    "fork",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "--search",
+                    "branch off",
+                ],
+                Some(&["--search"]),
+            ),
+            (&["fork", "--last", "--search"], Some(&["--search"])),
+            (&["resume"], Some(&[])),
+            (
+                &[
+                    "resume",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "--unknown-flag",
+                    "value",
+                    "--",
+                    "continue",
+                ],
+                Some(&["--unknown-flag", "value"]),
+            ),
+            (
+                &[
+                    "resume",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "continue",
+                    "--unknown-flag",
+                    "value",
+                    "--all",
+                ],
+                Some(&["--unknown-flag", "value"]),
+            ),
+            (
+                &[
+                    "resume",
+                    "--last",
+                    "--unknown-flag",
+                    "value",
+                    "--all",
+                    "--",
+                    "continue",
+                ],
+                None,
+            ),
+            (
+                &["resume", "--last", "first", "--future-bool", "second"],
+                None,
+            ),
+            (
+                &[
+                    "resume",
+                    "--unknown-flag",
+                    "value",
+                    "--last",
+                    "--",
+                    "continue",
+                ],
+                None,
+            ),
+            (
+                &[
+                    "fork",
+                    "--include-non-interactive",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                None,
+            ),
+            (
+                &[
+                    "--future-bool",
+                    "resume",
+                    "--",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                None,
+            ),
+            (
+                &[
+                    "--future-bool",
+                    "my prompt",
+                    "resume",
+                    "--",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                ],
+                None,
+            ),
+            (&["--future-bool", "fork", "--last", "--", "continue"], None),
+            (
+                &[
+                    "resume",
+                    "01a279d3-f01c-70c3-b379-18f73d546c51",
+                    "continue",
+                    "extra",
+                ],
+                None,
+            ),
+            (&["resume", "--unknown-flag", "maybe-session-id"], None),
+            (
+                &[
+                    "resume",
+                    "--unknown-flag",
+                    "maybe-session-id",
+                    "--",
+                    "prompt",
+                ],
+                None,
+            ),
+            (&["--last", "prompt"], None),
+            (&["first", "resume"], None),
+        ];
+
+        for (input, expected) in cases {
+            let actual = replacement_cli_args(ProviderKind::Codex, &s(input));
+            let expected = expected.map(s);
+            assert_eq!(actual, expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn codex_resume_session_rotates_to_alternate_codex_harness_without_resume_args() {
+        // spec[verify session.rotation.at-limit]
+        let dir = unique_temp_dir("codex-resume-rotation");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        let cfg_c = dir.join("claude-c");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        fs::create_dir_all(&cfg_c).unwrap();
+
+        let script_a = dir.join("mock_a.sh");
+        write_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n\
+                 cat '{limit}'\n\
+                 while IFS= read -r line; do :; done\n",
+                limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
+            ),
+        );
+        let script_b = dir.join("mock_b.sh");
+        write_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n\
+                 stty -echo\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line || exit 1\n\
+                 printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
+                 exit 0\n",
+                idle = frame_file(&dir, "idle", vapor_vt::samples::CODEX_IDLE)
+            ),
+        );
+        let script_c = dir.join("mock_c.sh");
+        write_script(
+            &script_c,
+            &format!(
+                "#!/bin/sh\n\
+                 stty -echo\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line || exit 1\n\
+                 printf \"\\033[2J\\033[HRECEIVED_CLAUDE: %s\\r\\n\" \"$line\"\n\
+                 exit 0\n",
+                idle = frame_file(&dir, "claude-idle", vapor_vt::samples::CLAUDE_IDLE)
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+        store
+            .upsert_account(claude_account("claude:c", &cfg_c, AccountReadiness::Ready))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("codex-resume-rotate-sess".to_string());
+        config.extra_args = [
+            "-m",
+            "gpt-6.3-astra",
+            "resume",
+            "01a279d3-f01c-70c3-b379-18f73d546c51",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        config.handoff_dir = dir.join("handoffs");
+        config.pace.enter_delay = Duration::from_millis(10);
+
+        type RecordedArgvs = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+        let observed_argvs: RecordedArgvs = Arc::new(Mutex::new(Vec::new()));
+        let observed_argvs_cb = Arc::clone(&observed_argvs);
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+        let script_c_str = script_c.to_string_lossy().into_owned();
+
+        let out = BufWriter::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |acc, mut spec| {
+                observed_argvs_cb
+                    .lock()
+                    .unwrap()
+                    .push((acc.id.0.clone(), spec.argv.clone()));
+                spec.program = match acc.id.0.as_str() {
+                    "codex:a" => script_a_str.clone(),
+                    "codex:b" => script_b_str.clone(),
+                    _ => script_c_str.clone(),
+                };
+                spec.argv.clear();
+                spec
+            })
+            .run_with_writer(out.clone(), None)
+            .expect("resumed Codex session should rotate to another Codex harness");
+
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.active_provider, ProviderKind::Codex);
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
+        assert!(out.text().contains("RECEIVED_HANDOFF: "));
+
+        let argvs = observed_argvs.lock().unwrap();
+        assert_eq!(argvs.len(), 2);
+        assert_eq!(argvs[0].0, "codex:a");
+        assert_eq!(argvs[1].0, "codex:b");
+        assert_eq!(
+            argvs[0].1,
+            vec![
+                "-c".to_string(),
+                vapor_providers::primer::codex_setting(),
+                "-m".to_string(),
+                "gpt-6.3-astra".to_string(),
+                "resume".to_string(),
+                "01a279d3-f01c-70c3-b379-18f73d546c51".to_string(),
+            ]
+        );
+        assert_eq!(
+            argvs[1].1,
+            vec![
+                "-c".to_string(),
+                vapor_providers::primer::codex_setting(),
+                "-m".to_string(),
+                "gpt-6.3-astra".to_string(),
+            ]
+        );
     }
 
     /// What a session that could not move off a limit says to the person: the limit, what
