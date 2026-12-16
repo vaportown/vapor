@@ -28,6 +28,13 @@ const MAX_BODY: usize = 48 * 1024;
 const MAX_REQUESTS: usize = 64;
 const PERIOD: Duration = Duration::from_secs(3);
 
+// Only the Mac can supply local Browser requests. Other hosts strip the
+// reserved facet but need no request locks or UI payloads. Tests inject
+// snapshots directly, including on Linux.
+fn local_requests_supported() -> bool {
+    cfg!(test) || Platform::current() == Platform::MacOs
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -180,6 +187,9 @@ pub(super) struct BrowserNeeds {
 
 impl BrowserNeeds {
     fn pending(&self, task: &TaskRecord, host: &HostId) -> Option<Pending> {
+        if !local_requests_supported() {
+            return None;
+        }
         self.waiting
             .read()
             .ok()?
@@ -192,6 +202,9 @@ impl BrowserNeeds {
     // PID until the same wrapper registers again. Keep only its previous
     // notification through that gap, with a bound for an interrupted switch.
     pub(super) fn switching(&self, task: &TaskRecord) {
+        if !local_requests_supported() {
+            return;
+        }
         let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
         if let Some(need) = waiting
             .iter_mut()
@@ -202,6 +215,9 @@ impl BrowserNeeds {
     }
 
     pub(super) fn registration(&self, task: &TaskRecord, host: &HostId) -> bool {
+        if !local_requests_supported() {
+            return false;
+        }
         let mut waiting = self.waiting.write().unwrap_or_else(|e| e.into_inner());
         // An idle poll sampled during the gap may finish after registration.
         // Let the next poll of this wrapper clear the handoff marker.
@@ -369,6 +385,9 @@ impl DaemonState {
     }
 
     pub(crate) fn browser_message(&self, task: &TaskRecord) -> Option<&'static str> {
+        if !local_requests_supported() {
+            return None;
+        }
         let waiting = self.inner.runtime.browser.waiting.read().ok()?;
         let need = waiting.iter().find(|p| p.target.id == task.id)?;
         need.can_notify(task, self.host_id())
@@ -458,7 +477,7 @@ async fn query(port: u16) -> Option<Vec<Request>> {
 
 impl DaemonState {
     pub(crate) fn start_browser_needs(&self) -> Option<tokio::task::JoinHandle<()>> {
-        if Platform::current() != Platform::MacOs
+        if !local_requests_supported()
             || vapor_os::secrets::TEST_BUILD
             || std::env::var_os("VAPOR_BROWSER_URL")
                 .is_some_and(|url| !url.to_str().is_some_and(endpoint_allowed))
