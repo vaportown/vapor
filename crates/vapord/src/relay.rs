@@ -525,6 +525,7 @@ pub async fn run_relay_session(
     if let Err(err) = send_live(&mut ws_tx, state, access, hello_json).await {
         return RelaySessionOutcome::Disconnected(format!("failed to send host_hello: {err}"));
     }
+    projection.flushed(tokio::time::Instant::now());
 
     state.sync_wake().notify_one();
     // Internal in-process router for executing relay-dispatched RPCs without local HTTP auth.
@@ -559,6 +560,7 @@ pub async fn run_relay_session(
                 {
                     return RelaySessionOutcome::Disconnected(format!("send refreshed host state failed: {err}"));
                 }
+                projection.flushed(tokio::time::Instant::now());
             }
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
@@ -580,6 +582,7 @@ pub async fn run_relay_session(
                         {
                             return RelaySessionOutcome::Disconnected(format!("send resync snapshot failed: {err}"));
                         }
+                        projection.flushed(tokio::time::Instant::now());
                     }
                     Err(RecvError::Closed) => {
                         return RelaySessionOutcome::Shutdown;
@@ -602,6 +605,7 @@ pub async fn run_relay_session(
                             if let Err(err) = send_live(&mut ws_tx, state, access, hello).await {
                                 return RelaySessionOutcome::Disconnected(format!("host refresh failed: {err}"));
                             }
+                            projection.flushed(tokio::time::Instant::now());
                             refresh.reset();
                             continue;
                         }
@@ -703,6 +707,12 @@ where
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    let mut event = event;
+    // A hello presents a pending Browser request as a session that asks for
+    // a person. An event must read the same, or each one would look new.
+    if !access.content && matches!(event, PoolEvent::TaskUpdated(_)) {
+        state.populate_event_facets(&mut event).await;
+    }
     let Some(mut event) = access.event(event) else {
         return Ok(());
     };
@@ -760,6 +770,8 @@ struct HostRefresh {
     tasks: std::collections::HashMap<String, ([u8; 32], Option<tokio::time::Instant>)>,
     /// Sessions in the last hello. Events may add `REMEMBERED_TASKS` more.
     listed: usize,
+    /// When the last hello was encoded, until its frame is written.
+    encoded: Option<tokio::time::Instant>,
 }
 
 /// Sessions first reported by an event whose status-only record is
@@ -800,6 +812,19 @@ impl HostRefresh {
         }
         self.listed = kept.len();
         self.tasks = kept;
+        self.encoded = Some(now);
+    }
+
+    /// The hello's frame is written. A slow socket must not use up the time
+    /// its queued events have, so that time starts here.
+    fn flushed(&mut self, now: tokio::time::Instant) {
+        if let Some(encoded) = self.encoded.take() {
+            for held in self.tasks.values_mut() {
+                if held.1 == Some(encoded) {
+                    held.1 = Some(now);
+                }
+            }
+        }
     }
 
     /// Whether `event` is a session record the reader holds, so sending it
@@ -1597,9 +1622,7 @@ mod tests {
             .await
             .unwrap();
 
-        if content {
-            state.browser_fixture(true).await;
-        }
+        state.browser_fixture(true).await;
         let own = |frame: &Value| {
             let rows = frame["tasks"].as_array().unwrap();
             rows.iter()
@@ -1728,18 +1751,24 @@ mod tests {
             assert_eq!(sent.attention.unwrap().message, "");
             assert!(sent.facets.is_empty());
         }
-        // A Browser request reaches a reader that has content.
+        // A Browser request reaches a reader that has content. A status-only
+        // reader learns that the session asks for a person, and nothing else.
+        let wrapper = hello["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "session-wrapper")
+            .unwrap();
+        let browser = &wrapper["facets"]["vapor.browser"];
         if content {
-            let wrapper = hello["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["id"] == "session-wrapper")
-                .unwrap();
-            let browser = &wrapper["facets"]["vapor.browser"];
             assert_eq!(browser["request_id"], "a".repeat(64));
             assert_eq!(browser["shared"], true);
             assert_eq!(browser["primary"], true);
+        } else {
+            assert!(browser.is_null());
+            assert!(!hello.to_string().contains(&"a".repeat(64)));
+            assert_eq!(wrapper["attention"]["kind"], "question");
+            assert_eq!(wrapper["attention"]["message"], "");
         }
 
         // The relay can discard its copy while idle. Refresh uses the same
@@ -1823,17 +1852,39 @@ mod tests {
             .unwrap();
         assert_eq!(repair, hello);
 
+        // An edit to the session with the pending request reads as the hello
+        // did, so a status-only reader gets no frame for it. The next frame
+        // is the request clearing.
+        let mut edited = state.get_task("session-wrapper").unwrap();
+        edited.prompt.push_str(" private follow-up");
+        state.hold_tasks().upsert(edited.clone());
+        state.emit_event(PoolEvent::TaskUpdated(edited));
         if content {
-            state.browser_fixture(false).await;
-            let cleared = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            let follow = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(cleared["event"]["type"], "task_updated");
-            assert_eq!(cleared["event"]["id"], "session-wrapper");
-            assert!(cleared["event"]["attention"].is_null());
-            assert!(cleared["event"]["facets"]["vapor.browser"].is_null());
+            assert_eq!(follow["event"]["id"], "session-wrapper");
+            assert!(follow["event"]["facets"]["vapor.browser"].is_object());
         }
+        state.emit_event(PoolEvent::TaskRemoved {
+            task_id: "after-the-edit".into(),
+        });
+        let next = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next["event"]["task_id"], "after-the-edit");
+        state.browser_fixture(false).await;
+        let cleared = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared["event"]["type"], "task_updated");
+        assert_eq!(cleared["event"]["id"], "session-wrapper");
+        assert!(cleared["event"]["attention"].is_null());
+        assert!(cleared["event"]["facets"]["vapor.browser"].is_null());
+        assert!(!cleared.to_string().contains("private follow-up") || content);
 
         // 3. Emit a PoolEvent and verify pool_event forwarding.
         state.emit_event(PoolEvent::TaskRemoved {
@@ -2489,7 +2540,13 @@ mod tests {
             .await
             .unwrap();
         assert!(hello.contains("host_hello") && hello.contains("working"));
-        // The event is published after the hello and can carry a later edit time.
+        // A slow socket takes its time to write the hello. The event's time
+        // starts when the frame is written, and the event is published after
+        // the hello with a later edit time.
+        tokio::time::pause();
+        tokio::time::advance(QUEUED_BEHIND_HELLO + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        projection.flushed(tokio::time::Instant::now());
         task.updated_at_secs += 1;
         assert_eq!(frames(&mut projection, updated(&task)).await.len(), 1);
         // An edit after that hello is private again.

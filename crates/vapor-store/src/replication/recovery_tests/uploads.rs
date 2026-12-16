@@ -129,6 +129,18 @@ fn a_damaged_waited_question_cannot_prevent_a_pause_or_an_empty_choice() {
             .unwrap();
         db.sync_upload_preview().unwrap();
         assert!(db.mission_admit("writer", 500).unwrap().is_some());
+        // A paid wake leaves nothing for the next preview to do.
+        let owed = db
+            .inner
+            .lock()
+            .unwrap()
+            .conn
+            .query(
+                "SELECT 1 FROM _vapor_meta WHERE key='mission_wake_owed'",
+                &[],
+            )
+            .unwrap();
+        assert!(owed.is_empty());
     }
 }
 
