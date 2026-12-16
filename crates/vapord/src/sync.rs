@@ -7,12 +7,17 @@ use crate::{DaemonState, relay::RelayConfig};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 pub use vapor_store::replication::ExchangePage as Reply;
+use vapor_store::replication::{UPLOADS_CHANGED, UPLOADS_MOVED, UploadPreview};
 
+#[cfg(test)]
+mod loop_tests;
 mod management;
 pub(crate) use management::{Activity, management};
 
 const IDLE: Duration = Duration::from_millis(1500);
 const COALESCE: Duration = Duration::from_millis(500);
+/// A preview reads every queued edit, so the loop asks for one at most this often.
+const HELD_CHECK: Duration = Duration::from_secs(30);
 
 fn quiet_interval(host: &str) -> Duration {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -33,9 +38,20 @@ fn retry_delay(previous: Duration, problem: &str) -> Duration {
     base.max(Duration::from_secs(seconds.min(3600)))
 }
 
+/// The sync worker's refusal when the relay names another device than the one
+/// this daemon verified, or an identity that Vapor cannot use.
+pub const DEVICE_MISMATCH: &str = "Check the linked device and sync account.";
+
 // Surface only fixed descriptions. A driver error can include private data.
+// A refusal that waits for the person must not read as one Vapor will retry.
 fn problem(error: &str) -> &'static str {
-    if error.contains("HTTP 401") || error.contains("HTTP 403") {
+    if error.contains(DEVICE_MISMATCH) {
+        DEVICE_MISMATCH
+    } else if error.contains(UPLOADS_MOVED) {
+        UPLOADS_MOVED
+    } else if error.contains(vapor_store::OTHER_SYNC_ACCOUNT) {
+        "This database belongs to a different sync account or relay. Sync is off for this relay."
+    } else if error.contains("HTTP 401") || error.contains("HTTP 403") {
         "Check the linked device."
     } else if error.contains("HTTP 402") {
         "Check the subscription."
@@ -47,6 +63,34 @@ fn problem(error: &str) -> &'static str {
         "A required object is missing or could not be verified."
     } else {
         "Sync was interrupted. Vapor will retry."
+    }
+}
+
+/// The wait before the next push, and whether the last push was withdrawn.
+struct Pushes {
+    delay: Duration,
+    withdrawn: bool,
+}
+
+impl Pushes {
+    /// The problem to show after a push. A choice paused or replaced while a
+    /// batch was out stops that batch. The person asked for that, so it is
+    /// neither a problem nor a reason to wait. A pause ends the pushes that
+    /// follow it, so a second stop in a row has another cause and is reported.
+    fn finished(&mut self, error: Option<&str>) -> Option<&'static str> {
+        let withdrawn = error == Some(UPLOADS_CHANGED);
+        let repeated = std::mem::replace(&mut self.withdrawn, withdrawn);
+        let quiet = withdrawn && !repeated;
+        match error.filter(|_| !quiet) {
+            Some(error) => {
+                self.delay = retry_delay(self.delay, error);
+                Some(problem(error))
+            }
+            None => {
+                self.delay = IDLE;
+                None
+            }
+        }
     }
 }
 
@@ -65,8 +109,8 @@ pub struct Job {
     pub push: bool,
 }
 /// Edits that wait for the person's choice stay on this computer without an
-/// error. Say so once at start, so sync that worked before does not go quiet.
-fn held_notice(view: &vapor_store::replication::UploadPreview) -> Option<String> {
+/// error. Say so when they appear, so sync that worked before does not go quiet.
+fn held_notice(view: &UploadPreview) -> Option<String> {
     let held: u64 = view
         .categories
         .iter()
@@ -80,13 +124,60 @@ fn held_notice(view: &vapor_store::replication::UploadPreview) -> Option<String>
     })
 }
 
+/// Names held edits once each time some appear after none were waiting.
+struct Held {
+    seen: Option<(usize, usize, Option<u64>, bool)>,
+    waiting: bool,
+    next: tokio::time::Instant,
+}
+
+impl Held {
+    fn new() -> Self {
+        Self {
+            seen: None,
+            waiting: false,
+            next: tokio::time::Instant::now(),
+        }
+    }
+
+    fn appeared(&mut self, view: &UploadPreview) -> Option<String> {
+        let notice = held_notice(view);
+        let first = !std::mem::replace(&mut self.waiting, notice.is_some());
+        notice.filter(|_| first)
+    }
+
+    /// Runs on every poll. A preview takes the write lock, so ask for one
+    /// only after the queue or the approval changed, and never in a burst.
+    fn poll(&mut self, db: &vapor_store::VaporStore) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        if now < self.next {
+            return None;
+        }
+        let queue = db.sync_queue_status().ok()?;
+        let approved = db.has_approved_ops().ok()?;
+        let seen = Some((
+            queue.pending,
+            queue.deferred,
+            queue.oldest_pending_ms,
+            approved,
+        ));
+        if self.seen == seen {
+            return None;
+        }
+        self.next = now + HELD_CHECK;
+        let view = db.sync_upload_preview().ok()?;
+        self.seen = seen;
+        self.appeared(&view)
+    }
+}
+
 #[cfg(test)]
 #[test]
-fn queued_edits_without_a_choice_are_named_once_at_start() {
+fn queued_edits_without_a_choice_are_named_once_each_time_they_appear() {
     // The store's refusal at binding must reach the person as its own line.
     let db = vapor_store::VaporStore::open_in_memory("other").unwrap();
     let refusal = db
-        .bind_sync_account("https://relay.invalid/", "auth0|abc")
+        .bind_sync_account("https://relay.invalid/", "auth0 abc")
         .unwrap_err();
     assert!(problem(&refusal).contains("account ID"));
 
@@ -98,17 +189,46 @@ fn queued_edits_without_a_choice_are_named_once_at_start() {
     let notice = held_notice(&view).unwrap();
     assert!(notice.contains("vapor sync preview"));
     assert!(!notice.contains("body") && !notice.contains("title"));
-    let approved = vapor_store::replication::UploadPreview {
+    let cutover = UploadPreview {
         legacy_off: true,
-        ..view
+        ..view.clone()
     };
-    assert_eq!(held_notice(&approved), None);
+    assert_eq!(held_notice(&cutover), None);
+
+    // Every poll sees the same held edits. Only their arrival is news.
+    let mut held = Held::new();
+    assert_eq!(held.appeared(&cutover), None);
+    assert_eq!(held.appeared(&view), Some(notice));
+    assert_eq!(held.appeared(&view), None);
+    assert_eq!(held.appeared(&cutover), None);
+    assert!(held.appeared(&view).is_some());
 }
 
 pub async fn run(
     config: RelayConfig,
     state: DaemonState,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let worker = |input: String| async move {
+        crate::plugin_host::run_helper(
+            Some("--sync-exchange"),
+            &input,
+            Duration::from_secs(120),
+            crate::plugin_host::local_directory(),
+        )
+        .await
+    };
+    run_with(config, state, shutdown, worker, |line| eprintln!("{line}")).await
+}
+
+/// The loop behind [`run`]. `exchange` hands one serialized [`Job`] to the
+/// sync worker and returns what it printed, and `say` takes each log line.
+async fn run_with<Work: Future<Output = Result<String, String>>>(
+    config: RelayConfig,
+    state: DaemonState,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    exchange: impl Fn(String) -> Work,
+    mut say: impl FnMut(String),
 ) {
     let Some(path) = state.database_path() else {
         return;
@@ -118,10 +238,7 @@ pub async fn run(
     // The local dry run comes first at each start; it turns session facet rows on by
     // default, and its counts follow a downgrade and upgrade.
     if let Err(err) = db.session_facets_dry_run() {
-        eprintln!("vapord sync: session facets dry run: {err}");
-    }
-    if let Some(notice) = db.sync_upload_preview().ok().as_ref().and_then(held_notice) {
-        eprintln!("vapord sync: {notice}");
+        say(format!("vapord sync: session facets dry run: {err}"));
     }
     let mut job = Job {
         origin: config.relay_url,
@@ -135,9 +252,16 @@ pub async fn run(
     let mut next_pull = tokio::time::Instant::now();
     let mut next_push = tokio::time::Instant::now();
     let quiet = quiet_interval(&job.host);
-    let mut write_backoff = IDLE;
+    let mut pushes = Pushes {
+        delay: IDLE,
+        withdrawn: false,
+    };
     let mut backoff = IDLE;
+    let mut held = Held::new();
     loop {
+        if let Some(notice) = held.poll(&db) {
+            say(format!("vapord sync: {notice}"));
+        }
         job.pull = tokio::time::Instant::now() >= next_pull;
         job.push = tokio::time::Instant::now() >= next_push;
         let cycle = async {
@@ -145,24 +269,17 @@ pub async fn run(
                 return Ok(());
             }
             let input = serde_json::to_string(&job).map_err(|e| e.to_string())?;
-            let stdout = crate::plugin_host::run_helper(
-                Some("--sync-exchange"),
-                &input,
-                Duration::from_secs(120),
-                crate::plugin_host::local_directory(),
-            )
-            .await?;
+            let stdout = exchange(input).await?;
             let parsed: Result<Reply, String> =
                 serde_json::from_str(&stdout).map_err(|_| "invalid reply from sync worker")?;
             let reply = parsed?;
-            if let Some(error) = reply.write_error {
-                state.sync_activity().push_problem = Some(problem(&error));
-                eprintln!("vapord sync push: {}", problem(&error));
-                write_backoff = retry_delay(write_backoff, &error);
-                next_push = tokio::time::Instant::now() + write_backoff;
-            } else if job.push {
-                state.sync_activity().push_problem = None;
-                write_backoff = IDLE;
+            if reply.write_error.is_some() || job.push {
+                let problem = pushes.finished(reply.write_error.as_deref());
+                state.sync_activity().push_problem = problem;
+                if let Some(problem) = problem {
+                    say(format!("vapord sync push: {problem}"));
+                    next_push = tokio::time::Instant::now() + pushes.delay;
+                }
             }
             job.device = Some(reply.device);
             if !reply.changes.is_empty() {
@@ -187,14 +304,24 @@ pub async fn run(
             _ = shutdown.changed() => return,
             result = cycle => result,
         };
-        let failed = result.is_err();
-        if let Err(error) = result {
-            state.sync_activity().transfer_problem = Some(problem(&error));
-            eprintln!("vapord sync: {}", problem(&error));
-            backoff = retry_delay(backoff, &error);
-        } else {
-            backoff = IDLE;
-        }
+        let failed = match result {
+            Err(error) => {
+                // The cached device is a consistency check for one link. After a
+                // mismatch, the next cycle asks the relay which device this is
+                // and binds the account again before anything is sent.
+                if error.contains(DEVICE_MISMATCH) {
+                    job.device = None;
+                }
+                state.sync_activity().transfer_problem = Some(problem(&error));
+                say(format!("vapord sync: {}", problem(&error)));
+                backoff = retry_delay(backoff, &error);
+                true
+            }
+            Ok(()) => {
+                backoff = IDLE;
+                false
+            }
+        };
         // A wake may advance an idle poll. It cannot cancel server backoff.
         // Notify retains one permit while requests or the cooldown are in progress.
         let now = tokio::time::Instant::now();
@@ -257,4 +384,48 @@ fn sync_staggers_quiet_hosts_and_observes_bounded_retries() {
         120
     );
     assert!(!problem("private content").contains("private content"));
+}
+
+#[test]
+fn a_paused_choice_stops_a_batch_without_a_problem_or_a_longer_wait() {
+    let waited = Duration::from_secs(48);
+    let mut pushes = Pushes {
+        delay: waited,
+        withdrawn: false,
+    };
+    assert_eq!(pushes.finished(Some(UPLOADS_CHANGED)), None);
+    assert_eq!(pushes.delay, IDLE);
+
+    // A stop that repeats is not a pause. It is shown and it waits.
+    let interrupted = Some(problem("unavailable"));
+    assert_eq!(pushes.finished(Some(UPLOADS_CHANGED)), interrupted);
+    assert_eq!(pushes.finished(Some(UPLOADS_CHANGED)), interrupted);
+    assert_eq!(pushes.delay, IDLE * 4);
+    assert_eq!(pushes.finished(None), None);
+    assert_eq!(pushes.delay, IDLE);
+    assert_eq!(pushes.finished(Some(UPLOADS_CHANGED)), None);
+
+    pushes.delay = waited;
+    assert_eq!(
+        pushes.finished(Some("relay returned HTTP 503")),
+        interrupted
+    );
+    assert_eq!(pushes.delay, waited * 2);
+}
+
+#[test]
+fn a_refusal_that_needs_the_person_is_not_reported_as_an_interruption() {
+    let interrupted = problem("unavailable");
+    let db = vapor_store::VaporStore::open_in_memory("host").unwrap();
+    db.bind_sync_account("https://relay.invalid/", "owner")
+        .unwrap();
+    let other_account = db
+        .bind_sync_account("https://relay.invalid/", "other")
+        .unwrap_err();
+    assert_eq!(other_account, vapor_store::OTHER_SYNC_ACCOUNT);
+    let named = [DEVICE_MISMATCH, other_account.as_str(), UPLOADS_MOVED].map(problem);
+    assert!(named.iter().all(|text| *text != interrupted));
+    assert!(named[0].contains("linked device and sync account"));
+    assert!(named[1].contains("different sync account or relay"));
+    assert_eq!(named[2], UPLOADS_MOVED);
 }

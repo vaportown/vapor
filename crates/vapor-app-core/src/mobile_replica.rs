@@ -255,7 +255,11 @@ impl SurfaceReplica {
             return Err(invalid("Invalid paired identity"));
         }
         if let Err(error) = self.db.bind_sync_account(origin, &identity.user.id) {
-            self.suspend_access()?;
+            // Only another account withdraws the local copy. A busy store or
+            // an identifier Vapor cannot pin says nothing about who signed in.
+            if error == vapor_store::OTHER_SYNC_ACCOUNT {
+                self.suspend_access()?;
+            }
             return Err(invalid(error));
         }
         // Keep the first activation read-only until the live subscription has admitted a pull.
@@ -484,6 +488,57 @@ mod tests {
         assert!(!page.more);
         assert_eq!(phone.status().unwrap().pending, 2);
         assert_eq!(phone.db.pending_outbox_ops(40).unwrap(), queued);
+    }
+
+    // A self-hosted relay can name people with characters outside the hosted
+    // shape. Such a pairing keeps its local copy, and an identifier Vapor
+    // cannot pin on a first connection says nothing about who signed in.
+    #[tokio::test]
+    async fn a_self_hosted_identifier_keeps_the_paired_copy_open() {
+        use vapor_store::replication::ReplicaTransport;
+        struct Relay(&'static str);
+        impl ReplicaTransport for Relay {
+            async fn call(
+                &self,
+                method: &str,
+                path: &str,
+                _: Vec<u8>,
+                _: &str,
+            ) -> Result<Vec<u8>, String> {
+                let response = match (method, path) {
+                    ("GET", "/api/device/current") => {
+                        serde_json::json!({"user":{"id":self.0},"device":{"id":"paired-phone"}})
+                    }
+                    ("POST", "/api/relay/v1/sync/push") => {
+                        serde_json::json!({"accepted":0,"serverSeq":2})
+                    }
+                    ("GET", _) => serde_json::json!({"changes":[],"watermarkSeq":0,"headSeq":0}),
+                    _ => return Err("unexpected route".into()),
+                };
+                Ok(serde_json::to_vec(&response).unwrap())
+            }
+        }
+        let replica = SurfaceReplica {
+            db: VaporStore::open_in_memory("phone").unwrap(),
+            syncing: false.into(),
+        };
+        let origin = "https://relay.invalid";
+        let unusable = Relay("two words");
+        let generation = replica.db.paired_generation().unwrap();
+        assert!(replica.sync_with(origin, &unusable).await.is_err());
+        assert_eq!(replica.db.paired_generation().unwrap(), generation);
+
+        let owner = Relay("auth0|abc");
+        for _ in 0..2 {
+            assert_eq!(replica.sync_with(origin, &owner).await.unwrap().status, 200);
+            replica
+                .post("p".into(), None, "new".into(), "keep this".into())
+                .unwrap();
+        }
+        assert!(replica.forum("p".into()).is_ok());
+        // Another person at the same relay withdraws the copy.
+        assert!(replica.sync_with(origin, &unusable).await.is_err());
+        assert!(replica.forum("p".into()).is_err());
     }
 
     #[tokio::test]

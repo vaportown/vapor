@@ -110,10 +110,10 @@ fn malformed_metadata_cannot_turn_a_paired_store_into_an_unrestricted_writer() {
 #[test]
 fn an_account_the_review_cannot_name_is_refused_when_binding() {
     for account in [
-        "auth0|abc",
-        "a/b",
         "user name",
-        "dXNlcg==",
+        "tab\tbed",
+        "line\nbreak",
+        "caf\u{e9}",
         "",
         &"x".repeat(257),
     ] {
@@ -237,6 +237,16 @@ fn check_history(steps: &[(u8, usize, u8)]) {
                 };
             }
             3 | 4 => {
+                // Half the choices use a preview taken before one more edit.
+                let stale = (op == 4).then(|| db.sync_upload_preview().unwrap());
+                if stale.is_some() {
+                    let (kind, key) = keys[id];
+                    let value = json!({"late":step});
+                    db.patch_record_facet(kind, key, "example", &value, step as u64 + 1)
+                        .unwrap();
+                    entries[id].queued = true;
+                    entries[id].deferred = false;
+                }
                 let selected = |n: usize| {
                     kinds
                         .into_iter()
@@ -246,10 +256,16 @@ fn check_history(steps: &[(u8, usize, u8)]) {
                         .collect::<Vec<_>>()
                 };
                 let (q, f) = (selected(0), selected(3));
-                choose_uploads(&db, &q, &f);
+                match &stale {
+                    Some(view) => db.set_sync_uploads(&view.revision, &q, &f).unwrap(),
+                    None => choose_uploads(&db, &q, &f),
+                };
                 future = kinds.map(|k| f.contains(&k));
                 for (i, e) in entries.iter_mut().enumerate() {
-                    e.approved = e.queued && q.contains(&kinds[i / 2]);
+                    let kind = &kinds[i / 2];
+                    // The late edit was never counted. Only the future set covers it.
+                    let late = stale.is_some() && i == id;
+                    e.approved = e.queued && q.contains(kind) && (!late || f.contains(kind));
                     e.held = e.queued && !e.approved;
                 }
             }
@@ -335,7 +351,10 @@ fn check_history(steps: &[(u8, usize, u8)]) {
 }
 
 proptest::proptest! {
-    #![proptest_config(proptest::test_runner::Config::with_cases(8))]
+    // Eight histories keep the timed run short. Set UPLOAD_MODEL_CASES for a longer search.
+    #![proptest_config(proptest::test_runner::Config::with_cases(
+        std::env::var("UPLOAD_MODEL_CASES").ok().and_then(|n| n.parse().ok()).unwrap_or(8)
+    ))]
     #[test]
     fn upload_choices_match_an_independent_model(
         steps in proptest::collection::vec((0u8..9,0usize..6,0u8..64),5..16)
@@ -565,6 +584,266 @@ fn destination_and_queue_versions_are_part_of_the_decision() {
     assert!(db.set_sync_uploads(&grant.revision, &[Forum], &[]).is_err());
     reviewed(&db, denied);
     assert_eq!(db.outbox_len().unwrap(), 1);
+}
+
+#[test]
+fn an_edit_queued_after_the_preview_keeps_the_choice_and_waits_for_its_own_review() {
+    let db = linked();
+    ask(&db, "counted");
+    let seen = db.sync_upload_preview().unwrap();
+    let counted = category(&seen, Forum).queued;
+    ask(&db, "later");
+    db.patch_record_facet("session", "s", "example", &json!({"n":1}), 1)
+        .unwrap();
+    let total = category(&db.sync_upload_preview().unwrap(), Forum).queued;
+    assert!(total > counted);
+
+    let grant = db.set_sync_uploads(&seen.revision, &[Forum], &[]).unwrap();
+    assert_eq!(category(&grant, Forum).queued, total);
+    assert_eq!(category(&grant, Forum).approved, counted);
+    assert_eq!(category(&grant, Sessions).approved, 0);
+    let sent = AtomicUsize::new(0);
+    let reply = reviewed(&db, |_, _, bytes| {
+        let request: SyncPushRequest = serde_json::from_slice(&bytes).unwrap();
+        sent.fetch_add(request.ops.len(), Ordering::SeqCst);
+        receipt(&bytes)
+    });
+    assert!(reply.write_error.is_none());
+    assert_eq!(sent.load(Ordering::SeqCst) as u64, counted);
+    assert!(!db.has_approved_ops().unwrap());
+    let rest = db.sync_upload_preview().unwrap();
+    assert_eq!(category(&rest, Forum).queued, total - counted);
+    assert_eq!(category(&rest, Forum).approved, 0);
+
+    // The same choice with the future set covers the edit that arrived late.
+    ask(&db, "third");
+    let both = db
+        .set_sync_uploads(&rest.revision, &[Forum], &[Forum])
+        .unwrap();
+    assert_eq!(
+        category(&both, Forum).approved,
+        category(&both, Forum).queued
+    );
+    assert!(category(&both, Forum).queued > total - counted);
+}
+
+#[test]
+fn a_preview_id_cannot_claim_edits_it_never_counted() {
+    let db = linked();
+    ask(&db, "counted");
+    let seen = db.sync_upload_preview().unwrap();
+    let high = i64::from_str_radix(&seen.revision[..16], 16).unwrap();
+    for claim in [high + 1, i64::MAX, 0] {
+        let forged = format!("{claim:016x}{}", &seen.revision[16..]);
+        assert!(db.set_sync_uploads(&forged, &[Forum], &[]).is_err());
+    }
+    for bad in ["", "g", &seen.revision[1..], &seen.revision.to_uppercase()] {
+        assert!(db.set_sync_uploads(bad, &[Forum], &[]).is_err());
+    }
+    // A repair below the high-water voids the ID. A newer edit does not.
+    ask(&db, "later");
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE _vapor_outbox SET envelope_json=envelope_json WHERE local_seq=?1",
+            &[high.into()],
+        )
+        .unwrap();
+    assert!(db.set_sync_uploads(&seen.revision, &[Forum], &[]).is_err());
+    assert!(!db.has_approved_ops().unwrap());
+}
+
+// A store that ran an earlier build keeps its table and compiled objects.
+// Each open must replace the views and triggers, and add the column.
+#[test]
+fn an_earlier_upload_schema_is_replaced_at_open() {
+    let conn = crate::SqliteConn::open_in_memory().unwrap();
+    crate::migrate(&conn).unwrap();
+    conn.exec_batch(
+        "DROP TRIGGER trg_upload_repair; DROP TRIGGER trg_upload_reuse;
+         DROP VIEW _vapor_upload_dispatch; DROP VIEW _vapor_upload_selection;
+         DROP VIEW _vapor_mission_answers; DROP TABLE _vapor_upload_grant;
+         CREATE TABLE _vapor_upload_grant (
+            id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT,
+            generation TEXT NOT NULL DEFAULT (hex(randomblob(32))),
+            changes INTEGER NOT NULL DEFAULT 0, through INTEGER NOT NULL DEFAULT 0,
+            queued INTEGER NOT NULL DEFAULT 0, future INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO _vapor_upload_grant(id,future) VALUES(1,2);
+         INSERT INTO _vapor_meta VALUES('sync_review_required','1');
+         CREATE TRIGGER trg_upload_reuse AFTER INSERT ON _vapor_outbox
+         BEGIN UPDATE _vapor_upload_grant SET changes=changes+1; END;
+         CREATE TRIGGER trg_upload_ready AFTER INSERT ON _vapor_outbox BEGIN SELECT 1; END;
+         CREATE VIEW _vapor_upload_selection AS SELECT 1 AS stale;
+         CREATE VIEW _vapor_mission_answers AS SELECT 1 AS stale;
+         DELETE FROM _vapor_meta WHERE key='upload_schema';",
+    )
+    .unwrap();
+    let db = VaporStore::from_conn(conn, "writer").unwrap();
+    db.bind_sync_account("https://relay.invalid", "owner")
+        .unwrap();
+    ask(&db, "counted");
+    let seen = db.sync_upload_preview().unwrap();
+    ask(&db, "later");
+    db.set_sync_uploads(&seen.revision, &[Forum], &[Forum])
+        .unwrap();
+    ask(&db, "future");
+    let view = db.sync_upload_preview().unwrap();
+    assert_eq!(
+        category(&view, Forum).approved,
+        category(&view, Forum).queued
+    );
+    let guard = db.inner.lock().unwrap();
+    let stale = guard
+        .conn
+        .query(
+            "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%upload%' AND sql LIKE '%stale%'
+             OR name='_vapor_mission_answers' AND sql LIKE '%stale%'
+             OR name='trg_upload_ready' AND sql NOT LIKE '%_vapor_upload_selection%'",
+            &[],
+        )
+        .unwrap()[0]
+        .get_i64(0);
+    assert_eq!(stale, 0);
+}
+
+// A pin written by the previous release keeps working, whatever its shape.
+#[test]
+fn a_pin_from_an_earlier_release_binds_again_and_keeps_a_replica_sending() {
+    let db = VaporStore::open_in_memory("writer").unwrap();
+    let pin = json!(["https://relay.invalid/base", "auth0|abc def"]).to_string();
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .execute(
+            "INSERT INTO _vapor_meta VALUES('sync_account',?1)",
+            &[pin.as_str().into()],
+        )
+        .unwrap();
+    db.bind_sync_account("https://relay.invalid/base", "auth0|abc def")
+        .unwrap();
+    assert_eq!(
+        db.bind_sync_account("https://relay.invalid/base", "other")
+            .unwrap_err(),
+        crate::OTHER_SYNC_ACCOUNT
+    );
+    // A replica that never adopted review sends as the previous release did.
+    ask(&db, "private");
+    assert!(db.has_sendable_ops().unwrap());
+    // Review cannot name this destination, so it reports that and approves nothing.
+    let view = db.sync_upload_preview().unwrap();
+    assert!(view.account.is_none());
+    assert_eq!(
+        db.set_sync_uploads(&view.revision, &[Forum], &[])
+            .unwrap_err(),
+        crate::replication::UPLOADS_UNLINKED
+    );
+}
+
+#[test]
+fn a_new_pin_accepts_printable_identifiers_and_a_named_loopback() {
+    for id in ["auth0|abc", "dGVzdA==/x", "acct_0123"] {
+        let db = VaporStore::open_in_memory("writer").unwrap();
+        db.bind_sync_account("http://localhost:8787", id).unwrap();
+        ask(&db, "private");
+        let view = db.sync_upload_preview().unwrap();
+        assert_eq!(view.account.as_deref(), Some(id));
+        assert_eq!(view.origin.as_deref(), Some("http://localhost:8787"));
+    }
+    for id in ["", "a b", "a\u{1b}[0m", "caf\u{e9}", &"a".repeat(257)] {
+        let db = VaporStore::open_in_memory("writer").unwrap();
+        assert!(db.bind_sync_account("https://relay.invalid", id).is_err());
+    }
+}
+
+// A bound host waits for the relay to accept an answer choice. A held Forum
+// upload never reaches the relay, so the wait would never end.
+#[test]
+fn a_held_answer_choice_counts_as_local_until_forum_uploads_are_approved() {
+    let db = linked();
+    let id = ask(&db, "Which?");
+    db.forum_answer_question(&id, "blue", "Use blue", true, 2)
+        .unwrap();
+    let other: SyncChange = serde_json::from_value(json!({
+        "serverSeq":3,"namespace":"plugin:forum","table":"questions","pk":id,"op":"upsert",
+        "hlc":HlcStamp::format(4_000_000_000_000, 0, "0123456789abcdef"),
+        "envelope":{"project":"demo","id":id,"audience":"owner","author":"agent",
+                    "question":"Which?","answer":"Use green","answered_by":"green",
+                    "created_at_secs":1,"updated_at_secs":3}
+    }))
+    .unwrap();
+    db.apply_remote_changes(&[other], 1).unwrap();
+    let state = db.forum_answer_state("demo", &id).unwrap();
+    let green = state.selected_id.clone().unwrap();
+    let blue = state
+        .revisions
+        .iter()
+        .find(|r| r.answered_by == "blue")
+        .unwrap()
+        .id
+        .clone();
+    let pick = |from: &str, to: &str, time| {
+        let version = db.forum_answer_state("demo", &id).unwrap().version;
+        db.forum_select_answer("demo", &id, from, &version, to, time)
+    };
+
+    // Held: nothing will arrive, so the choice is local and a Mission can read it.
+    db.sync_upload_preview().unwrap();
+    pick(&green, &blue, 4).unwrap();
+    assert_eq!(
+        db.mission_question_answer("demo", &id).unwrap().as_deref(),
+        Some("Use blue")
+    );
+
+    // Approved for upload: the choice waits for the relay, as before review existed.
+    choose_uploads(&db, &[Forum], &[Forum]);
+    assert_eq!(db.mission_question_answer("demo", &id).unwrap(), None);
+    assert_eq!(
+        pick(&blue, &green, 5).unwrap_err(),
+        "Sync the pending answer before choosing a revision."
+    );
+    db.pause_sync_uploads().unwrap();
+    pick(&blue, &green, 6).unwrap();
+}
+
+// A thread replaced after the choice waits with the future set. Its queued
+// post must wait with it, never arrive at the relay without a thread.
+#[test]
+fn a_queued_reply_waits_for_a_parent_that_left_the_approved_set() {
+    let db = linked();
+    let (thread, _) = db
+        .forum_post("p", None, "Title", "agent", "first", 1)
+        .unwrap();
+    choose_uploads(&db, &[Forum], &[]);
+    assert!(db.has_approved_ops().unwrap());
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE plugin_forum__threads SET title='Renamed' WHERE id=?1",
+            &[thread.id.as_str().into()],
+        )
+        .unwrap();
+    let pending = db
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .query(
+            "SELECT table_name FROM _vapor_upload_dispatch JOIN _vapor_outbox USING(local_seq)",
+            &[],
+        )
+        .unwrap();
+    assert!(
+        pending.is_empty(),
+        "a reply would upload without its thread"
+    );
+    reviewed(&db, denied);
+    choose_uploads(&db, &[Forum], &[]);
+    assert!(db.has_approved_ops().unwrap());
 }
 
 // spec[verify sync.never.prompt]

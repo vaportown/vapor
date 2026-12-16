@@ -134,6 +134,28 @@ where
     Ok(cfg)
 }
 
+/// The line logged when the relay starts, so the log shows which mode this host runs in.
+fn relay_notice(content: bool) -> &'static str {
+    if content {
+        "--relay-content lets the relay read live prompts, paths, and other content. Restart without it to share status only."
+    } else {
+        "this host shares status only through the relay. Remote dispatch, Forum answers, and Mission steering need --relay-content."
+    }
+}
+
+#[test]
+fn relay_start_logs_one_line_for_either_mode() {
+    let status = relay_notice(false);
+    assert!(status.contains("shares status only"), "{status}");
+    assert!(status.contains("--relay-content"), "{status}");
+    let content = relay_notice(true);
+    assert!(content.contains("read live prompts"), "{content}");
+    assert_ne!(status, content);
+    for line in [status, content] {
+        assert!(!line.contains('\n'));
+    }
+}
+
 #[test]
 fn relay_content_requires_a_separate_explicit_choice() {
     let parse = |args: &[&str]| parse_args(args.iter().map(|a| a.to_string()));
@@ -375,11 +397,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
         let mut activity = state.sync_activity();
         activity.relay_enabled = true;
         activity.relay_content = cfg.relay_content;
-        if cfg.relay_content {
-            eprintln!(
-                "vapord: --relay-content lets the relay read live prompts, paths, and other content. Restart without it to share status only."
-            );
-        }
+        eprintln!("vapord: {}", relay_notice(cfg.relay_content));
     }
     let plugins_dir = cfg
         .plugins_dir

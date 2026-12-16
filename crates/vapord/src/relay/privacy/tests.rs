@@ -159,7 +159,92 @@ fn invalid_routing_ids_are_never_rewritten_to_colliding_keys() {
     }
     let mut foreign = pool.accounts[0].clone();
     foreign.host_id = Some(HostId("another-host".into()));
-    assert!(VIEW.account(foreign).is_none());
+    assert!(VIEW.account(foreign, "private-laptop.invalid").is_none());
+}
+
+// An enrollment from before the installation ID names this computer by its
+// hostname. `local_enrollment` treats it as local, so discovery must too.
+#[test]
+fn a_harness_enrolled_under_the_local_hostname_is_published_under_the_host_id() {
+    const HOSTNAME: &str = "private-laptop.invalid";
+    let (_, pool) = changing_private_text("");
+    let mut expected = VIEW.account(pool.accounts[0].clone(), HOSTNAME).unwrap();
+    expected.host_id = Some(HostId(VIEW.host.into()));
+    for (host, pin, published_pin) in [
+        (Some(HOSTNAME), None, None),
+        (Some(VIEW.host), Some(HOSTNAME), Some(VIEW.host)),
+        (None, Some("local"), Some(VIEW.host)),
+        (Some(HOSTNAME), Some(VIEW.host), Some(VIEW.host)),
+        // A pin to another computer is not this host's to publish.
+        (Some(HOSTNAME), Some("another-host"), None),
+    ] {
+        let mut row = pool.accounts[0].clone();
+        row.host_id = host.map(|id| HostId(id.into()));
+        row.pinned_host = pin.map(|id| HostId(id.into()));
+        assert!(
+            vapor_providers::host_identity::local_enrollment(
+                &row,
+                Some(&HostId(VIEW.host.into())),
+                HOSTNAME
+            ) || pin == Some("another-host")
+        );
+        let mut want = expected.clone();
+        want.host_id = host.map(|_| HostId(VIEW.host.into()));
+        want.pinned_host = published_pin.map(|id| HostId(id.into()));
+        let published = VIEW.account(row, HOSTNAME);
+        assert_eq!(published, Some(want), "{host:?} {pin:?}");
+        let wire = serialize_remote_message(&published).unwrap();
+        assert!(!wire.contains("private-laptop"), "{wire}");
+        assert!(!wire.contains("\"local\""), "{wire}");
+    }
+    // Discovery, events, and the command reply read the daemon's hostname.
+    let hostname = crate::state::local_hostname();
+    let mut legacy = pool.clone();
+    legacy.accounts[0].host_id = Some(HostId(hostname.clone()));
+    legacy.accounts[0].pinned_host = Some(HostId(hostname));
+    let snapshot = VIEW.pool(legacy.clone());
+    assert_eq!(snapshot.accounts.len(), pool.accounts.len());
+    for field in [
+        &snapshot.accounts[0].host_id,
+        &snapshot.accounts[0].pinned_host,
+    ] {
+        assert_eq!(field.as_ref().map(|id| id.0.as_str()), Some(VIEW.host));
+    }
+    assert_eq!(
+        VIEW.event(PoolEvent::AccountUpdated(legacy.accounts[0].clone())),
+        Some(PoolEvent::AccountUpdated(snapshot.accounts[0].clone()))
+    );
+    assert_eq!(
+        Reply::Account.project(VIEW, json!(legacy.accounts[0])),
+        Some(json!(snapshot.accounts[0]))
+    );
+}
+
+#[test]
+fn a_session_recorded_under_the_local_hostname_is_published_under_the_host_id() {
+    const HOSTNAME: &str = "private-laptop.invalid";
+    let (mut task, _) = changing_private_text("");
+    task.host_id = Some(HostId(VIEW.host.into()));
+    let expected = VIEW.task(task.clone(), HOSTNAME).unwrap();
+    task.host_id = Some(HostId(HOSTNAME.into()));
+    let published = VIEW.task(task.clone(), HOSTNAME);
+    assert_eq!(published, Some(expected.clone()));
+    assert!(
+        !serialize_remote_message(&published)
+            .unwrap()
+            .contains("private-laptop")
+    );
+    task.host_id = Some(HostId("another-host".into()));
+    assert_eq!(VIEW.task(task.clone(), HOSTNAME), None);
+    task.host_id = Some(HostId(crate::state::local_hostname()));
+    assert_eq!(
+        VIEW.tasks(vec![task.clone()]),
+        std::slice::from_ref(&expected)
+    );
+    assert_eq!(
+        VIEW.event(PoolEvent::TaskUpdated(task)),
+        Some(PoolEvent::TaskUpdated(expected))
+    );
 }
 
 #[test]
@@ -171,6 +256,26 @@ fn wrapper_lease_hostnames_stay_local_without_losing_active_leases() {
         assert_eq!(
             VIEW.lease(pool.leases[0].clone(), "private-laptop.invalid"),
             Some(expected.clone())
+        );
+    }
+    // The wrapper and the daemon can read different forms of one name.
+    for (wrapper, daemon) in [
+        ("private-laptop.local", "private-laptop"),
+        ("private-laptop", "private-laptop.local"),
+        ("Private-Laptop.local", "private-laptop"),
+        ("private-laptop.corp.example.com", "private-laptop"),
+        ("private-laptop", "private-laptop.corp.example.com"),
+        ("private-laptop.corp.example.com", "private-laptop.local"),
+        (
+            "private-laptop.corp.example.com.",
+            "PRIVATE-LAPTOP.Corp.Example.Com",
+        ),
+    ] {
+        pool.leases[0].host_id = HostId(wrapper.into());
+        assert_eq!(
+            VIEW.lease(pool.leases[0].clone(), daemon),
+            Some(expected.clone()),
+            "{wrapper} on {daemon}"
         );
     }
     pool.leases[0].host_id = HostId(crate::state::local_hostname());
@@ -199,6 +304,29 @@ fn a_lease_that_names_another_host_is_never_published_as_this_hosts() {
         assert!(
             VIEW.event(PoolEvent::LeaseAcquired(pool.leases[0].clone()))
                 .is_none()
+        );
+    }
+    // A shared prefix, a shared domain, or the same label in another domain
+    // names a different computer.
+    for (wrapper, daemon) in [
+        ("private-laptop2", "private-laptop"),
+        ("private-laptop2.local", "private-laptop.local"),
+        ("private-laptop", "private-laptop2"),
+        ("private", "private-laptop"),
+        ("laptop.invalid", "private-laptop.invalid"),
+        (".local", "private-laptop.local"),
+        (
+            "private-laptop.other.example",
+            "private-laptop.corp.example.com",
+        ),
+        ("private-laptop", ""),
+        ("192.168.1.5", "192.168.1.7"),
+    ] {
+        pool.leases[0].host_id = HostId(wrapper.into());
+        assert_eq!(
+            VIEW.lease(pool.leases[0].clone(), daemon),
+            None,
+            "{wrapper} on {daemon}"
         );
     }
 }
@@ -321,6 +449,53 @@ async fn invalid_success_and_fuel_keys_must_not_publish_untyped_values() {
             .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&wire).unwrap()["status"], 502);
         assert!(!wire.contains("private"));
+    }
+}
+
+// The fuel pool routes answer a stale revision with 409 and the host's own
+// sentence. The remote client needs the conflict, and none of that text.
+#[tokio::test]
+async fn a_fuel_pool_conflict_keeps_its_status_and_none_of_the_host_text() {
+    use axum::http::StatusCode;
+    let refuse = |status: StatusCode| {
+        move || async move {
+            (
+                status,
+                axum::Json(json!({"error":"private /Users/dev/vapor.db revision 7",
+                    "id":"private-pool","detail":["private"]})),
+            )
+        }
+    };
+    let router = Router::new()
+        .route(
+            "/v1/fuel-pools/commands",
+            axum::routing::post(refuse(StatusCode::CONFLICT)),
+        )
+        .route("/v1/fuel-pools/stale", get(refuse(StatusCode::CONFLICT)))
+        .route("/v1/fuel-pools/missing", get(refuse(StatusCode::NOT_FOUND)))
+        .route("/v1/snapshot", get(refuse(StatusCode::CONFLICT)));
+    for (method, path, status, conflict) in [
+        ("POST", "/v1/fuel-pools/commands", 409, true),
+        // A read changes nothing, so its conflict keeps the general sentence.
+        ("GET", "/v1/fuel-pools/stale", 409, false),
+        ("GET", "/v1/fuel-pools/missing", 404, false),
+        ("GET", "/v1/snapshot", 409, false),
+    ] {
+        let request = json!({"type":"rpc_request","request_id":"wire","method":method,
+            "path":path,"body":{"id":"demo","expected_revision":1}});
+        let wire = handle_incoming_text(&router, &request.to_string(), VIEW)
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(reply["status"], status, "{path}");
+        assert_eq!(
+            reply["body"]["error"] == FUEL_POOL_CONFLICT,
+            conflict,
+            "{path}"
+        );
+        assert_eq!(reply["body"].as_object().unwrap().len(), 1, "{path}");
+        assert!(!wire.contains("private"), "{path}");
+        assert!(!wire.contains("revision"), "{path}");
     }
 }
 

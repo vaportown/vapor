@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS _vapor_upload_grant (
     generation TEXT NOT NULL DEFAULT (hex(randomblob(32))),
     changes INTEGER NOT NULL DEFAULT 0 CHECK(typeof(changes)='integer'),
     through INTEGER NOT NULL DEFAULT 0 CHECK(through>=0),
+    seen INTEGER NOT NULL DEFAULT 0,
     queued INTEGER NOT NULL DEFAULT 0 CHECK(queued BETWEEN 0 AND 7),
     future INTEGER NOT NULL DEFAULT 0 CHECK(future BETWEEN 0 AND 7)
 );
@@ -30,13 +31,16 @@ CREATE TABLE IF NOT EXISTS _vapor_upload_ready (
     local_seq INTEGER PRIMARY KEY REFERENCES _vapor_outbox(local_seq) ON DELETE CASCADE
 );
 
--- The preview includes the sequence high-water and counts. In-place repairs
--- can change a queued payload without changing either one. Invalidate the
--- preview and withhold any previously reviewed version of that record.
+-- A preview covers the edits at or below its sequence high-water, and `seen`
+-- is the highest one issued. An edit queued later belongs to no preview, so
+-- it leaves each one valid. An in-place repair or a reused sequence at or
+-- below `seen` changes what a preview counted. Invalidate every preview and
+-- withhold any previously reviewed version of that record.
 CREATE TRIGGER IF NOT EXISTS trg_upload_repair AFTER UPDATE ON _vapor_outbox
 WHEN EXISTS (SELECT 1 FROM _vapor_upload_grant)
 BEGIN
-    UPDATE _vapor_upload_grant SET changes=changes+1;
+    UPDATE _vapor_upload_grant SET changes=changes+1
+        WHERE OLD.local_seq<=seen OR NEW.local_seq<=seen;
     INSERT OR IGNORE INTO _vapor_upload_skip
         SELECT json_array(NEW.namespace,NEW.table_name,NEW.pk) FROM _vapor_upload_grant
         WHERE OLD.local_seq<=through OR NEW.local_seq<=through;
@@ -47,7 +51,7 @@ BEGIN
     INSERT OR IGNORE INTO _vapor_upload_skip
         SELECT json_array(NEW.namespace,NEW.table_name,NEW.pk) FROM _vapor_upload_grant
         WHERE NEW.local_seq<=through;
-    UPDATE _vapor_upload_grant SET changes=changes+1;
+    UPDATE _vapor_upload_grant SET changes=changes+1 WHERE NEW.local_seq<=seen;
 END;
 
 -- Category bits are UploadKind in replication/uploads.rs. Unknown tables and
@@ -106,6 +110,14 @@ SELECT q.local_seq, CASE WHEN q.source IS NULL THEN 0 ELSE q.category END AS cat
         AND q.source IS NOT NULL
         AND q.record NOT IN (SELECT record FROM _vapor_upload_skip)
         AND q.source NOT IN (SELECT record FROM _vapor_upload_skip)
+        -- A reply, answer, or facet waits while its parent's own queued edit
+        -- waits, so the relay never receives a child without its parent.
+        AND NOT EXISTS (SELECT 1 FROM _vapor_outbox p
+            WHERE q.source<>q.record AND p.local_seq<>q.local_seq
+            AND p.namespace=json_extract(q.source,'$[0]')
+            AND p.table_name=json_extract(q.source,'$[1]')
+            AND p.pk=json_extract(q.source,'$[2]')
+            AND (q.category & CASE WHEN p.local_seq<=g.through THEN g.queued ELSE g.future END)=0)
         AND (q.local_seq<=g.through OR NOT EXISTS
             (SELECT 1 FROM _vapor_sync_conflicts WHERE rebase_seq=q.local_seq))) AS approved
 FROM _vapor_upload_sources q JOIN _vapor_upload_grant g ON g.id=1;

@@ -437,11 +437,15 @@ impl VaporStore {
             }
             // A second edit coalesces the first out of the outbox. Never
             // condition a choice on a version the relay may never receive.
+            // A held edit never reaches the relay, so the store is local for
+            // this question until the person approves Forum uploads.
             if !conn
                 .query_cached(
                     "SELECT 1 FROM _vapor_outbox WHERE namespace='plugin:forum'
                  AND table_name='questions' AND pk=?1 AND EXISTS
-                 (SELECT 1 FROM _vapor_meta WHERE key='sync_account')",
+                 (SELECT 1 FROM _vapor_meta WHERE key='sync_account')
+                 AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
+                    OR local_seq IN (SELECT local_seq FROM _vapor_upload_dispatch))",
                     &[question_id.into()],
                 )?
                 .is_empty()

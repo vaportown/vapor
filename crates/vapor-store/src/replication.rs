@@ -42,7 +42,10 @@ use push::{MAX_PUSH, make_push, pack_push};
 use push::{icon_digest, push, verify_bytes};
 pub(crate) use queue::queued_op;
 pub use queue::{SyncIssue, SyncQueueStatus};
-pub use uploads::{UploadCategory, UploadKind, UploadPreview};
+pub use uploads::{
+    UPLOADS_CHANGED, UPLOADS_ENCRYPTED, UPLOADS_MOVED, UPLOADS_UNLINKED, UploadCategory,
+    UploadKind, UploadPreview,
+};
 
 /// Desktop account sync. A fresh or upgraded store can pull before the
 /// person approves any uploads, including edits queued by older clients.

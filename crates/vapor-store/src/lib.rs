@@ -191,6 +191,10 @@ struct StoreInner {
     fuel_previews: fuel_field::Previews,
 }
 
+/// The refusal for a store pinned to another relay or account. A caller can
+/// tell it from a storage failure, which says nothing about the account.
+pub const OTHER_SYNC_ACCOUNT: &str = "this database belongs to a different sync account or relay";
+
 // Replace the trigger atomically. Keep the v2 marker so an older installation
 // reuses these triggers without installing a second, conflicting one.
 fn migrate_forum_clocks(conn: &SqliteConn) -> Result<(), String> {
@@ -232,6 +236,7 @@ fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
     for sql in before_price_basis.split('\0') {
         conn.exec_batch(sql)?;
     }
+    replication::uploads::migrate(conn)?;
     missions::migrate_price_basis(conn)?;
     replication::prepare_icon_recovery(conn)?;
     for sql in before_landings.split('\0') {
@@ -1053,11 +1058,25 @@ impl VaporStore {
 
     /// Pins this local store to its relay origin and subscription account before sending any bytes.
     pub fn bind_sync_account(&self, origin: &str, account: &str) -> Result<(), String> {
+        let key = serde_json::to_string(&(origin, account)).map_err(|e| e.to_string())?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            // The usual cycle finds its own pin and takes no write lock. A pin
+            // from an earlier release stays valid whatever its shape.
+            let _snapshot = guard.conn.read_snapshot()?;
+            let pin = guard.conn.query_cached(
+                "SELECT value=?1 FROM _vapor_meta WHERE key='sync_account'",
+                &[SqlVal::from(key.as_str())],
+            )?;
+            match pin.first().map(|r| r.get_i64(0)) {
+                Some(1) => return Ok(()),
+                Some(_) => return Err(OTHER_SYNC_ACCOUNT.into()),
+                None => {}
+            }
+        }
         if !replication::uploads::account_id(account) {
             return Err("The relay returned an account ID that Vapor cannot use.".into());
         }
-        let key = serde_json::to_string(&(origin, account)).map_err(|e| e.to_string())?;
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
             conn.execute(
                 "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES('sync_account',?1)",
@@ -1071,7 +1090,7 @@ impl VaporStore {
                 .first()
                 .is_none_or(|r| r.get_string(0) != key)
             {
-                return Err("this database belongs to a different sync account or relay".into());
+                return Err(OTHER_SYNC_ACCOUNT.into());
             }
             Ok(())
         })

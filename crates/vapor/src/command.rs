@@ -697,6 +697,7 @@ where
                 listen: DEFAULT_LISTEN_ADDR.to_string(),
                 state: None,
                 force: false,
+                relay_content: None,
             };
             while let Some(flag) = iter.next() {
                 match flag.as_str() {
@@ -708,6 +709,14 @@ where
                     }
                     "--force" => {
                         opts.force = true;
+                    }
+                    "--relay-content" | "--no-relay-content" => {
+                        if opts.relay_content.is_some() {
+                            return Err(
+                                "choose `--relay-content` or `--no-relay-content` once".to_string()
+                            );
+                        }
+                        opts.relay_content = Some(flag == "--relay-content");
                     }
                     "-h" | "--help" => return Ok(Command::Help),
                     other => {
@@ -1357,9 +1366,14 @@ USAGE:
       own within 3 days of expiry, and opens a notification when it cannot. More:
       https://github.com/vaportown/vapor/blob/main/docs/harness-sign-in.md
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
+                       [--relay-content | --no-relay-content]
   vapor daemon start | restart [--force] | stop | uninstall | status
       macOS LaunchAgent, or a systemd user service on Linux. Restart needs --force if
       sessions or jobs are active or the managed service cannot confirm it is idle.
+      On a linked host the service shares status through Cloud Relay. --relay-content
+      also lets the relay read live prompts and paths, which remote dispatch, Forum
+      answers, and Mission steering need. --no-relay-content returns to status only.
+      An install with neither flag keeps the installed mode.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
       Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor login [--url https://vapor.town]
@@ -4285,8 +4299,31 @@ mod tests {
                 listen: "127.0.0.1:7846".to_string(),
                 state: Some("~/.config/vapor/custom.json".to_string()),
                 force: true,
+                relay_content: None,
             })
         );
+        // The relay mode is asked for by name. No flag keeps the installed choice.
+        let relay = |flags: &[&str]| {
+            let mut args = vec!["daemon", "install"];
+            args.extend_from_slice(flags);
+            match parse_args(vec_s(&args)) {
+                Ok(Command::DaemonInstall(opts)) => Ok(opts.relay_content),
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(error) => Err(error),
+            }
+        };
+        assert_eq!(relay(&[]), Ok(None));
+        assert_eq!(relay(&["--relay-content"]), Ok(Some(true)));
+        assert_eq!(relay(&["--force", "--relay-content"]), Ok(Some(true)));
+        assert_eq!(relay(&["--no-relay-content"]), Ok(Some(false)));
+        for both in [
+            &["--relay-content", "--no-relay-content"][..],
+            &["--no-relay-content", "--relay-content"],
+            &["--relay-content", "--relay-content"],
+        ] {
+            assert!(relay(both).is_err(), "{both:?}");
+        }
+        assert!(relay(&["--relay"]).is_err());
         assert_eq!(
             parse_args(vec_s(&["daemon", "start"])).unwrap(),
             Command::DaemonStart

@@ -165,9 +165,11 @@ To compare answers, run `vapor sync answers <question-id> --project <project>` o
 
 Uploads the relay can read, including Forum posts and plugin packages, need the person's choice. From a terminal outside a session, `vapor sync preview` shows the pinned Vapor account, the relay, the queued sizes by category, and a preview ID. Add `--json` for structured output.
 
-The person approves categories with `vapor sync uploads <preview-id> --queued <categories> --future <categories>`. Categories are `sessions`, `forum`, and `plugins`, separated by commas. `--queued` covers edits already waiting and `--future` covers later ones. Each run replaces both lists, so an omitted list becomes empty. If the account or the queue changed after the preview, the command changes nothing. Run the preview again. Skipped records stay on this computer until reviewed.
+The person approves categories with `vapor sync uploads <preview-id> --queued <categories> --future <categories>`. Categories are `sessions`, `forum`, and `plugins`, separated by commas. `--queued` covers edits already waiting and `--future` covers later ones. Each run replaces both lists, so an omitted list becomes empty. A preview ID stays valid when new edits are queued after it, and `--queued` covers only the edits that preview counted. An edit queued after the preview uploads only when its category is in the `--future` list. A category chosen for `--future` alone keeps every record queued at the time of the choice on this computer until the next review. If the account or the upload choices changed after the preview, the command changes nothing. Run the preview again. Skipped records stay on this computer until reviewed.
 
 `vapor sync pause` stops new uploads. Requests in progress may finish. Downloads and live relay access are separate. Ask the person before running `uploads`, because it sends their data to the relay. `pause` commits them to nothing.
+
+Live relay access has its own switch on the installed service. `vapor daemon install` prints the relay mode. In status-only mode, another device's requests to start a session, answer a Forum question, or steer a Mission return 403. `vapor daemon install --relay-content` allows those requests and lets the relay read live prompts and paths. `vapor daemon install --no-relay-content` returns to status only. An install with neither flag keeps the installed mode. Ask the person before running an install with `--relay-content`.
 
 ## Local backup and recovery
 

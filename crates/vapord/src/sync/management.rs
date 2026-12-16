@@ -9,12 +9,15 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     middleware,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use vapor_store::VaporStore;
-use vapor_store::replication::{UploadKind, UploadPreview};
+use vapor_store::replication::{
+    UPLOADS_CHANGED, UPLOADS_ENCRYPTED, UPLOADS_MOVED, UPLOADS_UNLINKED, UploadKind, UploadPreview,
+};
 
 #[derive(Default, Clone, Serialize)]
 pub(crate) struct Activity {
@@ -70,12 +73,42 @@ async fn preview(State(state): State<DaemonState>) -> Result<Json<UploadPreview>
         .map(Json)
 }
 
+/// Name the cause of a refused choice so the caller can say what to do next.
+/// The code is the entire reply. Store and SQLite error text stays here.
+fn refusal(error: &str) -> (StatusCode, &'static str) {
+    match error {
+        UPLOADS_CHANGED => (StatusCode::CONFLICT, "stale"),
+        UPLOADS_UNLINKED => (StatusCode::CONFLICT, "unlinked"),
+        UPLOADS_ENCRYPTED => (StatusCode::GONE, "encrypted"),
+        UPLOADS_MOVED => (StatusCode::SERVICE_UNAVAILABLE, "moved"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+    }
+}
+
+const UPLOADS_UNREADABLE: &str = "Vapor could not read the upload choices. Try again.";
+
+/// Status names a missing preview with one of the store's fixed sentences,
+/// or with a sentence that carries no store or SQLite text.
+fn preview_problem(error: &str) -> &'static str {
+    [
+        UPLOADS_CHANGED,
+        UPLOADS_UNLINKED,
+        UPLOADS_ENCRYPTED,
+        UPLOADS_MOVED,
+    ]
+    .into_iter()
+    .find(|known| *known == error)
+    .unwrap_or(UPLOADS_UNREADABLE)
+}
+
 // An approval replaces the entire choice for this account. An old queue
-// view cannot grant access to records that arrived in the meantime.
+// view cannot grant access to records that arrived in the meantime: the
+// choice is accepted for the edits that view counted, and a later record
+// follows the future set or waits for the next review.
 async fn choose(
     State(state): State<DaemonState>,
     Json(choice): Json<UploadChoice>,
-) -> Result<Json<UploadPreview>, StatusCode> {
+) -> Result<Json<UploadPreview>, Response> {
     let unique = |items: &[UploadKind]| {
         items.len() <= 3
             && items
@@ -91,13 +124,21 @@ async fn choose(
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into_response());
     }
-    let saved = with_store(state.clone(), move |store| {
-        Ok(store.set_sync_uploads(&choice.revision, &choice.queued, &choice.future))
+    let store = state.clone();
+    let saved = crate::blocking::run(move || {
+        store
+            .vapor_store()
+            .map_err(|e| e.to_string())?
+            .set_sync_uploads(&choice.revision, &choice.queued, &choice.future)
     })
-    .await?
-    .map_err(|_| StatusCode::CONFLICT)?;
+    .await
+    .unwrap_or_else(|_| Err(String::new()))
+    .map_err(|error| {
+        let (status, code) = refusal(&error);
+        (status, Json(json!({ "code": code }))).into_response()
+    })?;
     state.sync_wake().notify_one();
     Ok(Json(saved))
 }
@@ -136,7 +177,11 @@ async fn status(
     let activity = state.sync_activity().clone();
     with_store(state, move |store| {
         let queue = store.sync_queue_status()?;
-        let uploads = store.sync_upload_preview()?;
+        // A preview that cannot be read must not hide the queue and its issues.
+        let (uploads, uploads_problem) = match store.sync_upload_preview() {
+            Ok(view) => (Some(view), None),
+            Err(error) => (None, Some(preview_problem(&error))),
+        };
         let mut issues = store.sync_issues_after(page.after, 101)?;
         let next_after = (issues.len() > 100).then(|| issues[99].local_seq);
         issues.truncate(100);
@@ -145,7 +190,8 @@ async fn status(
             (questions.len() > 100).then(|| questions[99].question_id.clone());
         questions.truncate(100);
         Ok(Json(json!({
-            "activity": activity, "queue": queue, "uploads": uploads,
+            "activity": activity, "queue": queue,
+            "uploads": uploads, "uploads_problem": uploads_problem,
             "issues": issues, "next_after": next_after,
             "unresolved_answers": questions, "next_question_after": next_question_after
         })))
@@ -393,7 +439,7 @@ mod tests {
 
     // spec[verify ui.local.origin-check+2]
     #[tokio::test]
-    async fn upload_review_is_private_and_rejects_a_changed_queue() {
+    async fn upload_review_is_private_and_covers_only_the_previewed_queue() {
         let state = DaemonState::new(Default::default(), None, None);
         let app = crate::http::router_with_auth(state.clone(), Some("person".into()));
         let relay = crate::http::relay_router(state.clone());
@@ -437,7 +483,7 @@ mod tests {
         let preview = read(app.clone().oneshot(request("person", None)).await.unwrap()).await;
         assert_eq!(preview["account"], "owner");
         assert_ne!(before["revision"], preview["revision"]);
-        let mut choice = json!({"revision":preview["revision"],"queued":["forum"],"future":[]});
+        let choice = json!({"revision":preview["revision"],"queued":["forum"],"future":[]});
         for body in [None, Some(&choice)] {
             assert_eq!(
                 app.clone()
@@ -465,17 +511,8 @@ mod tests {
                     .is_success()
             );
         }
+        // A choice covers the edits its preview counted. Later edits wait.
         post(2);
-        assert_eq!(
-            app.clone()
-                .oneshot(request("person", Some(&choice)))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::CONFLICT
-        );
-        let fresh = read(app.clone().oneshot(request("person", None)).await.unwrap()).await;
-        choice["revision"] = fresh["revision"].clone();
         let updated = read(
             app.clone()
                 .oneshot(request("person", Some(&choice)))
@@ -490,7 +527,7 @@ mod tests {
             .find(|row| row["category"] == "forum")
             .unwrap();
         assert_eq!(forum["queued"], 4);
-        assert_eq!(forum["approved"], 4);
+        assert_eq!(forum["approved"], 2);
         assert_eq!(forum["future"], false);
         let bad = json!({"revision":updated["revision"],"queued":["forum"],"future":["unknown"]});
         assert!(
@@ -554,6 +591,186 @@ mod tests {
                 .iter()
                 .all(|row| row["approved"] == 0 && row["future"] == false)
         );
+    }
+
+    /// A daemon over a database file, so a test can change what the store reads.
+    struct Review {
+        dir: tempfile::TempDir,
+        state: DaemonState,
+        app: Router,
+    }
+
+    fn review(account: Option<&str>) -> Review {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(
+            Default::default(),
+            Some(dir.path().join("state.json")),
+            None,
+        );
+        let db = state.vapor_store().unwrap();
+        db.forum_post("project", None, "topic", "author", "private text", 1)
+            .unwrap();
+        if let Some(account) = account {
+            db.bind_sync_account("https://relay.invalid/", account)
+                .unwrap();
+        }
+        let app = crate::http::router_with_auth(state.clone(), Some("person".into()));
+        Review { dir, state, app }
+    }
+
+    impl Review {
+        fn sql(&self, statement: &str) {
+            vapor_store::sqlite_ffi::SqliteConn::open_file(&self.state.database_path().unwrap())
+                .unwrap()
+                .execute(statement, &[])
+                .unwrap();
+        }
+
+        // Windows refuses to move an open database, so the case cannot arise there.
+        fn move_database(&self) -> bool {
+            let path = self.state.database_path().unwrap();
+            std::fs::rename(&path, self.dir.path().join("moved.db")).is_ok()
+        }
+
+        async fn call(
+            &self,
+            request: axum::http::request::Builder,
+            body: Body,
+        ) -> (StatusCode, Value) {
+            let request = request
+                .header("host", "localhost")
+                .header("authorization", "Bearer person")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            let reply = self.app.clone().oneshot(request).await.unwrap();
+            let status = reply.status();
+            let bytes = to_bytes(reply.into_body(), 16384).await.unwrap();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        async fn revision(&self) -> Value {
+            let (status, view) = self
+                .call(Request::get("/v2/sync/uploads"), Body::empty())
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            view["revision"].clone()
+        }
+
+        async fn choose(&self, revision: &Value) -> (StatusCode, Value) {
+            let choice = json!({"revision":revision,"queued":["forum"],"future":[]});
+            self.call(
+                Request::post("/v2/sync/uploads"),
+                Body::from(choice.to_string()),
+            )
+            .await
+        }
+
+        async fn status(&self) -> (StatusCode, Value) {
+            self.call(Request::get("/v2/sync/status"), Body::empty())
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_choice_on_a_withdrawn_preview_is_refused_as_stale() {
+        let review = review(Some("owner"));
+        let revision = review.revision().await;
+        review
+            .state
+            .vapor_store()
+            .unwrap()
+            .pause_sync_uploads()
+            .unwrap();
+        assert_eq!(
+            review.choose(&revision).await,
+            (StatusCode::CONFLICT, json!({"code":"stale"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_choice_without_a_verified_destination_is_refused_as_unlinked() {
+        let review = review(None);
+        let revision = review.revision().await;
+        assert_eq!(
+            review.choose(&revision).await,
+            (StatusCode::CONFLICT, json!({"code":"unlinked"}))
+        );
+    }
+
+    // spec[verify sync.sealed.companion-cutover]
+    #[tokio::test]
+    async fn a_choice_after_the_encrypted_cutover_is_refused_as_encrypted() {
+        let review = review(Some("owner"));
+        review.sql("INSERT INTO _vapor_meta(key,value) VALUES ('sync_legacy_off','1')");
+        let revision = review.revision().await;
+        assert_eq!(
+            review.choose(&revision).await,
+            (StatusCode::GONE, json!({"code":"encrypted"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_choice_on_a_moved_database_is_refused_as_moved() {
+        let review = review(Some("owner"));
+        let revision = review.revision().await;
+        if !review.move_database() {
+            return;
+        }
+        assert_eq!(
+            review.choose(&revision).await,
+            (StatusCode::SERVICE_UNAVAILABLE, json!({"code":"moved"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_failure_during_a_choice_is_reported_as_busy() {
+        let review = review(Some("owner"));
+        let revision = review.revision().await;
+        review.sql("DROP TABLE _vapor_upload_grant");
+        assert_eq!(
+            review.choose(&revision).await,
+            (StatusCode::SERVICE_UNAVAILABLE, json!({"code":"busy"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_choice_wakes_the_sync_loop() {
+        use futures_util::FutureExt;
+        let review = review(Some("owner"));
+        let revision = review.revision().await;
+        assert!(review.state.sync_wake().notified().now_or_never().is_none());
+        assert_eq!(review.choose(&revision).await.0, StatusCode::OK);
+        assert!(review.state.sync_wake().notified().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_queue_when_the_upload_preview_fails() {
+        let broken = review(Some("owner"));
+        broken.sql("DROP TABLE _vapor_upload_grant");
+        let (status, page) = broken.status().await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page["uploads"].is_null());
+        assert_eq!(page["uploads_problem"], UPLOADS_UNREADABLE);
+        assert_eq!(page["queue"]["pending"], 2);
+        assert!(!page.to_string().contains("_vapor_upload_grant"));
+
+        let moved = review(Some("owner"));
+        let (status, page) = moved.status().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["uploads"]["account"], "owner");
+        assert!(page["uploads_problem"].is_null());
+        if !moved.move_database() {
+            return;
+        }
+        let (status, page) = moved.status().await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page["uploads"].is_null());
+        assert_eq!(page["uploads_problem"], UPLOADS_MOVED);
+        assert_eq!(page["queue"]["pending"], 2);
     }
 
     // spec[verify ui.local.origin-check+2]

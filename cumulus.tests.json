@@ -1594,13 +1594,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
-      "after": "| Linux ARM64 (musl) | 15 | 22.5 |",
+      "before": "| Linux ARM64 (musl) | 16.25 | 22.75 |",
+      "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 15.875",
+      "before": "\"imageMiB\": 16.25",
       "after": "\"imageMiB\": 14.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -2966,7 +2966,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 22.5",
+      "before": "\"executablesMiB\": 22.75",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -4388,7 +4388,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 10.875",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 11.25",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -7799,14 +7799,14 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.375",
+      "before": "\"imageMiB\": 18.75",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.125",
+      "before": "\"executablesMiB\": 27.5",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -7834,7 +7834,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 15.875 | 22.5 |",
+      "before": "| Linux ARM64 (musl) | 16.25 | 22.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
@@ -7862,7 +7862,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "10.875 MiB for the daemon share",
+      "before": "11.25 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"

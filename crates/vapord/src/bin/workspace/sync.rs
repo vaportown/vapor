@@ -19,7 +19,7 @@ use vapor_store::replication::exchange_reviewed as cycle;
 use vapord::DaemonState;
 #[cfg(test)]
 use vapord::relay::RelayConfig;
-use vapord::sync::Job;
+use vapord::sync::{DEVICE_MISMATCH, Job};
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
@@ -170,32 +170,82 @@ impl vapor_store::replication::ReplicaTransport for Transport {
     }
 }
 
-// A previously returned device ID is only a consistency check. Bind the
-// freshly authenticated destination before touching any outbound data.
-async fn verified_device(
-    client: &Transport,
-    db: &VaporStore,
-    expected: Option<&str>,
-) -> Result<String, String> {
-    let raw = client
+/// Ask the relay which device and account the token names.
+async fn identity(client: &Transport) -> Result<Bytes, String> {
+    client
         .call(
             "GET",
             "/api/device/current",
             Bytes::new(),
             "application/json",
         )
-        .await?;
-    let identity: Identity = serde_json::from_slice(&raw).map_err(|_| "invalid relay identity")?;
+        .await
+}
+
+// A previously returned device ID is only a consistency check. Bind the
+// freshly authenticated destination before touching any outbound data.
+fn bind(
+    client: &Transport,
+    db: &VaporStore,
+    raw: &[u8],
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let identity: Identity = serde_json::from_slice(raw).map_err(|_| "invalid relay identity")?;
     let valid =
         |id: &str| !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control);
     if !valid(&identity.user.id)
         || !valid(&identity.device.id)
         || expected.is_some_and(|id| id != identity.device.id)
     {
-        return Err("Check the linked device and sync account.".into());
+        return Err(DEVICE_MISMATCH.into());
     }
     db.bind_sync_account(&client.uri.to_string(), &identity.user.id)?;
     Ok(identity.device.id)
+}
+
+#[cfg(test)]
+async fn verified_device(
+    client: &Transport,
+    db: &VaporStore,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    bind(client, db, &identity(client).await?, expected)
+}
+
+/// A relay that did not answer, or answered with a server error or a limit,
+/// has said nothing about the identity. Any other client error is a refusal.
+fn unreachable(error: &str) -> bool {
+    error
+        .strip_prefix("relay returned HTTP ")
+        .and_then(|rest| rest.get(..3)?.parse::<u16>().ok())
+        .is_none_or(|status| status >= 500 || matches!(status, 408 | 429))
+}
+
+/// One cycle for the daemon. Each cycle asks the relay which device and
+/// account the token names, and approved rows are sent only in a cycle that
+/// got an answer and bound it. A pull reads with the token alone, so a device
+/// verified earlier in the daemon's run goes on pulling while the relay cannot
+/// answer. The rows that waited are reported as a push the relay did not take.
+async fn exchange(
+    client: &Transport,
+    db: &VaporStore,
+    job: &Job,
+) -> Result<vapord::sync::Reply, String> {
+    let cached = job.device.as_deref();
+    let (device, outage) = match identity(client).await {
+        Ok(raw) => (bind(client, db, &raw, cached)?, None),
+        Err(error) => match cached.filter(|_| unreachable(&error)) {
+            Some(device) => (device.to_owned(), Some(error)),
+            None => return Err(error),
+        },
+    };
+    let verified = outage.is_none();
+    let mut page = cycle(client, db, &device, job.pull, job.push && verified).await?;
+    // An unreadable grant counts as rows that waited, so the daemon asks again.
+    if job.push && !verified && db.has_approved_ops().unwrap_or(true) {
+        page.write_error = outage;
+    }
+    Ok(page)
 }
 
 pub fn execute(input: &[u8]) -> Result<(), String> {
@@ -207,13 +257,12 @@ pub fn execute(input: &[u8]) -> Result<(), String> {
     let result = io.block_on(async {
         let client = Transport::new(&job.origin, &job.token)?;
         let db = VaporStore::open(&job.path, &job.host)?;
-        let device = verified_device(&client, &db, job.device.as_deref()).await?;
         #[cfg(unix)]
         if let Some(dir) = std::env::var_os("VAPOR_LOCAL_PLUGIN_DIR") {
             // Invalid drafts remain editable. A source error must not block unrelated sync.
             super::ejected::publish(&db, &job.path, std::path::Path::new(&dir));
         }
-        cycle(&client, &db, &device, job.pull, job.push).await
+        exchange(&client, &db, &job).await
     });
     serde_json::to_writer(std::io::stdout().lock(), &result).map_err(|e| e.to_string())
 }
@@ -226,7 +275,7 @@ mod tests {
         routing::{get, post},
     };
     use serde_json::{Value, json};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn test_config(url: String) -> RelayConfig {
         RelayConfig {
@@ -270,6 +319,106 @@ mod tests {
             assert!(verified_device(&client, &db, Some(&id)).await.is_err());
             assert_eq!(reviewed, db.sync_upload_preview().unwrap());
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_identity_check_holds_the_push_and_lets_a_cached_device_pull() {
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        // 0 answers, 503 and 401 refuse, and 2 names another device.
+        let identity = Arc::new(AtomicUsize::new(0));
+        let (checks, pushes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let (answer, checked, pushed) = (identity.clone(), checks.clone(), pushes.clone());
+        let pulled = pulls.clone();
+        let routes = Router::new()
+            .route(
+                "/api/device/current",
+                get(move || {
+                    checked.fetch_add(1, Ordering::SeqCst);
+                    let reply = match answer.load(Ordering::SeqCst) {
+                        0 => Ok(Json(json!({"device":{"id":"one"},"user":{"id":"owner"}}))),
+                        2 => Ok(Json(json!({"device":{"id":"two"},"user":{"id":"owner"}}))),
+                        status => Err(axum::http::StatusCode::from_u16(status as u16).unwrap()),
+                    };
+                    async move { reply }
+                }),
+            )
+            .route(
+                "/api/relay/v1/sync/push",
+                post(move |Json(req): Json<SyncPushRequest>| {
+                    pushed.fetch_add(1, Ordering::SeqCst);
+                    async move { Json(json!({"accepted":req.ops.len(),"serverSeq":0})) }
+                }),
+            )
+            .route(
+                "/api/relay/v1/sync/pull",
+                get(move || {
+                    pulled.fetch_add(1, Ordering::SeqCst);
+                    async { Json(json!({"headSeq":0,"watermarkSeq":0,"changes":[]})) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = Transport::new(&origin, "synthetic").unwrap();
+        let mut job = Job {
+            origin,
+            token: "synthetic".into(),
+            host: "fixture".into(),
+            path: "unused.db".into(),
+            device: None,
+            pull: true,
+            push: true,
+        };
+        let approve = || {
+            db.forum_post("project", None, "Discussion", "test", "synthetic", 1)
+                .unwrap();
+            let view = db.sync_upload_preview().unwrap();
+            let forum = [vapor_store::replication::UploadKind::Forum];
+            db.set_sync_uploads(&view.revision, &forum, &[]).unwrap();
+        };
+
+        // The first cycle has no device to fall back on.
+        identity.store(503, Ordering::SeqCst);
+        assert!(exchange(&client, &db, &job).await.is_err());
+        identity.store(0, Ordering::SeqCst);
+        job.device = Some(exchange(&client, &db, &job).await.unwrap().device);
+        assert_eq!(job.device.as_deref(), Some("one"));
+
+        // A cached device pulls through an outage. With nothing approved to
+        // send, the outage is not a push problem.
+        let asked = checks.load(Ordering::SeqCst);
+        identity.store(503, Ordering::SeqCst);
+        let page = exchange(&client, &db, &job).await.unwrap();
+        assert_eq!(page.device, "one");
+        assert_eq!(page.write_error, None);
+        assert_eq!(checks.load(Ordering::SeqCst), asked + 1);
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
+
+        // Approved rows wait for the check. The pull does not.
+        approve();
+        let page = exchange(&client, &db, &job).await.unwrap();
+        assert_eq!(page.device, "one");
+        assert!(page.write_error.unwrap().contains("HTTP 503"));
+        assert_eq!(checks.load(Ordering::SeqCst), asked + 2);
+        assert_eq!(pulls.load(Ordering::SeqCst), 3);
+        assert_eq!(pushes.load(Ordering::SeqCst), 0);
+        assert!(db.has_approved_ops().unwrap());
+
+        // A refusal or another device is not an outage: nothing moves.
+        for refusal in [401, 2] {
+            identity.store(refusal, Ordering::SeqCst);
+            assert!(exchange(&client, &db, &job).await.is_err());
+        }
+        assert_eq!(pulls.load(Ordering::SeqCst), 3);
+        assert_eq!(pushes.load(Ordering::SeqCst), 0);
+
+        identity.store(0, Ordering::SeqCst);
+        let page = exchange(&client, &db, &job).await.unwrap();
+        assert_eq!(page.write_error, None);
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
+        assert!(!db.has_approved_ops().unwrap());
         server.abort();
     }
 

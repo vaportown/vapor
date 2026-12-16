@@ -31,8 +31,12 @@ uploads. The relay can read this data, including Forum posts and plugin
 packages. Use sessions, forum, or plugins, separated by commas. For example,
 'vapor sync uploads <preview-id> --queued sessions --future sessions' selects
 both pending and future session edits. Each choice replaces both lists.
-Skipped records stay local until reviewed. Pause stops new uploads. Requests
-in progress may finish. Downloads and live relay access are separate.
+A preview ID stays valid when new edits are queued after it. An edit queued
+after the preview uploads only when its category is in the future list. A
+category chosen for future edits alone keeps every record queued at the time
+of the choice local until the next review. Skipped records stay local until
+reviewed. Pause stops new uploads. Requests in progress may finish. Downloads
+and live relay access are separate.
 
 Status lists up to 100 deferred or conflicting edits and 100 questions with
 unresolved answers. Use the number beside an exportable edit to save its scrubbed JSON
@@ -141,19 +145,21 @@ async fn request(path: &str, body: Option<Value>) -> Result<Vec<u8>, String> {
     .await?;
     match response.status {
         200 => Ok(response.body),
-        401 | 403 => Err("Run this command as the person who owns the local daemon.".into()),
-        404 => Err("The local daemon could not find that edit or command.".into()),
-        409 if path == "/v2/sync/uploads" => Err(
-            "Uploads unchanged. Check the account and pending edits with 'vapor sync preview'."
-                .into(),
-        ),
-        409 => {
-            Err("The edit changed or cannot be retried. Read the latest status or answers.".into())
-        }
-        _ => Err(format!(
-            "The local daemon returned HTTP {}.",
-            response.status
-        )),
+        status => Err(failure(status, path, data.is_some(), &response.body)),
+    }
+}
+
+/// What a refused request means to the person. `write` marks a POST. A daemon
+/// from an earlier release sends no body, so every status has a sentence of its own.
+fn failure(status: u16, path: &str, write: bool, body: &[u8]) -> String {
+    let route = path.split('?').next().unwrap_or(path);
+    let uploads = route == "/v2/sync/uploads" || route.starts_with("/v2/sync/uploads/");
+    match status {
+        401 | 403 => "Run this command as the person who owns the local daemon.".into(),
+        _ if uploads => uploads::failure(status, write, body),
+        404 => "The local daemon could not find that edit or command.".into(),
+        409 => "The edit changed or cannot be retried. Read the latest status or answers.".into(),
+        _ => format!("The local daemon returned HTTP {status}."),
     }
 }
 
@@ -161,6 +167,7 @@ async fn request(path: &str, body: Option<Value>) -> Result<Vec<u8>, String> {
 struct Report {
     queue: SyncQueueStatus,
     uploads: Option<vapor_store::replication::UploadPreview>,
+    uploads_problem: Option<String>,
     issues: Vec<SyncIssue>,
     activity: Activity,
     next_after: Option<i64>,
@@ -193,6 +200,7 @@ fn render(report: Report, now: u64) -> String {
     let Report {
         queue,
         uploads,
+        uploads_problem,
         issues,
         activity,
         next_after,
@@ -223,6 +231,8 @@ fn render(report: Report, now: u64) -> String {
             "\n{}\nReview with 'vapor sync preview'.",
             uploads::summary(&view)
         );
+    } else if let Some(problem) = uploads_problem {
+        let _ = write!(text, "\nUploads   {}", problem.escape_debug());
     } else {
         text.push_str("\nThis daemon does not report upload choices. Check its sync settings.");
     }
@@ -413,6 +423,119 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+    #[test]
+    fn a_refused_request_names_its_cause_and_the_next_step() {
+        let uploads = "/v2/sync/uploads";
+        let code = |code: &str| format!(r#"{{"code":"{code}"}}"#).into_bytes();
+        for (status, name, expected) in [
+            (409, "stale", "out of date. Run 'vapor sync preview' again"),
+            (409, "unlinked", "Start vapord with --sync and sign in"),
+            (410, "encrypted", "switched to encrypted sync"),
+            (503, "moved", "Restart Vapor"),
+            (503, "busy", "busy. Try again"),
+        ] {
+            let text = failure(status, uploads, true, &code(name));
+            assert!(text.contains(expected), "{name}: {text}");
+            assert!(text.starts_with("Uploads unchanged. "), "{name}: {text}");
+            assert!(!text.contains("HTTP"), "{name}: {text}");
+        }
+        assert!(failure(410, uploads, true, &code("encrypted")).contains("Retrying will not"));
+        // A read changes nothing, so it does not claim to have kept anything.
+        assert!(!failure(503, uploads, false, &code("busy")).contains("unchanged"));
+        assert!(failure(503, "/v2/sync/uploads/pause", true, &code("moved")).contains("Restart"));
+
+        // A daemon from an earlier release, or a code this command does not know.
+        let earlier =
+            "Uploads unchanged. Check the account and pending edits with 'vapor sync preview'.";
+        for body in [
+            &b""[..],
+            b"{}",
+            b"not json",
+            br#"{"code":"later"}"#,
+            br#"{"code":7}"#,
+        ] {
+            assert_eq!(failure(409, uploads, true, body), earlier);
+        }
+        assert_eq!(
+            failure(503, uploads, true, br#"{"code":"later"}"#),
+            "The local daemon returned HTTP 503."
+        );
+        assert_eq!(
+            failure(500, uploads, false, b""),
+            "The local daemon returned HTTP 500."
+        );
+
+        // The daemon has no such route: it is older than this command.
+        for path in [uploads, "/v2/sync/uploads/pause"] {
+            let text = failure(404, path, true, b"");
+            assert!(
+                text.contains("older") && text.contains("vapor daemon restart"),
+                "{text}"
+            );
+        }
+
+        // Other routes keep their sentences, and a code means nothing there.
+        assert!(failure(404, "/v2/sync/issues/7", false, b"").contains("could not find"));
+        assert!(failure(409, "/v2/sync/issues/7/retry", true, &code("stale")).contains("retried"));
+        assert!(failure(409, "/v2/sync/select-answer", true, b"").contains("retried"));
+        for status in [401, 403] {
+            for path in [uploads, "/v2/sync/status?after=0"] {
+                assert!(
+                    failure(status, path, false, &code("busy")).contains("owns the local daemon")
+                );
+            }
+        }
+    }
+    #[test]
+    fn status_prints_the_rest_when_the_upload_choices_cannot_be_read() {
+        let report = |extra: Value| {
+            let mut value = json!({
+                "queue":{"pending":3,"deferred":0,"conflicts":0,"cursor":2},
+                "activity":{"enabled":true,"relay_enabled":true,"relay_content":false},
+                "unresolved_answers":[],"issues":[]
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            render(serde_json::from_value(value).unwrap(), 123)
+        };
+        let text = report(json!({"uploads":null,
+            "uploads_problem":"The database file moved while open. Restart Vapor before syncing."}));
+        assert!(text.contains("Sync on   3 pending"), "{text}");
+        assert!(text.contains("Live relay   status and IDs"), "{text}");
+        assert!(
+            text.contains("Uploads   The database file moved while open."),
+            "{text}"
+        );
+        assert!(!text.contains("does not report upload choices"), "{text}");
+        assert!(!text.contains("Review with"), "{text}");
+        // A daemon from an earlier release reports neither.
+        assert!(report(json!({})).contains("does not report upload choices"));
+        assert!(report(json!({"uploads":null})).contains("does not report upload choices"));
+    }
+    #[test]
+    fn status_counts_the_edits_that_wait_for_a_choice() {
+        let text = render(
+            serde_json::from_value(json!({
+                "queue":{"pending":5,"deferred":0,"conflicts":0,"cursor":2},
+                "activity":{"enabled":true},"unresolved_answers":[],"issues":[],
+                "uploads":{"origin":"https://relay.invalid/","account":"owner","legacy_off":false,
+                    "revision":"1a".repeat(32),"unclassified":0,"categories":[
+                    {"category":"sessions","queued":4,"bytes":9,"deferred":0,"approved":1,"future":true},
+                    {"category":"forum","queued":2,"bytes":9,"deferred":0,"approved":2,"future":false},
+                    {"category":"plugins","queued":1,"bytes":9,"deferred":0,"approved":0,"future":false}]}
+            }))
+            .unwrap(),
+            123,
+        );
+        assert!(
+            text.contains(
+                "Uploads   3 queued edits approved   4 waiting for your choice   1 category for future edits"
+            ),
+            "{text}"
+        );
     }
     #[test]
     fn unavailable_exports_require_manual_review() {

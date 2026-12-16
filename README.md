@@ -327,7 +327,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | `vapor plugin new <name>` · `vapor plugin eject <session-namer\|bonsai-namer\|forum>` | Scaffold a new plugin, or eject a built-in plugin as an editable script or TypeScript lens. |
 | `vapor plugin inspect <file.vpkg> <key>` · `install <file.vpkg> <key> --approve` | Inspect permissions and Ed25519 signature of a `.vpkg` bundle, or install it after approval. |
 | `vapor plugin registry list\|preview\|install` | Browse, preview permissions for, and install signed packages from `registry.vapor.town`. |
-| `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS or the `vapord.service` systemd user service on Linux. On a Mac, a restart can update an older LaunchAgent to interactive priority. Review the running sessions before you restart. |
+| `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS or the `vapord.service` systemd user service on Linux. `install --relay-content` lets Cloud Relay carry content and remote actions, and `install --no-relay-content` returns to status only. On a Mac, a restart can update an older LaunchAgent to interactive priority. Review the running sessions before you restart. |
 | `vapor update [--check] [--rollback]` | Install the newest signed release beside the current one and switch to it, or go back to a kept release. See [Update](#update). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay, check your devices, and follow the link to [start or manage Vapor Pro](https://vapor.town/account). |
 | `vapor trail --help` | Inspect local session costs, token fuel, and runway forecasts per provider login with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) binary. |
@@ -489,13 +489,21 @@ VAPOR_DAEMON_URL=http://127.0.0.1:17845 vapor harness status
 
 | Connection | What another device can receive |
 | --- | --- |
-| Connected host through Cloud Relay (`vapord --relay`) | Host, harness, and session IDs, status, and usage readings. A session shows the title **Session on another computer**. Prompts, titles, folders, project names, hostnames, and facets stay on the host, and requests that need them return 403. A harness ID is built from its sign-in name, and Mission and fuel pool IDs are names you chose. The device can hold, probe, or remove a harness, claim an earned reset, and read or change a fuel pool, including its daily amount and Mission weights. |
+| Connected host through Cloud Relay (`vapord --relay`) | Host, harness, and session IDs, status, and usage readings. A session shows the title **Session on another computer**. Prompts, titles, folders, project names, hostnames, and facets stay on the host, and requests that need them return 403. Hostnames have two exceptions. `vapor login` sends the hostname to the relay as the device name. Vapor also keeps a host ID that an older installation saved when it linked, and that ID can be the hostname. A harness ID is built from its sign-in name, and Mission and fuel pool IDs are names you chose. The device can hold, probe, or remove a harness, claim an earned reset, and read or change a fuel pool, including its daily amount and Mission weights. |
 | Connected host with `vapord --relay --relay-content` | A live session record, including prompts, titles, folders, and extra fields called facets. Workspace traffic can also include project names, harness labels, usage readings, Forum posts, and answers. The device can also start sessions, answer Forum questions, and steer Missions. A switch to encrypted sync withdraws this permission. |
 | Stored session row through `vapord --sync` | The title **Session on another computer**, even if you pinned a title. The [host](crates/vapor-store/src/scrub.rs) removes the pin, prompt, folder, project, headline, terminal identifiers, and attention message in the outgoing row. Your local copy keeps them. |
 
 A stored row can identify the provider, model, tier, harness, host, session, and state. It can also include times, attention type, and whether you dispatched the session. A landing keeps its pull request number, phase, counts, and merge flags. Its repository, URL, and detail are empty. Session art can retain its icon digest, fallback glyph, and accent color.
 
-**A stored row is only part of the data.** With `--relay-content`, the relay can carry full text during a live connection. Stored rows upload only for the categories you approve with `vapor sync uploads`, after `vapor sync preview` shows the destination and sizes. Separate uploads and older stored records can retain data absent from a new row. See [what devices send and what the relay stores](https://vapor.town/docs/cloud-relay) for the other facets and the limits of this filtering.
+**A stored row is only part of the data.** With `--relay-content`, the relay can carry full text during a live connection. Stored rows upload only for the categories you approve with `vapor sync uploads`, after `vapor sync preview` shows the destination and sizes. A preview ID stays valid when new edits are queued after it. An edit queued after the preview uploads only when its category is in your `--future` list. A category chosen for `--future` alone keeps every record queued at the time of the choice on the host until the next review. Separate uploads and older stored records can retain data absent from a new row. See [what devices send and what the relay stores](https://vapor.town/docs/cloud-relay) for the other facets and the limits of this filtering.
+
+On a linked host, a service installed with `vapor daemon install` shares status only, and the install output names the mode. To let another device start sessions, answer Forum questions, and steer Missions, install it with the content flag.
+
+```sh
+vapor daemon install --relay-content
+```
+
+`vapor daemon install --no-relay-content` returns to status only. An install with neither flag keeps the mode the service already has. On macOS the installer reads it from the LaunchAgent, and on Linux from the systemd unit.
 
 ## Telemetry
 

@@ -1,120 +1,384 @@
 --------------------------- MODULE UploadReview ----------------------------
 (*
- * One category and one coalescing record. The queue can start empty or
- * contain an old record. Two versions and three decisions suffice for an
- * edit during review, an edit during a PUT, or pause/regrant with a stale
- * helper. The immutable account pin is A. B presents a different identity.
+ * The desktop upload review: which queued edits a store may hand to the
+ * transport, and which it must keep local.
  *
- * A preview token stands for the queue revision, head, and policy nonce.
- * The real helper rechecks at entry to each network operation. The send
- * transition is that handoff, not arrival at the service. A response may
- * still arrive after pause. Restart discards volatile state only.
+ * Records "a" and "b" belong to the sessions category and "c" to the forum
+ * category. Each record has at most one queued edit. A new edit replaces it
+ * under a new sequence, so a replacement carries the whole record. An edit
+ * is identified by its record, sequence, and version. A repair changes the
+ * version in place. A reused sequence puts another edit under a sequence
+ * that was issued before.
+ *
+ * A preview ID binds the sequence high-water at the preview, the pinned
+ * identity, the grant generation, the cutover state, and the repair
+ * counter. The model keeps one ID, as the person holds it, across restarts.
+ * A choice made with it is accepted when edits were queued after the
+ * preview and when previewed edits left the queue. It is refused when a
+ * previewed edit was repaired, a previewed sequence was reused, or the
+ * identity, generation, or cutover state differs.
+ *
+ * An accepted choice sets the sequence ceiling to the high-water of the
+ * preview. The queued set governs edits at or below it. The future set
+ * governs the rest. Every record queued in a category chosen for future
+ * and not for queued is held until the next decision.
+ *
+ * A store that never adopted review sends its whole queue. Adoption is one
+ * way. A moved or replaced database file authorizes nothing until restart.
+ * The reopened store keeps its durable state here: another file at the same
+ * path is another store, with its own choices, and outside this model.
+ *
+ * The helper rechecks at entry to each network operation. The send
+ * transition is that handoff, not arrival at the service. A response can
+ * arrive after a pause. Restart discards volatile state only.
+ *
+ * Acts names the optional parts a configuration turns on: "open" starts
+ * the store before it adopted review, "unpinned" starts it with no pinned
+ * identity, and "repair", "reuse", "defer", "identity", "cut", and "move"
+ * enable the action of that name. Fault names the one rule a weakened
+ * configuration leaves out.
+ *
+ * `want` and `violation` are history variables. `want` records what the
+ * person approved, taken from the preview they looked at and not from the
+ * queue at the time of the choice. The ready index is a scheduling aid and
+ * is left out, except that the "retry" fault treats it as authority.
  *)
 \* spec[verify sync.sealed.companion-cutover]
 EXTENDS Naturals
 
-CONSTANT Fault
-VARIABLES row, policy, preview, account, cutoff, staged, progress, intended,
-          violation
-vars == <<row, policy, preview, account, cutoff, staged, progress, intended,
-          violation>>
+CONSTANTS Fault, Acts, Recs, MaxSeq, MaxGen
+VARIABLES row, ver, high, deferred, forced,
+          adopted, grant, skip, seen,
+          idn, cut, moved,
+          preview, staged, progress,
+          want, violation
+queue == <<row, ver, high, deferred, forced>>
+review == <<adopted, grant, skip, seen>>
+world == <<idn, cut, moved>>
+helper == <<staged, progress>>
+vars == <<queue, review, world, preview, helper, want, violation>>
 
-NoPlan == [revision |-> 0, source |-> 0]
-Blank == [revision |-> 0, through |-> 0, queued |-> FALSE,
-          future |-> FALSE, skip |-> FALSE]
-Revision == <<row, policy.revision, cutoff>>
+On(a) == a \in Acts
+Cats == {"sessions", "forum"}
+CatOf(r) == IF r = "c" THEN "forum" ELSE "sessions"
+Seqs == 1..MaxSeq
+MaxChanges == 1
+
+NoGrant == [gen |-> 0, binding |-> "none", through |-> 0, queued |-> {},
+            future |-> {}, changes |-> 0]
+NoPlan == [mode |-> "none", gen |-> 0, idn |-> "none", rec |-> "none",
+           seq |-> 0, ver |-> 0]
+NoWant == [live |-> FALSE, idn |-> "none", through |-> 0, ok |-> {},
+           future |-> {}, declined |-> {}]
+Token(t) == [through |-> t, idn |-> idn, gen |-> grant.gen, cut |-> cut,
+             changes |-> grant.changes]
+NoPreview == [live |-> FALSE,
+              tok |-> [through |-> 0, idn |-> "none", gen |-> 0,
+                       cut |-> FALSE, changes |-> 0],
+              rows |-> [r \in Recs |-> <<0, 0>>]]
+
+\* Bounds. A change of identity, the cutover, and a moved file matter to a
+\* handoff or a choice that is pending, so each happens only then. Past the
+\* cutover or a moved file nothing leaves, and the model follows only what
+\* was pending. Past a change of identity it also follows a new review of
+\* the queue as it stands.
+Live == ~cut /\ ~moved
+Calm == Live /\ idn # "B"
+Pending == progress \in {"put", "post"} \/ preview.live
+
 Init ==
-    /\ row \in 0..1
-    /\ policy = Blank
-    /\ preview = <<>>
-    /\ account = "A"
-    /\ cutoff = FALSE
+    /\ row = [r \in Recs |-> 0]
+    /\ ver = [r \in Recs |-> 0]
+    /\ high = 0
+    /\ deferred = {}
+    /\ forced = {}
+    /\ adopted = ~On("open")
+    /\ grant = NoGrant
+    /\ skip = {}
+    /\ seen = 0
+    /\ idn = IF On("unpinned") THEN "none" ELSE "A"
+    /\ cut = FALSE
+    /\ moved = FALSE
+    /\ preview = NoPreview
     /\ staged = NoPlan
     /\ progress = "idle"
-    /\ intended = [canSend |-> FALSE, private |-> FALSE]
+    /\ want = NoWant
     /\ violation = "none"
 
+(* The queue. *)
+
+\* A new edit takes the next sequence and replaces the queued edit of its
+\* record. Flags of the replaced edit go with it.
+Edit(r) ==
+    /\ Calm /\ high < MaxSeq
+    /\ high' = high + 1
+    /\ row' = [row EXCEPT ![r] = high + 1]
+    /\ ver' = [ver EXCEPT ![r] = 0]
+    /\ deferred' = deferred \ {r}
+    /\ forced' = forced \ {r}
+    /\ UNCHANGED <<review, world, preview, helper, want, violation>>
+
+\* A repair at or below the highest previewed sequence invalidates every
+\* preview ID. A repair at or below the ceiling holds the record.
+Repair(r) ==
+    /\ Calm /\ On("repair")
+    /\ row[r] # 0 /\ ver[r] = 0 /\ grant.changes < MaxChanges
+    /\ ver' = [ver EXCEPT ![r] = 1]
+    /\ grant' = IF adopted /\ row[r] <= seen /\ Fault # "repair"
+                THEN [grant EXCEPT !.changes = @ + 1] ELSE grant
+    /\ skip' = IF adopted /\ row[r] <= grant.through /\ Fault # "rehold"
+               THEN skip \cup {r} ELSE skip
+    /\ UNCHANGED <<row, high, deferred, forced, adopted, seen, world,
+                   preview, helper, want, violation>>
+
+\* An edit appears under a sequence that was issued before.
+Reuse(r, s) ==
+    /\ Calm /\ On("reuse")
+    /\ row[r] = 0 /\ s <= high /\ grant.changes < MaxChanges
+    /\ \A o \in Recs: row[o] # s
+    /\ row' = [row EXCEPT ![r] = s]
+    /\ ver' = [ver EXCEPT ![r] = 0]
+    /\ grant' = IF adopted /\ s <= seen /\ Fault # "reuse"
+                THEN [grant EXCEPT !.changes = @ + 1] ELSE grant
+    /\ skip' = IF adopted /\ s <= grant.through THEN skip \cup {r} ELSE skip
+    /\ UNCHANGED <<high, deferred, forced, adopted, seen, world, preview,
+                   helper, want, violation>>
+
+\* One sync loop sets an edit aside after its exchange ends. An unreviewed
+\* handoff does not read the queue again, so it relies on that order.
+Defer(r) ==
+    /\ Calm /\ On("defer")
+    /\ row[r] # 0 /\ r \notin deferred
+    /\ ~(staged.mode = "open" /\ staged.rec = r /\ progress \in {"put", "post"})
+    /\ deferred' = deferred \cup {r}
+    /\ UNCHANGED <<row, ver, high, forced, review, world, preview, helper,
+                   want, violation>>
+
+Retry(r) ==
+    /\ Calm /\ r \in deferred
+    /\ deferred' = deferred \ {r}
+    /\ forced' = IF Fault = "retry" THEN forced \cup {r} ELSE forced
+    /\ UNCHANGED <<row, ver, high, review, world, preview, helper, want,
+                   violation>>
+
+(* The review. *)
+
+Adopt ==
+    /\ Calm /\ ~adopted
+    /\ adopted' = TRUE
+    /\ UNCHANGED <<queue, grant, skip, seen, world, preview, helper, want,
+                   violation>>
+
 ReadPreview ==
-    /\ preview' = Revision
-    /\ UNCHANGED <<row, policy, account, cutoff, staged, progress, intended, violation>>
+    /\ Live /\ adopted
+    /\ preview' = [live |-> TRUE, tok |-> Token(high),
+                   rows |-> [r \in Recs |-> <<row[r], ver[r]>>]]
+    /\ seen' = high
+    /\ UNCHANGED <<queue, adopted, grant, skip, world, helper, want,
+                   violation>>
 
-Decide(q,f) ==
-    /\ policy.revision < 3 /\ ~cutoff /\ preview # <<>>
-    /\ (Fault = "stale" \/ preview = Revision)
-    /\ policy' = [revision |-> policy.revision+1, through |-> row,
-                   queued |-> q, future |-> f,
-                   skip |-> row # 0 /\ ~q /\ f /\ Fault # "skip"]
-    /\ intended' = [canSend |-> q, private |-> row # 0 /\ ~q]
-    /\ violation' = IF preview # Revision THEN "stale" ELSE violation
-    /\ preview' = <<>>
-    /\ UNCHANGED <<row, account, cutoff, staged, progress>>
+InSet(c, set) == IF Fault = "category" THEN set # {} ELSE c \in set
 
-Edit ==
-    /\ row < 2
-    /\ row' = row+1
-    /\ intended' = [intended EXCEPT !.canSend = policy.future /\ ~intended.private]
-    /\ UNCHANGED <<policy, preview, account, cutoff, staged, progress, violation>>
+Decide(q, f) ==
+    LET tok == preview.tok
+        fresh == tok = Token(tok.through)
+        through == IF Fault = "through" THEN high ELSE tok.through
+        held == {r \in Recs: /\ row[r] # 0
+                             /\ CatOf(r) \in f \ q
+                             /\ (Fault = "holdseen" => row[r] <= through)}
+    IN
+    /\ adopted /\ ~moved /\ preview.live /\ grant.gen < MaxGen
+    /\ (Fault = "stale" \/ fresh)
+    /\ (q \cup f = {} \/ (~cut /\ idn # "none"))
+    /\ grant' = [gen |-> grant.gen + 1, binding |-> idn, through |-> through,
+                 queued |-> q, future |-> f, changes |-> 0]
+    /\ skip' = IF Fault = "skip" THEN {} ELSE held
+    /\ forced' = {}
+    /\ want' = [live |-> TRUE, idn |-> tok.idn, through |-> tok.through,
+                ok |-> {<<r, preview.rows[r][1], preview.rows[r][2]>>:
+                        r \in {x \in Recs: /\ preview.rows[x][1] # 0
+                                           /\ CatOf(x) \in q}},
+                future |-> f,
+                declined |-> {r \in Recs: /\ preview.rows[r][1] # 0
+                                          /\ row[r] # 0
+                                          /\ CatOf(r) \notin q}]
+    /\ violation' = IF fresh THEN violation ELSE "stale"
+    /\ preview' = NoPreview
+    /\ UNCHANGED <<row, ver, high, deferred, adopted, seen, world, helper>>
 
+\* Withdrawal needs no preview and adopts review.
 Pause ==
-    /\ policy.revision < 3
-    /\ policy' = [Blank EXCEPT !.revision = policy.revision+1]
-    /\ intended' = [intended EXCEPT !.canSend = FALSE]
-    /\ UNCHANGED <<row, preview, account, cutoff, staged, progress, violation>>
+    /\ Calm /\ grant.gen < MaxGen
+    /\ adopted' = (Fault # "unadopt")
+    /\ grant' = [grant EXCEPT !.gen = @ + 1, !.binding = "none",
+                              !.queued = {}, !.future = {}, !.changes = 0]
+    /\ skip' = {}
+    /\ forced' = {}
+    /\ want' = [want EXCEPT !.live = FALSE]
+    /\ UNCHANGED <<row, ver, high, deferred, seen, world, preview, helper,
+                   violation>>
+
+(* The world around the store. *)
 
 ChangeIdentity ==
-    /\ account = "A"
-    /\ account' = "B"
-    /\ UNCHANGED <<row, policy, preview, cutoff, staged, progress, intended, violation>>
+    /\ On("identity") /\ Live /\ Pending
+    /\ idn = "A"
+    /\ idn' = "B"
+    /\ UNCHANGED <<queue, review, cut, moved, preview, helper, want,
+                   violation>>
 
 EndLegacy ==
-    /\ ~cutoff
-    /\ cutoff' = TRUE
-    /\ UNCHANGED <<row, policy, preview, account, staged, progress, intended, violation>>
+    /\ On("cut") /\ Live /\ Pending
+    /\ ~cut
+    /\ cut' = TRUE
+    /\ UNCHANGED <<queue, review, idn, moved, preview, helper, want,
+                   violation>>
 
-Selected ==
-    /\ row # 0 /\ ~policy.skip
-    /\ IF row <= policy.through THEN policy.queued ELSE policy.future
+MoveFile ==
+    /\ On("move") /\ Live /\ Pending
+    /\ ~moved
+    /\ moved' = TRUE
+    /\ UNCHANGED <<queue, review, idn, cut, preview, helper, want, violation>>
 
-Prepare ==
-    /\ Selected /\ ~cutoff /\ account = "A"
-    /\ progress = "idle"
-    /\ staged' = [revision |-> policy.revision, source |-> row]
+(* The sender. *)
+
+Mode == IF adopted THEN "reviewed" ELSE "open"
+FileOk == Fault = "moved" \/ ~moved
+Bound == Fault = "identity" \/ (idn # "none" /\ grant.binding = idn)
+
+Selected(r) ==
+    /\ row[r] # 0 /\ r \notin skip
+    /\ IF Fault = "merged" THEN InSet(CatOf(r), grant.queued \cup grant.future)
+       ELSE IF row[r] <= grant.through THEN InSet(CatOf(r), grant.queued)
+       ELSE InSet(CatOf(r), grant.future)
+
+Dispatch(r) ==
+    /\ row[r] # 0
+    /\ Selected(r) \/ r \in forced
+    /\ Fault = "deferred" \/ r \notin deferred
+
+Prepare(r) ==
+    /\ progress = "idle" /\ FileOk /\ ~cut
+    /\ IF adopted THEN Bound /\ Dispatch(r)
+       ELSE row[r] # 0 /\ r \notin deferred
+    /\ staged' = [mode |-> Mode, gen |-> grant.gen, idn |-> idn, rec |-> r,
+                  seq |-> row[r], ver |-> ver[r]]
     /\ progress' = "put"
-    /\ UNCHANGED <<row, policy, preview, account, cutoff, intended, violation>>
+    /\ UNCHANGED <<queue, review, world, preview, want, violation>>
+
+SameRow == row[staged.rec] = staged.seq /\ ver[staged.rec] = staged.ver
 
 Current ==
-    /\ Selected
-    /\ (Fault = "identity" \/ account = "A")
-    /\ (Fault = "cut" \/ ~cutoff)
-    /\ (Fault = "generation" \/ staged.revision = policy.revision)
-    /\ (Fault = "replacement" \/ staged.source = row)
+    /\ FileOk
+    /\ Fault = "cut" \/ ~cut
+    /\ Fault = "identity" \/ staged.idn = idn
+    /\ Fault = "adopt" \/ staged.mode = Mode
+    /\ staged.mode = "reviewed" =>
+        /\ Bound
+        /\ Fault = "generation" \/ staged.gen = grant.gen
+        /\ Fault = "replacement" \/ SameRow
+        /\ Dispatch(staged.rec)
+
+\* What the person approved covers the staged edit.
+Legit ==
+    /\ want.live
+    /\ IF staged.seq <= want.through
+       THEN <<staged.rec, staged.seq, staged.ver>> \in want.ok
+       ELSE CatOf(staged.rec) \in want.future
+
+Verdict ==
+    CASE cut -> "cut"
+      [] moved -> "moved"
+      [] staged.mode = "open" /\ adopted -> "unreviewed"
+      [] staged.mode = "open" /\ staged.idn # idn -> "identity"
+      [] staged.mode = "open" -> violation
+      [] want.live /\ want.idn # idn -> "identity"
+      [] staged.rec \in deferred /\ row[staged.rec] = staged.seq -> "deferred"
+      [] ~SameRow -> "replacement"
+      [] staged.gen # grant.gen -> "generation"
+      [] ~Legit -> "unapproved"
+      [] staged.rec \in want.declined -> "declined"
+      [] OTHER -> violation
 
 HandOff ==
     /\ progress \in {"put", "post"}
-    /\ (Fault = progress \/ Current)
-    /\ violation' = CASE cutoff -> "cut"
-                      [] account # "A" -> "identity"
-                      [] ~intended.canSend -> "unapproved"
-                      [] staged.source # row -> "replacement"
-                      [] staged.revision # policy.revision -> "generation"
-                      [] OTHER -> violation
+    /\ Fault = progress \/ Current
+    /\ violation' = Verdict
     /\ progress' = IF progress = "put" THEN "post" ELSE "sent"
-    /\ UNCHANGED <<row, policy, preview, account, cutoff, staged, intended>>
+    /\ UNCHANGED <<queue, review, world, preview, staged, want>>
+
+\* An exact receipt removes the edit. A lost receipt leaves it queued.
+Ack ==
+    /\ Live /\ progress = "sent"
+    /\ row' = IF SameRow THEN [row EXCEPT ![staged.rec] = 0] ELSE row
+    /\ ver' = IF SameRow THEN [ver EXCEPT ![staged.rec] = 0] ELSE ver
+    /\ deferred' = IF SameRow THEN deferred \ {staged.rec} ELSE deferred
+    /\ forced' = IF SameRow THEN forced \ {staged.rec} ELSE forced
+    /\ staged' = NoPlan /\ progress' = "idle"
+    /\ UNCHANGED <<high, review, world, preview, want, violation>>
+
+Abandon ==
+    /\ Live /\ progress # "idle"
+    /\ staged' = NoPlan /\ progress' = "idle"
+    /\ UNCHANGED <<queue, review, world, preview, want, violation>>
 
 Restart ==
-    /\ staged' = NoPlan /\ preview' = <<>> /\ progress' = "idle"
-    /\ UNCHANGED <<row, policy, account, cutoff, intended, violation>>
+    /\ moved
+    /\ staged' = NoPlan /\ progress' = "idle" /\ moved' = FALSE
+    /\ UNCHANGED <<queue, review, idn, cut, preview, want, violation>>
 
-Next == ReadPreview \/ (\E q,f \in BOOLEAN: Decide(q,f))
-        \/ Edit \/ Pause \/ ChangeIdentity \/ EndLegacy
-        \/ Prepare \/ HandOff \/ Restart
+Next ==
+    \/ \E r \in Recs: Edit(r) \/ Repair(r) \/ Defer(r) \/ Retry(r) \/ Prepare(r)
+    \/ \E r \in Recs, s \in Seqs: Reuse(r, s)
+    \/ Adopt \/ ReadPreview \/ Pause
+    \/ \E q, f \in SUBSET Cats: Decide(q, f)
+    \/ ChangeIdentity \/ EndLegacy \/ MoveFile
+    \/ HandOff \/ Ack \/ Abandon \/ Restart
 
 Spec == Init /\ [][Next]_vars
+
+(* Safety. *)
+
+\* An accepted choice came with an ID that matches the store.
 FreshChoice == violation # "stale"
+\* A sent edit was previewed at or below the approved high-water with its
+\* category chosen as queued, or arrived later with its category chosen as
+\* future, and no pause came since.
 OnlyApproved == violation # "unapproved"
+\* A record whose previewed edit the person left out is not sent as a
+\* future edit before the next decision.
+DeclinedStaysLocal == violation # "declined"
+\* The handoff carries the edit that is in the queue, not one it replaced.
 ExactRow == violation # "replacement"
+\* The destination is the one in the approved preview.
 SameIdentity == violation # "identity"
+\* A batch staged under one grant is not sent under another.
 SameGrant == violation # "generation"
+\* Nothing is sent after the cutover.
 CutoverStops == violation # "cut"
-NeverDelivered == progress # "sent"
+\* A deferred edit is not sent.
+DeferredWaits == violation # "deferred"
+\* A store that adopted review sends nothing as unreviewed.
+ReviewedOnceAdopted == violation # "unreviewed"
+\* Nothing is sent from a moved or replaced file.
+FileStops == violation # "moved"
+\* The ceiling never passes the highest previewed sequence.
+CeilingSeen == grant.through <= seen /\ seen <= high
+\* Adoption is one way.
+ReviewStays == [][adopted => adopted']_vars
+
+(* Witnesses: each must fail, so the passing run reaches the state. *)
+
+NeverDelivered == ~(progress = "sent" /\ staged.mode = "reviewed")
+NeverOpenDelivered == ~(progress = "sent" /\ staged.mode = "open")
+NeverFutureDelivered ==
+    ~(progress = "sent" /\ staged.mode = "reviewed"
+      /\ staged.seq > grant.through)
+\* A previewed edit goes out while an edit queued after the preview waits.
+NeverSplitDelivery ==
+    ~(/\ progress = "sent" /\ staged.mode = "reviewed"
+      /\ staged.seq <= grant.through
+      /\ \E r \in Recs: row[r] > grant.through /\ ~Selected(r) /\ r \notin skip)
+\* A choice holds a record queued after the preview.
+NeverHeldLate == ~(\E r \in skip: row[r] > grant.through)
 =============================================================================

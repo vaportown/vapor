@@ -33,7 +33,7 @@ use vapor_proto::{AccountRecord, Lease, PoolEvent, ProjectInfo, TaskRecord};
 
 use crate::http::relay_router;
 use crate::state::DaemonState;
-use privacy::Access;
+use privacy::{Access, Refused};
 
 /// Default Cloud Relay base URL when `--relay` is enabled without `--relay-url`.
 pub const DEFAULT_RELAY_URL: &str = "https://vapor.town";
@@ -57,6 +57,9 @@ pub struct CloudConfig {
     pub host_id: Option<String>,
     #[serde(default)]
     pub email: Option<String>,
+    /// The opaque vapor.town user ID. A file from before `vapor login` stored it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
 }
 
 /// Returns `<home>/.config/vapor/cloud.json`.
@@ -245,16 +248,28 @@ pub async fn run_relay_agent(
     .await;
 }
 
-/// The token `cloud_json` now holds for the same relay and host as `cfg`, when it
-/// differs from the one `cfg` holds: a `vapor login` since vapord started.
-fn reloaded_token(cfg: &RelayConfig, cloud_json: &Path) -> Option<String> {
+/// The sign-in `cloud_json` holds for the same relay and host as `cfg`.
+fn saved_sign_in(cfg: &RelayConfig, cloud_json: &Path) -> Option<CloudConfig> {
     let raw = std::fs::read_to_string(cloud_json).ok()?;
-    let saved = serde_json::from_str::<CloudConfig>(&raw).ok()?;
-    let token = saved.token.trim();
+    let mut saved = serde_json::from_str::<CloudConfig>(&raw).ok()?;
+    saved.token = saved.token.trim().to_owned();
+    // `vapor login` stores an ID of this shape. Anything else is not an identity.
+    saved.user_id = saved.user_id.filter(|id| {
+        (1..=128).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-:.".contains(&b))
+    });
     let same_relay =
         http_to_ws_origin(&saved.relay_url).ok() == http_to_ws_origin(&cfg.relay_url).ok();
     let same_host = saved.host_id.as_deref().is_none_or(|h| h == cfg.host_id);
-    (same_relay && same_host && !token.is_empty() && token != cfg.token).then(|| token.to_owned())
+    (same_relay && same_host && !saved.token.is_empty()).then_some(saved)
+}
+
+/// The sign-in `cloud_json` holds when its token differs from the one `cfg`
+/// holds: a `vapor login` since vapord started.
+fn reloaded_token(cfg: &RelayConfig, cloud_json: &Path) -> Option<CloudConfig> {
+    saved_sign_in(cfg, cloud_json).filter(|saved| saved.token != cfg.token)
 }
 
 /// [`run_relay_agent`] with the action taken when vapor.town rejects the token
@@ -269,6 +284,12 @@ async fn run_relay_agent_with(
     let mut backoff_secs = INITIAL_BACKOFF_SECS;
     let mut logged_payment_required = false;
     let mut logged_rejected = false;
+    // The person whose token `cfg` holds, when cloud.json names one for it.
+    let mut user_id = cloud_json
+        .as_deref()
+        .and_then(|path| saved_sign_in(&cfg, path))
+        .filter(|saved| saved.token == cfg.token)
+        .and_then(|saved| saved.user_id);
 
     loop {
         if *shutdown_rx.borrow() {
@@ -293,12 +314,21 @@ async fn run_relay_agent_with(
             RelaySessionOutcome::Rejected => {
                 // A sign-in since vapord started left a new token in cloud.json: use it
                 // rather than retry the one vapor.town just refused.
-                if let Some(token) = cloud_json.as_deref().and_then(|p| reloaded_token(&cfg, p)) {
+                if let Some(saved) = cloud_json.as_deref().and_then(|p| reloaded_token(&cfg, p)) {
                     eprintln!("vapord relay: using the device token from a newer sign-in");
-                    // A different sign-in can belong to a different person.
-                    // Only an explicit new launch can enable content again.
-                    state.sync_activity().relay_content = false;
-                    cfg.token = token;
+                    // A different sign-in can belong to a different person, and
+                    // a sign-in with no user ID cannot be told apart from one.
+                    // Only an explicit new launch can enable content for them.
+                    let same_person = user_id.is_some() && user_id == saved.user_id;
+                    if !same_person && std::mem::take(&mut state.sync_activity().relay_content) {
+                        eprintln!(
+                            "vapord relay: live content sharing is off because the newer \
+                             sign-in is not confirmed as the same person. Restart vapord \
+                             with --relay-content to share content"
+                        );
+                    }
+                    user_id = saved.user_id;
+                    cfg.token = saved.token;
                     backoff_secs = INITIAL_BACKOFF_SECS;
                     continue;
                 }
@@ -386,8 +416,14 @@ pub async fn run_relay_session(
         host: &cfg.host_id,
         content: state.sync_activity().relay_content,
     };
-    if access.check(state).await.is_err() {
-        access.content = false;
+    match access.check(state).await {
+        Ok(()) => {}
+        Err(Refused::Cutover) => access.content = false,
+        // Wait for the decision. A status-only connection made here would
+        // refuse content actions for as long as it stayed open.
+        Err(refused @ Refused::Unavailable) => {
+            return RelaySessionOutcome::Disconnected(refused.reason().to_owned());
+        }
     }
     let ws_url = match cfg.agent_ws_url_for(access) {
         Ok(u) => u,
@@ -418,7 +454,7 @@ pub async fn run_relay_session(
         access
             .check(state)
             .await
-            .map_err(|s| WsError::Io(std::io::Error::other(s)))?;
+            .map_err(|refused| WsError::Io(std::io::Error::other(refused.reason())))?;
         let (ws, _) = client_async(request, io).await?;
         Ok((ws, worker))
     };
@@ -501,29 +537,8 @@ pub async fn run_relay_session(
             ev = event_rx.recv() => {
                 match ev {
                     Ok(event) => {
-                        let Some(mut event) = access.event(event) else {
-                            continue;
-                        };
-                        // A relayed event can change the remote view even if
-                        // local state returns to the previous snapshot.
-                        projection.invalidate();
-                        if access.content {
-                            state.populate_event_facets(&mut event).await;
-                        }
-                        let msg = PoolEventMessage {
-                            kind: "pool_event",
-                            host_id: &cfg.host_id,
-                            event: &event,
-                        };
-                        match serialize_remote_message(&msg) {
-                            Ok(payload) => {
-                                if let Err(err) = send_live(&mut ws_tx, state, access, payload).await {
-                                    return RelaySessionOutcome::Disconnected(format!("send pool_event failed: {err}"));
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("vapord relay: failed to serialize pool_event: {err}");
-                            }
+                        if let Err(err) = forward_event(&mut ws_tx, state, cfg, access, &mut projection, event).await {
+                            return RelaySessionOutcome::Disconnected(format!("send pool_event failed: {err}"));
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
@@ -643,6 +658,48 @@ where
         .map_err(|_| "Live relay reader stalled")?
 }
 
+/// Send one host event as the connection may carry it, or nothing.
+async fn forward_event<S>(
+    socket: &mut S,
+    state: &DaemonState,
+    cfg: &RelayConfig,
+    access: Access<'_>,
+    projection: &mut HostRefresh,
+    event: PoolEvent,
+) -> Result<(), String>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let Some(mut event) = access.event(event) else {
+        return Ok(());
+    };
+    // A status-only projection drops the prompt, headline, and title. A frame
+    // that repeats the last one would tell the reader only when the person
+    // was active, so it stays on the host.
+    if !access.content && projection.repeats(&event) {
+        return Ok(());
+    }
+    // A relayed event can change the remote view even if
+    // local state returns to the previous snapshot.
+    projection.invalidate();
+    if access.content {
+        state.populate_event_facets(&mut event).await;
+    }
+    let msg = PoolEventMessage {
+        kind: "pool_event",
+        host_id: &cfg.host_id,
+        event: &event,
+    };
+    match serialize_remote_message(&msg) {
+        Ok(payload) => send_live(socket, state, access, payload).await,
+        Err(err) => {
+            eprintln!("vapord relay: failed to serialize pool_event: {err}");
+            Ok(())
+        }
+    }
+}
+
 async fn live_rpc<S>(
     socket: &mut S,
     state: &DaemonState,
@@ -666,11 +723,58 @@ where
 struct HostRefresh {
     last: Option<([u8; 32], tokio::time::Instant)>,
     skipped: u8,
+    /// The status-only session records the reader last received, by session ID.
+    tasks: std::collections::HashMap<String, [u8; 32]>,
 }
+
+/// Sessions whose last status-only record is remembered for one connection.
+const REMEMBERED_TASKS: usize = 4096;
 
 impl HostRefresh {
     fn invalidate(&mut self) {
         self.last = None;
+    }
+
+    fn task_digest(task: &TaskRecord) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let wire = serialize_remote_message(task).ok()?;
+        Some(Sha256::digest(wire.as_bytes()).into())
+    }
+
+    /// A host hello replaces what the reader holds, so it replaces the memory.
+    fn remember(&mut self, tasks: &[TaskRecord]) {
+        self.tasks.clear();
+        for task in tasks.iter().take(REMEMBERED_TASKS) {
+            if let Some(digest) = Self::task_digest(task) {
+                self.tasks.insert(task.id.clone(), digest);
+            }
+        }
+    }
+
+    /// Whether `event` is a session record equal to the last one this
+    /// connection carried for that session. Records the event otherwise.
+    fn repeats(&mut self, event: &PoolEvent) -> bool {
+        match event {
+            PoolEvent::TaskUpdated(task) => {
+                let Some(digest) = Self::task_digest(task) else {
+                    return false;
+                };
+                if self.tasks.get(&task.id) == Some(&digest) {
+                    return true;
+                }
+                // Forgetting costs one repeated frame for each session.
+                if self.tasks.len() >= REMEMBERED_TASKS && !self.tasks.contains_key(&task.id) {
+                    self.tasks.clear();
+                }
+                self.tasks.insert(task.id.clone(), digest);
+                false
+            }
+            PoolEvent::TaskRemoved { task_id } => {
+                self.tasks.remove(task_id);
+                false
+            }
+            _ => false,
+        }
     }
 
     fn frame(
@@ -730,6 +834,11 @@ async fn encode_host_hello(
         version: VERSION,
     };
     let payload = serialize_remote_message(&hello)?;
+    if access.content {
+        projection.tasks.clear();
+    } else {
+        projection.remember(&hello.tasks);
+    }
     Ok(projection.frame(payload, &hello.accounts, tokio::time::Instant::now()))
 }
 
@@ -1585,15 +1694,28 @@ mod tests {
         }
         state.hold_tasks().upsert(task.clone());
 
-        state.emit_event(PoolEvent::TaskUpdated(task.clone()));
+        let mut expected = hello["tasks"][0].clone();
+        expected["type"] = "task_updated".into();
+        if content {
+            state.emit_event(PoolEvent::TaskUpdated(task.clone()));
+        } else {
+            // The status-only reader holds this record from the hello, so a
+            // repeat stays on the host. The next frame is the public change.
+            state.emit_event(PoolEvent::TaskUpdated(task.clone()));
+            let mut waiting = task.clone();
+            waiting.state = vapor_proto::TaskState::Waiting;
+            assert_ne!(waiting.state, task.state);
+            state.hold_tasks().upsert(waiting.clone());
+            state.emit_event(PoolEvent::TaskUpdated(waiting));
+            expected["state"] = "waiting".into();
+        }
         let live = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(live["event"]["type"], "task_updated");
-        let mut expected = hello["tasks"][0].clone();
-        expected["type"] = "task_updated".into();
         assert_eq!(live["event"], expected);
+        state.hold_tasks().upsert(task.clone());
         let request = serde_json::json!({
             "type": "rpc_request", "request_id": "list", "method": "GET", "path": "/v1/tasks"
         });
@@ -1992,67 +2114,254 @@ mod tests {
         server_handle.abort();
     }
 
+    // A newer sign-in keeps live content only when cloud.json names the same
+    // person before and after. Any other answer withdraws it for this launch.
     #[tokio::test]
     async fn the_agent_switches_to_the_token_of_a_newer_sign_in() {
-        let (tx, rx) = watch::channel(false);
-        let tx = std::sync::Arc::new(tx);
-        let presented = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let mock = {
-            let tx = tx.clone();
-            let presented = presented.clone();
-            Router::new().route(
-                "/api/relay/agent/ws",
-                get(move |headers: axum::http::HeaderMap| {
-                    let tx = tx.clone();
-                    let presented = presented.clone();
-                    async move {
-                        let auth = headers
-                            .get(header::AUTHORIZATION)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or_default()
-                            .to_owned();
-                        presented.lock().unwrap().push(auth.clone());
-                        if auth == "Bearer tok-new" {
-                            let _ = tx.send(true);
-                            return (StatusCode::PAYMENT_REQUIRED, "stop").into_response();
+        for (before, after, keeps_content) in [
+            (Some("usr_1"), Some("usr_1"), true),
+            (Some("usr_1"), Some("usr_2"), false),
+            (Some("usr_1"), None, false),
+            (None, Some("usr_1"), false),
+            (None, None, false),
+            (Some(""), Some(""), false),
+            (Some("usr 1"), Some("usr 1"), false),
+        ] {
+            let (tx, rx) = watch::channel(false);
+            let tx = std::sync::Arc::new(tx);
+            let presented = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let dir = tempfile::tempdir().unwrap();
+            let cloud_json = dir.path().join("cloud.json");
+            let sign_in = |addr: std::net::SocketAddr, token: &str, user: Option<&str>| {
+                let mut saved = serde_json::json!({
+                    "relay_url": format!("http://{addr}"), "token": token, "host_id": "h1",
+                });
+                if let Some(user) = user {
+                    saved["user_id"] = user.into();
+                }
+                saved.to_string()
+            };
+            let mock = {
+                let tx = tx.clone();
+                let presented = presented.clone();
+                let cloud_json = cloud_json.clone();
+                Router::new().route(
+                    "/api/relay/agent/ws",
+                    get(move |headers: axum::http::HeaderMap| {
+                        let tx = tx.clone();
+                        let presented = presented.clone();
+                        let cloud_json = cloud_json.clone();
+                        async move {
+                            let auth = headers
+                                .get(header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned();
+                            presented.lock().unwrap().push(auth.clone());
+                            if auth == "Bearer tok-new" {
+                                let _ = tx.send(true);
+                                return (StatusCode::PAYMENT_REQUIRED, "stop").into_response();
+                            }
+                            // The person signs in again after vapord started.
+                            let addr = headers[header::HOST].to_str().unwrap().parse().unwrap();
+                            std::fs::write(&cloud_json, sign_in(addr, "tok-new", after)).unwrap();
+                            (StatusCode::UNAUTHORIZED, "revoked").into_response()
                         }
-                        (StatusCode::UNAUTHORIZED, "revoked").into_response()
-                    }
-                }),
+                    }),
+                )
+            };
+            let (addr, server_handle) = serve(mock).await;
+            std::fs::write(&cloud_json, sign_in(addr, "tok-old", before)).unwrap();
+            let state = DaemonState::new(RoutingPolicy::default(), None, None);
+            state.sync_activity().relay_content = true;
+            let rejected = std::sync::Mutex::new(0);
+            let on_rejected = |_: &str| *rejected.lock().unwrap() += 1;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                run_relay_agent_with(
+                    test_cfg(addr, "tok-old"),
+                    state.clone(),
+                    rx,
+                    Some(cloud_json),
+                    &on_rejected,
+                ),
             )
-        };
-        let (addr, server_handle) = serve(mock).await;
-        let dir = std::env::temp_dir().join(format!("vapord-relay-reload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cloud_json = dir.join("cloud.json");
-        std::fs::write(
-            &cloud_json,
-            format!(r#"{{"relay_url":"http://{addr}","token":"tok-new","host_id":"h1"}}"#),
-        )
-        .unwrap();
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
-        state.sync_activity().relay_content = true;
-        let rejected = std::sync::Mutex::new(0);
-        let on_rejected = |_: &str| *rejected.lock().unwrap() += 1;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            run_relay_agent_with(
-                test_cfg(addr, "tok-old"),
-                state.clone(),
-                rx,
-                Some(cloud_json),
-                &on_rejected,
-            ),
-        )
-        .await
-        .expect("the agent stops");
-        assert_eq!(*rejected.lock().unwrap(), 0);
-        assert!(!state.sync_activity().relay_content);
-        assert_eq!(
-            *presented.lock().unwrap(),
-            ["Bearer tok-old", "Bearer tok-new"]
+            .await
+            .expect("the agent stops");
+            assert_eq!(*rejected.lock().unwrap(), 0);
+            assert_eq!(
+                state.sync_activity().relay_content,
+                keeps_content,
+                "{before:?} then {after:?}"
+            );
+            assert_eq!(
+                *presented.lock().unwrap(),
+                ["Bearer tok-old", "Bearer tok-new"]
+            );
+            server_handle.abort();
+        }
+    }
+
+    // A store that cannot answer is not a cutover. Nothing with content is
+    // sent while it fails, and the launch choice is intact when it recovers.
+    #[tokio::test]
+    async fn an_unreadable_sharing_decision_refuses_content_without_ending_it() {
+        let home = tempfile::tempdir().unwrap();
+        // A file where the database folder belongs makes the open fail.
+        let folder = home.path().join("private-folder");
+        std::fs::write(&folder, b"").unwrap();
+        let state = DaemonState::new(
+            RoutingPolicy::default(),
+            Some(folder.join("state.json")),
+            None,
         );
-        server_handle.abort();
-        let _ = std::fs::remove_dir_all(dir);
+        state.sync_activity().relay_content = true;
+        let access = Access {
+            content: true,
+            ..STATUS_ONLY
+        };
+        let mut socket = Sent::default();
+        for _ in 0..2 {
+            assert_eq!(access.check(&state).await, Err(Refused::Unavailable));
+            assert!(
+                send_live(&mut socket, &state, access, "content".into())
+                    .await
+                    .is_err()
+            );
+            assert!(socket.is_empty());
+            assert!(state.sync_activity().relay_content);
+        }
+        // A connection attempt waits instead of opening as status only.
+        let (_tx, mut rx) = watch::channel(false);
+        let cfg = RelayConfig {
+            relay_url: "http://127.0.0.1:1".into(),
+            token: "tok".into(),
+            host_id: "studio".into(),
+            host_name: "studio".into(),
+        };
+        let outcome = run_relay_session(&cfg, &state, &mut rx).await;
+        let RelaySessionOutcome::Disconnected(reason) = outcome else {
+            panic!("the attempt must end");
+        };
+        assert_eq!(reason, Refused::Unavailable.reason());
+        assert!(!reason.contains("private-folder"));
+        assert!(state.sync_activity().relay_content);
+
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(access.check(&state).await, Ok(()));
+        send_live(&mut socket, &state, access, "content".into())
+            .await
+            .unwrap();
+        assert_eq!(socket.pop_front().unwrap().to_text().unwrap(), "content");
+        assert!(state.sync_activity().relay_content);
+        // A decision that was read ends content, as before.
+        cutover(&state);
+        assert_eq!(access.check(&state).await, Err(Refused::Cutover));
+        assert!(!state.sync_activity().relay_content);
+    }
+
+    // The status-only record of a session omits its prompt and headline. A
+    // frame for each private edit would show when the person worked.
+    #[tokio::test]
+    async fn a_private_edit_sends_no_status_only_frame() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_host_id(HostId("studio".into()));
+        let cfg = RelayConfig {
+            relay_url: "http://127.0.0.1:1".into(),
+            token: "tok".into(),
+            host_id: "studio".into(),
+            host_name: "studio".into(),
+        };
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../vapor-proto/fixtures/v1.json")).unwrap();
+        let mut task: TaskRecord = serde_json::from_value(fixture["task_record"].clone()).unwrap();
+        task.host_id = Some(state.host_id().clone());
+        task.state = vapor_proto::TaskState::Working;
+        let mut socket = Sent::default();
+        let mut projection = HostRefresh::default();
+        let mut frames = async |projection: &mut HostRefresh, event: PoolEvent| {
+            forward_event(&mut socket, &state, &cfg, STATUS_ONLY, projection, event)
+                .await
+                .unwrap();
+            let mut sent = Vec::new();
+            while let Some(frame) = socket.pop_front() {
+                sent.push(frame.to_text().unwrap().to_owned());
+            }
+            sent
+        };
+        let updated = |task: &TaskRecord| PoolEvent::TaskUpdated(task.clone());
+
+        task.prompt = "first private prompt".into();
+        assert_eq!(frames(&mut projection, updated(&task)).await.len(), 1);
+        state.hold_tasks().upsert(task.clone());
+        let hello = encode_host_hello(&cfg, &state, STATUS_ONLY, &mut projection)
+            .await
+            .unwrap();
+        assert!(hello.contains("host_hello"));
+
+        for (prompt, headline) in [("second private prompt", "private headline"), ("third", "")] {
+            task.prompt = prompt.into();
+            task.headline = headline.into();
+            task.title = prompt.into();
+            state.hold_tasks().upsert(task.clone());
+            assert_eq!(
+                frames(&mut projection, updated(&task)).await,
+                [""; 0],
+                "{prompt}"
+            );
+            // The next refresh is a ping too: the reader's copy is current.
+            assert_eq!(
+                encode_host_hello(&cfg, &state, STATUS_ONLY, &mut projection)
+                    .await
+                    .unwrap(),
+                r#"{"type":"ping"}"#
+            );
+        }
+
+        task.state = vapor_proto::TaskState::Waiting;
+        let sent = frames(&mut projection, updated(&task)).await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("waiting") && !sent[0].contains("private"));
+        assert!(frames(&mut projection, updated(&task)).await.is_empty());
+
+        // A session that ended is forgotten, so its ID can be reported again.
+        let removed = PoolEvent::TaskRemoved {
+            task_id: task.id.clone(),
+        };
+        assert_eq!(frames(&mut projection, removed).await.len(), 1);
+        assert!(projection.tasks.is_empty());
+        assert_eq!(frames(&mut projection, updated(&task)).await.len(), 1);
+
+        // A connection that shares content carries each edit.
+        let content = Access {
+            content: true,
+            ..STATUS_ONLY
+        };
+        state.sync_activity().relay_content = true;
+        let mut projection = HostRefresh::default();
+        for prompt in ["one", "two"] {
+            task.prompt = prompt.into();
+            forward_event(
+                &mut socket,
+                &state,
+                &cfg,
+                content,
+                &mut projection,
+                updated(&task),
+            )
+            .await
+            .unwrap();
+            assert!(socket.pop_front().is_some(), "{prompt}");
+        }
+
+        // Memory stays bounded while every session keeps reporting changes.
+        let mut projection = HostRefresh::default();
+        for n in 0..REMEMBERED_TASKS + 2 {
+            task.id = format!("task-{n}");
+            assert!(!projection.repeats(&updated(&task)));
+            assert!(projection.tasks.len() <= REMEMBERED_TASKS);
+        }
+        assert!(projection.repeats(&updated(&task)));
     }
 }

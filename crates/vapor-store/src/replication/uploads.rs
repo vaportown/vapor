@@ -9,8 +9,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vapor_proto::SyncOp;
 
-const CHANGED: &str = "Sync choices changed. Review pending uploads again.";
-const MOVED: &str = "The database file moved while open. Restart Vapor before syncing.";
+/// Fixed refusals a caller can tell apart. Each one leaves the choices as they were.
+pub const UPLOADS_CHANGED: &str = "Sync choices changed. Review pending uploads again.";
+pub const UPLOADS_MOVED: &str = "The database file moved while open. Restart Vapor before syncing.";
+pub const UPLOADS_UNLINKED: &str =
+    "No verified sync destination. Start vapord with --sync and sign in before choosing uploads.";
+pub const UPLOADS_ENCRYPTED: &str =
+    "This store switched to encrypted sync. Uploads the relay can read stay off.";
+const CHANGED: &str = UPLOADS_CHANGED;
+const MOVED: &str = UPLOADS_MOVED;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -39,7 +46,8 @@ pub struct UploadPreview {
     pub origin: Option<String>,
     pub account: Option<String>,
     pub legacy_off: bool,
-    /// An opaque, local comparison value. A choice is valid for this view only.
+    /// An opaque, local comparison value. A choice covers the edits this view
+    /// counted. Edits queued afterward follow the future set alone.
     pub revision: String,
     pub categories: Vec<UploadCategory>,
     pub unclassified: u64,
@@ -96,10 +104,11 @@ fn destination(raw: &str) -> Option<(String, String)> {
     let host = uri.host()?;
     let secure = uri.scheme_str() == Some("https")
         || (uri.scheme_str() == Some("http")
-            && host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()));
+            && (host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())));
     (secure
         && !uri.authority()?.as_str().contains('@')
         && matches!(uri.path(), "/" | "")
@@ -114,10 +123,7 @@ fn destination(raw: &str) -> Option<(String, String)> {
 /// The account identifiers an upload review can name. Binding refuses any
 /// other, so a store never holds a pin that leaves uploads off for good.
 pub(crate) fn account_id(account: &str) -> bool {
-    (1..=256).contains(&account.len())
-        && account
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:@+".contains(&b))
+    (1..=256).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Snapshot held across network waits. A pause followed by reapproval of
@@ -150,8 +156,14 @@ impl Permit {
         let generation = row.get_opt_string(1);
         // Only a store with no pin at all is unbound. A pin stored as a
         // blob or number has no text to read and no destination to trust.
+        // A replica that never adopted review needs a readable pin alone,
+        // so a pin from an earlier release keeps sending. A reviewed store
+        // needs a destination the review can name before any choice.
+        let readable = account
+            .as_deref()
+            .is_some_and(|raw| serde_json::from_str::<(String, String)>(raw).is_ok());
         let active = !legacy_off
-            && (row.get_i64(5) == 0 || destination.is_some())
+            && (row.get_i64(5) == 0 || destination.is_some() || generation.is_none() && readable)
             && match &generation {
                 Some(_) => account.is_some() && account == row.get_opt_string(2),
                 None => row.get_i64(4) == 0,
@@ -219,7 +231,91 @@ fn initialize(conn: &SqliteConn) -> Result<(), String> {
     Ok(())
 }
 
-fn preview(conn: &SqliteConn) -> Result<(UploadPreview, i64), String> {
+const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
+     WHEN EXISTS(SELECT 1 FROM _vapor_upload_grant WHERE NEW.local_seq>through AND future<>0)
+     BEGIN
+        INSERT OR IGNORE INTO _vapor_upload_ready
+            SELECT local_seq FROM _vapor_upload_selection
+            WHERE local_seq=NEW.local_seq AND approved;
+     END;";
+
+/// `CREATE ... IF NOT EXISTS` keeps the body a store was created with. Replace
+/// the compiled views and triggers whenever their text changes, so a later
+/// category or a corrected rule reaches every store at its next open.
+pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
+    let scripts = [
+        include_str!("queue.sql"),
+        include_str!("../forum_answers.sql"),
+    ];
+    let version = hex_encode(&Sha256::digest([scripts[0], scripts[1], READY].concat()));
+    let stored = conn.query(
+        "SELECT 1 FROM _vapor_meta WHERE key='upload_schema' AND value=?1",
+        &[version.as_str().into()],
+    )?;
+    if !stored.is_empty() {
+        return Ok(());
+    }
+    conn.exec_batch(
+        "DROP TRIGGER IF EXISTS trg_upload_repair;
+         DROP TRIGGER IF EXISTS trg_upload_reuse;
+         DROP TRIGGER IF EXISTS trg_upload_ready;
+         DROP VIEW IF EXISTS _vapor_mission_answers;
+         DROP VIEW IF EXISTS _vapor_upload_dispatch;
+         DROP VIEW IF EXISTS _vapor_upload_selection;
+         DROP VIEW IF EXISTS _vapor_upload_sources;
+         DROP VIEW IF EXISTS _vapor_upload_categories;",
+    )?;
+    if conn
+        .query(
+            "SELECT 1 FROM pragma_table_info('_vapor_upload_grant') WHERE name='seen'",
+            &[],
+        )?
+        .is_empty()
+    {
+        conn.exec_batch(&format!(
+            "ALTER TABLE _vapor_upload_grant ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+             UPDATE _vapor_upload_grant SET seen=max(through,{HIGH});"
+        ))?;
+    }
+    for sql in scripts {
+        conn.exec_batch(sql)?;
+    }
+    if !conn
+        .query("SELECT 1 FROM _vapor_upload_grant WHERE future<>0", &[])?
+        .is_empty()
+    {
+        conn.exec_batch(READY)?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
+        &[version.as_str().into()],
+    )?;
+    Ok(())
+}
+
+const HIGH: &str = "coalesce((SELECT seq FROM sqlite_sequence WHERE name='_vapor_outbox'),0)";
+
+/// The sequence high-water a preview ID was issued at.
+fn previewed(revision: &str) -> Option<i64> {
+    let hex = |b: u8| b.is_ascii_digit() || matches!(b, b'a'..=b'f');
+    (revision.len() == 64 && revision.bytes().all(hex))
+        .then(|| i64::from_str_radix(&revision[..16], 16).ok())
+        .flatten()
+}
+
+/// Record the high-water before handing out an ID, so a later repair at or
+/// below it invalidates the ID. A newer edit leaves the ID valid.
+fn issue(conn: &SqliteConn) -> Result<UploadPreview, String> {
+    conn.execute(
+        &format!("UPDATE _vapor_upload_grant SET seen={HIGH} WHERE id=1 AND seen<{HIGH}"),
+        &[],
+    )?;
+    preview(conn, None).map(|p| p.0)
+}
+
+/// Counts describe the whole queue. The ID binds the destination, the grant,
+/// and the edits at or below `upto`, or below the high-water when absent.
+fn preview(conn: &SqliteConn, upto: Option<i64>) -> Result<(UploadPreview, i64), String> {
     let permit = Permit::load(conn)?;
     let (origin, account) = permit.destination.unzip();
     let mut view = UploadPreview {
@@ -263,23 +359,30 @@ fn preview(conn: &SqliteConn) -> Result<(UploadPreview, i64), String> {
         }
     }
     let high = conn.query_cached(
-        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='_vapor_outbox'),0), changes
-         FROM _vapor_upload_grant WHERE id=1",
+        &format!("SELECT {HIGH}, changes, seen FROM _vapor_upload_grant WHERE id=1"),
         &[],
     )?;
     let counters = high.first().ok_or(CHANGED)?;
-    let through = counters.get_i64(0);
-    // Never hash private content into the view. A grant nonce, account,
-    // high-water, and mutation counter distinguish equal-sized revisions.
+    let through = upto.unwrap_or(counters.get_i64(0));
+    if through < 0 || through > counters.get_i64(0) || upto.is_some_and(|n| n > counters.get_i64(2))
+    {
+        return Err(CHANGED.into());
+    }
+    // Never hash private content into the ID. A grant nonce, destination,
+    // high-water, and repair counter identify the edits a person reviewed.
+    // Counts stay out: an edit that leaves the queue narrows the approval.
     let raw = serde_json::to_vec(&(
-        &view,
+        &view.origin,
+        &view.account,
+        view.legacy_off,
         through,
         counters.get_i64(1),
         permit.generation,
         permit.head,
     ))
     .map_err(|_| CHANGED)?;
-    view.revision = hex_encode(&Sha256::digest(raw));
+    let digest = hex_encode(&Sha256::digest(raw));
+    view.revision = format!("{through:016x}{}", &digest[..48]);
     Ok((view, through))
 }
 
@@ -315,11 +418,26 @@ impl VaporStore {
     pub fn sync_upload_preview(&self) -> Result<UploadPreview, String> {
         self.require_upload_review()?;
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let _snapshot = guard.conn.read_snapshot()?;
-        preview(&guard.conn).map(|p| p.0)
+        {
+            // A poll takes no write lock once the high-water is recorded.
+            let _snapshot = guard.conn.read_snapshot()?;
+            let current = guard.conn.query_cached(
+                &format!("SELECT 1 FROM _vapor_upload_grant WHERE id=1 AND seen>={HIGH}"),
+                &[],
+            )?;
+            if !current.is_empty() {
+                return preview(&guard.conn, None).map(|p| p.0);
+            }
+        }
+        guard.conn.with_tx(issue)
     }
 
-    /// Replace both sets in the same transaction that checks the preview.
+    /// Replace both sets in the same transaction that checks the preview. The
+    /// queued set covers the edits the preview counted. An edit queued after
+    /// it follows the future set, and waits for the next review otherwise.
+    /// A category chosen for future edits alone keeps every record queued
+    /// at the choice here, including one that arrived after the preview: a
+    /// declined record replaced since the preview carries a new sequence.
     pub fn set_sync_uploads(
         &self,
         revision: &str,
@@ -327,11 +445,18 @@ impl VaporStore {
         future: &[UploadKind],
     ) -> Result<UploadPreview, String> {
         let (queued, future) = (mask(queued)?, mask(future)?);
+        let upto = previewed(revision).ok_or(CHANGED)?;
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.conn.with_tx(|conn| {
-            let (prior, through) = preview(conn)?;
-            if prior.revision != revision || ((queued | future) != 0 && (prior.legacy_off || prior.account.is_none())) {
+            let (prior, through) = preview(conn, Some(upto))?;
+            if prior.revision != revision {
                 return Err(CHANGED.into());
+            }
+            if queued | future != 0 && prior.legacy_off {
+                return Err(UPLOADS_ENCRYPTED.into());
+            }
+            if queued | future != 0 && prior.account.is_none() {
+                return Err(UPLOADS_UNLINKED.into());
             }
             conn.execute("DELETE FROM _vapor_upload_skip", &[])?;
             if future & !queued != 0 {
@@ -349,7 +474,7 @@ impl VaporStore {
                 &[through.into(), queued.into(), future.into()],
             )?;
             conn.execute("DELETE FROM _vapor_upload_ready", &[])?;
-            if queued != 0 {
+            if queued | future != 0 {
                 conn.execute(
                     "INSERT INTO _vapor_upload_ready SELECT local_seq FROM _vapor_upload_selection WHERE approved",
                     &[],
@@ -358,17 +483,9 @@ impl VaporStore {
             // Compiling a trigger that reads the selection costs every writer.
             // Install it only when the person chooses future edits.
             if future != 0 {
-                conn.exec_batch(
-                    "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
-                     WHEN EXISTS(SELECT 1 FROM _vapor_upload_grant WHERE NEW.local_seq>through AND future<>0)
-                     BEGIN
-                        INSERT OR IGNORE INTO _vapor_upload_ready
-                            SELECT local_seq FROM _vapor_upload_selection
-                            WHERE local_seq=NEW.local_seq AND approved;
-                     END;",
-                )?;
+                conn.exec_batch(READY)?;
             }
-            preview(conn).map(|p| p.0)
+            issue(conn)
         })
     }
 
@@ -388,8 +505,7 @@ impl VaporStore {
             Ok(())
         })?;
         // An unreadable destination must not roll back a withdrawal.
-        let _snapshot = guard.conn.read_snapshot()?;
-        preview(&guard.conn).map(|p| p.0)
+        guard.conn.with_tx(issue)
     }
 
     pub fn has_approved_ops(&self) -> Result<bool, String> {

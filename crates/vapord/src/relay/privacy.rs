@@ -18,6 +18,48 @@ use vapor_store::scrub::{UNKNOWN_HOST_TITLE, scrub_text_secrets};
 #[cfg(test)]
 mod tests;
 
+/// Why a content connection cannot send. Both texts are fixed: a store error
+/// can quote a database path, so it never reaches a log or a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// The durable decision. Content stays off until the next launch.
+    Cutover,
+    /// The decision could not be read. Send nothing and ask again later.
+    Unavailable,
+}
+
+impl Refused {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Cutover => "The host stopped sharing live content.",
+            Self::Unavailable => {
+                "The host could not read its sharing decision. Live content waits for the next attempt."
+            }
+        }
+    }
+}
+
+impl From<Refused> for String {
+    fn from(refused: Refused) -> Self {
+        refused.reason().to_owned()
+    }
+}
+
+// A wrapper can record "name.local" or a fully qualified name where the
+// daemon reads "name". The first label decides, compared without case. Two
+// names that each carry a domain other than "local" must share that domain.
+fn same_machine(a: &str, b: &str) -> bool {
+    fn split(name: &str) -> (&str, &str) {
+        let name = name.trim_end_matches('.');
+        name.split_once('.').unwrap_or((name, ""))
+    }
+    let open = |domain: &str| domain.is_empty() || domain.eq_ignore_ascii_case("local");
+    let ((label, domain), (other, other_domain)) = (split(a), split(b));
+    !label.is_empty()
+        && label.eq_ignore_ascii_case(other)
+        && (open(domain) || open(other_domain) || domain.eq_ignore_ascii_case(other_domain))
+}
+
 /// A connection's maximum access. Incoming frames cannot opt in. A signed
 /// cutover closes a content connection before the next v1 delivery.
 #[derive(Clone, Copy)]
@@ -71,7 +113,7 @@ fn usage(source: UsageSnapshot) -> UsageSnapshot {
 
 impl Access<'_> {
     // spec[impl sync.sealed.companion-cutover]
-    pub(super) async fn check(self, state: &DaemonState) -> Result<(), &'static str> {
+    pub(super) async fn check(self, state: &DaemonState) -> Result<(), Refused> {
         if !self.content {
             return Ok(());
         }
@@ -79,18 +121,19 @@ impl Access<'_> {
         // Recheck the durable decision after waits, including blocked writes.
         let reader = state.clone();
         let allowed = crate::blocking::run(move || {
-            reader
-                .vapor_store()
-                .is_ok_and(|store| matches!(store.legacy_content_allowed(), Ok(true)))
+            let store = reader.vapor_store().map_err(drop)?;
+            store.legacy_content_allowed().map_err(drop)
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or(Err(()));
         let mut activity = state.sync_activity();
-        activity.relay_content &= allowed;
-        if activity.relay_content {
-            Ok(())
-        } else {
-            Err("The host stopped sharing live content.")
+        // Only a decision that was read can end content for this launch. A
+        // busy or missing store refuses this send and leaves the choice set.
+        activity.relay_content &= allowed != Ok(false);
+        match allowed {
+            _ if !activity.relay_content => Err(Refused::Cutover),
+            Ok(_) => Ok(()),
+            Err(()) => Err(Refused::Unavailable),
         }
     }
 
@@ -105,11 +148,29 @@ impl Access<'_> {
         )
     }
 
-    fn account(self, source: AccountRecord) -> Option<AccountRecord> {
-        if !routing_id(&source.id.0) || source.host_id.as_ref().is_some_and(|id| id.0 != self.host)
-        {
+    // An enrollment from before the installation ID records this computer's
+    // hostname as its host, and "local" as its pin. The rule matches
+    // `vapor_providers::host_identity::local_enrollment`. Publish either
+    // under the connection's host ID. The hostname stays on the host.
+    fn here(self, id: &HostId, hostname: &str) -> Option<HostId> {
+        let local = id.0 == self.host || (!hostname.is_empty() && id.0 == hostname);
+        local.then(|| HostId(self.host.to_owned()))
+    }
+
+    fn account(self, source: AccountRecord, hostname: &str) -> Option<AccountRecord> {
+        if !routing_id(&source.id.0) {
             return None;
         }
+        let host_id = match &source.host_id {
+            Some(id) => Some(self.here(id, hostname)?),
+            None => None,
+        };
+        let pinned_host = source.pinned_host.as_ref().and_then(|id| {
+            if id.0 == "local" {
+                return Some(HostId(self.host.to_owned()));
+            }
+            self.here(id, hostname)
+        });
         let readiness = match source.readiness {
             AccountReadiness::Held { .. } => AccountReadiness::Held {
                 reason: String::new(),
@@ -124,10 +185,8 @@ impl Access<'_> {
             label: source.id.0.clone(),
             id: source.id,
             provider: source.provider,
-            host_id: source.host_id,
-            pinned_host: source
-                .pinned_host
-                .filter(|id| id.0 == self.host || id.0 == "local"),
+            host_id,
+            pinned_host,
             config_dir: None,
             readiness,
             usage: source.usage.map(usage),
@@ -139,14 +198,16 @@ impl Access<'_> {
     }
 
     // A wrapper on this computer records the machine's hostname, or "local",
-    // in place of the relay host ID. Publish its lease under the connection's
+    // in place of the relay host ID. It can read a different form of that
+    // name than the daemon does. Publish its lease under the connection's
     // host ID and keep that name on the host. A wrapper on another computer
     // can lease from this daemon too. Its session runs there, so a lease
     // that names another host stays out. A remote wrapper with no hostname
     // also records "local", and release, limit, and handoff events carry no
     // host, so those cannot be told apart here.
     fn lease(self, row: Lease, hostname: &str) -> Option<Lease> {
-        let here = [self.host, hostname, "local"].contains(&row.host_id.0.as_str());
+        let named = row.host_id.0.as_str();
+        let here = [self.host, hostname, "local"].contains(&named) || same_machine(named, hostname);
         if !here || !routing_id(&row.account_id.0) || !routing_id(&row.session_id.0) {
             return None;
         }
@@ -172,7 +233,7 @@ impl Access<'_> {
             accounts: pool
                 .accounts
                 .into_iter()
-                .filter_map(|row| self.account(row))
+                .filter_map(|row| self.account(row, &hostname))
                 .collect(),
             leases: pool
                 .leases
@@ -186,10 +247,14 @@ impl Access<'_> {
     // Build a new record so adding a field forces a privacy decision. Older
     // clients require the prompt, title, folder, project, and terminal keys.
     // spec[impl naming.compat.relay-content]
-    fn task(self, row: TaskRecord) -> Option<TaskRecord> {
-        if !routing_id(&row.id) || row.host_id.as_ref().is_some_and(|id| id.0 != self.host) {
+    fn task(self, row: TaskRecord, hostname: &str) -> Option<TaskRecord> {
+        if !routing_id(&row.id) {
             return None;
         }
+        let host_id = match &row.host_id {
+            Some(id) => Some(self.here(id, hostname)?),
+            None => None,
+        };
         Some(TaskRecord {
             id: row.id,
             prompt: String::new(),
@@ -207,7 +272,7 @@ impl Access<'_> {
             headline: String::new(),
             created_at_secs: row.created_at_secs,
             updated_at_secs: row.updated_at_secs,
-            host_id: row.host_id,
+            host_id,
             tier: row.tier,
             model: None,
             attention: row.attention.map(|a| TaskAttention {
@@ -224,7 +289,10 @@ impl Access<'_> {
         if self.content {
             return rows;
         }
-        rows.into_iter().filter_map(|row| self.task(row)).collect()
+        let hostname = crate::state::local_hostname();
+        rows.into_iter()
+            .filter_map(|row| self.task(row, &hostname))
+            .collect()
     }
 
     // Only events needed for discovery and notification delivery. A new
@@ -234,14 +302,15 @@ impl Access<'_> {
         if self.content {
             return relayed(event);
         }
+        let hostname = crate::state::local_hostname();
         Some(match event {
             Snapshot(pool) => Snapshot(self.pool(pool)),
-            AccountUpdated(row) => AccountUpdated(self.account(row)?),
-            TaskUpdated(row) => TaskUpdated(self.task(row)?),
+            AccountUpdated(row) => AccountUpdated(self.account(row, &hostname)?),
+            TaskUpdated(row) => TaskUpdated(self.task(row, &hostname)?),
             TaskRemoved { task_id } => {
                 return routing_id(&task_id).then_some(TaskRemoved { task_id });
             }
-            LeaseAcquired(row) => LeaseAcquired(self.lease(row, &crate::state::local_hostname())?),
+            LeaseAcquired(row) => LeaseAcquired(self.lease(row, &hostname)?),
             LeaseReleased { token, session_id } => {
                 return routing_id(&session_id.0).then_some(LeaseReleased { token, session_id });
             }
@@ -345,6 +414,12 @@ impl Access<'_> {
                     json!({"error":"This harness has active sessions.", "active_sessions":count}),
                 );
             }
+            // The fuel pool command answers 409 when the stored pool does not
+            // accept it, such as a stale expected revision. The host's own
+            // sentence can quote the request, so send a fixed one.
+            if status == 409 && method == "POST" && matches!(reply, Reply::FuelPool) {
+                return (status, json!({"error": FUEL_POOL_CONFLICT}));
+            }
             return (
                 status,
                 json!({"error":"The host could not complete the request. Check the host for details."}),
@@ -356,6 +431,9 @@ impl Access<'_> {
         }
     }
 }
+
+pub(super) const FUEL_POOL_CONFLICT: &str =
+    "The host did not accept this fuel pool change. Read the fuel pool again and retry.";
 
 enum Reply {
     Health,
@@ -404,7 +482,10 @@ impl Reply {
             }
             Self::Pool => to_value(access.pool(from_value(body).ok()?)).ok(),
             Self::Tasks => to_value(access.tasks(from_value(body).ok()?)).ok(),
-            Self::Account => to_value(access.account(from_value(body).ok()?)?).ok(),
+            Self::Account => {
+                let hostname = crate::state::local_hostname();
+                to_value(access.account(from_value(body).ok()?, &hostname)?).ok()
+            }
             Self::Removed => to_value(from_value::<RemoveAccountResponse>(body).ok()?).ok(),
             Self::Reset => {
                 let reset: ClaimResetResponse = from_value(body).ok()?;
