@@ -9356,9 +9356,16 @@
     "mission.mac-menu": {
       "kind": "document",
       "path": "docs/missions.md",
-      "before": "choose **Draft Mission brief…**",
-      "after": "choose **Make this a Mission**",
+      "before": "choose **New Mission** above the grid",
+      "after": "choose **Missions** in Workspace",
       "expect": ["mission.draft"]
+    },
+    "mission.project-guide": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Use a Git checkout directly under `~/src` or a folder open in Rex.",
+      "after": "Use any directory on the host.",
+      "expect": ["mission.start"]
     },
     "mission.rex-minimum": {
       "kind": "document",
@@ -9412,8 +9419,8 @@
     "mission.mac-blank": {
       "kind": "document",
       "path": "docs/missions.md",
-      "before": "Either choice leaves the original draft in place.",
-      "after": "Both choices clear the draft.",
+      "before": "The original draft stays in place.",
+      "after": "Creating a Mission clears the draft.",
       "expect": ["mission.draft"]
     },
     "mission.terminal-retry": {
@@ -9604,6 +9611,27 @@
       "after": "return None;",
       "expect": ["mission.draft"],
       "expectBroken": ["mission.draft"]
+    },
+    "mission.draft-changed-project": {
+      "path": "crates/vapor-tui/src/app/mission.rs",
+      "before": "if r.step == Step::Retrying {",
+      "after": "if false {",
+      "expect": ["mission.draft"],
+      "expectBroken": []
+    },
+    "mission.draft-missing-project": {
+      "path": "crates/vapor-tui/src/app/mission.rs",
+      "before": "return Some(r.load_projects());",
+      "after": "return None;",
+      "expect": ["mission.draft"],
+      "expectBroken": ["mission.draft"]
+    },
+    "mission.draft-project-choice": {
+      "kind": "document",
+      "path": "docs/missions.md",
+      "before": "press **Tab** to choose again.",
+      "after": "press **Ctrl+S** to send to the original project.",
+      "expect": ["mission.draft"]
     },
     "mission.draft-neighbor": {
       "path": "crates/vapor-tui/src/app/mission.rs",
@@ -11252,8 +11280,15 @@
     },
     "mission.post-command": {
       "path": "crates/vapor/src/client.rs",
-      "before": "self.post_mission_command(cmd, \"/v1/missions/commands\")",
-      "after": "self.post_mission_command(cmd, \"/v1/actions\")",
+      "before": "self.post_mission_command(cmd, MISSION_COMMANDS)",
+      "after": "self.post_mission_command(cmd, REVIEWED_MISSION_COMMANDS)",
+      "expect": ["mission.retry"],
+      "expectBroken": ["mission.retry"]
+    },
+    "mission.post-endpoint": {
+      "path": "crates/vapor/src/client.rs",
+      "before": "const MISSION_COMMANDS: &str = \"/v1/missions/commands\";",
+      "after": "const MISSION_COMMANDS: &str = \"/v1/actions\";",
       "expect": ["mission.retry"],
       "expectBroken": ["mission.retry"]
     },

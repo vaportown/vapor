@@ -310,3 +310,159 @@ fn the_missions_tab_names_the_separate_interview() {
     let screen = rendered(&state, 30);
     assert!(screen.contains("interview"), "{screen}");
 }
+
+// spec[verify ui.action.check-before-repeat]
+#[test]
+fn a_rejected_project_needs_a_fresh_choice_and_a_new_confirmation() {
+    for width in [30, 54, 110] {
+        let mut state = review(composer("Test the crossing."));
+        assert!(rendered(&state, width).contains("Ctrl+S Create"));
+        assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+        let before = state.reviewed_mission().unwrap();
+
+        assert_eq!(
+            state.mission_project_changed(),
+            Some(TuiAction::PrepareMission)
+        );
+        assert!(rendered(&state, width).contains("Loading local projects"));
+        assert_eq!(control(&mut state, 's'), None);
+        state.mission_projects("456".into(), "local".into(), vec![project("local", "port")]);
+        let changed = if width == 30 {
+            checkpoint(&state, width, "mission-project-changed.svg")
+        } else {
+            rendered(&state, width)
+        };
+        assert!(
+            !changed.contains("Retry") && changed.contains("Tab project"),
+            "{changed}"
+        );
+        assert!(
+            changed.contains("Snow day") && changed.contains("changed"),
+            "{changed}"
+        );
+        assert_eq!(control(&mut state, 's'), None);
+        assert_eq!(state.handle_key(KeyCode::Tab), None);
+        assert_eq!(control(&mut state, 's'), None);
+        let view = if width == 54 {
+            checkpoint(&state, width, "mission-project-reselected.svg")
+        } else {
+            rendered(&state, width)
+        };
+        assert!(
+            view.contains("/work/port") && !view.contains("/work/ridge"),
+            "{view}"
+        );
+        assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+        let after = state.reviewed_mission().unwrap();
+        assert_ne!(after.request_id, before.request_id);
+        let MissionAction::Create { brief } = after.action else {
+            panic!()
+        };
+        assert_eq!(brief.project, "port");
+        assert_eq!(brief.instructions, "Test the crossing.");
+        assert_eq!(brief.title, "Snow day");
+        state.mission_request_failed();
+        let uncertain = rendered(&state, width);
+        assert!(
+            uncertain.contains("Retry") && !uncertain.contains("Project changed"),
+            "{uncertain}"
+        );
+    }
+}
+
+// spec[verify ui.action.check-before-repeat]
+#[test]
+fn changed_folder_after_a_lost_reply_keeps_the_original_request() {
+    let mut state = review(composer("Test the crossing."));
+    assert!(rendered(&state, 30).contains("Ctrl+S Create"));
+    assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+    let first = state.reviewed_mission().unwrap();
+    state.mission_request_failed();
+    assert!(rendered(&state, 54).contains("Ctrl+S Retry"));
+    assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+    assert_eq!(state.mission_project_changed(), None);
+    state.mission_projects("456".into(), "local".into(), vec![project("local", "port")]);
+    for width in [30, 54, 110] {
+        let view = rendered(&state, width);
+        assert!(
+            view.contains("m-123") && view.contains("changed") && view.contains("Ctrl+S Retry"),
+            "{view}"
+        );
+        assert!(!view.contains("Tab project") && !view.contains("port"));
+    }
+    state.handle_key(KeyCode::Esc);
+    rendered(&state, 30);
+    assert_eq!(control(&mut state, 'n'), None);
+    assert!(rendered(&state, 30).contains("m-123"));
+    assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+    assert_eq!(state.reviewed_mission().unwrap(), first);
+}
+
+// spec[verify mission.reference.host-qualified+2]
+#[test]
+fn project_reload_cannot_switch_hosts_or_reuse_a_confirmation_after_cancel() {
+    let mut state = review(composer("Keep this prompt."));
+    rendered(&state, 54);
+    assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+    assert_eq!(
+        state.mission_project_changed(),
+        Some(TuiAction::PrepareMission)
+    );
+    let mut cancelled = state.clone();
+    cancelled.handle_key(KeyCode::Esc);
+    cancelled.mission_projects("456".into(), "local".into(), vec![project("local", "port")]);
+    assert!(rendered(&cancelled, 30).contains("Keep this prompt."));
+    assert!(cancelled.reviewed_mission().is_none());
+    state.mission_projects("456".into(), "other".into(), vec![project("other", "port")]);
+    assert!(rendered(&state, 30).contains("Check the local host"));
+    assert_eq!(state.handle_key(KeyCode::Tab), None);
+    assert_eq!(control(&mut state, 's'), None);
+    assert!(state.reviewed_mission().is_none());
+}
+
+// spec[verify ui.action.check-before-repeat]
+#[test]
+fn an_empty_or_interrupted_reload_keeps_the_mission_draft() {
+    for width in [30, 54, 110] {
+        let mut state = review(composer("Test the crossing."));
+        rendered(&state, width);
+        assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+        assert_eq!(
+            state.mission_project_changed(),
+            Some(TuiAction::PrepareMission)
+        );
+
+        state.mission_projects("456".into(), "local".into(), vec![]);
+        for expected in ["No projects", "Could not load"] {
+            let missing = rendered(&state, width);
+            assert!(
+                missing.contains(expected) && missing.contains("Tab"),
+                "{missing}"
+            );
+            assert!(!missing.contains("Ctrl+S"), "{missing}");
+            assert_eq!(control(&mut state, 's'), None);
+            assert_eq!(
+                state.handle_key(KeyCode::Tab),
+                Some(TuiAction::PrepareMission)
+            );
+            assert_eq!(state.handle_key(KeyCode::Tab), None);
+            assert!(state.reviewed_mission().is_none());
+            if expected == "No projects" {
+                state.mission_request_failed();
+            }
+        }
+
+        state.mission_projects("789".into(), "local".into(), vec![project("local", "port")]);
+        let loaded = rendered(&state, width);
+        assert!(
+            loaded.contains("Snow day") && loaded.contains("Test the crossing."),
+            "{loaded}"
+        );
+        assert_eq!(control(&mut state, 's'), None);
+        assert_eq!(state.handle_key(KeyCode::Tab), None);
+        assert_eq!(control(&mut state, 's'), None);
+        assert!(rendered(&state, width).contains("/work/port"));
+        assert_eq!(control(&mut state, 's'), Some(TuiAction::CreateMission));
+        assert_eq!(state.reviewed_mission().unwrap().request_id, "789");
+    }
+}

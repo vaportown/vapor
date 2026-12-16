@@ -37,10 +37,18 @@ enum Step {
     #[default]
     Loading,
     Blocked(&'static str),
+    ProjectsUnavailable(&'static str),
     Editing,
     Saving,
+    Retrying,
     Unconfirmed,
     Saved,
+}
+
+impl Step {
+    fn saving(self) -> bool {
+        matches!(self, Self::Saving | Self::Retrying)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,6 +59,7 @@ pub(crate) struct Review {
     host: String,
     projects: Vec<(String, String)>,
     selected: Option<usize>,
+    project_changed: bool,
     title: String,
     instructions: String,
     source: Document,
@@ -109,6 +118,7 @@ impl TuiState {
             return;
         };
         if host.trim().is_empty()
+            || (!r.host.is_empty() && r.host != host)
             || request.is_empty()
             || !request.bytes().all(|b| b.is_ascii_digit())
         {
@@ -136,8 +146,9 @@ impl TuiState {
             }
             r.projects.push((p.name, p.path));
         }
+        r.host = host;
         if r.projects.is_empty() {
-            r.step = Step::Blocked(if mention.is_some() {
+            r.step = Step::ProjectsUnavailable(if mention.is_some() {
                 "The @project is unavailable here. Check the prompt or the local folder."
             } else {
                 "No projects here. Open a project on this host and try again."
@@ -145,14 +156,13 @@ impl TuiState {
             return;
         }
         r.request = request;
-        r.host = host;
         r.step = Step::Editing;
     }
 
     /// The immutable choices reconstruct the same request after a lost acknowledgement.
     pub fn reviewed_mission(&self) -> Option<MissionCommand> {
         let r = self.mission_review.as_deref()?;
-        if !self.manual_missions || r.step != Step::Saving || self.draft != r.instructions {
+        if !self.manual_missions || !r.step.saving() || self.draft != r.instructions {
             return None;
         }
         let (project, cwd) = r.projects.get(r.selected?)?;
@@ -192,7 +202,7 @@ impl TuiState {
         if let Some(r) = self
             .mission_review
             .as_deref_mut()
-            .filter(|r| r.step == Step::Saving)
+            .filter(|r| r.step.saving())
         {
             r.step = if confirmed {
                 Step::Saved
@@ -202,13 +212,30 @@ impl TuiState {
         }
     }
 
+    /// A refused first write can reload the projects. A previous write with a
+    /// lost reply may have succeeded, so keep its ID and frozen project.
+    pub fn mission_project_changed(&mut self) -> Option<TuiAction> {
+        let r = self.mission_review.as_deref_mut()?;
+        if !r.step.saving() {
+            return None;
+        }
+        r.confirm.set(false);
+        r.scroll.set(0);
+        r.project_changed = true;
+        if r.step == Step::Retrying {
+            r.step = Step::Unconfirmed;
+            return None;
+        }
+        Some(r.load_projects())
+    }
+
     pub fn mission_request_failed(&mut self) {
         if let Some(r) = self.mission_review.as_deref_mut() {
             r.step = match r.step {
-                Step::Loading => {
-                    Step::Blocked("Could not load projects. Check the local host and try again.")
-                }
-                Step::Saving => Step::Unconfirmed,
+                Step::Loading => Step::ProjectsUnavailable(
+                    "Could not load projects. Check the local host and try again.",
+                ),
+                Step::Saving | Step::Retrying => Step::Unconfirmed,
                 step => step,
             };
         }
@@ -216,7 +243,7 @@ impl TuiState {
 
     pub(super) fn mission_review_key(&mut self, key: Key, mods: Mods) -> Option<TuiAction> {
         let r = self.mission_review.as_deref_mut()?;
-        if key == Key::Esc && r.step != Step::Saving {
+        if key == Key::Esc && !r.step.saving() {
             self.returning_to_prompt.set(true);
             if matches!(r.step, Step::Saved | Step::Unconfirmed) {
                 r.open = false;
@@ -230,7 +257,12 @@ impl TuiState {
             && r.confirm.replace(false)
             && r.instructions == self.draft
         {
-            r.step = Step::Saving;
+            r.project_changed = false;
+            r.step = if r.step == Step::Unconfirmed {
+                Step::Retrying
+            } else {
+                Step::Saving
+            };
             r.scroll.set(0);
             return Some(TuiAction::CreateMission);
         } else if mods.is_empty() || mods == Mods::SHIFT {
@@ -240,6 +272,9 @@ impl TuiState {
                 Key::Down => r.scroll.set(offset.saturating_add(1)),
                 Key::Home => r.scroll.set(0),
                 Key::End => r.scroll.set(usize::MAX),
+                Key::Tab if matches!(r.step, Step::ProjectsUnavailable(_)) => {
+                    return Some(r.load_projects());
+                }
                 _ if r.step == Step::Editing => {
                     match key {
                         Key::Tab => {
@@ -266,6 +301,15 @@ impl TuiState {
 }
 
 impl Review {
+    fn load_projects(&mut self) -> TuiAction {
+        self.step = Step::Loading;
+        self.projects.clear();
+        self.selected = None;
+        self.confirm.set(false);
+        self.scroll.set(0);
+        TuiAction::PrepareMission
+    }
+
     pub(crate) fn draw(&self, frame: &mut Frame, state: &TuiState) {
         self.confirm.set(false);
         let [heading, body, keys] = Layout::vertical([
@@ -275,7 +319,7 @@ impl Review {
         ])
         .areas(frame.area());
         let caption = match self.step {
-            Step::Saving => "Saving Mission…",
+            Step::Saving | Step::Retrying => "Saving Mission…",
             Step::Saved => "Mission created",
             Step::Unconfirmed => "Creation unconfirmed",
             _ => "New Mission",
@@ -293,10 +337,12 @@ impl Review {
             {
                 actions.push(("Ctrl+S Create", Key::Char('s')));
             }
+        } else if matches!(self.step, Step::ProjectsUnavailable(_)) {
+            actions.push(("Tab load projects", Key::Tab));
         } else if self.step == Step::Unconfirmed {
             actions.push(("Ctrl+S Retry", Key::Char('s')));
         }
-        if self.step != Step::Saving {
+        if !self.step.saving() {
             actions.push(("Esc back", Key::Esc));
         }
         if body.is_empty() || keys.is_empty() {
@@ -304,9 +350,15 @@ impl Review {
         }
         let text = match self.step {
             Step::Loading => "Loading local projects…".to_owned(),
-            Step::Blocked(message) => message.to_owned(),
+            Step::Blocked(message) | Step::ProjectsUnavailable(message) => message.to_owned(),
             _ => {
                 let intro = match self.step {
+                    Step::Editing if self.project_changed && self.selected.is_none() => {
+                        "Project changed. Check the new folder.\n"
+                    }
+                    Step::Unconfirmed if self.project_changed => {
+                        "Project changed. Check Missions for this ID before retrying.\n"
+                    }
                     Step::Unconfirmed => {
                         "Retry the same request. Check Missions before starting another.\n"
                     }
@@ -344,7 +396,10 @@ impl Review {
         };
         let mut review = Wrapped::new(text.into(), body.width);
         let mut rows = self.rows.borrow_mut();
-        if !matches!(self.step, Step::Loading | Step::Blocked(_)) {
+        if !matches!(
+            self.step,
+            Step::Loading | Step::Blocked(_) | Step::ProjectsUnavailable(_)
+        ) {
             if rows.0 != body.width {
                 *rows = (
                     body.width,

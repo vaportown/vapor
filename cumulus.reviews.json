@@ -319,9 +319,9 @@
   },
   "mission.draft": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor fae2294 and Vapor for Mac v0.14.42 (974ea71). The 27 MissionRecoveryTests passed on matching Swift sources, including blank and copied briefs, attachment refusal, project selection, and lost replies. The submitted prompt has a separate brief action. Terminal tests exercise Ctrl+N, cancellation, and retry. In a disposable host a manual save started no pass and --from-session kept the source project and directory across checkouts.",
-    "fingerprint": "77e69fcfd321210bf4966c29a994f2ff95bc1d783f694b68268ad9f9b2ab9674"
+    "date": "2026-12-16",
+    "evidence": "MainSidebarView, MainWindowView, MissionWorkspaceModel, and the 30 passing MissionRecoveryTests match Vapor for Mac 0.14.53 (97446145). The grid offers New Mission. Only a complete unchanged text draft can seed the brief. The CLI reads the source session project and path. On f0b06fde with this change, the terminal kept the title and prompt at 30, 54, and 110 columns. In Rex a moved folder before and during submission required a fresh choice. Reloading an empty list recovered the draft. Losing the reply and retrying produced one manual Mission and zero workers.",
+    "fingerprint": "cfd9980d84ad2524a8d90415e9c05e1f92aea94684a83f5535a389aaf482999f"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -373,9 +373,9 @@
   },
   "mission.retry": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Replayed the pause after resuming and restarting the temporary host. It returned the first paused reply and left the Mission active. A different body under that ID, a stale revision with another ID, an extra field, and a different host all failed.",
-    "fingerprint": "64853b0f5a9c8abe412020845eb63c03f9e8af7e769a8d53a3fdd98309183a0d"
+    "date": "2026-12-16",
+    "evidence": "On f0b06fde with this change, the CLI replayed a pause after resuming and restarting temporary hosts built from 0.7.39 and local source. Each host returned the recorded pause and retained the newer active revision. A changed command under that ID, a stale revision under a fresh ID, and a different host failed. The terminal kept the same request after a lost reply.",
+    "fingerprint": "250dc98139c61a135a59229040a203d79837886c1b74bdc38d9daf1cd0cf4d27"
   },
   "mission.sessions": {
     "assessment": "supported",
@@ -397,9 +397,9 @@
   },
   "mission.start": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor v0.7.0 (b66e00d), mission.rs, and the fae2294 host replay. The setup prompt asks about scope, daily fuel, cap, estimate, and the first wake before requesting approval. The list request returned the saved Mission. A mismatched project directory returned 400. A reservation survived restart and waited for a harness. The Rex 1.0.0 arm64 appcast names macOS 15. The replay used synthetic Rex and provider commands.",
-    "fingerprint": "e1daa2ee593490bc3e5c36271ff6794cfc90d162c78c9dcc942244bdc7e27e98"
+    "date": "2026-12-16",
+    "evidence": "Vapor 0.7.0 (b66e00d3), mission.rs, state.rs, and the Rex installation guide (macOS 15). The interview asks for the brief, daily fuel, cap, estimate, and first wake. The CLI on f0b06fde with this change explained five invalid directory and project choices against both 0.7.39 and the local host. The matching checkout appeared once in the list. The lifecycle replay reserved one pass before an eligible harness existed, restarted the host, added the harness, and ran the same pass once.",
+    "fingerprint": "92b12889aa2541cdc089f4a8ba257c13c091c172ab57fcdbe41df0620df7eb43"
   },
   "mission.table": {
     "assessment": "supported",

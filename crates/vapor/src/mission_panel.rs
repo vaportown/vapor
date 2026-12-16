@@ -18,6 +18,7 @@ pub(crate) fn can_create(client: &VaporClient, personal: bool) -> bool {
 enum Update {
     Projects(String, String, Vec<vapor_proto::ProjectInfo>),
     Created(Box<Mission>),
+    ProjectChanged,
     Page {
         page: MissionList,
         cursors: Vec<String>,
@@ -178,18 +179,21 @@ impl MissionPanel {
                             else {
                                 return Err("Review this Mission before creating it.");
                             };
-                            if project_directory(&brief.cwd).as_ref() != Some(&brief.cwd) {
-                                return Err(
-                                    "The project folder changed. Review the Mission again.",
-                                );
-                            }
-                            Ok(command)
+                            Ok((project_directory(&brief.cwd).as_ref() == Some(&brief.cwd))
+                                .then_some(command))
                         })
                         .await
                         .map_err(|e| e.to_string())??;
-                        return Ok(Update::Created(Box::new(
-                            client.reviewed_mission_command(&command).await?,
-                        )));
+                        let Some(command) = command else {
+                            return Ok(Update::ProjectChanged);
+                        };
+                        return match client.reviewed_mission_command(&command).await {
+                            Ok(saved) => Ok(Update::Created(Box::new(saved))),
+                            Err(crate::client::MissionFailure::Project(_)) => {
+                                Ok(Update::ProjectChanged)
+                            }
+                            Err(crate::client::MissionFailure::Other(message)) => Err(message),
+                        };
                     }
                     TuiAction::SetupMission => {
                         return crate::mission::setup_session(&client, false)
@@ -254,6 +258,12 @@ impl MissionPanel {
         match result {
             Ok(Update::Projects(id, host, projects)) => state.mission_projects(id, host, projects),
             Ok(Update::Created(saved)) => state.mission_created(&saved),
+            Ok(Update::ProjectChanged) => {
+                if let Some(action) = state.mission_project_changed() {
+                    self.start(action, state, client, runtime);
+                    return;
+                }
+            }
             Ok(Update::Page {
                 mut page,
                 cursors,

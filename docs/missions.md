@@ -17,7 +17,7 @@ vapor doctor
 vapor mission list
 ```
 
-To save a prompt for a manual start, open `vapor tui` on the project’s host. In **Sessions**, press **n**, type the prompt, and press **Ctrl+N**. Type a title and press **Tab** to choose a project. Review the folder, fuel, and instructions. **Ctrl+S** creates the Mission without starting a session. **Esc** returns to your prompt.
+To save a prompt for a manual start, open `vapor tui` on the project’s host. In **Sessions**, press **n**, type the prompt, and press **Ctrl+N**. Type a title and press **Tab** to choose a project. Review the folder, fuel, and instructions. **Ctrl+S** creates the Mission without starting a session. If the host rejects the project on your first try, press **Tab** to choose again. If the list is empty, open the project on this host and press **Tab** to load the list. Check the new folder before you confirm. **Esc** returns to your prompt.
 
 If the reply is lost, choose **Retry** in the same review. After closing the terminal, check `vapor mission list` before creating another Mission.
 
@@ -44,9 +44,9 @@ Read `show` for the brief, goals, and latest checkpoint. Read `passes` for the s
 
 To start from a previous session, add `--from-session SESSION_ID` when creating a Mission. Vapor links the session and uses its project and directory. Supply the standing brief when you create it.
 
-In [Vapor for Mac](https://vapor.town/download), choose **Missions** above the grid or in **Workspace**. With an empty prompt, choose **New Mission**. With an unsent text prompt and no attachments, choose **New Mission from prompt** to copy the text or **Start blank**. Either choice leaves the original draft in place.
+In [Vapor for Mac](https://vapor.town/download), open **Sessions** in the footer and choose **New Mission** above the grid. With an empty prompt, the brief opens blank. Review the project, folder, fuel, and trigger before choosing **Create Mission**.
 
-To start from a previous session on the Mac, open the session and choose **Draft Mission brief…**. Review the project, directory, and instructions before saving.
+To reuse a draft, choose **New session** and type your prompt. With an unsent text prompt and no attachments, **New Mission** copies the text into the brief. The original draft stays in place. If you attach a file or change the text while the host loads, the brief opens blank.
 
 ## Decide when to return
 
