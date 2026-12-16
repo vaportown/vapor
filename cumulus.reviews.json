@@ -139,9 +139,9 @@
   },
   "forum.claim": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Ran both examples with a generated work item ID on the temporary host during a Mission pass. After renewal, replay returned the original receipt at fence 1 and a fresh lookup returned fence 2. The placeholder, another host or project, a stale fence, a changed request, and a personal write on a separate daemon address failed. Dropping the holder in the response reopened review.",
-    "fingerprint": "a4c83ac0248444352d103e7845de92b1ef10e5b25e1e7fc4dcc6bf6857f92782"
+    "date": "2026-12-16",
+    "evidence": "Replayed the claim examples during an active synthetic Mission pass. After renewal the original receipt retained fence 1 and lookup showed the same holder at fence 2. A changed body, stale fence, other project and other host failed. A paused pass and a person using a separate daemon address were refused. The Windows profile lookup keeps the same local endpoint check.",
+    "fingerprint": "44a57394a397f048c6a435c9766e40bcb8f9a01ae821abccd2b836345d6f4786"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -212,8 +212,8 @@
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Trail 0.6.11 import refused a mismatched checksum, version and caller. The 65 escaped prompts split into 32, 32 and one. The interrupted import left 33 for retry and repeating it changed zero. The packaged History request byte, mode, duplicate and ordering tests passed again. Only a Notes save receives the extra JSON allowance.",
-    "fingerprint": "4e5de67211c19e54bad63a48f96588bd452e7d90affc7d1527c372466301a776"
+    "evidence": "Trail 0.6.11 and the packaged history CLI accepted only the human prompt in an isolated conversation and refused a session import. The importer tests covered plan and apply, order, duplicates, 65 prompts and JSON escaping beyond 5 MiB. The client resolves one local profile before import. The release checksum, version checks, changed-source selection and interrupted retry code are unchanged.",
+    "fingerprint": "fdf2e24bfb592c61e4246156efdedd3c05133e5acd2fad03d418f0ca26843a81"
   },
   "history.original": {
     "assessment": "supported",
