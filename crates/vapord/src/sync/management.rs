@@ -105,10 +105,7 @@ fn preview_problem(error: &str) -> &'static str {
 // view cannot grant access to records that arrived in the meantime: the
 // choice is accepted for the edits that view counted, and a later record
 // follows the future set or waits for the next review.
-async fn choose(
-    State(state): State<DaemonState>,
-    Json(choice): Json<UploadChoice>,
-) -> Result<Json<UploadPreview>, Response> {
+async fn choose(State(state): State<DaemonState>, Json(choice): Json<UploadChoice>) -> Response {
     let unique = |items: &[UploadKind]| {
         items.len() <= 3
             && items
@@ -124,10 +121,10 @@ async fn choose(
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     {
-        return Err(StatusCode::BAD_REQUEST.into_response());
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let store = state.clone();
-    let saved = crate::blocking::run(move || {
+    let saved = match crate::blocking::run(move || {
         store
             .vapor_store()
             .map_err(|e| e.to_string())?
@@ -135,12 +132,15 @@ async fn choose(
     })
     .await
     .unwrap_or_else(|_| Err(String::new()))
-    .map_err(|error| {
-        let (status, code) = refusal(&error);
-        (status, Json(json!({ "code": code }))).into_response()
-    })?;
+    {
+        Ok(saved) => saved,
+        Err(error) => {
+            let (status, code) = refusal(&error);
+            return (status, Json(json!({ "code": code }))).into_response();
+        }
+    };
     state.sync_wake().notify_one();
-    Ok(Json(saved))
+    Json(saved).into_response()
 }
 
 // Pausing must work even when edits arrive faster than the person can
