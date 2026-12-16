@@ -320,6 +320,12 @@ const JOURNAL_GUARDS: &str = include_str!("selection_effects/guards.sql");
 pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
     // The general inbox always has a readable, possibly empty, journal.
     conn.exec_batch(include_str!("selection_effects.sql"))?;
+    guard_filled_journal(conn)
+}
+
+/// Installs the journal's guards once it holds a selection, as the first selection's
+/// own transaction does.
+pub(super) fn guard_filled_journal(conn: &SqliteConn) -> std::result::Result<(), String> {
     if !conn
         .query("SELECT 1 FROM _vapor_selection_effects LIMIT 1", &[])?
         .is_empty()

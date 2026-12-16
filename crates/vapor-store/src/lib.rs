@@ -258,9 +258,54 @@ fn migrate_schema(conn: &SqliteConn) -> Result<(), String> {
     Ok(())
 }
 
+/// Names the crate sources this build was made from (see `build.rs`).
+const SCHEMA_BUILD: &str = include_str!(concat!(env!("OUT_DIR"), "/schema.build"));
+
+/// The `_vapor_meta` value an open records once it has migrated a store: this build's
+/// sources and SQLite's schema cookie, which every schema change advances. A later
+/// open that reads the same value knows the schema scripts would change nothing.
+fn schema_mark(conn: &SqliteConn) -> Result<String, String> {
+    let rows = conn.query("PRAGMA main.schema_version", &[])?;
+    let cookie = rows.first().ok_or("SQLite reported no schema version")?;
+    Ok(format!("{SCHEMA_BUILD}:{}", cookie.get_i64(0)))
+}
+
+/// Whether this build migrated the store and nothing has changed its schema since:
+/// not an older or newer build, a restored file, or a person's own SQL.
+fn schema_is_current(conn: &SqliteConn) -> bool {
+    // A new database has no `_vapor_meta` yet, so the read fails and it is migrated.
+    let Ok(rows) = conn.query(
+        "SELECT value FROM _vapor_meta WHERE key='schema_build'",
+        &[],
+    ) else {
+        return false;
+    };
+    rows.first()
+        .is_some_and(|row| schema_mark(conn).is_ok_and(|mark| row.get_string(0) == mark))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread ran the schema scripts, for the tests that skip them.
+    static SCHEMA_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Brings a database to the current schema and reports whether FTS5 search is available.
 fn migrate(conn: &SqliteConn) -> Result<bool, String> {
-    conn.with_tx(migrate_schema)?;
+    migrate_unless_current(conn, false)
+}
+
+/// Runs every migration, except the schema scripts when `current` says this build
+/// already ran them on this schema. The steps after them still run on every open.
+fn migrate_unless_current(conn: &SqliteConn, current: bool) -> Result<bool, String> {
+    if current {
+        // A journal an older build filled after this one migrated still needs its guards.
+        selection_effects::guard_filled_journal(conn)?;
+    } else {
+        #[cfg(test)]
+        SCHEMA_RUNS.with(|runs| runs.set(runs.get() + 1));
+        conn.with_tx(migrate_schema)?;
+    }
     shepherd::migrate(conn)?;
     facets::restore_older_client_records(conn)?;
     forum_answers::replay_parked(conn)?;
@@ -381,6 +426,7 @@ mod template {
                     let store = VaporStore::from_conn(conn, "0000000000000000")?;
                     if with_search_log {
                         store.enable_search_log()?;
+                        store.record_schema();
                     }
                     let fts5_enabled = {
                         let guard = store.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -720,8 +766,25 @@ impl VaporStore {
     }
 
     fn from_conn(conn: SqliteConn, device_id: &str) -> Result<Self, String> {
-        let fts5_enabled = migrate(&conn)?;
-        Ok(Self::with_conn(conn, device_id, fts5_enabled))
+        let current = schema_is_current(&conn);
+        let fts5_enabled = migrate_unless_current(&conn, current)?;
+        let store = Self::with_conn(conn, device_id, fts5_enabled);
+        if !current {
+            store.record_schema();
+        }
+        Ok(store)
+    }
+
+    /// Records that this build migrated the store, after opening has made every schema
+    /// change it makes. A store that cannot record it is migrated again next time.
+    fn record_schema(&self) {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mark) = schema_mark(&db.conn) {
+            let _ = db.conn.execute(
+                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('schema_build',?1)",
+                &[mark.into()],
+            );
+        }
     }
 
     fn with_conn(conn: SqliteConn, device_id: &str, fts5_enabled: bool) -> Self {
@@ -3472,11 +3535,15 @@ mod facet_blank_tests;
 mod local_durability;
 
 #[cfg(test)]
+mod schema_mark_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Everything a test store holds, apart from its event and view authorities' random identifiers: the header values
-    /// that matter, the schema (temporary objects too), then every row of every table.
+    /// that matter, the schema (temporary objects too), then every row of every table. The
+    /// recorded schema mark is left out: it counts schema changes in the order they ran.
     fn contents(store: &VaporStore) -> Vec<String> {
         let inner = store.inner.lock().unwrap();
         let mut out: Vec<String> = [
@@ -3516,7 +3583,7 @@ mod tests {
         for table in tables {
             let name = table.get_string(0);
             let filter = if name == "_vapor_meta" {
-                " WHERE key NOT IN ('events_log_id', 'search_log_token')"
+                " WHERE key NOT IN ('events_log_id', 'search_log_token', 'schema_build')"
             } else {
                 ""
             };
