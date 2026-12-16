@@ -388,26 +388,38 @@ fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, Str
     if input.len() > 4 * 1024 * 1024 {
         return Err("projection input exceeds 4 MiB".into());
     }
-    let stdout = tokio::runtime::Handle::try_current()
-        .map_err(|e| e.to_string())?
-        .block_on(async {
-            static UI_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-            static BACKGROUND_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-            let _permit = if background {
-                tokio::time::timeout(Duration::from_secs(5), BACKGROUND_HOSTS.acquire())
-                    .await
-                    .map_err(|_| "background plugin queue busy")?
-                    .map_err(|_| "background plugin queue closed")?
-            } else {
-                UI_HOSTS.try_acquire().map_err(|_| "plugin hosts busy")?
-            };
-            run_helper_reporting(None, &input, Duration::from_secs(3), LOCAL_SOURCES.get()).await
-        })?;
-    let (stdout, stderr) = stdout;
+    let (stdout, stderr) = wait_for_render(async move {
+        static UI_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        static BACKGROUND_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let _permit = if background {
+            tokio::time::timeout(Duration::from_secs(5), BACKGROUND_HOSTS.acquire())
+                .await
+                .map_err(|_| "background plugin queue busy")?
+                .map_err(|_| "background plugin queue closed")?
+        } else {
+            UI_HOSTS.try_acquire().map_err(|_| "plugin hosts busy")?
+        };
+        run_helper_reporting(None, &input, Duration::from_secs(3), LOCAL_SOURCES.get()).await
+    })?;
     Ok((
         serde_json::from_str(&stdout).map_err(|e| e.to_string())?,
         stderr,
     ))
+}
+
+type RenderOutput = Result<(String, String), String>;
+
+/// The blocking caller can outlive Tokio's I/O and timer drivers. Give the
+/// runtime ownership of the child and its timeout so shutdown drops both
+/// together. The caller only polls the join handle.
+// spec[impl plugin.isolation.out-of-process]
+fn wait_for_render(work: impl Future<Output = RenderOutput> + Send + 'static) -> RenderOutput {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|e| e.to_string())?;
+    match runtime.block_on(crate::spawn_background(work)) {
+        Ok(result) => result,
+        Err(error) if error.is_cancelled() => Err("plugin host stopped during shutdown".into()),
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
 }
 
 static PROTECTED: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -556,6 +568,45 @@ pub(crate) async fn run_helper_reporting(
 #[cfg(test)]
 mod art_tests {
     use super::*;
+
+    // A blocking worker may outlive the clock that drives the helper's timeout.
+    #[test]
+    fn shutdown_cancels_a_pending_render_without_panicking_the_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = handle.enter();
+            wait_for_render(async move {
+                let mut timer = std::pin::pin!(tokio::time::timeout(
+                    Duration::from_secs(3),
+                    std::future::pending::<()>(),
+                ));
+                assert!(futures_util::poll!(&mut timer).is_pending());
+                started.send(()).unwrap();
+                let _ = timer.await;
+                Ok((String::new(), String::new()))
+            })
+        });
+        runtime.block_on(pending).unwrap();
+        drop(runtime);
+        assert!(worker.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_late_render_cannot_start_a_helper_after_shutdown() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let _guard = handle.enter();
+        let result = wait_for_render(async { panic!("late render started") });
+        assert!(result.is_err());
+    }
 
     // A namer the helper could not run is logged once per plugin and cause, naming the
     // limit, so a fallback to the built-in title shows up in a failure log.
