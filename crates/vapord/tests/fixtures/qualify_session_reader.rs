@@ -61,8 +61,58 @@ fn main() {
     }
 }
 
+// spec[verify ui.terminal.parity]
+// No local token exists in the fixture. Every case stops before a request.
+async fn check_history_profile(cli_path: &Path) {
+    let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+    let preferred = profile.join("chosen home");
+    let scoped = "requires the person's local client";
+    let scoped_home = (!cfg!(windows)).then_some(&profile);
+    let missing = "Could not read the daemon's local token at";
+    for (home, extra, expected) in [
+        (
+            None,
+            None,
+            if cfg!(windows) {
+                missing
+            } else {
+                "HOME is not set"
+            },
+        ),
+        (Some(&preferred), None, missing),
+        (scoped_home, Some(("VAPOR_SESSION_ID", "session")), scoped),
+        (scoped_home, Some(("VAPOR_AUTH_TOKEN", "fixture")), scoped),
+        (scoped_home, Some(("VAPOR_CLOUD_TOKEN", "fixture")), scoped),
+    ] {
+        let mut cli = tokio::process::Command::new(cli_path);
+        cli.args(["history", "auto-summaries", "status"])
+            .env_remove("HOME")
+            .kill_on_drop(true);
+        if let Some(home) = home {
+            cli.env("HOME", home);
+        }
+        if let Some((key, value)) = extra {
+            cli.env(key, value);
+        }
+        let output = tokio::time::timeout(Duration::from_secs(10), cli.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(error.contains(expected), "{error}");
+        if expected == missing {
+            let file = home
+                .unwrap_or(&profile)
+                .join(".local/share/vapor/local-token");
+            assert!(error.contains(&file.display().to_string()), "{error}");
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn exercise(cli_path: &Path) {
+    check_history_profile(cli_path).await;
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
         .with_host_id(HostId("reader-fixture-host".into()));
     let task = state
