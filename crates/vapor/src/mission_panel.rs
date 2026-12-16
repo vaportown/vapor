@@ -352,10 +352,7 @@ impl MissionPanel {
                 page.missions.truncate(ROWS);
                 state.replace_mission_page(page.missions, cursors, has_next);
                 state.status_message = notice;
-                if state.mission_history.is_empty()
-                    && state.pass_request().is_none()
-                    && let Some(action) = state.refresh_passes()
-                {
+                if let Some(action) = state.refresh_passes() {
                     self.start(action, state, client, runtime);
                 }
             }

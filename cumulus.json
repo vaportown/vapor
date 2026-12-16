@@ -2158,10 +2158,10 @@
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 20.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 26.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 26.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 21.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 29.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 24.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 15.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.0},

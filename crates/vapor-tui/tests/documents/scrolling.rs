@@ -441,6 +441,67 @@ fn a_narrow_workflow_reads_the_current_step_before_returning_to_its_thread() {
 }
 
 #[test]
+fn link_offsets_never_mix_text_and_meaning_order_after_a_model_change() {
+    use vapor_proto::panel::App;
+    for semantic in [false, true] {
+        let (mut s, now) = super::reading_panel(App::Links);
+        let result = |first: usize, meaning: bool| {
+            let hits = (first..first + 25)
+                .map(|n| {
+                    json!({"item":{"id":n.to_string(),"title":format!("Guide {n:02}"),
+                    "url":"https://example.org/guide","format":"article","kept":true,
+                    "summary":"Guide","revision":1},"excerpt":"Travel"})
+                })
+                .collect::<Vec<_>>();
+            json!({"hits":hits,"mode": if meaning { "semantic" } else { "lexical" }})
+        };
+        super::reading_reply(&mut s, now, "/v1/links/list", |_| Some(result(1, false)));
+        s.handle_key(Key::Char('m'));
+        for c in "route".chars() {
+            s.handle_key(Key::Char(c));
+        }
+        s.handle_key(Key::Enter);
+        super::reading_reply(&mut s, now, "/v1/links/search", |q| {
+            assert_eq!(q["semantic"], true);
+            Some(result(1, semantic))
+        });
+        s.handle_key(Key::PageDown);
+        super::reading_reply(&mut s, now, "/v1/links/search", |q| {
+            assert_eq!(q["semantic"], semantic);
+            assert_eq!(q["filter"]["offset"], 25);
+            Some(result(26, false))
+        });
+        if semantic {
+            let message = screen(&s, 62, 22);
+            assert!(
+                message.contains("r retry") && !message.contains("Guide 26"),
+                "{message}"
+            );
+            s.handle_key(Key::Char('r'));
+            super::reading_reply(&mut s, now, "/v1/links/search", |q| {
+                assert_eq!(q["semantic"], true);
+                assert_eq!(q["filter"]["offset"], 25);
+                Some(result(26, true))
+            });
+        }
+        assert!(screen(&s, 62, 22).contains("Guide 26"));
+        s.handle_key(Key::Enter);
+        super::reading_reply(&mut s, now, "/v1/links/read", |_| {
+            Some(
+                json!({"id":"26","title":"Guide 26","url":"https://example.org/guide",
+                "format":"article","kept":true,"summary":"Guide","markdown":"Read on.","revision":1}),
+            )
+        });
+        s.handle_key(Key::Esc);
+        super::reading_reply(&mut s, now, "/v1/links/search", |q| {
+            assert_eq!(q["semantic"], semantic);
+            assert_eq!(q["filter"]["offset"], 25);
+            Some(result(26, semantic))
+        });
+    }
+}
+
+#[test]
 fn links_scroll_the_pinned_list_and_read_an_adjacent_pdf_page_in_place() {
     use vapor_proto::panel::App;
     let (mut s, now) = super::reading_panel(App::Links);

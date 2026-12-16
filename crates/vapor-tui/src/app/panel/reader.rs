@@ -378,6 +378,8 @@ enum NotesScope {
 pub(super) struct Reader {
     scope: NotesScope,
     mic: microphone::Microphone,
+    // Order actually used by the last Links page, even if a request for
+    // meaning fell back to text. Opening a detail must not change it.
     semantic: bool,
     filter: Filter,
     rows: Vec<Row>,
@@ -484,7 +486,11 @@ impl Shared {
         if app == App::Notes && self.reader.all_notes() {
             self.fetch(Action::Library(self.reader.filter.offset));
         } else {
-            self.fetch(Action::List(app, self.reader.filter.clone()))
+            let mut filter = self.reader.filter.clone();
+            if app == App::Links && filter.offset > 0 {
+                filter.meaning = self.reader.semantic;
+            }
+            self.fetch(Action::List(app, filter))
         }
     }
 
@@ -527,7 +533,18 @@ impl Shared {
     pub(super) fn receive_reading(&mut self, q: &Query, answer: Option<Answer>) {
         let r = &mut self.reader;
         r.busy = false;
-        r.semantic = answer.as_ref().is_some_and(|a| a.1);
+        if let (Action::List(App::Links, filter), Some(Answer(Data::Rows(_), semantic))) =
+            (&q.action, &answer)
+        {
+            if filter.offset > 0 && *semantic != filter.meaning {
+                // An offset in one ordering could skip matching links in
+                // the other. Retry the same query or restart at zero.
+                r.retry = Some(q.action.clone());
+                r.notice = Some("Order changed · r retry · / search");
+                return;
+            }
+            r.semantic = *semantic;
+        }
         match answer.map(|a| a.0) {
             Some(Data::Removed) => {
                 self.complete_review(q, None);

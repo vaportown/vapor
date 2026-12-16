@@ -123,6 +123,43 @@ fn pass_history_scrolls_both_ways_and_retries_only_on_request() {
 
 // spec[verify mission.reference.host-qualified+2]
 #[test]
+fn mission_list_ticks_never_retry_a_failed_pass_read() {
+    for failure in [Failure::Interrupted, Failure::Unavailable] {
+        let mut state = mission("Read the guide.");
+        let first = pending(&state);
+        state.receive_passes(&first, Err(failure));
+        for _ in 0..3 {
+            state.replace_mission_page(state.missions.clone(), vec![], false);
+            assert_eq!(state.refresh_passes(), None, "{failure:?}");
+            assert!(state.pass_request().is_none());
+        }
+        assert!(matches!(
+            state.handle_key(Key::Enter),
+            Some(TuiAction::MissionHistory { .. })
+        ));
+        let retry = pending(&state);
+        assert_ne!(retry, first);
+        assert_eq!(state.handle_key(Key::Enter), None);
+        assert_eq!(state.refresh_passes(), None);
+        assert_eq!(pending(&state), retry);
+        state.receive_passes(&retry, Err(failure));
+
+        let mut updated = state.missions.clone();
+        updated[0].revision += 1;
+        state.replace_mission_page(updated, vec![], false);
+        assert!(matches!(
+            state.refresh_passes(),
+            Some(TuiAction::MissionHistory { .. })
+        ));
+        let new_revision = pending(&state);
+        state.receive_passes(&new_revision, Ok(page(1, None)));
+        assert_eq!(state.refresh_passes(), None);
+        assert_eq!(state.mission_history.len(), 32);
+    }
+}
+
+// spec[verify mission.reference.host-qualified+2]
+#[test]
 fn pass_history_drops_denied_pages_and_ignores_closed_or_revised_visits() {
     let mut state = mission("Read the guide.");
     let expired = pending(&state);

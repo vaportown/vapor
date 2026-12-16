@@ -434,8 +434,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The 0.7.45 host saved a 7,300-second meeting and replayed a lost answer. Closing the tab preserved the note. A removed session blocked new saves and pins while its exact subject and ID still supported personal discovery, reading and removal. Two same-ID meetings remained separate. The index omitted text and the CLI refused agents. In a disposable host a pinned tab held an opaque ID. Another host was refused. Escaped and multibyte transcripts reopened at 1 MiB. One extra byte failed. Terminal regressions covered recovery, scrolling the draft without moving the insertion point and saving its original bytes.",
-    "fingerprint": "5fc31243671cee123299cc1b16504adc557eb7020968e7676ed45be9a04ab5e2"
+    "evidence": "Checked the shared terminal reader on 9461eaee plus the ordering fix. Only Links chooses semantic or text order. Notes still opens the selected host, subject, and opaque note ID with a metadata-only list. The 123 session journeys passed, including recovery after a session was removed, the same private draft on retry, escaped transcripts at 1 MiB, and scrolling without moving the insertion point. The host tests cover caller authorization, separate same-ID notes, and removal.",
+    "fingerprint": "2f8a42cb972b4c616ac890a003982dfc5768cff618b917287918469b2c3bdfa8"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -488,8 +488,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "CI 49904247531 measured all four release archives. I replayed each target with vapor and vapord hard-linked, a separate plugin host and Trail 0.6.11. Exact image, executable and Trail limits passed. One byte over each individual limit failed. The release_limits integration tests passed.",
-    "fingerprint": "b2364e7d496df5fc3a5a61132a76976afe78d810c4622fc62bee81bf2d58b2fa"
+    "evidence": "Vapor 0.7.46 with measured limits from run 49930751291. Both release_limits tests passed. The release table agrees with all four target pairs and the 6.25 MiB Trail limit. Both release modes use the same archive check. An isolated archive with hard-linked command names and a separate plugin host passed. Copies, a linked helper, an oversized image, an oversized combined install, and a Trail over its own limit were rejected. The second sync dry run found all measured targets covered.",
+    "fingerprint": "1a387e809ae8d45eaa13067139d59a256445c7f88fec301d48cfeec773e9f539"
   },
   "release.shares": {
     "assessment": "supported",

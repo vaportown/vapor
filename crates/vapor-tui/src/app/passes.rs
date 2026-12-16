@@ -157,11 +157,18 @@ impl TuiState {
         .then_some(request)
     }
 
+    /// List updates arrive even while an error is visible. Only a newly
+    /// opened or revised Mission needs an initial read. Enter owns retry.
     pub fn refresh_passes(&mut self) -> Option<TuiAction> {
-        if self.workspace != WorkspaceTab::Missions || !self.mission_detail {
+        let history = &self.mission_history;
+        if self.workspace != WorkspaceTab::Missions
+            || !self.mission_detail
+            || !history.is_empty()
+            || history.pending.is_some()
+            || history.retry.is_some()
+        {
             return None;
         }
-        self.mission_history.clear();
         self.begin_passes(Direction::First)
     }
 
