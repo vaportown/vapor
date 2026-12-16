@@ -86,16 +86,25 @@ pub struct TurnFailure {
 
 /// A record's time in epoch milliseconds, from its RFC 3339 timestamp.
 pub(crate) fn record_ms(timestamp: &Value) -> Option<u64> {
+    Some(record_interval(timestamp)?.start)
+}
+
+/// The milliseconds consistent with the precision of a recorded timestamp.
+/// A whole second can contain both a refusal and work that follows it.
+fn record_interval(timestamp: &Value) -> Option<std::ops::Range<u64>> {
     let timestamp = timestamp.as_str().filter(|stamp| stamp.is_ascii())?;
     let secs = parse_rfc3339_to_unix_secs(timestamp)?;
     let mut ms = 0;
+    let mut width = 1000;
     if let Some(fraction) = timestamp.as_bytes()[19..].strip_prefix(b".") {
         let digits = fraction.iter().take_while(|b| b.is_ascii_digit()).take(3);
         for (digit, scale) in digits.zip([100, 10, 1]) {
             ms += u64::from(digit - b'0') * scale;
+            width = scale;
         }
     }
-    secs.checked_mul(1000)?.checked_add(ms)
+    let start = secs.checked_mul(1000)?.checked_add(ms)?;
+    Some(start..start.checked_add(width)?)
 }
 
 /// A failure's identity: its record's timestamp as written, with whatever else tells two
@@ -652,7 +661,9 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
         {
             continue;
         }
-        return record_ms(&row["created_at"]).is_some_and(|at| at <= seen_ms);
+        return row["status"] == "DONE"
+            && row["error"].is_null()
+            && record_interval(&row["created_at"]).is_some_and(|time| time.end <= seen_ms);
     }
     false
 }

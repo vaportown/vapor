@@ -1119,6 +1119,30 @@ fn an_antigravity_writer_can_reopen_only_for_older_work() {
 }
 
 #[test]
+fn a_late_antigravity_step_must_finish_before_the_notice_at_its_recorded_precision() {
+    let step = with(
+        step(8, NOW_MS / 1000, "GENERIC", "MODEL"),
+        "content",
+        json!("Edited parser.rs"),
+    );
+    let current =
+        |row: Value, offset| antigravity_limit_still_current(&lines(&[row]), NOW_MS + offset);
+    assert!(!current(step.clone(), 250));
+    assert!(current(step.clone(), 1000));
+    assert!(!current(
+        with(step.clone(), "status", json!("RUNNING")),
+        1000
+    ));
+    assert!(!current(with(step.clone(), "error", json!("failed")), 1000));
+    for (fraction, end) in [("2", 300), ("24", 250), ("249", 250), ("249999", 250)] {
+        let timestamp = format!("2027-01-15T12:00:00.{fraction}Z");
+        let precise = with(step.clone(), "created_at", json!(timestamp));
+        assert!(!current(precise.clone(), end - 1));
+        assert!(current(precise, end));
+    }
+}
+
+#[test]
 fn antigravity_progress_requires_a_dated_step_from_the_client_or_model() {
     use HandoffProgress::{Advanced, Unknown};
     let progress = |row: Value| {

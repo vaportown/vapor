@@ -4373,8 +4373,14 @@
     },
     "rotation.agy-late-writer": {
       "path": "crates/vapor-providers/src/interrupted.rs",
-      "before": "return record_ms(&row[\"created_at\"]).is_some_and(|at| at <= seen_ms);",
-      "after": "return true;",
+      "before": "&& record_interval(&row[\"created_at\"]).is_some_and(|time| time.end <= seen_ms);",
+      "after": "&& record_interval(&row[\"created_at\"]).is_some_and(|time| time.start <= seen_ms);",
+      "expect": ["rotation.order"]
+    },
+    "rotation.agy-time-precision": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "Some(start..start.checked_add(width)?)",
+      "after": "Some(start..start.checked_add(1)?)",
       "expect": ["rotation.order"]
     },
     "rotation.agy-message": {

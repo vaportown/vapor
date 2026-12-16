@@ -506,8 +506,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "At swap.rs 5452713df19c and interrupted.rs 457e6cd787cf I traced the original check after admission. A log append or a newly opened writer with work after the refusal kept Antigravity active across redraws. A writer with older work permitted a second check and one switch. I tested a stale saved ID, conflicting writers, and another profile. The replacement received no input after progress.",
-    "fingerprint": "2c31b6adf45f5a883d2f903ef1c68e304d540892faee81ef9bec37a97d8cc617"
+    "evidence": "At swap.rs 5452713df19c and interrupted.rs 05a05614d6ea I traced the original check after admission. An append or a newly opened log with fresh work kept Antigravity active across redraws. A late writer with a completed earlier step permitted a second check and one switch. The parser rejected running and failed steps, and a timestamp overlapping the notice. Tests covered seconds and one, two, three, and six fractional digits. I also tested stale IDs and conflicting writers.",
+    "fingerprint": "616e1ea68cc83493cc6f3742d88246827b68978fe7b625fe5dad3fd17555598a"
   },
   "rotation.pane": {
     "assessment": "supported",
