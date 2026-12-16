@@ -426,13 +426,73 @@ fn codex_summary(error: &Value) -> String {
     }
 }
 
+/// The client also reports user-message echoes as items. Those are
+/// handled separately when checking which request reached a replacement.
+fn codex_work_item(event: &Value) -> bool {
+    matches!(
+        event["type"].as_str(),
+        Some("item_started" | "item_completed")
+    ) && matches!(
+        event["item"]["type"].as_str(),
+        Some(
+            "AgentMessage"
+                | "CommandExecution"
+                | "FileChange"
+                | "McpToolCall"
+                | "DynamicToolCall"
+                | "CollabAgentToolCall"
+                | "SubAgentActivity"
+                | "WebSearch"
+                | "ImageView"
+                | "ImageGeneration"
+                | "Reasoning"
+                | "Plan"
+                | "ContextCompaction"
+        )
+    )
+}
+
+fn codex_response_work(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "reasoning"
+                | "agent_message"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+                | "web_search_call"
+        )
+    )
+}
+
+/// Activity that invalidates an earlier failure, on the screen or in the log.
+fn codex_turn_activity(row: &Value) -> bool {
+    let item = &row["payload"];
+    match (row["type"].as_str(), item["type"].as_str()) {
+        (Some("event_msg"), _) if codex_work_item(item) => true,
+        (
+            Some("event_msg"),
+            Some(
+                "task_started" | "turn_started" | "turn_aborted" | "task_aborted" | "user_message"
+                | "agent_message" | "exec_command_begin" | "exec_command_end",
+            ),
+        ) => true,
+        (Some("response_item"), Some("message")) => {
+            matches!(item["role"].as_str(), Some("user" | "assistant"))
+        }
+        (Some("response_item"), _) => codex_response_work(item),
+        _ => false,
+    }
+}
+
 /// Latest unresolved failure at the end of a Codex rollout, if the turn ended on one.
 ///
 /// The failure is the `error` of the
 /// latest `task_complete`, or a bare `error` event that an empty `task_complete` follows (an
-/// older Codex records it that way). A later `task_started`, `turn_started`, `turn_aborted`
-/// or `user_message`, a new message in a response item, or a completion that
-/// replied, answers it. A `stream_error` is
+/// older Codex records it that way). A later turn, abort, message, tool
+/// activity, or completion that replied answers it. A `stream_error` is
 /// Codex reconnecting, not a failed turn.
 ///
 /// A usage limit (`usage_limit_exceeded`) is reported as [`FailureKind::UsageLimit`], also
@@ -450,10 +510,7 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
-        if row["type"] == "response_item"
-            && row["payload"]["type"] == "message"
-            && matches!(row["payload"]["role"].as_str(), Some("user" | "assistant"))
-        {
+        if codex_turn_activity(&row) {
             latest.as_ref()?;
             bare_completion = false;
             continue;
@@ -463,12 +520,6 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
         }
         let event = &row["payload"];
         let error = match event["type"].as_str() {
-            Some("task_started" | "turn_started" | "turn_aborted" | "user_message") => {
-                // A turn that started after the latest failure answered it.
-                latest.as_ref()?;
-                bare_completion = false;
-                continue;
-            }
             Some("task_complete" | "turn_complete") => {
                 if latest.is_none() && bare_completion {
                     return None;
@@ -528,6 +579,62 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
     latest
 }
 
+/// May an independently recognized Codex limit still describe the current turn?
+/// A writer that reopens can reveal more recent work under a stale screen.
+/// A picker can recap a verified completion written after it appeared.
+/// Check record order as well as time. The next turn can start in the
+/// same millisecond as that completion. This check never infers a limit from text.
+pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>) -> bool {
+    if !tail.is_empty() && !tail.ends_with('\n') {
+        return false;
+    }
+    let mut undated_request = false;
+    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let item = &row["payload"];
+        match (row["type"].as_str(), item["type"].as_str()) {
+            // A newer, unrelated error cannot undo a new turn. Only a
+            // structured usage error can confirm the block on that turn.
+            (Some("event_msg"), Some("error")) if codex_usage_limit(item) => {
+                return !undated_request;
+            }
+            (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
+                if !item["error"].is_null() {
+                    if codex_usage_limit(&item["error"]) {
+                        return !undated_request;
+                    }
+                    continue;
+                }
+                if recap_ms.is_some() && record_ms(&row["timestamp"]) == recap_ms {
+                    return !undated_request;
+                }
+                // An older client follows an error with an empty completion.
+                if item["last_agent_message"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+                {
+                    continue;
+                }
+            }
+            _ if !codex_turn_activity(&row) => continue,
+            _ => {}
+        }
+        if let Some(at) = record_ms(&row["timestamp"]) {
+            return at <= seen_ms;
+        }
+        // Some clients only log the submitted request, without a time.
+        // The request alone cannot prove work resumed. Its position
+        // after a recorded refusal can.
+        if crate::codex::response_request(&row).is_none() {
+            return false;
+        }
+        undated_request = true;
+    }
+    true
+}
+
 /// What a replacement recorded after a handoff. A log header or a
 /// working indicator alone cannot establish that the request ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,13 +678,7 @@ pub fn handoff_progress(
                         Some("message") => crate::codex::response_request(&row)
                             .as_deref()
                             .map_or(Unknown, request),
-                        Some(
-                            "function_call"
-                            | "function_call_output"
-                            | "custom_tool_call"
-                            | "custom_tool_call_output"
-                            | "web_search_call",
-                        ) => progress,
+                        _ if codex_response_work(item) => progress,
                         _ => Unknown,
                     };
                 }
@@ -603,16 +704,7 @@ pub fn handoff_progress(
                     Some("agent_message" | "exec_command_begin" | "exec_command_end") => {
                         return progress;
                     }
-                    Some("item_completed")
-                        if matches!(
-                            item["item"]["type"].as_str(),
-                            Some(
-                                "AgentMessage" | "CommandExecution" | "FileChange" | "McpToolCall"
-                            )
-                        ) =>
-                    {
-                        return progress;
-                    }
+                    _ if codex_work_item(item) => return progress,
                     Some("task_complete" | "turn_complete")
                         if item["last_agent_message"]
                             .as_str()
