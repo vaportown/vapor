@@ -146,15 +146,20 @@ impl Held {
         notice.filter(|_| first)
     }
 
+    /// An emptied queue ends the wait, so edits held after it are named
+    /// again even inside the pause between previews. A deferred edit is
+    /// in the queue too.
+    fn drained(&mut self, queue: &vapor_store::replication::SyncQueueStatus) {
+        if queue.pending + queue.deferred == 0 {
+            self.waiting = false;
+        }
+    }
+
     /// Runs on every poll. A preview takes the write lock, so ask for one
     /// only after the queue or the approval changed, and never in a burst.
     fn poll(&mut self, db: &vapor_store::VaporStore) -> Option<String> {
         let queue = db.sync_queue_status().ok()?;
-        // An emptied queue ends the wait, so edits held after it are named
-        // again even inside the pause between previews.
-        if queue.pending == 0 {
-            self.waiting = false;
-        }
+        self.drained(&queue);
         let now = tokio::time::Instant::now();
         if now < self.next {
             return None;
@@ -207,6 +212,20 @@ fn queued_edits_without_a_choice_are_named_once_each_time_they_appear() {
     assert_eq!(held.appeared(&view), None);
     assert_eq!(held.appeared(&cutover), None);
     assert!(held.appeared(&view).is_some());
+
+    // Held edits that are deferred keep the wait, so no line repeats.
+    let queue = |pending, deferred| vapor_store::replication::SyncQueueStatus {
+        pending,
+        deferred,
+        conflicts: 0,
+        pending_icons: 0,
+        oldest_pending_ms: None,
+        cursor: 0,
+    };
+    held.drained(&queue(0, 1));
+    assert!(held.waiting);
+    held.drained(&queue(0, 0));
+    assert!(!held.waiting);
 }
 
 pub async fn run(

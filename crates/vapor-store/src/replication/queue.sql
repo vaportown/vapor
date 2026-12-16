@@ -44,6 +44,10 @@ BEGIN
     INSERT OR IGNORE INTO _vapor_upload_skip
         SELECT json_array(NEW.namespace,NEW.table_name,NEW.pk) FROM _vapor_upload_grant
         WHERE OLD.local_seq<=through OR NEW.local_seq<=through;
+    -- A withheld edit cannot be sent, so it leaves the scheduling index.
+    DELETE FROM _vapor_upload_ready WHERE local_seq IN (OLD.local_seq,NEW.local_seq)
+        AND EXISTS (SELECT 1 FROM _vapor_upload_grant
+            WHERE OLD.local_seq<=through OR NEW.local_seq<=through);
 END;
 CREATE TRIGGER IF NOT EXISTS trg_upload_reuse AFTER INSERT ON _vapor_outbox
 WHEN EXISTS (SELECT 1 FROM _vapor_upload_grant)

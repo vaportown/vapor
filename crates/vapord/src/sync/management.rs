@@ -76,10 +76,15 @@ async fn reviewed(
     state: DaemonState,
     work: impl FnOnce(&VaporStore) -> Result<UploadPreview, String> + Send + 'static,
 ) -> Response {
+    let wake = state.clone();
     let done =
         crate::blocking::run(move || work(&state.vapor_store().map_err(|e| e.to_string())?)).await;
     match done.unwrap_or_else(|_| Err(String::new())) {
-        Ok(view) => Json(view).into_response(),
+        Ok(view) => {
+            // A held answer choice became local, and its Mission is due.
+            wake.mission_wake().notify_one();
+            Json(view).into_response()
+        }
         Err(error) => {
             let (status, code) = refusal(&error);
             (status, Json(json!({ "code": code }))).into_response()
@@ -756,8 +761,18 @@ mod tests {
         let review = review(Some("owner"));
         let revision = review.revision().await;
         assert!(review.state.sync_wake().notified().now_or_never().is_none());
+        // A choice or a pause can make a waiting Mission due at once.
+        let missions = || review.state.mission_wake().notified().now_or_never();
+        while missions().is_some() {}
         assert_eq!(review.choose(&revision).await.0, StatusCode::OK);
         assert!(review.state.sync_wake().notified().now_or_never().is_some());
+        assert!(missions().is_some());
+        assert!(missions().is_none());
+        let paused = review
+            .call(Request::post("/v2/sync/uploads/pause"), Body::from("{}"))
+            .await;
+        assert_eq!(paused.0, StatusCode::OK);
+        assert!(missions().is_some());
     }
 
     #[tokio::test]

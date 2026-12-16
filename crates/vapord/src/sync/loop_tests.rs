@@ -192,8 +192,8 @@ async fn held_edits_that_appear_later_are_named_once_each_time() {
     tokio::join!(fx.sync(), drive);
 }
 
-// A queue that empties and fills again between two previews still names
-// the edits held after it.
+// A queue that empties and fills again between two previews names the edits
+// held after it.
 #[tokio::test(start_paused = true)]
 async fn held_edits_after_a_quick_upload_are_named_when_the_pause_ends() {
     let fx = fixture();

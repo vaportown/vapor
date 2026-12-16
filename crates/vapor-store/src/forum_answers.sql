@@ -66,7 +66,8 @@ WHERE q.answer IS NOT NULL AND q.requested_decision IS q.promoted_decision_id
 -- bound host uses the local selection. Local-only stores need no receipt.
 -- A reviewed store whose Forum uploads wait for a choice sends nothing, so a
 -- held question counts as local until the person approves it. An approved
--- choice waits for the relay, also while its retry is deferred.
+-- choice waits for the relay, also while its retry is deferred. Only an edit
+-- in the ready index can be sent, and that lookup keeps this view small.
 CREATE VIEW IF NOT EXISTS _vapor_mission_answers AS
 SELECT a.id,a.project,a.answer FROM _vapor_resolved_answers a
 JOIN plugin_forum__questions q ON q.id=a.id
@@ -76,8 +77,7 @@ WHERE json_extract(q.envelope_json,'$.answer_selection') IS NULL
         SELECT 1 FROM _vapor_outbox o
         WHERE o.namespace='plugin:forum' AND o.table_name='questions' AND o.pk=q.id
           AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
-            OR EXISTS (SELECT 1 FROM _vapor_upload_selection s
-                WHERE s.local_seq=o.local_seq AND s.approved))
+            OR o.local_seq IN (SELECT local_seq FROM _vapor_upload_ready))
     ) AND NOT EXISTS (
         SELECT 1 FROM _vapor_sync_conflicts c
         WHERE c.namespace='plugin:forum' AND c.table_name='questions' AND c.pk=q.id

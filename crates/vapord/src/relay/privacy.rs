@@ -257,6 +257,12 @@ impl Access<'_> {
             Some(id) => Some(self.here(id, hostname)?),
             None => None,
         };
+        // The edit time moves with every prompt and title. Publish the time
+        // the session started or last asked for a person, which the record
+        // carries anyway.
+        let shown = row.attention.as_ref().map_or(row.created_at_secs, |a| {
+            a.since_secs.max(row.created_at_secs)
+        });
         Some(TaskRecord {
             id: row.id,
             prompt: String::new(),
@@ -273,7 +279,7 @@ impl Access<'_> {
             state: row.state,
             headline: String::new(),
             created_at_secs: row.created_at_secs,
-            updated_at_secs: row.updated_at_secs,
+            updated_at_secs: shown,
             host_id,
             tier: row.tier,
             model: None,
@@ -292,9 +298,17 @@ impl Access<'_> {
             return rows;
         }
         let hostname = crate::state::local_hostname();
-        rows.into_iter()
+        let mut rows: Vec<_> = rows
+            .into_iter()
             .filter_map(|row| self.task(row, &hostname))
-            .collect()
+            .collect();
+        // The host lists sessions by edit time. Order by what is published.
+        rows.sort_by(|a, b| {
+            (b.updated_at_secs, b.created_at_secs)
+                .cmp(&(a.updated_at_secs, a.created_at_secs))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
     }
 
     // Only events needed for discovery and notification delivery. A new

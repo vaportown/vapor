@@ -100,12 +100,21 @@ pub fn plist_relay_content(xml: &str) -> bool {
 }
 
 /// Whether `vapord`'s arguments, in order, carry the content flag. The value
-/// after a flag that takes one is a value, whatever it spells.
+/// after a flag that takes one is a value, whatever it spells. The list
+/// matches `vapord --help`.
 pub fn content_flag<'a>(args: impl IntoIterator<Item = &'a str>) -> bool {
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg {
-            "--listen" | "--state" => drop(args.next()),
+            "--listen"
+            | "--socket"
+            | "--state"
+            | "--reset-hook"
+            | "--plugins-dir"
+            | "--probe-interval-secs"
+            | "--auth-token"
+            | "--relay-url"
+            | "--relay-token" => drop(args.next()),
             "--relay-content" => return true,
             _ => {}
         }
@@ -1035,6 +1044,21 @@ mod tests {
         assert!(value.contains("<string>--relay-content</string>"));
         assert!(!plist_relay_content(&value));
         assert!(!content_flag(["--listen", "--relay-content", "--relay"]));
+        for flag in [
+            "--socket",
+            "--reset-hook",
+            "--plugins-dir",
+            "--probe-interval-secs",
+            "--auth-token",
+            "--relay-url",
+            "--relay-token",
+        ] {
+            assert!(
+                !content_flag([flag, "--relay-content", "--relay"]),
+                "{flag}"
+            );
+            assert!(content_flag([flag, "value", "--relay-content"]), "{flag}");
+        }
         assert!(content_flag(["--state", "--state", "--relay-content"]));
     }
 

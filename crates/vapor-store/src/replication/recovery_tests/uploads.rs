@@ -90,6 +90,33 @@ fn a_damaged_pin_cannot_prevent_emergency_pause() {
     reviewed(&db, denied);
 }
 
+// Scheduling a waiting Mission reads Forum rows. A row that cannot be read
+// must not keep the uploads approved.
+#[test]
+fn a_damaged_waited_question_cannot_prevent_a_pause_or_an_empty_choice() {
+    for empty_choice in [false, true] {
+        let (db, _, _) = super::waiting_on_answer_choice(4_000_000_010);
+        choose_uploads(&db, &[Forum], &[Forum]);
+        assert!(db.has_approved_ops().unwrap());
+        let preview = db.sync_upload_preview().unwrap();
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .exec_batch(
+                "CREATE TEMP TRIGGER damage BEFORE UPDATE ON mission_records
+                 BEGIN SELECT raise(ABORT,'damaged'); END;",
+            )
+            .unwrap();
+        if empty_choice {
+            db.set_sync_uploads(&preview.revision, &[], &[]).unwrap();
+        } else {
+            db.pause_sync_uploads().unwrap();
+        }
+        assert!(!db.has_approved_ops().unwrap());
+    }
+}
+
 #[test]
 fn malformed_metadata_cannot_turn_a_paired_store_into_an_unrestricted_writer() {
     for damage in [
@@ -404,6 +431,16 @@ fn changed_repaired_or_unrecognized_rows_stay_here() {
                ('core','core_record_facets',json_array('session',hex(zeroblob(1024)),'example'),'upsert','6')",
         )
         .unwrap();
+    // The repaired edit left the scheduling index with its approval.
+    let indexed = db
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .query("SELECT count(*) FROM _vapor_upload_ready", &[])
+        .unwrap()[0]
+        .get_i64(0);
+    assert_eq!(indexed, 0);
     let shown = db.sync_upload_preview().unwrap();
     assert_eq!(shown.unclassified, 6);
     assert!(!serde_json::to_string(&shown).unwrap().contains("private"));

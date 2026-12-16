@@ -406,6 +406,7 @@ pub(crate) async fn relay_transport(
 }
 
 const UNDECIDED: &str = "the host could not read its sharing decision. This connection shares status only. Restart vapord if this continues.";
+const DECISION_CHECK: Duration = Duration::from_secs(5);
 const DECIDED: &str = "The host read its sharing decision. Reconnecting with live content.";
 
 /// The access a connection opens with, and whether a host that shares live
@@ -422,6 +423,20 @@ async fn opening_access<'a>(cfg: &'a RelayConfig, state: &DaemonState) -> (Acces
     (access, refused == Some(Refused::Unavailable))
 }
 
+/// A decision that reads again ends the status-only stand-in: the host
+/// reconnects to share content, or stays as it is when content ended.
+async fn decided(
+    cfg: &RelayConfig,
+    state: &DaemonState,
+    undecided: &mut bool,
+) -> Option<RelaySessionOutcome> {
+    let (access, waiting) = opening_access(cfg, state).await;
+    *undecided = waiting;
+    access
+        .content
+        .then(|| RelaySessionOutcome::Disconnected(DECIDED.into()))
+}
+
 /// Connects once to the Cloud Relay and pumps `host_hello`, `pool_event`, and `rpc_request`
 /// frames until disconnected or shutdown.
 pub async fn run_relay_session(
@@ -430,6 +445,8 @@ pub async fn run_relay_session(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> RelaySessionOutcome {
     let (access, mut undecided) = opening_access(cfg, state).await;
+    let mut decision = tokio::time::interval(DECISION_CHECK);
+    decision.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     if undecided {
         eprintln!("vapord relay: {UNDECIDED}");
     }
@@ -528,16 +545,12 @@ pub async fn run_relay_session(
                     }
                 }
             }
-            _ = refresh.tick() => {
-                // A decision that reads again ends this status-only stand-in.
-                if undecided {
-                    match opening_access(cfg, state).await {
-                        (Access { content: true, .. }, _) => {
-                            return RelaySessionOutcome::Disconnected(DECIDED.into());
-                        }
-                        (_, waiting) => undecided = waiting,
-                    }
+            _ = decision.tick(), if undecided => {
+                if let Some(outcome) = decided(cfg, state, &mut undecided).await {
+                    return outcome;
                 }
+            }
+            _ = refresh.tick() => {
                 // Refresh discovery and keep the outbound connection alive while idle.
                 if let Ok(payload) = encode_host_hello(cfg, state, access, &mut projection).await
                     && let Err(err) = send_live(&mut ws_tx, state, access, payload).await
@@ -688,13 +701,17 @@ where
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    let edited = match &event {
+        PoolEvent::TaskUpdated(task) => Some(task.updated_at_secs),
+        _ => None,
+    };
     let Some(mut event) = access.event(event) else {
         return Ok(());
     };
-    // A status-only projection drops the prompt, headline, and title. A frame
-    // that repeats the last one would tell the reader only when the person
-    // was active, so it stays on the host.
-    if !access.content && projection.repeats(&event) {
+    // A status-only projection drops the prompt, headline, title, and edit
+    // time. A frame that repeats what the reader holds would tell it only
+    // when the person was active, so it stays on the host.
+    if !access.content && projection.repeats(&event, edited) {
         return Ok(());
     }
     // A relayed event can change the remote view even if
@@ -740,9 +757,10 @@ where
 struct HostRefresh {
     last: Option<([u8; 32], tokio::time::Instant)>,
     skipped: u8,
-    /// The status-only session record an event last carried to the reader,
-    /// by session ID, with the edit time that event published.
-    tasks: std::collections::HashMap<String, ([u8; 32], u64)>,
+    /// The status-only session record the reader holds, by session ID. A
+    /// record a hello carried before any event keeps the host's edit time at
+    /// that hello, which never leaves the host.
+    tasks: std::collections::HashMap<String, ([u8; 32], Option<u64>)>,
 }
 
 /// Sessions whose last status-only record is remembered for one connection.
@@ -753,55 +771,55 @@ impl HostRefresh {
         self.last = None;
     }
 
-    /// A private edit moves the edit time and nothing else in the status-only
-    /// record, so the time stays out of the comparison.
+    /// A status-only record holds nothing a private edit changes.
     fn task_digest(task: &TaskRecord) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
-        let mut public = task.clone();
-        public.updated_at_secs = 0;
-        let wire = serialize_remote_message(&public).ok()?;
+        let wire = serialize_remote_message(task).ok()?;
         Some(Sha256::digest(wire.as_bytes()).into())
     }
 
-    /// Prepare the session records of a status-only hello. An unchanged
-    /// record keeps the edit time the reader holds, so the hello does not
-    /// show when the person was active. A hello never adds to the memory: an
-    /// event queued behind it for a changed record must reach the reader,
-    /// which sends notifications from events alone.
-    fn settle(&mut self, tasks: &mut [TaskRecord]) {
+    /// Remember the session records of a status-only hello. `edited` is the
+    /// host's edit time of each. The reader sends notifications from events
+    /// alone, so the event for a change this hello carried first must reach
+    /// it: a changed record waits for one event no newer than this hello.
+    fn settle(&mut self, tasks: &[TaskRecord], edited: &std::collections::HashMap<String, u64>) {
         let mut kept = std::collections::HashMap::new();
-        for task in tasks {
-            if let Some(&(digest, published)) = self.tasks.get(&task.id)
-                && Self::task_digest(task) == Some(digest)
-            {
-                task.updated_at_secs = published;
-                kept.insert(task.id.clone(), (digest, published));
-            }
+        for task in tasks.iter().take(REMEMBERED_TASKS) {
+            let Some(digest) = Self::task_digest(task) else {
+                continue;
+            };
+            let held = match self.tasks.get(&task.id) {
+                Some(&held) if held.0 == digest => held,
+                _ => (digest, edited.get(&task.id).copied()),
+            };
+            kept.insert(task.id.clone(), held);
         }
         self.tasks = kept;
     }
 
-    /// Whether `event` is a session record equal to the last one this
-    /// connection carried for that session. Records the event otherwise.
-    fn repeats(&mut self, event: &PoolEvent) -> bool {
+    /// Whether `event` is a session record the reader holds, so sending it
+    /// would show only when the person was active. `edited` is the host's
+    /// edit time of an updated session. Records the event otherwise.
+    fn repeats(&mut self, event: &PoolEvent, edited: Option<u64>) -> bool {
         match event {
             PoolEvent::TaskUpdated(task) => {
                 let Some(digest) = Self::task_digest(task) else {
                     return false;
                 };
-                if self
-                    .tasks
-                    .get(&task.id)
-                    .is_some_and(|held| held.0 == digest)
+                if let Some(held) = self.tasks.get_mut(&task.id)
+                    && held.0 == digest
                 {
-                    return true;
+                    // The change a hello carried first, not an edit after it.
+                    let change =
+                        matches!((held.1, edited), (Some(at), Some(edited)) if edited <= at);
+                    held.1 = None;
+                    return !change;
                 }
                 // Forgetting costs one repeated frame for each session.
                 if self.tasks.len() >= REMEMBERED_TASKS && !self.tasks.contains_key(&task.id) {
                     self.tasks.clear();
                 }
-                self.tasks
-                    .insert(task.id.clone(), (digest, task.updated_at_secs));
+                self.tasks.insert(task.id.clone(), (digest, None));
                 false
             }
             PoolEvent::TaskRemoved { task_id } => {
@@ -853,14 +871,20 @@ async fn encode_host_hello(
 ) -> Result<String, serde_json::Error> {
     let snapshot = access.pool(state.snapshot().await);
     let host_name = access.host_name(cfg);
-    let mut hello = HostHelloMessage {
+    let rows = state.list_tasks();
+    let edited = rows
+        .iter()
+        .filter(|_| !access.content)
+        .map(|task| (task.id.clone(), task.updated_at_secs))
+        .collect();
+    let hello = HostHelloMessage {
         session_view_features: paired::features(state, cfg).await,
         kind: "host_hello",
         host_id: &cfg.host_id,
         host_name: &host_name,
         accounts: snapshot.accounts,
         leases: snapshot.leases,
-        tasks: access.tasks(state.list_tasks()),
+        tasks: access.tasks(rows),
         projects: if access.content {
             state.list_projects().await
         } else {
@@ -871,7 +895,7 @@ async fn encode_host_hello(
     if access.content {
         projection.tasks.clear();
     } else {
-        projection.settle(&mut hello.tasks);
+        projection.settle(&hello.tasks, &edited);
     }
     let payload = serialize_remote_message(&hello)?;
     Ok(projection.frame(payload, &hello.accounts, tokio::time::Instant::now()))
@@ -2271,6 +2295,14 @@ mod tests {
         let (opened, undecided) = opening_access(&cfg_for_access, &state).await;
         assert!(!opened.content && !undecided);
         state.sync_activity().relay_content = true;
+        // While the decision stays unread, the stand-in connection stays.
+        let mut waiting = true;
+        assert!(
+            decided(&cfg_for_access, &state, &mut waiting)
+                .await
+                .is_none()
+        );
+        assert!(waiting);
         let (_tx, mut rx) = watch::channel(false);
         let cfg = RelayConfig {
             relay_url: "http://127.0.0.1:1".into(),
@@ -2294,6 +2326,19 @@ mod tests {
             .unwrap();
         assert_eq!(socket.pop_front().unwrap().to_text().unwrap(), "content");
         assert!(state.sync_activity().relay_content);
+        // The decision reads again, so the stand-in ends to share content.
+        let mut waiting = true;
+        let outcome = decided(&cfg, &state, &mut waiting).await;
+        assert!(
+            matches!(outcome, Some(RelaySessionOutcome::Disconnected(reason)) if reason == DECIDED)
+        );
+        assert!(!waiting);
+        // A host that shares status only has nothing to reconnect for.
+        state.sync_activity().relay_content = false;
+        let mut waiting = true;
+        assert!(decided(&cfg, &state, &mut waiting).await.is_none());
+        assert!(!waiting);
+        state.sync_activity().relay_content = true;
         // A decision that was read ends content, as before.
         cutover(&state);
         assert_eq!(access.check(&state).await, Err(Refused::Cutover));
@@ -2331,39 +2376,55 @@ mod tests {
         };
         let updated = |task: &TaskRecord| PoolEvent::TaskUpdated(task.clone());
 
-        task.prompt = "first private prompt".into();
-        assert_eq!(frames(&mut projection, updated(&task)).await.len(), 1);
+        // The reader holds both sessions from the hello. The second is the
+        // one a private edit will move to the front of the host's own list.
+        let mut other = task.clone();
+        other.id = "task-02".into();
         state.hold_tasks().upsert(task.clone());
+        state.hold_tasks().upsert(other.clone());
+        let listed = || serde_json::to_value(STATUS_ONLY.tasks(state.list_tasks())).unwrap();
         let hello = encode_host_hello(&cfg, &state, STATUS_ONLY, &mut projection)
             .await
             .unwrap();
-        assert!(hello.contains("host_hello"));
+        let hello: Value = serde_json::from_str(&hello).unwrap();
+        assert_eq!(hello["tasks"], listed());
+        assert_eq!(hello["tasks"][0]["id"], "task-01");
+        assert_eq!(hello["tasks"][1]["id"], "task-02");
+        let shown = listed();
+        // The published time is when the session started, never an edit.
+        assert_eq!(shown[1]["updated_at_secs"], other.created_at_secs);
+        assert_ne!(other.updated_at_secs, other.created_at_secs);
 
         for (prompt, headline) in [("second private prompt", "private headline"), ("third", "")] {
-            task.prompt = prompt.into();
-            task.headline = headline.into();
-            task.title = prompt.into();
+            other.prompt = prompt.into();
+            other.headline = headline.into();
+            other.title = prompt.into();
             // Every private edit moves the edit time.
-            task.updated_at_secs += 7;
-            state.hold_tasks().upsert(task.clone());
+            other.updated_at_secs += 7;
+            state.hold_tasks().upsert(other.clone());
+            assert_eq!(state.list_tasks()[0].id, "task-02");
             assert_eq!(
-                frames(&mut projection, updated(&task)).await,
+                frames(&mut projection, updated(&other)).await,
                 [""; 0],
                 "{prompt}"
             );
-            // The next refresh is a ping too: the reader's copy is current.
+            // The next refresh is a ping, and a list request answers as before:
+            // neither the order nor a time moved.
             assert_eq!(
                 encode_host_hello(&cfg, &state, STATUS_ONLY, &mut projection)
                     .await
                     .unwrap(),
                 r#"{"type":"ping"}"#
             );
+            assert_eq!(listed(), shown);
         }
 
         task.state = vapor_proto::TaskState::Waiting;
+        task.updated_at_secs += 7;
         let sent = frames(&mut projection, updated(&task)).await;
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("waiting") && !sent[0].contains("private"));
+        assert!(!sent[0].contains(&task.updated_at_secs.to_string()));
         assert!(frames(&mut projection, updated(&task)).await.is_empty());
 
         // A hello that carries a public change first must not swallow the
@@ -2375,13 +2436,17 @@ mod tests {
             .unwrap();
         assert!(hello.contains("host_hello") && hello.contains("working"));
         assert_eq!(frames(&mut projection, updated(&task)).await.len(), 1);
+        // An edit after that hello is private again.
+        task.prompt = "fourth private prompt".into();
+        task.updated_at_secs += 7;
+        assert!(frames(&mut projection, updated(&task)).await.is_empty());
 
         // A session that ended is forgotten, so its ID can be reported again.
         let removed = PoolEvent::TaskRemoved {
             task_id: task.id.clone(),
         };
         assert_eq!(frames(&mut projection, removed).await.len(), 1);
-        assert!(projection.tasks.is_empty());
+        assert!(!projection.tasks.contains_key(&task.id));
         assert_eq!(frames(&mut projection, updated(&task)).await.len(), 1);
 
         // A connection that shares content carries each edit.
@@ -2410,9 +2475,9 @@ mod tests {
         let mut projection = HostRefresh::default();
         for n in 0..REMEMBERED_TASKS + 2 {
             task.id = format!("task-{n}");
-            assert!(!projection.repeats(&updated(&task)));
+            assert!(!projection.repeats(&updated(&task), None));
             assert!(projection.tasks.len() <= REMEMBERED_TASKS);
         }
-        assert!(projection.repeats(&updated(&task)));
+        assert!(projection.repeats(&updated(&task), None));
     }
 }

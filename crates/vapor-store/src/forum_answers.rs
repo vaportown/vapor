@@ -457,8 +457,7 @@ impl VaporStore {
                  AND table_name='questions' AND pk=?1 AND EXISTS
                  (SELECT 1 FROM _vapor_meta WHERE key='sync_account')
                  AND (NOT EXISTS (SELECT 1 FROM _vapor_upload_grant)
-                    OR EXISTS (SELECT 1 FROM _vapor_upload_selection s
-                        WHERE s.local_seq=_vapor_outbox.local_seq AND s.approved))",
+                    OR local_seq IN (SELECT local_seq FROM _vapor_upload_ready))",
                     &[question_id.into()],
                 )?
                 .is_empty()

@@ -228,8 +228,14 @@ fn initialize(conn: &SqliteConn) -> Result<(), String> {
         "INSERT OR IGNORE INTO _vapor_upload_grant(id) VALUES(1)",
         &[],
     )?;
-    // Adoption holds every queued edit, so a waiting choice became local.
-    crate::forum_answers::wake_local(conn)
+    Ok(())
+}
+
+/// A change to the approved uploads can make a waiting answer choice local.
+/// Schedule its Mission after that change commits: a Forum row that cannot
+/// be read must not undo a withdrawal.
+fn wake(conn: &SqliteConn) {
+    let _ = conn.with_tx(crate::forum_answers::wake_local);
 }
 
 const READY: &str = "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
@@ -422,6 +428,8 @@ impl VaporStore {
             .is_empty()
         {
             guard.conn.with_tx(initialize)?;
+            // Adoption holds every queued edit.
+            wake(&guard.conn);
         }
         Ok(())
     }
@@ -459,7 +467,7 @@ impl VaporStore {
         let (queued, future) = (mask(queued)?, mask(future)?);
         let upto = previewed(revision).ok_or(CHANGED)?;
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.conn.with_tx(|conn| {
+        let saved = guard.conn.with_tx(|conn| {
             let (prior, through) = preview(conn, Some(upto))?;
             if prior.revision != revision {
                 return Err(CHANGED.into());
@@ -497,9 +505,10 @@ impl VaporStore {
             if future != 0 {
                 conn.exec_batch(READY)?;
             }
-            crate::forum_answers::wake_local(conn)?;
             issue(conn)
-        })
+        })?;
+        wake(&guard.conn);
+        Ok(saved)
     }
 
     /// Withdrawal never depends on a preview that can go stale during a sync.
@@ -514,8 +523,9 @@ impl VaporStore {
             )?;
             conn.execute("DELETE FROM _vapor_upload_skip", &[])?;
             conn.execute("DELETE FROM _vapor_upload_ready", &[])?;
-            crate::forum_answers::wake_local(conn)
+            Ok(())
         })?;
+        wake(&guard.conn);
         // An unreadable destination must not roll back a withdrawal.
         guard.conn.with_tx(issue)
     }
