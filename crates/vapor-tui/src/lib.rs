@@ -323,6 +323,7 @@ where
                 Err(err) => state.status_message = Some(err.to_string()),
             }
         }
+        state.advance_pool_clock(Instant::now());
         let area = render_synchronized_frame(
             &mut terminal,
             &mut state,

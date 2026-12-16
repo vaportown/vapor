@@ -885,7 +885,7 @@ async fn encode_host_hello(
         host_name: &host_name,
         accounts: snapshot.accounts,
         leases: snapshot.leases,
-        tasks: access.tasks(state.list_tasks()),
+        tasks: access.tasks(state.presented_tasks()),
         projects: if access.content {
             state.list_projects().await
         } else {
@@ -1597,6 +1597,16 @@ mod tests {
             .await
             .unwrap();
 
+        if content {
+            state.browser_fixture(true).await;
+        }
+        let own = |frame: &Value| {
+            let rows = frame["tasks"].as_array().unwrap();
+            rows.iter()
+                .find(|row| row["id"] == "task-01")
+                .cloned()
+                .unwrap()
+        };
         let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<Value>();
         let (server_cmd_tx, server_cmd_rx) = mpsc::unbounded_channel::<String>();
         let server_cmd_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(server_cmd_rx)));
@@ -1705,7 +1715,7 @@ mod tests {
         assert_eq!(hello["accounts"][0]["id"], "claude:work");
         assert!(hello["accounts"][0]["config_dir"].is_null());
         assert_eq!(hello["accounts"][0]["label"] == "work@example.com", content);
-        let sent: TaskRecord = serde_json::from_value(hello["tasks"][0].clone()).unwrap();
+        let sent: TaskRecord = serde_json::from_value(own(&hello)).unwrap();
         if content {
             assert_eq!(sent, task);
         } else {
@@ -1717,6 +1727,19 @@ mod tests {
             assert_eq!(sent.cwd, "");
             assert_eq!(sent.attention.unwrap().message, "");
             assert!(sent.facets.is_empty());
+        }
+        // A Browser request reaches a reader that has content.
+        if content {
+            let wrapper = hello["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "session-wrapper")
+                .unwrap();
+            let browser = &wrapper["facets"]["vapor.browser"];
+            assert_eq!(browser["request_id"], "a".repeat(64));
+            assert_eq!(browser["shared"], true);
+            assert_eq!(browser["primary"], true);
         }
 
         // The relay can discard its copy while idle. Refresh uses the same
@@ -1748,13 +1771,13 @@ mod tests {
             .unwrap();
         if content {
             assert_eq!(periodic["type"], "host_hello");
-            assert_eq!(periodic["tasks"][0]["prompt"], changed.prompt);
+            assert_eq!(own(&periodic)["prompt"], changed.prompt);
         } else {
             assert_eq!(periodic, serde_json::json!({"type":"ping"}));
         }
         state.hold_tasks().upsert(task.clone());
 
-        let mut expected = hello["tasks"][0].clone();
+        let mut expected = own(&hello);
         expected["type"] = "task_updated".into();
         if content {
             state.emit_event(PoolEvent::TaskUpdated(task.clone()));
@@ -1799,6 +1822,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(repair, hello);
+
+        if content {
+            state.browser_fixture(false).await;
+            let cleared = tokio::time::timeout(Duration::from_secs(2), observed_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cleared["event"]["type"], "task_updated");
+            assert_eq!(cleared["event"]["id"], "session-wrapper");
+            assert!(cleared["event"]["attention"].is_null());
+            assert!(cleared["event"]["facets"]["vapor.browser"].is_null());
+        }
 
         // 3. Emit a PoolEvent and verify pool_event forwarding.
         state.emit_event(PoolEvent::TaskRemoved {

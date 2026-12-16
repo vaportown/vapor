@@ -515,6 +515,7 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     let landing_supervisor = state.spawn_landing_supervisor();
     let shepherd_supervisor = state.spawn_pr_shepherd_supervisor();
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
+    let browser = state.start_browser_needs();
     let probe_interval_secs = cfg
         .probe_interval_secs
         .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
@@ -626,6 +627,9 @@ async fn run(cfg: CliConfig) -> Result<bool, String> {
     trigger_evaluator.abort();
     notification_clock.abort();
     reaper.abort();
+    if let Some(browser) = browser {
+        browser.abort();
+    }
     if let Some(prober) = prober {
         prober.abort();
     }

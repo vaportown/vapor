@@ -91,19 +91,24 @@ async fn dispatch_post(
             "The post's project or thread has changed.".into(),
         ));
     }
-    crate::spawn_background(async move { state.dispatch_forum(&id, confirmed).await })
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not confirm the Forum session.".into(),
-            )
-        })?
-        .map(Json)
-        .map_err(|err| match err {
-            crate::state::DispatchError::BadRequest(msg) => (StatusCode::CONFLICT, msg),
-            crate::state::DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
-        })
+    crate::spawn_background(async move {
+        state
+            .dispatch_forum(&id, confirmed)
+            .await
+            .map(|response| state.presented_dispatch(response))
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not confirm the Forum session.".into(),
+        )
+    })?
+    .map(Json)
+    .map_err(|err| match err {
+        crate::state::DispatchError::BadRequest(msg) => (StatusCode::CONFLICT, msg),
+        crate::state::DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
+    })
 }
 
 pub(crate) fn forum_post_reader() -> Router<DaemonState> {
