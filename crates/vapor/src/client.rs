@@ -1901,15 +1901,16 @@ impl VaporClient {
         &self,
         cmd: &vapor_proto::missions::MissionCommand,
     ) -> Result<vapor_proto::missions::Mission, String> {
-        self.post_mission_command(cmd, "/v1/missions/commands")
+        self.post_mission_command(cmd, MISSION_COMMANDS)
             .await
+            .map_err(String::from)
     }
 
     pub(crate) async fn reviewed_mission_command(
         &self,
         cmd: &vapor_proto::missions::MissionCommand,
-    ) -> Result<vapor_proto::missions::Mission, String> {
-        self.post_mission_command(cmd, "/v1/missions/commands?reviewed_cwd=true")
+    ) -> Result<vapor_proto::missions::Mission, MissionFailure> {
+        self.post_mission_command(cmd, REVIEWED_MISSION_COMMANDS)
             .await
     }
 
@@ -1917,13 +1918,15 @@ impl VaporClient {
         &self,
         cmd: &vapor_proto::missions::MissionCommand,
         resource: &str,
-    ) -> Result<vapor_proto::missions::Mission, String> {
+    ) -> Result<vapor_proto::missions::Mission, MissionFailure> {
         let body = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
         let mission: vapor_proto::missions::Mission = self
-            .mission_request("POST", resource, Some(&cmd.host), Some(&body))
+            .mission_exchange("POST", resource, Some(&cmd.host), Some(&body))
             .await?;
         if mission.id != cmd.mission_id || mission.host != cmd.host {
-            return Err("The host returned a different Mission.".into());
+            return Err(MissionFailure::Other(
+                "The host returned a different Mission.".into(),
+            ));
         }
         Ok(mission)
     }
@@ -2083,14 +2086,28 @@ impl VaporClient {
         host: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<T, String> {
+        self.mission_exchange(method, resource, host, body)
+            .await
+            .map_err(String::from)
+    }
+
+    async fn mission_exchange<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        resource: &str,
+        host: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<T, MissionFailure> {
         let ep = self
             .endpoint
             .as_ref()
-            .ok_or("Connect to vapord to open Missions.")?;
+            .ok_or_else(|| "Connect to vapord to open Missions.".to_owned())?;
         let relay =
             matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if base_path == "/api/relay");
         if relay && host.is_none() {
-            return Err("Set VAPOR_HOST_ID to the Mac that owns this Mission.".into());
+            return Err(MissionFailure::Other(
+                "Set VAPOR_HOST_ID to the Mac that owns this Mission.".into(),
+            ));
         }
         let mut path = resource.to_owned();
         if let Some(host) = host {
@@ -2103,6 +2120,12 @@ impl VaporClient {
         }
         let response = self.req_async(ep, method, &path, body).await?;
         if !(200..300).contains(&response.status) {
+            if let Some(hint) = mission_project_hint(method, resource, &response) {
+                return Err(MissionFailure::Project(format!(
+                    "{hint} (HTTP {})",
+                    response.status
+                )));
+            }
             let message = match response.status {
                 404 => "The Mission or endpoint is unavailable on this host.",
                 409 if relay
@@ -2122,9 +2145,13 @@ impl VaporClient {
                 403 | 401 => "Check the selected host and its authorization.",
                 _ => "The host could not complete the Mission request.",
             };
-            return Err(format!("{message} (HTTP {})", response.status));
+            return Err(MissionFailure::Other(format!(
+                "{message} (HTTP {})",
+                response.status
+            )));
         }
-        serde_json::from_slice(&response.body).map_err(|e| format!("Invalid Mission response: {e}"))
+        serde_json::from_slice(&response.body)
+            .map_err(|e| MissionFailure::Other(format!("Invalid Mission response: {e}")))
     }
 
     pub async fn forum_page(
@@ -3520,6 +3547,70 @@ pub(crate) struct HttpResponse {
     pub(crate) body: Vec<u8>,
 }
 
+/// A rejected project can be chosen again. A lost write may already have
+/// succeeded, so only its original request can be retried.
+#[derive(Debug)]
+pub(crate) enum MissionFailure {
+    Project(String),
+    Other(String),
+}
+
+impl From<String> for MissionFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<MissionFailure> for String {
+    fn from(error: MissionFailure) -> Self {
+        match error {
+            MissionFailure::Project(message) | MissionFailure::Other(message) => message,
+        }
+    }
+}
+
+const MISSION_COMMANDS: &str = "/v1/missions/commands";
+const REVIEWED_MISSION_COMMANDS: &str = "/v1/missions/commands?reviewed_cwd=true";
+
+// spec[impl mission.compat.earlier-apps]
+// Older hosts return a sentence for a rejected directory. Match known replies
+// exactly and keep arbitrary host or proxy text out of the terminal.
+fn mission_project_hint(
+    method: &str,
+    resource: &str,
+    response: &HttpResponse,
+) -> Option<&'static str> {
+    if method != "POST"
+        || !matches!(resource, MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS)
+        || !matches!(response.status, 400 | 412)
+    {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Rejection<'a> {
+        error: &'a str,
+    }
+    let rejection: Rejection<'_> = serde_json::from_slice(&response.body).ok()?;
+    match (response.status, rejection.error) {
+        (400, "Select a project and its matching directory on this host.") => Some(
+            "Choose a Git project directly under ~/src or a folder open in Rex on the selected host. Match the project name to the folder or Rex session.",
+        ),
+        (400, "Choose an absolute project directory.") => {
+            Some("Give the project name and an absolute folder path on the selected host.")
+        }
+        (400, "The project directory is unavailable.") => {
+            Some("The project folder is unavailable. Check the path on the selected host.")
+        }
+        (400, "Choose a project directory.") => Some("Select the project folder on the host."),
+        (412, "The Mission project directory changed.")
+            if resource == REVIEWED_MISSION_COMMANDS =>
+        {
+            Some("The project folder changed. Review the Mission again.")
+        }
+        _ => None,
+    }
+}
+
 /// The query of a claim a person asked for: `by=person`, unless it is asked from inside
 /// the session `session`, which it names instead.
 fn person_claim_query(session: Option<&str>) -> String {
@@ -4642,6 +4733,86 @@ exit 1
         assert_eq!(accounts.len(), 2);
 
         let _ = fs::remove_file(&path);
+    }
+
+    // spec[verify mission.compat.earlier-apps]
+    #[tokio::test]
+    async fn mission_project_errors_offer_recovery_without_printing_host_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let command = "/v1/missions/commands";
+        let reviewed = "/v1/missions/commands?reviewed_cwd=true";
+        let mismatch = r#"{"error":"Select a project and its matching directory on this host."}"#;
+        let changed = r#"{"error":"The Mission project directory changed."}"#;
+        let generic = "The host could not complete the Mission request.";
+        for (path, status, body, hint) in [
+            (command, 400, mismatch, "~/src"),
+            (
+                command,
+                400,
+                r#"{"error":"Choose an absolute project directory."}"#,
+                "absolute",
+            ),
+            (
+                command,
+                400,
+                r#"{"error":"The project directory is unavailable."}"#,
+                "unavailable",
+            ),
+            (
+                command,
+                400,
+                r#"{"error":"Choose a project directory."}"#,
+                "folder",
+            ),
+            (reviewed, 400, mismatch, "project"),
+            (reviewed, 412, changed, "Review the Mission again"),
+            (
+                command,
+                400,
+                r#"{"error":"Choose a project directory. /private/untrusted"}"#,
+                generic,
+            ),
+            (
+                command,
+                400,
+                r#"{"error":{"message":"/private/untrusted"}}"#,
+                generic,
+            ),
+            (command, 400, "untrusted", generic),
+            (command, 412, mismatch, generic),
+            ("/v1/fuel-pools/commands", 400, mismatch, generic),
+            (command, 409, mismatch, "Read its current state"),
+        ] {
+            let serve = async {
+                let mut stream = accept_tcp_bounded(&listener).await;
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let mut payload = [0; 2];
+                stream.read_exact(&mut payload).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            };
+            let ((), result) = tokio::join!(
+                serve,
+                client.mission_exchange::<bool>("POST", path, Some("studio"), Some(b"{}"))
+            );
+            let failure = result.unwrap_err();
+            assert_eq!(
+                matches!(failure, MissionFailure::Project(_)),
+                hint != generic && status != 409
+            );
+            let error = String::from(failure);
+            assert!(error.contains(hint), "{path} {status}: {error}");
+            assert!(error.ends_with(&format!("(HTTP {status})")));
+            assert!(!error.contains("untrusted"));
+        }
     }
 
     #[tokio::test]

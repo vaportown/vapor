@@ -39,6 +39,12 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission command <mission-id> --json-stdin
   vapor mission request <mission-id|root> <request-id>
 
+For a guided setup, run vapor mission setup in the project folder.
+Run vapor mission create in a Git checkout directly under ~/src or a folder
+open in Rex.
+Use --project NAME and --cwd /absolute/path to select it on the host.
+The name must match the folder name or the Rex session label.
+
 Set VAPOR_HOST_ID when selecting a paired host. The command form accepts a
 MissionCommand with a request ID and expected revision for repeatable writes.";
 
