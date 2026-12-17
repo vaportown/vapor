@@ -190,14 +190,21 @@
       "expectBroken": []
     },
     "health.recovery-compare-history": {
-      "path": "crates/vapor/src/swap.rs",
-      "before": ".filter(|turn| !fresh_codex || matches_codex_answer(turn, &bundle))",
+      "path": "crates/vapor/src/swap/recap.rs",
+      "before": ".filter(|turn| !fresh_codex || matches_codex_answer(turn, bundle))",
       "after": ".filter(|_| true)",
       "expect": ["health.recovery"],
       "expectBroken": ["health.recovery"]
     },
+    "health.recovery-after-progress": {
+      "path": "crates/vapor/src/swap/recap.rs",
+      "before": "HandoffProgress::Advanced => return None,",
+      "after": "HandoffProgress::Advanced => return original(),",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-verify-order": {
-      "path": "crates/vapor/src/swap.rs",
+      "path": "crates/vapor/src/swap/recap.rs",
       "before": "i < answer && t.text == *request",
       "after": "t.text == *request",
       "expect": ["health.recovery"],

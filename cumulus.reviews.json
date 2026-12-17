@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
-    "fingerprint": "4cfb2e99c51dd166ee66f528503db8bc4f204444f5c74e5c6e21587c481dc8b3"
+    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. The new recap module kept the same blocking decisions. The new case detected an edit that would repeat the first request after more work. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
+    "fingerprint": "3ef11da609882964aac6d0e89d6c676c6daa9a63743a3849ddbb123905b18dbf"
   },
   "health.screen-labels": {
     "assessment": "supported",

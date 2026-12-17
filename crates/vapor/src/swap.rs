@@ -12,6 +12,7 @@ mod delivery;
 pub(crate) mod health;
 use delivery::{DeliveryCheck, Notice as HandoffNotice, RolloutValidation};
 mod program_status;
+mod recap;
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -4659,9 +4660,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         } else {
                             action
                         };
-                        let completed = completed
-                            .filter(|turn| !fresh_codex || matches_codex_answer(turn, &bundle))
-                            .map(|turn| recap_source(turn, &bundle));
+                        let completed = recap::source(completed, fresh_codex, &bundle);
                         if submission != Submission::BeforeEnter
                             && action == stage::HandoffAction::Recap
                         {
@@ -7910,41 +7909,6 @@ impl Submission {
     }
 }
 
-/// A late replay can have a plausible start and end in the short tail,
-/// while the full history places that answer *before* the new request.
-/// Check the order as well as the text. Two builds can say the same thing.
-fn matches_codex_answer(turn: &CompletedTurn, bundle: &HandoffBundle) -> bool {
-    let (Some(request), Some(answer)) = (&turn.user_prompt, bundle.last_final_answer_index) else {
-        return false;
-    };
-    bundle.active_prompt.as_ref() == Some(request)
-        && bundle
-            .recent_turns
-            .get(answer)
-            .is_some_and(|t| t.role == "assistant" && t.text == turn.assistant_response)
-        && bundle
-            .recent_turns
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, t)| t.role == "user" && !vapor_core::followup::is_question_reply(&t.text))
-            .is_some_and(|(i, t)| i < answer && t.text == *request)
-}
-
-/// A long tool result can push the request outside the tail read for
-/// completion. Use the staged request only for the same, last answer.
-fn recap_source(mut turn: CompletedTurn, bundle: &HandoffBundle) -> CompletedTurn {
-    if turn.user_prompt.is_none()
-        && let Some(i) = bundle.last_final_answer_index
-        && Some(i) == bundle.recent_turns.len().checked_sub(1)
-        && bundle.recent_turns[i].role == "assistant"
-        && bundle.recent_turns[i].text == turn.assistant_response
-    {
-        turn.user_prompt.clone_from(&bundle.active_prompt);
-    }
-    turn
-}
-
 struct PendingHandoff {
     bundle: Box<HandoffBundle>,
     check: Option<Box<DeliveryCheck>>,
@@ -7952,39 +7916,6 @@ struct PendingHandoff {
     completed: Option<CompletedTurn>,
     generation: u64,
     submission: Submission,
-}
-
-impl PendingHandoff {
-    /// A fresh refusal of exactly the handoff can carry its original
-    /// action. Ambiguous delivery can only carry the answer for a recap.
-    /// Once the transcript shows new work, stage that conversation instead.
-    fn carry(
-        &self,
-        reader: &FailureReader,
-        tail: Option<&str>,
-    ) -> Option<(stage::HandoffAction, Option<CompletedTurn>)> {
-        use vapor_providers::interrupted::{HandoffProgress, handoff_progress};
-        let original = || Some((self.action, self.completed.clone()));
-        if self.submission == Submission::BeforeEnter {
-            return original();
-        }
-        if let Some(tail) = tail {
-            let start = unix_ms(reader.started_at);
-            let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
-            match handoff_progress(reader.provider, tail, &prompt, start) {
-                HandoffProgress::Advanced => return None,
-                HandoffProgress::PromptOnly
-                    if reader.parse_failure(tail).is_some_and(|failure| {
-                        failure.kind == FailureKind::UsageLimit && failure.at_ms > start
-                    }) =>
-                {
-                    return original();
-                }
-                _ => {}
-            }
-        }
-        Some((stage::HandoffAction::Recap, None))
-    }
 }
 
 struct WalkEvidence<'a> {
