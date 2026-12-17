@@ -10,8 +10,9 @@ pub mod music;
 pub mod reader;
 #[cfg(test)]
 mod tests;
+mod thread;
 use super::{SessionSource, TuiAction, TuiState};
-use crate::{forum_panel::clean, forum_thread::ThreadView, pointer::WidgetId, scroll, ui::color};
+use crate::{forum_panel::clean, pointer::WidgetId, scroll, ui::color};
 use crossterm::event::KeyCode as Key;
 use ratatui::{
     Frame,
@@ -25,6 +26,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use thread::{Step, ThreadPages};
 use vapor_app_core::{InputMode, WorkspaceTab};
 use vapor_proto::{
     ViewListItem, ViewNode, ViewportClass,
@@ -42,11 +44,12 @@ pub enum Request {
     Post {
         project: String,
         thread: String,
-        post: String,
+        start: vapor_proto::ForumPageCursor,
     },
     Forum {
         project: String,
         thread: Option<String>,
+        start: Option<vapor_proto::ForumPageCursor>,
     },
 }
 
@@ -117,7 +120,8 @@ struct Forum {
     rows: Vec<ViewListItem>,
     selected: usize,
     list: PanelList,
-    thread: Option<ThreadView>,
+    thread: Option<ThreadPages>,
+    returning: Option<String>,
     loaded: bool,
 }
 
@@ -126,13 +130,29 @@ struct Forum {
 #[derive(Clone, Debug, Default)]
 struct PanelList {
     first: scroll::ListOffset,
+    painted: Cell<usize>,
     visible: Cell<usize>,
 }
 
 impl PanelList {
+    fn at_edge(&self, key: Key, wheel: bool, selected: usize, count: usize) -> bool {
+        // Key repeats and wheel events can share one frame. Keep the final
+        // screen visible for a paint before leaving this host batch.
+        if self.visible.get() > 0
+            && self.first.get() != self.painted.get()
+            && (wheel || scroll::page_key(key))
+        {
+            return false;
+        }
+        self.first
+            .at_edge(key, wheel, selected, count, self.visible.get())
+    }
+
     fn reveal(&self, selected: usize, count: usize, visible: usize) -> usize {
         self.visible.set(visible);
-        self.first.reveal(selected, count, visible)
+        let first = self.first.reveal(selected, count, visible);
+        self.painted.set(first);
+        first
     }
 
     fn navigate(&self, key: Key, wheel: bool, selected: usize, count: usize) -> Option<usize> {
@@ -171,9 +191,32 @@ impl Shared {
         self.panel.as_ref()?.tabs.get(self.selected)
     }
 
+    fn changing_tabs(&self) -> bool {
+        matches!(self.pending.as_deref(), Some(Request::Set(_)))
+            || matches!(self.next, Some(Request::Set(_)))
+    }
+
+    fn forum_request(&self) -> Option<&Request> {
+        [self.next.as_ref(), self.pending.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|q| matches!(q, Request::Forum { .. }))
+    }
+
     fn load_forum(&mut self, thread: Option<String>) {
         let Some(owner) = &self.owner else { return };
-        self.forum = Forum::default();
+        if self.changing_tabs() {
+            return;
+        }
+        if matches!(self.pending.as_deref(), Some(Request::Forum { .. })) {
+            self.pending = None;
+        }
+        let returning = thread.clone().or_else(|| self.forum.returning.take());
+        self.forum = Forum {
+            list: std::mem::take(&mut self.forum.list),
+            returning,
+            ..Default::default()
+        };
         if owner.project.is_empty() || owner.project == "*" {
             self.error = Some("Choose a project for Forum");
             return;
@@ -181,6 +224,7 @@ impl Shared {
         self.next = Some(Request::Forum {
             project: owner.project.clone(),
             thread,
+            start: None,
         });
     }
 
@@ -275,9 +319,7 @@ impl Shared {
         let Some(mut next) = self.panel.clone() else {
             return;
         };
-        if matches!(self.pending.as_deref(), Some(Request::Set(_)))
-            || matches!(self.next, Some(Request::Set(_)))
-        {
+        if self.changing_tabs() {
             return;
         }
         self.pending = None;
@@ -382,8 +424,7 @@ impl TuiState {
             && self.panel.panel.is_some()
             && !self.panel.reader.editing()
             && !self.panel.forum.find.editing()
-            && !matches!(self.panel.pending.as_deref(), Some(Request::Set(_)))
-            && !matches!(self.panel.next, Some(Request::Set(_)))
+            && !self.panel.changing_tabs()
     }
 
     // spec[impl files.preview.panel]
@@ -514,34 +555,43 @@ impl TuiState {
                 panel.refresh_reading();
             }
             (
-                Request::Forum { thread: None, .. },
+                Request::Forum {
+                    project,
+                    thread: None,
+                    start: None,
+                },
                 Some(Answer::Forum(ViewNode::SectionList { sections })),
-            ) => {
+            ) if project == &owner.project => {
                 panel.forum.rows = sections
                     .into_iter()
                     .find(|s| s.id == "threads")
                     .map(|s| s.items)
                     .unwrap_or_default();
+                panel.forum.selected = panel
+                    .forum
+                    .returning
+                    .take()
+                    .and_then(|id| panel.forum.rows.iter().position(|row| row.id == id))
+                    .unwrap_or_default();
                 panel.forum.loaded = true;
             }
             (
                 Request::Forum {
-                    thread: Some(id), ..
+                    project,
+                    thread,
+                    start,
                 },
-                Some(Answer::Forum(ViewNode::ThreadView {
-                    thread_id,
-                    title,
-                    posts,
-                    next,
-                    ..
-                })),
-            ) if thread_id == *id => {
-                panel.forum.thread = Some(ThreadView::new(&title, &posts, false, next.is_some()));
-                panel.forum.loaded = true;
-            }
-            (Request::Forum { .. }, _) => {
-                panel.forum = Forum::default();
-                panel.error = Some("Forum unavailable · r refresh");
+                response,
+            ) => {
+                if let (Some(id), Some(Answer::Forum(node))) = (thread, response)
+                    && project == &owner.project
+                    && ThreadPages::receive(&mut panel.forum.thread, id, start.as_ref(), node)
+                {
+                    panel.forum.loaded = true;
+                } else {
+                    panel.forum = Forum::default();
+                    panel.error = Some("Forum unavailable · r refresh");
+                }
             }
             (_, _) => {
                 panel.error = Some(if matches!(&**request, Request::Set(_)) {
@@ -549,10 +599,16 @@ impl TuiState {
                 } else {
                     "Tabs unavailable · r refresh"
                 });
+                // A queued continuation has no current tab after a failed
+                // refresh. Drop it together with the previously displayed page.
+                panel.next = None;
                 panel.forum = Forum::default();
                 panel.picker = None;
                 panel.panel = None;
                 panel.reader = reader::Reader::default();
+                panel.files = files::Files::default();
+                panel.custom = None;
+                panel.music = music::Music::default();
             }
         }
     }
@@ -732,6 +788,15 @@ impl TuiState {
         if !panel.focused || panel.collapsed {
             return None;
         }
+        if let Some(Request::Forum { thread, .. }) = panel.forum_request() {
+            if key == Key::Esc && thread.is_some() {
+                panel.load_forum(None);
+                return None;
+            }
+            if !matches!(key, Key::Left | Key::Right | Key::Esc) {
+                return None;
+            }
+        }
         if !panel.collapsed
             && panel.picker.is_none()
             && panel.active().is_some_and(|t| t.app == App::Forum)
@@ -783,7 +848,16 @@ impl TuiState {
                     crate::scroll::position(key, current, last, panel.visible.get())
                 };
                 if let Some(view) = &panel.forum.thread {
-                    view.offset.set(seek(view.offset.get(), usize::MAX)?);
+                    if let Some(Step::Fetch(start)) = view.step(key)
+                        && panel.next.is_none()
+                        && !matches!(panel.pending.as_deref(), Some(Request::Set(_)))
+                    {
+                        panel.next = Some(Request::Forum {
+                            project: panel.owner.as_ref()?.project.clone(),
+                            thread: Some(view.id.clone()),
+                            start,
+                        });
+                    }
                 } else if panel
                     .active()
                     .is_some_and(|t| matches!(t.app, App::Custom | App::Browser | App::Music))
@@ -908,7 +982,6 @@ impl TuiState {
         let add = Rect::new(area.right() - 7, area.y, 7, 1);
         self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
         let mut x = area.x;
-        let accent = Style::new().fg(color(surface::ACCENT));
         let muted = Style::new().fg(color(surface::MUTED));
         let room = add.x - area.x;
         if let Some(text) = panel.error {
@@ -1018,16 +1091,7 @@ impl TuiState {
                         };
                     };
                     if let Some(view) = &panel.forum.thread {
-                        let lines = view
-                            .visible(body.width, body.height)
-                            .into_iter()
-                            .map(|(role, line)| match role {
-                                crate::forum_thread::Role::Title => line.style(accent),
-                                crate::forum_thread::Role::Author => line.style(muted),
-                                _ => line,
-                            })
-                            .collect::<Vec<_>>();
-                        frame.render_widget(Paragraph::new(lines), body);
+                        view.draw(frame, body, None, panel.forum_request().is_some());
                     } else if panel.forum.rows.is_empty() {
                         let text = if panel.forum.loaded {
                             "No threads here yet"

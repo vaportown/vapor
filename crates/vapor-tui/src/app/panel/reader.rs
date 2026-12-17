@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use std::{cell::RefCell, sync::Arc};
 
 const MAX_TEXT: usize = 1024 * 1024;
+const NOTE_LIMIT: usize = 100;
+const LINK_LIMIT: usize = 25;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Query {
@@ -78,7 +80,7 @@ impl Query {
                 } else {
                     "/v1/links/search"
                 },
-                json!({"subject":s,"semantic":f.meaning && !f.q.is_empty(),"filter":{"q":f.q,"format":f.format,"kept":f.kept,"offset":f.offset,"limit":25}}),
+                json!({"subject":s,"semantic":f.meaning && !f.q.is_empty(),"filter":{"q":f.q,"format":f.format,"kept":f.kept,"offset":f.offset,"limit":LINK_LIMIT}}),
             ),
             Action::Open(App::Notes, id, _) => ("/v1/notes/read", json!({"subject":s,"id":id})),
             Action::Open(App::Links, id, _) => ("/v1/links/read", json!({"subject":s,"id":id})),
@@ -182,7 +184,7 @@ impl Query {
             }
             Action::List(App::Notes, _) | Action::Library(_) => {
                 let notes = v["notes"].as_array()?;
-                if notes.len() > 100 {
+                if notes.len() > NOTE_LIMIT {
                     return None;
                 }
                 return Some(Data::Rows(
@@ -193,7 +195,7 @@ impl Query {
                 let rows = v["hits"]
                     .as_array()?
                     .iter()
-                    .take(25)
+                    .take(LINK_LIMIT)
                     .map(|hit| {
                         let item = &hit["item"];
                         let page = hit["page"]
@@ -374,6 +376,17 @@ enum NotesScope {
     Recovered(Subject),
 }
 
+// A full batch may be the last one. Hold just that batch, without active
+// row controls, until the matching continuation returns. Never carry it
+// across a retry, a change of ordering, or a new request.
+#[derive(Clone, Default)]
+enum Tail {
+    #[default]
+    Unknown,
+    Checking(Vec<Row>),
+    End,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Reader {
     scope: NotesScope,
@@ -383,6 +396,7 @@ pub(super) struct Reader {
     semantic: bool,
     filter: Filter,
     rows: Vec<Row>,
+    tail: Tail,
     selected: usize,
     list: super::PanelList,
     choices: bool,
@@ -436,6 +450,17 @@ fn fresh_id() -> Option<String> {
 }
 
 impl Reader {
+    fn more(&self, app: App) -> bool {
+        !self.choices
+            && matches!(self.tail, Tail::Unknown)
+            && self.rows.len()
+                == if app == App::Notes {
+                    NOTE_LIMIT
+                } else {
+                    LINK_LIMIT
+                }
+    }
+
     fn all_notes(&self) -> bool {
         !matches!(self.scope, NotesScope::Session)
     }
@@ -458,9 +483,7 @@ impl Shared {
         let Some(owner) = self.owner.as_ref() else {
             return;
         };
-        if matches!(self.pending.as_deref(), Some(super::Request::Set(_)))
-            || matches!(self.next, Some(super::Request::Set(_)))
-        {
+        if self.changing_tabs() {
             return;
         }
         if matches!(
@@ -475,6 +498,7 @@ impl Shared {
         self.reader.busy = true;
         self.reader.retry = None;
         self.reader.notice = None;
+        self.reader.tail = Tail::Unknown;
         self.reader.rows.clear();
         self.reader.page = None;
         self.reader.choices = matches!(action, Action::Choices);
@@ -537,6 +561,7 @@ impl Shared {
     pub(super) fn receive_reading(&mut self, q: &Query, answer: Option<Answer>) {
         let r = &mut self.reader;
         r.busy = false;
+        let tail = std::mem::take(&mut r.tail);
         if let (Action::List(App::Links, filter), Some(Answer(Data::Rows(_), semantic))) =
             (&q.action, &answer)
         {
@@ -554,7 +579,21 @@ impl Shared {
                 self.complete_review(q, None);
             }
             Some(Data::Rows(rows)) => {
+                if rows.is_empty()
+                    && let Tail::Checking(previous) = tail
+                {
+                    r.filter.offset -= previous.len();
+                    r.selected = previous.len() - 1;
+                    r.rows = previous;
+                    r.tail = Tail::End;
+                    return;
+                }
+                // A second key or click may arrive before the new batch paints.
+                r.list.visible.set(0);
                 r.selected = r.selected.min(rows.len().saturating_sub(1));
+                if r.selected == 0 {
+                    r.list.first.set(0);
+                }
                 r.rows = rows;
             }
             Some(Data::Page(mut page)) => {
@@ -626,6 +665,12 @@ impl Shared {
     }
 
     pub(super) fn open_row(&mut self, app: App, index: usize) {
+        if self.reader.list.visible.get() > 0 && !self.changing_tabs() {
+            self.activate_row(app, index);
+        }
+    }
+
+    fn activate_row(&mut self, app: App, index: usize) {
         let Some(row) = self.reader.rows.get(index) else {
             return;
         };
@@ -647,6 +692,9 @@ impl Shared {
         let Some(app) = self.active().map(|tab| tab.app) else {
             return false;
         };
+        if self.changing_tabs() {
+            return false;
+        }
         let notes = app == App::Notes;
         if app == App::Links && self.review_key(key) {
             return true;
@@ -707,11 +755,11 @@ impl Shared {
         if r.busy {
             return matches!(key, Key::Enter | Key::Char('n' | '/' | 'f' | 'k' | 'c'));
         }
-        let step = if notes { 100 } else { 25 };
+        let at_edge = r.list.at_edge(key, wheel, r.selected, r.rows.len());
         match key {
             Key::Enter => {
                 let index = r.selected;
-                self.open_row(app, index)
+                self.activate_row(app, index)
             }
             Key::Char('n') if notes => {
                 let Some(id) = fresh_id() else {
@@ -763,18 +811,15 @@ impl Shared {
                 r.selected = 0;
                 self.list(app);
             }
-            Key::PageDown | Key::Down
-                if !r.choices
-                    && r.rows.len() == step
-                    && (key == Key::PageDown || r.selected + 1 == step) =>
-            {
-                r.filter.offset += step;
+            Key::PageDown | Key::Down if at_edge && r.more(app) => {
+                let previous = std::mem::take(&mut r.rows);
+                r.filter.offset += previous.len();
                 r.selected = 0;
                 self.list(app);
+                self.reader.tail = Tail::Checking(previous);
             }
-            Key::PageUp | Key::Up
-                if !r.choices && r.filter.offset > 0 && (key == Key::PageUp || r.selected == 0) =>
-            {
+            Key::PageUp | Key::Up if at_edge && !r.choices && r.filter.offset > 0 => {
+                let step = if notes { NOTE_LIMIT } else { LINK_LIMIT };
                 r.filter.offset = r.filter.offset.saturating_sub(step);
                 r.selected = step - 1;
                 self.list(app);

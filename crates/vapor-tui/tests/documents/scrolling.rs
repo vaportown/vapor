@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Drive the painted pane, including nested readers and terminal resizes.
+#[path = "reader_pages.rs"]
+mod reader_pages;
+
 use super::{GraphicsMode, TuiAction, TuiState, checkpoint, task, ui};
 use crossterm::event::{
     KeyCode as Key, KeyModifiers, MouseButton, MouseEvent, MouseEventKind as Mouse,
@@ -55,6 +58,112 @@ fn thread(next_page: bool) -> ViewNode {
         "posts":[{"id": if next_page {"next"} else {"first"}, "author":"Studio","created_at_secs":1,"body":rows}],
         "start":next_page.then_some(&cursor),"next":(!next_page).then_some(&cursor)
     })).unwrap()
+}
+
+#[test]
+fn forum_tab_moves_between_thread_pages_and_returns_to_the_same_row() {
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::{Answer, Request};
+    let (mut s, now) = super::reading_panel(App::Forum);
+    let index = |s: &mut TuiState, leave: bool| {
+        let req = s.panel_request(now, true).unwrap();
+        assert!(matches!(
+            &*req,
+            Request::Forum {
+                thread: None,
+                start: None,
+                ..
+            }
+        ));
+        if leave {
+            // Esc during the return read leaves the panel. It must not
+            // cancel the index and request the very same list again.
+            s.handle_key(Key::Esc);
+            assert!(s.panel_request(now, true).is_none());
+        }
+        let items = (0..18)
+            .map(|n| {
+                json!({
+                    "id":if n==15{"thread".to_string()}else{format!("item-{n}")},
+                    "title":format!("Trip {n:02}")
+                })
+            })
+            .collect::<Vec<_>>();
+        let page = serde_json::from_value(json!({"kind":"section_list","sections":[
+            {"id":"threads","title":"Threads","items":items}
+        ]}))
+        .unwrap();
+        s.finish_panel(&req, Some(Answer::Forum(page)));
+    };
+    index(&mut s, false);
+    for _ in 0..15 {
+        s.handle_key(Key::Down);
+    }
+    let before = screen(&s, 54, 22);
+    assert!(
+        before.contains("Trip 15") && !before.contains("Trip 00"),
+        "{before}"
+    );
+    s.handle_key(Key::Enter);
+    let first = s.panel_request(now, true).unwrap();
+    assert!(matches!(&*first,Request::Forum{thread:Some(id),start:None,..} if id=="thread"));
+    s.finish_panel(&first, Some(Answer::Forum(thread(false))));
+    assert!(screen(&s, 54, 22).contains("Line 01"));
+    s.handle_key(Key::PageDown);
+    assert!(s.panel_request(now, true).is_none());
+    s.handle_key(Key::End);
+    let end = screen(&s, 54, 22);
+    assert!(
+        end.contains("Line 60") && end.contains("PgDn more"),
+        "{end}"
+    );
+    let mut lost = s.clone();
+    let refresh_at = now + std::time::Duration::from_secs(6);
+    let refresh = lost.panel_request(refresh_at, true).unwrap();
+    assert!(matches!(&*refresh, Request::Read(_)));
+    lost.handle_key(Key::PageDown);
+    lost.finish_panel(&refresh, None);
+    assert!(lost.panel_request(refresh_at, true).is_none());
+    assert!(!screen(&lost, 54, 22).contains("Line 60"));
+    s.handle_mouse(mouse(Mouse::ScrollDown, 4, 5));
+    let next = s.panel_request(now, true).unwrap();
+    assert!(
+        matches!(&*next, Request::Forum{thread:Some(id),start:Some(c),..}
+        if id=="thread" && c.post=="next" && c.offset==0)
+    );
+    s.handle_key(Key::PageDown);
+    assert!(s.panel_request(now, true).is_none());
+    s.finish_panel(&next, Some(Answer::Forum(thread(true))));
+    let later = checkpoint(&s, 54, "scroll-tab-replies.svg");
+    assert!(
+        later.contains("Reply 01") && later.contains("PgUp earlier"),
+        "{later}"
+    );
+    s.handle_mouse(mouse(Mouse::ScrollUp, 4, 5));
+    let back = s.panel_request(now, true).unwrap();
+    assert_eq!(back, first);
+    s.finish_panel(&back, Some(Answer::Forum(thread(false))));
+    let again = checkpoint(&s, 36, "scroll-tab-return.svg");
+    assert!(
+        again.contains("Line 60") && !again.contains("Reply 01"),
+        "{again}"
+    );
+    s.handle_key(Key::PageDown);
+    let abandoned = s.panel_request(now, true).unwrap();
+    s.handle_key(Key::Esc);
+    index(&mut s, true);
+    s.handle_key(Key::Char('v'));
+    s.finish_panel(&abandoned, Some(Answer::Forum(thread(true))));
+    assert_eq!(screen(&s, 54, 22), before);
+    s.handle_key(Key::Enter);
+    let selected = s.panel_request(now, true).unwrap();
+    assert_eq!(selected, first);
+    s.finish_panel(&selected, Some(Answer::Forum(thread(true))));
+    let denied = screen(&s, 54, 22);
+    assert!(
+        denied.contains("Forum unavailable") && !denied.contains("Reply 01"),
+        "{denied}"
+    );
 }
 
 // spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
@@ -682,6 +791,7 @@ fn link_offsets_never_mix_text_and_meaning_order_after_a_model_change() {
             assert_eq!(q["semantic"], true);
             Some(result(1, semantic))
         });
+        s.handle_key(Key::End);
         s.handle_key(Key::PageDown);
         super::reading_reply(&mut s, now, "/v1/links/search", |q| {
             assert_eq!(q["semantic"], semantic);
@@ -992,6 +1102,64 @@ fn music_scrolls_the_full_credits_and_export_path_without_playing() {
 }
 
 #[test]
+fn files_return_to_the_clicked_id_even_when_the_page_changes() {
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::{Answer, Request, files};
+
+    for (updated, expected) in [
+        (vec!["A", "B", "C"], "B"),
+        (vec!["New", "A", "B", "C"], "B"),
+        (vec!["A", "C"], "C"),
+    ] {
+        let (mut s, now) = super::reading_panel(App::Files);
+        let page = |s: &mut TuiState, names: Vec<&str>| {
+            let req = s.panel_request(now, true).unwrap();
+            assert_eq!(*req, Request::Files(files::Request::List { after: None }));
+            s.finish_panel(
+                &req,
+                Some(Answer::Files(files::Answer::List {
+                    rows: names
+                        .into_iter()
+                        .map(|n| (n.to_owned(), format!("File {n}")))
+                        .collect(),
+                    next: None,
+                })),
+            );
+            screen(s, 54, 22)
+        };
+        let preview = |id: &str| {
+            Request::Files(files::Request::Read {
+                id: id.into(),
+                action: files::Action::Preview,
+            })
+        };
+        let before = page(&mut s, vec!["A", "B", "C"]);
+        super::click_label(&mut s, &before, "File B");
+        let read = s.panel_request(now, true).unwrap();
+        assert_eq!(*read, preview("B"));
+        s.finish_panel(
+            &read,
+            Some(Answer::Files(files::Answer::File {
+                id: "B".into(),
+                name: "File B".into(),
+                bytes: 4,
+                text: Some("Test".into()),
+                png: None,
+                can_open: false,
+            })),
+        );
+        s.handle_key(Key::Esc);
+        let after = page(&mut s, updated);
+        assert!(after.contains(&format!("File {expected}")), "{after}");
+        if after.contains("File New") {
+            checkpoint(&s, 54, "scroll-files-return.svg");
+        }
+        s.handle_key(Key::Enter);
+        assert_eq!(*s.panel_request(now, true).unwrap(), preview(expected));
+    }
+}
+
+#[test]
 fn files_keep_their_cursor_on_reverse_scroll_and_never_implicitly_open() {
     use vapor_proto::panel::App;
     use vapor_tui::app::panel::{Answer, Request, files};
@@ -1025,4 +1193,87 @@ fn files_keep_their_cursor_on_reverse_scroll_and_never_implicitly_open() {
     install(&mut s, 1, None, Some("cursor-2"));
     assert!(screen(&s, 54, 22).contains("Map 06"));
     assert!(s.panel_request(now, true).is_none());
+}
+
+#[test]
+fn files_read_each_screen_and_cross_a_page_of_unavailable_entries() {
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::{Answer, Request, files};
+    let (mut s, now) = super::reading_panel(App::Files);
+    let load = |s: &mut TuiState,
+                after: Option<&str>,
+                rows: std::ops::Range<usize>,
+                next: Option<&str>| {
+        let req = s.panel_request(now, true).expect("one file list request");
+        assert_eq!(
+            *req,
+            Request::Files(files::Request::List {
+                after: after.map(str::to_owned)
+            })
+        );
+        s.handle_key(Key::PageDown);
+        assert!(s.panel_request(now, true).is_none());
+        s.finish_panel(
+            &req,
+            Some(Answer::Files(files::Answer::List {
+                rows: rows
+                    .map(|n| (format!("file-{n}"), format!("Map {n:02}")))
+                    .collect(),
+                next: next.map(str::to_owned),
+            })),
+        );
+    };
+    let at =
+        |s: &TuiState, name| super::support::sized_surface(54, 15, name, |f| ui::draw_frame(f, s));
+    load(&mut s, None, 1..17, Some("page-b"));
+    let first = screen(&s, 54, 15);
+    let mut burst = s.clone();
+    for _ in 0..19 {
+        burst.handle_mouse(mouse(Mouse::ScrollDown, 5, 6));
+    }
+    assert!(burst.panel_request(now, true).is_none());
+    assert!(screen(&burst, 54, 15).contains("Map 16"));
+    burst.handle_mouse(mouse(Mouse::ScrollDown, 5, 6));
+    load(&mut burst, Some("page-b"), 17..25, None);
+    assert!(
+        first.contains("Map 01") && !first.contains("Map 16"),
+        "{first}"
+    );
+    let last = first
+        .lines()
+        .filter_map(|row| row.split_once("Map ").map(|(_, n)| &n[..2]))
+        .next_back()
+        .unwrap();
+    s.handle_key(Key::PageDown);
+    let second = at(&s, "scroll-files-screen.svg");
+    assert!(
+        !second.contains("Map 01") && second.contains(&format!("Map {last}")),
+        "{second}"
+    );
+    assert!(s.panel_request(now, true).is_none());
+    s.handle_key(Key::End);
+    assert!(screen(&s, 54, 15).contains("Map 16"));
+    s.handle_key(Key::PageDown);
+    load(&mut s, Some("page-b"), 0..0, Some("page-c"));
+    let gap = screen(&s, 54, 15);
+    assert!(
+        gap.contains("No files on this page") && gap.contains("PgDn") && gap.contains("PgUp"),
+        "{gap}"
+    );
+    s.handle_key(Key::PageDown);
+    load(&mut s, Some("page-c"), 33..49, None);
+    let new = at(&s, "scroll-files-after-gap.svg");
+    assert!(new.contains("Map 33") && !new.contains("Map 48"), "{new}");
+    s.handle_key(Key::End);
+    assert!(screen(&s, 54, 15).contains("Map 48"));
+    s.handle_key(Key::PageUp);
+    let prior = screen(&s, 54, 15);
+    assert!(
+        !prior.contains("Map 48") && prior.contains("Map "),
+        "{prior}"
+    );
+    assert!(s.panel_request(now, true).is_none());
+    s.handle_key(Key::Home);
+    load(&mut s, None, 1..17, Some("page-b"));
+    assert!(screen(&s, 54, 15).contains("Map 01"));
 }

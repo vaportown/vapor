@@ -164,7 +164,9 @@ fn forum_and_two_line_results_scroll_independently_and_keep_their_targets() {
     check_window(&mut s, 3);
     mouse(&mut s, MouseEventKind::Down(MouseButton::Left), 4);
     let post = s.panel_request(now, true).unwrap();
-    assert!(matches!(&*post, Request::Post { post, .. } if post == "2"));
+    assert!(
+        matches!(&*post, Request::Post { start, .. } if start.post == "2" && start.offset == 0)
+    );
     s.handle_key(Key::Esc);
     s.handle_key(Key::Esc);
     assert_eq!(rows(&s), previous);

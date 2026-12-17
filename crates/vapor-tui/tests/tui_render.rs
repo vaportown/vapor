@@ -526,18 +526,37 @@ fn reviewed_sessions_page_only_within_the_authorized_list() {
     };
     view.update(&page(0));
     assert!(!view.key(KeyCode::PageUp, |_| panic!("before the first page")));
+    let first = support::sized_surface(54, 12, "reviewed-first.svg", |f| view.draw(f, &layout));
+    assert!(first.contains("Review 0"));
+    view.key(KeyCode::PageDown, |_| {
+        panic!("still reading the first batch")
+    });
+    let more = support::sized_surface(54, 12, "reviewed-next-screen.svg", |f| {
+        view.draw(f, &layout)
+    });
+    assert!(
+        !more.contains("Review 0") && more.contains("Review 7"),
+        "{more}"
+    );
+    view.key(KeyCode::End, |_| panic!("End stays in this batch"));
     assert!(!view.key(KeyCode::PageDown, |request| {
         assert!(
             matches!(request, SessionsNavigation::Page(offset) if usize::from(offset) == PAGE_SIZE)
         );
         false
     }));
-    let retry = support::surface(54, "reviewed-retry.svg", |f| view.draw(f, &layout));
+    let retry = support::sized_surface(54, 12, "reviewed-retry.svg", |f| view.draw(f, &layout));
     assert!(
-        retry.contains("Try again") && retry.contains("Review 0") && retry.contains("PgDn next"),
+        retry.contains("Try again")
+            && retry.contains(&format!("Review {}", PAGE_SIZE - 1))
+            && retry.contains("PgDn next"),
         "{retry}"
     );
-    assert!(!view.key(KeyCode::PageDown, |_| true));
+    assert!(!view.key(KeyCode::PageDown, |request| {
+        assert!(matches!(request, SessionsNavigation::Page(o) if usize::from(o) == PAGE_SIZE));
+        true
+    }));
+    assert!(!view.key(KeyCode::PageDown, |_| panic!("duplicate request")));
     view.update(&page(PAGE_SIZE));
     let last = support::surface(54, "reviewed-last.svg", |f| view.draw(f, &layout));
     assert!(
