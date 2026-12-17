@@ -9,33 +9,59 @@ use super::*;
 #[test]
 fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
     use vapor_vt::samples::{CLAUDE_FOLDER_QUESTION, CLAUDE_LIMIT_MENU, CLAUDE_WORKING};
-    for previous in [
-        None,
-        Some(CLAUDE_WORKING),
-        Some(CLAUDE_FOLDER_QUESTION),
-        Some(CLAUDE_LIMIT_MENU),
+    const IDLE: &str = "\x1b]7501;state=idle:app=claude-code\x07";
+    const START: &str = "\x1b[2J\x1b[HStarting";
+    for (previous, last, retry) in [
+        ("", START, true),
+        ("", "", true),
+        ("\x1b[2J\x1b[H", "Starting…\r\n", true),
+        ("\x1b[1mRunning", "\x1b[0m startup...\r\n", true),
+        ("", "\x1b[?2026hWorking", false),
+        ("", "\x1b]7501;state=working", false),
+        (CLAUDE_WORKING, START, false),
+        (CLAUDE_FOLDER_QUESTION, START, false),
+        (CLAUDE_LIMIT_MENU, START, false),
+        (MODEL_CHANGE, START, false),
+        ("Hold the release", "\rStarting         ", false),
+        ("Approved?", "\x1b[2KStarting", false),
+        ("Keep this draft", "\x1bcStarting", false),
+        ("Working", "\r\n".repeat(24).as_str(), false),
+        ("\x1b]7501;state=working:app=claude-code\x07", IDLE, false),
+        (
+            "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07",
+            IDLE,
+            false,
+        ),
     ] {
-        let (mut pty, reader, written, _) = idle_handoff_client();
-        if let Some(frame) = previous {
-            reader
-                .send(PtyEvent::Output(frame.as_bytes().to_vec()))
-                .unwrap();
+        let bytes = format!("{previous}{last}");
+        // The kernel can coalesce both frames or split a clear or a status
+        // report. Neither the terminal nor a native idle report undoes work.
+        for split in [
+            0,
+            previous.len(),
+            previous.len().saturating_sub(1),
+            previous.len() + 1,
+        ] {
+            let (mut pty, reader, written, _) = idle_handoff_client();
+            pty.screen = VtScreen::new(24, 100, SCREEN_SCROLLBACK);
+            let (a, b) = bytes.as_bytes().split_at(split.min(bytes.len()));
+            for part in [a, b].into_iter().filter(|part| !part.is_empty()) {
+                reader.send(PtyEvent::Output(part.to_vec())).unwrap();
+            }
+            reader.send(PtyEvent::Eof).unwrap();
+            let result = wait_for_replacement_admission(
+                &mut pty,
+                Duration::from_secs(1),
+                &SessionApproval::new(false),
+                FolderAnswerer::finished(Instant::now()),
+            );
+            assert_eq!(
+                matches!(result, AdmissionResult::Exited),
+                retry,
+                "{previous:?} + {last:?}, split {split}"
+            );
+            assert!(written.0.lock().unwrap().is_empty());
         }
-        reader
-            .send(PtyEvent::Output(b"\x1b[2J\x1b[HStarting".to_vec()))
-            .unwrap();
-        reader.send(PtyEvent::Eof).unwrap();
-        let result = wait_for_replacement_admission(
-            &mut pty,
-            Duration::from_secs(1),
-            &SessionApproval::new(false),
-            FolderAnswerer::finished(Instant::now()),
-        );
-        assert_eq!(
-            matches!(result, AdmissionResult::Exited),
-            previous.is_none()
-        );
-        assert!(written.0.lock().unwrap().is_empty());
     }
 }
 

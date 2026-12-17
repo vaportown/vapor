@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. After a startup exit, four service replays each recorded one failed switch, one retry and one continuation. Only unfinished work got a follow-up. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
-    "fingerprint": "dd8fe8e45e06a68ac79fe1defb0cde35d9cdef84042ecd6ab11f960237400fb5"
+    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. After a startup exit, four service replays each recorded one failed switch, one retry and one continuation. Only unfinished work got a follow-up. A redraw over a draft, choice or working screen suppressed the retry in terminal replays. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
+    "fingerprint": "bfe04648319a3f3238eec66d541931a22bcda8ef5051e71377f483d30b125cee"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -548,14 +548,14 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Traced the empty prompt check, the last read of the original and the handoff commit. A failed private launch must still pass selection and admission on the next attempt. In terminal replays typing or new work kept the original. The hidden client received no prompt when it showed a decision or refusal. The original progress and switch property tests passed before the admission code moved.",
-    "fingerprint": "e6c1ff5392bbe1951a6ba1169cacedf1f36fc9794a5321dc06da65676fd780ce"
+    "evidence": "Reviewed the empty editor, last read of the original and switch commit. Every new launch must qualify again. A client that reported work, a draft or a choice and then cleared the screen in the same read used to cause an extra launch. Verified no retry and no input in all four terminal reproductions, including a busy report followed by idle. Split reports, resets, scrolls and interrupted frames also passed. A clean startup exit still allowed one retry. Typing or renewed activity kept the original.",
+    "fingerprint": "15b362e97f99a486f88998c873c04e21a0f535e1d3688f0b46edcdd232f13083"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The only other client exited on its first start. On the same two profiles, the hard limit and rate picker each used to announce a 30-minute wait. Each now tried once more and transferred one prompt. The real terminal test counted one limit. A second startup failure returned to the regular wait. Typing, new work, a choice, a draft or another refusal prevented a quick retry. Tests for capacity added on either side of the wait notice passed. All three adapters still use the session directory.",
-    "fingerprint": "beb47f80ecde112b5784dd9c6c176b0e6dacd43203ecdd88501a0ff9632680e6"
+    "evidence": "With two profiles the only replacement exited at startup. The hard limit and rate picker used to announce a 30-minute wait. Each now retried once and transferred one prompt. The PTY counted one limit. Another startup failure returned to the regular wait. All twelve cancellation and retry replays passed, including work, decisions and drafts hidden behind a redraw. Tests for capacity arriving before and after the wait, continued input to the original and launch directories for all three providers passed.",
+    "fingerprint": "f82a20d2156461c2b7686df9ec2bfc2a148c6ca1d2a61b51df42ecc2568643f4"
   },
   "rotation.reset": {
     "assessment": "supported",

@@ -4242,6 +4242,13 @@
       "expect": ["rotation.order", "rotation.pane"],
       "expectBroken": []
     },
+    "rotation.pane-startup-redraw": {
+      "path": "crates/vapor/src/swap/admission.rs",
+      "before": "&& rep.screen.screen_epoch() == drawn as u64",
+      "after": "&& true",
+      "expect": ["rotation.order", "rotation.pane"],
+      "expectBroken": []
+    },
     "health.recovery-startup-retry": {
       "path": "crates/vapor-store/src/local_health/report.rs",
       "before": "switches.continued_after_startup_retry += 1;",

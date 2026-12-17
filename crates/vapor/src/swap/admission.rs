@@ -59,7 +59,23 @@ pub(super) fn wait_for_replacement_admission(
             }
             Ok(PtyEvent::Wake) => {}
             Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return if starting {
+                // One read may include work or a question followed by a
+                // clear. On a fresh VT, each non-space cell requires one
+                // change. Overwrites, erases and scrolling cost extra.
+                // Check once at EOF. Native progress also survives idle.
+                let drawn = rep
+                    .screen
+                    .grid()
+                    .iter()
+                    .flatten()
+                    .filter(|&&ch| ch != ' ')
+                    .count();
+                return if starting
+                    && rep.native_progress.is_none()
+                    && rep.native_dialog_progress.is_none()
+                    && rep.screen.frame_complete()
+                    && rep.screen.screen_epoch() == drawn as u64
+                {
                     AdmissionResult::Exited
                 } else {
                     AdmissionResult::TimedOut
