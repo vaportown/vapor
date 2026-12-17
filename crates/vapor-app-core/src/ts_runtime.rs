@@ -25,6 +25,8 @@
 //!
 //! In `vapord` each evaluation also runs in the `vapor-plugin-host` helper, which the
 //! daemon stops after 3 s for rendering and naming.
+mod session_slots;
+
 use crate::{
     icons::generate_procedural_icon_png, ts_strip::strip_typescript,
     wasm_compute::WasmComputeInstance,
@@ -46,7 +48,7 @@ pub const DEFAULT_SLOT_TIMEOUT: Duration = Duration::from_millis(50);
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Execution budget enforced on every TypeScript plugin invocation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TsSandboxLimits {
     pub max_fuel: u64,
     pub timeout: Duration,
@@ -145,6 +147,7 @@ type PageLabels = Vec<(String, String)>;
 #[derive(Debug)]
 struct Plugin {
     id: String,
+    bundled_namer: bool,
     slots: Vec<String>,
     permissions: Option<vapor_proto::PluginPermissions>,
     limits: TsSandboxLimits,
@@ -153,6 +156,20 @@ struct Plugin {
 }
 
 impl Plugin {
+    fn handles(&self, slot: &str) -> bool {
+        self.permits(slot) && self.slots.iter().any(|s| s == slot)
+    }
+
+    fn apply_slot(&self, out: Value, base: ViewNode) -> ViewNode {
+        if let Ok((mode, mut next)) = serde_json::from_value::<(SlotAdviceMode, ViewNode)>(out)
+            && self.prepare_view(&mut next, &mut 256, 0)
+        {
+            compose_slot_advice(mode, next, base)
+        } else {
+            base
+        }
+    }
+
     fn permits(&self, slot: &str) -> bool {
         self.permissions
             .as_ref()
@@ -363,6 +380,11 @@ pub const WALL_BACKSTOP_EXCEEDED: &str = "plugin wall-clock backstop exceeded";
 /// The message for an evaluation the step or CPU-time budget stopped.
 pub const BUDGET_EXCEEDED: &str = "plugin fuel limit or deadline exceeded";
 
+#[cfg(test)]
+thread_local! {
+    static EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn run(
     limits: TsSandboxLimits,
     plugin: Option<&str>,
@@ -370,6 +392,8 @@ fn run(
     arg: &Value,
     key: &str,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    EVALUATIONS.set(EVALUATIONS.get() + 1);
     run_with(limits, plugin, expression, arg, key, Clocks::SYSTEM)
 }
 
@@ -520,6 +544,7 @@ impl TsPluginEngine {
         }
         let p = Plugin {
             id: id.into(),
+            bundled_namer: id == "@vapor/bonsai-namer" && src == crate::BONSAI_NAMER_TS,
             js,
             slots,
             pages,
@@ -647,8 +672,7 @@ impl TsPluginEngine {
         // A locally approved personal fork replaces its built-in only for the slots it declares.
         let overridden = |plugin: &Plugin| {
             self.plugins.iter().any(|fork| {
-                fork.permits(id)
-                    && fork.slots.iter().any(|s| s == id)
+                fork.handles(id)
                     && vapor_store::personal_lens_parent(&fork.id)
                         .is_some_and(|(_, parent)| parent == plugin.id)
             })
@@ -656,7 +680,7 @@ impl TsPluginEngine {
         for p in self
             .plugins
             .iter()
-            .filter(|p| p.permits(id) && p.slots.iter().any(|s| s == id) && !overridden(p))
+            .filter(|p| p.handles(id) && !overridden(p))
         {
             let Ok(out) = run(
                 p.limits,
@@ -667,11 +691,7 @@ impl TsPluginEngine {
             ) else {
                 continue;
             };
-            if let Ok((mode, mut next)) = serde_json::from_value::<(SlotAdviceMode, ViewNode)>(out)
-                && p.prepare_view(&mut next, &mut 256, 0)
-            {
-                node = compose_slot_advice(mode, next, node)
-            }
+            node = p.apply_slot(out, node);
         }
         Ok(node)
     }
