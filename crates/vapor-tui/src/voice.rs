@@ -1873,19 +1873,18 @@ mod tests {
         assert!(state.voice_tick(ms(t0, 800)).is_empty());
         reopen(&mut state);
         assert_eq!(state.draft, "Check the logs");
-        // A draft with no dictated words is cleared on Escape as before.
+        // Dictated or typed, Escape leaves the draft available to reopen.
         tap(&mut state, KeyCode::Esc, ms(t0, 900));
         reopen(&mut state);
         assert_eq!(
             state.draft, "Check the logs",
             "still dictated after reopening"
         );
-        state.draft = "typed only".into();
         let mut typed = composer(VoiceMode::Off);
         typed.draft = "typed only".into();
         tap(&mut typed, KeyCode::Esc, t0);
-        reopen(&mut typed);
-        assert_eq!(typed.draft, "");
+        typed.handle_key(KeyCode::Char('n'));
+        assert_eq!(typed.draft, "typed only");
     }
 
     #[test]

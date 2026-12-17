@@ -215,10 +215,12 @@ impl Shared {
         }
     }
 
-    fn receive(&mut self, panel: Panel, after_edit: bool) {
+    fn receive(&mut self, panel: Panel, after_edit: bool, replying: bool) {
         let previous = self.active().cloned();
         let focus = if after_edit
-            || (!self.reader.editing()
+            || (!self.focused
+                && !replying
+                && !self.reader.editing()
                 && !self.forum.find.editing()
                 && self.panel.as_ref().is_none_or(|p| p.focus != panel.focus))
         {
@@ -438,6 +440,7 @@ impl TuiState {
     }
 
     pub fn finish_panel(&mut self, request: &Arc<Request>, response: Option<Answer>) {
+        let replying = self.replying();
         if !self.owns_panel()
             || !self
                 .panel
@@ -479,7 +482,7 @@ impl TuiState {
                         .is_none_or(|old| page.revision >= old.revision)
                     && !matches!(&**request,Request::Set(edit) if page.revision<=edit.revision) =>
             {
-                panel.receive(page, matches!(&**request, Request::Set(_)));
+                panel.receive(page, matches!(&**request, Request::Set(_)), replying);
                 panel.refresh_reading();
             }
             (
@@ -528,6 +531,29 @@ impl TuiState {
 
     pub(crate) fn panel_focused(&self) -> bool {
         self.panel.focused && !self.panel.collapsed && self.owns_panel()
+    }
+
+    pub(crate) fn choosing_app(&self) -> bool {
+        self.panel_focused() && self.panel.picker.is_some()
+    }
+
+    /// The picker is above the tabs. Navigation here cannot switch tabs,
+    /// dismiss the panel, edit a conversation, or quit the workspace.
+    pub(super) fn picker_key(&mut self, key: Key) -> Option<TuiAction> {
+        let index = self.panel.picker.as_mut()?;
+        match key {
+            Key::Esc | Key::Char('q') => self.panel.picker = None,
+            Key::Char('d') => return Some(TuiAction::OpenPanelDocs),
+            Key::Enter if self.frame.borrow().app_choice == Some(*index) => {
+                let selected = *index;
+                self.panel.choose(selected);
+            }
+            _ => {
+                *index =
+                    crate::scroll::position(key, *index, APPS.len() - 1, self.panel.visible.get())?
+            }
+        }
+        None
     }
 
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
@@ -580,6 +606,7 @@ impl TuiState {
             }
             Control::Add => {
                 panel.collapsed = false;
+                self.frame.borrow_mut().app_choice = None;
                 if panel.panel.is_none() {
                     panel.refresh = None;
                 } else {
@@ -587,6 +614,7 @@ impl TuiState {
                 }
             }
             Control::Toggle => {
+                panel.picker = None;
                 panel.collapsed = !panel.collapsed;
                 panel.focused = !panel.collapsed;
             }
@@ -640,6 +668,9 @@ impl TuiState {
             return None;
         }
         self.panel.focused = true;
+        if self.choosing_app() {
+            return self.picker_key(key);
+        }
         self.panel_key(key)
     }
 
@@ -651,6 +682,7 @@ impl TuiState {
             return self.panel_control(Control::Add);
         }
         if key == Key::Char('v') {
+            self.panel.picker = None;
             self.panel.focused = !self.panel.focused;
             self.panel.collapsed = false;
             return None;
@@ -689,7 +721,6 @@ impl TuiState {
             return None;
         }
         match key {
-            Key::Esc if panel.picker.take().is_some() => {}
             Key::Esc if panel.forum.thread.is_some() => panel.load_forum(None),
             Key::Esc => panel.focused = false,
             Key::Char('r') => {
@@ -703,7 +734,6 @@ impl TuiState {
                     panel.show(panel.selected);
                 }
             }
-            Key::Char('d') if panel.picker.is_some() => return Some(TuiAction::OpenPanelDocs),
             Key::Char('=') => panel.adjust(1),
             Key::Char('-') => panel.adjust(-1),
             Key::Char(' ') => return self.panel_control(Control::Toggle),
@@ -711,9 +741,7 @@ impl TuiState {
                 let seek = |current, last| {
                     crate::scroll::position(key, current, last, panel.visible.get())
                 };
-                if let Some(index) = panel.picker.as_mut() {
-                    *index = seek(*index, APPS.len() - 1)?;
-                } else if let Some(view) = &panel.forum.thread {
+                if let Some(view) = &panel.forum.thread {
                     view.offset.set(seek(view.offset.get(), usize::MAX)?);
                 } else if panel
                     .active()
@@ -740,9 +768,7 @@ impl TuiState {
                 }
             }
             Key::Enter => {
-                if let Some(index) = panel.picker {
-                    panel.choose(index);
-                } else if let Some(row) = panel.forum.rows.get(panel.forum.selected) {
+                if let Some(row) = panel.forum.rows.get(panel.forum.selected) {
                     panel.load_forum(Some(row.id.clone()));
                 } else if panel.active().is_some_and(|t| t.app == App::Custom)
                     && self.apps_directory.is_some()
@@ -905,6 +931,7 @@ impl TuiState {
                 .visible
                 .set(usize::from(body.height.saturating_sub(1).max(1)));
             if let Some(index) = panel.picker {
+                self.frame.borrow_mut().app_choice = Some(index);
                 let rows = usize::from(body.height.saturating_sub(1).max(1));
                 for (row, (i, (_, icon, name))) in APPS
                     .iter()
@@ -917,7 +944,7 @@ impl TuiState {
                         frame,
                         Rect::new(body.x, body.y + row as u16, body.width, 1),
                         Control::Choose(i),
-                        &format!(" {icon}  {name}"),
+                        &format!("{}{icon}  {name}", if i == index { "›" } else { " " }),
                         i == index,
                     );
                 }

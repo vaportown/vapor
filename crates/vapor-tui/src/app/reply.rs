@@ -33,7 +33,7 @@ pub enum InputResponse {
     Receipt(Receipt),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Reply {
     source: Option<SessionSource>,
     offer: Option<Availability>,
@@ -44,6 +44,12 @@ pub(crate) struct Reply {
     width: Cell<u16>,
     draft: String,
     notice: Option<&'static str>,
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session reply").finish_non_exhaustive()
+    }
 }
 
 impl Reply {
@@ -96,6 +102,35 @@ impl Reply {
             self.pending = None;
         }
     }
+
+    fn pending_request(&self, request: &Arc<InputRequest>) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, request))
+    }
+
+    fn bound_to(&self, task: &vapor_proto::TaskRecord) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.matches(task))
+    }
+
+    fn live(&self, tasks: &[vapor_proto::TaskRecord]) -> bool {
+        let Some(source) = &self.source else {
+            return false;
+        };
+        source
+            .host
+            .as_ref()
+            .and_then(|host| super::unique_session(tasks, &host.0, &source.task_id))
+            .is_some_and(|task| {
+                source.matches(task)
+                    && !matches!(
+                        task.state,
+                        vapor_proto::TaskState::Failed | vapor_proto::TaskState::Exited
+                    )
+            })
+    }
 }
 
 impl TuiState {
@@ -103,6 +138,7 @@ impl TuiState {
         self.allow_session_input = allowed;
         if !allowed {
             self.reply = Reply::default();
+            self.other_replies.clear();
         }
     }
 
@@ -125,21 +161,51 @@ impl TuiState {
             session_id: task.session_id.as_ref()?.0.clone(),
             created_at_secs: task.created_at_secs,
         };
+        super::unique_session(&self.tasks, &subject.host_id, &subject.task_id)?;
         subject.valid().then_some(subject)
     }
 
+    // Only a host refresh can invalidate another session. Do not scan
+    // every parked draft for each keystroke, or lose it to a search.
+    pub(super) fn prune_replies(&mut self) {
+        self.other_replies.retain(|reply| reply.live(&self.tasks));
+        if self.reply.source.is_some() && !self.reply.live(&self.tasks) {
+            self.reply = Reply::default();
+        }
+    }
+
+    // spec[impl ui.focus.prompt]
     pub(super) fn recheck_reply(&mut self) {
-        if let Some(source) = self.reply.source.as_ref() {
-            if !self.selected_task().is_some_and(|t| source.matches(t)) {
-                self.reply = Reply::default();
-            } else if self.reply_target().is_none() {
-                self.reply.leave();
+        if self.reply.source.is_none() && self.other_replies.is_empty() {
+            return;
+        }
+        let selected = self.selected_task();
+        if !selected.is_some_and(|task| self.reply.bound_to(task)) {
+            let index = selected.and_then(|task| {
+                self.other_replies
+                    .iter()
+                    .position(|reply| reply.bound_to(task))
+            });
+            let mut previous = std::mem::take(&mut self.reply);
+            previous.leave();
+            if let Some(i) = index {
+                self.reply = self.other_replies.swap_remove(i);
             }
+            if !previous.draft.is_empty() || previous.submitted.is_some() {
+                self.other_replies.push(previous);
+            }
+        } else if self.reply_target().is_none() {
+            self.reply.leave();
         }
     }
 
     pub(crate) fn replying(&self) -> bool {
         self.reply.focused || self.chat_focused()
+    }
+
+    pub(crate) fn has_reply_tab(&self) -> bool {
+        self.sessions.viewport == vapor_proto::ViewportClass::Regular
+            && self.reply_target().is_some()
     }
 
     pub(crate) fn scroll_reply(&self, key: Key) {
@@ -191,7 +257,9 @@ impl TuiState {
         if !reply.focused {
             return None;
         }
-        if key == Key::Esc {
+        if key == Key::Esc
+            || matches!(key, Key::Tab | Key::BackTab) && (mods - Mods::SHIFT).is_empty()
+        {
             reply.leave();
             return None;
         }
@@ -258,14 +326,20 @@ impl TuiState {
         result: Option<InputResponse>,
     ) {
         self.recheck_reply();
-        let reply = &mut self.reply;
-        if !reply
-            .pending
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, request))
+        // A send can settle after focus moved. Resolve that request only,
+        // without disturbing the newly selected editor or its status.
+        let current = self.reply.pending_request(request);
+        let reply = if current {
+            &mut self.reply
+        } else if let Some(reply) = self
+            .other_replies
+            .iter_mut()
+            .find(|r| r.pending_request(request))
         {
+            reply
+        } else {
             return;
-        }
+        };
         reply.pending = None;
         match (&**request, result) {
             (InputRequest::Read(asked), Some(InputResponse::Offer(offer)))
@@ -285,7 +359,9 @@ impl TuiState {
                 match receipt.phase {
                     Phase::Submitted => {
                         *reply = Reply::default();
-                        self.status_message = Some("Reply submitted.".into());
+                        if current {
+                            self.status_message = Some("Reply submitted.".into());
+                        }
                     }
                     Phase::Queued | Phase::OutcomeUnknown => {
                         if let Some((_, phase)) = &mut reply.submitted {

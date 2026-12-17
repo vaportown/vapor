@@ -23,6 +23,9 @@ impl TuiState {
         if !row.selected {
             self.status_message = None;
             self.browser.select_record(&row.task);
+            if self.sessions.viewport == vapor_proto::ViewportClass::Regular {
+                self.detail_open = false;
+            }
             self.present();
         }
     }

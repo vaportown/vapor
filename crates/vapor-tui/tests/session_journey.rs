@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/keyboard.rs"]
+mod keyboard;
 #[path = "documents/scrolling.rs"]
 mod scrolling;
 mod support;
@@ -3462,6 +3464,10 @@ fn side_panel_opens_only_the_pane_that_offered_the_action() {
     let button = click(&first, "o Open in Rex");
     assert_eq!(state.handle_mouse(button), expected);
     state.handle_key(KeyCode::Char('.'));
+    state.handle_key(KeyCode::End);
+    assert!(session_frame(&state).contains("› Open in Rex"));
+    state.handle_key(KeyCode::Home);
+    assert!(session_frame(&state).contains("› Open session"));
     let menu = checkpoint(&state, 30, "side-menu.svg");
     assert_eq!(state.handle_mouse(click(&menu, "Open in Rex")), expected);
     assert_eq!(state.editor, InputMode::Normal);
@@ -3969,9 +3975,13 @@ fn launch_grid_reflows_from_menu_to_cells_without_changing_the_target() {
     assert_eq!(state.selected_task().unwrap().id, "e");
     state.handle_key(KeyCode::Down);
     assert_eq!(state.selected_task().unwrap().id, "z");
-    for key in [KeyCode::Up, KeyCode::Up, KeyCode::Right, KeyCode::Left] {
+    for key in [KeyCode::Up, KeyCode::Up] {
         state.handle_key(key);
     }
+    assert_eq!(state.selected_task().unwrap().id, "d");
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.selected_task().unwrap().id, "d");
+    state.handle_key(KeyCode::Left);
     assert_eq!(state.selected_task().unwrap().id, "c");
 
     state.set_terminal_width(99);
@@ -4118,7 +4128,21 @@ fn launch_session_reply_is_bound_across_resize_recovery_and_replacement() {
     assert_eq!(sent.timing, Timing::Queue);
     assert_eq!(sent.text, "Which source?");
     assert_eq!(state.handle_key(KeyCode::Enter), None);
+    state.handle_key(KeyCode::Esc);
+    state.set_terminal_width(118);
+    checkpoint(&state, 118, "receipt-grid.svg");
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.selected_task().unwrap().title, "south");
     state.finish_session_input(&send, None);
+    let other = checkpoint(&state, 118, "receipt-other.svg");
+    assert!(
+        !other.contains("Which source?") && !other.contains("check status"),
+        "{other}"
+    );
+    state.handle_key(KeyCode::Left);
+    assert_eq!(state.selected_task().unwrap().title, "north");
+    assert_eq!(state.handle_key(KeyCode::Char('i')), None);
+    state.set_terminal_width(42);
     let unknown = checkpoint(&state, 42, "reply-unknown.svg");
     assert!(unknown.contains("check status"), "{unknown}");
     let Some(TuiAction::SessionInput(status)) = state.handle_key(KeyCode::Enter) else {
@@ -4243,6 +4267,37 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
             && top.contains("i Reply"),
         "{top}"
     );
+    // spec[verify ui.focus.prompt]
+    {
+        let mut wide = state.clone();
+        wide.update_tasks(vec![
+            wide.selected_task().unwrap().clone(),
+            host_session("studio-b"),
+            host_session("studio-c"),
+        ]);
+        wide.set_terminal_width(118);
+        let expanded = checkpoint(&wide, 118, "keys-original.svg");
+        assert!(
+            expanded.contains("Evidence.") && expanded.contains("Tab reply"),
+            "{expanded}"
+        );
+        assert!(matches!(
+            wide.handle_key(KeyCode::Tab),
+            Some(TuiAction::SessionInput(_))
+        ));
+        wide.paste_reply("Which alternative?");
+        assert!(wide.handle_key(KeyCode::Esc).is_none());
+        assert!(wide.handle_key(KeyCode::Down).is_none());
+        let moved = checkpoint(&wide, 118, "keys-below.svg");
+        assert_eq!(wide.selected_task().unwrap().title, "studio-c", "{moved}");
+        assert!(
+            !moved.contains("Which alternative?") && !moved.contains("Evidence."),
+            "{moved}"
+        );
+        wide.handle_key(KeyCode::Up);
+        wide.handle_key(KeyCode::Tab);
+        assert!(checkpoint(&wide, 118, "keys-restored.svg").contains("Which alternative?"));
+    }
     // spec[verify files.preview.panel]
     {
         use vapor_proto::panel::{App, Panel};
@@ -4506,6 +4561,14 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
         Some(TuiAction::SessionInput(_))
     ));
     state.paste_reply("Review the design.");
+    // A newly requested agent tab cannot switch the page under an editor.
+    let refresh = state
+        .panel_request(now + Duration::from_secs(6), true)
+        .unwrap();
+    assert!(matches!(&*refresh, Request::Read(_)));
+    panel.focus = Some("score".into());
+    panel.revision = 1;
+    state.finish_panel(&refresh, Some(Answer::Panel(panel.clone())));
     let draft = checkpoint(&state, 54, "panel-reply.svg");
     assert!(
         draft.contains("Review the design.") && draft.contains("Design review"),
@@ -4535,7 +4598,7 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     click_label(&mut state, &apps, "Links");
     let save = state.panel_request(now, true).unwrap();
     let Request::Set(next) = &*save else { panic!() };
-    assert_eq!(next.revision, 0);
+    assert_eq!(next.revision, 1);
     assert_eq!(next.tabs.last().unwrap().app, App::Links);
     state.finish_panel(&save, None);
     let stale = checkpoint(&state, 134, "panel-stale.svg");

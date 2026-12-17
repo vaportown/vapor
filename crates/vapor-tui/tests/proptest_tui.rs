@@ -286,6 +286,8 @@ fn arb_key() -> impl Strategy<Value = KeyCode> {
         Just(KeyCode::Char('k')),
         Just(KeyCode::Up),
         Just(KeyCode::Down),
+        Just(KeyCode::Home),
+        Just(KeyCode::End),
         Just(KeyCode::Tab),
         Just(KeyCode::Char('p')),
         Just(KeyCode::Char('r')),
