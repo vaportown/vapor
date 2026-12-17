@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed automatic and manual digests on the combined host with Trail 0.6.12 and a disposable Claude fixture. Three calls returned three turns and two complete chapters. Opening each chapter and repeating activity kept the call count at three. Pre-consent history stayed excluded and both pending sessions survived a repeat settings save. Withdrawal settled the in-flight cost without a title. Interrupted and oversized turns stayed local and the next complete turn used one call.",
-    "fingerprint": "6d20ef0b4963d7c0a39a13bb540d66d2a463b902adea201ccf1a1fec9374efdd"
+    "evidence": "Replayed automatic and manual summaries on the host with Trail 0.6.12 and a disposable Claude fixture. Three calls returned three turns and both chapters. Expanding either chapter and repeating the event kept the call count at three. Pre-consent history stayed excluded and repeated settings preserved both pending sessions. During a blocked call, a queued turn waited and a different session showed its local size warning. The queued turn resumed once on release. Withdrawal settled usage without publishing the late answer or starting the queued call. Interrupted and oversized turns allowed the next summary.",
+    "fingerprint": "4009bcac174bba01344f89ff0edc5d3e94ee0cf2d4d0937c07e24692aa464b8f"
   },
   "history.import": {
     "assessment": "supported",
