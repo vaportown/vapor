@@ -274,6 +274,7 @@ impl TuiState {
         }
         let query = Arc::new(self.current_turn()?);
         self.detail_reader.clear();
+        self.frame.borrow_mut().clear();
         self.open_session_detail();
         self.original = Some(Original {
             source: SessionSource::capture(self.selected_task()?),
@@ -309,8 +310,17 @@ impl TuiState {
                 return None;
             }
         }
-        let n = original.report.as_ref()?.attachments.len();
-        if n > 0 {
+        let attachments = &original.report.as_ref()?.attachments;
+        if let Key::Char(command @ ('[' | ']' | 'm' | 's')) = key {
+            let item = attachments.get(original.index)?;
+            // A wheel, resize, or previous key can change the visible item
+            // before repaint. Keyboard and pointer use the same controls.
+            let action = if command == '[' { ']' } else { command };
+            let target = WidgetId::Attachment(Key::Char(action), item.id.clone());
+            if !self.frame.borrow().contains(&target) {
+                return None;
+            }
+            let n = attachments.len();
             match key {
                 Key::Char('[' | ']') => {
                     original.index = if key == Key::Char('[') {
@@ -399,9 +409,17 @@ impl TuiState {
         } else {
             title.to_owned()
         };
-        frame.render_widget(Line::styled(title, accent), area);
-        area.y += 1;
-        area.height -= 1;
+        let item = reading
+            .report
+            .as_ref()
+            .and_then(|r| r.attachments.get(reading.index));
+        // On a short terminal prioritize the attachment and one line of
+        // the response. The bottom border can hold its controls.
+        if area.height >= 3 || (area.height == 2 && item.is_none()) {
+            frame.render_widget(Line::styled(title, accent), area);
+            area.y += 1;
+            area.height -= 1;
+        }
         let Some((report, body)) = reading.report.as_ref().zip(reading.body.as_ref()) else {
             let text = if reading.loading {
                 "Opening original…"
@@ -411,8 +429,9 @@ impl TuiState {
             frame.render_widget(Line::styled(text, muted), area);
             return true;
         };
-        if let Some(item) = report.attachments.get(reading.index)
-            && area.height >= 4
+        if let Some(item) = item
+            && area.height >= 2
+            && area.width >= 18
         {
             let count = report.attachments.len();
             let label = format!(
@@ -426,8 +445,19 @@ impl TuiState {
             area.y += 1;
             area.height -= 1;
             let preview = reading.preview.as_deref();
+            let compact = area.width < 32;
+            let gap = if compact { " " } else { "  " };
+            let next = if compact { "[]" } else { "[] Next" };
+            let save = if compact { "s Save" } else { "s Save copy" };
+            let open = if matches!(preview, Some(Preview::Missing)) {
+                "m Retry"
+            } else if compact {
+                "m View"
+            } else {
+                "m Preview"
+            };
             let hint = match preview {
-                Some(Preview::Image { pixels, .. }) => {
+                Some(Preview::Image { pixels, .. }) if area.height >= 3 => {
                     let room = Rect {
                         height: (area.height / 2).clamp(1, 9),
                         ..area
@@ -437,20 +467,27 @@ impl TuiState {
                     self.frame.borrow_mut().attachment = Some(target);
                     area.y += target.height;
                     area.height -= target.height;
-                    "s Save copy"
+                    save.to_owned()
                 }
-                Some(Preview::Missing) => "Unavailable · s Save copy",
-                Some(Preview::Saved(path)) => path.as_str(),
-                _ if reading.media.is_some() => "Opening attachment…",
-                _ => "m Preview  s Save copy",
+                Some(Preview::Image { .. }) => save.to_owned(),
+                Some(Preview::Saved(path)) => crate::forum_panel::clean(path, false),
+                _ if reading.media.is_some() => "Opening attachment…".to_owned(),
+                _ => format!("{open}{gap}{save}"),
             };
             let controls = if count > 1 {
-                format!("[] Next  {hint}")
+                format!("{next}{gap}{hint}")
             } else {
-                hint.to_string()
+                hint
             };
-            let controls = crate::forum_panel::clean(&controls, false);
-            frame.render_widget(Line::styled(controls.as_str(), muted), area);
+            let y = if area.height == 1 {
+                area.bottom()
+            } else {
+                area.y
+            };
+            frame.render_widget(
+                Line::styled(controls.as_str(), muted),
+                Rect::new(area.x, y, area.width, 1),
+            );
             let mut button = |text: &str, command| {
                 if let Some(start) = controls.find(text) {
                     use unicode_width::UnicodeWidthStr;
@@ -458,7 +495,7 @@ impl TuiState {
                     let col = controls[..start].width();
                     if col + width <= usize::from(area.width) {
                         let target = WidgetId::Attachment(Key::Char(command), item.id.clone());
-                        let rect = Rect::new(area.x + col as u16, area.y, width as u16, 1);
+                        let rect = Rect::new(area.x + col as u16, y, width as u16, 1);
                         frame.render_widget(
                             Line::styled(text, if self.hovered(&target) { accent } else { muted }),
                             rect,
@@ -468,14 +505,16 @@ impl TuiState {
                 }
             };
             if count > 1 {
-                button("[] Next", ']');
+                button(next, ']');
             }
             if reading.media.is_none() && !matches!(preview, Some(Preview::Saved(_))) {
-                button("m Preview", 'm');
-                button("s Save copy", 's');
+                button(open, 'm');
+                button(save, 's');
             }
-            area.y += 1;
-            area.height -= 1;
+            if area.height > 1 {
+                area.y += 1;
+                area.height -= 1;
+            }
         }
         if area.height >= 2
             && area.width >= 12

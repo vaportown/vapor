@@ -161,6 +161,58 @@ fn forum_index_wheel_is_read_only_and_only_a_painted_thread_can_open() {
 
 // spec[verify ui.terminal.reflow]
 #[test]
+fn search_query_follows_the_last_edit_with_a_visible_caret() {
+    let mut s = state('1');
+    s.handle_key(Key::Char('/'));
+    let check = |s: &TuiState, width, height, last: &str, cells| {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| ui::draw_frame(f, s)).unwrap();
+        let at = term.get_cursor_position().unwrap();
+        assert!(at.x >= cells && at.x + 1 < width && at.y < height, "{at:?}");
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(at.x - cells, at.y)].symbol(), last);
+        assert_eq!(buf[at].symbol(), " ");
+    };
+    for c in "x".repeat(240).chars().chain("界!".chars()) {
+        s.handle_key(Key::Char(c));
+    }
+    check(&s, 30, 12, "!", 1);
+    s.handle_key(Key::Backspace);
+    check(&s, 30, 12, "界", 2);
+    s.draft = format!("{}e\u{301}", "first row\n".repeat(20));
+    for (width, height) in [(18, 9), (30, 12), (110, 22)] {
+        s.set_terminal_width(width);
+        check(&s, width, height, "e\u{301}", 1);
+    }
+}
+
+// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
+#[test]
+fn search_query_leaves_wheel_and_page_keys_with_the_results() {
+    let mut s = state('1');
+    s.update_tasks(
+        (0..32)
+            .map(|i| task(&format!("{i:02}"), &format!("Route {i:02}"), "working"))
+            .collect(),
+    );
+    s.handle_key(Key::Char('/'));
+    for c in "Route".chars() {
+        s.handle_key(Key::Char(c));
+    }
+    screen(&s, 30, 12);
+    s.handle_mouse(mouse(Mouse::ScrollDown, 12, 6));
+    assert_eq!(s.selected_task().unwrap().id, "01");
+    s.handle_key(Key::PageDown);
+    assert_ne!(s.selected_task().unwrap().id, "01");
+    s.handle_key(Key::End);
+    assert_eq!(s.selected_task().unwrap().id, "31");
+    assert_eq!(s.draft, "Route");
+    s.handle_key(Key::Esc);
+    assert!(s.sessions.query.is_empty());
+}
+
+// spec[verify ui.terminal.reflow]
+#[test]
 fn short_detail_never_retargets_the_hidden_session_list() {
     let mut s = state('1');
     s.update_tasks(
@@ -598,6 +650,180 @@ fn scroll_meeting_draft_keeps_the_insert_point_and_saves_the_original_text() {
     s.handle_modified_key(Key::Char('s'), KeyModifiers::CONTROL);
     let sent = super::reading_reply(&mut s, now, "/v1/notes/save", |_| None);
     assert_eq!(sent["transcript"], format!("{text} Last."));
+}
+
+// spec[verify summary.media.render] spec[verify ui.terminal.reflow]
+#[test]
+fn original_attachment_requires_painted_controls_and_survives_a_short_window() {
+    use vapor_tui::app::{
+        original::file_png,
+        panel::{Answer, Request},
+    };
+    let mut row = super::host_session("studio");
+    super::bind_summary(&mut row);
+    let mut s = super::compact_sessions(vec![row]);
+    s.set_terminal_width(30);
+    s.enable_session_input(true);
+    let query = s.summary_query("studio", &["shared".into()]).unwrap();
+    let summary = serde_json::from_value(json!({
+        "host_id":"studio","sessions":[{
+            "task_id":"shared","session_id":"wrapper","source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "chapter":{"first_turn":1,"last_turn":2,"summary":"Map review."},
+            "latest_turn":{"turn":2,"exchange_id":"e_22635b11502532f4bbc60355","summary":"Two maps."}
+        }]
+    })).unwrap();
+    assert!(s.apply_session_summaries(&query, Some(summary)));
+    s.handle_key(Key::Enter);
+    let panel = s.panel_request(std::time::Instant::now(), true).unwrap();
+    let Request::Read(subject) = &*panel else {
+        panic!()
+    };
+    s.finish_panel(
+        &panel,
+        Some(Answer::Panel(vapor_proto::panel::Panel::initial(
+            subject.clone(),
+        ))),
+    );
+    let Some(TuiAction::ReadOriginal(turn)) = s.handle_key(Key::Char('x')) else {
+        panic!()
+    };
+    let mut report = serde_json::to_value(&*turn).unwrap();
+    report["state"] = json!("ready");
+    report["source_revision"] = json!("d".repeat(64));
+    report["response"] = json!(format!(
+        "Start here.\n\n{}Finish here.",
+        "Line.\n".repeat(64)
+    ));
+    report["attachments"] = json!([
+        {"id":"a".repeat(64), "kind":"image", "label":"North"},
+        {"id":"b".repeat(64), "kind":"image", "label":"South"}
+    ]);
+    s.finish_original(&turn, Some(serde_json::from_value(report).unwrap()));
+    assert_eq!(s.handle_key(Key::Char('s')), None, "new report not painted");
+    let top = screen(&s, 30, 12);
+    for label in ["1/2", "North", "m ", "s Save", "Start here."] {
+        assert!(top.contains(label), "{top}");
+    }
+    s.handle_key(Key::Char(']'));
+    assert_eq!(
+        s.handle_key(Key::Char('m')),
+        None,
+        "new selection not painted"
+    );
+    let next = screen(&s, 30, 12);
+    assert!(next.contains("South"), "{next}");
+    let Some(TuiAction::ReadAttachment {
+        request,
+        save: false,
+    }) = s.handle_key(Key::Char('m'))
+    else {
+        panic!()
+    };
+    assert_eq!(request.attachment_id, "b".repeat(64));
+    let mut missing = s.clone();
+    missing.finish_attachment(&request, vapor_tui::app::original::Preview::Missing);
+    let retry = screen(&missing, 20, 12);
+    assert!(
+        retry.contains("m Retry") && retry.contains("s Save"),
+        "{retry}"
+    );
+    let png = tiny_skia::Pixmap::new(32, 16)
+        .unwrap()
+        .encode_png()
+        .unwrap();
+    s.finish_attachment(&request, file_png(&png).unwrap());
+    let compact = screen(&s, 30, 11);
+    assert!(
+        compact.contains("2/2") && compact.contains("s Save") && compact.contains("Start here."),
+        "{compact}"
+    );
+    s.handle_key(Key::End);
+    let bottom = screen(&s, 30, 11);
+    assert!(bottom.contains("Finish here."), "{bottom}");
+    let hidden = screen(&s, 8, 11);
+    assert!(!hidden.contains("s Save"), "{hidden}");
+    for key in ['s', 'm', '['] {
+        assert_eq!(s.handle_key(Key::Char(key)), None);
+    }
+    s.set_terminal_width(110);
+    let wide = screen(&s, 110, 24);
+    for label in ["South", "s Save copy", "Finish here.", "▀"] {
+        assert!(wide.contains(label), "{wide}");
+    }
+    assert!(
+        matches!(s.handle_key(Key::Char('s')), Some(TuiAction::ReadAttachment { request, save: true }) if request.attachment_id == "b".repeat(64))
+    );
+}
+
+// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
+#[test]
+fn music_scrolls_the_full_credits_and_export_path_without_playing() {
+    use vapor_proto::panel::{App, Panel, Tab};
+    use vapor_tui::app::panel::{Answer, Request, files, music};
+    let mut s = super::compact_sessions(vec![super::host_session("studio")]);
+    s.set_terminal_width(30);
+    s.handle_key(Key::Enter);
+    let now = std::time::Instant::now();
+    let read = s.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*read else {
+        panic!()
+    };
+    let mut panel = Panel::initial(subject.clone());
+    panel.tabs = vec![Tab {
+        id: "take".into(),
+        title: "Music".into(),
+        app: App::Music,
+        pinned: true,
+        target: Some(format!("f_{}:f_{}", "0".repeat(26), "1".repeat(26))),
+    }];
+    s.finish_panel(&read, Some(Answer::Panel(panel)));
+    let finish = |s: &mut TuiState, action, notice| {
+        let req = s.panel_request(now, true).unwrap();
+        let Request::Files(files::Request::Music(q)) = &*req else {
+            panic!()
+        };
+        assert_eq!(q.action, action);
+        let track = music::Track {
+            request: q.clone(),
+            title: "Night Bus".into(),
+            credits: format!("{}Finale · self-reported", "Lead, keys, bass, ".repeat(16)),
+            audio_bytes: Some(1048576),
+            notice,
+        };
+        s.finish_panel(&req, Some(Answer::Files(files::Answer::Music(track))));
+    };
+    finish(&mut s, music::Action::Preview, None);
+    assert!(screen(&s, 30, 22).contains("Night Bus"));
+    s.handle_mouse(mouse(Mouse::ScrollDown, 6, 6));
+    assert!(!screen(&s, 30, 22).contains("Night Bus"));
+    s.handle_key(Key::End);
+    let end = screen(&s, 30, 22);
+    let visible = end.split_whitespace().collect::<Vec<_>>().join(" ");
+    for text in [
+        "self-reported",
+        "local copy",
+        "Enter play",
+        "s Project",
+        "w WAV",
+    ] {
+        assert!(visible.contains(text), "{end}");
+    }
+    s.handle_key(Key::PageUp);
+    assert!(!screen(&s, 30, 22).contains("copy"));
+    s.handle_key(Key::Home);
+    let top = screen(&s, 30, 22);
+    assert!(top.contains("Night Bus"));
+    assert!(s.panel_request(now, true).is_none());
+    super::click_label(&mut s, &top, "s Project");
+    finish(
+        &mut s,
+        music::Action::ExportProject,
+        Some(format!("Saved ./{}take.vmusic", "x".repeat(60))),
+    );
+    let saved = screen(&s, 30, 22);
+    assert!(saved.contains("take.vmusic"), "{saved}");
+    assert!(s.panel_request(now, true).is_none());
 }
 
 #[test]

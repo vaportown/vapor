@@ -75,6 +75,10 @@ impl FrameCtx {
         }
     }
 
+    pub(crate) fn contains(&self, target: &WidgetId) -> bool {
+        self.regions.iter().any(|(_, id)| id == target)
+    }
+
     // A pane or selection change can arrive after painting and before a click.
     pub fn invalidate_rex(&mut self) {
         self.regions

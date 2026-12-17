@@ -433,9 +433,9 @@
   },
   "notes.private": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Checked the shared terminal reader on 9461eaee plus the ordering fix. Only Links chooses semantic or text order. Notes still opens the selected host, subject, and opaque note ID with a metadata-only list. The 123 session journeys passed, including recovery after a session was removed, the same private draft on retry, escaped transcripts at 1 MiB, and scrolling without moving the insertion point. The host tests cover caller authorization, separate same-ID notes, and removal.",
-    "fingerprint": "2f8a42cb972b4c616ac890a003982dfc5768cff618b917287918469b2c3bdfa8"
+    "date": "2026-12-17",
+    "evidence": "Reviewed the reader on ffc0889c with the latest compact panel changes. Only a painted Links choice can confirm a link. Notes still requires the original host, subject and opaque note ID, with a metadata-only list. All 127 session journeys passed, including the compact editor, same-note retry, 1 MiB escaped transcript, recovery after session removal and scroll without changing the insertion point. The host suite on ffc0889c checked wrong-subject and agent refusal, per-host metadata, removal and the privacy of the shared tab.",
+    "fingerprint": "94389bd621f37d7dd92895e8de091bdfc76acdea7cd61773f7b4a8ef7639ed1f"
   },
   "panel.tabs": {
     "assessment": "supported",

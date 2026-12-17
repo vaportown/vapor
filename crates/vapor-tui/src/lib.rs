@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -428,7 +428,7 @@ fn handle_event(
 ) -> Vec<TuiAction> {
     if state.workflows.is_some() {
         match event {
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
+            Event::Key(key) if scroll::navigable_event(key) => {
                 state.handle_modified_key(key.code, key.modifiers);
             }
             Event::Mouse(mouse) => {
@@ -479,8 +479,7 @@ fn handle_event(
             if let voice::VoiceStep::Took(outs) = step {
                 return recorder.run(state, outs);
             }
-            if key.kind != KeyEventKind::Press {
-                // Only voice reads key repeats and releases.
+            if !scroll::navigable_event(key) {
                 return vec![];
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {

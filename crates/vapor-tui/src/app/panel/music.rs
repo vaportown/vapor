@@ -110,6 +110,9 @@ impl Shared {
             Some(super::Answer::Files(files::Answer::Music(track)))
                 if track.request == *q && self.pair(q.action).as_ref() == Some(q) =>
             {
+                if track.notice.is_some() {
+                    self.content_offset.set(usize::MAX);
+                }
                 Some(track)
             }
             _ => None,
@@ -117,7 +120,6 @@ impl Shared {
     }
 
     pub(super) fn draw_music(&self, state: &TuiState, frame: &mut Frame, body: Rect) {
-        let line = |i| Rect::new(body.x, body.y + i, body.width, 1);
         let muted = Style::new().fg(color(surface::MUTED));
         let accent = Style::new().fg(color(surface::ACCENT));
         let Some(track) = &self.music.track else {
@@ -128,46 +130,39 @@ impl Shared {
             } else {
                 "Take unavailable · r refresh"
             };
-            frame.render_widget(Line::styled(hint, muted), line(0));
+            self.draw_content(frame, body, vec![Line::styled(hint, muted)]);
             return;
         };
-        frame.render_widget(
-            Line::styled(format!("♫ {}", clean(&track.title, false)), accent),
-            line(0),
+        let detail = track.audio_bytes.map_or_else(
+            || "Audio unavailable · r refresh".to_string(),
+            |bytes| {
+                format!(
+                    "WAV · {:.1} MiB · opens a local copy",
+                    bytes as f64 / 1048576.0
+                )
+            },
         );
-        if body.height >= 3 {
-            frame.render_widget(Line::styled(clean(&track.credits, false), muted), line(1));
+        let mut lines = vec![
+            Line::styled(format!("♫ {}", clean(&track.title, false)), accent),
+            Line::styled(clean(&track.credits, false), muted),
+            Line::styled(detail, muted),
+        ];
+        if let Some(notice) = &track.notice {
+            lines.push(Line::styled(clean(notice, false), muted));
         }
-        if body.height >= 4 {
-            let detail = track.audio_bytes.map_or_else(
-                || "Audio unavailable · r refresh".to_string(),
-                |bytes| {
-                    format!(
-                        "WAV · {:.1} MiB · opens a local copy",
-                        bytes as f64 / 1048576.0
-                    )
-                },
-            );
-            frame.render_widget(Line::styled(detail, muted), line(2));
-        }
+        // Keep the actions in place while credits and receipts scroll.
+        let content = Rect {
+            height: body.height.saturating_sub(1).max(1),
+            ..body
+        };
+        self.draw_content(frame, content, lines);
         if body.height < 2 {
             return;
         }
+        let mut row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
         if self.music.pending {
-            frame.render_widget(
-                Line::styled("Checking files…", muted),
-                line(body.height - 1),
-            );
+            frame.render_widget(Line::styled("Checking files…", muted), row);
             return;
-        }
-        let mut row = line(body.height - 1);
-        if body.height >= 5
-            && let Some(notice) = &track.notice
-        {
-            frame.render_widget(
-                Line::styled(clean(notice, false), muted),
-                line(body.height - 2),
-            );
         }
         for (action, label) in [
             (Action::Play, "Enter play"),

@@ -127,6 +127,18 @@ const APPS: [(App, &str, &str); 7] = [
 ];
 
 impl Shared {
+    fn draw_content(&self, frame: &mut Frame, body: Rect, lines: Vec<Line<'_>>) {
+        let text = crate::wrapped::Wrapped::new(lines.into(), body.width);
+        let rows = usize::from(body.height);
+        self.visible.set(rows.max(1));
+        let first = self
+            .content_offset
+            .get()
+            .min(text.rows.saturating_sub(rows));
+        self.content_offset.set(first);
+        text.draw(frame, body, first);
+    }
+
     fn active(&self) -> Option<&Tab> {
         self.panel.as_ref()?.tabs.get(self.selected)
     }
@@ -269,7 +281,19 @@ impl Shared {
         if self.reader.reviewing() {
             self.height.unwrap_or(9).max(5)
         } else {
-            self.height.unwrap_or(7)
+            // Keep a line of text between a reader's title and actions.
+            // An editor also needs a visible input above the save control.
+            let minimum = if self.reader.editing() {
+                6
+            } else if self
+                .active()
+                .is_some_and(|t| matches!(t.app, App::Files | App::Links | App::Notes))
+            {
+                5
+            } else {
+                4
+            };
+            self.height.unwrap_or(7).max(minimum)
         }
     }
 
@@ -503,7 +527,7 @@ impl TuiState {
     }
 
     pub(crate) fn panel_focused(&self) -> bool {
-        self.panel.focused && self.owns_panel()
+        self.panel.focused && !self.panel.collapsed && self.owns_panel()
     }
 
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
@@ -511,6 +535,20 @@ impl TuiState {
             return None;
         }
         let panel = &mut self.panel;
+        // A click from the previous frame can arrive after Space. Only
+        // controls still present in the folded header may reopen the panel.
+        if panel.collapsed
+            && !matches!(
+                control,
+                Control::Toggle
+                    | Control::Add
+                    | Control::Taller
+                    | Control::Shorter
+                    | Control::Switch(_)
+            )
+        {
+            return None;
+        }
         panel.focused = true;
         if matches!(control, Control::Add | Control::Toggle) && panel.reader.reviewing() {
             panel.review_key(Key::Esc);
@@ -614,10 +652,11 @@ impl TuiState {
         }
         if key == Key::Char('v') {
             self.panel.focused = !self.panel.focused;
+            self.panel.collapsed = false;
             return None;
         }
         let panel = &mut self.panel;
-        if !panel.focused {
+        if !panel.focused || panel.collapsed {
             return None;
         }
         if !panel.collapsed
@@ -667,7 +706,7 @@ impl TuiState {
             Key::Char('d') if panel.picker.is_some() => return Some(TuiAction::OpenPanelDocs),
             Key::Char('=') => panel.adjust(1),
             Key::Char('-') => panel.adjust(-1),
-            Key::Char(' ') => panel.collapsed = !panel.collapsed,
+            Key::Char(' ') => return self.panel_control(Control::Toggle),
             Key::Up | Key::Down | Key::PageDown | Key::PageUp | Key::Home | Key::End => {
                 let seek = |current, last| {
                     crate::scroll::position(key, current, last, panel.visible.get())
@@ -678,7 +717,7 @@ impl TuiState {
                     view.offset.set(seek(view.offset.get(), usize::MAX)?);
                 } else if panel
                     .active()
-                    .is_some_and(|t| matches!(t.app, App::Custom | App::Browser))
+                    .is_some_and(|t| matches!(t.app, App::Custom | App::Browser | App::Music))
                 {
                     panel
                         .content_offset
@@ -791,7 +830,12 @@ impl TuiState {
         } else {
             panel.expanded_height()
         };
-        let height = desired.min(area.height.saturating_sub(4).max(1));
+        // On a short screen give an active tab the rows it needs to
+        // scroll. Returning focus to the detail restores its four rows.
+        let floor = if panel.focused { 6 } else { 1 };
+        let height = desired
+            .min(area.height.saturating_sub(4).max(floor))
+            .min(area.height);
         let viewport = Rect::new(area.x, area.y, area.width, height);
         let add = Rect::new(area.right() - 7, area.y, 7, 1);
         self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
@@ -971,13 +1015,7 @@ impl TuiState {
                     if let Some(target) = &tab.target {
                         lines.push(Line::raw(target.as_str()));
                     }
-                    let text = crate::wrapped::Wrapped::new(lines.into(), body.width);
-                    let first = panel
-                        .content_offset
-                        .get()
-                        .min(text.rows.saturating_sub(usize::from(body.height)));
-                    panel.content_offset.set(first);
-                    text.draw(frame, body, first);
+                    panel.draw_content(frame, body, lines);
                 }
             }
         }

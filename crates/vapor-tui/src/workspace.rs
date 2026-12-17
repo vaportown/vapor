@@ -394,9 +394,34 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                     caret = Some(at);
                     text
                 }
-                _ => Text::from(state.draft.clone()),
+                InputMode::Search => {
+                    // Search edits the end of the query. Page keys and the wheel
+                    // navigate results, so keep the insertion point in view.
+                    let query = crate::forum_panel::clean(&state.draft, true);
+                    let columns = usize::from(inner_width.saturating_sub(1).max(1));
+                    let mut starts = crate::document::row_starts(&query, columns);
+                    let first = starts.len().saturating_sub(usize::from(limit));
+                    starts.push(query.len());
+                    let lines: Vec<_> = starts[first..]
+                        .windows(2)
+                        .map(|pair| {
+                            let row = &query[pair[0]..pair[1]];
+                            Line::raw(row.trim_end_matches('\n').to_owned())
+                        })
+                        .collect();
+                    if let Some(last) = lines.last() {
+                        caret = Some((last.width() as u16, (lines.len() - 1) as u16));
+                    }
+                    Text::from(lines)
+                }
+                InputMode::Normal => unreachable!(),
             };
-            let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+            let paragraph = Paragraph::new(text);
+            let paragraph = if mode == InputMode::Search {
+                paragraph
+            } else {
+                paragraph.wrap(Wrap { trim: false })
+            };
             let rows = menu
                 .as_ref()
                 .map_or_else(|| paragraph.line_count(inner_width), Vec::len)

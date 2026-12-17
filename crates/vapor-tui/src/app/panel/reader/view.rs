@@ -77,7 +77,7 @@ impl Reader {
         }
         let (text, follow) = match self.editing.as_ref() {
             Some(Edit::Meeting { note, .. }) => (&note.transcript, true),
-            Some(Edit::Confirm(url)) => (url, false),
+            Some(Edit::Confirm { url, .. }) => (url, false),
             _ => return false,
         };
         let view = &mut self.preview;
@@ -177,7 +177,19 @@ impl Reader {
                     state.frame.borrow_mut().reader_confirmation = std::sync::Arc::downgrade(token);
                     (Key::Char('d'), "Ctrl-D discard", " · Esc keep")
                 }
-                Edit::Confirm(url) => {
+                Edit::Confirm { url, token } => {
+                    // Give the prompt, scrollable URL and action one row
+                    // each before enabling Enter for this exact selection.
+                    if body.height < 3 + u16::from(self.notice.is_some()) || body.width < 23 {
+                        frame.render_widget(
+                            Line::styled("Esc cancel · Enlarge panel", muted),
+                            line(body.y),
+                        );
+                        return;
+                    }
+                    if !self.busy {
+                        state.frame.borrow_mut().reader_confirmation = Arc::downgrade(token);
+                    }
                     rows.push("Save this link?".to_string());
                     preview = Some((rows.len(), url.as_str(), false));
                     rows.push(String::new());

@@ -4,7 +4,7 @@
 //! Measure pages and hit targets from the same painted rows. Document offsets
 //! stay in usize, even when a narrow window wraps one page past 65,535 lines.
 use crate::{ActivePane, TuiState, ui::color};
-use crossterm::event::{KeyCode as Key, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode as Key, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use ratatui::{Frame, layout::Rect, style::Style, text::Line};
 use vapor_proto::surface;
 
@@ -21,6 +21,16 @@ pub(crate) fn wheel(event: MouseEvent) -> Option<Key> {
 
 pub(crate) fn page_key(key: Key) -> bool {
     matches!(key, Key::Home | Key::End | Key::PageUp | Key::PageDown)
+}
+
+/// Enhanced keyboards distinguish hold from press. Keep navigation moving
+/// without repeating a confirmation, a command or a voice shortcut.
+pub(crate) fn navigable_event(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        || (key.kind == KeyEventKind::Repeat
+            && key.modifiers.is_empty()
+            && (page_key(key.code)
+                || matches!(key.code, Key::Up | Key::Down | Key::Left | Key::Right)))
 }
 
 /// Overlap consecutive pages by one row, including in a one-line pane.
@@ -198,6 +208,43 @@ impl TuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enhanced_key_repeats_move_only_unmodified_navigation_keys() {
+        use crossterm::event::KeyModifiers;
+        for code in [
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Char('s'),
+            Key::Enter,
+            Key::Char(' '),
+            Key::Esc,
+            Key::F(2),
+        ] {
+            let event = KeyEvent::new(code, KeyModifiers::NONE);
+            assert!(navigable_event(event));
+            assert!(!navigable_event(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..event
+            }));
+            let held = KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..event
+            };
+            let navigation = !matches!(code, Key::Char(_) | Key::Enter | Key::Esc | Key::F(_));
+            assert_eq!(navigable_event(held), navigation);
+            assert!(!navigable_event(KeyEvent {
+                modifiers: KeyModifiers::CONTROL,
+                ..held
+            }));
+        }
+    }
 
     #[test]
     fn page_steps_and_rail_positions_are_bounded_at_both_extremes() {

@@ -412,7 +412,10 @@ enum Edit {
         draft: Box<Edit>,
         token: Arc<()>,
     },
-    Confirm(String),
+    Confirm {
+        url: String,
+        token: Arc<()>,
+    },
 }
 
 fn fresh_id() -> Option<String> {
@@ -627,7 +630,10 @@ impl Shared {
         };
         self.reader.selected = index;
         if self.reader.choices {
-            self.reader.editing = Some(Edit::Confirm(row.id.clone()))
+            self.reader.editing = Some(Edit::Confirm {
+                url: row.id.clone(),
+                token: Arc::new(()),
+            })
         } else {
             if let Some(source) = &row.origin {
                 self.reader.scope = NotesScope::Recovered(source.clone());
@@ -860,7 +866,7 @@ impl Shared {
                 r.editing = None;
                 self.list(App::Links)
             }
-            Some(Edit::Confirm(url)) if key == Key::Enter => {
+            Some(Edit::Confirm { url, .. }) if key == Key::Enter && mods.is_empty() => {
                 let url = url.clone();
                 self.fetch(Action::SaveLink(url))
             }
@@ -919,6 +925,7 @@ impl TuiState {
     pub(crate) fn reader_control_allowed(&self, control: &Control) -> bool {
         let required = match (&self.panel.reader.editing, control) {
             (Some(Edit::Discard { token, .. }), Control::ReadKey(Key::Char('d'))) => Some(token),
+            (Some(Edit::Confirm { token, .. }), Control::ReadKey(Key::Enter)) => Some(token),
             (_, Control::ReadKey(Key::Enter)) => self.panel.reader.confirmation(),
             _ => None,
         };

@@ -4687,6 +4687,38 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
         "{page}"
     );
     assert!(state.panel_request(now, true).is_none());
+    // Space and the pointer use the same focus transition. A stale click
+    // from the previous frame cannot trigger a copy after collapse.
+    state.handle_key(KeyCode::Char('v'));
+    state.handle_key(KeyCode::Char(' '));
+    click_label(&mut state, &page, "Open copy");
+    assert!(state.panel_request(now, true).is_none());
+    let collapsed = session_frame(&state);
+    assert!(
+        collapsed.contains("Expand") && collapsed.contains("v Tabs"),
+        "{collapsed}"
+    );
+    state.handle_key(KeyCode::Char('s'));
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('v'));
+    let expanded = session_frame(&state);
+    assert!(
+        expanded.contains("Open copy") && expanded.contains("Esc back"),
+        "{expanded}"
+    );
+    for _ in 0..5 {
+        state.handle_key(KeyCode::Char('-'));
+    }
+    let short = chapter_frame_at(&state, 30);
+    assert!(short.contains("Second review."), "{short}");
+    state.handle_key(KeyCode::End);
+    let end = chapter_frame_at(&state, 30);
+    assert!(end.contains("Next step."), "{end}");
+    state.handle_key(KeyCode::Home);
+    for _ in 0..2 {
+        state.handle_key(KeyCode::Char('='));
+    }
+    assert!(session_frame(&state).contains("Open copy"));
     click_label(&mut state, &page, "Open copy");
     let open = state.panel_request(now, true).unwrap();
     assert!(
@@ -4963,6 +4995,11 @@ fn meeting_receipt_requires_the_same_transcript_identity_and_timing() {
     state.paste_reading("Private review");
     state.handle_key(KeyCode::Enter);
     state.paste_reading("Synthetic transcript.");
+    let compact = chapter_frame_at(&state, 30);
+    assert!(
+        compact.contains("Synthetic transcript.") && compact.contains("Ctrl-S save"),
+        "{compact}"
+    );
     state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
     let request = state.panel_request(now, true).unwrap();
     let Request::Reader(save) = &*request else {
@@ -5208,6 +5245,13 @@ fn filtered_links_open_the_matching_pdf_page_and_keep_search_context() {
     });
     state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Enter);
+    // A queued Enter cannot save a selection before its URL is painted.
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    assert!(session_frame(&state).contains("Save this link?"));
+    assert!(!chapter_frame_at(&state, 20).contains("Enter save"));
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
     let review = checkpoint(&state, 54, "links-choice.svg");
     assert!(
         review.contains("Save this link?") && review.contains("example.org/review"),
