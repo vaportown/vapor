@@ -3,12 +3,11 @@
 
 //! Searching is temporary. Keep the original index or reading position intact
 //! while the person searches another thread, reads a result and returns.
-use super::{Answer, Control, Request, Shared, ThreadView, TuiState, clean, color};
+use super::{Answer, Control, Request, Shared, Step, ThreadPages, TuiState, clean, color};
 use crossterm::event::{KeyCode as Key, KeyModifiers as Mods};
-use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
+use ratatui::{Frame, layout::Rect, style::Style, text::Line};
 use std::cell::Cell;
 use vapor_proto::{
-    ViewNode,
     search::{ForumMatches, ForumMode},
     surface,
 };
@@ -36,7 +35,7 @@ struct Results {
     list: super::PanelList,
     waiting: bool,
     failed: bool,
-    opened: Option<ThreadView>,
+    opened: Option<ThreadPages>,
     jump: Cell<bool>,
 }
 
@@ -82,15 +81,15 @@ impl Shared {
         self.next = Some(Request::Post {
             project: r.query.project.clone(),
             thread: hit.thread_id.clone(),
-            post: hit.id.clone(),
+            start: vapor_proto::ForumPageCursor {
+                post: hit.id.clone(),
+                offset: 0,
+            },
         });
     }
 
     pub(super) fn find_key(&mut self, key: Key, wheel: bool) -> bool {
-        if !self.forum.loaded
-            || matches!(self.pending.as_deref(), Some(Request::Set(_)))
-            || matches!(self.next, Some(Request::Set(_)))
-        {
+        if !self.forum.loaded || self.changing_tabs() {
             return false;
         }
         let f = &mut self.forum.find;
@@ -116,9 +115,6 @@ impl Shared {
             return false;
         };
         if key == Key::Esc {
-            if r.opened.take().is_some() {
-                return true;
-            }
             if matches!(
                 self.pending.as_deref(),
                 Some(Request::Search(_) | Request::Post { .. })
@@ -128,7 +124,7 @@ impl Shared {
             if matches!(self.next, Some(Request::Search(_) | Request::Post { .. })) {
                 self.next = None;
             }
-            if r.waiting && r.matches.is_some() {
+            if r.opened.take().is_some() || (r.waiting && r.matches.is_some()) {
                 r.waiting = false;
             } else {
                 f.results = None;
@@ -157,12 +153,18 @@ impl Shared {
             _ => {}
         }
         if let Some(view) = &r.opened {
-            let Some(to) =
-                crate::scroll::position(key, view.offset.get(), usize::MAX, self.visible.get())
-            else {
-                return false;
-            };
-            view.offset.set(to);
+            match view.step(key) {
+                None => return false,
+                Some(Step::Fetch(Some(start))) if self.next.is_none() => {
+                    r.waiting = true;
+                    self.next = Some(Request::Post {
+                        project: r.query.project.clone(),
+                        thread: view.id.clone(),
+                        start,
+                    });
+                }
+                _ => {}
+            }
         } else {
             let count = r.matches.as_ref().map_or(0, |m| m.hits.len());
             let Some(to) = r.list.navigate(key, wheel, r.selected, count) else {
@@ -251,24 +253,20 @@ impl Finder {
                 Request::Post {
                     project,
                     thread,
-                    post,
+                    start,
                 },
-                Some(Answer::Forum(ViewNode::ThreadView {
-                    thread_id,
-                    title,
-                    posts,
-                    start: Some(start),
-                    next,
-                    ..
-                })),
-            ) if project == &r.query.project
-                && thread == &thread_id
-                && post == &start.post
-                && start.offset == 0
-                && posts.first().is_some_and(|p| p.id == *post) =>
-            {
-                r.opened = Some(ThreadView::new(&title, &posts, false, next.is_some()));
-                r.jump.set(true);
+                answer,
+            ) => {
+                let initial = r.opened.is_none();
+                if let Some(Answer::Forum(node)) = answer
+                    && project == &r.query.project
+                    && ThreadPages::receive(&mut r.opened, thread, Some(start), node)
+                {
+                    r.jump.set(initial);
+                } else {
+                    r.opened = None;
+                    r.failed = true;
+                }
             }
             _ => r.failed = true,
         }
@@ -284,7 +282,7 @@ impl Finder {
         loaded: bool,
         thread: bool,
     ) -> Option<Rect> {
-        if !loaded {
+        if !loaded || area.is_empty() {
             return Some(area);
         }
         let muted = Style::new().fg(color(surface::MUTED));
@@ -302,22 +300,22 @@ impl Finder {
             row.width -= width;
         };
         if let Some(edit) = &self.edit {
-            button(
-                frame,
-                &mut row,
-                if edit.semantic {
-                    "Tab Meaning "
-                } else {
-                    "Tab Text "
-                },
-                Key::Tab,
-            );
-            button(frame, &mut row, "Enter find", Key::Enter);
             if area.height > 1 {
+                button(
+                    frame,
+                    &mut row,
+                    if edit.semantic {
+                        "Tab Meaning "
+                    } else {
+                        "Tab Text "
+                    },
+                    Key::Tab,
+                );
+                button(frame, &mut row, "Enter find", Key::Enter);
                 row = Rect::new(area.x, area.y + 1, area.width, 1);
-                let tail = super::reader::tail(&edit.text, area.width.saturating_sub(3));
-                frame.render_widget(Line::raw(format!("/ {tail}▏")), row);
             }
+            let tail = super::reader::tail(&edit.text, area.width.saturating_sub(3));
+            frame.render_widget(Line::raw(format!("/ {tail}▏")), row);
             if area.height > 2 && self.invalid {
                 frame.render_widget(
                     Line::styled("Use one line up to 512 bytes", muted),
@@ -340,39 +338,28 @@ impl Finder {
             }
             return Some(area);
         };
-        button(frame, &mut row, "Esc back ", Key::Esc);
-        button(frame, &mut row, "/ Edit ", Key::Char('/'));
-        button(
-            frame,
-            &mut row,
-            if r.query.semantic {
-                "m Text"
-            } else {
-                "m Meaning"
-            },
-            Key::Char('m'),
-        );
-        if area.height < 2 {
-            return None;
+        // The shortest expanded panel has two body rows. Reserve one for
+        // the selection, even while a failed open offers a retry.
+        let compact = area.height <= 2 && r.opened.is_none();
+        if !compact && area.height > 1 {
+            button(frame, &mut row, "Esc back ", Key::Esc);
+            button(frame, &mut row, "/ Edit ", Key::Char('/'));
+            button(
+                frame,
+                &mut row,
+                if r.query.semantic {
+                    "m Text"
+                } else {
+                    "m Meaning"
+                },
+                Key::Char('m'),
+            );
+            area.y += 1;
+            area.height -= 1;
         }
-        area.y += 1;
-        area.height -= 1;
         if let Some(view) = &r.opened {
-            if r.jump.replace(false) {
-                view.seek_first_post(area.width, &r.query.text);
-            }
-            let lines = view
-                .visible(area.width, area.height)
-                .into_iter()
-                .map(|(role, line)| match role {
-                    crate::forum_thread::Role::Title => {
-                        line.style(Style::new().fg(color(surface::ACCENT)))
-                    }
-                    crate::forum_thread::Role::Author => line.style(muted),
-                    _ => line,
-                })
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(lines), area);
+            let jump = r.jump.replace(false).then_some(r.query.text.as_str());
+            view.draw(frame, area, jump, r.waiting);
             return None;
         }
         let status = if r.waiting {
@@ -406,9 +393,25 @@ impl Finder {
         } else {
             return None;
         };
-        frame.render_widget(Line::styled(status, muted), Rect { height: 1, ..area });
+        let hits = r.matches.as_ref().map_or(0, |m| m.hits.len());
+        if area.height > 1 || hits == 0 {
+            let header = Rect { height: 1, ..area };
+            if compact && hits > 0 && !r.waiting {
+                let (key, label) = if r.failed {
+                    (Key::Enter, "Enter retry")
+                } else {
+                    (Key::Char('/'), status.as_str())
+                };
+                let label = format!("{}/{hits} · {label}", r.selected + 1);
+                state.panel_item(frame, header, Control::FindKey(key), &label, false);
+            } else {
+                frame.render_widget(Line::styled(status, muted), header);
+            }
+            area.y += 1;
+            area.height -= 1;
+        }
         let m = r.matches.as_ref()?;
-        let slots = usize::from(area.height - 1);
+        let slots = usize::from(area.height);
         let stride = if slots >= 4 { 2 } else { 1 };
         let count = slots / stride;
         let start = r.list.reveal(r.selected, m.hits.len(), count);
@@ -420,7 +423,7 @@ impl Finder {
             .take(count)
             .enumerate()
         {
-            let rect = Rect::new(area.x, area.y + 1 + (y * stride) as u16, area.width, 1);
+            let rect = Rect::new(area.x, area.y + (y * stride) as u16, area.width, 1);
             let title = clean(&hit.title, false);
             let snippet = clean(&hit.snippet, false);
             let label = if stride == 1 {

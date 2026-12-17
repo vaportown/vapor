@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use super::{App, Control, Document, Edit, Key, Reader, Reading, TuiState, clean};
+use super::{App, Control, Document, Edit, Key, Reader, Reading, Tail, TuiState, clean};
 use crate::{document::source_text, ui::color};
 use ratatui::{Frame, layout::Rect, style::Style, text::Line};
 use std::{
@@ -254,10 +254,14 @@ impl Reader {
             }
             return;
         }
-        if self.busy {
+        let (rows, selected) = if let Tail::Checking(rows) = &self.tail {
+            (rows, rows.len() - 1)
+        } else if self.busy {
             frame.render_widget(Line::styled("Opening…", muted), body);
             return;
-        }
+        } else {
+            (&self.rows, self.selected)
+        };
         if let Some(p) = &self.page {
             if let Some(review) = &p.review {
                 review.draw(self, p, state, frame, body);
@@ -395,29 +399,23 @@ impl Reader {
             body.height -= 1;
             body.y += 1;
         }
-        if body.height > 1
-            && (self.filter.offset > 0
-                || self.rows.len() == if app == App::Notes { 100 } else { 25 })
+        let footer = body.height > 1
             && !self.choices
-        {
+            && !rows.is_empty()
+            && (self.filter.offset > 0 || self.more(app) || matches!(self.tail, Tail::End));
+        if footer {
             body.height -= 1;
-            frame.render_widget(
-                Line::styled("PgUp previous · PgDn next", muted),
-                line(body.bottom()),
-            );
         }
         if body.is_empty() {
             return;
         }
-        if self.rows.is_empty() {
+        if rows.is_empty() {
             let message = if self.choices {
                 "No links awaiting a choice"
+            } else if self.filter.offset > 0 {
+                "No more results · PgUp back"
             } else if self.all_notes() {
-                if self.filter.offset == 0 {
-                    "No notes on this host"
-                } else {
-                    "No more notes · PgUp back"
-                }
+                "No notes on this host"
             } else if app == App::Notes {
                 "No notes in this session"
             } else {
@@ -426,24 +424,31 @@ impl Reader {
             frame.render_widget(Line::styled(message, muted), body);
             return;
         }
-        let show_excerpt = body.height > 1
-            && self
-                .rows
-                .get(self.selected)
-                .is_some_and(|r| !r.info.is_empty());
+        let show_excerpt =
+            body.height > 1 && rows.get(selected).is_some_and(|r| !r.info.is_empty());
         let count = usize::from(body.height) - usize::from(show_excerpt);
-        let start = self.list.reveal(self.selected, self.rows.len(), count);
-        for (i, row) in self.rows.iter().enumerate().skip(start).take(count) {
+        let start = self.list.reveal(selected, rows.len(), count);
+        if footer {
+            let hint = if self.busy {
+                "Loading more…"
+            } else if !self.more(app) && start + count >= rows.len() {
+                "End of list · PgUp back"
+            } else if start == 0 && self.filter.offset == 0 {
+                "PgDn scroll"
+            } else {
+                "PgUp · PgDn scroll"
+            };
+            frame.render_widget(Line::styled(hint, muted), line(body.bottom()));
+        }
+        for (i, row) in rows.iter().enumerate().skip(start).take(count) {
             let rect = line(body.y);
-            state.panel_item(
-                frame,
-                rect,
-                Control::ReadRow(i),
-                &row.title,
-                i == self.selected,
-            );
+            if self.busy {
+                frame.render_widget(Line::styled(row.title.as_str(), muted), rect);
+            } else {
+                state.panel_item(frame, rect, Control::ReadRow(i), &row.title, i == selected);
+            }
             body.y += 1;
-            if i == self.selected && show_excerpt {
+            if i == selected && show_excerpt {
                 frame.render_widget(Line::styled(row.info.as_str(), muted), line(body.y));
                 body.y += 1;
             }

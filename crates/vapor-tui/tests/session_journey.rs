@@ -5007,6 +5007,7 @@ fn note_library_preserves_the_library_page_and_rejects_a_different_source() {
     scoped_reply(&mut state, now, "/v1/notes/library", None, |_| {
         Some(json!({"notes":(0..100).map(note).collect::<Vec<_>>()}))
     });
+    state.handle_key(KeyCode::End);
     state.handle_key(KeyCode::PageDown);
     let last = |state: &mut TuiState| {
         scoped_reply(state, now, "/v1/notes/library", None, |q| {
@@ -5846,6 +5847,82 @@ fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
 }
 
 #[test]
+fn forum_panel_at_minimum_height_keeps_the_selected_match_visible() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use vapor_proto::{
+        ViewNode,
+        panel::App,
+        search::{ForumMatch, ForumMatches, ForumMode},
+    };
+    use vapor_tui::app::panel::{Answer, Request};
+    let (mut state, now) = reading_panel(App::Forum);
+    let load = state.panel_request(now, true).unwrap();
+    state.finish_panel(
+        &load,
+        Some(Answer::Forum(ViewNode::SectionList { sections: vec![] })),
+    );
+    for _ in 0..3 {
+        state.handle_key(KeyCode::Char('-'));
+    }
+    let draw = |s: &TuiState, width, image| {
+        support::sized_surface(width, 12, image, |f| ui::draw_frame(f, s))
+    };
+    state.handle_key(KeyCode::Char('/'));
+    state.paste_reading("quiet cove");
+    assert!(draw(&state, 30, "forum-short-query.svg").contains("quiet cove▏"));
+    state.handle_key(KeyCode::Enter);
+    let search = state.panel_request(now, true).unwrap();
+    let Request::Search(q) = &*search else {
+        panic!()
+    };
+    let hits = (1..=3)
+        .map(|n| ForumMatch {
+            id: format!("post-{n}"),
+            thread_id: format!("topic-{n}"),
+            title: format!("Cove {n}"),
+            snippet: "Map".into(),
+        })
+        .collect();
+    state.finish_panel(
+        &search,
+        Some(Answer::Matches(ForumMatches {
+            host_id: q.host_id.clone(),
+            project: q.project.clone(),
+            mode: ForumMode::Lexical,
+            partial: false,
+            hits,
+        })),
+    );
+    let first = draw(&state, 30, "forum-short-first.svg");
+    assert!(first.contains("Cove 1") && first.contains("1/3"), "{first}");
+    state.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 6,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    let second = draw(&state, 30, "forum-short-next.svg");
+    assert!(
+        second.contains("Cove 2") && second.contains("2/3"),
+        "{second}"
+    );
+    state.handle_key(KeyCode::PageDown);
+    let last = draw(&state, 10, "forum-short-narrow.svg");
+    assert!(last.contains("Cove 3"), "{last}");
+    state.handle_key(KeyCode::Enter);
+    let opened = state.panel_request(now, true).unwrap();
+    assert!(matches!(&*opened, Request::Post { start, .. } if start.post == "post-3"));
+    state.finish_panel(&opened, None);
+    let failed = draw(&state, 30, "forum-short-retry.svg");
+    assert!(
+        failed.contains("retry") && failed.contains("Cove 3"),
+        "{failed}"
+    );
+    click_label(&mut state, &failed, "Cove 3");
+    assert_eq!(state.panel_request(now, true).as_deref(), Some(&*opened));
+}
+
+#[test]
 fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     use vapor_proto::{
         ForumPageCursor, ThreadPostNode, ViewNode,
@@ -5965,7 +6042,7 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     click_label(&mut state, &last, "South coast 5");
     let request = state.panel_request(now, true).unwrap();
     assert!(
-        matches!(&*request,Request::Post{project:p,thread,post} if p==&project&&thread=="topic-5"&&post=="post-5")
+        matches!(&*request,Request::Post{project:p,thread,start} if p==&project&&thread=="topic-5"&&start.post=="post-5"&&start.offset==0)
     );
     state.finish_panel(
         &request,
@@ -5990,16 +6067,60 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
         "Walk along the beach.\n\n".repeat(150),
         "Follow the path.\n".repeat(10)
     );
-    state.finish_panel(
-        &retry,
-        Some(thread("topic-5", "Guide", "post-5", body, true)),
-    );
+    let matched = || {
+        let Answer::Forum(mut page) = thread("topic-5", "Guide", "post-5", body.clone(), true)
+        else {
+            unreachable!()
+        };
+        let ViewNode::ThreadView { next, .. } = &mut page else {
+            unreachable!()
+        };
+        *next = Some(ForumPageCursor {
+            post: "post-6".into(),
+            offset: 0,
+        });
+        Answer::Forum(page)
+    };
+    state.finish_panel(&retry, Some(matched()));
     let detail = checkpoint(&state, 54, "forum-panel-passage.svg");
     assert!(
         detail.contains("Quiet cove by the lighthouse.") && detail.contains("Reply to session"),
         "{detail}"
     );
-    click_label(&mut state, &detail, "Esc back");
+    state.handle_key(KeyCode::End);
+    let bottom = support::sized_surface(54, 22, "forum-panel-match-end.svg", |f| {
+        ui::draw_frame(f, &state)
+    });
+    assert!(
+        bottom.contains("Follow the path") && bottom.contains("PgDn more"),
+        "{bottom}"
+    );
+    state.handle_key(KeyCode::PageDown);
+    let extra = state.panel_request(now, true).unwrap();
+    assert!(matches!(&*extra, Request::Post{project:p,thread,start}
+        if p==&project && thread=="topic-5" && start.post=="post-6" && start.offset==0));
+    state.finish_panel(
+        &extra,
+        Some(thread(
+            "topic-5",
+            "Guide",
+            "post-6",
+            "Take the ferry.".into(),
+            true,
+        )),
+    );
+    let farther = checkpoint(&state, 54, "forum-panel-more.svg");
+    assert!(
+        farther.contains("Take the ferry.") && farther.contains("PgUp earlier"),
+        "{farther}"
+    );
+    state.handle_key(KeyCode::PageUp);
+    let prior = state.panel_request(now, true).unwrap();
+    assert_eq!(prior, request);
+    state.finish_panel(&prior, Some(matched()));
+    let restored = checkpoint(&state, 54, "forum-panel-return.svg");
+    assert_eq!(restored, bottom);
+    click_label(&mut state, &restored, "Esc back");
     let again = checkpoint(&state, 54, "forum-panel-results.svg");
     assert_eq!(last, again);
     state.handle_key(KeyCode::Esc);

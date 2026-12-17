@@ -59,6 +59,7 @@ pub(super) struct Files {
     selected: usize,
     list: super::PanelList,
     current: Option<String>,
+    returning: Option<String>,
     title: String,
     text: Option<Arc<Document>>,
     image: Option<Arc<Preview>>,
@@ -77,9 +78,7 @@ impl std::fmt::Debug for Files {
 
 impl Shared {
     pub(super) fn request_file(&mut self, req: Request) {
-        if matches!(self.pending.as_deref(), Some(super::Request::Set(_)))
-            || matches!(self.next, Some(super::Request::Set(_)))
-        {
+        if self.changing_tabs() {
             return;
         }
         self.pending = None;
@@ -92,7 +91,12 @@ impl Shared {
             self.files = Files {
                 current: Some(id.clone()),
                 cursors: std::mem::take(&mut self.files.cursors),
-                selected: self.files.selected,
+                selected: self
+                    .files
+                    .rows
+                    .iter()
+                    .position(|(row, _)| row == id)
+                    .unwrap_or(self.files.selected),
                 list: std::mem::take(&mut self.files.list),
                 ..Default::default()
             };
@@ -100,6 +104,7 @@ impl Shared {
             self.files = Files {
                 cursors: std::mem::take(&mut self.files.cursors),
                 selected: self.files.selected,
+                returning: self.files.current.take(),
                 list: std::mem::take(&mut self.files.list),
                 ..Default::default()
             };
@@ -110,6 +115,9 @@ impl Shared {
     }
 
     pub(super) fn file_key(&mut self, key: Key, wheel: bool) -> bool {
+        if self.changing_tabs() {
+            return false;
+        }
         if self.files.failed && key == Key::Char('r') {
             self.show(self.selected);
             return true;
@@ -152,7 +160,9 @@ impl Shared {
                         | Key::End
                 );
             }
-            let last = files.rows.len().saturating_sub(1);
+            let edge = files
+                .list
+                .at_edge(key, wheel, files.selected, files.rows.len());
             match key {
                 Key::Enter => {
                     if let Some((id, _)) = files.rows.get(files.selected) {
@@ -163,21 +173,15 @@ impl Shared {
                         });
                     }
                 }
-                Key::PageDown | Key::Down
-                    if files.next.is_some() && (key == Key::PageDown || files.selected == last) =>
-                {
+                Key::PageDown | Key::Down if edge && files.next.is_some() => {
                     let Some(next) = files.next.take() else {
                         return true;
                     };
-                    if !files.cursors.contains(&next) {
-                        files.cursors.push(next.clone());
-                        files.selected = 0;
-                        self.request_file(Request::List { after: Some(next) });
-                    }
+                    files.cursors.push(next.clone());
+                    files.selected = 0;
+                    self.request_file(Request::List { after: Some(next) });
                 }
-                Key::PageUp | Key::Up
-                    if !files.cursors.is_empty() && (key == Key::PageUp || files.selected == 0) =>
-                {
+                Key::PageUp | Key::Up if edge && !files.cursors.is_empty() => {
                     files.cursors.pop();
                     files.selected = usize::MAX;
                     let after = files.cursors.last().cloned();
@@ -212,9 +216,16 @@ impl Files {
     pub(super) fn receive(&mut self, req: &Request, answer: Answer) -> bool {
         match (req, answer) {
             (Request::List { .. }, Answer::List { rows, next }) => {
-                self.selected = self.selected.min(rows.len().saturating_sub(1));
+                // A refreshed page can reorder files while a preview is open.
+                // If the file disappeared, keep the nearest remaining row.
+                self.selected = self
+                    .returning
+                    .take()
+                    .and_then(|id| rows.iter().position(|(row, _)| *row == id))
+                    .unwrap_or_else(|| self.selected.min(rows.len().saturating_sub(1)));
                 self.rows = rows;
-                self.next = next;
+                self.next = next.filter(|cursor| !self.cursors.contains(cursor));
+                self.list.visible.set(0);
             }
             (
                 Request::Read {
@@ -275,11 +286,8 @@ impl Files {
             return;
         }
         if self.current.is_none() {
-            if self.rows.is_empty() {
-                frame.render_widget(Line::styled("No saved files", muted), body);
-                return;
-            }
-            if (self.next.is_some() || !self.cursors.is_empty()) && body.height > 1 {
+            let paged = self.next.is_some() || !self.cursors.is_empty();
+            if paged && body.height > 1 {
                 body.height -= 1;
                 frame.render_widget(
                     Line::styled(
@@ -295,6 +303,15 @@ impl Files {
             }
             let count = usize::from(body.height);
             let start = self.list.reveal(self.selected, self.rows.len(), count);
+            if self.rows.is_empty() {
+                let label = if paged {
+                    "No files on this page"
+                } else {
+                    "No saved files"
+                };
+                frame.render_widget(Line::styled(label, muted), body);
+                return;
+            }
             for (i, (id, name)) in self.rows.iter().enumerate().skip(start).take(count) {
                 let row = Rect::new(body.x, body.y + (i - start) as u16, body.width, 1);
                 state.panel_item(

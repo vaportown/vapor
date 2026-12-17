@@ -64,6 +64,29 @@ impl ListOffset {
         self.0.set(first);
     }
 
+    /// A host batch can span several screens. Step inside it before requesting
+    /// another one. Arrows follow the selection, wheel and page keys the view.
+    pub(crate) fn at_edge(
+        &self,
+        key: Key,
+        wheel: bool,
+        selected: usize,
+        count: usize,
+        visible: usize,
+    ) -> bool {
+        let viewport = visible > 0 && (wheel || matches!(key, Key::PageUp | Key::PageDown));
+        match key {
+            Key::Down | Key::Char('j') | Key::PageDown => {
+                selected >= count.saturating_sub(1)
+                    || (viewport && self.get() >= count.saturating_sub(visible))
+            }
+            Key::Up | Key::Char('k') | Key::PageUp => {
+                selected == 0 || (viewport && self.get() == 0)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn step(&self, key: Key, count: usize, visible: usize) {
         let last = count.saturating_sub(visible.max(1));
         if let Some(next) = position(key, self.get().min(last), last, visible) {
@@ -306,6 +329,23 @@ impl TuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_follows_the_viewport_and_arrows_follow_selection() {
+        let first = ListOffset::default();
+        assert!(!first.at_edge(Key::PageDown, false, 0, 10, 0));
+        assert!(!first.at_edge(Key::PageDown, false, 0, 10, 4));
+        assert!(first.at_edge(Key::PageUp, false, 2, 10, 4));
+        assert!(!first.at_edge(Key::Up, false, 2, 10, 4));
+        assert!(first.at_edge(Key::Up, true, 2, 10, 4));
+        first.set(6);
+        assert!(first.at_edge(Key::PageDown, false, 7, 10, 4));
+        assert!(first.at_edge(Key::Down, true, 7, 10, 4));
+        assert!(!first.at_edge(Key::Down, false, 7, 10, 4));
+        assert!(first.at_edge(Key::Down, false, 9, 10, 4));
+        assert!(!first.at_edge(Key::PageUp, false, 9, 10, 4));
+        assert!(!first.at_edge(Key::Enter, false, 9, 10, 4));
+    }
 
     #[test]
     fn list_offsets_follow_batched_gestures_and_reveal_only_when_necessary() {

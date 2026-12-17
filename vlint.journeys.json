@@ -450,9 +450,17 @@
         {"action":"Disable semantic search, refresh, and select result five.","expect":"The panel names the text fallback and keeps results navigable.","image":"forum-panel-fallback.svg"},
         {"action":"Open that post and receive another post by mistake.","expect":"The unrelated post stays hidden and Enter retries.","image":"forum-panel-missing.svg"},
         {"action":"Retry and receive the requested post.","expect":"The reader jumps to the matching passage while the session reply stays visible.","image":"forum-panel-passage.svg"},
+        {"action":"Press End in the matching post.","expect":"The last line and PgDn more are visible.","image":"forum-panel-match-end.svg"},
+        {"action":"Scroll past the end of the matching page.","expect":"The next replies replace this page. PgUp leads back to the search match.","image":"forum-panel-more.svg"},
+        {"action":"Press PgUp at the first reply.","expect":"The reader returns to the last lines of the page that contained the match.","image":"forum-panel-return.svg"},
         {"action":"Click Back.","expect":"The same result remains selected at the same position.","image":"forum-panel-results.svg"},
         {"action":"Press Escape again.","expect":"The original thread resumes at the trail markers.","image":"forum-panel-resume.svg"},
         {"action":"Search again, then cancel before the host answers.","expect":"Late results leave the thread and its scroll unchanged.","image":"forum-panel-cancel.svg"},
+        {"action":"Shrink the session panel to its shortest height and search Forum for quiet cove.","expect":"The editor still shows the query and cursor.","image":"forum-short-query.svg"},
+        {"action":"Submit the search.","expect":"The first of three matches fits below the query.","image":"forum-short-first.svg"},
+        {"action":"Scroll down once over the two-row panel.","expect":"Cove 2 and its position in the results stay visible.","image":"forum-short-next.svg"},
+        {"action":"Narrow the terminal to ten columns and press PgDn.","expect":"Cove 3 is visible and selected.","image":"forum-short-narrow.svg"},
+        {"action":"Open Cove 3, widen the terminal and lose the connection.","expect":"The failed result stays visible. Click it to retry the same post.","image":"forum-short-retry.svg"},
         {"action":"Select a thread and refresh after reordering.","expect":"The selection follows the same thread and Enter opens that thread.","image":"forum-threads.svg"},
         {"action":"Refresh after the selected thread disappears.","expect":"A buffered Enter cannot open the replacement until it appears on screen.","image":"forum-replacement.svg"},
         {"action":"Select a multiline title at 54 columns.","expect":"Both lines of the selected title fit.","image":"forum-wide-thread.svg"},
@@ -479,7 +487,7 @@
         {"action":"Disconnect and press r.","expect":"The stale post disappears and refresh requests the Forum page.","image":"forum-offline.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/document/sketch.rs","crates/vapord/src/workspace_http/post_search.rs","crates/vapor-search/src/query.rs","crates/vapor/src/client.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources":["crates/vapor-tui/src/document/sketch.rs","crates/vapord/src/workspace_http/post_search.rs","crates/vapor-search/src/query.rs","crates/vapor/src/client.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/src/app/panel/thread.rs"]
     },
     "read-markdown": {
       "title": "Read a Mission brief and inspect a Forum post’s source",
@@ -517,12 +525,14 @@
         {"action":"Select and save a row in the reader.","expect":"The local reference can reopen the saved revision.","image":"reviewed-saved.svg"},
         {"action":"Reopen the saved reference.","expect":"The request carries the row and its exact revision. No stale text remains while loading.","image":"reviewed-loading.svg"},
         {"action":"Receive the saved revision.","expect":"The row returns selected.","image":"reviewed-restored.svg"},
-        {"action":"Lose a page request while reading a longer list.","expect":"A retry message appears alongside the authorized page.","image":"reviewed-retry.svg"},
+        {"action":"Open a longer list in a terminal with 12 rows.","expect":"The first session is in view, with more below.","image":"reviewed-first.svg"},
+        {"action":"Press PgDn once.","expect":"The next screen includes the last visible row from the first screen. The reader stays in the same batch.","image":"reviewed-next-screen.svg"},
+        {"action":"Press End, then PgDn while the host is unavailable.","expect":"A retry message appears alongside the last authorized rows.","image":"reviewed-retry.svg"},
         {"action":"Retry and reach the final page.","expect":"Only the previous page is available.","image":"reviewed-last.svg"},
         {"action":"Withdraw the grant.","expect":"The row disappears and the view reports that it is unavailable.","image":"reviewed-withdrawn.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/sessions_view.rs","crates/vapor-tui/tests/tui_render.rs"]
+      "sources":["crates/vapor-tui/src/sessions_view.rs","crates/vapor-tui/tests/tui_render.rs","crates/vapor-tui/src/scroll.rs"]
     },
     "scroll-terminal": {
       "title": "Read past the first screen and return to the same place",
@@ -532,6 +542,8 @@
         {"action":"Use the wheel, PgDn, and End.","expect":"The last line appears with the next page command.","image":"scroll-thread-end.svg"},
         {"action":"Scroll down once more and widen the terminal.","expect":"One request loads the next page at its first reply.","image":"scroll-next.svg"},
         {"action":"Scroll up past the first reply.","expect":"The previous page opens at the last line. Home returns to the first line.","image":"scroll-previous.svg"},
+        {"action":"Open a thread in the session panel and scroll past its first page.","expect":"The panel loads later replies without leaving the session.","image":"scroll-tab-replies.svg"},
+        {"action":"Scroll up past the first line and narrow the window.","expect":"The end of the preceding page comes back into view.","image":"scroll-tab-return.svg"},
         {"action":"Scroll the Forum index and click a visible thread after the host replaces the list.","expect":"Only a thread that matches the painted row can open."},
         {"action":"Scroll Sessions down one notch in a narrow terminal.","expect":"Route 01 replaces Route 00 as the first card. No extra scroll is needed.","image":"scroll-first-wheel.svg"},
         {"action":"Scroll up once, then press PgDn.","expect":"The previous page’s last card is still visible with the next page of sessions.","image":"scroll-first-page.svg"},
@@ -545,10 +557,15 @@
         {"action":"Click Retry and widen the terminal.","expect":"The next page starts at the first older pass, with a way back to newer passes.","image":"scroll-pass-older.svg"},
         {"action":"Scroll up from the first older pass.","expect":"The last pass from the newer page returns to view.","image":"scroll-pass-return.svg"},
         {"action":"Press End on the oldest page.","expect":"End of passes marks the final entry. Further scrolling sends no request.","image":"scroll-pass-end.svg"},
+        {"action":"Open Files in a short terminal and press PgDn.","expect":"The next screen of file names overlaps the first, without opening a file or skipping to the next host request.","image":"scroll-files-screen.svg"},
+        {"action":"Continue to a page with no available files and press PgDn again.","expect":"The empty page has a way forward and back. The following page opens at the first file.","image":"scroll-files-after-gap.svg"},
+        {"action":"Click File B and go back after a new file arrives above it.","expect":"The highlight stays on File B. Pressing Enter reopens it.","image":"scroll-files-return.svg"},
+        {"action":"Scroll past the last of 25 links.","expect":"The final link stays selected and End of list appears.","image":"scroll-links-end.svg"},
+        {"action":"Repeat with 100 session notes.","expect":"The last note stays in view. Refresh can discover new notes.","image":"scroll-notes-end.svg"},
         {"action":"Scroll to the last workspace page and switch to lifecycle plugins with Tab.","expect":"Each list keeps its position. Enter on a plugin cannot open a workspace page.","image":"scroll-plugins.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs"]
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/tests/documents/reader_pages.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor/src/command/conversation.rs"]
     }
   }
 }

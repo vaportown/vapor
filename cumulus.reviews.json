@@ -440,8 +440,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed the panel reader and host checks on the 0.7.47 workspace. Wheel and page actions now use the painted rows. Open and save still require the original subject and note ID. The workspace tests covered metadata-only pagination across hosts, a long meeting saved twice then opened and removed, a wrong subject, agent access denial, and a 1 MiB escaped transcript. A scrolled draft kept its original text and caret.",
-    "fingerprint": "48dc68c52f448132f20853fa46b7f43cd2b2ccdc0f51bdcbe0e736931ae26180"
+    "evidence": "Replayed a long meeting, idempotent save and conflict, wrong subject and scoped deletion. Confirmed the local-only read checks reject a session caller, metadata lists drop transcript, and a pinned Notes tab carries a reference without its private text or meeting title. Replayed the full last page and recovered a saved note in the terminal.",
+    "fingerprint": "d09fdf731c8587cb82cfd4c6325586adbaf5b8be10a1be1ccf8c49856e941088"
   },
   "panel.tabs": {
     "assessment": "supported",
