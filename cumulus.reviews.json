@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "CI 49982721683 measured 25,230,256 bytes for ARM64 musl, so the combined cap is 24.25 MiB. Checked all four rows and the 6.25 MiB Trail limit against both archive test paths and runtime-sizes.py. On each target, a hard-linked CLI and daemon with a separate plugin host passed at all three caps and failed for an extra byte in the image, total or Trail. Both release_limits tests passed.",
-    "fingerprint": "a7db2c5c4ef54a82a3cc7aadff60e8468b7150d74e17f049a9077c5dba44e620"
+    "evidence": "The GNU archive in CI 49992157908 measured 28,056,064 bytes for the runtime and plugin host. The combined limit is now 27 MiB. Checked every row and the 6.25 MiB Trail limit against runtime-sizes.py and both archive test paths. On all four targets, hard-linked commands with a separate plugin host passed at each cap and failed one byte above the image, combined, or Trail limit. Both release_limits tests passed.",
+    "fingerprint": "ef40b27e9b4e38c7715d3b9fda4df1dd85662f946d437b605076e2f13b0564f0"
   },
   "release.shares": {
     "assessment": "supported",
