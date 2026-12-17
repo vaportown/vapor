@@ -380,8 +380,8 @@
   "mission.keep": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On tree d798b4650109, vlint walk keep-session verified the same live wrapper, session, Mission, journal and Trail exchange. Stale selections and the wrapped client were refused. A second prompt waited for capacity and launched one new child in the original project despite another project prefix. After restart both replies replayed with no new launch. Five store tests and four daemon tests passed, including the 32-row page, paused continuation, process reuse, issuer isolation and local discovery.",
-    "fingerprint": "2eef3982a47768edc2e83681e70082a365cc57bba07ac5e1f5819e54325a0771"
+    "evidence": "On 43ed67de4a06 the paired vapord tests rejected missing and unknown callers and duplicate credentials on all six Mission routes. The synthetic Keep journey preserved the wrapper, native conversation, Mission, journal and Trail exchange. All six requests from the running wrapper using the fixture person credential returned 403, including the old command and receipt paths. Person receipts still worked. A second prompt waited for capacity and kept the selected project. Both replies survived restart without another launch.",
+    "fingerprint": "74c6cc88cd37bc1ccdc14716bf9622585f258fc324fd53b0e39718aaf8beff3c"
   },
   "mission.private": {
     "assessment": "supported",
