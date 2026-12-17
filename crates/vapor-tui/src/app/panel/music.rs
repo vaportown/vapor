@@ -164,18 +164,16 @@ impl Shared {
             frame.render_widget(Line::styled("Checking files…", muted), row);
             return;
         }
-        for (action, label) in [
-            (Action::Play, state.panel_hint("Enter play", "Play")),
-            (
-                Action::ExportProject,
-                state.panel_hint("s Project", "Project"),
-            ),
-            (Action::ExportAudio, state.panel_hint("w WAV", "WAV")),
+        for (action, shortcut, button) in [
+            (Action::Play, "Enter play", "Play"),
+            (Action::ExportProject, "s Project", "Project"),
+            (Action::ExportAudio, "w WAV", "WAV"),
         ] {
+            let label = state.panel_hint(shortcut, button);
             if track.audio_bytes.is_none() && action != Action::ExportProject {
                 continue;
             }
-            row.width = (body.right() - row.x).min(label.len() as u16);
+            row.width = (body.right() - row.x).min(shortcut.len() as u16);
             state.panel_item(frame, row, Control::Music(action), label, false);
             row.x = row.right().saturating_add(1).min(body.right());
         }

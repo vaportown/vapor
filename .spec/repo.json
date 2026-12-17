@@ -17,6 +17,15 @@
       {"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}
     ],
+    "field.tab.forum-pinned": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "app.panel.built-ins": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}
+    ],
+    "app.panel.discovery": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}
+    ],
     "summary.media.context": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "summary.media.render": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "session.timeline.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],

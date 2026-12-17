@@ -15,6 +15,8 @@ mod scrolling;
 #[path = "documents/session_list.rs"]
 mod session_list;
 mod support;
+#[path = "documents/tab_titles.rs"]
+mod tab_titles;
 use std::time::{Duration, Instant};
 use support::checkpoint;
 use vapor_proto::{AttentionKind, PoolSnapshot, TaskAttention, TaskRecord};
@@ -4989,7 +4991,7 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
 }
 
 // spec[verify field.panel.above-title] spec[verify field.panel.height]
-// spec[verify app.panel.discovery]
+// spec[verify app.panel.discovery] spec[verify field.agent.visibility+2]
 #[test]
 fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     use vapor_proto::panel::{App, Panel, Tab};
@@ -5079,7 +5081,9 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     click_label(&mut state, &wide, "Collapse");
     let folded = checkpoint(&state, 134, "panel-collapse.svg");
     assert!(
-        folded.contains("Expand") && !folded.contains("Ready for review."),
+        folded.contains("Expand")
+            && folded.contains("New take")
+            && !folded.contains("Ready for review."),
         "{folded}"
     );
     click_label(&mut state, &folded, "+ Apps");
@@ -5950,8 +5954,7 @@ fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
     state.handle_key(KeyCode::Char('v'));
     let unfocused = checkpoint(&state, 30, "personal-note-pinned.svg");
     assert!(
-        unfocused.contains("Meeting")
-            && unfocused.contains("Note")
+        unfocused.contains("Meeting   Note")
             && !unfocused.contains("w Note")
             && !unfocused.contains("n Meeting"),
         "{unfocused}"
@@ -6981,6 +6984,7 @@ fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
     for line in ["Night Bus", "Model A", "1.0 MiB", "Play", "Project", "WAV"] {
         assert!(ready.contains(line), "{ready}");
     }
+    assert!(ready.contains("Play       Project   WAV"), "{ready}");
     for hint in ["Enter play", "s Project", "w WAV"] {
         assert!(!ready.contains(hint), "{ready}");
     }

@@ -212,3 +212,152 @@ fn files_and_reading_lists_page_by_painted_rows_without_opening_anything() {
         assert!(s.panel_request(now, true).is_none());
     }
 }
+
+#[test]
+fn a_title_requires_the_visible_revision_and_never_exposes_an_editor_to_a_new_owner() {
+    let (mut s, now) = session(App::Browser);
+    s.handle_key(Key::F(2));
+    assert!(!s.editing_tabs());
+    assert!(paint(&s, 16).contains("F2 Rename"));
+    let mut page = s.panel.panel.clone().unwrap();
+    let later = now + Duration::from_secs(6);
+    let old = s.panel_request(later, true).unwrap();
+    page.revision += 1;
+    page.tabs[0].title = "New title".into();
+    s.finish_panel(&old, Some(Answer::Panel(page.clone())));
+    s.handle_key(Key::F(2));
+    assert!(
+        !s.editing_tabs(),
+        "a stale hit area cannot edit a new revision"
+    );
+    assert!(paint(&s, 16).contains("F2 Rename"));
+    let pending = s
+        .panel_request(later + Duration::from_secs(6), true)
+        .unwrap();
+    s.handle_key(Key::F(2));
+    s.paste_reading("Private decision");
+    s.finish_panel(&pending, None);
+    assert!(paint(&s, 16).contains("Private decision"));
+    assert!(!format!("{:?}", s.panel).contains("Private decision"));
+    s.handle_key(Key::Enter);
+    let save = s.panel_request(later, true).unwrap();
+    assert!(matches!(&*save, Request::Set(p) if p.revision == page.revision));
+    assert!(s.panel_request(later, false).is_none());
+    page.revision += 1;
+    page.tabs[0].title = "Private decision".into();
+    s.finish_panel(&save, Some(Answer::Panel(page)));
+    assert!(!paint(&s, 16).contains("Private decision"));
+    assert!(matches!(
+        s.panel_request(later, true).as_deref(),
+        Some(Request::Read(_))
+    ));
+}
+
+#[test]
+fn a_title_checks_the_whole_paste_and_keeps_workspace_keys_local() {
+    let (mut s, now) = session(App::Browser);
+    paint(&s, 16);
+    s.handle_key(Key::F(2));
+    for bad in [
+        "first\nsecond",
+        "text\u{1b}[31m",
+        "bad\u{202e}override",
+        &"猫".repeat(65),
+    ] {
+        s.paste_reading(bad);
+        let frame = paint(&s, 16);
+        assert!(
+            !frame.contains("first") && !frame.contains("override") && !frame.contains("猫"),
+            "{frame}"
+        );
+        s.handle_key(Key::Enter);
+        assert!(s.panel_request(now, true).is_none());
+    }
+    for key in "qivx".chars() {
+        s.handle_key(Key::Char(key));
+    }
+    assert!(!s.should_quit);
+    s.paste_reading("e\u{301}");
+    s.handle_key(Key::Backspace);
+    let choice = format!("qivx{}", "猫".repeat(60));
+    s.paste_reading(&"猫".repeat(60));
+    let frame = paint(&s, 16);
+    assert!(
+        frame.contains("Enter save") && frame.contains("qivx"),
+        "{frame}"
+    );
+    s.handle_key(Key::Enter);
+    let save = s.panel_request(now, true).unwrap();
+    let Request::Set(changed) = &*save else {
+        panic!()
+    };
+    assert_eq!(changed.tabs[0].title, choice);
+    let mut saved = changed.clone();
+    saved.revision += 1;
+    s.finish_panel(&save, Some(Answer::Panel(saved)));
+    assert!(!s.editing_tabs());
+    assert!(paint(&s, 16).contains("qivx"));
+}
+
+#[test]
+fn shrinking_the_window_disarms_save_until_the_whole_title_fits_again() {
+    let (mut s, now) = session(App::Browser);
+    s.panel.panel.as_mut().unwrap().tabs[0].title = "猫".repeat(64);
+    assert!(paint(&s, 16).contains("F2 Rename"));
+    s.handle_key(Key::F(2));
+    s.paste_reading("Replacement");
+    assert!(paint(&s, 16).contains("Enter save"));
+    let small = paint(&s, 5);
+    assert!(
+        small.contains("Enlarge to save")
+            && small.contains("Esc cancel")
+            && !small.contains("Enter save"),
+        "{small}"
+    );
+    s.handle_key(Key::Enter);
+    assert!(s.panel_request(now, true).is_none());
+    assert!(paint(&s, 16).contains("Enter save"));
+    s.handle_key(Key::Enter);
+    assert!(
+        matches!(s.panel_request(now,true).as_deref(),Some(Request::Set(p)) if p.tabs[0].title == "Replacement")
+    );
+}
+
+#[test]
+fn a_lost_rename_cannot_follow_a_replaced_target_or_a_failed_read() {
+    for replaced in [false, true] {
+        let (mut s, now) = session(App::Browser);
+        paint(&s, 16);
+        s.handle_key(Key::F(2));
+        s.paste_reading("Sensitive draft");
+        assert!(paint(&s, 16).contains("Enter save"));
+        s.handle_key(Key::Enter);
+        let set = s.panel_request(now, true).unwrap();
+        s.finish_panel(&set, None);
+        let check = s.panel_request(now, true).unwrap();
+        assert!(matches!(&*check, Request::Read(_)));
+        assert!(paint(&s, 16).contains("Checking title"));
+        let response = replaced.then(|| {
+            let mut replacement = s.panel.panel.clone().unwrap();
+            replacement.revision += 1;
+            replacement.tabs[0].target = Some("other-page".into());
+            Answer::Panel(replacement)
+        });
+        s.finish_panel(&check, response);
+        let frame = paint(&s, 16);
+        assert!(
+            !s.editing_tabs() && !frame.contains("Sensitive draft"),
+            "{frame}"
+        );
+        assert!(
+            frame.contains(if replaced {
+                "Tab changed"
+            } else {
+                "Tabs unavailable"
+            }),
+            "{frame}"
+        );
+        s.handle_key(Key::Enter);
+        assert!(s.panel_request(now, true).is_none());
+    }
+}

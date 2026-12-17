@@ -267,7 +267,11 @@ fn pool_gauge(state: &TuiState, area: Rect, out: &mut Overlay) {
 // spec[impl ui.action.gesture]
 fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState) {
     use crate::pointer::WidgetId;
-    if state.editor != InputMode::Normal || state.sessions.total_matching == 0 || area.height < 3 {
+    if state.editor != InputMode::Normal
+        || state.sessions.total_matching == 0
+        || area.height < 3
+        || state.editing_tabs()
+    {
         return;
     }
     let row = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
@@ -885,7 +889,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         return;
     }
     if state.panel_focused() {
-        if let Some(actions) = state.temporary_reader_shortcuts() {
+        if let Some(actions) = state
+            .tab_shortcuts()
+            .or_else(|| state.temporary_reader_shortcuts())
+        {
             frame.render_widget(shortcuts(area.width, actions), area);
             return;
         }

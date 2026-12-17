@@ -353,6 +353,9 @@ impl TuiState {
 
     // spec[impl mission.reader.composer]
     pub(crate) fn chat_area(&self, frame: &mut Frame, area: Rect) -> Rect {
+        if self.editing_tabs() {
+            return area;
+        }
         let Some(m) = self.chat_target() else {
             return area;
         };

@@ -208,6 +208,8 @@ The session replay uses the shipping key handler and renderer. It saves SVG cell
 
 In the headless `find-session` replay, open the last diagram with m. At 30 columns, check the retry after a lost preview, the Kitty pixels, and the Unicode fallback. Esc returns to the same reply at 110 columns. Withdrawing the reply clears the diagram.
 
+Replay `find-session` and `steer-mission` headlessly to rename tabs with v and F2. At 30 columns, paste and correct a title. At 128 columns, review a concurrent rename and confirm that a lost response leads to a read before another save. On a Mission, collapse the renamed tab, reopen it, and close the last tab to check that + Apps remains available.
+
 Open the `find-session` replay for queued, cancelled, refused and submitted links. Run `cargo test -p vapor-tui --lib a_terminal_paste` for real terminal events and `python3 scripts/test-session-approval.py target/debug` for delivery and saved records. The latter uses a disposable home, Unix socket and synthetic PTY. It never changes the installed host.
 
 Use the headless `read-forum` and `steer-mission` replays to cycle saved citations with F7, open one with l or a click, and press b to return to the same passage. Check Back after a lost read, page two of a saved PDF at 30 columns and a replaced Mission result while the PDF is loading.

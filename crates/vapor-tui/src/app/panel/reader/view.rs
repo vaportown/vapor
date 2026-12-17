@@ -431,12 +431,15 @@ impl Reader {
             button(frame, back, Key::Esc, label);
         } else if app == App::Notes {
             let mut add = line(body.y);
-            let label = if body.width >= 36 {
-                state.panel_hint("n Add transcript", "Add transcript")
+            let (shortcut, action) = if body.width >= 36 {
+                ("n Add transcript", "Add transcript")
             } else {
-                state.panel_hint("n Meeting", "Meeting")
+                ("n Meeting", "Meeting")
             };
-            add.width = add.width.min(label.width() as u16 + 1);
+            let label = state.panel_hint(shortcut, action);
+            // Keep the hit area and gap between Meeting and Note when
+            // focus moves to the session and their shortcut labels disappear.
+            add.width = add.width.min(shortcut.width() as u16 + 1);
             button(frame, add, Key::Char('n'), label);
             let mut library = line(body.y);
             library.x += add.width;

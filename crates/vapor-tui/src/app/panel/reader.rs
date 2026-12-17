@@ -1180,10 +1180,16 @@ impl TuiState {
     }
 
     pub(crate) fn editing_reader(&self) -> bool {
-        self.panel_focused() && (self.panel.reader.editing() || self.panel.forum.find.editing())
+        self.panel_focused()
+            && (self.panel.title.is_some()
+                || self.panel.reader.editing()
+                || self.panel.forum.find.editing())
     }
 
     pub(crate) fn reader_control_allowed(&self, control: &Control) -> bool {
+        if self.panel.title.is_some() {
+            return matches!(control, Control::TitleKey(_));
+        }
         let required = match (&self.panel.reader.editing, control) {
             (Some(Edit::Discard { token, .. }), Control::ReadKey(Key::Char('d'))) => Some(token),
             (
@@ -1209,14 +1215,20 @@ impl TuiState {
     }
 
     pub fn paste_reading(&mut self, text: &str) {
-        if self.panel_focused() && self.panel.forum.find.editing() {
+        if self.panel_focused()
+            && let Some(title) = &mut self.panel.title
+        {
+            title.append(text);
+        } else if self.panel_focused() && self.panel.forum.find.editing() {
             self.panel.forum.find.append(text);
         } else if self.editing_reader() && !self.panel.reader.busy && !self.recording_note() {
             self.panel.reader.append(text);
         }
     }
     pub(crate) fn edit_reading_key(&mut self, key: Key, mods: Mods) {
-        if self.panel.forum.find.editing() {
+        if self.panel.title.is_some() {
+            self.title_key(key, mods);
+        } else if self.panel.forum.find.editing() {
             self.panel.find_edit(key, mods)
         } else if self.panel.reader.confirming() {
             if mods.is_empty() && self.reader_control_allowed(&Control::ReadKey(key)) {
