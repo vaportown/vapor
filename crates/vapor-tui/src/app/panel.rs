@@ -1008,6 +1008,20 @@ impl TuiState {
 }
 
 impl TuiState {
+    /// A pinned app remains visible and clickable while typing or moving
+    /// through the conversation. Only advertise keys the panel will receive.
+    fn panel_shortcuts(&self) -> bool {
+        self.panel.focused && !self.replying()
+    }
+
+    fn panel_hint<'a>(&self, focused: &'a str, unfocused: &'a str) -> &'a str {
+        if self.panel_shortcuts() {
+            focused
+        } else {
+            unfocused
+        }
+    }
+
     fn panel_item(
         &self,
         frame: &mut Frame,
@@ -1075,7 +1089,13 @@ impl TuiState {
                 self.panel_item(frame, add, Control::ReturnToTurn, back, false);
             }
         } else {
-            self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
+            let add_label =
+                if self.replying() || panel.reader.editing() || panel.forum.find.editing() {
+                    " Apps"
+                } else {
+                    " + Apps"
+                };
+            self.panel_item(frame, add, Control::Add, add_label, panel.picker.is_some());
         }
         let mut x = area.x;
         let muted = Style::new().fg(color(surface::MUTED));
@@ -1128,7 +1148,12 @@ impl TuiState {
                     false,
                 );
             }
-            if area.width >= 24 && panel.return_to_turn.is_none() {
+            if area.width >= 24
+                && panel.return_to_turn.is_none()
+                && !self.replying()
+                && !panel.reader.editing()
+                && !panel.forum.find.editing()
+            {
                 frame.render_widget(
                     Line::styled(if panel.focused { "Esc back" } else { "v Tabs" }, muted),
                     Rect::new(area.x + 16, y, area.width - 16, 1),
@@ -1188,7 +1213,13 @@ impl TuiState {
                         };
                     };
                     if let Some(view) = &panel.forum.thread {
-                        view.draw(frame, body, None, panel.forum_request().is_some());
+                        view.draw(
+                            frame,
+                            body,
+                            None,
+                            panel.forum_request().is_some(),
+                            self.panel_shortcuts(),
+                        );
                     } else if panel.forum.rows.is_empty() {
                         let text = if panel.forum.loaded {
                             "No threads here yet"
@@ -1229,8 +1260,22 @@ impl TuiState {
                     panel.files.draw(self, frame, body);
                 } else if tab.app == App::Custom && self.apps_directory.is_some() {
                     let lines = panel.custom.as_ref().map_or_else(
-                        || vec!["Enter opens your app library.".into()],
-                        |page| page.tab_lines(usize::from(body.height), &panel.content_offset),
+                        || {
+                            vec![
+                                self.panel_hint(
+                                    "Enter opens your app library.",
+                                    "Open app library",
+                                )
+                                .into(),
+                            ]
+                        },
+                        |page| {
+                            page.tab_lines(
+                                usize::from(body.height),
+                                &panel.content_offset,
+                                self.panel_shortcuts(),
+                            )
+                        },
                     );
                     frame.render_widget(
                         Paragraph::new(lines.into_iter().map(Line::raw).collect::<Vec<_>>()),

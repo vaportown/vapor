@@ -171,7 +171,7 @@ impl TuiState {
             area,
             links,
             Control::Citation,
-            self.panel.focused && !self.replying(),
+            self.panel_shortcuts(),
         )
     }
 

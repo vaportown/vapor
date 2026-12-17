@@ -5442,7 +5442,11 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
     state.finish_panel(&read, display(id.clone()));
     let page = checkpoint(&state, 54, "file-preview.svg");
     assert!(
-        page.contains("Second review.") && page.contains("Open copy"),
+        page.contains("Second review.")
+            && page.contains("Open copy")
+            && page.contains("Save copy")
+            && !page.contains("s Save copy")
+            && !page.contains("o Open copy"),
         "{page}"
     );
     assert!(state.panel_request(now, true).is_none());
@@ -5462,7 +5466,9 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
     state.handle_key(KeyCode::Char('v'));
     let expanded = session_frame(&state);
     assert!(
-        expanded.contains("Open copy") && expanded.contains("Esc back"),
+        expanded.contains("o Open copy")
+            && expanded.contains("s Save copy")
+            && expanded.contains("Esc back"),
         "{expanded}"
     );
     for _ in 0..5 {
@@ -5941,6 +5947,16 @@ fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
     reading_reply(&mut state, now, "/v1/notes/list", |_| {
         Some(json!({"notes":[]}))
     });
+    state.handle_key(KeyCode::Char('v'));
+    let unfocused = checkpoint(&state, 30, "personal-note-pinned.svg");
+    assert!(
+        unfocused.contains("Meeting")
+            && unfocused.contains("Note")
+            && !unfocused.contains("w Note")
+            && !unfocused.contains("n Meeting"),
+        "{unfocused}"
+    );
+    state.handle_key(KeyCode::Char('v'));
     let empty = checkpoint(&state, 30, "personal-note-list.svg");
     assert!(
         empty.contains("w Note") && empty.contains("n Meeting"),
@@ -6213,6 +6229,10 @@ fn cancelling_or_refusing_a_pasted_link_preserves_the_draft_without_refreshing_l
             kept.contains(notice)
                 && kept.contains("https://example.org/cove")
                 && kept.contains("Beach")
+                && kept.contains("Auto-save")
+                && !kept.contains("a Auto-save")
+                && !kept.contains("/ Find")
+                && !kept.contains("v Tabs")
                 && !kept.contains("Cove"),
             "{kept}"
         );
@@ -6958,18 +6978,14 @@ fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
     };
     finish(&mut state, Action::Preview, None, true);
     let ready = checkpoint(&state, 54, "music-ready.svg");
-    for line in [
-        "Night Bus",
-        "Model A",
-        "1.0 MiB",
-        "Enter play",
-        "s Project",
-        "w WAV",
-    ] {
+    for line in ["Night Bus", "Model A", "1.0 MiB", "Play", "Project", "WAV"] {
         assert!(ready.contains(line), "{ready}");
     }
+    for hint in ["Enter play", "s Project", "w WAV"] {
+        assert!(!ready.contains(hint), "{ready}");
+    }
     assert!(state.panel_request(now, true).is_none());
-    click_label(&mut state, &ready, "play");
+    click_label(&mut state, &ready, "Play");
     finish(
         &mut state,
         Action::Play,
@@ -6977,7 +6993,14 @@ fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
         true,
     );
     let opened = checkpoint(&state, 54, "music-play.svg");
-    assert!(opened.contains("Opened ./vapor-example.wav"), "{opened}");
+    for label in [
+        "Opened ./vapor-example.wav",
+        "Enter play",
+        "s Project",
+        "w WAV",
+    ] {
+        assert!(opened.contains(label), "{opened}");
+    }
     state.handle_key(KeyCode::Char('s'));
     finish(
         &mut state,
@@ -7159,6 +7182,10 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     assert!(
         unfocused.contains("Links · Trip")
             && unfocused.contains("Next")
+            && unfocused.contains("Search")
+            && unfocused.contains("Threads")
+            && !unfocused.contains("/ Search")
+            && !unfocused.contains("Esc threads")
             && !unfocused.contains("l Links")
             && !unfocused.contains("F7"),
         "{unfocused}"

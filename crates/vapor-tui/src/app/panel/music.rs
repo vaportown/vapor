@@ -124,13 +124,17 @@ impl Shared {
             } else if self.pair(Action::Preview).is_none() {
                 "Ask your agent to pin a saved take."
             } else {
-                "Take unavailable · r refresh"
+                state.panel_hint("Take unavailable · r refresh", "Take unavailable")
             };
             self.draw_content(frame, body, vec![Line::styled(hint, muted)]);
             return;
         };
         let detail = track.audio_bytes.map_or_else(
-            || "Audio unavailable · r refresh".to_string(),
+            || {
+                state
+                    .panel_hint("Audio unavailable · r refresh", "Audio unavailable")
+                    .to_string()
+            },
             |bytes| {
                 format!(
                     "WAV · {:.1} MiB · opens a local copy",
@@ -161,9 +165,12 @@ impl Shared {
             return;
         }
         for (action, label) in [
-            (Action::Play, "Enter play"),
-            (Action::ExportProject, "s Project"),
-            (Action::ExportAudio, "w WAV"),
+            (Action::Play, state.panel_hint("Enter play", "Play")),
+            (
+                Action::ExportProject,
+                state.panel_hint("s Project", "Project"),
+            ),
+            (Action::ExportAudio, state.panel_hint("w WAV", "WAV")),
         ] {
             if track.audio_bytes.is_none() && action != Action::ExportProject {
                 continue;
