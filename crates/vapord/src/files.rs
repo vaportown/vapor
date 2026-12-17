@@ -25,8 +25,10 @@ use vapor_files::{
     library::{Admission, Library},
     manifest,
 };
+pub(crate) const PREVIEW_FEATURE: &str = "files-preview-person-v1";
 pub(crate) mod capture;
 mod journal;
+mod nearby;
 #[cfg(feature = "paired-file-preview")]
 pub mod paired_preview;
 mod service;
@@ -150,6 +152,10 @@ pub(crate) fn routes(guard: Arc<Guard>, rule: HostRule) -> Router<DaemonState> {
     Router::new()
         .route("/files", get(list).post(upload))
         .route("/files/status", get(status))
+        .route(
+            "/files/preview",
+            post(nearby::read).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/files/purge/confirm", post(confirm))
         .route("/files/{id}", get(read).delete(trash))
         .route("/files/{id}/meta", get(meta))

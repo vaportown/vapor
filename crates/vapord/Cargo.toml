@@ -9,6 +9,8 @@ repository.workspace = true
 description = "Local Vapor daemon for coding-agent session supervision, quota routing, and PR shepherding."
 
 [features]
+# The shared runtime requests this capability. Standalone hosts default to off.
+paired-session-input = []
 # Host and viewer integration only. The network router does not expose previews.
 paired-file-preview = ["vapor-files/sealed-files", "vapor-app-core/sealed-files"]
 

@@ -14,6 +14,7 @@ pub mod library;
 pub mod manifest;
 mod objects;
 pub use objects::{Audit, Facts, Staged, backup};
+pub mod preview;
 pub mod screening;
 #[cfg(feature = "sealed-files")]
 pub mod sealed;

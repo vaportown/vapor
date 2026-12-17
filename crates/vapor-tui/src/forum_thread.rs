@@ -131,7 +131,7 @@ impl ThreadView {
                 crate::forum_panel::clean(&post.body, true)
             };
             let reading = if !partial && within_budget && !post.body.contains("```vapor-view-v1") {
-                let doc = Document::read(&post.body);
+                let doc = Document::forum(&post.body);
                 doc.changes(&source).then_some(doc)
             } else {
                 None

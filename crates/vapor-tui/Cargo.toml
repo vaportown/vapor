@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 vapor-app-core.workspace = true
+vapor-library.workspace = true
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-os.workspace = true

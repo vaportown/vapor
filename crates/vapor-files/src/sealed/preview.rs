@@ -9,13 +9,14 @@ use super::{
     Digest, Epoch, Error, Object, PREVIEW_BLOCK, Result,
     crypto::{Blocks, Scope, random, sha256},
 };
-use crate::{FileKind, objects::hex, open_for_import, screening};
+pub use crate::preview::PreviewKind;
+use crate::{objects::hex, open_for_import};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use vapor_os::import_file::{FileVersion, file_version};
 use zeroize::Zeroizing;
 
-const MEMORY: u64 = 4 << 20;
+const MEMORY: u64 = crate::preview::MAX_BYTES;
 const IDLE: u64 = 15 * 60;
 const HARD: u64 = 2 * 60 * 60;
 const REFERENCES: usize = 256;
@@ -36,12 +37,6 @@ pub trait PairAuthority {
 /// Host policy checks this exact session and approved target on every read.
 pub trait PreviewAuthority: PairAuthority {
     fn permitted(&self, pair: &Pairing, file: &Path) -> bool;
-}
-
-#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum PreviewKind {
-    Text,
-    Png,
 }
 
 #[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -254,22 +249,8 @@ impl Previews {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(Error::Invalid)?;
-        match kind {
-            PreviewKind::Text => {
-                if std::str::from_utf8(&snapshot).is_err() || snapshot.contains(&0) {
-                    return Err(Error::Invalid);
-                }
-                if let Some(hold) = screening::screen(FileKind::Page, name, bytes, &snapshot[..])? {
-                    return Err(Error::SecretHeld(hold));
-                }
-            }
-            PreviewKind::Png => {
-                if !snapshot.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-                    || !snapshot.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
-                {
-                    return Err(Error::Invalid);
-                }
-            }
+        if let Some(hold) = kind.screen(name, &snapshot).map_err(|_| Error::Invalid)? {
+            return Err(Error::SecretHeld(hold));
         }
         let ticket = PreviewTicket {
             pair,

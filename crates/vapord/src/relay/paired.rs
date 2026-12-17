@@ -3,6 +3,7 @@
 
 //! Only this host's current signed-in pairing can carry a paired Sessions view.
 pub(in crate::relay) mod browser;
+pub(crate) mod input;
 pub(crate) mod notifications;
 
 use super::{CloudConfig, RelayConfig, cloud_config_path, relay_transport};
@@ -109,6 +110,9 @@ pub(super) async fn features(state: &DaemonState, cfg: &RelayConfig) -> Vec<&'st
             PAIRED_FUEL_READ_FEATURE,
             notifications::FEATURE,
         ];
+        if cfg!(feature = "paired-session-input") {
+            features.push(vapor_proto::session_input::paired::FEATURE);
+        }
         if vapor_os::browser_channel::supported() {
             features.push(BROWSER_VIEW_FEATURE);
         }
@@ -271,6 +275,7 @@ pub(super) struct Watch {
 pub(super) enum Request {
     View(Incoming),
     Notification(notifications::Incoming),
+    Input(Box<input::Incoming>),
 }
 
 impl Request {
@@ -278,6 +283,11 @@ impl Request {
     // operations so a new view cannot be missed by a second list in the relay.
     pub(super) fn decode(kind: Option<&str>, text: &str) -> Option<Self> {
         match kind? {
+            "paired_session_input"
+                if cfg!(feature = "paired-session-input") && text.len() <= 8192 =>
+            {
+                serde_json::from_str(text).ok().map(Self::Input)
+            }
             "paired_notification" if text.len() <= 32 * 1024 => {
                 serde_json::from_str(text).ok().map(Self::Notification)
             }
@@ -289,6 +299,7 @@ impl Request {
 
     pub(super) async fn answer(self, state: &DaemonState, cfg: &RelayConfig) -> Option<String> {
         match self {
+            Self::Input(message) => input::handle(state, cfg, *message).await,
             Self::View(view) => answer(state, cfg, view).await,
             Self::Notification(message) => notifications::handle(state, cfg, message).await,
         }

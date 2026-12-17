@@ -42,7 +42,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub const MAX_REFS: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 8192;
 pub const SYNC_BLOCK: usize = 1 << 20;
-pub const PREVIEW_BLOCK: usize = 1 << 18;
+pub const PREVIEW_BLOCK: usize = crate::preview::BLOCK_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

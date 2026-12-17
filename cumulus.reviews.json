@@ -134,8 +134,8 @@
   "files.session": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The wrapper import, session boundaries and host restart checks from 856eb0d5 still apply. Only the reply socket test changed. It now runs in an isolated process. All three local reply tests passed. A duplicate descriptor kept the socket in place until closed. The next launch reclaimed it and left other sockets and files intact.",
-    "fingerprint": "821ff9b217b94b5e930090bc935795aeaa09b80483772004b79965d703813008"
+    "evidence": "The private wrapper imported Markdown and PNG and read the exact stored content. The person-only preview source reconfirmed each current selection and refused a different wrapper or digest. A second session could not use the original ID. After restarting the host, the original session recovered access with its own credential. Separate unit checks revoked a grant between blocks and withheld a document whose later page failed screening.",
+    "fingerprint": "93eb9e6d59e756617738b0167804894929595572c9140281b2df23fd96268168"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Ran the Forum cases and the read-forum and scroll-terminal journeys, including the first and second page, Tab for source and Escape back to the same thread title. Traced Enter and the bracket keys to the selected thread and the host cursor. The Plugins focus change leaves those actions in Forum. Confirmed the source toggle for complete Mission briefs and the answer callbacks in the Mac and iPhone views at Vapor 0.14.65.",
-    "fingerprint": "9745fbf4a0d2674a6b90e45e0798b5517f1a067aa49cddfdc63967170e82a337"
+    "evidence": "All 16 Forum scenarios in the terminal session suite passed with the new original close path. The path releases temporary session readers and hit targets on leaving a turn. Forum still enters the selected thread, pages with brackets, toggles its source, and returns to the same title. The wheel, project change, 70000-line post and stale thread targets passed. No change to the previously verified Mac and phone readers.",
+    "fingerprint": "493ec81eb6b690dad041c03a414cebae3c5bb5b39f64bd7e5acd95fc1c02292f"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -194,14 +194,14 @@
   "health.native-approval": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The prior 9f57c26e hook exercise on 062de4a2 covered both clients, local rules, judge decisions, 62-second replies with an 80-second timeout, cancellation and a fresh request. I rechecked the unchanged deadline and shared-judge paths with the native hook, late result, cancellation and silent-judge tests. The endpoint credited one approval and no terminal timings. I repeated the consent case 512 times. With the sole worker busy, the queued write finished before drain returned. Two stalled writes consumed one 750 ms deadline in paused time.",
-    "fingerprint": "afee7456f702858303d1cff23506db121faa69f8753434e8b20dbac1d55c2a61"
+    "evidence": "The native hook and deadline code tested in 9f57c26e is unchanged by this candidate. I traced the full terminal or fixed-cause branch and repeated the unchanged approval tests for hook ownership, missing capability, judge expiry and the private mailbox. The decision predicate mutation now also breaks this claim.",
+    "fingerprint": "4db9791228dfd4af9b7e70824ab1b7c5feb70cbabbf65f798e1e860b36170739"
   },
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "With ten reply delays from 0.1 to 127 seconds, each handoff recorded one start and sent one follow-up. Four overdue answers updated the same attempt. Concurrent synthetic sessions reported 140 switches, including seven second refusals. Observer tests covered a busy database at startup, the 15 ms retry limit and opt-out. Terminal tests kept a purchase question in a long reply and saved a larger answer without reviewing it. Parser tests checked complete requests across the 512 KiB and 2 MiB windows and required matching Antigravity steps. Verified that second, tenth, hundredth and millisecond timestamps use the upper bound only to withhold replay. Compared outcomes with the local report and documentation. The initial three cases for an appended service quota and two long goals failed before the fixes and passed afterward. A newer user request in the full log now vetoes review. Verified 8 of 8 brief Codex writers with one review and one follow-up versus 0 of 4 before. Both logs had to remain stable and end in complete records. A further four trials with rapid redraws each produced one follow-up. In six steering trials the first build continued through three approval holds. The fix kept every instruction or withheld review. Four trials reached needs_person, one exceeded the character limit and only the unrestricted control continued. All six saved the request and answer. The receipt tests reject extra instructions even when the last line matches. The weekly meter hid all three test refusals before the change. Both layouts and a message-only error switched once after it. A bare meter, an old notice and a queued question did not. Verified the question counter, shortcut and idle editor against working, historical and malformed controls. Tested two and three column gutters. After merging the Mission idle checks, a saved bundle still permits an idle alert once delivery is confirmed. The slow writer can update the existing observation without another submission. Reproduced the low allowance meter with the word only, and checked both question indents above it. The 45 terminal cases include a full answer before the preview, a newer private request, silent catch-up, the Opus retry and Codex approvals. Replayed transitions to idle hidden within one read before admission, paste and Enter. The 36 focused checks kept title changes and genuinely delayed first echoes working. Regression tests included a clear followed by the same draft and a question erased immediately before the next synchronized update. All 36 checks passed across input and terminal activity. Reproduced the stopped wait on an incomplete echo and verified that a short prefix alone never allows a second Enter. The short-prefix API preserves the original threshold for every other reader. Verified a working screen following a clear in the same terminal read. A clear vetoes a retry but the final state can still acknowledge the original submission.",
-    "fingerprint": "df0eef54a8ae3bac37807ad58edfc8c6032a68445f033901f25da16e507cb7ca"
+    "evidence": "With ten reply delays from 0.1 to 127 seconds, each handoff recorded one start and sent one follow-up. Four overdue answers updated the same attempt. Concurrent synthetic sessions reported 140 switches, including seven second refusals. Observer tests covered a busy database at startup, the 15 ms retry limit and opt-out. Terminal tests kept a purchase question in a long reply and saved a larger answer without reviewing it. Parser tests checked complete requests across the 512 KiB and 2 MiB windows and required matching Antigravity steps. Verified that second, tenth, hundredth and millisecond timestamps use the upper bound only to withhold replay. Compared outcomes with the local report and documentation. The initial three cases for an appended service quota and two long goals failed before the fixes and passed afterward. A newer user request in the full log now vetoes review. Verified 8 of 8 brief Codex writers with one review and one follow-up versus 0 of 4 before. Both logs had to remain stable and end in complete records. A further four trials with rapid redraws each produced one follow-up. In six steering trials the first build continued through three approval holds. The fix kept every instruction or withheld review. Four trials reached needs_person, one exceeded the character limit and only the unrestricted control continued. All six saved the request and answer. The receipt tests reject extra instructions even when the last line matches. The weekly meter hid all three test refusals before the change. Both layouts and a message-only error switched once after it. A bare meter, an old notice and a queued question did not. Verified the question counter, shortcut and idle editor against working, historical and malformed controls. Tested two and three column gutters. After merging the Mission idle checks, a saved bundle still permits an idle alert once delivery is confirmed. The slow writer can update the existing observation without another submission. Reproduced the low allowance meter with the word only, and checked both question indents above it. The 45 terminal cases include a full answer before the preview, a newer private request, silent catch-up, the Opus retry and Codex approvals. Replayed transitions to idle hidden within one read before admission, paste and Enter. The 36 focused checks kept title changes and genuinely delayed first echoes working. Regression tests included a clear followed by the same draft and a question erased immediately before the next synchronized update. All 36 checks passed across input and terminal activity. Reproduced the stopped wait on an incomplete echo and verified that a short prefix alone never allows a second Enter. The short-prefix API preserves the original threshold for every other reader. Verified a working screen following a clear in the same terminal read. A clear vetoes a retry but the final state can still acknowledge the original submission. After merging the phone input changes, checked the delivery module against the same PTY prompts. The standalone module is tracked as a source of recovery behavior. Both versions of Cumulus ran all 1864 edits.",
+    "fingerprint": "b3cdce1577a5f8175923a7f41d4309bee7dea7a90bd627061ce4b2b56a3dacc4"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "With Trail 0.6.12 and a temporary daemon, reproduced the Codex render placeholder on the previous binary. Verified that the revised excerpt describes three attachments, that expansion keeps the original text and that withdrawal closes access. Checked the same caption fallback for local digest failures. Selection, helper input and automatic consent are unchanged.",
-    "fingerprint": "b9be67ae2f73230d84defc9eeadd74525d348eab57c29e3bdc252158a2951f04"
+    "evidence": "The packaged synthetic automatic run retained a local excerpt for a malformed first turn and the verified second turn despite conflicting chapter fields, without another call or a change to chapter text. Three ordinary turns produced two chapters. All 32 diagram labels reached the helper. A pending Codex placeholder followed its captions and the original retained all three media bodies. Manual publication, revised source rejection, consent withdrawal and usage settlement passed with Trail 0.6.12.",
+    "fingerprint": "0a976fa2f969bc3184e8ee6ca83253aa54f400e6cdb0878d5842a0208e4faa17"
   },
   "history.import": {
     "assessment": "supported",
@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion did not restore it. Existing grants skip new prompts. Six private note addresses required a local choice. Reviewed the integrated queue guard from #609. Accepted replies and steers require unchanged consent at enqueue and settlement. Pending, cancelled and duplicate operations do not capture.",
-    "fingerprint": "88585fb67a83c9cabf2b8a558b3905db758c308cb8810f4b07ce2bd7ee61980a"
+    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links.",
+    "fingerprint": "1f8038902fd2dc8081a3fda485e1b81ea0e9fe06ecb305800a396c1e81b6087a"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -446,8 +446,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the synthetic host test saved personal text and replayed its receipt, rejected a mixed transcript and body, and omitted meeting links. A session could neither read the private link nor list it. The 30-column Notes journey opened a draft, ignored F2 in a personal note, and retried the same save after a lost receipt. Local authorization still applies before list, read and save.",
-    "fingerprint": "89db3f120fcf148a4b35d91f5e7943bdfaed8a7c73c7944a776582f6ec0532c8"
+    "evidence": "On the combined 0.7.52 tree, two store tests and six host tests covered replaying and removing a 32000-line transcript, metadata-only lists and wrong subjects. Personal writing captured only on first save. A mixed transcript and body failed. Meeting links stayed private. A session could neither list nor read the private link. Local authorization gates list, read and save. The 30-column journey kept the draft through a lost receipt and ignored F2 in a personal note. Opening a Links chip and returning preserved the turn, scroll position and draft. An address mismatch withheld content.",
+    "fingerprint": "03ee7a8dc5d9db01695b0f2a967dd4ebb5cdb3df9ad48a6723e2124de0d3cece"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -500,14 +500,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Installed native bytes were 28,334,352 GNU and 30,933,376 musl on x86-64 (run 50077501354), and 25,492,400 musl on ARM (run 50071976871). Both archive paths call the same check. Using hard-linked commands and a separate host on every target, the exact runtime, combined and Trail limits passed and one byte over each failed. Both release_limits tests passed, including the guide and the separate 6.25 MiB Trail limit.",
-    "fingerprint": "ca6d4acc8d2b90d112a46879e33877e2261e795668fb3a192c9f3c8235f415fc"
+    "evidence": "Run 50082072997 measured 18,645,336 runtime bytes and 25,557,936 installed bytes on Linux ARM64 musl. Confirmed installed caps match #613 for all targets, matched the guide, accepted each exact runtime, installed and Trail ceiling, and separately rejected one byte over each cap for all four targets.",
+    "fingerprint": "d29c738f2565f42ed7350956b008fdfa9588a66791580ae7d6085cc9e50c367f"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Traced the Linux release step through check-budgets.sh and runtime-sizes.py. Compared the guide with the two ceilings of 9 and 12 MiB after run 50076653117 measured 8.760471 and 11.929867 MiB. Tested the original measurement helper on standalone 100 and 150 byte programs with 0, 1, 2, 31, 32, 99 and 100 bytes saved. Each charge retained the odd byte and subtracted half the even savings. The combined image and five byte plugin totals matched.",
-    "fingerprint": "5a1812e55569416f5988ea5af301caefb7da3cf041aae724293eee66d90ddc3d"
+    "evidence": "Measured separately in Linux Fast CI 50065600038 and 50074737268, the CLI reached 8.824738 MiB and the daemon reached 12.009758 MiB. Applied the two script limits to the combined guide and checked the two source values and the edit fixtures. The combined package remains subject to the same measurements.",
+    "fingerprint": "738af870a135f1447f7b64113e6f796cd9fcc0089c16e739168c2bf37aa14e7a"
   },
   "reset.background": {
     "assessment": "supported",

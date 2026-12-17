@@ -28,6 +28,7 @@ Use vapor files ls to check which files this session can read.
   vapor files ls --json [--after <id>]       Read one page of accessible files
   vapor files meta <id>                     Show size, digest, name and type as JSON
   vapor files cat <id>
+  vapor files preview --stdin               Check or read one block for a nearby Files preview
   vapor files path <id>
   vapor files pin <id>
   vapor files unpin <id>
@@ -49,6 +50,7 @@ enum Action {
     Catalog(Option<FileId>),
     Meta(FileId),
     Cat(FileId),
+    Preview,
     Path(FileId),
     Change(Method, FileId, &'static str),
     Status,
@@ -103,6 +105,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
     match words.as_slice() {
         [] | ["--help" | "-h" | "help"] => Ok(Action::Help),
         ["status"] => Ok(Action::Status),
+        ["preview", "--stdin"] => Ok(Action::Preview),
         ["export", "--to", dir] => Ok(Action::Export(dir.into())),
         ["add", file] => Ok(Action::Add(file.into(), file_type(Path::new(file)).0)),
         ["add", file, "--kind", k] => Ok(Action::Add(file.into(), kind(k)?)),
@@ -296,9 +299,32 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         println!("{HELP}");
         return Ok(0);
     }
+    if matches!(action, Action::Preview) {
+        use std::io::Read;
+        crate::client::local_history_home("Nearby Files previews")?;
+        let mut input = Vec::new();
+        io::stdin()
+            .take(4097)
+            .read_to_end(&mut input)
+            .map_err(|_| "Cannot read preview selection")?;
+        if input.is_empty() || input.len() > 4096 {
+            return Err("Invalid preview selection".into());
+        }
+        let bytes = crate::sessions_view::person_view_bytes("/v2/files/preview", &input)
+            .await
+            .map_err(|_| "Cannot verify this session and file for preview")?;
+        if bytes.len() > vapor_files::preview::BLOCK_BYTES {
+            return Err("Invalid preview block".into());
+        }
+        io::stdout()
+            .lock()
+            .write_all(&bytes)
+            .map_err(|_| "Cannot write preview block")?;
+        return Ok(0);
+    }
     let client = Client::from_env().await?;
     match action {
-        Action::Help => unreachable!(),
+        Action::Help | Action::Preview => unreachable!(),
         Action::Add(path, kind) => {
             let name = path
                 .file_name()
@@ -409,6 +435,19 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn preview_uses_only_bounded_standard_input() {
+        assert!(matches!(command("preview --stdin"), Ok(Action::Preview)));
+        for invalid in [
+            "preview",
+            "preview /path",
+            "preview --stdin /path",
+            "preview --url",
+        ] {
+            assert!(command(invalid).is_err());
+        }
     }
 
     #[test]

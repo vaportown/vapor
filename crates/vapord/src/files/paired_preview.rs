@@ -5,9 +5,7 @@
 //! Run on a blocking worker. A host-owned reference never crosses the link.
 //! No route, grant issuer, pairing secret or user consent is installed here.
 
-use super::{
-    Caller, DaemonState, FileId, FileKind, Service, has_uncleared_hold, manifest, session_may_see,
-};
+use super::{Caller, DaemonState, FileId, Service, has_uncleared_hold, manifest, session_may_see};
 use std::path::{Path, PathBuf};
 use vapor_app_core::sealed_files::PreviewTransport;
 use vapor_files::sealed::{
@@ -82,26 +80,10 @@ impl ApprovedRead {
         {
             return Err(Error::Denied);
         }
-        let permitted = match self.kind {
-            PreviewKind::Text => {
-                matches!(
-                    row.mime.as_str(),
-                    "text/plain" | "text/markdown" | "application/json"
-                ) && matches!(
-                    row.kind,
-                    FileKind::Markdown
-                        | FileKind::Transcript
-                        | FileKind::Page
-                        | FileKind::Value
-                        | FileKind::Other
-                )
-            }
-            PreviewKind::Png => row.kind == FileKind::Image && row.mime == "image/png",
-        };
-        if !permitted {
+        if PreviewKind::for_file(&row) != Some(self.kind) {
             return Err(Error::Denied);
         }
-        if row.bytes == 0 || row.bytes > 4 << 20 {
+        if row.bytes == 0 || row.bytes > vapor_files::preview::MAX_BYTES {
             return Err(Error::Limit);
         }
         if row.sha256.len() != 64

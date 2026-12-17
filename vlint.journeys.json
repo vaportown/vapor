@@ -46,6 +46,16 @@
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
+    "nearby-file-source": {
+      "title": "Read a session file for a nearby preview",
+      "start": "An isolated host and a registered wrapper own a synthetic Markdown document and a one-pixel PNG.",
+      "steps": [
+        {"action":"Confirm a selection and request a block of the document and image.","expect":"Confirmation returns no content. The blocks match the originals byte for byte."},
+        {"action":"Change the wrapper or file digest and retry.","expect":"The host refuses both requests without returning any file content."}
+      ],
+      "run":["python3","scripts/test-session-approval.py","target/debug"],
+      "sources":["scripts/test-session-approval.py","crates/vapor/src/file_cli.rs","crates/vapord/src/files/nearby.rs","crates/vapor-files/src/preview.rs"]
+    },
     "mission-lifecycle": {
       "title": "Start a Mission and return after a Forum answer",
       "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",
@@ -225,6 +235,24 @@
         {"action":"Open a reply with a video followed by an image.","expect":"The video has a label and a Save copy action. Preview is absent.","image":"original-video.svg"},
         {"action":"Move to the image before the video save fails.","expect":"The image keeps its caption and preview control.","image":"original-video-next.svg"},
         {"action":"Receive a matching long reply and image.","expect":"An attachment label, full response and reply control are visible.","image":"original-open.svg"},
+        {"action":"Open a cited reply.","expect":"The chip offers a guide and another reference.","image":"chip-open.svg"},
+        {"action":"Scroll to the end.","expect":"Guide and its source fit above the last line.","image":"chip-turn.svg"},
+        {"action":"Click Guide.","expect":"Links offers a single Back control and the list. Pin and move shortcuts stay hidden.","image":"chip-reader.svg"},
+        {"action":"Choose Back.","expect":"The same reply and reading position return.","image":"chip-return.svg"},
+        {"action":"Press F7 and widen.","expect":"Map stays selected.","image":"chip-wide.svg"},
+        {"action":"Press l without host access.","expect":"Retry replaces the reading.","image":"chip-offline.svg"},
+        {"action":"Reconnect and press r.","expect":"The cited PDF page opens.","image":"chip-pdf.svg"},
+        {"action":"Press Esc, /, bv+ and all four arrows.","expect":"Search keeps bv+ and shows editing controls. Back stays clickable without a keyboard shortcut.","image":"chip-search.svg"},
+        {"action":"Press Esc once.","expect":"The list stays open. Search closes.","image":"chip-search-cancelled.svg"},
+        {"action":"Open search again and type b.","expect":"The search accepts the letter and offers Back by click.","image":"chip-search-back.svg"},
+        {"action":"Click Back during search.","expect":"Map remains selected.","image":"chip-pdf-return.svg"},
+        {"action":"Press i.","expect":"The reply draft is still intact.","image":"chip-draft.svg"},
+        {"action":"Open the original again.","expect":"The first chip shows its source.","image":"chip-start.svg"},
+        {"action":"Receive the right ID with a different address.","expect":"No text appears from the unrelated record.","image":"chip-refused.svg"},
+        {"action":"Switch hosts during lookup.","expect":"The late reply cannot cross hosts.","image":"chip-changed.svg"},
+        {"action":"Open a confirmed turn with a saved Guide address.","expect":"The guide chip identifies the source.","image":"chip-withdraw-start.svg"},
+        {"action":"Open the guide, withdraw the summary, then receive the late article.","expect":"The article and temporary reader stay closed.","image":"chip-withdrawn.svg"},
+        {"action":"Press i to resume the draft.","expect":"The unsent reply remains in the session.","image":"chip-withdraw-draft.svg"},
         {"action":"Read a reply containing a complete Vapor file ID.","expect":"Pin file offers a preview without opening the file automatically.","image":"original-file.svg"},
         {"action":"Pin the file but lose access before preview.","expect":"The Files tab offers refresh while the original reply stays readable.","image":"original-file-unavailable.svg"},
         {"action":"Choose refresh after access returns.","expect":"The selected file opens above the same reply without opening a system app.","image":"original-file-back.svg"},
@@ -458,7 +486,7 @@
         {"action":"Clear the handoff without starting work.","expect":"Vapor shows the saved path, asks you to check delivery and sends nothing else."},
         {"action":"Repaint the draft after a logged reply. Try its first paint after Enter.","expect":"Vapor recognizes the reply without a second Enter or a request to resubmit."},
         {"action":"Keep the draft visible, then edit and submit it.","expect":"Vapor sends one Enter and warns before showing idle. Your work clears the warning."},
-        {"action":"Let Claude consume Enter before showing the draft. Keep log and status unchanged.","expect":"Vapor sends one separate Enter."},
+        {"action":"Delay Claude’s echo until after Enter. Try clipping it, then shortening a longer draft.","expect":"Only a stable first echo with unchanged log and status permits a retry."},
         {"action":"Start work while a retry sits in the editor.","expect":"The draft stays untouched."},
         {"action":"Add a harness before or after the wait notice. Repeat with a reset alone.","expect":"The pane stays open. Vapor counts one refusal and sends one handoff."},
         {"action":"Hit another limit on the first replacement.","expect":"The next harness gets the original request and answer. The picker spends no reset or quota."},
@@ -493,7 +521,7 @@
         {"action":"Replace the admitted editor with a draft.","expect":"Vapor preserves it and shows the saved handoff path."}
       ],
       "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","moves_to_a_new_harness","waits_at_the_limit","limit_menu_yields_to_input","claude_menu_after_a_submitted_turn","claude_menu_allows_a_fresh_submission","codex_warning","codex_question","continuation_enter","replaced_continuation","continues_a_turn","follows_up_after","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","original_fails_during_admission","message_only_error_can_confirm","a_clean_exit_during_admission","a_rewrite_with_the_same_size","real_pty_rechecks_a_","redeems_one_reset","limit_dialog_with_native","claude_rechecks","claude_recaps_a_limit","antigravity_quota","retains_an_untyped_handoff","reports_an_unsent_handoff","sends_the_handoff_with_an_enter","gemini_limit_leaves_a_changed_draft"],
-      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/swap/admission.rs","crates/vapor/src/swap/recap.rs","crates/vapor/src/swap/availability.rs","crates/vapor/src/swap/limit.rs","crates/vapor/src/swap/limit_input.rs","crates/vapor/src/swap/delivery.rs","crates/vapor/src/swap/health.rs","crates/vapor-core/src/followup.rs","crates/vapor/src/followup.rs","crates/vapor/src/autopilot.rs","crates/vapor-vt/src/dialog.rs","crates/vapor-providers/src/completed_turn.rs","crates/vapor-providers/src/questions.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/codex.rs","crates/vapor-providers/src/codex/turn_status.rs","crates/vapor-providers/src/claude.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
+      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/swap/admission.rs","crates/vapor/src/swap/recap.rs","crates/vapor/src/swap/availability.rs","crates/vapor/src/swap/limit.rs","crates/vapor/src/swap/limit_input.rs","crates/vapor/src/swap/delivery.rs","crates/vapor/src/swap/prompt.rs","crates/vapor/src/swap/health.rs","crates/vapor-core/src/followup.rs","crates/vapor/src/followup.rs","crates/vapor/src/autopilot.rs","crates/vapor-vt/src/dialog.rs","crates/vapor-providers/src/completed_turn.rs","crates/vapor-providers/src/questions.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/codex.rs","crates/vapor-providers/src/codex/turn_status.rs","crates/vapor-providers/src/claude.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
     },
     "inspect-pool": {
       "title": "Check harness readiness and the active session",
@@ -539,12 +567,19 @@
       "start": "A synthetic host supplies cards, post fragments, and a long thread.",
       "steps": [
         {"action":"In a session, open Forum and scroll into the trip plan.","expect":"The first visible line shows the trail markers.","image":"forum-panel-scroll.svg"},
+        {"action":"Press F7 and click the previous citation before repaint.","expect":"Guide replaces Trip without opening the stale link.","image":"forum-citation-next.svg"},
+        {"action":"Press l to open the saved guide after host access is lost.","expect":"The reader offers retry and Back.","image":"forum-citation-lost.svg"},
+        {"action":"Press b, then return to the first citation with F7.","expect":"The Forum scroll position and selected citation return before cycling.","image":"forum-citation-return.svg"},
         {"action":"Click Search and paste quiet cove.","expect":"Text is the default and typing sends no request.","image":"forum-panel-search.svg"},
         {"action":"Press Enter.","expect":"Only matching posts in this project appear.","image":"forum-panel-text.svg"},
         {"action":"Click Meaning to include local semantic matches.","expect":"The panel shows the search mode and the same phrase.","image":"forum-panel-meaning.svg"},
         {"action":"Disable semantic search, refresh, and select result five.","expect":"The panel names the text fallback and keeps results navigable.","image":"forum-panel-fallback.svg"},
         {"action":"Open that post and receive another post by mistake.","expect":"The unrelated post stays hidden and Enter retries.","image":"forum-panel-missing.svg"},
         {"action":"Retry and receive the requested post.","expect":"The reader jumps to the matching passage while the session reply stays visible.","image":"forum-panel-passage.svg"},
+        {"action":"Click the Harbor citation in the matched post.","expect":"The saved PDF opens at the cited second page.","image":"forum-citation-pdf.svg"},
+        {"action":"Narrow the terminal to 30 columns.","expect":"The cited page and Back remain visible.","image":"forum-citation-compact.svg"},
+        {"action":"Press Esc.","expect":"The Links list opens in the temporary tab.","image":"forum-citation-list.svg"},
+        {"action":"Click Back.","expect":"The same search passage is visible in Forum.","image":"forum-citation-match.svg"},
         {"action":"Press End in the matching post.","expect":"The last line and PgDn more are visible.","image":"forum-panel-match-end.svg"},
         {"action":"Scroll past the end of the matching page.","expect":"The next replies replace this page. PgUp leads back to the search match.","image":"forum-panel-more.svg"},
         {"action":"Press PgUp at the first reply.","expect":"The reader returns to the last lines of the page that contained the match.","image":"forum-panel-return.svg"},
