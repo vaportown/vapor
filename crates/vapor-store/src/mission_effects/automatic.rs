@@ -149,6 +149,16 @@ impl VaporStore {
         inner.conn.with_tx(|db| {
             db.exec_batch(include_str!("../digest_calls.sql"))?;
             db.exec_batch(include_str!("../automatic_summaries.sql"))?;
+            // Retrying a save after a lost response must preserve the original
+            // opt-in time, pending sessions and any matching in-flight work.
+            let existing = policy(db, host, now)?;
+            if existing.enabled
+                && existing.source == source
+                && existing.daily_microfuel == daily * 1_000_000
+                && existing.per_turn_microfuel == turn * 1_000_000
+            {
+                return Ok(existing);
+            }
             db.execute_cached("DELETE FROM automatic_summary_queue WHERE host=?1", &[host.into()])?;
             db.execute_cached("DELETE FROM _vapor_mission_summaries WHERE host=?1", &[host.into()])?;
             db.execute_cached(
@@ -422,4 +432,47 @@ fn late_turn_keeps_the_entire_retry_window_after_catchup_and_capacity_waits() {
         .unwrap();
     wait(now + 3600);
     assert_eq!(db.auto_summary_status(host, now).unwrap().used_microfuel, 0);
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn replaying_enabled_settings_preserves_consent_and_pending_work_until_a_real_change() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let host = "fixture";
+    let set =
+        |source, daily, turn, now| db.set_auto_summary(host, source, daily, turn, now).unwrap();
+    let first = set("all", 20, 2, 10);
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .execute_cached(
+            "INSERT INTO events(source,type,class,time,received,host,subject,trust,data)
+         VALUES('test','session.ended','state',11,11,'fixture','session/replay','internal','{}')",
+            &[],
+        )
+        .unwrap();
+    let job = db.next_summary(host, 11).unwrap().unwrap();
+    db.finish_summary(&job, Progress::Capacity, 11).unwrap();
+    let again = set("all", 20, 2, 12);
+    assert_eq!((again.since, again.epoch), (first.since, first.epoch));
+    assert!(db.next_summary(host, 70).unwrap().is_none());
+    let retry = db.next_summary(host, 71).unwrap().unwrap();
+    assert_eq!(retry.record, job.record);
+    assert_eq!(retry.seq, job.seq);
+    db.finish_summary(&retry, Progress::Next, 71).unwrap();
+    let mut previous = first;
+    for (source, daily, turn, now) in [
+        ("all", 21, 2, 72),
+        ("all", 21, 1, 73),
+        ("claude", 21, 1, 74),
+        ("off", 0, 0, 75),
+        ("claude", 21, 1, 76),
+    ] {
+        let next = set(source, daily, turn, now);
+        assert_eq!((next.since, next.epoch), (now, previous.epoch + 1));
+        assert!(db.next_summary(host, now).unwrap().is_none());
+        previous = next;
+    }
 }

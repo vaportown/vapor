@@ -20,10 +20,7 @@ use ratatui::{
 use serde::Deserialize;
 use std::{cell::RefCell, sync::Arc};
 use vapor_proto::{
-    chapters::{
-        ChapterQuery, ChapterSummary, FAILED_TURN, INTERRUPTED_TURN, SessionSummaries, TurnQuery,
-        TurnSummary,
-    },
+    chapters::{ChapterQuery, ChapterSummary, SessionSummaries, TurnQuery, TurnSummary},
     surface,
 };
 
@@ -73,7 +70,7 @@ impl SessionSource {
 
 impl History {
     fn original(&self, turn: &TurnSummary) -> Option<TurnQuery> {
-        if matches!(turn.summary.as_str(), FAILED_TURN | INTERRUPTED_TURN) {
+        if !vapor_proto::chapters::has_original(&turn.summary) {
             return None;
         }
         let query = TurnQuery {
@@ -651,5 +648,32 @@ impl Reader {
             }
             state.record(region, target);
         }
+    }
+}
+
+// spec[verify summary.reader.disclosure]
+#[test]
+fn historical_statuses_have_no_original_even_with_a_valid_turn_identity() {
+    use vapor_proto::chapters::{FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
+
+    let history = History {
+        state: "ready".into(),
+        host_id: "desk".into(),
+        task_id: "sample".into(),
+        session_id: Some("wrap".into()),
+        trail_session_id: "codex:22635b11502532f4bbc60355".into(),
+        source: "supplied_digests".into(),
+        chapters: Vec::new(),
+        latest_turn: None,
+    };
+    let mut turn = TurnSummary {
+        turn: 1,
+        exchange_id: "e_000000000000000000000001".into(),
+        summary: "Updated the layout.".into(),
+    };
+    assert!(history.original(&turn).is_some());
+    for status in [FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN] {
+        turn.summary = status.into();
+        assert!(history.original(&turn).is_none());
     }
 }

@@ -1935,6 +1935,11 @@ fn latest_mission_summary_requires_current_consent_and_never_enters_the_journal(
         let view = read_mission(&db, 101);
         assert_eq!(view.last_summary.as_deref(), accepted.then_some(summary));
         assert_eq!(view.last_result, Some(input.result.clone()));
+        if source != "off" {
+            let saved = db.set_auto_summary(HOST, source, 10, 1, 101).unwrap();
+            assert_eq!(saved.since, since);
+            assert_eq!(read_mission(&db, 101).last_summary, view.last_summary);
+        }
         assert_eq!(
             db.mission_run(HOST, &run.id).unwrap().unwrap().checkpoint,
             Some(input)
