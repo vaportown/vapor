@@ -477,10 +477,18 @@ pub fn encode_kitty_png(
 /// send graphical commands to a plain terminal, including on panic or exit.
 #[derive(Default)]
 pub(crate) struct Overlay {
+    viewport: ratatui::layout::Rect,
     images: std::collections::BTreeMap<u32, (KittyImage, Vec<ratatui::layout::Rect>)>,
 }
 
 impl Overlay {
+    pub(crate) fn for_viewport(viewport: ratatui::layout::Rect) -> Self {
+        Self {
+            viewport,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn place(&mut self, image: &KittyImage, rect: ratatui::layout::Rect) {
         if !rect.is_empty() {
             self.images
@@ -494,8 +502,12 @@ impl Overlay {
     pub(crate) fn changes(&self, previous: &Self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
+        // Ratatui clears the screen on autoresize. Kitty can lose the image
+        // data as well as placements, including ones that haven't moved.
+        // Compare drawn areas because a resize can precede its input event.
+        let intact = self.viewport == previous.viewport;
         for (&id, old) in &previous.images {
-            let next = self.images.get(&id);
+            let next = self.images.get(&id).filter(|_| intact);
             if next != Some(old) {
                 // Lowercase removes placements. Uppercase also frees image data.
                 let which = if next.is_some_and(|(img, _)| img == &old.0) {
@@ -507,7 +519,7 @@ impl Overlay {
             }
         }
         for (&id, current) in &self.images {
-            let old = previous.images.get(&id);
+            let old = previous.images.get(&id).filter(|_| intact);
             if old == Some(current) {
                 continue;
             }
@@ -555,6 +567,41 @@ pub fn encode_osc8_link(url: &str, label: &str) -> String {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn resize_retransmits_even_stationary_marks_once_after_the_screen_clear() {
+        use crate::{TuiState, provider_marks::Mark, ui::kitty_overlay};
+        let mut state = TuiState::new(
+            Default::default(),
+            GraphicsMode::KittyGraphics,
+            "Rex",
+            "Local",
+        );
+        for y in [5, 7] {
+            state.frame.borrow_mut().provider_marks.push(Mark {
+                x: 2,
+                y,
+                provider: vapor_proto::ProviderKind::Claude,
+                selected: false,
+            });
+        }
+        let mut previous = Overlay::default();
+        for (width, height) in [(96, 21), (108, 21), (108, 24), (96, 21)] {
+            let area = Rect::new(0, 0, width, height);
+            let frame = kitty_overlay(&state, area);
+            let commands = frame.changes(&previous);
+            assert_eq!(commands.matches("a=T,").count(), 1, "{area:?}");
+            assert_eq!(commands.matches("a=p,").count(), 1);
+            assert!(!commands.contains("d=A"));
+            assert!(kitty_overlay(&state, area).changes(&frame).is_empty());
+            previous = frame;
+        }
+        state.graphics_mode = GraphicsMode::UnicodeTruecolor;
+        let plain = kitty_overlay(&state, Rect::new(0, 0, 96, 21));
+        assert_eq!(plain.changes(&previous).matches("d=I,").count(), 1);
+        let resized = kitty_overlay(&state, Rect::new(0, 0, 108, 21));
+        assert!(resized.changes(&plain).is_empty());
+    }
 
     #[test]
     fn overlay_transfers_once_and_cleans_only_our_placements() {
