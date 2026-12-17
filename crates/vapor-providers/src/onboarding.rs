@@ -3,11 +3,14 @@
 
 //! Relates local native accounts discovered during import and prevents duplicate seats.
 use crate::native_codex_display::{NativeCodexDisplay, ProfileStamp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use vapor_core::PoolLedger;
 use vapor_core::lease::provider_readiness;
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, ImportAccountsResponse, ImportInventoryRow,
+    AccountId, AccountReadiness, AccountRecord, HostId, ImportAccountsResponse, ImportInventoryRow,
     ImportSource, ImportStatus, ProviderKind,
 };
 
@@ -45,6 +48,7 @@ pub struct AppliedImport {
 pub struct EnrollmentScan {
     accounts: Vec<AccountRecord>,
     revisions: BTreeMap<AccountId, u64>,
+    host_id: Option<HostId>,
 }
 
 impl EnrollmentScan {
@@ -52,14 +56,182 @@ impl EnrollmentScan {
         Self {
             accounts: ledger.accounts().cloned().collect(),
             revisions: ledger.account_revisions(),
+            host_id: None,
+        }
+    }
+
+    pub fn for_host(ledger: &PoolLedger, host_id: HostId) -> Self {
+        Self {
+            accounts: ledger.accounts().cloned().collect(),
+            revisions: ledger.account_revisions(),
+            host_id: Some(host_id),
         }
     }
 
     pub fn discover(self, home: &std::path::Path) -> LocalAccountInventory {
-        let mut inventory = discover_local_inventory(home, &self.accounts);
+        let loaded_host = self
+            .host_id
+            .or_else(|| crate::host_identity::load_host_id(home));
+        let mut inventory =
+            discover_local_inventory_for_host(home, &self.accounts, loaded_host.as_ref());
         inventory.enrollment_revisions = Some(self.revisions);
         inventory
     }
+}
+
+fn include_enrolled_local_codex(
+    accounts: &mut Vec<AccountRecord>,
+    existing: &[AccountRecord],
+    host_id: Option<&HostId>,
+    hostname: &str,
+) {
+    let mut seen_ids: BTreeSet<AccountId> = accounts.iter().map(|r| r.id.clone()).collect();
+    let mut seen_codex_clean: BTreeSet<String> = accounts
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Codex)
+        .filter_map(|r| r.config_dir.as_deref())
+        .map(|d| clean_path(d).to_owned())
+        .collect();
+    let mut seen_codex_canon: BTreeSet<PathBuf> = accounts
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Codex)
+        .filter_map(|r| r.config_dir.as_deref())
+        .filter_map(|d| Path::new(d).canonicalize().ok())
+        .collect();
+
+    for row in existing {
+        if row.provider != ProviderKind::Codex
+            || is_retired_managed_codex(row)
+            || row.readiness == AccountReadiness::SignedOut
+            || !crate::host_identity::local_enrollment(row, host_id, hostname)
+            || seen_ids.contains(&row.id)
+        {
+            continue;
+        }
+        let Some(raw_dir) = row.config_dir.as_deref() else {
+            continue;
+        };
+        let cleaned = clean_path(raw_dir);
+        if cleaned.is_empty() || seen_codex_clean.contains(cleaned) {
+            continue;
+        }
+        let canon = Path::new(raw_dir).canonicalize().ok();
+        if canon.as_ref().is_some_and(|p| seen_codex_canon.contains(p)) {
+            continue;
+        }
+        seen_ids.insert(row.id.clone());
+        seen_codex_clean.insert(cleaned.to_owned());
+        if let Some(p) = canon {
+            seen_codex_canon.insert(p);
+        }
+        accounts.push(AccountRecord {
+            facets: Default::default(),
+            id: row.id.clone(),
+            label: row.label.clone(),
+            provider: ProviderKind::Codex,
+            host_id: row.host_id.clone(),
+            pinned_host: row.pinned_host.clone(),
+            config_dir: row.config_dir.clone(),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: row.supports_images,
+        });
+    }
+    accounts.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+fn probe_codex_logins(
+    accounts: &[AccountRecord],
+    existing: &[AccountRecord],
+    bin: &str,
+    host_id: Option<&HostId>,
+    hostname: &str,
+    same_user: bool,
+) -> Vec<(
+    Option<ProfileStamp>,
+    Option<crate::codex_rpc::OnboardingLogin>,
+)> {
+    let multiple_codex = accounts
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Codex)
+        .count()
+        > 1;
+    let retired_active = existing.iter().any(|row| {
+        crate::host_identity::local_enrollment(row, host_id, hostname) && retired_in_use(row)
+    });
+
+    let mut stamps: Vec<Option<ProfileStamp>> = vec![None; accounts.len()];
+    let mut tasks: Vec<(usize, &Path, bool)> = Vec::new();
+    for (idx, record) in accounts.iter().enumerate() {
+        if record.provider != ProviderKind::Codex {
+            continue;
+        }
+        let Some(raw_dir) = record.config_dir.as_deref() else {
+            continue;
+        };
+        let path = Path::new(raw_dir);
+        stamps[idx] = ProfileStamp::read(path);
+        if same_user {
+            // A former alias can be the last profile on disk. Its email alone
+            // cannot clear the block, even when there is no peer left to scan.
+            let compare = multiple_codex
+                || (existing.iter().any(|row| {
+                    row.provider == ProviderKind::Codex
+                        && row.config_dir.as_deref().map(clean_path) == Some(clean_path(raw_dir))
+                        && needs_verified_seat(&provider_readiness(row))
+                }) && !retired_active);
+            tasks.push((idx, path, compare));
+        }
+    }
+
+    let mut logins: Vec<Option<crate::codex_rpc::OnboardingLogin>> =
+        (0..accounts.len()).map(|_| None).collect();
+    if !tasks.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let next = AtomicUsize::new(0);
+        let workers = tasks.len().min(4);
+        let worker_results: Vec<Vec<(usize, Option<crate::codex_rpc::OnboardingLogin>)>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let pos = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&(idx, path, compare)) = tasks.get(pos) else {
+                                    break;
+                                };
+                                let remaining = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_secs(5));
+                                let login = (!remaining.is_zero())
+                                    .then(|| {
+                                        crate::codex_rpc::onboarding_login(
+                                            bin, path, compare, remaining,
+                                        )
+                                    })
+                                    .flatten();
+                                local.push((idx, login));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+        for chunk in worker_results {
+            for (idx, login) in chunk {
+                logins[idx] = login;
+            }
+        }
+    }
+
+    stamps.into_iter().zip(logins).collect()
 }
 
 /// Read the declared local profile sources. Other machines' directories and
@@ -68,16 +240,20 @@ pub fn discover_local_inventory(
     home: &std::path::Path,
     existing: &[AccountRecord],
 ) -> LocalAccountInventory {
-    use crate::codex_rpc;
-    use std::path::Path;
-    use std::time::{Duration, Instant};
+    let loaded_host = crate::host_identity::load_host_id(home);
+    discover_local_inventory_for_host(home, existing, loaded_host.as_ref())
+}
+
+// spec[impl harness.identity.not-fungible]
+fn discover_local_inventory_for_host(
+    home: &Path,
+    existing: &[AccountRecord],
+    host_id: Option<&HostId>,
+) -> LocalAccountInventory {
     let mut out = LocalAccountInventory::default();
-    let accounts = crate::import::discover_local_accounts(home);
-    let multiple_codex = accounts
-        .iter()
-        .filter(|r| r.provider == ProviderKind::Codex)
-        .count()
-        > 1;
+    let hostname = crate::host_identity::local_hostname();
+    let mut accounts = crate::import::discover_local_accounts(home);
+    include_enrolled_local_codex(&mut accounts, existing, host_id, &hostname);
     let bin = std::env::var("VAPOR_CODEX_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -89,10 +265,11 @@ pub fn discover_local_inventory(
         .cloned()
         .collect();
     let claude_deadline = Instant::now() + Duration::from_secs(6);
-    let mut codex_deadline = None;
     let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
+    let mut codex_results =
+        probe_codex_logins(&accounts, existing, &bin, host_id, &hostname, same_user);
     let root = home.join(".config/vapor/profiles");
-    for mut record in accounts {
+    for (idx, mut record) in accounts.into_iter().enumerate() {
         let path = record.config_dir.as_deref().map(Path::new);
         let managed_by_vapor = path.is_some_and(|p| p.starts_with(&root));
         let mut key = None;
@@ -108,31 +285,10 @@ pub fn discover_local_inventory(
                 .flatten();
             record.readiness = crate::claude_auth::readiness(status.as_ref());
         }
-        if record.provider == ProviderKind::Codex
-            && let Some(path) = path
-        {
-            let remaining = codex_deadline
-                .get_or_insert_with(|| Instant::now() + Duration::from_secs(10))
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(5));
+        if record.provider == ProviderKind::Codex && path.is_some() {
             // Native helpers consult the OS user's keychain. When inspecting another home,
             // report the candidate without attributing the current user's login to it.
-            let stamp = ProfileStamp::read(path);
-            let login = if same_user && !remaining.is_zero() {
-                // A former alias can be the last profile on disk. Its email alone
-                // cannot clear the block, even when there is no peer left to scan.
-                let compare = multiple_codex
-                    || (existing.iter().any(|row| {
-                        row.provider == ProviderKind::Codex
-                            && row.config_dir == record.config_dir
-                            && needs_verified_seat(&provider_readiness(row))
-                    }) && !existing.iter().any(|row| {
-                        row.host_id.is_none() && row.pinned_host.is_none() && retired_in_use(row)
-                    }));
-                codex_rpc::onboarding_login(&bin, path, compare, remaining)
-            } else {
-                None
-            };
+            let (stamp, login) = std::mem::take(&mut codex_results[idx]);
             if let Some(login) = login {
                 key = login.identity;
                 login_hint = Some(login.email.to_lowercase());
@@ -167,14 +323,46 @@ use crate::trail::valid_account_key as digest;
 const DUPLICATE_SEAT: &str = "Duplicate provider seat";
 const UNVERIFIED_SEAT: &str = "Local seat identity unavailable";
 const RECHECK_SEAT: &str = "Checking local login";
+const RECHECK_SEAT_SINCE: &str = "vapor.recheck_seat_since";
+/// Maximum time a verified Codex harness stays deferred in `Checking local login`
+/// when a restricted peer fails to report its login.
+pub const RECHECK_SEAT_FALLBACK_SECS: u64 = 300;
 
 pub fn duplicate_readiness(state: &AccountReadiness) -> bool {
     matches!(state, AccountReadiness::Limited { reason, .. } if reason == DUPLICATE_SEAT)
 }
 
+pub fn rechecking_seat(state: &AccountReadiness) -> bool {
+    matches!(state, AccountReadiness::Limited { reason, .. } if reason == RECHECK_SEAT)
+}
+
 fn needs_verified_seat(state: &AccountReadiness) -> bool {
     duplicate_readiness(state)
         || matches!(state, AccountReadiness::Limited { reason, .. } if reason == UNVERIFIED_SEAT)
+}
+
+fn set_recheck_facet(
+    ledger: &mut PoolLedger,
+    id: &AccountId,
+    since: Option<u64>,
+) -> Option<AccountRecord> {
+    let mut row = ledger.get_account(id)?.clone();
+    let changed = match since {
+        Some(ts) => {
+            let next = serde_json::json!(ts);
+            let same = row.facets.get(RECHECK_SEAT_SINCE) == Some(&next);
+            if !same {
+                row.facets.insert(RECHECK_SEAT_SINCE.into(), next);
+            }
+            !same
+        }
+        None => row.facets.remove(RECHECK_SEAT_SINCE).is_some(),
+    };
+    if !changed {
+        return None;
+    }
+    ledger.upsert_account(row);
+    ledger.get_account(id).cloned()
 }
 
 fn blocked_until(row: &AccountRecord, now: u64) -> Option<u64> {
@@ -211,6 +399,7 @@ pub fn defer_early_recovery(
     {
         return false;
     }
+    set_recheck_facet(ledger, id, Some(now_secs));
     ledger.observe_account_readiness(
         id,
         AccountReadiness::Limited {
@@ -311,7 +500,19 @@ impl LocalAccountInventory {
             {
                 checked.insert(id.clone());
                 if c.identity.is_none() {
-                    uncertain.insert(id, c.login.clone());
+                    let unblocked_unavailable = c.reason.as_deref() == Some("unavailable")
+                        && ledger.get_account(&id).is_some_and(|r| {
+                            !vapor_core::ranking::operator_hold(&r.readiness)
+                                && blocked_until(r, now_secs).is_none()
+                                && matches!(
+                                    provider_readiness(r).as_ref(),
+                                    AccountReadiness::Limited { reason, .. }
+                                        if reason == "Local login unavailable"
+                                )
+                        });
+                    if !unblocked_unavailable {
+                        uncertain.insert(id, c.login.clone());
+                    }
                 }
             }
         }
@@ -436,7 +637,8 @@ impl LocalAccountInventory {
                     && *readiness != next
                     && let Some(updated) = ledger.observe_account_readiness(&id, next)
                 {
-                    changed.push(updated);
+                    let final_row = set_recheck_facet(ledger, &id, None).unwrap_or(updated);
+                    changed.push(final_row);
                 }
                 id = other.clone();
                 (ImportStatus::Alias, Some("duplicate".into()))
@@ -491,33 +693,60 @@ impl LocalAccountInventory {
                         && prior.provider == ProviderKind::Codex
                         && record.provider == ProviderKind::Codex
                     {
-                        let readiness = provider_readiness(prior);
+                        let readiness = provider_readiness(prior).into_owned();
+                        let recheck_since = prior
+                            .facets
+                            .get(RECHECK_SEAT_SINCE)
+                            .and_then(|v| v.as_u64());
                         // A missing or inconclusive comparison cannot clear a prior block.
-                        let rechecking = matches!(readiness.as_ref(),
-                            AccountReadiness::Limited { reason, .. } if reason == RECHECK_SEAT);
+                        let rechecking = rechecking_seat(&readiness);
                         let needs_identity = rechecking || needs_verified_seat(&readiness);
                         // Only a previously eligible login can reuse the initial
                         // distinct-email check. Duplicate seats need a verified key.
                         let distinct_native = rechecking
                             && login.is_some()
                             && record.readiness == AccountReadiness::Ready;
+                        let no_email_collision = login.is_some()
+                            && uncertain
+                                .iter()
+                                .all(|(peer, hint)| peer == &id || hint.as_ref() != login.as_ref());
+                        let fallback_expired = rechecking
+                            && !retired_lease_active
+                            && record.readiness == AccountReadiness::Ready
+                            && no_email_collision
+                            && recheck_since.is_some_and(|since| {
+                                now_secs.saturating_sub(since) >= RECHECK_SEAT_FALLBACK_SECS
+                            });
                         let recovered = needs_identity
                             && (rechecking || !retired_lease_active)
-                            && complete_comparison
-                            && (identity.is_some() || distinct_native);
+                            && ((complete_comparison && (identity.is_some() || distinct_native))
+                                || fallback_expired);
                         if reason.is_none() && needs_identity && !recovered {
                             reason = Some("unavailable".into());
                         }
                         let refresh_native = prior.config_dir == record.config_dir
                             && (recovered
-                                || *readiness == AccountReadiness::Ready
-                                || matches!(readiness.as_ref(), AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
-                        if refresh_native
-                            && *readiness != record.readiness
-                            && let Some(updated) =
+                                || readiness == AccountReadiness::Ready
+                                || matches!(&readiness, AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
+                        if refresh_native && readiness != record.readiness {
+                            if let Some(updated) =
                                 ledger.observe_account_readiness(&id, record.readiness)
+                            {
+                                let final_row =
+                                    set_recheck_facet(ledger, &id, None).unwrap_or(updated);
+                                changed.push(final_row);
+                            }
+                        } else if rechecking
+                            && !recovered
+                            && recheck_since.is_none()
+                            && let Some(stamped) = set_recheck_facet(ledger, &id, Some(now_secs))
                         {
-                            changed.push(updated);
+                            changed.push(stamped);
+                        } else if !rechecking
+                            && recheck_since.is_some()
+                            && let Some(cleaned) = set_recheck_facet(ledger, &id, None)
+                        {
+                            changed.push(cleaned);
                         }
                     }
                 } else {

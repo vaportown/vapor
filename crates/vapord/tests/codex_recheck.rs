@@ -1,0 +1,419 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+// spec[verify harness.identity.not-fungible]
+#[cfg(unix)]
+#[test]
+fn probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_recheck() {
+    use std::{env, fs, path::PathBuf, process::Command};
+    use vapor_core::PoolLedger;
+    use vapor_core::contracts::RoutingPolicy;
+    use vapor_core::lease::provider_readiness;
+    use vapor_proto::{
+        AccountId, AccountReadiness, AccountRecord, BasisPoints, HostId, PoolSnapshot,
+        ProviderKind, QuotaWindow, UsageSnapshot,
+    };
+    use vapord::state::DaemonState;
+
+    const CHILD: &str = "VAPOR_FIXTURE_DAEMON_RECHECK";
+    let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
+        let tempdir = tempfile::Builder::new()
+            .prefix("vapor-daemon-recheck-")
+            .tempdir()
+            .unwrap();
+        let home = tempdir.path().to_path_buf();
+        for rel in [
+            ".codex",
+            ".config/vapor/profiles/codex/codex-5",
+            ".config/vapor/profiles/codex/codex-5-2",
+            ".local/state/custom/codex-ext/home",
+        ] {
+            fs::create_dir_all(home.join(rel)).unwrap();
+        }
+        let bin = home.join("mock-codex");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) out='{}' ;;
+    *'"method":"account/read","params":{"refreshToken":false}}')
+        out=$(cat "$CODEX_HOME/account.json" 2>/dev/null) || exit 1 ;;
+    *'"method":"account/rateLimits/read"'*)
+        out=$(cat "$CODEX_HOME/limits.json" 2>/dev/null) || exit 1 ;;
+    *) exit 1 ;;
+    esac
+    echo "{\"id\":$id,\"result\":$out}"
+done
+"#,
+            0o700,
+        );
+        let result = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "probe_recovers_upgraded_codex_harness_with_external_peer_and_retries_stuck_recheck",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env(CHILD, &home)
+            .env("VAPOR_CODEX_BIN", bin)
+            .env("VAPOR_AGY_BIN", "/nonexistent/agy")
+            .env("VAPOR_CLAUDE_BIN", "/nonexistent/claude")
+            .status()
+            .unwrap();
+        drop(tempdir);
+        assert!(result.success());
+        return;
+    };
+
+    let now = DaemonState::now_secs();
+    let default_dir = home.join(".codex");
+    let codex_5_dir = home.join(".config/vapor/profiles/codex/codex-5");
+    let codex_5_2_dir = home.join(".config/vapor/profiles/codex/codex-5-2");
+    let ext_dir = home.join(".local/state/custom/codex-ext/home");
+
+    let write_spec =
+        |dir: &PathBuf, email: &str, seat: &str, used: u64, resets_at: u64, allowed: bool| {
+            let account = serde_json::json!({
+                "account": {
+                    "type": "chatgpt",
+                    "email": email,
+                    "planType": "promax",
+                    "workspaceName": null
+                }
+            });
+            let limits = serde_json::json!({
+                "accountId": seat,
+                "ordinaryUsageAllowed": allowed,
+                "rateLimits": {
+                    "planType": "promax",
+                    "primary": {
+                        "usedPercent": used,
+                        "windowDurationMins": 10080,
+                        "resetsAt": resets_at
+                    }
+                }
+            });
+            fs::write(
+                dir.join("account.json"),
+                serde_json::to_string(&account).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("limits.json"),
+                serde_json::to_string(&limits).unwrap(),
+            )
+            .unwrap();
+        };
+
+    fs::write(default_dir.join("config.toml"), "").unwrap();
+    write_spec(
+        &default_dir,
+        "default@example.test",
+        "seat-default",
+        97,
+        now + 450_000,
+        true,
+    );
+    write_spec(
+        &codex_5_dir,
+        "peer5@example.test",
+        "seat-5",
+        100,
+        now + 400_000,
+        false,
+    );
+    write_spec(
+        &codex_5_2_dir,
+        "upgraded@example.test",
+        "seat-5-2",
+        0,
+        now + 604_800,
+        true,
+    );
+    write_spec(
+        &ext_dir,
+        "ext@example.test",
+        "seat-ext",
+        100,
+        now + 420_000,
+        false,
+    );
+
+    let make_row =
+        |id: &str, dir: &PathBuf, readiness: AccountReadiness, used_bps: u16, resets_at: u64| {
+            AccountRecord {
+                facets: Default::default(),
+                id: AccountId(id.into()),
+                label: id.into(),
+                provider: ProviderKind::Codex,
+                host_id: None,
+                pinned_host: None,
+                config_dir: Some(dir.to_string_lossy().into_owned()),
+                readiness,
+                usage: Some(UsageSnapshot {
+                    observed_at_secs: now.saturating_sub(60),
+                    five_hour: None,
+                    weekly: Some(QuotaWindow {
+                        used: BasisPoints(used_bps),
+                        resets_at_secs: Some(resets_at),
+                        window_secs: 604_800,
+                    }),
+                    groups: Vec::new(),
+                    earned_reset_available: false,
+                }),
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: true,
+            }
+        };
+
+    // Case 1: Upgrade resets codex-5-2 early while codex:ext lives outside ~/.config/vapor/profiles.
+    let state_path = home.join(".config/vapor/pool.json");
+    let mut seed = PoolLedger::new();
+    seed.upsert_account(make_row(
+        "codex:default",
+        &default_dir,
+        AccountReadiness::Ready,
+        9_700,
+        now + 450_000,
+    ));
+    seed.upsert_account(make_row(
+        "codex:codex-5",
+        &codex_5_dir,
+        AccountReadiness::Ready,
+        10_000,
+        now + 400_000,
+    ));
+    seed.note_account_limit(&AccountId("codex:codex-5".into()), now + 400_000, now - 60)
+        .unwrap();
+    seed.upsert_account(make_row(
+        "codex:codex-5-2",
+        &codex_5_2_dir,
+        AccountReadiness::Ready,
+        10_000,
+        now + 500_000,
+    ));
+    seed.note_account_limit(
+        &AccountId("codex:codex-5-2".into()),
+        now + 500_000,
+        now - 60,
+    )
+    .unwrap();
+    seed.upsert_account(make_row(
+        "codex:ext",
+        &ext_dir,
+        AccountReadiness::Ready,
+        10_000,
+        now + 420_000,
+    ));
+    seed.note_account_limit(&AccountId("codex:ext".into()), now + 420_000, now - 60)
+        .unwrap();
+    fs::write(
+        &state_path,
+        serde_json::to_vec(&seed.snapshot(now)).unwrap(),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let state = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(state_path.clone()),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone());
+
+        let snap = state.probe_local_usage_with_home(&home).await.unwrap();
+        let upgraded = snap
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "codex:codex-5-2")
+            .unwrap();
+        assert_eq!(
+            upgraded.readiness,
+            AccountReadiness::Ready,
+            "upgraded Codex harness must return to Ready on the same probe pass"
+        );
+
+        // Case 2: Harnesses already stuck in "Checking local login" (both directly and beneath
+        // temporary_readiness) must recover automatically on a subsequent probe pass.
+        let mut stuck_seed = PoolLedger::new();
+        stuck_seed.upsert_account(make_row(
+            "codex:default",
+            &default_dir,
+            AccountReadiness::Ready,
+            9_700,
+            now + 450_000,
+        ));
+        let stuck_5 = make_row(
+            "codex:codex-5",
+            &codex_5_dir,
+            AccountReadiness::Ready,
+            10_000,
+            now + 400_000,
+        );
+        stuck_seed.upsert_account(stuck_5);
+        stuck_seed
+            .note_account_limit(&AccountId("codex:codex-5".into()), now + 400_000, now - 60)
+            .unwrap();
+        stuck_seed
+            .observe_account_readiness(
+                &AccountId("codex:codex-5".into()),
+                AccountReadiness::Limited {
+                    resets_at_secs: None,
+                    reason: "Checking local login".into(),
+                },
+            )
+            .unwrap();
+        stuck_seed.upsert_account(make_row(
+            "codex:codex-5-2",
+            &codex_5_2_dir,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: "Checking local login".into(),
+            },
+            0,
+            now + 604_800,
+        ));
+        stuck_seed.upsert_account(make_row(
+            "codex:ext",
+            &ext_dir,
+            AccountReadiness::Ready,
+            10_000,
+            now + 420_000,
+        ));
+        stuck_seed.note_account_limit(&AccountId("codex:ext".into()), now + 420_000, now - 60);
+
+        let stuck_path = home.join(".config/vapor/pool-stuck.json");
+        let snap_stuck: PoolSnapshot = stuck_seed.snapshot(now);
+        fs::write(&stuck_path, serde_json::to_vec(&snap_stuck).unwrap()).unwrap();
+
+        let state2 = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(stuck_path),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone());
+        let after = state2.probe_local_usage_with_home(&home).await.unwrap();
+        let row_5_2 = after
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "codex:codex-5-2")
+            .unwrap();
+        assert_eq!(row_5_2.readiness, AccountReadiness::Ready);
+        let row_5 = after
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "codex:codex-5")
+            .unwrap();
+        assert_eq!(
+            provider_readiness(row_5).as_ref(),
+            &AccountReadiness::Ready,
+            "recheck trapped beneath temporary_readiness must also recover"
+        );
+
+        // Case 3: A transient peer failure on pass 1 defers into "Checking local login", and
+        // pass 2 retries the seat comparison automatically without requiring a fresh quota change.
+        let mut retry_seed = PoolLedger::new();
+        retry_seed.upsert_account(make_row(
+            "codex:default",
+            &default_dir,
+            AccountReadiness::Ready,
+            9_700,
+            now + 450_000,
+        ));
+        retry_seed.upsert_account(make_row(
+            "codex:codex-5",
+            &codex_5_dir,
+            AccountReadiness::Ready,
+            10_000,
+            now + 400_000,
+        ));
+        retry_seed
+            .note_account_limit(&AccountId("codex:codex-5".into()), now + 400_000, now - 60)
+            .unwrap();
+        retry_seed.upsert_account(make_row(
+            "codex:codex-5-2",
+            &codex_5_2_dir,
+            AccountReadiness::Ready,
+            10_000,
+            now + 500_000,
+        ));
+        retry_seed
+            .note_account_limit(
+                &AccountId("codex:codex-5-2".into()),
+                now + 500_000,
+                now - 60,
+            )
+            .unwrap();
+        retry_seed.upsert_account(make_row(
+            "codex:ext",
+            &ext_dir,
+            AccountReadiness::Held {
+                reason: "pause".into(),
+            },
+            10_000,
+            now + 420_000,
+        ));
+        let retry_path = home.join(".config/vapor/pool-retry.json");
+        fs::write(
+            &retry_path,
+            serde_json::to_vec(&retry_seed.snapshot(now)).unwrap(),
+        )
+        .unwrap();
+
+        fs::rename(
+            ext_dir.join("account.json"),
+            ext_dir.join("account.json.bak"),
+        )
+        .unwrap();
+        let state3 = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(retry_path),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone());
+        let pass1 = state3.probe_local_usage_with_home(&home).await.unwrap();
+        let row_pass1 = pass1
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "codex:codex-5-2")
+            .unwrap();
+        assert_eq!(
+            row_pass1.readiness,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: "Checking local login".into(),
+            }
+        );
+
+        fs::rename(
+            ext_dir.join("account.json.bak"),
+            ext_dir.join("account.json"),
+        )
+        .unwrap();
+        let pass2 = state3.probe_local_usage_with_home(&home).await.unwrap();
+        let row_pass2 = pass2
+            .accounts
+            .iter()
+            .find(|a| a.id.0 == "codex:codex-5-2")
+            .unwrap();
+        assert_eq!(
+            row_pass2.readiness,
+            AccountReadiness::Ready,
+            "second probe pass must retry seat comparison and recover Ready"
+        );
+    });
+}
