@@ -74,6 +74,9 @@ pub(super) struct Offer {
     // At most one reply may be queued, at the head. Its idle window belongs
     // to this live offer. A replacement generation cannot claim its turns.
     reply: Option<String>,
+    // One claim consumes one idle prompt, even if the wrapper polls again
+    // before it sees the client start work. A refusal before typing releases it.
+    claimed_prompt: Option<(u64, String)>,
     poll: u64,
     prompt_revision: u64,
 }
@@ -306,6 +309,7 @@ async fn handle(
                             last: Instant::now(),
                             waiting: false,
                             reply: None,
+                            claimed_prompt: None,
                             poll: 0,
                             prompt_revision: p.prompt_revision,
                         });
@@ -380,7 +384,7 @@ impl Offer {
                 Ok(answer(Availability {
                     target: self.target.clone(),
                     prompt_revision: self.prompt_revision,
-                    idle: self.idle,
+                    idle: self.idle && !self.waiting,
                     steer_turn: self.steer_turn.clone(),
                 }))
             }
@@ -456,7 +460,13 @@ impl Offer {
                 self.last = Instant::now();
                 self.poll = p.poll;
                 self.prompt_revision = p.prompt_revision;
-                self.idle = p.idle && prompt;
+                // spec[impl session.live.queue]
+                self.idle = p.idle
+                    && prompt
+                    && self
+                        .claimed_prompt
+                        .as_ref()
+                        .is_none_or(|(revision, _)| p.prompt_revision > *revision);
                 self.steer_turn = p.steer_turn.filter(|_| working);
                 let (claim, epoch) = if let Some(Steering {
                     send,
@@ -503,6 +513,9 @@ impl Offer {
                         .map_err(|_| Error::SERVICE_UNAVAILABLE)?
                         .map_err(storage)?;
                     self.reply = None;
+                    if let Some(turn) = &claim {
+                        self.claimed_prompt = Some((p.prompt_revision, turn.request_id.clone()));
+                    }
                     self.waiting = claim.is_some();
                     self.idle = claim.is_none();
                     let epoch = claim.as_ref().and_then(|turn| {
@@ -536,6 +549,14 @@ impl Offer {
             Action::Settle(done) => {
                 use vapor_library::capture::Decision;
                 let receipt = db.settle_input(&self.target, &done).map_err(storage)?;
+                if receipt.phase == Phase::Refused
+                    && self
+                        .claimed_prompt
+                        .as_ref()
+                        .is_some_and(|(_, id)| *id == receipt.request_id)
+                {
+                    self.claimed_prompt = None;
+                }
                 if self
                     .candidate
                     .as_ref()
@@ -950,6 +971,43 @@ mod tests {
                 (StatusCode::OK, Value::Null)
             );
         }
+        // spec[verify session.live.queue]
+        // The same idle prompt may appear in several polls, even after
+        // successful submission. A second message waits for a new turn.
+        let queued = |request: &str, text: &str| {
+            json!({"target":offered["target"],
+            "prompt_revision":revision, "timing":"queue", "request_id":request.repeat(16), "text":text})
+        };
+        let one = queued("61", "Check the first source.");
+        let two = queued("62", "Then check the second.");
+        for message in [&one, &two] {
+            assert_eq!(call("send", person, message).await.1["phase"], "queued");
+            assert_eq!(call("read", person, &subject).await.1["idle"], false);
+        }
+        for message in [&one, &two] {
+            let claim = call("receive", &second, &frame(true, revision)).await.1;
+            assert_eq!(claim["request_id"], message["request_id"]);
+            assert_eq!(claim["text"], message["text"]);
+            assert_eq!(
+                call("receive", &second, &frame(true, revision)).await,
+                (StatusCode::OK, Value::Null)
+            );
+            let done = json!({"request_id":message["request_id"],"observation":"submitted"});
+            assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
+            assert_eq!(
+                call("receive", &second, &frame(true, revision)).await,
+                (StatusCode::OK, Value::Null)
+            );
+            assert_eq!(
+                call("receive", &second, &frame(false, revision + 1)).await,
+                (StatusCode::OK, Value::Null)
+            );
+            revision += 2;
+        }
+        assert_eq!(
+            call("receive", &second, &frame(true, revision)).await,
+            (StatusCode::OK, Value::Null)
+        );
         // Lose a settlement. The wrapper finishes before its next poll. No
         // duplicate poll or late settlement may grant or erase another claim.
         let lost_id = "2".repeat(32);
