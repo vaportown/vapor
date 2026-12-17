@@ -2236,7 +2236,7 @@
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.0",
+      "before": "\"imageMiB\": 18.25",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -3621,7 +3621,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 24.5",
+      "before": "\"executablesMiB\": 24.75",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -8736,7 +8736,7 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 21.0",
+      "before": "\"imageMiB\": 21.25",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8750,7 +8750,7 @@
     },
     "release.musl-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 22.25",
+      "before": "\"imageMiB\": 22.5",
       "after": "\"imageMiB\": 19.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
