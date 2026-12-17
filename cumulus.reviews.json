@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. After a startup exit, four service replays each recorded one failed switch, one retry and one continuation. Only unfinished work got a follow-up. A redraw over a draft, choice or working screen suppressed the retry in terminal replays. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
-    "fingerprint": "bfe04648319a3f3238eec66d541931a22bcda8ef5051e71377f483d30b125cee"
+    "evidence": "Verified distinct counts in two shared-pool replays with six and eight clients. The older 0.7.49 and 0.7.35 reports failed on a startup retry and now read the same test stores after upgrade. A failed launch, retry and continuation counted once each. Tested migration, late correction, mismatch, privacy and capture off. A confirmed error exit and an in-place rewrite gave different switch counts on three layouts. One late receipt at 94 seconds led to one review and follow-up. A question, new work, a different editor or typing stopped further input. Compared status and screen positions on 25000 streams.",
+    "fingerprint": "d41805745cc0066c48651f48a6734a5798f45e36ed14c4e075eb9eb3198f8ad9"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -548,14 +548,14 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed the empty editor, last read of the original and switch commit. Every new launch must qualify again. A client that reported work, a draft or a choice and then cleared the screen in the same read used to cause an extra launch. Verified no retry and no input in all four terminal reproductions, including a busy report followed by idle. Split reports, resets, scrolls and interrupted frames also passed. A clean startup exit still allowed one retry. Typing or renewed activity kept the original.",
-    "fingerprint": "15b362e97f99a486f88998c873c04e21a0f535e1d3688f0b46edcdd232f13083"
+    "evidence": "Traced input, both client screens, ownership, the transcript revision and final commit. A same-size rewrite with restored mtime used to send a stale request on three layouts. All three now stopped. The original failure, clean exit, in-place rewrite and new work tests passed nine times. Only a hard refusal backed by a fresh error and a staged request survived an error exit. Signals, user input and missing evidence withdrew the switch. Probed work and idle combined in one read and work followed by a clear. Neither granted a retry.",
+    "fingerprint": "b51e0dee268f604b8169e11eeefed1ba8c97c0f89b6f71bc47b84e6ba0fbb22b"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "With two profiles the only replacement exited at startup. The hard limit and rate picker used to announce a 30-minute wait. Each now retried once and transferred one prompt. The PTY counted one limit. Another startup failure returned to the regular wait. All twelve cancellation and retry replays passed, including work, decisions and drafts hidden behind a redraw. Tests for capacity arriving before and after the wait, continued input to the original and launch directories for all three providers passed.",
-    "fingerprint": "f82a20d2156461c2b7686df9ec2bfc2a148c6ca1d2a61b51df42ecc2568643f4"
+    "evidence": "Each of eight simultaneous sessions in one pool transferred its own request and previous answer once. Four resumed and four recapped. Hard refusals and pickers each recovered from one failed launch instead of announcing a 30-minute wait. A second crash kept the regular wait. Work, typed input, choices, drafts and refusals stopped a quick retry, even after a redraw. Checked working directories for all three providers and capacity arriving before and after the wait notice.",
+    "fingerprint": "ca29afd11ab098ddf4f78a0dcedcfff9702e037bf31f9b2ec4881e10fa122dcc"
   },
   "rotation.reset": {
     "assessment": "supported",
