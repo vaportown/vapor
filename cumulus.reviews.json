@@ -301,9 +301,9 @@
   },
   "links.saved": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Replayed the 0.7.45 host with a private meeting containing a spoken address. The link list stayed empty. Verified PDF page search, full article proposal and saved revisions. The Poppler replay kept the blank second page and returned page three. The terminal showed source excerpts without a star, exposed destinations, blocked hidden confirmation and refused stale edits.",
-    "fingerprint": "322b231daee3d82423bad573633c4d8602fe1c70e04982049538b35d757427d3"
+    "date": "2026-12-17",
+    "evidence": "12c71104. The synthetic host HTTP test saved two eligible links from a submitted reply exactly once. A duplicate request, later opt-in, opt-out and failed delivery added nothing. The terminal journeys covered visible host confirmation, stale decisions, approval of competing edits, and PDF page search with fallback to text. Checked the collector skips notes from meetings.",
+    "fingerprint": "d6441a903002b7affb5113554ca8ea8287b36a0fa5a4c858ddd5e26b74bdd41d"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -440,8 +440,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed a long meeting, idempotent save and conflict, wrong subject and scoped deletion. Confirmed the local-only read checks reject a session caller, metadata lists drop transcript, and a pinned Notes tab carries a reference without its private text or meeting title. Replayed the full last page and recovered a saved note in the terminal.",
-    "fingerprint": "d09fdf731c8587cb82cfd4c6325586adbaf5b8be10a1be1ccf8c49856e941088"
+    "evidence": "12c71104. The host tests rejected session callers and a different host. A metadata-only list survived session removal and scoped deletion removed the note. The terminal retried an identical large transcript, rejected a different subject, and pinned the generic Notes title with just the note ID.",
+    "fingerprint": "bd5ef010554d9c9c296166ff1c5f8b706ddf2f40114053215e22f13d4fd4b4d1"
   },
   "panel.tabs": {
     "assessment": "supported",
