@@ -4,13 +4,26 @@ package town.vapor.apps
 
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
+
+// Wait for measured content. A listener on the window would keep a replaced
+// reader alive if Back detached it before its first layout.
+internal fun ScrollView.restoreAfterLayout(offset: () -> Int) {
+    addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+        override fun onLayoutChange(
+            view: View, left: Int, top: Int, right: Int, bottom: Int,
+            oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+        ) {
+            view.removeOnLayoutChangeListener(this)
+            scrollTo(0, offset())
+        }
+    })
+}
 
 /** Lightweight descriptions of an already loaded snapshot. Binding a row never opens it. */
 internal class AppRows {
@@ -82,12 +95,7 @@ internal class AppViewport(private val ui: NativeAppsActivity) {
                 }
             }
             if (previous != null) {
-                scroller.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
-                    override fun onGlobalLayout() {
-                        scroller.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                        scroller.scrollTo(0, top(previous.resolve(rows)) - previous.offset)
-                    }
-                })
+                scroller.restoreAfterLayout { top(previous.resolve(rows)) - previous.offset }
             }
             return header
         }
