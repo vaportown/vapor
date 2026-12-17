@@ -4728,9 +4728,16 @@ impl DaemonState {
             }) {
                 return Ok(());
             }
-            let until = ledger
-                .get_account(account_id)
-                .map(|row| limit_seen_until(row, now));
+            let row = ledger.get_account(account_id);
+            // Claude's limit menu does not name the model. When the meters put the limit
+            // on some models alone, routing already skips them on this harness, and its
+            // other models stay available.
+            if provider == ProviderKind::Claude
+                && row.is_some_and(|row| vapor_providers::claude_usage::only_model_limit(row, now))
+            {
+                return Ok(());
+            }
+            let until = row.map(|row| limit_seen_until(row, now));
             until.and_then(|until| ledger.note_account_limit(account_id, until, now))
         };
         if let Some(stored) = updated {
@@ -5143,6 +5150,7 @@ impl DaemonState {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
                 for (account, identity, native) in updated {
+                    let native_claude = native && account.provider == ProviderKind::Claude;
                     let native = native && account.provider == ProviderKind::Codex;
                     if revisions.get(&account.id).copied() != ledger.account_revision(&account.id) {
                         continue;
@@ -5179,11 +5187,23 @@ impl DaemonState {
                             AccountReadiness::Limited { reason, .. }
                                 if reason == vapor_core::ranking::LIMIT_SEEN
                         );
+                    // A limit seen in a Claude session that this pass's native meter puts
+                    // on some models alone returns the harness to routing.
+                    let clear_claude_model_limit = native_claude
+                        && current.readiness == before.readiness
+                        && crate::probe::claude_model_only_session_limit(
+                            &current.readiness,
+                            &account,
+                            now,
+                        );
                     let update_claude_readiness = account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness;
                     let mut updated = update_claude_readiness
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
+                    if clear_claude_model_limit {
+                        updated = ledger.confirm_account_quota_reset(&account.id);
+                    }
                     if clear_stale_codex_limit {
                         updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
                             ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
@@ -6995,6 +7015,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // Regression: a session that hit Claude's Fable limit put the whole harness in
+    // `Limited` until the Fable reset, although its session and all-model weekly meters
+    // had room. That kept Opus and Sonnet off a harness with half its week left.
+    #[tokio::test]
+    async fn a_limit_seen_while_only_one_claude_model_is_used_up_keeps_the_harness_ready() {
+        use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
+        let now = DaemonState::now_secs();
+        let window = |used, resets| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + resets),
+            window_secs: 604_800,
+        };
+        let usage = |all_models| UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: Some(window(1_000, 3_600)),
+            weekly: Some(window(all_models, 4 * 86_400)),
+            groups: vec![QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: Some(window(10_000, 4 * 86_400)),
+            }],
+            earned_reset_available: false,
+        };
+        for (n, all_models, limited) in [(1, 5_400, false), (2, 10_000, true)] {
+            let state = DaemonState::new(Default::default(), None, None);
+            let session = vapor_proto::SessionId(format!("s{n}"));
+            let account: AccountRecord = serde_json::from_value(serde_json::json!({
+                "id": format!("claude:test-{n}"), "provider":"claude", "label":"Test",
+                "readiness":"ready", "active_sessions":0, "active_frontier_sessions":0,
+                "supports_images":true,
+            }))
+            .unwrap();
+            let id = account.id.clone();
+            state.upsert_account(account).await.unwrap();
+            let lease = state
+                .acquire_lease(vapor_proto::AcquireLeaseRequest {
+                    session_id: session.clone(),
+                    host_id: vapor_proto::HostId("local".into()),
+                    provider: ProviderKind::Claude,
+                    tier: vapor_proto::ModelTier::Standard,
+                    exclude_accounts: vec![],
+                    allow_model_fallback: false,
+                    allow_cross_provider: false,
+                    has_queued_images: false,
+                    ttl_secs: 60,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(lease.account_id, id);
+            // The meter reading arrives while the session runs.
+            state
+                .inner
+                .ledger
+                .write()
+                .await
+                .update_account_usage(&id, usage(all_models))
+                .unwrap();
+            state
+                .note_limit_seen(&session, &id, ProviderKind::Claude)
+                .await
+                .unwrap();
+            let readiness = state.account(&id).await.unwrap().readiness;
+            if limited {
+                // With the all-model weekly allowance used up too, every model waits.
+                assert!(
+                    matches!(readiness, AccountReadiness::Limited { .. }),
+                    "{readiness:?}"
+                );
+            } else {
+                assert_eq!(readiness, AccountReadiness::Ready);
+            }
+        }
     }
 
     #[tokio::test]

@@ -112,6 +112,35 @@ pub fn model_limit(account: &AccountRecord, family: Option<&str>, now_secs: u64)
     })
 }
 
+/// Whether this Claude harness's meters put its usage limit on some models alone: the
+/// session and all-model weekly allowances have room while one or more named models have
+/// used up their weekly allowance. Routing skips those models on this harness
+/// ([`model_limit`]); its other models stay available. A meter without the all-model
+/// windows, or a model meter that does not name its models, cannot tell.
+pub fn only_model_limit(account: &AccountRecord, now_secs: u64) -> bool {
+    if account.provider != ProviderKind::Claude || account_limit(account, now_secs) {
+        return false;
+    }
+    let Some(usage) = account.usage.as_ref() else {
+        return false;
+    };
+    if usage.five_hour.is_none() && usage.weekly.is_none() {
+        return false;
+    }
+    let mut limited = usage
+        .groups
+        .iter()
+        .filter(|group| {
+            matches!(group.name.as_str(), "fable" | "opus" | "sonnet")
+                && group
+                    .weekly
+                    .as_ref()
+                    .is_some_and(|window| window_limited(window, usage.observed_at_secs, now_secs))
+        })
+        .peekable();
+    limited.peek().is_some() && limited.all(|group| !group.models.is_empty())
+}
+
 /// Parses Claude CLI's `--output-format json` payload from a zero-turn `/usage`
 /// invocation into a [`ClaudeUsageReport`].
 ///
@@ -1380,6 +1409,64 @@ mod tests {
         assert!(!window_limited(&window, observed, observed + 901));
         window.used = BasisPoints(9999);
         assert!(!window_limited(&window, observed, observed));
+    }
+
+    #[test]
+    fn only_model_limit_needs_room_in_the_all_model_windows_and_named_models() {
+        use vapor_proto::{AccountId, AccountReadiness, QuotaGroup};
+        let now = 1_000_000;
+        let window = |used| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        };
+        let mut account = AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(window(1_000)),
+                weekly: Some(window(5_400)),
+                groups: vec![QuotaGroup {
+                    name: "fable".into(),
+                    models: vec!["fable".into()],
+                    five_hour: None,
+                    weekly: Some(window(10_000)),
+                }],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        assert!(only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        // An older probe's group without model names may cover several models.
+        usage.groups[0].models.clear();
+        assert!(!only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        usage.groups[0].models = vec!["fable".into()];
+        // The all-model weekly allowance used up limits every model.
+        usage.weekly = Some(window(10_000));
+        assert!(!only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        // Without the all-model windows, nothing says the other models have room.
+        usage.weekly = None;
+        usage.five_hour = None;
+        assert!(!only_model_limit(&account, now));
+        let usage = account.usage.as_mut().unwrap();
+        // No model allowance used up: the limit is not a model's.
+        usage.weekly = Some(window(5_400));
+        usage.groups[0].weekly = Some(window(9_000));
+        assert!(!only_model_limit(&account, now));
+        account.provider = ProviderKind::Codex;
+        assert!(!only_model_limit(&account, now));
     }
 
     #[test]

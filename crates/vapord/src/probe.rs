@@ -404,6 +404,25 @@ fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow
     )
 }
 
+/// A limit seen in a Claude session that a fresh meter puts on some models alone: the
+/// harness returns to routing for its other models, and routing keeps skipping the models
+/// whose weekly allowance is used up. `fresh` carries this pass's native meter.
+pub(crate) fn claude_model_only_session_limit(
+    readiness: &vapor_proto::AccountReadiness,
+    fresh: &AccountRecord,
+    now_secs: u64,
+) -> bool {
+    matches!(
+        readiness,
+        vapor_proto::AccountReadiness::Limited { reason, resets_at_secs: Some(until) }
+            if reason == vapor_core::ranking::LIMIT_SEEN && *until > now_secs
+    ) && fresh
+        .usage
+        .as_ref()
+        .is_some_and(|u| u.observed_at_secs <= now_secs)
+        && vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
+}
+
 /// A session can limit the entire account without identifying the meter.
 /// Release it early only after seeing the capped meter's replacement. A
 /// different meter can roll over while the original limit is in force.
@@ -2040,6 +2059,55 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             assert_eq!(acc.id, AccountId(format!("claude:acct-{i}")));
         }
         let _ = fs::remove_dir_all(&home);
+    }
+
+    // Regression: harnesses already set `Limited` by a session that hit one Claude
+    // model's limit return to routing on the next native meter that shows room in the
+    // session and all-model weekly allowances.
+    #[test]
+    fn a_claude_session_limit_on_one_model_lifts_on_a_fresh_meter() {
+        use vapor_proto::QuotaGroup;
+        let now = 1_797_264_777;
+        let week = |used| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + 4 * 86_400),
+            window_secs: 604_800,
+        };
+        let limit_seen = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 4 * 86_400),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        let mut fresh = sample_account("claude:a", "a", ProviderKind::Claude);
+        fresh.readiness = limit_seen.clone();
+        fresh.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: Some(week(1_000)),
+            weekly: Some(week(5_400)),
+            groups: vec![QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: Some(week(10_000)),
+            }],
+            earned_reset_available: false,
+        });
+        assert!(claude_model_only_session_limit(&limit_seen, &fresh, now));
+        // An operator hold, a sign-out, or a meter-reported limit is not lifted here.
+        for other in [
+            AccountReadiness::Held {
+                reason: "hold".into(),
+            },
+            AccountReadiness::SignedOut,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(now + 60),
+                reason: vapor_core::ranking::METER_LIMIT.into(),
+            },
+        ] {
+            assert!(!claude_model_only_session_limit(&other, &fresh, now));
+        }
+        // With the all-model weekly allowance used up, the whole harness waits.
+        fresh.usage.as_mut().unwrap().weekly = Some(week(10_000));
+        assert!(!claude_model_only_session_limit(&limit_seen, &fresh, now));
     }
 
     #[test]
