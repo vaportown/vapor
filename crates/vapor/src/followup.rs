@@ -840,7 +840,16 @@ impl AutoFollowup {
             // The recap's identity guards delivery. Retain the original for
             // a bounded retry until a decision or an intervention settles it.
             turn.has_pending_question |= source.has_pending_question;
+            // A person can answer a form during the recap. Keep their
+            // verified choices after the original context, without copying
+            // progress or the recap itself into the review.
+            let replies = std::mem::take(&mut turn.recent_turns);
             turn.recent_turns.clone_from(&source.recent_turns);
+            turn.recent_turns.extend(
+                replies.into_iter().filter(|t| {
+                    t.role == "user" && vapor_core::followup::is_question_reply(&t.text)
+                }),
+            );
             turn.user_prompt.clone_from(&source.user_prompt);
             turn.assistant_response
                 .clone_from(&source.assistant_response);
@@ -1056,6 +1065,8 @@ mod tests {
             "missing source",
             "missing request",
             "open question",
+            "new choice",
+            "choices too long",
             "over budget",
             "background",
             "already reviewed",
@@ -1086,6 +1097,10 @@ mod tests {
             };
             let mut turn = sample_turn("summary", 12_000, Some(prompt), "Recapped.");
             match case {
+                "new choice" | "choices too long" => turn.recent_turns.push(PublicTurn{
+                    role:"user".into(),
+                    text:format!("<send_user_message_question_reply>Skip smoke tests. {}</send_user_message_question_reply>",if case=="choices too long" {"?".repeat(6100)}else{String::new()})
+                }),
                 "wrong handoff" => turn.user_prompt = Some(format!("{prompt} Different path.")),
                 "already reviewed" => af.remember_evaluated(source.id.clone()),
                 "cap" => af.consecutive = 2,
@@ -1109,7 +1124,7 @@ mod tests {
             }
             frame.seen.now += Duration::from_millis(30);
             let action = tick(&mut af, frame);
-            if matches!(case, "done" | "needs person") {
+            if matches!(case, "done" | "needs person" | "new choice") {
                 let FollowupAction::StartJudge {
                     turn_id,
                     prompt,
@@ -1122,6 +1137,7 @@ mod tests {
                 assert_eq!(turn_id, "summary");
                 assert!(prompt.contains("Check both builds.") && prompt.contains("Builds passed."));
                 assert!(!prompt.contains("Recapped."));
+                assert_eq!(prompt.contains("Skip smoke tests."), case == "new choice");
                 let (tx, rx) = mpsc::channel();
                 af.set_pending_judge(turn_id, selection_generation, policy, rx);
                 let verdict = if case == "done" {

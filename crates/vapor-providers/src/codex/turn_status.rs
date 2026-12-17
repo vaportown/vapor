@@ -114,25 +114,22 @@ impl Call {
 #[derive(Default)]
 pub(super) struct Forms {
     calls: HashMap<String, Call>,
+    replies: crate::questions::Replies<String>,
     unknown: bool,
+    ambiguous: bool,
+    request: Option<String>,
+    pub(super) resumed_request: Option<String>,
+    completed: bool,
+    carry: bool,
 }
 
 // Both log representations use a user message for an answer. Retain
 // just matching replies and coalesce duplicates from the two streams.
 impl Forms {
-    fn apply_reply(&mut self, row: &Value, text: &str) -> Option<PublicTurn> {
-        if !vapor_core::followup::is_question_reply(text) {
-            return None;
-        }
-        // Some transcripts mark just one content block. Treat the
-        // entire envelope as private when any part cannot be shared.
-        if !successful_record(row)
-            || row["payload"]["content"]
-                .as_array()
-                .is_some_and(|parts| !parts.iter().all(crate::questions::available))
-        {
-            self.unknown = true;
-            return None;
+    fn apply_reply(&mut self, row: &Value, text: &str) {
+        if !successful_record(row) {
+            self.ambiguous = true;
+            return;
         }
         let replies = text
             .trim()
@@ -140,10 +137,11 @@ impl Forms {
             .and_then(|s| s.strip_suffix("</send_user_message_question_reply>"))
             .and_then(|s| serde_json::from_str::<Vec<Reply>>(s).ok());
         let Some(replies) = replies else {
-            self.unknown = true;
-            return None;
+            self.ambiguous = true;
+            return;
         };
-        let mut public = Vec::new();
+        let mut matched = false;
+        let mut fresh = false;
         for reply in replies {
             let Ok((name, id, index)) = serde_json::from_str::<(String, String, usize)>(&reply.id)
             else {
@@ -158,8 +156,9 @@ impl Forms {
             if name != ASK || item.title != reply.question {
                 continue;
             }
+            matched = true;
             if !crate::questions::successful(&reply.metadata) {
-                self.unknown = true;
+                self.replies.withhold(id);
                 continue;
             }
             // A blank submission belongs in the history, but leaves the
@@ -173,14 +172,42 @@ impl Forms {
                     continue;
                 }
             }
-            public.push(serde_json::json!({"questionItemId":reply.id,"question":item.title,"answer":reply.answer}));
+            fresh = true;
+            let public = serde_json::json!({"questionItemId":reply.id,"question":item.title,"answer":reply.answer});
+            if let Some(turn) = crate::questions::public_reply(vec![public]) {
+                self.replies.push(id, turn);
+            }
             item.answer = Some(reply.answer);
         }
-        crate::questions::public_reply(public)
+        if !matched || ((self.completed || self.carry) && !fresh) {
+            // A missing declaration or an echo of an earlier submission
+            // cannot attach the original task to an unrelated completion.
+            self.unknown = true;
+        } else if self.completed || self.carry {
+            self.resumed_request.clone_from(&self.request);
+            self.unknown |= self.request.is_none();
+            self.completed = false;
+            self.carry = false;
+        }
+    }
+
+    pub(super) fn take_replies(&mut self) -> Vec<PublicTurn> {
+        if self.ambiguous {
+            Vec::new()
+        } else {
+            self.replies.take()
+        }
+    }
+
+    fn reset(&mut self) -> Vec<PublicTurn> {
+        std::mem::take(self).take_replies()
     }
 
     fn pending(&self) -> bool {
-        self.unknown || self.calls.values().any(Call::pending)
+        self.unknown
+            || self.ambiguous
+            || self.replies.blocked()
+            || self.calls.values().any(Call::pending)
     }
 
     /// Replayed starts must preserve partial answers. A conflicting
@@ -190,7 +217,8 @@ impl Forms {
             self.unknown = true;
             return;
         };
-        self.calls
+        let call = self
+            .calls
             .entry(id.to_owned())
             .and_modify(|old| {
                 if !old.same_questions(&call) {
@@ -198,19 +226,66 @@ impl Forms {
                 }
             })
             .or_insert(call);
+        if matches!(call, Call::Invalid) {
+            self.replies.withhold(id.to_owned());
+        }
     }
 
-    fn answer(&mut self, id: &Value, data: &Value) -> Option<PublicTurn> {
-        let Call::Native(form) = self.calls.get_mut(id.as_str()?)? else {
-            return None;
+    fn answer(&mut self, row: &Value, id: &Value, data: &Value) {
+        let Some(id) = id.as_str() else {
+            return;
         };
-        form.answer(decoded(data)?.as_ref(), crate::questions::Format::Codex)
+        let Some(Call::Native(form)) = self.calls.get_mut(id) else {
+            return;
+        };
+        if !successful_record(row) {
+            self.replies.withhold(id.to_owned());
+        } else if let Some(data) = decoded(data) {
+            self.replies
+                .answer(id.to_owned(), form, &data, crate::questions::Format::Codex);
+        }
     }
 
-    pub(super) fn observe(&mut self, row: &Value) -> Option<PublicTurn> {
+    /// A completed turn can still receive an asynchronous answer. Carry
+    /// the declaration to the next turn only until we see its first input.
+    /// An ordinary request ends the exchange, even on older clients that
+    /// do not write a start marker.
+    pub(super) fn observe(&mut self, row: &Value) -> Vec<PublicTurn> {
         let item = &row["payload"];
+        if super::withheld_input(row) {
+            self.ambiguous = true;
+            return Vec::new();
+        }
+        if let Some(text) = user_message(row) {
+            if vapor_core::followup::is_question_reply(&text) {
+                self.apply_reply(row, &text);
+            } else if !text.trim().is_empty() {
+                let previous = if self.carry || self.completed {
+                    self.reset()
+                } else {
+                    Vec::new()
+                };
+                self.request = Some(text.into_owned());
+                return previous;
+            }
+            return Vec::new();
+        }
         match (row["type"].as_str(), item["type"].as_str()) {
-            (Some("event_msg"), Some("turn_started" | "task_started")) => *self = Self::default(),
+            (Some("event_msg"), Some("turn_started" | "task_started")) => {
+                if self.completed
+                    && !self.carry
+                    && self.calls.values().any(|c| matches!(c, Call::Async(_)))
+                {
+                    self.carry = true;
+                    self.resumed_request = None;
+                    self.completed = false;
+                } else {
+                    return self.reset();
+                }
+            }
+            (Some("event_msg"), Some("turn_complete" | "task_complete")) => {
+                self.completed = true;
+            }
             (Some("response_item"), Some("function_call"))
                 if matches!(item["name"].as_str(), Some(ASK | "request_user_input")) =>
             {
@@ -218,14 +293,6 @@ impl Forms {
                     &item["call_id"],
                     Call::parse(row, &item["arguments"], item["name"] == ASK),
                 );
-            }
-            (Some("event_msg"), Some("user_message")) => {
-                return self.apply_reply(row, item["message"].as_str()?);
-            }
-            (Some("response_item"), Some("message"))
-                if !self.calls.is_empty() && item["role"] == "user" =>
-            {
-                return self.apply_reply(row, &super::response_request(row)?);
             }
             (Some("event_msg"), Some("request_user_input")) => {
                 self.start(&item["call_id"], Call::parse(row, item, false));
@@ -242,21 +309,16 @@ impl Forms {
                     .is_some_and(|id| matches!(self.calls.get(id), Some(Call::Native(_))))
                 {
                     self.unknown = true;
-                } else if successful_record(row) {
-                    if record.get("questions").is_some() {
-                        self.start(id, Call::parse(row, record, false));
-                    }
-                    return self.answer(id, record);
+                } else {
+                    self.answer(row, id, record);
                 }
             }
-            (Some("response_item"), Some("function_call_output"))
-                if !self.calls.is_empty() && successful_record(row) =>
-            {
-                return self.answer(&item["call_id"], &item["output"]);
+            (Some("response_item"), Some("function_call_output")) if !self.calls.is_empty() => {
+                self.answer(row, &item["call_id"], &item["output"]);
             }
             _ => {}
         }
-        None
+        Vec::new()
     }
 }
 
@@ -282,37 +344,40 @@ pub fn turn_status(tail: &str) -> TurnStatus {
     turn_context(tail).0
 }
 
-pub(super) fn new_request(row: &Value) -> bool {
+fn user_message(row: &Value) -> Option<std::borrow::Cow<'_, str>> {
     let item = &row["payload"];
     if row["type"] == "event_msg" && item["type"] == "user_message" {
-        item["message"].as_str().is_some_and(is_request)
+        item["message"]
+            .as_str()
+            .map(str::trim)
+            .map(std::borrow::Cow::Borrowed)
     } else {
-        super::response_request(row)
-            .as_deref()
-            .is_some_and(is_request)
+        super::response_request(row).map(std::borrow::Cow::Owned)
     }
 }
 
-fn is_request(text: &str) -> bool {
-    !text.trim().is_empty()
-        && !vapor_core::followup::is_question_reply(text)
-        && !vapor_core::followup::is_vapor_automated_prompt(text)
+pub(super) fn new_request(row: &Value) -> bool {
+    !super::withheld_input(row)
+        && user_message(row)
+            .is_some_and(|text| !text.is_empty() && !vapor_core::followup::is_question_reply(&text))
 }
 
-pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>) {
+pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<String>) {
     if !tail.contains("request_user_input")
         && !tail.contains("RequestUserInput")
+        && !tail.contains("send_user_message_question_reply")
+        && !tail.contains("is_secret")
+        && !tail.contains("isSecret")
         && !tail.contains("SubAgentActivity")
         && !tail.contains("CollabAgentToolCall")
     {
-        return (TurnStatus::default(), Vec::new());
+        return (TurnStatus::default(), Vec::new(), None);
     }
     let mut calls = HashSet::new();
     let mut running = HashSet::new();
     let mut forms = Forms::default();
     let mut open_turn: Option<String> = None;
     let mut completed = false;
-    let mut answers = Vec::new();
     for line in tail.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -324,24 +389,20 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>) {
         // Older logs omit turn starts. A real request after completion
         // starts a new exchange even without a marker.
         if completed && new_request(&row) {
-            forms = Forms::default();
-            answers.clear();
+            open_turn = None;
             calls.clear();
             running.clear();
             completed = false;
         }
-        if let Some(reply) = forms.observe(&row) {
-            answers.push(reply);
-        }
+        forms.observe(&row);
         match (row["type"].as_str(), item["type"].as_str()) {
             (Some("event_msg"), Some("turn_complete" | "task_complete")) => {
-                open_turn = None;
+                open_turn = item["turn_id"].as_str().map(str::to_owned);
                 completed = true;
             }
             (Some("event_msg"), Some("turn_started" | "task_started")) => {
                 open_turn = item["turn_id"].as_str().map(str::to_owned);
                 completed = false;
-                answers.clear();
                 calls.clear();
                 running.clear();
             }
@@ -396,6 +457,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>) {
             has_pending_question: forms.pending(),
             has_active_background: !running.is_empty(),
         },
-        answers,
+        forms.take_replies(),
+        forms.resumed_request,
     )
 }

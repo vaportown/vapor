@@ -114,8 +114,8 @@
     },
     "health.recovery-clipped-turn": {
       "path": "crates/vapor-providers/src/completed_turn.rs",
-      "before": "let mut saw_start = false;",
-      "after": "let mut saw_start = true;",
+      "before": "if latest.as_deref().is_some_and(|newer| newer != id) {",
+      "after": "if latest.is_some() {",
       "expect": ["health.recovery"],
       "expectBroken": []
     },
@@ -135,8 +135,8 @@
     },
     "health.recovery-only-matched": {
       "path": "crates/vapor-providers/src/questions.rs",
-      "before": "let Some(value) = answers.get(id) else {",
-      "after": "let Some(value) = answers.values().next() else {",
+      "before": "let Some(question) = self.questions.get_mut(id) else {",
+      "after": "let Some(question) = self.questions.values_mut().next() else {",
       "expect": ["health.recovery", "rotation.handoff"],
       "expectBroken": []
     },
@@ -1950,7 +1950,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.5 | 24 |",
+      "before": "| Linux ARM64 (musl) | 17.5 | 24.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -3341,7 +3341,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 24.0",
+      "before": "\"executablesMiB\": 24.25",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -8344,7 +8344,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 26.75",
+      "before": "\"executablesMiB\": 27.0",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8386,7 +8386,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.5 | 24 |",
+      "before": "| Linux ARM64 (musl) | 17.5 | 24.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

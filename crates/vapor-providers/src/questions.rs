@@ -5,7 +5,7 @@
 //! contain private fields alongside the person's answers.
 
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use vapor_proto::PublicTurn;
 
 /// A provider can flag any level of a form, including the enclosing
@@ -35,6 +35,61 @@ pub(crate) fn successful(result: &Value) -> bool {
                 result["status"].as_str(),
                 Some("completed" | "success" | "succeeded")
             ))
+}
+
+/// A client can log a single answer several times. Stage the public
+/// fields until every copy in this exchange has been checked. A late
+/// privacy or cancellation marker must win in either order.
+#[derive(Default)]
+pub(crate) struct Replies<K> {
+    turns: Vec<(K, PublicTurn)>,
+    withheld: HashSet<K>,
+}
+
+impl<K: Eq + std::hash::Hash> Replies<K> {
+    pub fn push(&mut self, key: K, reply: PublicTurn) {
+        if !self.withheld.contains(&key) {
+            self.turns.push((key, reply));
+        }
+    }
+
+    pub fn answer(&mut self, key: K, form: &mut Form, data: &Value, format: Format) {
+        // Some result records repeat the questions with more metadata
+        // than was available when the form first opened.
+        let field = match format {
+            Format::Codex => "id",
+            Format::Claude => "question",
+        };
+        if !successful(data)
+            || data.get("questions").is_some_and(|items| {
+                Form::read(items, field).is_none_or(|other| !form.same_questions(&other))
+            })
+            || data["answers"].as_object().is_some_and(|answers| {
+                answers
+                    .iter()
+                    .any(|(id, value)| form.questions.contains_key(id) && !successful(value))
+            })
+        {
+            self.withhold(key);
+        } else if let Some(reply) = form.answer(data, format) {
+            self.push(key, reply);
+        }
+    }
+
+    pub fn withhold(&mut self, key: K) {
+        self.withheld.insert(key);
+    }
+
+    pub fn blocked(&self) -> bool {
+        !self.withheld.is_empty()
+    }
+
+    pub fn take(&mut self) -> Vec<PublicTurn> {
+        self.turns
+            .drain(..)
+            .filter_map(|(key, turn)| (!self.withheld.contains(&key)).then_some(turn))
+            .collect()
+    }
 }
 
 /// Use existing reply boundaries so the next client can distinguish a
@@ -102,19 +157,15 @@ impl Form {
     }
 
     // spec[impl session.rotation.at-limit]
-    pub fn answer(&mut self, data: &Value, format: Format) -> Option<PublicTurn> {
-        if !successful(data) {
-            return None;
-        }
+    fn answer(&mut self, data: &Value, format: Format) -> Option<PublicTurn> {
         let answers = data["answers"].as_object()?;
         let mut public = Vec::new();
-        for (id, question) in &mut self.questions {
-            let Some(value) = answers.get(id) else {
+        for (id, value) in answers {
+            let Some(question) = self.questions.get_mut(id) else {
                 continue;
             };
             let values = match format {
-                Format::Codex if successful(value) => &value["answers"],
-                Format::Codex => continue,
+                Format::Codex => &value["answers"],
                 Format::Claude => value,
             };
             let choices: Vec<_> = match values {

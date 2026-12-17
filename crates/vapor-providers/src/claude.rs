@@ -948,9 +948,7 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
                 .filter(|_| val["type"] == "assistant")
                 .map(str::to_owned);
         }
-        if let Some(reply) = forms.observe(&val) {
-            turns.push(reply, false);
-        }
+        turns.add_replies(forms.observe(&val));
         if val["type"] == "assistant" {
             partial.append(&val);
         } else if let Some(turn) = parse_claude_turn(&val) {
@@ -958,6 +956,7 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
         }
     }
     partial.flush(&mut turns);
+    turns.add_replies(forms.replies.take());
     turns
 }
 
@@ -967,11 +966,12 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
 #[derive(Default)]
 struct ClaudeForms {
     calls: std::collections::HashMap<(Option<String>, String), Option<crate::questions::Form>>,
+    replies: crate::questions::Replies<(Option<String>, String)>,
     unknown: bool,
 }
 
 impl ClaudeForms {
-    fn observe(&mut self, row: &Value) -> Option<PublicTurn> {
+    fn observe(&mut self, row: &Value) -> Vec<PublicTurn> {
         let blocks = row["message"]["content"]
             .as_array()
             .map(Vec::as_slice)
@@ -996,14 +996,12 @@ impl ClaudeForms {
                     .into_iter()
                     .all(crate::questions::available)
                 {
-                    self.calls.remove(&key(id));
-                    self.unknown = true;
+                    self.replies.withhold(key(id));
                     continue;
                 }
                 let form = if let Some(items) = input.get("questions") {
                     let Some(form) = crate::questions::Form::read(items, "question") else {
-                        self.calls.remove(&key(id));
-                        self.unknown = true;
+                        self.replies.withhold(key(id));
                         continue;
                     };
                     Some(form)
@@ -1021,20 +1019,19 @@ impl ClaudeForms {
                             _ => false,
                         };
                         if !same {
-                            e.remove();
-                            self.unknown = true;
+                            self.replies.withhold(e.key().clone());
                         }
                     }
                 }
             }
-        } else if row["type"] == "user" && (self.unknown || !self.calls.is_empty()) {
+        } else if row["type"] == "user"
+            && (self.unknown || !self.calls.is_empty() || self.replies.blocked())
+        {
             if request_text(row)
                 .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
             {
-                *self = Self::default();
-                return None;
+                return std::mem::take(self).replies.take();
             }
-            let mut answer = None;
             let results = blocks.iter().filter(|b| b["type"] == "tool_result");
             let single = results.clone().take(2).count() == 1;
             for block in results {
@@ -1043,10 +1040,14 @@ impl ClaudeForms {
                 };
                 let key = key(id);
                 let result = &row["toolUseResult"];
+                if !self.calls.contains_key(&key) {
+                    continue;
+                }
                 if ![row, &row["message"], block, result]
                     .into_iter()
                     .all(crate::questions::successful)
                 {
+                    self.replies.withhold(key);
                     continue;
                 }
                 match self.calls.get_mut(&key) {
@@ -1054,7 +1055,12 @@ impl ClaudeForms {
                         // The structured result lives on the row. It cannot be
                         // attributed to any one of several result blocks.
                         if single {
-                            answer = form.answer(result, crate::questions::Format::Claude);
+                            self.replies.answer(
+                                key,
+                                form,
+                                result,
+                                crate::questions::Format::Claude,
+                            );
                         }
                     }
                     Some(None)
@@ -1066,13 +1072,13 @@ impl ClaudeForms {
                     _ => {}
                 }
             }
-            return answer;
         }
-        None
+        Vec::new()
     }
 
     fn pending(&self) -> bool {
         self.unknown
+            || self.replies.blocked()
             || self
                 .calls
                 .values()
@@ -1085,21 +1091,14 @@ pub(crate) fn question_context(jsonl: &str) -> (bool, Vec<PublicTurn>) {
         return (false, Vec::new());
     }
     let mut forms = ClaudeForms::default();
-    let mut answers = Vec::new();
     for line in jsonl.lines() {
         if let Ok(row) = serde_json::from_str::<Value>(line)
             && main_record(&row)
         {
-            if let Some(reply) = forms.observe(&row) {
-                answers.push(reply);
-            } else if request_text(&row)
-                .is_some_and(|request| !vapor_core::followup::is_vapor_automated_prompt(&request))
-            {
-                answers.clear();
-            }
+            forms.observe(&row);
         }
     }
-    (forms.pending(), answers)
+    (forms.pending(), forms.replies.take())
 }
 
 pub(crate) fn question_pending(jsonl: &str) -> bool {

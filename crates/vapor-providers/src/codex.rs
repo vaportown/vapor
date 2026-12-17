@@ -147,6 +147,7 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
 
         turns.record(&val);
     }
+    turns.flush_replies();
     turns.public.finish().0
 }
 
@@ -178,6 +179,7 @@ fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
             turns.record(&record);
         }
     }
+    turns.flush_replies();
     Ok(turns)
 }
 
@@ -208,23 +210,29 @@ impl CodexHistory {
         }
     }
 
+    fn flush_replies(&mut self) {
+        self.public.add_replies(self.forms.take_replies());
+    }
+
     fn record(&mut self, record: &Value) {
         let item = record.get("payload").unwrap_or(record);
         if repeated_start(self.turn_id.as_deref(), item) {
             return;
         }
         if self.completed && turn_status::new_request(record) {
-            self.forms = turn_status::Forms::default();
+            self.turn_id = None;
         }
-        if let Some(answer) = self.forms.observe(record) {
-            self.public.push(answer, false);
-        }
+        self.public.add_replies(self.forms.observe(record));
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
-        if matches!(kind, Some("task_started" | "turn_started")) || (end && self.completed) {
+        let repeated_end = end && same_turn(self.turn_id.as_deref(), item);
+        if matches!(kind, Some("task_started" | "turn_started"))
+            || (end && self.completed && !repeated_end)
+        {
             self.active_prompt = None;
             self.last_user_was_item = None;
             self.completed = false;
+            self.turn_id = None;
         }
         // Older logs put the final text on an unlabelled agent event.
         // Keep it as progress until this same turn has a clean completion.
@@ -244,10 +252,10 @@ impl CodexHistory {
             self.completed = true;
             let mismatch = self
                 .turn_id
-                .take()
                 .as_deref()
                 .zip(item["turn_id"].as_str())
                 .is_some_and(|(start, end)| start != end);
+            self.turn_id = item["turn_id"].as_str().map(str::to_owned);
             if std::mem::take(&mut self.interrupted) || mismatch || !item["error"].is_null() {
                 self.unlabelled = None;
                 return;
@@ -274,8 +282,8 @@ impl CodexHistory {
                 // Forms already kept the matched items. A replayed envelope
                 // must not duplicate them or become the new task.
                 self.last_user_was_item = None;
-                if self.completed {
-                    self.active_prompt = None;
+                if self.completed || self.active_prompt.is_none() {
+                    self.active_prompt.clone_from(&self.forms.resumed_request);
                 }
                 self.completed = false;
                 return;
@@ -299,11 +307,70 @@ impl CodexHistory {
 /// Some clients replay a task start as a turn start. A repeated marker
 /// for the same open turn cannot discard its request or pending form.
 pub(crate) fn repeated_start(open: Option<&str>, item: &Value) -> bool {
-    matches!(item["type"].as_str(), Some("task_started" | "turn_started"))
-        && open.is_some_and(|id| !id.trim().is_empty() && item["turn_id"].as_str() == Some(id))
+    matches!(item["type"].as_str(), Some("task_started" | "turn_started")) && same_turn(open, item)
+}
+
+pub(crate) fn same_turn(open: Option<&str>, item: &Value) -> bool {
+    open.is_some_and(|id| !id.trim().is_empty() && item["turn_id"].as_str() == Some(id))
+}
+
+/// Check a user message before joining its text. A preceding public
+/// block cannot turn a private or ambiguous reply into a new task.
+pub(crate) fn withheld_input(row: &Value) -> bool {
+    let item = row.get("payload").unwrap_or(row);
+    let event = item["type"] == "user_message";
+    if !event && item["role"] != "user" {
+        return false;
+    }
+    if !crate::questions::available(row) || !crate::questions::available(item) {
+        return true;
+    }
+    let mixed = |text: &str| {
+        text.contains("<send_user_message_question_reply>")
+            && !vapor_core::followup::is_question_reply(text)
+    };
+    let content = if event {
+        &item["message"]
+    } else {
+        &item["content"]
+    };
+    if let Some(text) = content.as_str() {
+        return mixed(text);
+    }
+    let Some(parts) = content.as_array() else {
+        return false;
+    };
+    let mut reply = false;
+    let mut other = false;
+    for part in parts {
+        if !crate::questions::available(part) {
+            return true;
+        }
+        if let Some(text) = part["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| public_text(s, true))
+        {
+            if mixed(text) {
+                return true;
+            }
+            if vapor_core::followup::is_question_reply(text) {
+                if reply {
+                    return true;
+                }
+                reply = true;
+            } else {
+                other = true;
+            }
+        }
+    }
+    reply && other
 }
 
 fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
+    if withheld_input(val) {
+        return None;
+    }
     let target = val.get("payload").unwrap_or(val);
     let item_type = target.get("type").and_then(Value::as_str);
 
@@ -353,7 +420,11 @@ fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
 /// Exclude the client's own context, which also uses the user role.
 pub(crate) fn response_request(row: &Value) -> Option<String> {
     let item = &row["payload"];
-    if row["type"] != "response_item" || item["type"] != "message" || item["role"] != "user" {
+    if row["type"] != "response_item"
+        || item["type"] != "message"
+        || item["role"] != "user"
+        || withheld_input(row)
+    {
         return None;
     }
     extract_text_content(&item["content"], true)
@@ -371,21 +442,23 @@ pub(crate) fn response_answer(row: &Value) -> Option<String> {
     extract_text_content(&item["content"], false)
 }
 
+fn public_text(s: &str, user: bool) -> bool {
+    !s.is_empty()
+        && !(user
+            && [
+                "<environment_context>",
+                "# AGENTS.md instructions for ",
+                "<permissions instructions>",
+                "<subagent_notification>",
+                "<turn_aborted>",
+                "<system-reminder>",
+            ]
+            .iter()
+            .any(|prefix| s.starts_with(prefix)))
+}
+
 fn extract_text_content(content: &Value, user: bool) -> Option<String> {
-    let public = |s: &str| {
-        !s.is_empty()
-            && !(user
-                && [
-                    "<environment_context>",
-                    "# AGENTS.md instructions for ",
-                    "<permissions instructions>",
-                    "<subagent_notification>",
-                    "<turn_aborted>",
-                    "<system-reminder>",
-                ]
-                .iter()
-                .any(|prefix| s.starts_with(prefix)))
-    };
+    let public = |s: &str| public_text(s, user);
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
         return public(trimmed).then(|| trimmed.to_string());
@@ -919,6 +992,7 @@ mod tests {
                     history.record(&json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("Progress {i}.")}}));
                 }
                 assert_eq!(history.public.last_request(), history.active_prompt);
+                history.flush_replies();
                 let (turns, index) = history.public.finish();
                 assert_eq!(turns[index.unwrap()].text, "First build complete.");
                 assert_eq!(turns.iter().filter(|t| t.text == answer_row).count(), 1);
@@ -969,6 +1043,17 @@ mod tests {
         let legacy = crate::completed_turn::codex_completed_turn(&without_id).unwrap();
         assert_eq!(legacy.user_prompt, first.user_prompt);
         assert!(legacy.has_pending_question);
+        let replay = append(
+            &mut log,
+            &mut history,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"a"}}),
+                complete("a"),
+            ],
+        );
+        assert_eq!(replay.user_prompt, first.user_prompt);
+        assert_eq!(history.active_prompt, first.user_prompt);
+        assert!(replay.has_pending_question);
         let next = append(
             &mut log,
             &mut history,

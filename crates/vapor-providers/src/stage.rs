@@ -247,6 +247,23 @@ impl HandoffHistory {
         }
     }
 
+    /// Restore checked replies next to the request. The reply log can
+    /// contain more entries than fit in history, so apply the same
+    /// retention rules as we do when reading messages in order.
+    pub fn add_replies(&mut self, replies: Vec<PublicTurn>) {
+        if replies.is_empty() {
+            return;
+        }
+        let at = self.request_index().map_or(0, |i| i + 1);
+        let rest = self.turns.split_off(at);
+        for reply in replies {
+            self.push(reply, false);
+        }
+        for (turn, final_answer) in rest {
+            self.push(turn, final_answer);
+        }
+    }
+
     // A completion can identify a message already in history. Preserve
     // its place, or restore it if later progress displaced it.
     pub fn mark_answer(&mut self, answer: PublicTurn) {
