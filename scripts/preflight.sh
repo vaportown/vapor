@@ -31,6 +31,7 @@ if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
   if ! git -C "$ROOT_DIR" diff --quiet "$PLATFORM_LEDGER_BASE" -- '*.md' cumulus.json cumulus.tests.json; then
     echo "==> Replaying documentation edits..."
     (cd "$ROOT_DIR" && cumulus test)
+    (cd "$ROOT_DIR" && cumulus check --require-reviews --selectors --since "$PLATFORM_LEDGER_BASE")
   fi
 fi
 
