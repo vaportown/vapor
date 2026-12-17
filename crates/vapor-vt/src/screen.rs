@@ -289,10 +289,17 @@ impl VtScreen {
     /// Never panics on any byte sequence and is invariant to chunk boundaries.
     pub fn feed(&mut self, bytes: &[u8]) {
         let mut rest = bytes;
-        while !rest.is_empty() {
+        // Each step consumes at least one byte. Keep that upper bound
+        // explicit so Kani need not explore impossible extra iterations
+        // when the number of printable bytes is symbolic.
+        for _ in 0..bytes.len() {
+            if rest.is_empty() {
+                break;
+            }
             let event = self.feed_next(&mut rest);
             self.enqueue(event);
         }
+        debug_assert!(rest.is_empty());
     }
 
     /// Feeds a single byte into the VT parser.
