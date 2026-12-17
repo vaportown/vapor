@@ -89,6 +89,23 @@
       "run": ["python3","scripts/test-trail.py","target/debug"],
       "sources": ["crates/vapord/src/trail.rs","crates/vapor/src/trail.rs","scripts/test-trail.py"]
     },
+    "keyboard-focus": {
+      "title": "Move between a reply, the session grid and a compact app picker",
+      "start": "Synthetic sessions on two hosts share a record ID. The real terminal renderer starts in a wide window.",
+      "steps": [
+        {"action":"Open the session grid at 118 columns.","expect":"The list owns the arrows and offers Tab to reply.","image":"keys-grid.svg"},
+        {"action":"Press Tab, type and move the caret with the arrows.","expect":"The selection stays on one host. Escape keeps the reply.","image":"keys-edit.svg"},
+        {"action":"Press Escape then Right.","expect":"The neighboring host is selected with a clean prompt.","image":"keys-other.svg"},
+        {"action":"Draft a separate reply there. Press Tab, Left, then i and insert at the saved caret.","expect":"Only the first host’s edited text appears. No draft was sent.","image":"keys-return.svg"},
+        {"action":"Leave the prompt, move across, resize to 30 columns, then use Home and End.","expect":"The compact list selects the last row. Enter opens that row.","image":"keys-list.svg"},
+        {"action":"Open the app picker, press End and try Left, Right and i in a short window.","expect":"The highlighted choice stays visible and the picker keeps the keyboard.","image":"keys-picker.svg"},
+        {"action":"Press Escape twice to leave the picker and panel. Reopen the reply.","expect":"The original tab and the second host’s draft are intact.","image":"keys-compact.svg"},
+        {"action":"Open a new prompt, type a draft and close it. Search and return to the prompt.","expect":"The typed prompt returns with undo available.","image":"keys-new.svg"},
+        {"action":"In the wide pool, use End and Right to move into the running session list.","expect":"The right pane has focus. Left restores the selected harness.","image":"keys-pool.svg"}
+      ],
+      "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/tests/tui_render.rs"]
+    },
     "find-session": {
       "title": "Find and read a session on wide and narrow terminals",
       "start": "The real terminal renderer shows two synthetic sessions in a Ratatui TestBackend.",
@@ -133,7 +150,9 @@
         {"action":"Press Enter with two lines.","expect":"The one-line delivery limit is shown. No message is sent.","image":"reply-invalid.svg"},
         {"action":"Press Escape and resize to 42 columns.","expect":"Edit reply returns to the draft on the same session.","image":"reply-kept.svg"},
         {"action":"Reopen the draft, undo the paste and type a single question.","expect":"A busy session offers to queue the question.","image":"reply-queue.svg"},
-        {"action":"Queue the reply and lose the receipt.","expect":"Enter now checks the status of that delivery.","image":"reply-unknown.svg"},
+        {"action":"Queue the reply, leave the editor and widen the terminal.","expect":"The grid returns while delivery is pending.","image":"receipt-grid.svg"},
+        {"action":"Select the neighboring host as the first host loses the receipt.","expect":"The other host has its own empty reply and no delivery warning.","image":"receipt-other.svg"},
+        {"action":"Reopen the original reply and narrow the terminal.","expect":"Enter now checks the status of that delivery.","image":"reply-unknown.svg"},
         {"action":"Receive a queued receipt for the same request.","expect":"The queued question offers cancellation.","image":"reply-waiting.svg"},
         {"action":"Cancel and replace the session before its receipt arrives.","expect":"The replacement displays neither the prior draft nor its delivery state.","image":"reply-replaced.svg"},
         {"action":"Receive an excerpt after automatic summarization fails.","expect":"The list keeps the session title and labels the excerpt without a generated summary marker.","image":"original-excerpt-list.svg"},

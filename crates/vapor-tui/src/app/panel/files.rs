@@ -128,9 +128,8 @@ impl Shared {
             }
         } else {
             match key {
-                Key::Up => files.selected = files.selected.saturating_sub(1),
-                Key::Down => {
-                    files.selected = (files.selected + 1).min(files.rows.len().saturating_sub(1))
+                Key::Up | Key::Down | Key::End => {
+                    crate::app::navigate(&mut files.selected, files.rows.len(), key);
                 }
                 Key::Enter => {
                     if let Some((id, _)) = files.rows.get(files.selected) {

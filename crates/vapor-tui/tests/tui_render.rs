@@ -245,6 +245,38 @@ fn key_navigation_pane_switching_and_actions() {
 }
 
 #[test]
+fn pool_keys_follow_the_visible_panes() {
+    let mut state = TuiState::new(
+        sample_snapshot(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.handle_key(KeyCode::End);
+    assert_eq!(state.selected_account, 1);
+    let mut wide = Terminal::new(TestBackend::new(160, 22)).unwrap();
+    wide.draw(|f| draw_frame(f, &state)).unwrap();
+    state.handle_key(KeyCode::Right);
+    let page = support::checkpoint(&state, 160, "keys-pool.svg");
+    assert_eq!(state.active_pane, ActivePane::Sessions);
+    assert!(
+        page.contains("←→ pane") && page.contains("sess-01"),
+        "{page}"
+    );
+    state.handle_key(KeyCode::Left);
+    assert_eq!(state.active_pane, ActivePane::Pool);
+    assert_eq!(state.selected_account, 1);
+    state.handle_key(KeyCode::Home);
+    assert_eq!(state.selected_account, 0);
+    let mut stacked = Terminal::new(TestBackend::new(54, 22)).unwrap();
+    stacked.draw(|f| draw_frame(f, &state)).unwrap();
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.active_pane, ActivePane::Pool);
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.active_pane, ActivePane::Sessions);
+}
+
+#[test]
 fn reset_targets_only_the_focused_harness() {
     let mut state = TuiState::new(
         sample_snapshot(),

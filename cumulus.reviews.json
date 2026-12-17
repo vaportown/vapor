@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Replayed native_apps_share_a_design_between_devices and inspected the emitted empty, pinned, item, design, signing, receiving and review states. Sharing creates a second design without private items. The local directory and item stay on the originating device, and suggestions include only selected changes.",
-    "fingerprint": "3b16887c0449881b6b085ec39d9e3b6d4ffc4e30142c3a878007f50259808e60"
+    "date": "2026-12-17",
+    "evidence": "On Vapor 0.7.45, the native-apps terminal replay opened Apps with 6, made a Books design, saved a signed file without the private item and opened an empty copy on a second device. Inspected the review, share and receiving frames. The local_apps round-trip test kept the personal item through an update and included only the chosen layout in the suggestion.",
+    "fingerprint": "5d050c8c5cb5c626a0eaa74f2c3b3a0656dbf165afa0d8a2f030a7b513e66cf4"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -433,9 +433,9 @@
   },
   "notes.private": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "The 0.7.45 fixture host saved a 7,300-second meeting and replayed a lost answer. Closing the tab preserved the note. Removing a synthetic session blocked saves and pins but preserved local discovery, read and removal by exact subject and ID. Two same-ID meetings remained separate. The index omitted text and the CLI refused agent callers. The terminal tested host changes, pages, timing mismatches, lost receipts, discard and a session-bound new save. Escaped and multibyte transcripts at 1 MiB reopened and one extra byte failed.",
-    "fingerprint": "9a4277f11c14873c64a9d002e2b9a192aedb68ae19a393e65775da997562a420"
+    "date": "2026-12-17",
+    "evidence": "Vapor 0.7.45 at 402da9db and scripts/test-panel-readers.py saved and retried a 7,300-second synthetic meeting. Its index excluded transcript text, the shared tab used a generic title and ID, and other subjects could not read it. The host recovered and forgot a note after session removal. An agent CLI request failed. The find-session replay and reader tests kept the original subject across pages and refused mismatched responses.",
+    "fingerprint": "89c6f3ab63eb6b2d8a65f8c3a9b26a4586f9ad11fe9bbd145959e85aad81320b"
   },
   "panel.tabs": {
     "assessment": "supported",

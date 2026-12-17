@@ -672,8 +672,9 @@ impl Shared {
         }
         let step = if notes { 100 } else { 25 };
         match key {
-            Key::Up => r.selected = r.selected.saturating_sub(1),
-            Key::Down => r.selected = (r.selected + 1).min(r.rows.len().saturating_sub(1)),
+            Key::Up | Key::Down | Key::Home | Key::End => {
+                crate::app::navigate(&mut r.selected, r.rows.len(), key);
+            }
             Key::Enter => {
                 let index = r.selected;
                 self.open_row(app, index)

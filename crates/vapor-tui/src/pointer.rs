@@ -38,6 +38,8 @@ pub(crate) enum WidgetId {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameCtx {
     pub grid_columns: usize,
+    pub side_by_side: bool,
+    pub app_choice: Option<usize>,
     pub attachment: Option<Rect>,
     pub file: Option<Rect>,
     pub reader_confirmation: std::sync::Weak<()>,
@@ -48,6 +50,8 @@ pub(crate) struct FrameCtx {
 impl FrameCtx {
     pub fn clear(&mut self) {
         self.grid_columns = 0;
+        self.side_by_side = false;
+        self.app_choice = None;
         self.attachment = None;
         self.file = None;
         self.reader_confirmation = std::sync::Weak::new();

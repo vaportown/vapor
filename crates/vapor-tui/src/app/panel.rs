@@ -200,10 +200,12 @@ impl Shared {
         }
     }
 
-    fn receive(&mut self, panel: Panel, after_edit: bool) {
+    fn receive(&mut self, panel: Panel, after_edit: bool, replying: bool) {
         let previous = self.active().cloned();
         let focus = if after_edit
-            || (!self.reader.editing()
+            || (!self.focused
+                && !replying
+                && !self.reader.editing()
                 && !self.forum.find.editing()
                 && self.panel.as_ref().is_none_or(|p| p.focus != panel.focus))
         {
@@ -411,6 +413,7 @@ impl TuiState {
     }
 
     pub fn finish_panel(&mut self, request: &Arc<Request>, response: Option<Answer>) {
+        let replying = self.replying();
         if !self.owns_panel()
             || !self
                 .panel
@@ -452,7 +455,7 @@ impl TuiState {
                         .is_none_or(|old| page.revision >= old.revision)
                     && !matches!(&**request,Request::Set(edit) if page.revision<=edit.revision) =>
             {
-                panel.receive(page, matches!(&**request, Request::Set(_)));
+                panel.receive(page, matches!(&**request, Request::Set(_)), replying);
                 panel.refresh_reading();
             }
             (
@@ -503,6 +506,26 @@ impl TuiState {
         self.panel.focused && self.owns_panel()
     }
 
+    pub(crate) fn choosing_app(&self) -> bool {
+        self.panel_focused() && self.panel.picker.is_some()
+    }
+
+    /// The picker is above the tabs. Navigation here cannot switch tabs,
+    /// dismiss the panel, edit a conversation, or quit the workspace.
+    pub(super) fn picker_key(&mut self, key: Key) -> Option<TuiAction> {
+        let index = self.panel.picker.as_mut()?;
+        match key {
+            Key::Esc | Key::Char('q') => self.panel.picker = None,
+            Key::Char('d') => return Some(TuiAction::OpenPanelDocs),
+            Key::Enter if self.frame.borrow().app_choice == Some(*index) => {
+                let selected = *index;
+                self.panel.choose(selected);
+            }
+            _ => super::navigate(index, APPS.len(), key),
+        }
+        None
+    }
+
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
         if !self.owns_panel() {
             return None;
@@ -539,6 +562,7 @@ impl TuiState {
             }
             Control::Add => {
                 panel.collapsed = false;
+                self.frame.borrow_mut().app_choice = None;
                 if panel.panel.is_none() {
                     panel.refresh = None;
                 } else {
@@ -546,6 +570,7 @@ impl TuiState {
                 }
             }
             Control::Toggle => {
+                panel.picker = None;
                 panel.collapsed = !panel.collapsed;
                 panel.focused = !panel.collapsed;
             }
@@ -598,6 +623,7 @@ impl TuiState {
             return self.panel_control(Control::Add);
         }
         if key == Key::Char('v') {
+            self.panel.picker = None;
             self.panel.focused = !self.panel.focused;
             return None;
         }
@@ -635,7 +661,6 @@ impl TuiState {
             return None;
         }
         match key {
-            Key::Esc if panel.picker.take().is_some() => {}
             Key::Esc if panel.forum.thread.is_some() => panel.load_forum(None),
             Key::Esc => panel.focused = false,
             Key::Char('r') => {
@@ -649,23 +674,19 @@ impl TuiState {
                     panel.show(panel.selected);
                 }
             }
-            Key::Char('d') if panel.picker.is_some() => return Some(TuiAction::OpenPanelDocs),
             Key::Char('=') => panel.adjust(1),
             Key::Char('-') => panel.adjust(-1),
             Key::Char(' ') => panel.collapsed = !panel.collapsed,
-            Key::Up | Key::Down => {
+            Key::Up | Key::Down | Key::Home | Key::End => {
                 let delta = if key == Key::Down { 1 } else { -1 };
-                if let Some(index) = panel.picker.as_mut() {
-                    *index = index.saturating_add_signed(delta).min(APPS.len() - 1);
-                } else if let Some(view) = &panel.forum.thread {
-                    view.offset
-                        .set(view.offset.get().saturating_add_signed(delta));
+                if let Some(view) = &panel.forum.thread {
+                    view.offset.set(match key {
+                        Key::Home => 0,
+                        Key::End => usize::MAX,
+                        _ => view.offset.get().saturating_add_signed(delta),
+                    });
                 } else {
-                    panel.forum.selected = panel
-                        .forum
-                        .selected
-                        .saturating_add_signed(delta)
-                        .min(panel.forum.rows.len().saturating_sub(1));
+                    super::navigate(&mut panel.forum.selected, panel.forum.rows.len(), key);
                 }
             }
             Key::Left | Key::Right => {
@@ -679,9 +700,7 @@ impl TuiState {
                 }
             }
             Key::Enter => {
-                if let Some(index) = panel.picker {
-                    panel.choose(index);
-                } else if let Some(row) = panel.forum.rows.get(panel.forum.selected) {
+                if let Some(row) = panel.forum.rows.get(panel.forum.selected) {
                     panel.load_forum(Some(row.id.clone()));
                 } else if panel.active().is_some_and(|t| t.app == App::Custom)
                     && self.apps_directory.is_some()
@@ -769,7 +788,10 @@ impl TuiState {
         } else {
             panel.expanded_height()
         };
-        let height = desired.min(area.height.saturating_sub(4).max(1));
+        // A compact picker can borrow two lines from the reader so its
+        // selected choice remains visible above the conversation title.
+        let reserved = if panel.picker.is_some() { 2 } else { 4 };
+        let height = desired.min(area.height.saturating_sub(reserved).max(1));
         let viewport = Rect::new(area.x, area.y, area.width, height);
         let add = Rect::new(area.right() - 7, area.y, 7, 1);
         self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
@@ -835,6 +857,7 @@ impl TuiState {
         let body = Rect::new(area.x, area.y + 1, area.width, height.saturating_sub(2));
         if !body.is_empty() {
             if let Some(index) = panel.picker {
+                self.frame.borrow_mut().app_choice = Some(index);
                 let rows = usize::from(body.height.saturating_sub(1).max(1));
                 for (row, (i, (_, icon, name))) in APPS
                     .iter()
@@ -847,7 +870,7 @@ impl TuiState {
                         frame,
                         Rect::new(body.x, body.y + row as u16, body.width, 1),
                         Control::Choose(i),
-                        &format!(" {icon}  {name}"),
+                        &format!("{}{icon}  {name}", if i == index { "›" } else { " " }),
                         i == index,
                     );
                 }

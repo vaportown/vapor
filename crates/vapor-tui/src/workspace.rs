@@ -1146,6 +1146,12 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         } else {
             title.as_str()
         });
+        let border =
+            if state.editor == InputMode::Normal && !state.replying() && !state.panel_focused() {
+                border.border_style(Style::new().fg(ACCENT))
+            } else {
+                border
+            };
         let inner = border.inner(rect);
         frame.render_widget(border, rect);
         state.record(inner, WidgetId::Sessions);

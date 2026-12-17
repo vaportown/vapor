@@ -22,6 +22,7 @@ use vapor_app_core::local_apps::{
 };
 use vapor_proto::portable_app::{AppDefinition, AppField, AppLayout};
 
+use crate::app::navigate;
 use form::{Form, Purpose};
 pub(crate) use worker::Worker;
 use worker::{Operation, Pending};
@@ -536,13 +537,5 @@ impl AppsPage {
             _ => {}
         }
         Ok(None)
-    }
-}
-
-fn navigate(index: &mut usize, count: usize, key: Key) {
-    match key {
-        Key::Up | Key::Char('k') => *index = index.saturating_sub(1),
-        Key::Down | Key::Char('j') => *index = (*index + 1).min(count.saturating_sub(1)),
-        _ => {}
     }
 }
