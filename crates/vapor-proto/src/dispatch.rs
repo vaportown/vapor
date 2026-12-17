@@ -4,6 +4,7 @@
 use crate::{HostId, ProviderKind};
 use serde::{Deserialize, Serialize};
 
+pub const WRITING_FEATURE: &str = "links-writing-v1";
 pub const MODEL_SELECTION_FEATURE: &str = "dispatch-model-selection";
 
 /// A local client can recover one launch without guessing from the prompt.

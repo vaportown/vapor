@@ -135,7 +135,7 @@ impl Scope {
     pub fn valid(&self) -> bool {
         bounded_id(&self.host)
             && bounded_id(&self.id)
-            && matches!(self.kind.as_str(), "session" | "mission")
+            && matches!(self.kind.as_str(), "session" | "mission" | "note")
     }
 
     fn args(&self) -> Result<[SqlVal; 3], String> {
@@ -161,6 +161,9 @@ fn safe_error(reason: String) -> String {
 /// opt-out cannot silently turn saving back on.
 #[derive(Clone, Copy, Default)]
 pub struct ReadingPolicy {
+    /// Older clients authorized replies only. A separate value in the same
+    /// transaction records an explicit upgrade. An older binary fails closed.
+    pub writing: bool,
     pub enabled: bool,
     pub revision: u64,
 }
@@ -182,7 +185,8 @@ fn policy(db: &SqliteConn, host: &str) -> Result<ReadingPolicy, String> {
         )?
         .first()
         .map(|r| ReadingPolicy {
-            enabled: r.get_i64(0) == 1,
+            enabled: matches!(r.get_i64(0), 1 | 2),
+            writing: r.get_i64(0) == 2,
             revision: r.get_u64(1),
         })
         .unwrap_or_default())
@@ -489,21 +493,39 @@ impl VaporStore {
         on: bool,
         expected: Option<u64>,
     ) -> Result<ReadingPolicy, String> {
-        if !bounded_id(host) {
-            return Err("invalid".into());
-        }
+        self.change_capture(host, on, expected, false)
+    }
+
+    pub fn change_writing_policy(
+        &self,
+        host: &str,
+        on: bool,
+        expected: u64,
+    ) -> Result<ReadingPolicy, String> {
+        self.change_capture(host, on, Some(expected), true)
+    }
+
+    fn change_capture(
+        &self,
+        host: &str,
+        on: bool,
+        expected: Option<u64>,
+        writing: bool,
+    ) -> Result<ReadingPolicy, String> {
         self.reading_tx(|db| {
-            if let Some(revision) = expected {
-                let before = policy(db, host)?;
-                if before.revision != revision || before.enabled == on {
-                    return Err("changed".into());
-                }
+            let before = policy(db, host)?;
+            let upgrade = on && writing && !before.writing;
+            if expected.is_some_and(|revision| before.revision != revision
+                || before.enabled == on && !upgrade) {
+                return Err("changed".into());
             }
+            // An idempotent legacy "on" cannot revoke an existing grant.
+            let mode = if !on { 0u64 } else if writing || before.writing { 2 } else { 1 };
             db.execute(
                 "INSERT INTO reading_policy(host,enabled,epoch) VALUES(?1,?2,1)
                  ON CONFLICT(host) DO UPDATE SET enabled=excluded.enabled,epoch=reading_policy.epoch+1
                  WHERE reading_policy.enabled!=excluded.enabled",
-                &[host.into(), on.into()],
+                &[host.into(), mode.into()],
             )?;
             policy(db, host)
         })
@@ -742,6 +764,21 @@ impl VaporStore {
     /// The subquery chooses just one passage per item, never crossing PDF pages.
     // spec[impl library.reader.search]
     pub fn reading_list(&self, scope: &Scope, filter: &Filter) -> Result<Vec<Hit>, String> {
+        self.list_readings(scope, filter, false)
+    }
+
+    /// Only the local person can include private note URLs. Do this before
+    /// pagination to preserve the ordering without exposing private row counts.
+    pub fn personal_readings(&self, scope: &Scope, filter: &Filter) -> Result<Vec<Hit>, String> {
+        self.list_readings(scope, filter, scope.kind == "session")
+    }
+
+    fn list_readings(
+        &self,
+        scope: &Scope,
+        filter: &Filter,
+        include_notes: bool,
+    ) -> Result<Vec<Hit>, String> {
         let [h, k, s] = scope.args()?;
         validate_filter(filter)?;
         let q = filter.q.to_lowercase();
@@ -758,6 +795,7 @@ impl VaporStore {
             (filter.limit as u64).into(),
             (filter.offset as u64).into(),
             terms.first().copied().unwrap_or_default().into(),
+            include_notes.into(),
         ];
         let mut terms_sql = String::new();
         let mut meta = String::new();
@@ -784,7 +822,7 @@ impl VaporStore {
             FROM reading_items i LEFT JOIN reading_chunks c ON c.item=i.id AND c.ordinal=(
                 SELECT x.ordinal FROM reading_chunks x WHERE x.item=i.id {terms_sql} ORDER BY {order}x.ordinal LIMIT 1
             )
-            WHERE i.host=?1 AND i.kind=?2 AND i.owner=?3
+            WHERE i.host=?1 AND (i.kind=?2 OR (?9 AND i.kind='note')) AND i.owner=?3
               AND (?4 IS NULL OR i.format=?4) AND (?5 IS NULL OR (i.agent IS NULL)=?5)
               AND (c.ordinal IS NOT NULL OR (1 {meta}))
             ORDER BY i.updated DESC,i.id LIMIT ?6 OFFSET ?7"
@@ -808,7 +846,8 @@ impl VaporStore {
     /// Capture a complete, bounded local snapshot in deterministic order.
     /// None requires lexical fallback. Never truncate a passage or silently
     /// embed just a subset. The caller rechecks this snapshot after inference.
-    pub fn reading_passages(
+    /// Person-only. Includes personal notes in the same session.
+    pub fn personal_reading_passages(
         &self,
         scope: &Scope,
         filter: &Filter,
@@ -822,7 +861,7 @@ impl VaporStore {
                  CASE WHEN length(cast(c.body AS BLOB))<=8192 THEN c.body
                       WHEN c.ordinal IS NULL THEN '' ELSE NULL END
                  FROM reading_items i LEFT JOIN reading_chunks c ON c.item=i.id
-                 WHERE i.host=?1 AND i.kind=?2 AND i.owner=?3
+                 WHERE i.host=?1 AND (i.kind=?2 OR (?2='session' AND i.kind='note')) AND i.owner=?3
                    AND (?4 IS NULL OR i.format=?4) AND (?5 IS NULL OR (i.agent IS NULL)=?5)
                  ORDER BY i.updated DESC,i.id,c.ordinal LIMIT 65",
                 &[
@@ -1033,7 +1072,7 @@ mod tests {
         let item = db.reading_save(&scope, &paper, None, 1).unwrap();
         db.reading_save(&scope, &material("https://example.org/story"), None, 2)
             .unwrap();
-        let passages = || db.reading_passages(&scope, &f).unwrap();
+        let passages = || db.personal_reading_passages(&scope, &f).unwrap();
         let p = passages().unwrap();
         assert_eq!(p.len(), 2);
         assert!(p[1].page == Some(2) && p[1].headings == ["Two"] && p[1].excerpt == "B.");

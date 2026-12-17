@@ -24,6 +24,8 @@ pub struct Meeting {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct SavedMeeting {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal: bool,
     #[serde(flatten)]
     pub meeting: Meeting,
     pub created_at: u64,
@@ -104,14 +106,25 @@ impl VaporStore {
     }
 
     // spec[impl app.notes.save]
-    pub fn save_meeting(&self, mut meeting: Meeting, now: u64) -> Result<SavedMeeting, String> {
+    pub fn save_meeting(&self, meeting: Meeting, now: u64) -> Result<SavedMeeting, String> {
+        self.save_note(meeting, now, false).map(|(saved, _)| saved)
+    }
+
+    /// Only the first confirmed insert can contribute to automatic saving.
+    /// An identical retry returns its previous receipt across consent changes.
+    pub fn save_note(
+        &self,
+        mut meeting: Meeting,
+        now: u64,
+        personal: bool,
+    ) -> Result<(SavedMeeting, bool), String> {
         if !meeting.valid() || now > i64::MAX as u64 {
             return Err("invalid".into());
         }
         self.notes_tx(move |db| {
             if let Some(saved) = read(db, &meeting.subject, &meeting.id)? {
-                return if saved.meeting == meeting {
-                    Ok(saved)
+                return if saved.meeting == meeting && saved.personal == personal {
+                    Ok((saved, false))
                 } else {
                     Err("conflict".into())
                 };
@@ -119,6 +132,7 @@ impl VaporStore {
             let [host, session, id] = key(&meeting.subject, &meeting.id)?;
             let transcript = std::mem::take(&mut meeting.transcript);
             let mut saved = SavedMeeting {
+                personal,
                 meeting,
                 created_at: now,
             };
@@ -136,7 +150,7 @@ impl VaporStore {
                 ],
             )?;
             saved.meeting.transcript = transcript;
-            Ok(saved)
+            Ok((saved, true))
         })
     }
 

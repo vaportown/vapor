@@ -38,6 +38,7 @@ USAGE:
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
+      --person-prompt marks a new prompt you wrote. Requires --host and --prompt-stdin.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field feedback (enroll|coverage|export|offer|grade) --stdin   Manage optional local retrieval feedback
@@ -50,10 +51,10 @@ USAGE:
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
-  vapor notes save|read|list|library|forget --json-stdin  Manage private meeting transcripts
+  vapor notes save|read|list|library|forget --json-stdin  Manage private notes and transcripts
   vapor links save|read|list|search|choices|edit|keep|forget --json-stdin
   vapor links import-pdf --json-stdin               Extract local PDF pages with pdftotext
-  vapor links status|on|off                          Control automatic saving from sent prompts
+  vapor links status|on|off [--json-stdin]           Manage saving from replies or your writing
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
   vapor panel context                                  Read this session's panel, project and title
   vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
