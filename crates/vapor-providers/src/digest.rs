@@ -53,7 +53,7 @@ fn line(s: &str, chars: usize, words: usize) -> bool {
         })
 }
 
-// spec[impl summary.chapter.title-pair]
+// spec[impl summary.chapter.title-pair] spec[impl summary.chapter.same-call]
 // spec[impl session.title.generated+2] spec[impl session.title.regenerated]
 impl Digest {
     fn valid(&self, input: &Input<'_>) -> bool {
@@ -191,6 +191,7 @@ fn argv(model: &str, reserved_microfuel: u64) -> Vec<String> {
 
 /// The caller must admit a concrete release, the source's vendor, and its cap.
 /// Failure after dispatch leaves the host's reservation open for reconciliation.
+/// spec[impl summary.final.harness-model]
 pub fn run(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
@@ -245,6 +246,7 @@ mod tests {
     use serde_json::json;
 
     // spec[verify session.title.generated+2] spec[verify session.title.not-redundant]
+    // spec[verify summary.chapter.same-call]
     #[test]
     fn a_boundary_requires_both_chapter_pairs_in_the_single_turn_response() {
         let model = "claude-sonnet-4-6";
@@ -270,6 +272,11 @@ mod tests {
             "finalized_chapter":{"title":"Guide repair","summary":source.current_chapter}
         });
         assert!(valid(&answer));
+        for required in ["turn_summary", "chapter_summary", "starts_chapter"] {
+            let mut partial = answer.clone();
+            partial.as_object_mut().unwrap().remove(required);
+            assert!(!valid(&partial), "accepted a digest missing {required}");
+        }
         for title in [
             " ",
             "long ".repeat(13).as_str(),
@@ -292,6 +299,7 @@ mod tests {
         assert!(!valid(&answer));
     }
 
+    // spec[verify summary.final.harness-model]
     #[test]
     fn unverified_answers_never_supply_a_digest_but_keep_the_usage_receipt() {
         let model = "claude-sonnet-4-6";
@@ -311,7 +319,8 @@ mod tests {
         envelope["duration_api_ms"] = json!(500);
         assert_eq!(read(&envelope).api_ms, Some(500));
         envelope["num_turns"] = json!(2);
-        assert!(read(&envelope).api_ms.is_none());
+        let extra_turn = read(&envelope);
+        assert!(extra_turn.api_ms.is_none() && extra_turn.digest.is_none());
         envelope["num_turns"] = json!(1);
         for (field, value) in [("asks", json!([])), ("outcome", json!("done"))] {
             let mut inconsistent = answer.clone();
@@ -326,9 +335,16 @@ mod tests {
         assert!(read(&envelope).digest.is_none());
         assert_eq!(read(&envelope).usage.unwrap().output_tokens, 27);
         envelope["result"] = json!(answer.to_string());
-        envelope["modelUsage"] = json!({"claude-opus-4":{}});
-        let result = read(&envelope);
-        assert!(result.digest.is_none() && result.usage.is_none());
+        for models in [
+            json!({}),
+            json!({"claude-opus-4":{}}),
+            json!({"local":{}}),
+            json!({(model):{}, "local":{}}),
+        ] {
+            envelope["modelUsage"] = models;
+            let result = read(&envelope);
+            assert!(result.digest.is_none() && result.usage.is_none());
+        }
         let args = argv(model, 2_500_000);
         for pair in [
             ["--max-budget-usd", "0.02500000"],
