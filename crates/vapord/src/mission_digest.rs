@@ -78,6 +78,35 @@ fn excerpt(text: &str, limit: usize) -> String {
     format!("{}{GAP}{}", &text[..start], &text[end..])
 }
 
+// spec[impl summary.media.context]
+// Each validated attachment supplies one scrubbed line. Keep the full label
+// locally. Give each line room in the helper input, including the middle ones.
+fn caption_context(captions: &str, limit: usize) -> String {
+    if captions.len() <= limit {
+        return captions.to_owned();
+    }
+    let mut out = String::from("Attached");
+    let count = captions.lines().count();
+    for (index, line) in captions.lines().enumerate() {
+        let share = (limit - out.len()) / (count - index);
+        let prefix = format!("\n{} ", index + 1);
+        let compact = line
+            .strip_prefix("[Attached ")
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(line);
+        let room = share - prefix.len();
+        out.push_str(&prefix);
+        if compact.len() <= room {
+            out.push_str(compact);
+        } else {
+            let end = compact.floor_char_boundary(room - '…'.len_utf8());
+            out.push_str(&compact[..end]);
+            out.push('…');
+        }
+    }
+    out
+}
+
 // The full scrubbed selection stays available to the local reader. Keep the
 // question at the end and the initial request in the bounded provider input.
 fn model_text(
@@ -88,12 +117,15 @@ fn model_text(
 ) -> (String, String) {
     // Leave room for the system prompt and chapter output under small caps.
     // This only guides selection. The provider still receives the actual cap.
-    let available = match max_microfuel {
+    let available: usize = match max_microfuel {
         0..=1_000_000 => 2048,
         1_000_001..=2_000_000 => 8192,
         _ => 32768,
     };
-    let labels = excerpt(captions, available / 3);
+    // Short replies can use the spare space for complete captions. Even
+    // at the smallest cap, 32 labels get at least 21 bytes per line.
+    let spare = available.saturating_sub(request.len() + response.len() + 1);
+    let labels = caption_context(captions, spare.max(available / 3));
     let remaining = available - labels.len() - 1;
     let request_max = remaining - response.len().min(remaining * 3 / 4);
     let prompt = excerpt(request, request_max);
@@ -476,7 +508,10 @@ impl Job<'_> {
         let prompt = cleaned(self.state, &prompts.join("\n")).await?;
         let answer = cleaned(self.state, &answers.join("\n")).await?;
         let labels = cleaned(self.state, &captions.join("\n")).await?;
-        if prompt.trim().is_empty() || (answer.trim().is_empty() && labels.trim().is_empty()) {
+        if labels.lines().count() != captions.len()
+            || prompt.trim().is_empty()
+            || (answer.trim().is_empty() && labels.trim().is_empty())
+        {
             return Err("withheld");
         }
         Ok((prompt, answer, labels))
@@ -1005,6 +1040,43 @@ fn long_replies_preserve_the_ask_and_captions() {
         model_text("Q", "A", "", 2_000_000),
         ("Q".into(), "A".into())
     );
+}
+
+// spec[verify summary.media.context]
+#[test]
+fn every_attachment_reaches_the_helper_even_between_two_long_captions() {
+    let labels = (1..=32)
+        .map(|n| {
+            Attachment {
+                id: "a".repeat(64),
+                kind: "image".into(),
+                label: format!("S{n:02} {}", "🌀".repeat(95)),
+            }
+            .caption()
+            .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (fuel, limit) in [(1_000_000, 2048), (2_000_000, 8192), (5_000_000, 32768)] {
+        for reply in [
+            "".into(),
+            format!("Start {} Ready to approve?", "🌀".repeat(10240)),
+        ] {
+            let (prompt, answer) = model_text("Review", &reply, &labels, fuel);
+            assert!(prompt.len() + answer.len() <= limit);
+            assert_eq!(prompt, "Review");
+            if !reply.is_empty() {
+                assert!(answer.starts_with("Start ") && answer.contains("Ready to approve?"));
+            }
+            let mut remaining = answer.as_str();
+            for n in 1..=32 {
+                remaining = remaining
+                    .split_once(&format!("image: S{n:02}"))
+                    .expect("missing caption")
+                    .1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
