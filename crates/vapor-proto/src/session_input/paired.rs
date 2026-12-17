@@ -66,7 +66,11 @@ pub struct Submission {
     pub timing: Timing,
     pub prompt_revision: u64,
     pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "token",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub steer_turn: Option<String>,
 }
 
@@ -90,7 +94,11 @@ pub struct Form {
     pub expires_at: u64,
     pub prompt_revision: u64,
     pub idle: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "token",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub steer_turn: Option<String>,
 }
 
@@ -105,4 +113,8 @@ impl Form {
                 !self.idle && self.actions.contains(&Timing::Steer) && request_id(x)
             })
     }
+}
+
+fn token<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
