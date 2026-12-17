@@ -1113,7 +1113,7 @@ impl TuiState {
 
     pub fn clear_session_summaries(&mut self) {
         self.close_chapters();
-        self.original = None;
+        self.close_original();
         if !self.summary_sources.is_empty() {
             let menu = self.current_menu();
             self.summary_generation = self.summary_generation.wrapping_add(1);
@@ -2036,7 +2036,7 @@ impl TuiState {
         }
         match intent {
             KeyIntent::SwitchTab(tab) => {
-                self.original = None;
+                self.close_original();
                 self.detail_reader.clear();
                 self.status_message = None;
                 let entering = self.workspace != tab;
@@ -2061,7 +2061,7 @@ impl TuiState {
                 };
             }
             KeyIntent::OpenComposer | KeyIntent::OpenSearch => {
-                self.original = None;
+                self.close_original();
                 self.status_message = None;
                 self.workspace = WorkspaceTab::Sessions;
                 if intent == KeyIntent::OpenSearch {

@@ -206,3 +206,34 @@ fn a_chip_never_guesses_or_displays_another_article_on_mismatch() {
         "{changed}"
     );
 }
+
+// spec[verify library.reader.open]
+#[test]
+fn a_withdrawn_turn_closes_its_reader_before_a_late_article_arrives() {
+    let (mut state, now) = open_turn();
+    let summary = state.summary_query("studio", &["shared".into()]).unwrap();
+    let _ = checkpoint(&state, 54, "chip-withdraw-start.svg");
+    state.handle_key(KeyCode::Char('l'));
+    reading_reply(&mut state, now, SEARCH, |_| {
+        Some(json!({"hits":[{"item":article()}]}))
+    });
+    let pending = state.panel_request(now, true).unwrap();
+    let Request::Reader(query) = &*pending else {
+        panic!()
+    };
+    assert_eq!(query.post().unwrap().0, READ);
+    let bytes = serde_json::to_vec(&article()).unwrap();
+    let late = Answer::Reader(query.answer(&bytes).unwrap());
+    assert!(!state.apply_session_summaries(&summary, None));
+    state.finish_panel(&pending, Some(late));
+    let closed = checkpoint(&state, 54, "chip-withdrawn.svg");
+    assert!(
+        !closed.contains("Saved article text")
+            && !closed.contains("b Back")
+            && !closed.contains("Guide"),
+        "{closed}"
+    );
+    state.handle_key(KeyCode::Char('i'));
+    let reply = checkpoint(&state, 54, "chip-withdraw-draft.svg");
+    assert!(reply.contains("Check the index later"), "{reply}");
+}

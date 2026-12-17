@@ -286,15 +286,22 @@ impl TuiState {
 
     pub(super) fn recheck_original(&mut self) {
         if self.original.is_some() && self.current_original().is_none() {
+            self.close_original();
+        }
+    }
+
+    // A temporary reading belongs to the original, including requests still
+    // in flight. Retire both and their hit targets on every close or withdrawal.
+    pub(super) fn close_original(&mut self) {
+        if self.original.take().is_some() {
             self.panel.restore_turn();
-            self.original = None;
+            self.frame.borrow_mut().clear();
         }
     }
 
     pub(super) fn toggle_original(&mut self) -> Option<TuiAction> {
-        if self.original.take().is_some() {
-            self.panel.restore_turn();
-            self.frame.borrow_mut().clear();
+        if self.original.is_some() {
+            self.close_original();
             return None;
         }
         let query = Arc::new(self.current_turn()?);
@@ -353,8 +360,7 @@ impl TuiState {
     pub(crate) fn original_key(&mut self, key: Key) -> Option<TuiAction> {
         self.recheck_original();
         if key == Key::Esc {
-            self.panel.restore_turn();
-            self.original = None;
+            self.close_original();
             return None;
         }
         if key == Key::Char('r') {

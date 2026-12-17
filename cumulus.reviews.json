@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Ran the Forum cases and the read-forum and scroll-terminal journeys, including the first and second page, Tab for source and Escape back to the same thread title. Traced Enter and the bracket keys to the selected thread and the host cursor. The Plugins focus change leaves those actions in Forum. Confirmed the source toggle for complete Mission briefs and the answer callbacks in the Mac and iPhone views at Vapor 0.14.65.",
-    "fingerprint": "9745fbf4a0d2674a6b90e45e0798b5517f1a067aa49cddfdc63967170e82a337"
+    "evidence": "All 16 Forum scenarios in the terminal session suite passed with the new original close path. The path releases temporary session readers and hit targets on leaving a turn. Forum still enters the selected thread, pages with brackets, toggles its source, and returns to the same title. The wheel, project change, 70000-line post and stale thread targets passed. No change to the previously verified Mac and phone readers.",
+    "fingerprint": "493ec81eb6b690dad041c03a414cebae3c5bb5b39f64bd7e5acd95fc1c02292f"
   },
   "forum.overlap": {
     "assessment": "supported",
