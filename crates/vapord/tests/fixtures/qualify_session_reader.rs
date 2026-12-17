@@ -231,30 +231,37 @@ fn exercise_terminal(binary: &Path, url: &str) {
     let mut child = pair.slave.spawn_command(command).unwrap();
     drop(pair.slave);
     let deadline = Instant::now() + Duration::from_secs(20);
-    let wait_for = |expected: &str| {
+    let wait_for = |input: &mut dyn Write, expected: &str| {
         let mut recent = Vec::new();
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             let Ok(bytes) = receive.recv_timeout(remaining) else {
-                return false;
+                break;
             };
             recent.extend(bytes);
+            // portable-pty starts ConPTY with INHERIT_CURSOR. A terminal
+            // must answer its position request before the child can paint.
+            if !answer_cursor(&mut recent, input) {
+                return false;
+            }
             if recent
                 .windows(expected.len())
                 .any(|text| text == expected.as_bytes())
             {
                 return true;
             }
-            let consumed = recent.len().saturating_sub(expected.len());
+            let consumed = recent.len().saturating_sub(512);
             recent.drain(..consumed);
         }
+        eprintln!(
+            "Last bytes from the isolated terminal: {:?}",
+            String::from_utf8_lossy(&recent)
+        );
         false
     };
     let result = (|| -> Result<(), &'static str> {
-        if !wait_for("Sessions") {
-            return Err("The terminal did not show Sessions");
-        }
-        input.write_all(b"1").map_err(|_| "select Sessions")?;
-        if !wait_for("detail") {
+        // The terminal opens on Sessions. ConPTY can deliver the entire
+        // first frame, including the header and reader, in one read.
+        if !wait_for(&mut input, "Session detail") {
             return Err("The session reader did not appear in a wide terminal");
         }
         pair.master
@@ -272,7 +279,7 @@ fn exercise_terminal(binary: &Path, url: &str) {
         // Nothing from the wide frame can satisfy the search assertion.
         for _ in receive.try_iter().take(16) {}
         input.write_all(b"/").map_err(|_| "start search")?;
-        if !wait_for("Search sessions") {
+        if !wait_for(&mut input, "Search sessions") {
             return Err("The compact terminal did not enter search");
         }
         input
@@ -302,4 +309,32 @@ fn exercise_terminal(binary: &Path, url: &str) {
     println!(
         "The packaged terminal opened a session reader, entered search at 48 columns, and quit."
     );
+}
+
+fn answer_cursor(recent: &mut [u8], input: &mut dyn std::io::Write) -> bool {
+    const REQUEST: &[u8] = b"\x1b[6n";
+    while let Some(start) = recent.windows(REQUEST.len()).position(|w| w == REQUEST) {
+        if input
+            .write_all(b"\x1b[1;1R")
+            .and_then(|_| input.flush())
+            .is_err()
+        {
+            return false;
+        }
+        recent[start] = 0;
+    }
+    true
+}
+
+#[test]
+fn respond_once_to_a_fragmented_cursor_request() {
+    let mut response = Vec::new();
+    let mut frame = b"\x1b[6".to_vec();
+    assert!(answer_cursor(&mut frame, &mut response));
+    assert!(response.is_empty());
+    frame.extend_from_slice(b"nSession detail");
+    assert!(answer_cursor(&mut frame, &mut response));
+    assert!(answer_cursor(&mut frame, &mut response));
+    assert_eq!(response, b"\x1b[1;1R");
+    assert!(frame.ends_with(b"Session detail"));
 }
