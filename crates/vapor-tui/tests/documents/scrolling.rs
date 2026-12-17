@@ -295,6 +295,40 @@ fn session_wheel_moves_the_first_band_immediately_and_page_down_overlaps() {
 
 // spec[verify ui.action.gesture] spec[verify session.grid.activity]
 #[test]
+fn dragging_a_grid_with_short_final_sections_keeps_a_visible_target() {
+    let mut s = state('1');
+    s.set_terminal_width(118);
+    s.update_tasks(
+        (0..16)
+            .map(|i| {
+                let category = match i {
+                    14 => "idle",
+                    15 => "exited",
+                    _ => "working",
+                };
+                task(&format!("{i:02}"), &format!("Route {i:02}"), category)
+            })
+            .collect(),
+    );
+    let start = screen(&s, 118, 22);
+    assert!(start.contains("Route 00") && !start.contains("Route 15"));
+    let event = |kind, row| mouse(kind, 69, row);
+    s.handle_mouse(event(Mouse::Down(MouseButton::Left), 4));
+    s.handle_mouse(event(Mouse::Drag(MouseButton::Left), 5));
+    let middle = screen(&s, 118, 22);
+    assert!(!middle.contains("Route 00"), "{middle}");
+    assert!(middle.contains(&s.selected_task().unwrap().title));
+    assert_eq!(screen(&s, 118, 22), middle);
+    s.handle_mouse(event(Mouse::Drag(MouseButton::Left), 20));
+    s.handle_mouse(event(Mouse::Up(MouseButton::Left), 20));
+    let end = screen(&s, 118, 22);
+    assert!(end.contains("Route 15"));
+    assert_eq!(s.selected_task().unwrap().title, "Route 15");
+    assert_eq!(screen(&s, 118, 22), end);
+}
+
+// spec[verify ui.action.gesture] spec[verify session.grid.activity]
+#[test]
 fn wheel_reveals_the_last_activity_even_when_its_title_already_fits() {
     for (width, count) in [(30, 7), (118, 16)] {
         for height in [21, 22] {

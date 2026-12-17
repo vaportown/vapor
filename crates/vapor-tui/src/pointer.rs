@@ -141,6 +141,10 @@ impl TuiState {
                 list.set(first);
                 if first == view.last {
                     view.count.saturating_sub(1)
+                } else if view.pane == Pane::Sessions {
+                    // A different section or summary can change the number
+                    // of visible cards. Only the destination band is known.
+                    first
                 } else if first > 0 {
                     first.saturating_add(view.visible.saturating_sub(1))
                 } else {
