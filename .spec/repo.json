@@ -18,6 +18,8 @@
       {"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}
     ],
     "field.tab.forum-pinned": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "forum.page.diagrams": [{"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}],
+    "forum.page.search": [{"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}],
     "app.notes.open": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "app.notes.save": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "writing.meeting.recovery": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],

@@ -78,6 +78,7 @@ pub(crate) enum Control {
     Thread(String),
     Result(String),
     ForumBody,
+    FullForum(Key),
     Citation(Key, citations::Citation),
     ResultCitation(Key, citations::Citation),
     FindKey(Key),
@@ -728,6 +729,12 @@ impl TuiState {
         if self.panel.title.is_some() {
             return None;
         }
+        if let Control::FullForum(key) = control {
+            if key == Key::Char('f') {
+                self.open_full_forum();
+            }
+            return None;
+        }
         if control == Control::NoteDetails {
             self.toggle_note_details();
             return None;
@@ -882,6 +889,10 @@ impl TuiState {
 
     fn panel_input(&mut self, key: Key, wheel: bool) -> Option<TuiAction> {
         if !self.owns_panel() {
+            return None;
+        }
+        if key == Key::Char('f') && self.panel.active().is_some_and(|tab| tab.app == App::Forum) {
+            self.open_full_forum();
             return None;
         }
         if key == Key::F(2)

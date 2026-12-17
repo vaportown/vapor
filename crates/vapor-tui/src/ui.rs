@@ -184,6 +184,9 @@ fn draw_surface(frame: &mut Frame, state: &TuiState) {
         Block::default().style(Style::default().bg(BG_SURFACE)),
         area,
     );
+    if state.draw_full_forum(frame) {
+        return;
+    }
 
     let root = workspace_areas(state, area);
     draw_header(frame, root[0], state);
@@ -211,6 +214,7 @@ pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
     let mut out = Overlay::for_viewport(area);
     if state.graphics_mode != GraphicsMode::KittyGraphics
         || state.guide.is_some()
+        || state.reading_full_forum()
         || state.editor != InputMode::Normal
         || state.reviewing_mission()
         || state.workflows.is_some()

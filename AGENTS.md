@@ -218,6 +218,8 @@ Open the `find-session` replay for queued, cancelled, refused and submitted link
 
 Use the headless `read-forum` and `steer-mission` replays to cycle saved citations with F7, open one with l or a click, and press b to return to the same passage. Check Back after a lost read, page two of a saved PDF at 30 columns and a replaced Mission result while the PDF is loading.
 
+In the headless `vlint walk read-forum` replay, focus the Forum panel with v and press f on an illustrated thread or search match. Check the description at 30 columns and the full drawing at 128. Tab switches between the page and its source. Esc returns to the pinned passage. Check that replacing the page cancels a queued click and that withdrawing access closes the reader.
+
 Use the headless `find-session` replay to check F7 steering, a lost receipt, and a refused correction at 32 columns. After queuing a follow-up, press Down to add another. Use Up and Down on receipts, Enter to check one, Ctrl+X to cancel it, and F6 to return to the saved draft. The arrows move the caret while editing.
 
 Build `vapor` and `vapord` on macOS or Linux and run `vlint walk nearby-file-source`. A private wrapper imports a document and image. The host serves each exact selection and rejects another session or digest. Linux package CI exercises `vapor files preview --stdin` inside an isolated network namespace. The native clients separately verify the encrypted nearby connection.

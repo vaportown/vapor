@@ -1648,6 +1648,12 @@ impl TuiState {
         if self.guide_key(key, modifiers) {
             return None;
         }
+        if self.reading_full_forum() {
+            if modifiers.is_empty() {
+                self.full_forum_key(key);
+            }
+            return None;
+        }
         if self.replying() {
             return self.reply_key(key, modifiers);
         }

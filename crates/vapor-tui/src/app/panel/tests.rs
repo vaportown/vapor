@@ -361,3 +361,74 @@ fn a_lost_rename_cannot_follow_a_replaced_target_or_a_failed_read() {
         assert!(s.panel_request(now, true).is_none());
     }
 }
+
+// spec[verify ui.focus.navigation]
+#[test]
+fn forum_focus_routes_paste_repeated_keys_and_wheel_to_the_displayed_page() {
+    use crossterm::event::{Event, KeyEvent, KeyEventKind as Kind};
+    let (mut state, now) = session(App::Forum);
+    state.panel.load_forum(Some("notes".into()));
+    let request = state.panel_request(now, true).unwrap();
+    state.finish_panel(
+        &request,
+        Some(Answer::Forum(ViewNode::ThreadView {
+            thread_id: "notes".into(),
+            title: "Trip notes".into(),
+            status: "open".into(),
+            next: None,
+            start: None,
+            posts: vec![vapor_proto::ThreadPostNode {
+                id: "one".into(),
+                author: "Guide".into(),
+                badge: None,
+                created_at_secs: 1,
+                body: "**Route**\n\n".repeat(25),
+            }],
+        })),
+    );
+    let screen = |state: &TuiState| {
+        let mut terminal = Terminal::new(TestBackend::new(54, 14)).unwrap();
+        terminal.draw(|f| crate::ui::draw_frame(f, state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    let mut recorder =
+        crate::dictation::VoiceDriver::new(Box::new(|| panic!("unexpected recorder")));
+    let mut send = |state: &mut TuiState, event| {
+        assert!(crate::handle_event(state, &mut recorder, event, true).is_empty());
+    };
+    let key = |code, kind| Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind));
+    state.draft = "Unsent".into();
+    state.handle_key(Key::Char('/'));
+    send(&mut state, Event::Paste("clif".into()));
+    send(&mut state, key(Key::Char('f'), Kind::Press));
+    assert!(paint(&state, 14).contains("cliff"));
+    state.handle_key(Key::Esc);
+    assert!(paint(&state, 14).contains("f Full"));
+    send(&mut state, key(Key::Char('f'), Kind::Repeat));
+    assert!(!state.reading_full_forum());
+    send(&mut state, key(Key::Char('f'), Kind::Press));
+    let first = screen(&state);
+    assert!(first.contains("Trip notes") && first.contains("Tab Source"));
+    send(&mut state, Event::Paste("f\nq".into()));
+    send(&mut state, key(Key::Tab, Kind::Release));
+    send(&mut state, key(Key::Tab, Kind::Repeat));
+    assert_eq!(screen(&state), first);
+    mouse(&mut state, MouseEventKind::ScrollDown, 5);
+    assert!(!screen(&state).contains("Trip notes"));
+    send(&mut state, key(Key::Up, Kind::Repeat));
+    assert_eq!(screen(&state), first);
+    assert!(!state.should_quit);
+    assert_eq!(state.draft, "Unsent");
+    assert!(state.panel_request(now, true).is_none());
+    let mut replacement = state.selected_task().unwrap().clone();
+    replacement.session_id = Some(vapor_proto::SessionId("replacement".into()));
+    state.update_tasks(vec![replacement]);
+    assert!(!state.reading_full_forum());
+    assert!(!screen(&state).contains("Trip notes"));
+}

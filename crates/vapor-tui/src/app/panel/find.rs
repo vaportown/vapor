@@ -51,6 +51,7 @@ impl std::fmt::Debug for Finder {
 }
 
 impl Shared {
+    // spec[impl forum.page.search]
     fn search(&mut self, query: Query) {
         self.forum.find.results = Some(Results {
             query: query.clone(),
@@ -353,6 +354,7 @@ impl Finder {
                         state.panel_hint("Esc threads", "Threads"),
                         Key::Esc,
                     );
+                    state.full_forum_button(frame, row);
                 }
                 area.y += 1;
                 area.height -= 1;
@@ -363,28 +365,29 @@ impl Finder {
         // the selection, even while a failed open offers a retry.
         let compact = area.height <= 2 && r.opened.is_none();
         if !compact && area.height > 1 {
-            button(
-                frame,
-                &mut row,
-                state.panel_hint("Esc back ", "Back  "),
-                Key::Esc,
-            );
+            let mode = if r.query.semantic {
+                state.panel_hint("m Text", "Text")
+            } else {
+                state.panel_hint("m Meaning", "Meaning")
+            };
+            let back = if r.opened.is_some()
+                && usize::from(row.width) < "Esc back / Edit  f Full".len() + mode.len()
+            {
+                "Esc "
+            } else {
+                "Esc back "
+            };
+            button(frame, &mut row, state.panel_hint(back, "Back  "), Key::Esc);
             button(
                 frame,
                 &mut row,
                 state.panel_hint("/ Edit ", "Edit  "),
                 Key::Char('/'),
             );
-            button(
-                frame,
-                &mut row,
-                if r.query.semantic {
-                    state.panel_hint("m Text", "Text")
-                } else {
-                    state.panel_hint("m Meaning", "Meaning")
-                },
-                Key::Char('m'),
-            );
+            button(frame, &mut row, mode, Key::Char('m'));
+            if r.opened.is_some() {
+                state.full_forum_button(frame, row);
+            }
             area.y += 1;
             area.height -= 1;
         }

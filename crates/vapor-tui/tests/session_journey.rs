@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/forum_full.rs"]
+mod forum_full;
 #[path = "documents/generated_summary.rs"]
 mod generated_summary;
 #[path = "documents/keyboard.rs"]
@@ -2116,14 +2118,7 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     assert!(bottom.contains("```"), "{bottom}");
     state.handle_key(KeyCode::Tab);
     assert!(screen(&state, 72, 20).contains("Result: Passed"));
-    let sketch = r#"```vapor-sketch
-{"layout":"sketch","id":"meeting","width":740,"height":218,"ariaLabel":"Review the draft before saving it to a session.",
-"items":[{"kind":"box","x":44,"y":54,"width":214,"height":90,"copies":2,"text":"Draft"},
-{"kind":"arrow","points":[[284,99],[430,99]]},
-{"kind":"label","x":356,"y":58,"size":26,"text":"Review"},
-{"kind":"pill","x":462,"y":54,"width":245,"height":90,"color":"purple","text":"Notes"}]}
-```"#;
-    state.set_forum_page(Some(page("illustration", sketch)));
+    state.set_forum_page(Some(page("illustration", forum_full::SKETCH)));
     let picture = support::sized_surface(110, 38, "forum-sketch.svg", |frame| {
         ui::draw_frame(frame, &state)
     });
@@ -7123,6 +7118,7 @@ fn forum_panel_at_minimum_height_keeps_the_selected_match_visible() {
     assert_eq!(state.panel_request(now, true).as_deref(), Some(&*opened));
 }
 
+// spec[verify forum.page.search]
 #[test]
 fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     use vapor_proto::{
@@ -7339,6 +7335,26 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     );
     assert!(detail.contains("l Links · p2 · Harbor"), "{detail}");
     assert!(state.panel_request(now, true).is_none());
+    state.set_terminal_width(30);
+    let narrow = checkpoint(&state, 30, "forum-match-narrow.svg");
+    assert!(
+        narrow.contains("Esc back / Edit m Text f Full") && narrow.contains("Quiet cove"),
+        "{narrow}"
+    );
+    click_label(&mut state, &narrow, "f Full");
+    state.set_terminal_width(54);
+    let full = checkpoint(&state, 54, "forum-match-full.svg");
+    assert!(
+        full.contains("Quiet cove by the lighthouse.")
+            && full.contains("Tab Source")
+            && !full.contains("Reply to session"),
+        "{full}"
+    );
+    state.handle_key(KeyCode::End);
+    state.handle_key(KeyCode::PageDown);
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &full, "Esc Back");
+    assert_eq!(checkpoint(&state, 54, "forum-match-back.svg"), detail);
     click_label(&mut state, &detail, "l Links");
     reading_reply(&mut state, now, "/v1/links/read", |query| {
         assert_eq!(query["id"], "33333333333333333333333333333333");

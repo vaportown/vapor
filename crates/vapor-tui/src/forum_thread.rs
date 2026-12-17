@@ -4,6 +4,7 @@
 //! Retain a line index for the current terminal width so idle paints visit only visible rows.
 use ratatui::text::Line;
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 use vapor_proto::ThreadPostNode;
 
 use crate::document::{Document, row_starts};
@@ -51,14 +52,16 @@ struct Layout {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ThreadView {
-    parts: Vec<Part>,
+    // A full-screen reader shares the immutable post bodies and row index,
+    // but keeps its own scroll position when it reflows.
+    parts: Arc<[Part]>,
     pub(crate) has_panels: bool,
     has_markdown: bool,
     pub(crate) workflow_links: Vec<String>,
     pub(crate) source: bool,
     pub(crate) offset: Cell<usize>,
     last: Cell<usize>,
-    layout: RefCell<Option<Layout>>,
+    layout: RefCell<Option<Arc<Layout>>>,
 }
 
 impl ThreadView {
@@ -145,7 +148,7 @@ impl ThreadView {
         }
         Self {
             has_markdown: parts.iter().any(|p| p.reading.is_some()),
-            parts,
+            parts: parts.into(),
             has_panels: remaining_panels < 32,
             workflow_links,
             source: false,
@@ -235,11 +238,11 @@ impl ThreadView {
                             .saturating_sub(1);
                 }
             }
-            *cached = Some(Layout {
+            *cached = Some(Arc::new(Layout {
                 width,
                 source: self.source,
                 parts,
-            });
+            }));
         }
         let rows = &cached.as_ref().expect("layout initialized").parts;
         let height = usize::from(height);

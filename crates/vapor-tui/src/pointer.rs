@@ -289,6 +289,14 @@ impl TuiState {
             return None;
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        if self.reading_full_forum() {
+            if left
+                && let Some(WidgetId::Panel(crate::app::panel::Control::FullForum(key))) = target
+            {
+                return self.handle_key(key);
+            }
+            return scroll::wheel(event).and_then(|key| self.handle_key(key));
+        }
         if self.guide.is_some() {
             if left && target == Some(WidgetId::CloseKeys) {
                 return self.handle_key(KeyCode::Esc);
