@@ -8800,7 +8800,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.0",
+      "before": "\"executablesMiB\": 27.25",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8814,7 +8814,7 @@
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 29.5",
+      "before": "\"executablesMiB\": 29.75",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8849,7 +8849,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.75",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.0",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

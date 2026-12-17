@@ -147,6 +147,13 @@ enum PromptDelivery {
     Refused(TypedTextRefused),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptWait {
+    Ready,
+    Incomplete,
+    Changed,
+}
+
 struct BlockedHandoff {
     since: Instant,
     kind: AttentionKind,
@@ -1733,6 +1740,18 @@ impl LivePty {
     /// status reports. With `answer_query` the status-protocol capability query is answered
     /// on the terminal's behalf. Returns whether the chunk reported or cleared a status.
     fn absorb(&mut self, chunk: &[u8], answer_query: bool) -> bool {
+        self.absorb_observing(chunk, answer_query, &mut |_| {})
+    }
+
+    /// PTY read boundaries are arbitrary. Check synchronized redraws that
+    /// would otherwise be overwritten before the end of a read. As usual,
+    /// finish consuming the bytes even when a redraw withdraws permission.
+    fn absorb_observing(
+        &mut self,
+        chunk: &[u8],
+        answer_query: bool,
+        observe: &mut dyn FnMut(&Self),
+    ) -> bool {
         self.absorbed_reads = self.absorbed_reads.wrapping_add(1);
         self.last_output = Instant::now();
         self.modes.feed(chunk);
@@ -1748,7 +1767,24 @@ impl LivePty {
             {
                 client.observe(&self.screen);
             }
-            let Some(event) = self.screen.feed_next(&mut remaining) else {
+            let synchronized = self.screen.synchronized_since().is_some();
+            // Clients without synchronized updates separate screens with a
+            // clear. Observe the outgoing screen before the escape starts,
+            // even if the rest of the clear is in the next PTY read.
+            if byte == 0x1b
+                && remaining.len() != chunk.len()
+                && self.screen.frame_complete()
+                && [b"\x1b[2J".as_slice(), b"\x1b[3J", b"\x1bc"]
+                    .iter()
+                    .any(|clear| remaining.starts_with(clear) || clear.starts_with(remaining))
+            {
+                observe(self);
+            }
+            let event = self.screen.feed_next(&mut remaining);
+            if synchronized && self.screen.frame_complete() && !remaining.is_empty() {
+                observe(self);
+            }
+            let Some(event) = event else {
                 continue;
             };
             match event {
@@ -2191,6 +2227,7 @@ impl LivePty {
         answer_query: bool,
         accept: impl Fn(&Self) -> bool,
     ) -> Result<bool, String> {
+        let mut frames = 128;
         for _ in 0..128 {
             if !accept(self) {
                 return Ok(false);
@@ -2200,7 +2237,16 @@ impl LivePty {
                     host.write_all(&chunk)
                         .and_then(|()| host.flush())
                         .map_err(|e| format!("failed to write host output: {e}"))?;
-                    self.absorb(&chunk, answer_query);
+                    let mut valid = true;
+                    self.absorb_observing(&chunk, answer_query, &mut |pty| {
+                        valid = valid && frames > 0 && accept(pty);
+                        if valid {
+                            frames -= 1;
+                        }
+                    });
+                    if !valid {
+                        return Ok(false);
+                    }
                 }
                 Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -2223,8 +2269,11 @@ impl LivePty {
         let ready = |pty: &Self| {
             ScreenView::read(pty).at_empty_prompt && pty.delivery_refusal(false, false).is_none()
         };
+        // A native question or activity followed by idle in the same
+        // read is still a change since admission.
+        let progress = self.progress_seq;
         Ok(self.drain_while(&mut io::sink(), true, |pty| {
-            !pty.screen.frame_complete() || ready(pty)
+            pty.progress_seq == progress && (!pty.screen.frame_complete() || ready(pty))
         })? && self.screen.frame_complete())
     }
 
@@ -2277,26 +2326,34 @@ impl LivePty {
                 && (is_admitted_state(state) || person_typed())
         };
         let draw_window = step * PROMPT_DRAWN_STEPS;
-        let mut settled = self.pump(host_out, answer_query, draw_window, ready)?;
-        if !settled && !self.eof_seen && !person_typed() {
+        let progress = self.progress_seq;
+        let before_key = |pty: &Self, typed| {
+            pty.progress_seq == progress && pty.delivery_refusal(typed, false).is_none()
+        };
+        let before_paste = |pty: &Self| before_key(pty, false);
+        let mut settled =
+            self.pump_while(host_out, answer_query, draw_window, ready, before_paste)?;
+        if settled == PromptWait::Incomplete && !self.eof_seen && !person_typed() {
             // The first welcome redraw can outlast the ordinary draw window.
             // No bytes have been written. Allow one longer wait, yielding
             // immediately to input. There is never a second paste.
             watch.note(RecoveryOutcome::Retrying, Instant::now());
-            settled = self.pump(host_out, answer_query, draw_window * 2, |pty| {
-                person_typed() || ready(pty)
-            })?;
+            settled = self.pump_while(
+                host_out,
+                answer_query,
+                draw_window * 2,
+                |pty| person_typed() || ready(pty),
+                before_paste,
+            )?;
         }
         if person_typed() {
             return Ok(PromptDelivery::PersonTook { typed: false });
         }
-        let caught_up = self.drain_while(host_out, answer_query, |pty| {
-            pty.delivery_refusal(false, false).is_none()
-        })?;
+        let caught_up = self.drain_while(host_out, answer_query, before_paste)?;
         if let Some(refusal) = self.delivery_refusal(false, false) {
             return Ok(refusal);
         }
-        if !settled || !caught_up {
+        if settled != PromptWait::Ready || !caught_up {
             return Ok(PromptDelivery::Withheld { typed: false });
         }
         let typed_at = Instant::now();
@@ -2329,30 +2386,36 @@ impl LivePty {
         }
 
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
-        let drawn = self.pump(host_out, answer_query, step * PROMPT_DRAWN_STEPS, |pty| {
-            if pty.delivery_refusal(true, false).is_some() {
-                return true;
-            }
-            let now = Instant::now();
-            let quiet = now.duration_since(pty.last_change) >= step;
-            if !quiet
-                || !pty.output_current()
-                || !pty.screen.frame_complete()
-                || !pty.screen.drawn_since_resize()
-                || now.duration_since(typed_at) < step
-            {
-                return false;
-            }
-            if unchanged(pty) {
-                return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
-            }
-            // Codex can paint its logo and an empty editor after taking
-            // the paste. Neither is an echo. Wait for the draft within this
-            // deadline, without pasting twice or submitting a blank editor.
-            pty.provider != ProviderKind::Codex
-                || person_typed()
-                || shows_draft(provider, &pty.screen)
-        })?;
+        let drawn = self.pump_while(
+            host_out,
+            answer_query,
+            step * PROMPT_DRAWN_STEPS,
+            |pty| {
+                if pty.delivery_refusal(true, false).is_some() {
+                    return true;
+                }
+                let now = Instant::now();
+                let quiet = now.duration_since(pty.last_change) >= step;
+                if !quiet
+                    || !pty.output_current()
+                    || !pty.screen.frame_complete()
+                    || !pty.screen.drawn_since_resize()
+                    || now.duration_since(typed_at) < step
+                {
+                    return false;
+                }
+                if unchanged(pty) {
+                    return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
+                }
+                // Codex can paint its logo and an empty editor after taking
+                // the paste. Neither is an echo. Wait for the draft within this
+                // deadline, without pasting twice or submitting a blank editor.
+                pty.provider != ProviderKind::Codex
+                    || person_typed()
+                    || shows_draft(provider, &pty.screen)
+            },
+            |pty| before_key(pty, true),
+        )?;
 
         let mut status_at_enter = self.report_epoch;
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
@@ -2360,7 +2423,7 @@ impl LivePty {
                 return Ok(PromptDelivery::PersonTook { typed: true });
             }
             let caught_up = self.drain_while(host_out, answer_query, |pty| {
-                pty.delivery_refusal(true, attempt > 1).is_none()
+                pty.progress_seq == progress && pty.delivery_refusal(true, attempt > 1).is_none()
             })?;
             if let Some(refusal) = self.delivery_refusal(true, attempt > 1) {
                 return Ok(refusal);
@@ -2369,7 +2432,7 @@ impl LivePty {
                 return Ok(PromptDelivery::Unconfirmed);
             }
             status_at_enter = self.report_epoch;
-            if !drawn
+            if drawn != PromptWait::Ready
                 || !caught_up
                 || !self.screen.frame_complete()
                 || !self.screen.drawn_since_resize()
@@ -2399,26 +2462,37 @@ impl LivePty {
             let before_enter = self.screen.screen_epoch();
             let mut saw_our_draft = self.shows_prompt(&collapsed);
             let mut accepted = false;
-            self.pump(host_out, answer_query, step * PROMPT_SENT_STEPS, |pty| {
-                if (pty.screen.screen_epoch() == before_enter
-                    && pty.report_epoch == status_at_enter)
-                    || !pty.screen.frame_complete()
-                    || !pty.screen.drawn_since_resize()
-                {
-                    return false;
-                }
-                if pty.delivery_refusal(true, true).is_some() {
-                    return true;
-                }
-                let state = classify(provider, &pty.screen);
-                // The native reporter can acknowledge a submission while the
-                // old editor is visible. It had to be idle before that Enter.
-                accepted = pty.native_activity() == SessionActivity::Working
-                    || osc_status_for_screen(state) == Some(ProgramStatus::Working)
-                    || (saw_our_draft && is_admitted_state(state));
-                saw_our_draft |= pty.shows_prompt(&collapsed);
-                accepted
-            })?;
+            let response = self.pump_while(
+                host_out,
+                answer_query,
+                step * PROMPT_SENT_STEPS,
+                |pty| {
+                    if (pty.screen.screen_epoch() == before_enter
+                        && pty.report_epoch == status_at_enter)
+                        || !pty.screen.frame_complete()
+                        || !pty.screen.drawn_since_resize()
+                    {
+                        return false;
+                    }
+                    if pty.delivery_refusal(true, true).is_some() {
+                        return true;
+                    }
+                    let state = classify(provider, &pty.screen);
+                    // The native reporter can acknowledge a submission while the
+                    // old editor is visible. It had to be idle before that Enter.
+                    accepted = pty.native_activity() == SessionActivity::Working
+                        || osc_status_for_screen(state) == Some(ProgramStatus::Working)
+                        || (saw_our_draft && is_admitted_state(state));
+                    saw_our_draft |= pty.shows_prompt(&collapsed);
+                    accepted
+                },
+                |pty| {
+                    // A delayed draft cannot authorize another Enter if an earlier
+                    // frame in this read already showed work or a question.
+                    pty.delivery_refusal(true, true).is_none()
+                        && !at_work(classify(provider, &pty.screen))
+                },
+            )?;
             if let Some(refusal) = self.delivery_refusal(true, true) {
                 return Ok(refusal);
             }
@@ -2428,7 +2502,8 @@ impl LivePty {
             // A repaint, including a full clear, can arrive after an accepted
             // request. Only a previously empty editor's first echo can justify
             // retrying, and any new log or status vetoes that key.
-            if self.report_epoch != status_at_enter
+            if response == PromptWait::Changed
+                || self.report_epoch != status_at_enter
                 || self.screen.screen_epoch() == before_enter
                 || !self.shows_prompt(&collapsed)
                 || !self.may_retry_first_echo()
@@ -2444,25 +2519,38 @@ impl LivePty {
     }
 
     /// Passes the client's output to `host_out` until `done` holds or `limit` passes.
-    /// Returns whether `done` held.
     fn pump<W: Write>(
         &mut self,
         host_out: &mut W,
         answer_query: bool,
         limit: Duration,
+        done: impl FnMut(&Self) -> bool,
+    ) -> Result<(), String> {
+        self.pump_while(host_out, answer_query, limit, done, |_| true)?;
+        Ok(())
+    }
+
+    /// A veto inside a read is distinct from a timeout. Only a timeout
+    /// may extend the settling window before the first paste.
+    fn pump_while<W: Write>(
+        &mut self,
+        host_out: &mut W,
+        answer_query: bool,
+        limit: Duration,
         mut done: impl FnMut(&Self) -> bool,
-    ) -> Result<bool, String> {
+        accept: impl Fn(&Self) -> bool,
+    ) -> Result<PromptWait, String> {
         let deadline = Instant::now() + limit;
         loop {
             if done(self) {
-                return Ok(true);
+                return Ok(PromptWait::Ready);
             }
             if self.eof_seen {
-                return Ok(false);
+                return Ok(PromptWait::Incomplete);
             }
             let now = Instant::now();
             if now >= deadline {
-                return Ok(false);
+                return Ok(PromptWait::Incomplete);
             }
             match self
                 .rx
@@ -2473,12 +2561,22 @@ impl LivePty {
                         .write_all(&chunk)
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write host output: {e}"))?;
-                    self.absorb(&chunk, answer_query);
+                    let mut valid = true;
+                    self.absorb_observing(&chunk, answer_query, &mut |pty| {
+                        valid = valid && Instant::now() < deadline && accept(pty);
+                    });
+                    if !valid {
+                        return Ok(PromptWait::Changed);
+                    }
                 }
                 Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.eof_seen = true;
-                    return Ok(done(self));
+                    return Ok(if done(self) {
+                        PromptWait::Ready
+                    } else {
+                        PromptWait::Incomplete
+                    });
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -8260,7 +8358,9 @@ impl FailureReader {
     fn antigravity_writer(&self, files: Vec<PathBuf>) -> Result<Option<PathBuf>, UnverifiedWriter> {
         let mut active = None;
         for file in files {
-            if !file.ends_with(".system_generated/logs/transcript.jsonl") {
+            if !file.ends_with(".system_generated/logs/transcript.jsonl")
+                && !file.ends_with(".system_generated/logs/transcript_full.jsonl")
+            {
                 continue;
             }
             let brain = self
@@ -8268,8 +8368,13 @@ impl FailureReader {
                 .as_ref()
                 .and_then(|root| root.canonicalize().ok())
                 .ok_or(UnverifiedWriter)?;
-            let path = file.canonicalize().map_err(|_| UnverifiedWriter)?;
+            // A client can keep only the full log open. Resolve both
+            // descriptors to one public log, never to the previous native
+            // ID while the new preview is missing or unverified.
+            let writer = file.canonicalize().map_err(|_| UnverifiedWriter)?;
+            let path = writer.with_file_name("transcript.jsonl");
             if !file.symlink_metadata().is_ok_and(|m| m.is_file())
+                || !path.symlink_metadata().is_ok_and(|m| m.is_file())
                 || crate::trail::antigravity_transcript_id(&brain, &path).is_none()
                 || active.as_ref().is_some_and(|held| held != &path)
             {
@@ -11013,7 +11118,34 @@ mod tests {
         fs::create_dir_all(&live).unwrap();
         let live = live.join("transcript.jsonl");
         fs::write(&live, "{}\n").unwrap();
+        let full = live.with_file_name("transcript_full.jsonl");
+        fs::write(&full, "{}\n").unwrap();
         let observed = reader.antigravity_writer(vec![live.clone()]).unwrap();
+        assert_eq!(
+            reader.antigravity_writer(vec![full.clone()]).unwrap(),
+            observed
+        );
+        assert_eq!(
+            reader
+                .antigravity_writer(vec![full.clone(), live.clone()])
+                .unwrap(),
+            observed
+        );
+        assert!(
+            reader
+                .antigravity_writer(vec![path.clone(), full.clone()])
+                .is_err()
+        );
+        fs::remove_file(&live).unwrap();
+        assert!(reader.antigravity_writer(vec![full.clone()]).is_err());
+        match vapor_os::update::symlink(&path, &live) {
+            Ok(()) => {
+                assert!(reader.antigravity_writer(vec![full]).is_err());
+                fs::remove_file(&live).unwrap();
+            }
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::Unsupported),
+        }
+        fs::write(&live, "{}\n").unwrap();
         assert_eq!(observed, Some(live.canonicalize().unwrap()));
         assert!(
             reader

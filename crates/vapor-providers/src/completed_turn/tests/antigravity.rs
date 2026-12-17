@@ -64,6 +64,17 @@ fn a_full_answer_ahead_of_the_preview_prevents_replay_without_authorizing_review
             record_ms(&answer["created_at"])
         );
         assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        // Two writers can publish metadata before the preview has any text.
+        for content in [json!(""), json!("  "), Value::Null] {
+            let mut blank = answer.clone();
+            blank["content"] = content;
+            write(&path, vec![user.clone(), blank]);
+            assert_eq!(
+                antigravity_last_possible_answer_ms(&path),
+                record_ms(&answer["created_at"])
+            );
+            assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        }
         write(&path, vec![user.clone(), answer.clone(), next.clone()]);
         assert_eq!(antigravity_last_possible_answer_ms(&path), None);
     }

@@ -125,6 +125,10 @@ fn finished(step: &Value) -> bool {
         && !agy_has_tool_calls(step)
 }
 
+fn answer_body(step: &Value) -> bool {
+    agy_step_text(step).is_some() || agy_content_truncated(step)
+}
+
 fn limit_step(path: &Path) -> Result<Option<Value>, ()> {
     let window = read_turn_tail(ProviderKind::Antigravity, path).map_err(|_| ())?;
     let records = window.records();
@@ -154,7 +158,9 @@ fn latest_at_limit<'a>(
             {
                 return Err(());
             }
-            return Ok(Some(preview));
+            // Identical metadata can reach the preview before its text.
+            // Preserve evidence from either file only for the replay veto.
+            return Ok(Some(if answer_body(preview) { preview } else { full }));
         }
         let newer = index(preview).ok_or(())? > index(full).ok_or(())?;
         if let (Some(a), Some(b)) = (
@@ -200,9 +206,7 @@ impl AntigravityLimitSnapshot {
             .flatten();
         let last = latest_at_limit(preview.as_ref(), other.as_ref()).ok()?;
         let answer_ms = match last.filter(|step| finished(step)) {
-            Some(step) if agy_step_text(step).is_some() || agy_content_truncated(step) => {
-                Some(record_latest_ms(&step["created_at"])?)
-            }
+            Some(step) if answer_body(step) => Some(record_latest_ms(&step["created_at"])?),
             _ => None,
         };
         let observed = Self {

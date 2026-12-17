@@ -452,6 +452,51 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
 }
 
 #[test]
+fn only_a_delayed_first_echo_can_retry_enter() {
+    struct LateEcho(ScriptedReader, Vec<u8>);
+    impl Write for LateEcho {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"\r" {
+                self.0.send(PtyEvent::Output(self.1.clone())).unwrap();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let menu = vapor_vt::samples::CLAUDE_LIMIT_MENU;
+    let draft = vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", "❯ Resume the guide check");
+    for (prefix, expected) in [
+        (String::new(), 2),
+        (format!("\x1b[?2026h{menu}\x1b[?2026l"), 1),
+        (menu.to_owned(), 1),
+        (
+            "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
+            1,
+        ),
+    ] {
+        let (mut pty, tx, _, pace) = idle_handoff_client();
+        assert!(pty.may_retry_first_echo());
+        pty.writer = Arc::new(Mutex::new(Box::new(LateEcho(
+            tx,
+            format!("{prefix}{draft}").into_bytes(),
+        ))));
+        let outcome = pty
+            .deliver_prompt(
+                "Resume the guide check",
+                &mut Vec::new(),
+                &pace,
+                false,
+                &mut health::RecoveryWatch::default(),
+                || false,
+            )
+            .unwrap();
+        assert_eq!(pty.enters_written.get(), expected, "{outcome:?}");
+    }
+}
+
+#[test]
 fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     struct Reports {
         tx: ScriptedReader,
@@ -1258,4 +1303,94 @@ fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
     assert!(matches!(poll(7203), Some(PoolEvent::SessionStatus {
         activity: SessionActivity::NeedsYou, attention: Some(note), ..
     }) if note.kind == AttentionKind::Error));
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_conflict_cannot_hide_behind_idle_before_a_paste_or_enter() {
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let menu = vapor_vt::samples::CLAUDE_LIMIT_MENU;
+    for data in [
+        "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
+        format!("\x1b[?2026h{menu}\x1b[?2026l{idle}"),
+        format!("{menu}{idle}"),
+    ] {
+        for after_paste in [false, true] {
+            let (mut pty, tx, written, pace) = idle_handoff_client();
+            let sent = Cell::new(false);
+            let outcome = pty
+                .deliver_prompt(
+                    "Resume the guide check",
+                    &mut Vec::new(),
+                    &pace,
+                    false,
+                    &mut health::RecoveryWatch::default(),
+                    || {
+                        if written.text().is_empty() != after_paste && !sent.replace(true) {
+                            tx.send(PtyEvent::Output(data.as_bytes().to_vec())).unwrap();
+                        }
+                        false
+                    },
+                )
+                .unwrap();
+            assert!(sent.get());
+            assert_eq!(written.text().is_empty(), !after_paste, "{outcome:?}");
+            assert_eq!(pty.enters_written.get(), 0, "{outcome:?}");
+        }
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_conflict_cannot_hide_behind_idle_in_one_read_after_admission() {
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let menu = vapor_vt::samples::CLAUDE_LIMIT_MENU;
+    let draft = idle.replace("❯ ", "❯ My draft");
+    for (kind, data, expected) in [
+        (
+            "question",
+            "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
+            false,
+        ),
+        (
+            "working",
+            "\x1b]7501;state=working\x07\x1b]7501;state=idle\x07".to_owned(),
+            false,
+        ),
+        ("menu", format!("\x1b[?2026h{menu}\x1b[?2026l{idle}"), false),
+        ("clear", format!("{menu}{idle}"), false),
+        (
+            "draft",
+            format!("\x1b[?2026h{draft}\x1b[?2026l{idle}"),
+            false,
+        ),
+        (
+            "one repaint",
+            format!("\x1b[?2026h{menu}{idle}\x1b[?2026l"),
+            true,
+        ),
+        ("title", format!("\x1b]0;waiting 1\x07{idle}"), true),
+    ] {
+        let mut splits = vec![0, 1, data.len() / 2, data.len() - 1];
+        if kind == "clear" {
+            splits.extend(menu.len()..=menu.len() + 4);
+        }
+        for split in splits {
+            let (mut client, tx, output, _) = idle_handoff_client();
+            assert!(client.ready_for_swap().unwrap());
+            let (first, second) = data.as_bytes().split_at(split);
+            for chunk in [first, second]
+                .into_iter()
+                .filter(|chunk| !chunk.is_empty())
+            {
+                tx.send(PtyEvent::Output(chunk.to_vec())).unwrap();
+            }
+            assert_eq!(
+                client.ready_for_swap().unwrap(),
+                expected,
+                "{kind} at {split}"
+            );
+            assert!(output.0.lock().unwrap().is_empty());
+        }
+    }
 }

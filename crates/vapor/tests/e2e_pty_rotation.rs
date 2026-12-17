@@ -1221,6 +1221,10 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         antigravity_quota_to_codex(AgyTurn::FullAnswerFirst, b"");
     }
 
+    fn real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open() {
+        antigravity_quota_to_codex(AgyTurn::FullWriter, b"");
+    }
+
     fn real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log() {
         antigravity_quota_to_codex(AgyTurn::FullRequestFirst, b"");
     }
@@ -1297,6 +1301,7 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         ShortAnswer,
         QuotaAfterShortAnswer,
         FullAnswerFirst,
+        FullWriter,
         FullRequestFirst,
         PreviewCatchesUp,
         InputAtNotice,
@@ -1356,6 +1361,7 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
                     | AgyTurn::ShortAnswer
                     | AgyTurn::QuotaAfterShortAnswer
                     | AgyTurn::FullAnswerFirst
+                    | AgyTurn::FullWriter
                     | AgyTurn::FullRequestFirst
                     | AgyTurn::PreviewCatchesUp
                     | AgyTurn::WrongProfile
@@ -1369,7 +1375,12 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
             let logs =
                 profile.join("brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
             fs::create_dir_all(&logs).unwrap();
-            format!("exec 3>>'{}/transcript.jsonl'", logs.display())
+            let stream = if matches!(turn, AgyTurn::FullWriter) {
+                "transcript_full.jsonl"
+            } else {
+                "transcript.jsonl"
+            };
+            format!("exec 3>>'{}/{stream}'", logs.display())
         } else {
             String::new()
         };
@@ -1389,10 +1400,18 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
             String::new()
         } else if matches!(
             turn,
-            AgyTurn::FullAnswerFirst | AgyTurn::FullRequestFirst | AgyTurn::PreviewCatchesUp
+            AgyTurn::FullAnswerFirst
+                | AgyTurn::FullWriter
+                | AgyTurn::FullRequestFirst
+                | AgyTurn::PreviewCatchesUp
         ) {
             let logs = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
-            let suffix = if matches!(turn, AgyTurn::FullAnswerFirst) {
+            let preview = if matches!(turn, AgyTurn::FullWriter) {
+                r#"printf '%s\n' "$request" > "${full%/*}/transcript.jsonl""#
+            } else {
+                r#"printf '%s\n' "$request" >&3"#
+            };
+            let suffix = if matches!(turn, AgyTurn::FullAnswerFirst | AgyTurn::FullWriter) {
                 "printf '%s\\n' \"$answer\" >> \"$full\""
             } else {
                 "printf '%s\\n' \"$answer\" >&3\nprintf '%s\\n' \"$answer\" \"$next\" >> \"$full\""
@@ -1404,7 +1423,7 @@ stamp=$({STAMP})
 request=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"content":"private request","created_at":"%s"}}' "$stamp")
 answer=$(printf '{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":2,"content":"private answer","created_at":"%s"}}' "$stamp")
 next=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":3,"content":"private next request","created_at":"%s"}}' "$stamp")
-printf '%s\n' "$request" >&3
+{preview}
 printf '%s\n' "$request" > "$full"
 {suffix}"#,
                 logs.display()
@@ -8379,6 +8398,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it,
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
         real_pty_antigravity_quota_sees_a_full_answer_before_the_preview,
+        real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open,
         real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log,
         real_pty_antigravity_quota_rechecks_an_updated_preview_without_a_redraw,
         real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,
