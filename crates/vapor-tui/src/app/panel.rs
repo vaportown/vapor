@@ -8,8 +8,10 @@ pub mod files;
 pub mod find;
 pub mod music;
 pub mod reader;
+#[cfg(test)]
+mod tests;
 use super::{SessionSource, TuiAction, TuiState};
-use crate::{forum_panel::clean, forum_thread::ThreadView, pointer::WidgetId, ui::color};
+use crate::{forum_panel::clean, forum_thread::ThreadView, pointer::WidgetId, scroll, ui::color};
 use crossterm::event::KeyCode as Key;
 use ratatui::{
     Frame,
@@ -19,6 +21,7 @@ use ratatui::{
     widgets::Paragraph,
 };
 use std::{
+    cell::Cell,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -94,11 +97,12 @@ pub(crate) struct Shared {
     refresh: Option<Instant>,
     selected: usize,
     picker: Option<usize>,
+    picker_list: PanelList,
     focused: bool,
     collapsed: bool,
     height: Option<u16>,
-    visible: std::cell::Cell<usize>,
-    content_offset: std::cell::Cell<usize>,
+    visible: Cell<usize>,
+    content_offset: Cell<usize>,
     error: Option<&'static str>,
     forum: Forum,
     files: files::Files,
@@ -112,8 +116,32 @@ struct Forum {
     find: find::Finder,
     rows: Vec<ViewListItem>,
     selected: usize,
+    list: PanelList,
     thread: Option<ThreadView>,
     loaded: bool,
+}
+
+// A toolbar, excerpt or two-line result changes how many entries fit.
+// Keep that measurement with its list while another view covers it.
+#[derive(Clone, Debug, Default)]
+struct PanelList {
+    first: scroll::ListOffset,
+    visible: Cell<usize>,
+}
+
+impl PanelList {
+    fn reveal(&self, selected: usize, count: usize, visible: usize) -> usize {
+        self.visible.set(visible);
+        self.first.reveal(selected, count, visible)
+    }
+
+    fn navigate(&self, key: Key, wheel: bool, selected: usize, count: usize) -> Option<usize> {
+        let visible = self.visible.get();
+        if wheel || scroll::page_key(key) {
+            self.first.step(key, count, visible);
+        }
+        scroll::position(key, selected, count.saturating_sub(1), visible)
+    }
 }
 
 const APPS: [(App, &str, &str); 7] = [
@@ -540,6 +568,10 @@ impl TuiState {
     /// The picker is above the tabs. Navigation here cannot switch tabs,
     /// dismiss the panel, edit a conversation, or quit the workspace.
     pub(super) fn picker_key(&mut self, key: Key) -> Option<TuiAction> {
+        self.picker_input(key, false)
+    }
+
+    fn picker_input(&mut self, key: Key, wheel: bool) -> Option<TuiAction> {
         let index = self.panel.picker.as_mut()?;
         match key {
             Key::Esc | Key::Char('q') => self.panel.picker = None,
@@ -549,8 +581,10 @@ impl TuiState {
                 self.panel.choose(selected);
             }
             _ => {
-                *index =
-                    crate::scroll::position(key, *index, APPS.len() - 1, self.panel.visible.get())?
+                *index = self
+                    .panel
+                    .picker_list
+                    .navigate(key, wheel, *index, APPS.len())?
             }
         }
         None
@@ -642,17 +676,20 @@ impl TuiState {
             Control::RetryFile
                 if !panel.collapsed && panel.active().is_some_and(|tab| tab.app == App::Files) =>
             {
-                panel.file_key(Key::Char('r'));
+                panel.file_key(Key::Char('r'), false);
             }
             Control::Music(action) if !panel.collapsed => panel.music_action(action),
             Control::OpenFile | Control::SaveFile
                 if panel.active().is_some_and(|t| t.app == App::Files) =>
             {
-                panel.file_key(Key::Char(if control == Control::OpenFile {
-                    'o'
-                } else {
-                    's'
-                }));
+                panel.file_key(
+                    Key::Char(if control == Control::OpenFile {
+                        'o'
+                    } else {
+                        's'
+                    }),
+                    false,
+                );
             }
             Control::Custom if panel.active().is_some_and(|t| t.app == App::Custom) => {
                 return self.panel_key(Key::Enter);
@@ -669,12 +706,16 @@ impl TuiState {
         }
         self.panel.focused = true;
         if self.choosing_app() {
-            return self.picker_key(key);
+            return self.picker_input(key, true);
         }
-        self.panel_key(key)
+        self.panel_input(key, true)
     }
 
     pub(crate) fn panel_key(&mut self, key: Key) -> Option<TuiAction> {
+        self.panel_input(key, false)
+    }
+
+    fn panel_input(&mut self, key: Key, wheel: bool) -> Option<TuiAction> {
         if !self.owns_panel() {
             return None;
         }
@@ -694,7 +735,7 @@ impl TuiState {
         if !panel.collapsed
             && panel.picker.is_none()
             && panel.active().is_some_and(|t| t.app == App::Forum)
-            && panel.find_key(key)
+            && panel.find_key(key, wheel)
         {
             return None;
         }
@@ -703,7 +744,7 @@ impl TuiState {
             && panel
                 .active()
                 .is_some_and(|t| matches!(t.app, App::Notes | App::Links))
-            && panel.reader_key(key)
+            && panel.reader_key(key, wheel)
         {
             return None;
         }
@@ -716,7 +757,7 @@ impl TuiState {
         }
         if panel.picker.is_none()
             && panel.active().is_some_and(|tab| tab.app == App::Files)
-            && panel.file_key(key)
+            && panel.file_key(key, wheel)
         {
             return None;
         }
@@ -751,10 +792,11 @@ impl TuiState {
                         .content_offset
                         .set(seek(panel.content_offset.get(), usize::MAX)?);
                 } else {
-                    panel.forum.selected = seek(
-                        panel.forum.selected,
-                        panel.forum.rows.len().saturating_sub(1),
-                    )?;
+                    let forum = &mut panel.forum;
+                    forum.selected =
+                        forum
+                            .list
+                            .navigate(key, wheel, forum.selected, forum.rows.len())?;
                 }
             }
             Key::Left | Key::Right => {
@@ -933,12 +975,9 @@ impl TuiState {
             if let Some(index) = panel.picker {
                 self.frame.borrow_mut().app_choice = Some(index);
                 let rows = usize::from(body.height.saturating_sub(1).max(1));
-                for (row, (i, (_, icon, name))) in APPS
-                    .iter()
-                    .enumerate()
-                    .skip((index + 1).saturating_sub(rows))
-                    .take(rows)
-                    .enumerate()
+                let start = panel.picker_list.reveal(index, APPS.len(), rows);
+                for (row, (i, (_, icon, name))) in
+                    APPS.iter().enumerate().skip(start).take(rows).enumerate()
                 {
                     self.panel_item(
                         frame,
@@ -998,7 +1037,11 @@ impl TuiState {
                         frame.render_widget(Line::styled(text, muted), body);
                     } else {
                         let rows = usize::from(body.height);
-                        let start = (panel.forum.selected + 1).saturating_sub(rows);
+                        let start = panel.forum.list.reveal(
+                            panel.forum.selected,
+                            panel.forum.rows.len(),
+                            rows,
+                        );
                         for (y, (i, row)) in panel
                             .forum
                             .rows

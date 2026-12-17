@@ -6,6 +6,7 @@
 use crate::{ActivePane, TuiState, ui::color};
 use crossterm::event::{KeyCode as Key, KeyEvent, KeyEventKind, MouseEvent, MouseEventKind};
 use ratatui::{Frame, layout::Rect, style::Style, text::Line};
+use std::cell::Cell;
 use vapor_proto::surface;
 
 pub(crate) fn wheel(event: MouseEvent) -> Option<Key> {
@@ -48,6 +49,85 @@ pub(crate) fn position(key: Key, current: usize, last: usize, visible: usize) ->
     Some(next.min(last))
 }
 
+/// A list has two positions. Wheel and page gestures move the viewport from
+/// its current start, even while the next selection fits on the same screen.
+/// An arrow, a click or a refreshed list only has to reveal the current row.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ListOffset(Cell<usize>);
+
+impl ListOffset {
+    pub(crate) fn get(&self) -> usize {
+        self.0.get()
+    }
+
+    pub(crate) fn set(&self, first: usize) {
+        self.0.set(first);
+    }
+
+    pub(crate) fn step(&self, key: Key, count: usize, visible: usize) {
+        let last = count.saturating_sub(visible.max(1));
+        if let Some(next) = position(key, self.get().min(last), last, visible) {
+            self.set(next);
+        }
+    }
+
+    pub(crate) fn reveal(&self, selected: usize, count: usize, visible: usize) -> usize {
+        let visible = visible.max(1);
+        let row = selected.min(count.saturating_sub(1));
+        let first = self
+            .get()
+            .min(row)
+            .min(count.saturating_sub(visible))
+            .max(row.saturating_sub(visible - 1));
+        self.set(first);
+        first
+    }
+
+    pub(crate) fn cursor(
+        &self,
+        selected: usize,
+        count: usize,
+        area: Rect,
+    ) -> ratatui::widgets::ListState {
+        ratatui::widgets::ListState::default()
+            .with_offset(self.reveal(selected, count, usize::from(area.height)))
+            .with_selected(Some(selected.min(count.saturating_sub(1))))
+    }
+}
+
+/// Keep the two sides of a split view independent across repaints.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lists {
+    pub sessions: ListOffset,
+    pub accounts: ListOffset,
+    pub leases: ListOffset,
+    pub missions: ListOffset,
+    pub catalog: ListOffset,
+    pub lifecycle: ListOffset,
+    pub menu: ListOffset,
+}
+
+impl Lists {
+    pub(crate) fn pool(&self, pane: ActivePane) -> &ListOffset {
+        match pane {
+            ActivePane::Pool => &self.accounts,
+            ActivePane::Sessions => &self.leases,
+        }
+    }
+
+    pub(crate) fn for_pane(&self, pane: Pane) -> Option<&ListOffset> {
+        Some(match pane {
+            Pane::Sessions => &self.sessions,
+            Pane::Pool(pane) => self.pool(pane),
+            Pane::Missions => &self.missions,
+            Pane::Catalog => &self.catalog,
+            Pane::Lifecycle => &self.lifecycle,
+            Pane::Menu => &self.menu,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pane {
     Sessions,
@@ -70,6 +150,7 @@ pub(crate) struct Viewport {
     pub visible: usize,
     pub first: usize,
     pub last: usize,
+    pub count: usize,
     thumb: Option<Rect>,
 }
 
@@ -133,6 +214,14 @@ impl TuiState {
         self.viewport(pane).map_or(1, |v| v.visible)
     }
 
+    pub(crate) fn step_list(&self, pane: Pane, key: Key) {
+        if let Some(list) = self.lists.for_pane(pane)
+            && let Some(view) = self.viewport(pane)
+        {
+            list.step(key, view.last.saturating_add(view.visible), view.visible);
+        }
+    }
+
     pub(crate) fn document(
         &self,
         frame: &mut Frame,
@@ -141,7 +230,15 @@ impl TuiState {
         first: usize,
         count: usize,
     ) {
-        self.track(frame, pane, area, first, count, usize::from(area.height));
+        let visible = usize::from(area.height);
+        self.track(
+            frame,
+            pane,
+            area,
+            first..first.saturating_add(visible),
+            count,
+            count.saturating_sub(visible),
+        );
     }
 
     /// Draw on an existing border only. Small Pool tables use every cell
@@ -151,15 +248,15 @@ impl TuiState {
         frame: &mut Frame,
         pane: Pane,
         area: Rect,
-        first: usize,
+        rows: std::ops::Range<usize>,
         count: usize,
-        visible: usize,
+        last: usize,
     ) {
         if area.is_empty() {
             return;
         }
-        let last = count.saturating_sub(visible);
-        let first = first.min(last);
+        let visible = rows.len();
+        let first = rows.start.min(last);
         let mut thumb = None;
         let x = area.right();
         if last > 0
@@ -199,6 +296,7 @@ impl TuiState {
             area,
             first,
             last,
+            count,
             visible,
             thumb,
         });
@@ -208,6 +306,29 @@ impl TuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_offsets_follow_batched_gestures_and_reveal_only_when_necessary() {
+        let offset = ListOffset::default();
+        for _ in 0..3 {
+            offset.step(Key::Down, 100, 9);
+        }
+        assert_eq!(offset.reveal(3, 100, 9), 3);
+        assert_eq!(offset.reveal(10, 100, 9), 3);
+        offset.step(Key::PageDown, 100, 9);
+        assert_eq!(offset.reveal(18, 100, 9), 11);
+        offset.step(Key::PageUp, 100, 9);
+        assert_eq!(offset.reveal(10, 100, 9), 3);
+        assert_eq!(offset.reveal(2, 100, 9), 2);
+        assert_eq!(offset.reveal(11, 100, 9), 3);
+        offset.step(Key::End, 100, 9);
+        assert_eq!(offset.reveal(99, 100, 9), 91);
+        assert_eq!(offset.reveal(99, 100, 22), 78);
+        assert_eq!(offset.reveal(99, 5, 3), 2);
+        assert_eq!(offset.reveal(99, 0, 0), 0);
+        offset.step(Key::PageDown, usize::MAX, 0);
+        assert_eq!(offset.reveal(1, usize::MAX, 0), 1);
+    }
 
     #[test]
     fn enhanced_key_repeats_move_only_unmodified_navigation_keys() {

@@ -384,6 +384,7 @@ pub(super) struct Reader {
     filter: Filter,
     rows: Vec<Row>,
     selected: usize,
+    list: super::PanelList,
     choices: bool,
     page: Option<Page>,
     return_end: bool,
@@ -642,7 +643,7 @@ impl Shared {
         }
     }
 
-    pub(super) fn reader_key(&mut self, key: Key) -> bool {
+    pub(super) fn reader_key(&mut self, key: Key, wheel: bool) -> bool {
         let Some(app) = self.active().map(|tab| tab.app) else {
             return false;
         };
@@ -779,12 +780,7 @@ impl Shared {
                 self.list(app);
             }
             Key::Up | Key::Down | Key::Home | Key::End | Key::PageDown | Key::PageUp => {
-                if let Some(to) = crate::scroll::position(
-                    key,
-                    r.selected,
-                    r.rows.len().saturating_sub(1),
-                    self.visible.get(),
-                ) {
+                if let Some(to) = r.list.navigate(key, wheel, r.selected, r.rows.len()) {
                     r.selected = to;
                 }
             }
@@ -806,7 +802,7 @@ impl Shared {
                 },
             );
         } else {
-            self.reader_key(key);
+            self.reader_key(key, false);
         }
     }
 

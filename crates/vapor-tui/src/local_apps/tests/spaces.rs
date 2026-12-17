@@ -40,6 +40,32 @@ fn terminal(folder: &Path, transport: crate::SpaceTransport) -> TuiState {
     state
 }
 
+#[test]
+fn viewport_scrolls_the_spaces_list_without_activating_a_row() {
+    let dir = folder();
+    let mut t = terminal(dir.path(), fixture);
+    keys(&mut t, &[Char('s')]);
+    let initial = frame(&t, 120, 7);
+    assert!(
+        initial.contains("Reading group") && initial.contains("Join Drawing group"),
+        "{initial}"
+    );
+    wheel(&mut t, MouseEventKind::ScrollDown);
+    let next = frame(&t, 120, 7);
+    assert!(
+        !next.contains("Reading group") && next.contains("Join Drawing group"),
+        "{next}"
+    );
+    wheel(&mut t, MouseEventKind::ScrollUp);
+    assert_eq!(frame(&t, 120, 7), initial);
+    keys(&mut t, &[Key::PageDown]);
+    let bottom = frame(&t, 120, 7);
+    assert!(
+        !bottom.contains("Reading group") && bottom.contains("Open post address"),
+        "{bottom}"
+    );
+}
+
 // spec[verify shared-space.reader]
 // spec[verify shared-space.post.address]
 #[test]

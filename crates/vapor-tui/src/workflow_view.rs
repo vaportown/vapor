@@ -4,6 +4,7 @@
 //! Explore a pinned public workflow offline and scrub its published examples.
 use crate::{
     TerminalGuard,
+    scroll::ListOffset,
     ui::{color, shortcut_rows},
 };
 use crossterm::event::{self, Event, KeyCode, MouseButton, MouseEvent, MouseEventKind};
@@ -29,6 +30,7 @@ pub struct WorkflowPanel {
     position: usize,
     offset: u16,
     last_offset: Cell<u16>,
+    first_step: ListOffset,
     side: Cell<(Rect, usize)>,
     visible: Cell<u16>,
 }
@@ -44,6 +46,7 @@ impl WorkflowPanel {
             position: 0,
             offset: 0,
             last_offset: Cell::new(0),
+            first_step: ListOffset::default(),
             side: Cell::default(),
             visible: Cell::default(),
         })
@@ -112,6 +115,10 @@ impl WorkflowPanel {
         let on_step = side.contains((event.column, event.row).into());
         if let Some(key) = crate::scroll::wheel(event) {
             if on_step || self.last_offset.get() == 0 {
+                if !side.is_empty() {
+                    self.first_step
+                        .step(key, self.workflow.steps.len(), side.height.into());
+                }
                 self.key(key);
             } else {
                 self.scroll(key);
@@ -195,11 +202,17 @@ impl WorkflowPanel {
         self.visible.set(body.height);
         if !side.is_empty() {
             let side = side.intersection(body);
+            let visible = usize::from(side.height);
+            let top = self
+                .first_step
+                .reveal(self.focus, self.workflow.steps.len(), visible);
             let rows: Vec<_> = self
                 .workflow
                 .steps
                 .iter()
                 .enumerate()
+                .skip(top)
+                .take(visible)
                 .map(|(i, s)| {
                     let style = if i == self.focus {
                         ink.bg(color(surface::SELECTION))
@@ -210,9 +223,8 @@ impl WorkflowPanel {
                     Line::styled(s.label.as_str(), style)
                 })
                 .collect();
-            let top = (self.focus + 1).saturating_sub(usize::from(side.height));
             self.side.set((side, top));
-            frame.render_widget(Paragraph::new(rows).scroll((top as u16, 0)), side);
+            frame.render_widget(Paragraph::new(rows), side);
         }
         let last = content_height.saturating_sub(usize::from(body.height));
         self.last_offset
@@ -244,6 +256,7 @@ pub(crate) struct LinkedWorkflows {
     focus: usize,
     inspecting: bool,
     panel: Option<WorkflowPanel>,
+    first_link: ListOffset,
     list: Cell<(Rect, usize)>,
 }
 
@@ -258,6 +271,7 @@ impl LinkedWorkflows {
             focus: 0,
             inspecting: false,
             panel: None,
+            first_link: ListOffset::default(),
             list: Cell::default(),
         };
         if single {
@@ -276,11 +290,13 @@ impl LinkedWorkflows {
         if !event.modifiers.is_empty() {
             return;
         }
-        if let Some(panel) = &mut self.panel {
-            panel.mouse(event);
+        if self.inspecting {
+            if let Some(panel) = &mut self.panel {
+                panel.mouse(event);
+            }
         } else if let Some(key) = crate::scroll::wheel(event) {
-            self.key(key);
-        } else if event.kind == MouseEventKind::Down(MouseButton::Left) && !self.inspecting {
+            self.move_link(key, true);
+        } else if event.kind == MouseEventKind::Down(MouseButton::Left) {
             let (body, first) = self.list.get();
             if body.contains((event.column, event.row).into()) {
                 let row = first + usize::from(event.row - body.y);
@@ -289,6 +305,17 @@ impl LinkedWorkflows {
                     self.open();
                 }
             }
+        }
+    }
+
+    fn move_link(&mut self, key: KeyCode, scroll: bool) {
+        let visible = usize::from(self.list.get().0.height);
+        let count = self.references.len();
+        if let Some(next) = crate::scroll::position(key, self.focus, count - 1, visible) {
+            if scroll {
+                self.first_link.step(key, count, visible);
+            }
+            self.focus = next;
         }
     }
 
@@ -311,16 +338,7 @@ impl LinkedWorkflows {
         match key {
             KeyCode::Esc | KeyCode::Backspace => return true,
             KeyCode::Enter => self.open(),
-            _ => {
-                if let Some(next) = crate::scroll::position(
-                    key,
-                    self.focus,
-                    self.references.len() - 1,
-                    self.list.get().0.height.into(),
-                ) {
-                    self.focus = next;
-                }
-            }
+            _ => self.move_link(key, crate::scroll::page_key(key)),
         }
         false
     }
@@ -360,10 +378,16 @@ impl LinkedWorkflows {
                 body,
             );
         } else {
+            let visible = usize::from(body.height);
+            let top = self
+                .first_link
+                .reveal(self.focus, self.references.len(), visible);
             let rows: Vec<_> = self
                 .references
                 .iter()
                 .enumerate()
+                .skip(top)
+                .take(visible)
                 .map(|(i, link)| {
                     let label = Selection::open(link)
                         .map(|s| {
@@ -378,9 +402,8 @@ impl LinkedWorkflows {
                     Line::styled(label, style)
                 })
                 .collect();
-            let top = (self.focus + 1).saturating_sub(usize::from(body.height));
             self.list.set((body, top));
-            frame.render_widget(Paragraph::new(rows).scroll((top as u16, 0)), body);
+            frame.render_widget(Paragraph::new(rows), body);
         }
         frame.render_widget(Paragraph::new(hints), foot);
     }
@@ -391,12 +414,100 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
 
-    #[test]
-    fn joins_and_example_time_are_readable_and_reversible() {
-        let w = catalog()
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    fn review() -> &'static Workflow {
+        catalog()
             .iter()
             .find(|w| w.slug == "review-a-change")
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn linked_workflows_page_and_wheel_then_open_the_painted_link() {
+        let w = review();
+        let links = (0..20)
+            .map(|i| w.link(i % w.steps.len()).unwrap())
+            .collect();
+        let mut view = LinkedWorkflows::new(links).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(90, 6)).unwrap();
+        terminal.draw(|f| view.draw(f)).unwrap();
+        let body = view.list.get().0;
+        let step = usize::from(body.height - 1);
+        view.key(KeyCode::PageDown);
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert_eq!((view.list.get().1, view.focus), (step, step));
+        let line: String = (0..body.width)
+            .map(|x| terminal.backend().buffer()[(x, body.y)].symbol())
+            .collect();
+        assert!(
+            line.contains(&w.steps[step % w.steps.len()].label),
+            "{line}"
+        );
+        view.mouse(mouse(MouseEventKind::ScrollUp, 1, body.y));
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert_eq!((view.list.get().1, view.focus), (step - 1, step - 1));
+        view.key(KeyCode::Down);
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert_eq!((view.list.get().1, view.focus), (step - 1, step));
+        view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, body.y));
+        assert_eq!(
+            view.panel.as_ref().unwrap().focus,
+            (step - 1) % w.steps.len()
+        );
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert!(!view.key(KeyCode::Esc));
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert_eq!((view.list.get().1, view.focus), (step - 1, step - 1));
+        terminal.backend_mut().resize(90, 24);
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert_eq!((view.list.get().1, view.focus), (0, step - 1));
+    }
+
+    #[test]
+    fn workflow_step_wheel_and_detail_scroll_are_independent() {
+        let w = review();
+        let mut view = WorkflowPanel::from_link(&w.link(0).unwrap()).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(84, 5)).unwrap();
+        terminal.draw(|f| view.draw(f)).unwrap();
+        let side = view.side.get().0;
+        assert!((2..w.steps.len()).contains(&usize::from(side.height)));
+        view.mouse(mouse(MouseEventKind::ScrollDown, 1, side.y));
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert_eq!((view.side.get().1, view.focus), (1, 1));
+        view.mouse(mouse(MouseEventKind::ScrollDown, side.right(), side.y));
+        assert_eq!(view.offset, 1);
+        view.key(KeyCode::PageDown);
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert!(view.offset > 1);
+        assert_eq!((view.side.get().1, view.focus), (1, 1));
+        view.mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            side.y + 1,
+        ));
+        assert_eq!((view.focus, view.offset), (2, 0));
+        assert!(!view.key(KeyCode::Esc));
+        terminal.backend_mut().resize(32, 8);
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert!(view.side.get().0.is_empty());
+        view.mouse(mouse(MouseEventKind::ScrollDown, 1, side.y));
+        assert_eq!((view.focus, view.offset), (1, 1));
+        terminal.backend_mut().resize(84, 5);
+        terminal.draw(|f| view.draw(f)).unwrap();
+        assert_eq!((view.side.get().1, view.focus), (1, 1));
+    }
+
+    #[test]
+    fn joins_and_example_time_are_readable_and_reversible() {
+        let w = review();
         let mut panel = WorkflowPanel::from_link(&w.link(3).unwrap()).unwrap();
         let text = panel.lines().join("\n");
         assert!(

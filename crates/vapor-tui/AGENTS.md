@@ -50,6 +50,8 @@ Keep the selected session and draft through reflow. Within a running TUI preserv
 
 Arrow keys follow the rendered grid, including the preferred column through short rows. Use `scroll::position` for vertical selectors with bounded arrows and Home/End. Side-by-side panes can also use left/right. Keep Tab available for stacked panes. Show relevant controls with the selection, including at the narrow breakpoint.
 
+Keep a separate `scroll::ListOffset` for each scrollable list. Wheel and page gestures move the first visible row immediately. Arrow keys and clicks reveal the selection with minimum movement. Use the painted offset for pointer targets, preview icons and page boundaries. Check the first visible row in tests as well as the selected item.
+
 - **Shared intent resolution.** General navigation, tab switches, search, composer entry, and dismissal route through `vapor_app_core::resolve_key_intent(&KeyStroke { ... })` in `TuiState::handle_modified_key`.
 - **Consistent escape and quit semantics.** `Esc` returns from detail views, overlays, search, context menus, and the composer. `q` quits from normal workspace mode. `Ctrl-C` sets `should_quit` outside active voice recording (and pauses recording while keeping dictated words).
 - **Voice-first event order in the composer.** `lib.rs::handle_event` passes composer key and paste events to `voice_key` / `voice_paste` before `handle_modified_key`. Only voice reads releases. All terminal event loops use `scroll::navigable_event` to accept presses and repeats of unmodified arrows, Page Up, Page Down, Home and End. Holding a command or confirmation key must not repeat an action.

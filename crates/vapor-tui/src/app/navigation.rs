@@ -31,6 +31,39 @@ impl TuiState {
     }
 
     pub(crate) fn session_page(&mut self, key: Key) {
+        if self.move_grid(key) {
+            // A section can end with fewer cards than the grid has columns.
+            // Follow its actual bands, including on a burst before repaint.
+            let columns = self.frame.borrow().grid_columns;
+            let offset = &self.lists.sessions;
+            let mut first = 0;
+            let mut previous = 0;
+            for band in self
+                .sessions
+                .sections
+                .iter()
+                .flat_map(|s| s.rows.chunks(columns))
+            {
+                let end = first + band.len();
+                if offset.get() < end {
+                    let last = self.viewport(Pane::Sessions).map_or(0, |v| v.last);
+                    offset.set(if key == Key::Down {
+                        end.min(last)
+                    } else {
+                        previous
+                    });
+                    break;
+                }
+                previous = first;
+                first = end;
+            }
+            return;
+        }
+        self.step_list(Pane::Sessions, key);
+        self.session_key(key);
+    }
+
+    fn session_key(&mut self, key: Key) {
         let rows = self.sessions.sections.iter().flat_map(|s| &s.rows);
         let selected = rows.clone().position(|row| row.selected).unwrap_or(0);
         let count = rows.count();
@@ -45,11 +78,19 @@ impl TuiState {
     }
 
     pub(crate) fn scroll_workspace(&mut self, key: Key) -> Option<TuiAction> {
+        self.navigate_workspace(key, true)
+    }
+
+    pub(super) fn navigate_workspace(&mut self, key: Key, scroll_list: bool) -> Option<TuiAction> {
         let select = |pane, value, count: usize| {
+            if scroll_list {
+                self.step_list(pane, key);
+            }
             position(key, value, count.saturating_sub(1), self.visible(pane))
         };
         match self.workspace {
-            Tab::Sessions => self.session_page(key),
+            Tab::Sessions if scroll_list => self.session_page(key),
+            Tab::Sessions => self.session_key(key),
             Tab::Pool => {
                 let pane = Pane::Pool(self.active_pane);
                 match self.active_pane {

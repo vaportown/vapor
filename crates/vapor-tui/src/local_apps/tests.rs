@@ -217,6 +217,93 @@ fn click(state: &mut TuiState, label: &str) {
     state.wait_for_apps();
 }
 
+fn wheel(state: &mut TuiState, kind: MouseEventKind) {
+    assert!(
+        state
+            .handle_mouse(MouseEvent {
+                kind,
+                column: 2,
+                row: 4,
+                modifiers: Mods::empty(),
+            })
+            .is_none()
+    );
+}
+
+#[test]
+fn viewport_moves_on_the_first_gesture_and_keeps_card_targets_and_back_positions() {
+    let folder = folder();
+    let mut t = open(folder.path(), "local");
+    keys(&mut t, &[Char('n')]);
+    enter(&mut t, "Books");
+    keys(&mut t, &[Esc]);
+    let base = app(&t).clone();
+    let page = t.apps.as_mut().unwrap();
+    page.library = (0..40)
+        .map(|i| {
+            let mut book = base.clone();
+            book.id = i.to_string();
+            book.view.name = format!("Book {i:02}");
+            book
+        })
+        .collect();
+    let book = &mut page.library[2];
+    book.view.layout = AppLayout::Cards;
+    for i in 0..40 {
+        book.items.push(AppItem {
+            id: i.to_string(),
+            favorite: false,
+            values: AppValues {
+                title: format!("Item {i:02}"),
+                ..Default::default()
+            },
+        });
+        let mut edition = base.view.clone();
+        edition.name = format!("Edition {i:02}");
+        book.history.push(edition);
+    }
+    let library = frame(&t, 30, 22);
+    keys(&mut t, &[Key::PageDown]);
+    let next = frame(&t, 30, 22);
+    let overlap = library.matches("Book ").count() - 1;
+    assert!(
+        next.lines()
+            .nth(1)
+            .unwrap()
+            .contains(&format!("Book {overlap:02}")),
+        "{next}"
+    );
+    keys(&mut t, &[Key::PageUp, Key::Down]);
+    assert_eq!(frame(&t, 30, 22), library);
+    keys(&mut t, &[Key::Home]);
+    wheel(&mut t, MouseEventKind::ScrollDown);
+    let scrolled = frame(&t, 30, 22);
+    assert!(
+        !scrolled.contains("Book 00") && scrolled.contains("Book 01"),
+        "{scrolled}"
+    );
+    click(&mut t, "Book 02");
+    let cards = frame(&t, 30, 22);
+    let overlap = cards.matches("Item ").count() - 1;
+    keys(&mut t, &[Key::PageDown]);
+    let next = frame(&t, 30, 22);
+    let label = format!("Item {overlap:02}");
+    assert!(next.lines().nth(1).unwrap().contains(&label), "{next}");
+    click(&mut t, &label);
+    keys(&mut t, &[Key::Home, Char('!')]);
+    assert!(frame(&t, 30, 22).contains(&format!("!{label}")));
+    keys(&mut t, &[Esc, Char('h')]);
+    assert!(frame(&t, 30, 22).contains("Edition 00"));
+    wheel(&mut t, MouseEventKind::ScrollDown);
+    assert!(!frame(&t, 30, 22).contains("Edition 00"));
+    keys(&mut t, &[Key::End]);
+    assert!(frame(&t, 24, 12).contains("Edition 39"));
+    keys(&mut t, &[Esc]);
+    assert_eq!(frame(&t, 30, 22), next);
+    keys(&mut t, &[Esc]);
+    assert_eq!(frame(&t, 30, 22), scrolled);
+}
+
 #[test]
 fn only_a_local_person_can_open_apps_and_typing_does_not_send_session_keys() {
     let folder = folder();

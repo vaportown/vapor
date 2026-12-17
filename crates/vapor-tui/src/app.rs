@@ -152,6 +152,7 @@ pub struct TuiState {
     pub page_link: Option<String>,
     pub terminal_links: bool,
     pub(crate) frame: std::cell::RefCell<crate::pointer::FrameCtx>,
+    pub(crate) lists: scroll::Lists,
     pub(crate) hover: Option<crate::pointer::WidgetId>,
     pub(crate) drag: Option<scroll::Drag>,
     pub(crate) lifecycle_focused: bool,
@@ -416,6 +417,7 @@ impl TuiState {
             page_link: None,
             terminal_links: false,
             frame: Default::default(),
+            lists: Default::default(),
             drag: None,
             lifecycle_focused: false,
             lifecycle_selection: 0,
@@ -1788,6 +1790,7 @@ impl TuiState {
                 InputMode::Normal => return self.scroll_workspace(key),
                 InputMode::ContextMenu => {
                     let last = crate::workspace::menu_items(self).len().saturating_sub(1);
+                    self.step_list(Pane::Menu, key);
                     self.menu_selection =
                         scroll::position(key, self.menu_selection, last, self.visible(Pane::Menu))?;
                 }
@@ -1966,8 +1969,8 @@ impl TuiState {
         }
         if self.workspace != WorkspaceTab::Pool {
             match intent {
-                KeyIntent::SelectNext => return self.scroll_workspace(KeyCode::Down),
-                KeyIntent::SelectPrev => return self.scroll_workspace(KeyCode::Up),
+                KeyIntent::SelectNext => return self.navigate_workspace(KeyCode::Down, false),
+                KeyIntent::SelectPrev => return self.navigate_workspace(KeyCode::Up, false),
                 KeyIntent::CyclePane
                     if self.workspace == WorkspaceTab::Plugins
                         && self.workspace_page.is_none()
@@ -2084,7 +2087,7 @@ impl TuiState {
         }
         match key {
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up if modifiers.is_empty() => {
-                self.scroll_workspace(key)
+                self.navigate_workspace(key, false)
             }
             KeyCode::Left | KeyCode::Right
                 if modifiers.is_empty() && self.frame.borrow().side_by_side =>
