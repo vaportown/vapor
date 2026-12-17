@@ -43,7 +43,9 @@ async fn input(request: &InputRequest) -> Option<InputResponse> {
 
 #[derive(Default)]
 pub(super) struct Requests {
-    pending: Pending<InputRequest, InputResponse>,
+    // A person can leave one editor while its receipt is in flight.
+    // Reading a different session must not abandon the original receipt.
+    pending: Vec<Pending<InputRequest, InputResponse>>,
     turn: Pending<TurnQuery, TurnReport>,
     media: Pending<AttachmentQuery, Preview>,
     tabs: Pending<Request, Answer>,
@@ -51,9 +53,29 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    pub(super) fn start(&mut self, request: Arc<InputRequest>, handle: &Handle) {
+    pub(super) fn start(
+        &mut self,
+        request: Arc<InputRequest>,
+        state: &mut TuiState,
+        handle: &Handle,
+    ) {
+        self.collect_inputs(state);
+        if self.pending.len() >= 16 {
+            // No new request crossed the transport boundary.
+            let result = match &*request {
+                InputRequest::Send(send) => Some(InputResponse::Receipt(
+                    vapor_proto::session_input::Receipt {
+                        request_id: send.request_id.clone(),
+                        phase: vapor_proto::session_input::Phase::Refused,
+                    },
+                )),
+                _ => None,
+            };
+            state.finish_session_input(&request, result);
+            return;
+        }
         let (tx, rx) = oneshot::channel();
-        self.pending = Some((Arc::clone(&request), rx));
+        self.pending.push(Some((Arc::clone(&request), rx)));
         handle.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(10), input(&request))
                 .await
@@ -63,13 +85,24 @@ impl Requests {
         });
     }
 
+    fn collect_inputs(&mut self, state: &mut TuiState) {
+        self.each_input(|request, result| state.finish_session_input(request, result));
+    }
+
+    fn each_input(&mut self, mut finish: impl FnMut(&Arc<InputRequest>, Option<InputResponse>)) {
+        self.pending.retain_mut(|slot| {
+            if let Some((request, result)) = poll(slot) {
+                finish(&request, result);
+            }
+            slot.is_some()
+        });
+    }
+
     pub(super) fn collect(&mut self, state: &mut TuiState) {
         if let Some((request, result)) = poll(&mut self.chat) {
             state.finish_mission_chat(&request, result.unwrap_or(Delivery::Unknown));
         }
-        if let Some((request, result)) = poll(&mut self.pending) {
-            state.finish_session_input(&request, result);
-        }
+        self.collect_inputs(state);
         if let Some((query, report)) = poll(&mut self.turn) {
             state.finish_original(&query, report);
         }
@@ -301,4 +334,50 @@ impl Requests {
             let _ = tx.send(answer);
         });
     }
+}
+
+// spec[verify session.live.outcome]
+#[test]
+fn session_input_preserves_a_late_receipt_across_a_different_editors_read() {
+    use vapor_proto::{
+        session_approval::Subject,
+        session_input::{InputKey, Phase, Receipt},
+    };
+    let subject = |host: &str| Subject {
+        host_id: host.into(),
+        task_id: "same".into(),
+        session_id: "session".into(),
+        created_at_secs: 8,
+    };
+    let key = InputKey {
+        subject: subject("north"),
+        request_id: "a".repeat(32),
+    };
+    let first = Arc::new(InputRequest::Status(key.clone()));
+    let second = Arc::new(InputRequest::Read(subject("south")));
+    let mut requests = Requests::default();
+    let (late, first_rx) = oneshot::channel();
+    let (gone, second_rx) = oneshot::channel();
+    requests.pending.push(Some((Arc::clone(&first), first_rx)));
+    requests
+        .pending
+        .push(Some((Arc::clone(&second), second_rx)));
+    drop(gone);
+    requests.each_input(|request, outcome| {
+        assert!(Arc::ptr_eq(request, &second));
+        assert!(outcome.is_none());
+    });
+    assert_eq!(requests.pending.len(), 1);
+    assert!(
+        late.send(Some(InputResponse::Receipt(Receipt {
+            request_id: key.request_id.clone(),
+            phase: Phase::Submitted
+        })))
+        .is_ok()
+    );
+    requests.each_input(|request,outcome|{
+        assert!(Arc::ptr_eq(request,&first));
+        assert!(matches!(outcome,Some(InputResponse::Receipt(r)) if r.request_id==key.request_id && r.phase==Phase::Submitted));
+    });
+    assert!(requests.pending.is_empty());
 }
