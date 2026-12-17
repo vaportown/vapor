@@ -5215,15 +5215,23 @@ printf x >> attempts"#,
     }
 
     fn real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried() {
-        limit_menu_yields_to_input(false, false);
+        limit_menu_yields_to_input(false, false, b"\x1b[B");
     }
 
     fn real_pty_limit_menu_yields_to_input_during_a_split_redraw() {
-        limit_menu_yields_to_input(true, false);
+        limit_menu_yields_to_input(true, false, b"\x1b[B");
     }
 
     fn real_pty_limit_menu_yields_to_input_with_an_available_replacement() {
-        limit_menu_yields_to_input(true, true);
+        limit_menu_yields_to_input(true, true, b"\x1b[B");
+    }
+
+    fn real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted() {
+        limit_menu_yields_to_input(true, false, b"2\r");
+    }
+
+    fn real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity() {
+        limit_menu_yields_to_input(true, true, b"2\r");
     }
 
     struct AddAfterNotice {
@@ -5252,7 +5260,11 @@ printf x >> attempts"#,
         }
     }
 
-    fn limit_menu_yields_to_input(split: bool, ready: bool) {
+    fn limit_menu_yields_to_input(split: bool, ready: bool, keys: &'static [u8]) {
+        let expected = keys
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let dir = unique_temp_dir("limit-input");
         let menu = weekly_limit_menu(2);
         let (first, rest) = if split {
@@ -5276,11 +5288,12 @@ printf x >> attempts"#,
             &script,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 30\ncat '{menu}'\n\
-                 key=$(dd bs=3 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\033[B')\" ] || exit 2\n\
+                 key=$(dd bs={n} count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 [ \"$key\" = '{expected}' ] || exit 2\n\
                  : > '{received}'\ncat '{rest}'\n\
                  extra=$(dd bs=1 count=1 2>/dev/null | od -An -tx1)\n\
                  if [ -n \"$extra\" ]; then printf 'UNEXPECTED_KEY=%s\\r\\n' \"$extra\"; exit 3; fi\n",
+                n = keys.len(),
                 received = received.display(),
             ),
         );
@@ -5318,7 +5331,7 @@ printf x >> attempts"#,
                     assert!(std::time::Instant::now() < deadline, "menu was not exposed");
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                host_tx.send(b"\x1b[B".to_vec()).unwrap();
+                host_tx.send(keys.to_vec()).unwrap();
             })
         });
         let client = vapor::client::VaporClient::standalone(store);
@@ -5340,7 +5353,7 @@ printf x >> attempts"#,
             })
             .with_event_callback(move |event| {
                 if !split && matches!(event, PoolEvent::LimitHit { .. }) && !received.exists() {
-                    host_tx.send(b"\x1b[B".to_vec()).unwrap();
+                    host_tx.send(keys.to_vec()).unwrap();
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
                     while !received.exists() {
                         assert!(
@@ -5453,6 +5466,7 @@ printf x >> attempts"#,
             ProviderKind::Codex,
             samples::CODEX_IDLE,
             samples::CODEX_RATE_WARNING,
+            false,
         );
     }
 
@@ -5461,10 +5475,29 @@ printf x >> attempts"#,
             ProviderKind::Claude,
             samples::CLAUDE_IDLE,
             samples::CLAUDE_LIMIT_MENU,
+            false,
         );
     }
 
-    fn immediate_limit(provider: ProviderKind, prompt: &str, refusal: &str) {
+    fn real_pty_claude_menu_allows_a_fresh_submission_after_dismissal() {
+        immediate_limit(
+            ProviderKind::Claude,
+            samples::CLAUDE_IDLE,
+            samples::CLAUDE_LIMIT_MENU,
+            true,
+        );
+    }
+
+    fn real_pty_codex_warning_allows_a_fresh_submission_after_dismissal() {
+        immediate_limit(
+            ProviderKind::Codex,
+            samples::CODEX_IDLE,
+            samples::CODEX_RATE_WARNING,
+            true,
+        );
+    }
+
+    fn immediate_limit(provider: ProviderKind, prompt: &str, refusal: &str, dismiss: bool) {
         let dir = unique_temp_dir("immediate-limit");
         let store = LocalPoolStore::in_memory();
         for id in ["a", "b"] {
@@ -5476,13 +5509,40 @@ printf x >> attempts"#,
         let limit = frame_file(&dir, "limit", refusal);
         let a = dir.join("limited");
         let b = dir.join("ready");
+        let (menu, choice, confirm) = if provider == ProviderKind::Codex {
+            (
+                samples::CODEX_RATE_WARNING.to_owned(),
+                "Keep current model",
+                "enter select",
+            )
+        } else {
+            (
+                weekly_limit_menu(2),
+                "Add funds to continue",
+                "Enter to confirm",
+            )
+        };
+        let entry = if dismiss {
+            let (first, rest) = menu.split_once(confirm).unwrap();
+            let top = frame_file(&dir, "first", first);
+            let bottom = frame_file(&dir, "rest", &format!("{confirm}{rest}"));
+            format!(
+                "stty raw -echo min 0 time 40\ncat '{top}'\n\
+                 [ \"$(dd bs=3 count=1 2>/dev/null)\" = \"$(printf '\\033[B')\" ] || exit 8\n\
+                 cat '{bottom}'\n[ \"$(dd bs=1 count=1 2>/dev/null)\" = \"$(printf '\\033')\" ] || exit 9\n\
+                 stty sane -echo\n"
+            )
+        } else {
+            "printf '\\033[2J\\033[HStarting\\033]0;STARTUP\\007'\n\
+             n=0\nwhile [ ! -f 'start.ok' ]; do n=$((n+1)); [ $n -lt 500 ] || exit 2; sleep 0.01; done\n".to_string()
+        };
+        let request = if dismiss { "2" } else { "Check both builds" };
         write_executable_script(
             &a,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\nprintf '\\033[2J\\033[HStarting\\033]0;STARTUP\\007'\n\
-             n=0\nwhile [ ! -f 'start.ok' ]; do n=$((n+1)); [ $n -lt 500 ] || exit 2; sleep 0.01; done\ncat '{idle}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\n{entry}cat '{idle}'\n\
              printf '\\033]0;ENTER_PROMPT\\007'\nIFS= read -r line || exit 3\n\
-             [ \"$line\" = 'Check both builds' ] || exit 4\ncat '{limit}'\nsleep 12\nexit 5\n"
+             [ \"$line\" = '{request}' ] || exit 4\ncat '{limit}'\nsleep 12\nexit 5\n"
             ),
         );
         write_executable_script(
@@ -5507,10 +5567,17 @@ printf x >> attempts"#,
                     std::thread::sleep(Duration::from_millis(2));
                 }
             };
-            wait("STARTUP");
-            fs::write(start, b"go\n").unwrap();
+            if dismiss {
+                wait(choice);
+                tx.send(b"\x1b[B".to_vec()).unwrap();
+                wait(confirm);
+                tx.send(b"\x1b".to_vec()).unwrap();
+            } else {
+                wait("STARTUP");
+                fs::write(start, b"go\n").unwrap();
+            }
             wait("ENTER_PROMPT");
-            tx.send(b"Check both builds\r".to_vec()).unwrap();
+            tx.send(format!("{request}\r").into_bytes()).unwrap();
         });
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |harness, mut spec| {
@@ -6332,6 +6399,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_yields_to_navigation_during_redraw() {
+        codex_warning_ownership(b"\x1b[B");
+    }
+
+    fn real_pty_codex_warning_yields_to_a_numeric_choice_during_redraw() {
+        codex_warning_ownership(b"2\r");
+    }
+
+    fn codex_warning_ownership(keys: &'static [u8]) {
         let dir = unique_temp_dir("warning-keys");
         let menu = samples::CODEX_RATE_WARNING;
         let (top, bottom) = menu.split_once("  3.").unwrap();
@@ -6343,16 +6418,21 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
 {WATCHDOG}
 stty raw -echo min 0 time 30
 cat '{top}'
-key=$(dd bs=3 count=1 2>/dev/null)
-[ "$key" = "$(printf '\033[B')" ] || exit 2
+key=$(dd bs={len} count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+[ "$key" = "{expected}" ] || exit 2
 cat '{bottom}'
 sleep 0.08
 cat '{top}'
 sleep 0.08
 cat '{bottom}'
-sleep 0.65
+sleep 2
 exit 0
 "#,
+                len = keys.len(),
+                expected = keys
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
                 top = frame_file(&dir, "top", top),
                 bottom = frame_file(&dir, "bottom", &format!("  3.{bottom}"))
             ),
@@ -6375,7 +6455,7 @@ exit 0
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            tx.send(b"\x1b[B".to_vec()).unwrap();
+            tx.send(keys.to_vec()).unwrap();
         });
         let started = AtomicBool::new(false);
         let outcome = PtySessionRunner::new(config, store)
@@ -7143,6 +7223,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log,
         real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress,
         real_pty_codex_warning_yields_to_navigation_during_redraw,
+        real_pty_codex_warning_yields_to_a_numeric_choice_during_redraw,
         real_pty_codex_warning_recovers_across_repeated_split_frames,
         real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw,
         real_pty_codex_question_holds_a_logged_limit_until_the_person_answers,
@@ -7182,6 +7263,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
         real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
         real_pty_claude_menu_after_a_submitted_turn_without_a_spinner,
+        real_pty_claude_menu_allows_a_fresh_submission_after_dismissal,
+        real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
+        real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
+        real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,

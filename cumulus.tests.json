@@ -3929,6 +3929,13 @@
       "expect": ["rotation.pane"],
       "expectBroken": []
     },
+    "rotation.signals-editor": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "if submit <= previous || submit > before.generation || !editor() {",
+      "after": "if submit <= previous || submit > before.generation {",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
     "rotation.signals-split-input": {
       "path": "crates/vapor/src/swap.rs",
       "before": "ProviderKind::Claude => limit_input.map(|first| first.selection),",

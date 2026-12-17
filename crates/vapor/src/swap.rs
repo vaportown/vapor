@@ -6,6 +6,8 @@
 
 mod agy_opus;
 mod availability;
+mod limit_input;
+use limit_input::LimitTurns;
 mod delivery;
 pub(crate) mod health;
 use delivery::{DeliveryCheck, Notice as HandoffNotice};
@@ -634,16 +636,6 @@ impl MenuSelection<'_> {
         self.router.input.selections_read.load(Ordering::SeqCst) == self.generation
     }
 
-    /// A startup banner can precede an immediate refusal. The client's
-    /// menu can only own keys after the request that triggered it. Never
-    /// credit a submit that raced the display of this frame.
-    fn limit_start(self, menu_start: Option<u64>) -> u64 {
-        let submitted = self.router.input.submitted_selection.load(Ordering::SeqCst);
-        menu_start
-            .unwrap_or(self.generation)
-            .max(submitted.min(self.generation))
-    }
-
     /// The worker may outlive the child. Keep only its input counters.
     fn while_current<P: Fn() -> bool>(self, pending: P) -> impl Fn() -> bool + use<P> {
         let input = Arc::clone(&self.router.input);
@@ -695,6 +687,18 @@ impl InputRouter {
         {
             keys.drafted = false;
             keys.clear_line();
+        }
+    }
+
+    /// A return to the editor confirms that the preceding Escape dismissed
+    /// the menu. Do not consume the first byte of the next draft as Alt.
+    fn menu_dismissed(&self, generation: u64) {
+        if let Ok(mut keys) = self.keys.lock()
+            && self.input_current(generation)
+            && keys.escape == 1
+            && !keys.in_paste
+        {
+            keys.escape = 0;
         }
     }
 
@@ -750,7 +754,7 @@ impl InputRouter {
         {
             if input.from_person {
                 // The single input writer publishes the submission first.
-                // Readers clamp it to the generation they saw before display.
+                // The PTY reader verifies delivery and the previous screen.
                 if submitted {
                     let next = self.input.selections_flushed.load(Ordering::SeqCst) + 1;
                     self.input.submitted_selection.store(next, Ordering::SeqCst);
@@ -3661,7 +3665,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // When no harness could take over, how long the session waits at its limit.
         let mut park: Option<Park> = None;
         // Human input from the first display of a limit owns its menu until the limit ends.
-        let mut limit_input = None;
+        let mut limit_input: Option<LimitInput> = None;
+        let mut limit_turns = LimitTurns::default();
         let mut warning_selection = None;
         let mut writer_recheck: Option<WriterRecheck> = None;
         let mut limit_check = self.health.watch();
@@ -3857,6 +3862,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             match output {
                 Ok(PtyEvent::Output(chunk)) => {
                     let before_display = router.input_generation();
+                    if limit_turns.observe(before_selection, || view.accepts_request(&active)) {
+                        // A fresh request can be refused without a working
+                        // frame. Release ownership of the dismissed menu.
+                        limit_input = None;
+                        warning_selection = None;
+                    }
                     host_out
                         .write_all(&chunk)
                         .and_then(|()| host_out.flush())
@@ -3868,6 +3879,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view = ScreenView::read(&active);
                     let cls = view.classification;
                     view.track_menu_input(&mut approver, before_selection.generation);
+                    if let Some(first) = limit_input.as_mut()
+                        && !first.editor_returned
+                        && view.at_empty_prompt
+                        && view.accepts_request(&active)
+                    {
+                        first.editor_returned = true;
+                        router.menu_dismissed(before_display);
+                    }
                     if active.native_progress != progress {
                         writer_recheck = None;
                         park = None;
@@ -3899,8 +3918,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         // The first part of a split menu may already accept input before
                         // it is recognized. Fence from the last complete working frame.
                         limit_input.get_or_insert(LimitInput {
+                            editor_returned: false,
                             keys: last_work_input,
-                            selection: before_selection.limit_start(approver.menu_input_start()),
+                            selection: limit_turns
+                                .first(before_selection, approver.menu_input_start()),
                         });
                     }
                     // A complete quota screen replaces any permission request, even
@@ -4090,7 +4111,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // Track input from the first partial menu through clears, not
             // just from the frame that finally shows all choices.
-            let first = before_selection.limit_start(approver.menu_input_start());
+            let first = limit_turns.first(before_selection, approver.menu_input_start());
             let warning_settled = match WarningSelection::observe(
                 &mut warning_selection,
                 &view,
@@ -8931,6 +8952,7 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
 struct LimitInput {
     keys: u64,
     selection: u64,
+    editor_returned: bool,
 }
 
 /// Remember when the refusal or picker first appeared across writer

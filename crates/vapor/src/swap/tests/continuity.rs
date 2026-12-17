@@ -10,24 +10,67 @@ use super::*;
 fn only_a_flushed_submission_advances_the_limit_menu_boundary() {
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
     let old = router.selection();
+    let mut turns = LimitTurns::default();
     router.forward(b"run checks");
-    assert_eq!(router.selection().limit_start(Some(0)), 0);
+    assert!(!turns.observe(router.selection(), || true));
     router.forward(b"\r");
     let sent = router.selection();
-    assert_eq!(sent.limit_start(Some(0)), 2);
-    assert_eq!(old.limit_start(Some(0)), 0);
+    assert!(turns.observe(sent, || true));
+    assert_eq!(turns.first(sent, Some(0)), 2);
+    assert_eq!(turns.first(old, Some(0)), 0);
     assert!(!old.current());
     router.forward(b"\x1b[B");
-    assert_eq!(router.selection().limit_start(Some(0)), 2);
+    assert!(!turns.observe(router.selection(), || true));
     assert!(!sent.current());
     router.set_at_limit(true);
     router.forward(b"2\r");
-    assert_eq!(router.selection().limit_start(Some(0)), 2);
+    assert!(!turns.observe(router.selection(), || true));
     router.set_at_limit(false);
     router.forward(b"fix\r\x1b[B");
-    assert_eq!(router.selection().limit_start(Some(0)), 2);
+    assert!(!turns.observe(router.selection(), || true));
     router.forward(b"one more\r");
-    assert_eq!(router.selection().limit_start(Some(0)), 6);
+    assert!(turns.observe(router.selection(), || true));
+    assert_eq!(turns.first(router.selection(), Some(0)), 6);
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_menu_selection_cannot_become_a_request_when_the_editor_reappears() {
+    for split in 0..=2 {
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
+        let mut turns = LimitTurns::default();
+        for part in [&b"2\r"[..split], &b"2\r"[split..]] {
+            router.forward(part);
+            assert!(!turns.observe(router.selection(), || false));
+        }
+        assert!(!turns.observe(router.selection(), || true));
+        assert_eq!(turns.first(router.selection(), Some(0)), 0);
+        let pending = router.input.observe(b"3\r".to_vec());
+        assert!(!turns.observe(router.selection(), || false));
+        router.forward_observed(pending);
+        assert!(!turns.observe(router.selection(), || true));
+        router.forward(b"2\r");
+        assert!(turns.observe(router.selection(), || true));
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_return_to_the_editor_retires_only_the_escape_that_dismissed_the_menu() {
+    let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
+    router.forward(b"\x1b");
+    router.menu_dismissed(router.input_generation());
+    router.forward(b"2\r");
+    assert_eq!(router.enters(), 1);
+    let stale = router.input_generation();
+    router.forward(b"\x1b");
+    router.menu_dismissed(stale);
+    router.forward(b"[B\r");
+    assert_eq!(router.enters(), 1);
+    router.forward(b"\x1b[200~hello\x1b");
+    router.menu_dismissed(router.input_generation());
+    router.forward(b"[201~\r");
+    assert_eq!(router.enters(), 2);
 }
 
 // spec[verify session.rotation.at-limit]
@@ -44,7 +87,7 @@ fn a_failed_write_never_counts_as_a_submission_for_limit_navigation() {
     }
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(Refuse))));
     router.forward(b"run checks\r");
-    assert_eq!(router.selection().limit_start(Some(0)), 0);
+    assert!(!LimitTurns::default().observe(router.selection(), || true));
     assert!(!router.selection().current());
 }
 

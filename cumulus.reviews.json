@@ -566,8 +566,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch I compared the screen and log parsers with the guide. The wrapped Antigravity refusal with an empty editor switched. A draft, a quote and a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup banner, an immediate limit after Enter and a partially drawn menu. A submitted request switched. Down kept the original client with a replacement already ready or added later.",
-    "fingerprint": "e75214ddf74d729e5ba90df4835347a5c20464f9f34231feacd093fbb813fa08"
+    "evidence": "The 0.7.47 screen and log parsers agreed with the guide on Antigravity. A wrapped refusal at an empty prompt switched. A draft, a quote or a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup message, an immediate refusal and split menus. Down and a numeric menu choice left the client in place. After Escape the same digit submitted at the editor could start a fresh switch without a spinner.",
+    "fingerprint": "2a7005de5f42ecccc0b51dc3a714ce57decce5965a15d879d423931ebde29d34"
   },
   "routing.threshold": {
     "assessment": "supported",
