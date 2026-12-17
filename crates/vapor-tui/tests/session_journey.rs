@@ -1201,6 +1201,10 @@ fn choose_with_pointer_and_recover_in_a_compact_terminal() {
 }
 
 fn click_label(state: &mut TuiState, frame: &str, label: &str) {
+    assert_eq!(activate_label(state, frame, label), None);
+}
+
+fn activate_label(state: &mut TuiState, frame: &str, label: &str) -> Option<TuiAction> {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     let (row, line) = frame
         .lines()
@@ -1214,7 +1218,7 @@ fn click_label(state: &mut TuiState, frame: &str, label: &str) {
         row: row as u16,
         modifiers: KeyModifiers::NONE,
     };
-    assert_eq!(state.handle_mouse(event), None);
+    state.handle_mouse(event)
 }
 
 // spec[verify ui.navigation.compact-detail]
@@ -5039,6 +5043,180 @@ fn launch_mission_question_keeps_the_target_and_never_wakes_a_pass() {
     );
     assert_eq!(state.selected_task().unwrap().id, "dedicated");
     assert_eq!(state.missions[0].status, MissionStatus::Ended);
+}
+
+fn returned_mission_chat() -> (TuiState, TaskRecord) {
+    use vapor_tui::app::mission_chat::Delivery;
+    let mut state = compact_sessions(vec![]);
+    state.enable_session_input(true);
+    state.handle_key(KeyCode::Char('5'));
+    state.missions.push(serde_json::from_value(serde_json::json!({
+        "id":"guides","host":"studio","revision":7,"status":"paused",
+        "brief":{"title":"Care for the guides","instructions":"Check onboarding.","project":"Guides",
+            "cwd":"/demo/guides","work_class":"taste","daily_microfuel":20000000,"capacity_microfuel":60000000,
+            "estimate_microfuel":10000000,"wake":{"kind":"manual"}},
+        "balance_microfuel":0,"goals":[],"pending_wake":false
+    })).unwrap());
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::Char('i'));
+    state.paste_reply("What would a Friday schedule cost?");
+    let Some(TuiAction::MissionChat(request)) = state.handle_key(KeyCode::Enter) else {
+        panic!("Expected a Mission question");
+    };
+    let mut launched = host_session("studio");
+    launched.id = "discussion".into();
+    launched.title = "Friday fuel".into();
+    launched.prompt = format!(
+        "Generated Mission scope.\n\nMy question\n{}",
+        request.prompt
+    );
+    launched.state = vapor_proto::TaskState::Launching;
+    launched.session_id = None;
+    state.finish_mission_chat(&request, Delivery::Opened(Box::new(launched.clone())));
+    let mut live = launched;
+    live.state = vapor_proto::TaskState::Working;
+    live.session_id = Some(vapor_proto::SessionId("discussion-wrapper".into()));
+    bind_summary(&mut live);
+    state.update_tasks(vec![live.clone()]);
+    state.handle_key(KeyCode::Char('5'));
+    (state, live)
+}
+
+// spec[verify mission.reader.composer] spec[verify ui.focus.prompt]
+#[test]
+fn continue_mission_chat_reopens_the_verified_reply_editor_without_sending() {
+    use vapor_tui::app::reply::InputRequest;
+    let (mut state, mut chat) = returned_mission_chat();
+    let mission = state.missions[0].clone();
+    let controls = checkpoint(&state, 54, "mission-chat-continue.svg");
+    assert!(
+        controls.contains("Continue chat") && controls.contains("New chat"),
+        "{controls}"
+    );
+    let check = |action| {
+        let Some(TuiAction::SessionInput(request)) = action else {
+            panic!("Expected a local input check")
+        };
+        let InputRequest::Read(subject) = &*request else {
+            panic!("Continuing must not send anything")
+        };
+        assert_eq!(subject.host_id, "studio");
+        assert_eq!(subject.task_id, "discussion");
+        assert_eq!(subject.session_id, "discussion-wrapper");
+    };
+    check(activate_label(&mut state, &controls, "Continue chat"));
+    state.paste_reply("What about Tuesday?");
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('5'));
+    chat.headline = "Reading files".into();
+    state.update_tasks(vec![chat.clone()]);
+    state.set_terminal_width(30);
+    check(state.handle_key(KeyCode::Char('c')));
+    let continued = checkpoint(&state, 30, "mission-chat-same.svg");
+    assert!(
+        continued.contains("What would a Friday") && !continued.contains("Generated Mission"),
+        "{continued}"
+    );
+    assert!(
+        continued.contains("Friday fuel") && continued.contains("What about Tuesday?"),
+        "{continued}"
+    );
+    assert_eq!(state.missions[0], mission);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('5'));
+    chat.state = vapor_proto::TaskState::Exited;
+    state.update_tasks(vec![chat]);
+    assert_eq!(state.handle_key(KeyCode::Char('c')), None);
+    let ended = checkpoint(&state, 30, "mission-chat-closed.svg");
+    assert!(
+        !ended.contains("Continue") && ended.contains("i Ask"),
+        "{ended}"
+    );
+    assert_eq!(state.missions[0], mission);
+}
+
+#[test]
+fn returning_to_chat_requires_the_same_mission_access_and_live_wrapper() {
+    for change in [
+        "host",
+        "revision",
+        "mission",
+        "wrapper",
+        "native",
+        "authorization",
+        "duplicate",
+        "pass",
+    ] {
+        let (mut state, mut task) = returned_mission_chat();
+        let original = task.clone();
+        match change {
+            "host" => state.missions[0].host = "laptop".into(),
+            "mission" => state.missions[0].id = "another".into(),
+            "revision" => state.missions[0].revision += 1,
+            "wrapper" => task.session_id = Some(vapor_proto::SessionId("replacement".into())),
+            "native" => {
+                task.facets.remove(vapor_proto::NATIVE_SESSION_FACET);
+            }
+            "authorization" => {
+                state.enable_session_input(false);
+                state.enable_session_input(true);
+            }
+            "duplicate" => state.update_tasks(vec![task.clone(), task.clone()]),
+            _ => {
+                task.facets.insert(
+                    "vapor.mission".into(),
+                    serde_json::json!({"mission_id":"guides"}),
+                );
+            }
+        }
+        state.update_tasks(vec![task]);
+        state.update_tasks(vec![original]);
+        assert_eq!(state.handle_key(KeyCode::Char('c')), None, "{change}");
+        assert_eq!(
+            state.workspace,
+            vapor_app_core::WorkspaceTab::Missions,
+            "{change}"
+        );
+        state.handle_key(KeyCode::Char('i'));
+        let draft = session_frame(&state);
+        assert!(!draft.contains("Friday schedule"), "{change}: {draft}");
+    }
+}
+
+#[test]
+fn losing_access_before_the_chat_receipt_prevents_a_late_link_or_duplicate_send() {
+    use vapor_tui::app::mission_chat::Delivery;
+    let (mut state, mut task) = returned_mission_chat();
+    let frame = checkpoint(&state, 30, "mission-chat-choice.svg");
+    click_label(&mut state, &frame, "New chat");
+    state.paste_reply("Discuss the next pass.");
+    let Some(TuiAction::MissionChat(request)) = state.handle_key(KeyCode::Enter) else {
+        panic!("No request")
+    };
+    state.enable_session_input(false);
+    state.enable_session_input(true);
+    task.id = "late".into();
+    state.update_tasks(vec![task.clone()]);
+    state.finish_mission_chat(&request, Delivery::Opened(Box::new(task)));
+    assert_eq!(state.workspace, vapor_app_core::WorkspaceTab::Missions);
+    assert!(session_frame(&state).contains("delivery unknown"));
+    assert_eq!(state.handle_key(KeyCode::Enter), None);
+    state.handle_key(KeyCode::Esc);
+    assert_eq!(state.handle_key(KeyCode::Char('c')), None);
+    assert_eq!(state.workspace, vapor_app_core::WorkspaceTab::Missions);
+}
+
+#[test]
+fn a_withdrawn_session_prompt_is_not_restored_from_the_mission_request() {
+    let (mut state, mut task) = returned_mission_chat();
+    task.prompt = "Replacement text.".into();
+    state.update_tasks(vec![task]);
+    state.handle_key(KeyCode::Char('c'));
+    let frame = session_frame(&state);
+    assert!(
+        frame.contains("Replacement text.") && !frame.contains("Friday schedule"),
+        "{frame}"
+    );
 }
 
 #[test]
