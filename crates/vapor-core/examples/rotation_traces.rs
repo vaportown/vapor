@@ -25,6 +25,7 @@ fn lease(token: u64) -> Lease {
 enum Action {
     Limit,
     Grant,
+    GrantAcrossProviders,
     Type,
     Admit,
     Timeout,
@@ -49,7 +50,7 @@ fn main() {
         ("typed_timeout", &[Limit, Grant, Type, Timeout]),
         (
             "retry_commit",
-            &[Limit, Grant, Timeout, Grant, Admit, Commit],
+            &[Limit, Grant, Timeout, GrantAcrossProviders, Admit, Commit],
         ),
         (
             "typed_then_exhausted",
@@ -88,16 +89,19 @@ fn main() {
                     watermark: None,
                     reason: "limit".into(),
                 },
-                Grant => {
+                Grant | GrantAcrossProviders => {
                     token += 1;
-                    let replacement = lease(token);
-                    let current = rotation.active_lease().unwrap().account_id.clone();
+                    let mut replacement = lease(token);
+                    if matches!(action, GrantAcrossProviders) {
+                        replacement.provider = ProviderKind::Codex;
+                    }
+                    let current = rotation.active_lease().unwrap();
                     let handoff = HandoffBundle {
                         handoff_id: format!("id-{token}"),
                         session_id: replacement.session_id.clone(),
                         cwd: "/tmp".into(),
-                        source_provider: replacement.provider,
-                        source_account: current,
+                        source_provider: current.provider,
+                        source_account: current.account_id.clone(),
                         target_provider: replacement.provider,
                         target_account: replacement.account_id.clone(),
                         active_prompt: None,

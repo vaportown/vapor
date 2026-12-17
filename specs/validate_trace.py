@@ -42,10 +42,15 @@ def token(lease):
     return None if lease is None else lease["token"]
 
 
+PROVIDERS = ("claude", "codex", "antigravity")
+
+
 def valid_lease(lease):
     return (isinstance(lease, dict) and u64(lease.get("token")) and lease["token"] > 0
             and all(isinstance(lease.get(k), str) and lease[k]
-                    for k in ("session_id", "host_id", "account_id", "provider", "tier"))
+                    for k in ("session_id", "host_id", "account_id"))
+            and lease.get("provider") in PROVIDERS
+            and lease.get("tier") in ("frontier", "standard", "hydrogen")
             and u64(lease.get("acquired_at_secs")) and u64(lease.get("expires_at_secs"))
             and lease["acquired_at_secs"] < lease["expires_at_secs"])
 
@@ -161,9 +166,13 @@ class Rotation:
                              and handoff.get("session_id") == lease["session_id"]
                              and handoff.get("target_account") == lease["account_id"]
                              and handoff.get("target_provider") == lease["provider"]
+                             and handoff.get("source_provider") in PROVIDERS
+                             and isinstance(handoff.get("source_account"), str) and handoff["source_account"]
                              and (not self.active or
                                   (self.active["session_id"] == lease["session_id"]
-                                   and handoff.get("source_account") == self.active["account_id"])),
+                                   and self.active["host_id"] == lease["host_id"]
+                                   and handoff["source_provider"] == self.active["provider"]
+                                   and handoff["source_account"] == self.active["account_id"])),
                              "wrong handoff", "StageReplacement")
                 self.last_token = lease["token"]
                 self.tried.append(lease["account_id"])

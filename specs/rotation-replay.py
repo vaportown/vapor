@@ -223,6 +223,30 @@ def replay(raw):
         steps = project(rows)
         cases.append((name, steps, len(steps) - 1))
 
+    # The model projects the lease to its token. Corrupt every copy together
+    # so comparing input to output cannot by itself catch a broken identity.
+    for field, value, rule in (
+        ("host_id", "other", "StageReplacement"),
+        ("tier", "unknown", "TypeOK"),
+        ("provider", "unknown", "TypeOK"),
+        ("source_provider", "codex", "StageReplacement"),
+    ):
+        rows = deepcopy(good["commit"])
+        grant, staged = rows[1]["input"], rows[1]["effects"][0]
+        if field == "source_provider":
+            for record in (grant, staged):
+                record["handoff"][field] = value
+        else:
+            for lease in (grant["lease"], staged["lease"], rows[-1]["effects"][1]["new_lease"]):
+                lease[field] = value
+            if field == "provider":
+                for record in (grant, staged):
+                    record["handoff"]["target_provider"] = value
+        check_fault(rows, 2, rule, len(rows))
+    retry = good["retry_commit"][3]
+    if retry["input"]["lease"]["provider"] == retry["active_before"]["provider"]:
+        raise ValueError("retry_commit must reach a cross-provider handoff")
+
     # The set abstraction in TLC cannot establish order or deduplication of
     # prompt bodies. The effect check compares the first payload for each ID.
     rows = deepcopy(good["ordered"])
@@ -240,7 +264,7 @@ def replay(raw):
     with tempfile.TemporaryDirectory() as work:
         run_tlc(cases, Path(work))
     print(f"{len(good)} Rust traces, {len(cases) - len(good)} rejected projections, "
-          "4 additional export and payload faults")
+          "8 additional identity, export and payload faults")
 
 
 if __name__ == "__main__":

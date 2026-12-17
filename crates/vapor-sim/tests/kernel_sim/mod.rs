@@ -950,8 +950,8 @@ fn change_projection(tx: &str, step: &mut Value) -> Option<&'static str> {
     }
 }
 
-/// Validate the sample, two faulty executions, and a changed prefix of a
-/// passing trace for each of the three observations above.
+/// Validate the sample, two faulty executions, and changed prefixes with
+/// and without the transaction's outcome.
 fn validate_traces() {
     let validator = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/validate_trace.py");
     let dir = std::env::temp_dir().join(format!("vapor_kernel_sim_{}", std::process::id()));
@@ -962,8 +962,18 @@ fn validate_traces() {
     for seed in 0..200u64 {
         let report = run(seed, Config::default(), Crashes::Random(0.02));
         let file = dir.join(format!("seed{seed}.jsonl"));
+        assert!(
+            report.trace.len() > 1,
+            "seed {seed} emitted no transactions"
+        );
         std::fs::write(&file, report.jsonl()).expect("write trace");
-        files.push(file);
+        // The producer counts the header. The validator counts only steps.
+        files.push((file, report.trace.len() - 1));
+        if seed == 0 {
+            let file = dir.join("header-only.jsonl");
+            std::fs::write(&file, &report.trace[0]).expect("write header");
+            broken.push((file, "step 1: invariant TraceComplete violated".into()));
+        }
         for (i, line) in report.trace.iter().enumerate() {
             if missing.is_empty() {
                 break;
@@ -983,6 +993,13 @@ fn validate_traces() {
             let prefix = report.trace[..i].join("\n");
             std::fs::write(&file, format!("{prefix}\n{step}\n")).expect("write changed prefix");
             broken.push((file, format!("step {i}: invariant {invariant} violated")));
+            let file = dir.join(format!("missing-out-{tx}-seed{seed}.jsonl"));
+            step.as_object_mut()
+                .expect("transaction")
+                .remove("out")
+                .expect("outcome");
+            std::fs::write(&file, format!("{prefix}\n{step}\n")).expect("write missing outcome");
+            broken.push((file, format!("step {i}: invariant TypeOK violated")));
         }
     }
     assert!(missing.is_empty(), "no trace to mutate for {missing:?}");
@@ -997,7 +1014,7 @@ fn validate_traces() {
     let output = Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg(&validator)
-        .args(&files)
+        .args(files.iter().map(|(path, _)| path))
         .args(broken.iter().map(|(path, _)| path))
         .output()
         .expect("python3 runs the validator");
@@ -1009,11 +1026,15 @@ fn validate_traces() {
         Some(1),
         "stdout: {stdout}\nstderr: {stderr}"
     );
-    let passed = stdout
-        .lines()
-        .filter(|l| l.starts_with("OK: ") && l.ends_with("against the mission actor models)"))
-        .count();
-    assert_eq!(passed, files.len(), "stdout: {stdout}\nstderr: {stderr}");
+    let mut passed = stdout.lines();
+    for (path, steps) in &files {
+        let expected = format!(
+            "OK: {} ({steps} steps validated against the mission actor models)",
+            path.display()
+        );
+        assert_eq!(passed.next(), Some(expected.as_str()), "stderr: {stderr}");
+    }
+    assert_eq!(passed.next(), None, "unexpected trace result");
     for (path, diagnostic) in broken {
         let file = path.display().to_string();
         assert!(

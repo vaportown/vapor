@@ -48,6 +48,7 @@ itself after every transaction.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable
 
 LIVE = frozenset({"starting", "running", "paused", "stopping", "lost"})
@@ -64,6 +65,8 @@ TXS = frozenset(
 WRITES_INTENT = frozenset({"commit", "locked"})
 # The ones that may settle a started or unknown row.
 SETTLES = frozenset({"reply", "observe", "commit", "locked", "answer", "start", "move", "report", "reconcile"})
+# The simulator writes Debug output from Committed and Result<u64, MoveRefused>.
+MOVE_REFUSED = frozenset({"Err(NoChild)", "Err(SameMission)", "Err(Moved)", "Err(Ending)", "Err(NameTaken)"})
 
 
 class Violation(Exception):
@@ -101,13 +104,21 @@ def _req_state(value: Any) -> str:
     return value
 
 
+def _numbered(out: str, name: str) -> bool:
+    """A step number or move sequence is printed as a decimal u64."""
+    matched = re.fullmatch(name + r"\((0|[1-9][0-9]{0,19})\)", out)
+    return matched is not None and int(matched[1]) < 2**64
+
+
 def validate_step(st: State, ev: dict[str, Any]) -> None:
+    if not isinstance(ev, dict):
+        raise Violation(st.n + 1, "TypeOK", "expected a transaction record")
     n = ev.get("n")
-    if n != st.n + 1:
+    if type(n) is not int or n != st.n + 1:
         raise Violation(n, "TypeOK", f"line number {n} follows {st.n}")
     st.n = n
     tx = ev.get("tx")
-    if tx not in TXS:
+    if not isinstance(tx, str) or tx not in TXS:
         raise Violation(n, "TypeOK", f"unknown transaction {tx!r}")
     if st.crashed and tx != "restart":
         raise Violation(n, "Crash", f"{tx} after a crash, before the restart")
@@ -118,7 +129,11 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
             raise Violation(n, "SupervisionAwake", f"awake time fell from {st.awake} to {now[0]}")
         st.awake = now[0]
     diff = ev.get("diff", {})
+    if not isinstance(diff, dict):
+        raise Violation(n, "TypeOK", "expected a transaction diff")
     out = ev.get("out")
+    if tx in ("commit", "locked", "move") and not isinstance(out, str):
+        raise Violation(n, "TypeOK", f"{tx} needs a transaction outcome")
 
     if tx in ("commit", "locked"):
         if out == "Stale":
@@ -126,7 +141,13 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
                 raise Violation(n, "NoStaleWriteBack", "a step under the mission's lock was stale")
             if diff:
                 raise Violation(n, "NoStaleWriteBack", f"a stale commit wrote {sorted(diff)}")
-        elif isinstance(out, str) and out.startswith("Step("):
+        elif tx == "locked" and out == "nothing":
+            if diff:
+                raise Violation(n, "IntentBeforeEffect", "a lock with no prepared step wrote rows")
+        else:
+            aborted = re.fullmatch(r'Aborted\("(?:[^"\\]|\\.)*"\)', out)
+            if not aborted and not _numbered(out, "Step"):
+                raise Violation(n, "TypeOK", f"unknown {tx} outcome {out!r}")
             mid = ev.get("m")
             known = st.missions.get(mid) if isinstance(mid, str) else None
             if known is None:
@@ -141,9 +162,20 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
                     "NoStaleWriteBack",
                     f"{mid} was at revision {known['rev']}, the {tx} reported {revisions}",
                 )
-            _consumed(st, n, mid, ev.get("entry"))
-    if tx == "move" and isinstance(out, str) and out.startswith("Ok("):
-        _carried(st, n, ev)
+            if aborted:
+                # Exhausted attempts can pause the mission and open a Decision.
+                if diff.keys() - {"missions", "decisions"}:
+                    raise Violation(n, "IntentBeforeEffect", "an aborted step wrote other rows")
+            else:
+                _consumed(st, n, mid, ev.get("entry"))
+    if tx == "move":
+        if _numbered(out, "Ok"):
+            _carried(st, n, ev)
+        elif out in MOVE_REFUSED:
+            if diff or ev.get("carried", []) != []:
+                raise Violation(n, "MoveCarriesEntries", "a refused move changed rows or carried entries")
+        else:
+            raise Violation(n, "TypeOK", f"unknown move outcome {out!r}")
 
     for m in diff.get("missions", []):
         mid = m["m"]
@@ -272,9 +304,11 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
         st.decisions[did] = {"state": state, "stage": stage}
 
 
-def _consumed(st: State, n: Any, m: Any, key: Any) -> None:
+def _consumed(st: State, n: Any, m: str, key: Any) -> None:
     """A step consumes an entry about a child only while its mission holds the child."""
-    if not isinstance(key, str) or not isinstance(m, str) or m == "root":
+    if not isinstance(key, str) or not key:
+        raise Violation(n, "MoveCarriesEntries", "step missing its entry key")
+    if m == "root":
         return
     if (m, key) in st.carried_out:
         raise Violation(n, "MoveCarriesEntries", f"{m} consumed {key} after a move carried it away")
@@ -286,11 +320,15 @@ def _consumed(st: State, n: Any, m: Any, key: Any) -> None:
 def _carried(st: State, n: Any, ev: dict[str, Any]) -> None:
     """A move carries the child's waiting entries from its old mission in log order."""
     frm = ev.get("from")
+    to = ev.get("to")
+    if not isinstance(frm, str) or not frm or not isinstance(to, str) or not to or frm == to:
+        raise Violation(n, "MoveCarriesEntries", "a successful move needs distinct source and target missions")
 
     def entries(field: str) -> list[tuple[int, str]]:
         rows = ev.get(field)
         if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or type(row.get("seq")) is not int or not isinstance(row.get("key"), str)
+            not isinstance(row, dict) or type(row.get("seq")) is not int
+            or not isinstance(row.get("key"), str) or not row["key"]
             for row in rows
         ):
             raise Violation(n, "MoveCarriesEntries", f"missing sequence or key in {field}")
@@ -303,19 +341,31 @@ def _carried(st: State, n: Any, ev: dict[str, Any]) -> None:
     for _, key in carried:
         st.carried_out.add((frm, key))
         # Carried back to a mission it once left, the entry is that mission's again.
-        st.carried_out.discard((ev.get("to"), key))
+        st.carried_out.discard((to, key))
 
 
 def validate_events(events: Iterable[dict[str, Any]]) -> int:
     it = iter(events)
     header = next(it, None)
-    if not header or header.get("trace") != "mission-actor":
-        raise Violation(0, "TypeOK", "a mission trace starts with its header")
+    if (not isinstance(header, dict) or header.get("trace") != "mission-actor"
+            or type(header.get("n")) is not int or header["n"] != 0):
+        raise Violation(0, "TypeOK", "a mission trace starts with its header at step zero")
+    missions = header.get("missions")
+    if not isinstance(missions, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("m"), str) or not row["m"]
+        or type(row.get("rev")) is not int or row["rev"] < 0 or "status" not in row
+        for row in missions
+    ):
+        raise Violation(0, "TypeOK", "invalid initial mission state")
     st = State(header)
+    if len(st.missions) != len(missions):
+        raise Violation(0, "TypeOK", "duplicate mission in the initial state")
     count = 0
     for ev in it:
         validate_step(st, ev)
         count += 1
+    if not count:
+        raise Violation(1, "TraceComplete", "a mission trace needs a step after its header")
     return count
 
 
@@ -344,7 +394,8 @@ def self_test() -> int:
     addr = _address(m, "1:1.0")
     good = [
         header,
-        {"n": 1, "tx": "commit", "m": m, "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "commit", "m": m, "entry": "kernel/started", "out": "Step(1)",
+         "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "fx": [fx("1:1.0", None, "planned")]}},
         {"n": 2, "tx": "start", "now": [11, 11],
          "diff": {"missions": [rev(2, 3)], "fx": [fx("1:1.0", "planned", "started")],
@@ -359,6 +410,43 @@ def self_test() -> int:
     validate_events(good)
     tests = 1
 
+    _expect([header], 1, "TraceComplete")
+    tests += 1
+
+    # Do not let Python coerce a boolean or floating-point cursor into a step.
+    for bad in (dict(header, n=False), dict(header, n=4), dict(header, missions=header["missions"] * 2),
+                dict(header, missions=[dict(header["missions"][0], rev=True)])):
+        _expect([bad, *good[1:]], 0, "TypeOK")
+        tests += 1
+    for bad in (dict(good[1], n=True), dict(good[1], n=1.0), dict(good[1], diff=[]), None):
+        _expect([header, bad], 1, "TypeOK")
+        tests += 1
+
+    # Both kinds of commit can abort before a step. A third failure may pause
+    # the mission. Only a locked attempt may find nothing to prepare.
+    for tx in ("commit", "locked"):
+        attempt = {"n": 1, "tx": tx, "m": m, "prepared_rev": 1}
+        if tx == "commit":
+            attempt["rev_at_commit"] = 1
+        step = dict(attempt, out="Step(1)")
+        _expect([header, step], 1, "MoveCarriesEntries")
+        _expect([header, dict(step, entry="")], 1, "MoveCarriesEntries")
+        _expect([header, dict(step, entry="log/1", out=f"Step({2**64})")], 1, "TypeOK")
+        tests += 3
+        aborted = dict(attempt, out='Aborted("step_limit")', diff={"missions": [rev(1, 2, "active", "paused")]})
+        validate_events([header, aborted])
+        _expect([header, dict(aborted, prepared_rev=2)], 1, "NoStaleWriteBack")
+        _expect([header, dict(aborted, diff=good[1]["diff"])], 1, "IntentBeforeEffect")
+        tests += 3
+        for fields in ({}, {"out": None}, {"out": "unknown"}, {"out": "Step(1)?"}, {"out": "Aborted()"}):
+            _expect([header, {**attempt, "diff": good[1]["diff"], **fields}], 1, "TypeOK")
+            tests += 1
+    idle = {"n": 1, "tx": "locked", "out": "nothing"}
+    validate_events([header, idle])
+    _expect([header, dict(idle, tx="commit")], 1, "TypeOK")
+    _expect([header, dict(idle, diff=good[1]["diff"])], 1, "IntentBeforeEffect")
+    tests += 3
+
     stale_write = [dict(e) for e in good]
     stale_write[3] = {**good[3], "diff": {"missions": [rev(3, 4)]}}
     _expect(stale_write, 3, "NoStaleWriteBack")
@@ -371,7 +459,7 @@ def self_test() -> int:
 
     # The fields agree with each other but disagree with the replayed revision.
     for tx in ("commit", "locked"):
-        stale = {"n": 3, "tx": tx, "m": m, "out": "Step(2)", "prepared_rev": 1}
+        stale = {"n": 3, "tx": tx, "m": m, "entry": "log/2", "out": "Step(2)", "prepared_rev": 1}
         if tx == "commit":
             stale["rev_at_commit"] = 1
         _expect(good[:3] + [stale], 3, "NoStaleWriteBack")
@@ -402,7 +490,8 @@ def self_test() -> int:
 
     ending_start = [
         header,
-        {"n": 1, "tx": "commit", "m": m, "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "commit", "m": m, "entry": "kernel/started", "out": "Step(1)",
+         "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2, "active", "ending")], "fx": [fx("1:1.0", None, "planned", cmd="SessionStart")]}},
         {"n": 2, "tx": "start", "now": [10, 10],
          "diff": {"missions": [rev(2, 3, "ending", "ending")], "fx": [fx("1:1.0", "planned", "started", cmd="SessionStart")]}},
@@ -419,7 +508,8 @@ def self_test() -> int:
 
     two_parents = [
         header,
-        {"n": 1, "tx": "commit", "m": m, "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "commit", "m": m, "entry": "kernel/started", "out": "Step(1)",
+         "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "starting"), row("b", "session/s_1", "running")]}},
     ]
     _expect(two_parents, 1, "OneParent")
@@ -448,7 +538,7 @@ def self_test() -> int:
     joined_row = {"m": b, "name": "a", "from": None, "to": {"child": "session/s_1", "gen": 1, "status": "running"}}
     started = [
         header,
-        {"n": 1, "tx": "locked", "m": m, "out": "Step(1)", "prepared_rev": 1, "now": [10, 10],
+        {"n": 1, "tx": "locked", "m": m, "entry": "kernel/started", "out": "Step(1)", "prepared_rev": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "running")]}},
         {"n": 2, "tx": "move", "out": "Ok(5)", "from": m, "to": b, "now": [10, 10],
          "waiting": [{"seq": 7, "key": "child/a/paused/log/3"}, {"seq": 9, "key": "child/a/exited/g1"}],
@@ -457,6 +547,17 @@ def self_test() -> int:
     ]
     validate_events(started)
     tests += 1
+
+    for field in ("from", "to"):
+        move = dict(started[2])
+        del move[field]
+        _expect(started[:2] + [move], 2, "MoveCarriesEntries")
+        tests += 1
+    empty_key = [{"seq": 7, "key": ""}]
+    _expect(started[:2] + [dict(started[2], waiting=empty_key, carried=empty_key)], 2, "MoveCarriesEntries")
+    _expect(started[:2] + [dict(started[2], to=m)], 2, "MoveCarriesEntries")
+    _expect(started[:2] + [dict(started[2], out=f"Ok({2**64})")], 2, "TypeOK")
+    tests += 3
 
     unordered = [dict(e) for e in started]
     unordered[2] = {**started[2], "carried": list(reversed(started[2]["carried"]))}
@@ -467,6 +568,17 @@ def self_test() -> int:
     kept_back[2] = {**started[2], "carried": []}
     _expect(kept_back, 2, "MoveCarriesEntries")
     tests += 1
+
+    refused = dict(kept_back[2], out="Err(NameTaken)", diff={})
+    validate_events(started[:2] + [refused])
+    _expect(started[:2] + [dict(refused, diff=started[2]["diff"])], 2, "MoveCarriesEntries")
+    _expect(started[:2] + [dict(refused, carried=started[2]["carried"])], 2, "MoveCarriesEntries")
+    tests += 3
+    missing_out = dict(kept_back[2])
+    del missing_out["out"]
+    for fields in ({}, {"out": 5}, {"out": "unknown"}, {"out": "Ok(5"}, {"out": "Err(unknown)"}):
+        _expect(started[:2] + [{**missing_out, **fields}], 2, "TypeOK")
+        tests += 1
 
     first, second = started[2]["carried"]
     for replacement in (dict(first, key="child/b/paused/log/3"), {"seq": first["seq"]}):
