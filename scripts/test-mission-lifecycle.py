@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -48,10 +49,43 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
+def delayed_verifier(directory, home):
+    """Intercept one Trail verification in a private copy, then run the packaged verifier."""
+    stage = home / "digest-release"
+    stage.mkdir(mode=0o700)
+    for name in ("vapor", "vapord", "vapor-plugin-host"):
+        shutil.copy2(directory / name, stage / name)
+    trail, = directory.glob("vapor-trail-*")
+    shutil.copy2(trail, stage / "verify-trail")
+    executable(stage / trail.name, """import json, os, subprocess, sys, time
+from pathlib import Path
+program = Path(__file__).with_name("verify-trail")
+command = sys.argv[1]
+args = [str(program), *sys.argv[1:]]
+arm = Path.home() / ("block-" + command)
+if command not in {"summary-verify", "summary-input"} or not arm.exists():
+    os.execv(program, args)
+payload = sys.stdin.buffer.read()
+# The first summary-input fetches an excerpt. The second verifies it after
+# every other row has finished reading. Pause only the latter call.
+if command == "summary-verify" or "expected_revision" in json.loads(payload):
+    barrier = arm.with_name("holding-" + command)
+    arm.rename(barrier)
+    deadline = time.monotonic() + 8
+    while barrier.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+sys.exit(subprocess.run(args, input=payload, timeout=10).returncode)
+""")
+    return stage
+
+
 def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False, limits=False):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
+        if digest:
+            directory = delayed_verifier(directory, home)
         sock = home / "v.sock"
         project = home / "src" / "sample"
         (project / ".git").mkdir(parents=True)
