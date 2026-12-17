@@ -6032,15 +6032,22 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                     _ if new_turn => format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3"),
                     _ => String::new(),
                 };
+                // Once B sees ready, A's writer must stay stable across both
+                // process-tree snapshots. Forking sleep here gives a new child
+                // the log descriptors while macOS is checking their owner.
+                // Each retired lease writes a line. A completed turn must
+                // survive the first (provisional) retirement. The launcher
+                // watchdog still bounds the wait.
                 let wait = if new_turn {
-                    format!("IFS= read -r ack < retired.fifo || exit 7\n{finish}")
+                    format!("IFS= read -r ack || exit 7\n{finish}")
                 } else {
-                    "sleep 12\nexit 9".to_string()
+                    "while IFS= read -r ack; do :; done\nexit 9".to_string()
                 };
                 let limit = if warning { samples::CODEX_RATE_WARNING } else { samples::CODEX_USAGE_LIMIT };
                 format!(
                     "{publish}\ncat '{}'\nIFS= read -r ack < open.fifo || exit 6\n\
-                     exec 3>>'{}'\n{progress}\nprintf 'ready\\n' > ready.fifo\n{wait}",
+                     exec 3>>'{}'\n{progress}\nexec < retired.fifo 6> ready.fifo\n\
+                     printf 'ready\\n' >&6\n{wait}",
                     frame_file(&dir, "limit", limit),
                     root_rollout.display()
                 )
@@ -6145,8 +6152,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             script_b.to_string_lossy().into_owned(),
         );
         let host_out = SharedBuf::default();
-        let replacement_attempted = Arc::new(AtomicBool::new(false));
-        let attempted = replacement_attempted.clone();
+        let replacement_starts = Arc::new(AtomicU64::new(0));
+        let starts = replacement_starts.clone();
         let (events, sink) = event_log();
         let (tx, rx) = mpsc::channel();
         let typing = person.then(|| {
@@ -6173,7 +6180,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
                 } else {
-                    attempted.store(true, Ordering::SeqCst);
+                    starts.fetch_add(1, Ordering::SeqCst);
                     if resumed {
                         let mut original = fs::OpenOptions::new()
                             .append(true)
@@ -6214,11 +6221,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             )));
         }
         let attempted = !person && !resumed_early && !question;
-        assert_eq!(
-            replacement_attempted.load(Ordering::SeqCst),
-            attempted,
-            "captured:\n{captured}"
-        );
+        let starts = replacement_starts.load(Ordering::SeqCst);
+        assert_eq!(starts > 0, attempted, "captured:\n{captured}");
+        if case == RolloutLimit::WarningCompleted {
+            assert_eq!(
+                starts, 2,
+                "the provisional client must retire before the recap is staged again:\n{captured}"
+            );
+        }
         let hits = events
             .lock()
             .unwrap()
