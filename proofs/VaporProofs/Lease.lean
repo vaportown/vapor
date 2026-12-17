@@ -172,6 +172,12 @@ def upsertAccount (s : PoolState) (acc : AccountEntry) : PoolState :=
   let sorted := (acc :: others).mergeSort fun a b => compare a.id b.id != .gt
   { s with accounts := sorted }
 
+/-- Saturating deadline for the Rust ledger's unsigned 64-bit seconds.
+The allocator still uses naturals. Differential traces start at token 1
+and stop before Rust's checked token increment could fail. -/
+def leaseDeadline (nowSecs ttlSecs : Nat) : Nat :=
+  Nat.min (2 ^ 64 - 1) (nowSecs + ttlSecs)
+
 /-- Acquire a new lease on a chosen account, issuing `s.nextToken` and incrementing `nextToken`. -/
 def acquire (s : PoolState) (sessionId hostId accountId : String)
     (tier : ModelTier) (nowSecs ttlSecs : Nat)
@@ -184,7 +190,7 @@ def acquire (s : PoolState) (sessionId hostId accountId : String)
       provider := provider
       tier := tier
       acquiredAtSecs := nowSecs
-      expiresAtSecs := nowSecs + ttlSecs }
+      expiresAtSecs := leaseDeadline nowSecs ttlSecs }
   ({ s with leases := lease :: s.leases, nextToken := s.nextToken + 1 }, lease)
 
 /-- Three-pass candidate selection matching `PoolLedger::acquire`:
@@ -242,7 +248,7 @@ def renew (s : PoolState) (token nowSecs ttlSecs : Nat) : PoolState × Bool :=
   | some l =>
     if decide (nowSecs < l.expiresAtSecs) then
       let leases' := s.leases.map fun cur =>
-        if cur.token == token then { cur with expiresAtSecs := nowSecs + ttlSecs } else cur
+        if cur.token == token then { cur with expiresAtSecs := leaseDeadline nowSecs ttlSecs } else cur
       ({ s with leases := leases' }, true)
     else
       (s, false)

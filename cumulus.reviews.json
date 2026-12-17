@@ -25,9 +25,9 @@
   },
   "development.loop": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor 062de4a2. Ran the pull request filter on three fixture merges. The formal jobs were empty for vapor-tui, Kani for vapor-vt, and TLC and Lean for vapor-core. Confirmed the local goal in AGENTS.md. Exported agent-loop.json with Vapor Diagrams and compared the 3200 px render with the source drawing.",
-    "fingerprint": "01d4325e1252f9967a748c6bf0c1259f9354ec0ff6703b91b4716e0471718571"
+    "date": "2026-12-17",
+    "evidence": "Ran the workflow filter over three integration commits built on the verification branch over 6cf28453. A vapor-tui edit selected no formal checks, vapor-vt selected Kani, and vapor-core selected TLC and Lean. The five-second local goal agrees with AGENTS.md. Vapor Diagrams dae95125 exported agent-loop.json to the exact SVG in the README.",
+    "fingerprint": "991807822fd9a0ef381e48469480a6daef23198b5038c3338879de99aba1f342"
   },
   "dispatch.panel": {
     "assessment": "supported",
@@ -506,14 +506,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50142787449 measured 28,646,072 installed bytes on x86_64 GNU, 31,244,672 on x86_64 musl, and a 16,778,608-byte arm64 Mac image. Both release-build modes call test-release-archive.py and runtime-sizes.py --archive. Both release_limits tests passed. With hard-linked command names, a distinct helper and Trail, all four targets accepted the table limits and each rejected one byte over the respective runtime, installed and Trail limit.",
-    "fingerprint": "38ae6c441771771868d1f2485fbb629a33770e5a2e59121b9006e7105df8ab34"
+    "evidence": "On the verification branch over 6cf28453, the release_limits tests matched the four guide rows and the 6.25 MiB Trail limit. Traced package-only and full release builds through test-release-archive.py and sizes.check_returncode(). With hard-linked commands and a separate plugin host, both size-report modes accepted each target at its three exact limits. Each one-byte excess failed and identified the right metric in all 24 cases. Earlier run 50142787449 measured 28,646,072 installed bytes on x86_64 GNU, 31,244,672 on x86_64 musl and a 16,778,608-byte arm64 Mac image.",
+    "fingerprint": "e4f1e8562df204ddc99c564cd21669cc230b9d4e39740364b4281920eabe7ec0"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Fast CI 50142787449 measured CLI 9.005180359 and daemon 11.975357056 MiB. The guide and the enforced limits are 9.25 and 12.25 MiB. Traced CI --release-budgets through check-budgets.sh and runtime-sizes.py. Both standalone shares minus half the link savings rounded up to the byte matched the actual script for 0, 3, 4 and 99 bytes saved.",
-    "fingerprint": "a22bac4b6c98e0d9d38c958210a2a319e6d5f8e608f8d0733b24d195ac2deeed"
+    "evidence": "Traced CI --release-budgets on the verification branch over 6cf28453 from the early report through the final staged-file measurement. The guide and budgets set 9.25 MiB for the CLI share and 12.25 MiB for the daemon. With 41- and 57-byte standalone fixtures, both reports matched each rounded-up share at savings of 0, 1, 2, 3, 10, 11, 40 and 41 bytes. Earlier run 50142787449 measured 9.005180359 and 11.975357056 MiB.",
+    "fingerprint": "94175c6805893782fd7a15b59792fe6777a2884b1716fa338d7b7380c4a0f7be"
   },
   "reset.background": {
     "assessment": "supported",
@@ -535,9 +535,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Cumulus 0.16.0 against 90295b9. The comparison found a removed heading after its search term disappeared. The full search found an unchanged heading and a line covered by a different claim. The Field replay caught a split passage. A move out of Markdown failed with identical text and appeared in unregistered after a rewrite. The rollback edit reopened only update.rollback. Both missing and expired price reviews blocked the check. The paired preview job leaves all passage checks, the checkout and the base revision intact. On 0d5cf949 with the job staged, the pinned CLI passed 1,745 cases and the Field replay. The README probe still selected only update.rollback.",
-    "fingerprint": "b3f090c91f4c85dd9f7afe13a7cac891b9df2445bb110b0e23cd871c03719865"
+    "date": "2026-12-17",
+    "evidence": "Checked Cumulus 0.16.0 on 6cf28453 and the verification branch. Editing the withdrawal warning alone reopened update.rollback and left the source filter empty. An unmarked heading produced a candidate and preserved the strict export. Field replay and five staged move controls distinguished lost markers, exact exclusions and edited moves. Missing and expired unrelated reviews each blocked the required check. Source edits to scope detection and the required result check reopened this claim.",
+    "fingerprint": "5f69debf6a45c7d29390a9acfcad632456fd7f166e2f6a3f1f8860fee139c089"
   },
   "rex.recovery": {
     "assessment": "supported",

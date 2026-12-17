@@ -889,6 +889,10 @@ mod kani_proofs {
         let bytes: [u8; 2] = kani::any();
         let prev_epoch = screen.screen_epoch;
         screen.feed(&bytes);
+        kani::cover!(
+            screen.screen_epoch > prev_epoch,
+            "byte input advances epoch"
+        );
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
@@ -919,6 +923,11 @@ mod kani_proofs {
 
         let prev_epoch = screen.screen_epoch;
         screen.dispatch_csi(final_byte);
+        kani::cover!(
+            final_byte == b'H' && screen.cursor() == (1, 2),
+            "cursor reaches corner"
+        );
+        kani::cover!(final_byte == b'J' && p0 == 2, "full display erase command");
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
@@ -943,6 +952,10 @@ mod kani_proofs {
             prev_epoch = screen.screen_epoch;
             assert_invariants(&screen, rows, cols, max_scrollback);
         }
+        kani::cover!(
+            steps == 4 && screen.scrollback_len() == max_scrollback,
+            "scrollback cap reached"
+        );
     }
 }
 

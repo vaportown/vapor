@@ -14,8 +14,8 @@ guards and safety invariants over what the trace shows; TLC does not run on the
 traces, so "checked against the models" means against this restatement:
 
   - Continuity: each line's `from` values are the state the trace left.
-  - NoStaleWriteBack: a stale commit writes nothing; a commit writes only
-    against the revision it was prepared on; a commit under the lock is never stale.
+  - NoStaleWriteBack: a stale commit writes nothing. A successful step was prepared
+    at the mission revision reconstructed before its write, including under the lock.
   - RevisionMonotonic, GenerationMonotonic: revisions and generations never fall.
   - IntentBeforeEffect: effect rows appear only in a step's commit, and the outside
     acts only on a row that is started (or unknown).
@@ -33,8 +33,8 @@ traces, so "checked against the models" means against this restatement:
     withdrawn one is never answered, and an open one only moves to later stages.
   - PersonOnlyChoices: an answer at the person stage comes only from the person's
     answer or a step that applies one.
-  - MoveCarriesEntries: a move carries every waiting entry about the child to the
-    target, in log order, and no step consumes an entry about a child its mission does
+  - MoveCarriesEntries: a move carries each waiting sequence and key to the target
+    in log order, and no step consumes an entry about a child its mission does
     not hold (a carried entry is never consumed by the mission it left).
   - Crash: a crash is followed by a restart.
   - SupervisionAwake: awake time never runs backwards.
@@ -126,16 +126,22 @@ def validate_step(st: State, ev: dict[str, Any]) -> None:
                 raise Violation(n, "NoStaleWriteBack", "a step under the mission's lock was stale")
             if diff:
                 raise Violation(n, "NoStaleWriteBack", f"a stale commit wrote {sorted(diff)}")
-        elif isinstance(out, str) and out.startswith("Step(") and tx == "commit":
-            if ev.get("prepared_rev") != ev.get("rev_at_commit"):
+        elif isinstance(out, str) and out.startswith("Step("):
+            mid = ev.get("m")
+            known = st.missions.get(mid) if isinstance(mid, str) else None
+            if known is None:
+                raise Violation(n, "NoStaleWriteBack", f"step for unknown mission {mid!r}")
+            # A locked step prepares and commits together and emits only prepared_rev.
+            revisions = [ev.get("prepared_rev")]
+            if tx == "commit":
+                revisions.append(ev.get("rev_at_commit"))
+            if any(type(r) is not int or r != known["rev"] for r in revisions):
                 raise Violation(
                     n,
                     "NoStaleWriteBack",
-                    f"committed at revision {ev.get('rev_at_commit')} a step prepared at {ev.get('prepared_rev')}",
+                    f"{mid} was at revision {known['rev']}, the {tx} reported {revisions}",
                 )
-
-    if tx in ("commit", "locked") and isinstance(out, str) and out.startswith("Step("):
-        _consumed(st, n, ev.get("m"), ev.get("entry"))
+            _consumed(st, n, mid, ev.get("entry"))
     if tx == "move" and isinstance(out, str) and out.startswith("Ok("):
         _carried(st, n, ev)
 
@@ -280,16 +286,24 @@ def _consumed(st: State, n: Any, m: Any, key: Any) -> None:
 def _carried(st: State, n: Any, ev: dict[str, Any]) -> None:
     """A move carries the child's waiting entries from its old mission in log order."""
     frm = ev.get("from")
-    waiting = sorted(c["seq"] for c in ev.get("waiting", []))
-    seqs = [c["seq"] for c in ev.get("carried", [])]
-    if sorted(seqs) != waiting:
-        raise Violation(n, "MoveCarriesEntries", f"the child's waiting entries {waiting} moved as {seqs}")
-    if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
-        raise Violation(n, "MoveCarriesEntries", f"the move carried entries {seqs} out of log order")
-    for c in ev.get("carried", []):
-        st.carried_out.add((frm, c["key"]))
+
+    def entries(field: str) -> list[tuple[int, str]]:
+        rows = ev.get(field)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or type(row.get("seq")) is not int or not isinstance(row.get("key"), str)
+            for row in rows
+        ):
+            raise Violation(n, "MoveCarriesEntries", f"missing sequence or key in {field}")
+        return [(row["seq"], row["key"]) for row in rows]
+
+    waiting = sorted(entries("waiting"))
+    carried = entries("carried")
+    if carried != waiting or len({seq for seq, _ in carried}) != len(carried):
+        raise Violation(n, "MoveCarriesEntries", f"expected {waiting} in log order, got {carried}")
+    for _, key in carried:
+        st.carried_out.add((frm, key))
         # Carried back to a mission it once left, the entry is that mission's again.
-        st.carried_out.discard((ev.get("to"), c["key"]))
+        st.carried_out.discard((ev.get("to"), key))
 
 
 def validate_events(events: Iterable[dict[str, Any]]) -> int:
@@ -330,7 +344,7 @@ def self_test() -> int:
     addr = _address(m, "1:1.0")
     good = [
         header,
-        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "commit", "m": m, "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "fx": [fx("1:1.0", None, "planned")]}},
         {"n": 2, "tx": "start", "now": [11, 11],
          "diff": {"missions": [rev(2, 3)], "fx": [fx("1:1.0", "planned", "started")],
@@ -354,6 +368,14 @@ def self_test() -> int:
     old_revision[1] = {**good[1], "prepared_rev": 0}
     _expect(old_revision, 1, "NoStaleWriteBack")
     tests += 1
+
+    # The fields agree with each other but disagree with the replayed revision.
+    for tx in ("commit", "locked"):
+        stale = {"n": 3, "tx": tx, "m": m, "out": "Step(2)", "prepared_rev": 1}
+        if tx == "commit":
+            stale["rev_at_commit"] = 1
+        _expect(good[:3] + [stale], 3, "NoStaleWriteBack")
+        tests += 1
 
     twice = good[:3] + [
         {"n": 3, "tx": "perform", "now": [11, 11], "diff": {"performed": [{"address": addr, "count": 2}]}},
@@ -380,7 +402,7 @@ def self_test() -> int:
 
     ending_start = [
         header,
-        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "commit", "m": m, "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2, "active", "ending")], "fx": [fx("1:1.0", None, "planned", cmd="SessionStart")]}},
         {"n": 2, "tx": "start", "now": [10, 10],
          "diff": {"missions": [rev(2, 3, "ending", "ending")], "fx": [fx("1:1.0", "planned", "started", cmd="SessionStart")]}},
@@ -397,7 +419,7 @@ def self_test() -> int:
 
     two_parents = [
         header,
-        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "commit", "m": m, "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "starting"), row("b", "session/s_1", "running")]}},
     ]
     _expect(two_parents, 1, "OneParent")
@@ -426,7 +448,7 @@ def self_test() -> int:
     joined_row = {"m": b, "name": "a", "from": None, "to": {"child": "session/s_1", "gen": 1, "status": "running"}}
     started = [
         header,
-        {"n": 1, "tx": "commit", "out": "Step(1)", "prepared_rev": 1, "rev_at_commit": 1, "now": [10, 10],
+        {"n": 1, "tx": "locked", "m": m, "out": "Step(1)", "prepared_rev": 1, "now": [10, 10],
          "diff": {"missions": [rev(1, 2)], "rows": [row("a", "session/s_1", "running")]}},
         {"n": 2, "tx": "move", "out": "Ok(5)", "from": m, "to": b, "now": [10, 10],
          "waiting": [{"seq": 7, "key": "child/a/paused/log/3"}, {"seq": 9, "key": "child/a/exited/g1"}],
@@ -445,6 +467,11 @@ def self_test() -> int:
     kept_back[2] = {**started[2], "carried": []}
     _expect(kept_back, 2, "MoveCarriesEntries")
     tests += 1
+
+    first, second = started[2]["carried"]
+    for replacement in (dict(first, key="child/b/paused/log/3"), {"seq": first["seq"]}):
+        _expect(started[:2] + [dict(started[2], carried=[replacement, second])], 2, "MoveCarriesEntries")
+        tests += 1
 
     left_behind = started + [
         {"n": 3, "tx": "commit", "m": m, "entry": "child/a/exited/g1", "out": "Step(2)", "prepared_rev": 2,

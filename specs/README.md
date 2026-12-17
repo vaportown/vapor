@@ -5,31 +5,31 @@ This directory contains TLA+ formal specifications and a zero-dependency trace v
 ## Specifications
 
 ### 1. `InPlaceRotation.tla` (`InPlaceRotation.cfg`)
-Verifies that rotating an agent to a backup subscription in the same terminal pane never kills a recovered session, drops queued prompts, or discards a replacement pane after you start typing. Models the PTY swap state machine (`RotationPhase`, `RotationInput`, `RotationEffect`, and `TraceEvent` in `crates/vapor-core/src/contracts.rs`).
 
-- **Phases**: `running`, `looking_for_account`, `staging_replacement`, `awaiting_admission`, `confirming_original`, `swapping_in_place`, and `withdrawing`.
-- **Safety invariants**:
-  - `TypeOK`: all state variables stay within their typed domains.
-  - `NoStaleOriginalStop`: the original child is never stopped if `transcript_advanced \/ quota_renewed \/ ~still_limited`.
-  - `KeepTypedReplacement`: if the user typed into the replacement before commit or withdraw, the replacement is released as an independent session and never retired or killed.
-  - `NoLostQueuedPrompts`: queued prompts are never dropped on commit or withdraw (`all_queued_ever = queued_prompts \cup delivered_prompts`).
-  - `MonotonicSwapEpoch` and `MonotonicSwapEpochStep`: `swap_epoch` never decreases and increments by 1 only on swap commit.
+A replacement can time out after admission, while the wrapper checks whether the original is still limited. The model requests another harness and keeps queued prompts. A replacement that received input must become the active session or get a `ReleaseTypedReplacement` effect. Retiring it violates the action property `KeepTypedReplacement`.
+
+The safety run uses two prompt IDs, two swap epochs and four lease tokens. It checks the last original-session decision before a stop, promotion of the pending lease, the epoch increment on commit and conservation of queued IDs. The Rust observations also check the ordered prompt bodies, including the first body for a repeated ID. The live wrapper sends host input to the original until commit. A synthetic typing event exercises the separate release path. That test cannot establish how long a detached client lives.
+
+`InPlaceRotationProgress.cfg` uses one prompt ID, one epoch and three token slots. It recycles a failed slot so the token bound alone cannot end a walk. The serving harness is excluded. The model numbers the remaining candidates in grant order and clears the tried set only on return to running. The wrapper can end the walk early. If a request, admission, original check or final step stays enabled, its group must eventually respond. Under those assumptions every walk must commit or explicitly withdraw. Allowing a failed candidate back into the walk must produce a retry cycle. The check gives no time bound and a withdrawn session can still be limited.
 
 ### 2. `PoolLease.tla` (`PoolLease.cfg`)
-Verifies that concurrent sessions across local and remote hosts never double-claim the same subscription lease or corrupt active session counts when leases expire. Models `vapord` lease coordination (`Lease`, `LeaseToken`, `AccountRecord`, `AccountReadiness`, and `ModelTier` in `crates/vapor-proto/src/lib.rs`) with monotonic fencing tokens, TTL expiry, and active session counters.
 
-- **Safety invariants**:
-  - `TypeOK`: all state variables and lease records stay within their typed domains.
-  - `NoDoubleLease`: no two active leases share a fencing token or a session.
-  - `FencingMonotonic` and `FencingMonotonicStep`: fencing tokens strictly increase, and stale tokens cannot mutate state.
-  - `ActiveCountMatchesLeases`: `active_sessions` and `active_frontier_sessions` match the live lease set per harness.
-  - `NonNegativeCounts`: counters are never negative, and `active_frontier_sessions <= active_sessions`.
+The default run covers two sessions, hosts, harnesses and tiers with one tick per lease. `PoolLeaseHandoff.cfg` uses a two-tick lease and one session. It can hold a serving lease and a staged lease on separate harnesses on the same host. Both count toward usage. The roles describe the wrapper's routing decision. The ledger itself stores holdings. The model combines promotion and release into one action and leaves recovery after either lease expires to the caller.
+
+TLC checks distinct fencing tokens, a single serving destination, expiry at the deadline, monotonic issuance and exact total and frontier counts. Two witnesses must reach a genuine deadline extension and promotion. Retaining an expired lease or keeping both serving destinations must fail. The [Rust and Lean comparison](../crates/vapor-core/tests/lean_oracle.rs) separately exercises actual handles through renewals, duplicate releases, expiry and restoration.
 
 ### 3. Mission admission and recovery
 
 Two controllers can admit, claim, launch, lose their volatile state, and restart. The owner may pause, resume, end or wake the Mission between any two steps. TLC checks that each admitted run launches at most once, only one run holds the active slot, a cancelled reservation never launches, and the balance records each reservation and measured pass exactly once. A crash immediately after a claim may leave that run waiting for external evidence. The model checks safety across that uncertainty.
 
 The SQLite tests exercise these transitions with real connections in `mission_pause_concurrent_with_claim_respects_transaction_order` and `mission_competing_connections_claim_once_reopen_and_reconcile`. The model uses fixed fuel so that reservations and corrections have an exact conservation law. The `mission_*refund*` tests additionally exercise accrual, grants and savings caps. The packaged `mission-lifecycle` journey runs the daemon and wrapper.
+
+The permit tests race launch with cancellation. Two intentionally faulty configurations keep a used permit or keep a fenced permit. The [store tests](../crates/vapor-store/src/mission_effects/tests/recovery.rs) also reopen a temporary database after a receiver has applied a prompt but before its acknowledgment arrives. Requeuing the claimed row in the fixture makes the receiver count two applications. A confirmed refusal permits a fresh request.
+
+Two models check proposed behavior beyond the current store tests.
+
+- `MissionFuel.tla` distinguishes reaching a budget from crossing it. It counts a receipt once and requires a stop after crossing, assuming recovery and eventual delivery. The implementation tests stop at reservation and settlement. They do not observe a live turn stopping.
+- `MissionOverlap.tla` counts a reserved launch even before acknowledgment. Three firings compete for one ordinary slot or two example slots for a kept or group Mission. The store tests drive admission directly. Trigger definitions currently reject Mission targets.
 
 ### 4. `NotificationRecord.tla` (`NotificationRecord.cfg`)
 
@@ -41,11 +41,11 @@ A mission is a supervised actor: it takes one event from its mailbox at a time, 
 
 Each model has liar configurations (`*Mutant*.cfg`) that break one rule on purpose; `specs/check.sh` fails unless TLC reports the invariant the liar names. Every invariant below has at least one liar, so each is shown to catch something. `TypeOK` in each model is a type check and has none.
 
-`MissionActorStep.tla`: the step and the journal. The daemon can crash between any two durable writes, and a target can carry out a request it received before the crash. At restart, a request its target finished gives that result, a queued request is cancelled and recorded failed, and a request already claimed is recorded unknown with an outcome Decision. A later exact observation of what the target did resolves an unknown result; no observation records failed for a request the target may yet carry out. Retrying is the person's answer, which records that the effect did not happen and carries out the same command under a new key. A result is accepted only for a started row. A target carries out each claimed request once. One external event, two effects per step, one retry per effect, one crash (two by hand, below).
+`MissionActorStep.tla`: the step and the journal. The daemon can crash between any two durable writes, and a target can carry out a request it received before the crash. At restart, a completed request can give an exact result or remain unknown if the receipt is unavailable. Recovery cancels queued requests and records failure. A claimed request with no visible outcome opens a Decision. A later exact observation of what the target did resolves an unknown result; no observation records failed for a request the target may yet carry out. Retrying is the person's answer, which records that the effect did not happen and carries out the same command under a new key. A result is accepted only for a started row. A target carries out each claimed request once. One external event, two effects per step, one retry per effect, one crash (two by hand, below).
 
 | Invariant | What it says | Liars |
 | --- | --- | --- |
-| `OperationOnce` | No operation is carried out twice across crashes and retries, unless the person said it did not happen and was wrong | restart records failed for a request its target has not finished; a rule answers "it did not happen"; a rule answers "retry" |
+| `OperationOnce` | No operation is carried out twice across crashes and retries, unless the person said it did not happen and was wrong | restart records failed for a request its target has not finished; a rule answers "it did not happen"; a rule answers "retry" or repeats an applied request after losing the acknowledgment |
 | `IntentBeforeEffect` | Nothing reaches a target before its row is durably started | a request sent before its row is started |
 | `FailedIsFinal` | A failed result the daemon writes means the request was not carried out and can no longer be | the queued request is not cancelled when failed is written; a later observation records failed for a request the target may yet carry out |
 | `RetryOnlyAfterKnownFailure` | An unknown result never turns into a retry without the person | a step retries on an unknown result |
@@ -92,7 +92,7 @@ A child's grants are the meet of its own version with its parent's at every use,
 | Invariant | What it says | Liars |
 | --- | --- | --- |
 | `OneParent` | One open stay at every moment, naming the parent | a move without the parent check |
-| `EventsToOneMailbox` | Every event about the session reaches exactly one mailbox, and none is dropped by an old mission that ended | "left" written to the old mailbox ahead of earlier events |
+| `EventsToOneMailbox` | Every event about the session reaches exactly one mailbox, and none is dropped by an old mission that ended | "left" written to the old mailbox ahead of earlier events, or a router advancing without delivery |
 | `ActsOnlyAsParent` | An effect on the session is carried out only by its parent at that moment | no parent check when an effect starts; planned effects surviving the move with no parent check |
 | `FuelOnce` | At most one mission holds a reservation for the session, and each unit is charged once | the old reservation surviving a move between kept missions |
 
@@ -295,10 +295,21 @@ Run the built-in self-test suite (zero external dependencies, Python 3 only):
 python3 specs/validate_trace.py --self-test
 ```
 
-Validate one or more JSONL traces emitted by `vapor-core` or `vapor-sim`. Each file is checked from a fresh state, and the exit status is nonzero if any file fails:
+For a rotation file, pass the producer's step count. A correct prefix alone cannot expose a missing suffix. Use one count per file. Each line must be a complete `RotationObservation` with the input, before and after state, effects, typing flag and queued prompt bodies. A bare `TraceEvent` omits required evidence. Use synthetic inputs only. Mission files identify themselves on the first line and use a separate validator.
+
 ```bash
-python3 specs/validate_trace.py path/to/trace.jsonl [more.jsonl ...]
+python3 specs/validate_trace.py --expected-steps 4 commit.jsonl
+python3 specs/validate_trace.py mission.jsonl
 ```
+
+To generate and check the fixed Rust histories with the pinned TLC jar, run
+
+```bash
+export TLA2TOOLS_JAR="$(python3 specs/tla2tools.py)"
+python3 -B specs/rotation-replay.py
+```
+
+The Python validator checks effects, exclusions, lease identity, typing and queue order. TLC then checks each observed prefix against both the named action and `Next`. One reducer input can include a separate staging or finalization step. A corrupted target, disposition or retry result must stop at the expected cursor. Missing and duplicate effects fail the observation check before a normal history reaches the model.
 
 ### Combined check script (trace validator and TLC)
 ```bash
@@ -334,4 +345,6 @@ The installer verifies the SHA-256 of the TLA+ project's versioned Open VSX pack
 
 ## Running in CI
 
-When `CI=true`, `specs/check.sh` verifies the cached or explicitly supplied `TLA2TOOLS_JAR` on every run, installs the pinned jar on a cache miss, runs `validate_trace.py --self-test`, and model-checks every configuration it lists, the mission actor's models included, and checks that every liar configuration fails with the invariant it names. CI splits it in jobs: `TLA_SET=main` for every configuration but the heavy ones, and one job for each heavy set that `check.sh` lists (the chain with a relay that follows its rules, with puppets, and with a lying relay; the removal freeze, its kept store, and its lying relay; the recovery key's change with each relay). The `Formal (Tamarin ...)` jobs run `specs/tamarin/check.sh` when `specs/tamarin/` changes, one job each for `TAMARIN_SET=join`, `group`, `mutants`, and `recovery`.
+With `CI=true`, `specs/check.sh` verifies the cached or explicitly supplied jar on each run and installs the pinned copy on a cache miss. The regular matrix splits `main` into `main-sync`, `main-sync-guards` and `main-mission`. The last job also runs the Rust replay once. The larger sync configurations run in separate advisory jobs.
+
+The [Tamarin runner](tamarin/check.sh) checks a complete report for each selected theory and its expected outcomes. [Lean](../proofs/check.sh) checks the protected theorem signatures as well as their dependencies and runs the Rust comparison with the built executable. The [Kani runner](../scripts/check-kani.py) checks the named proofs, successful assertions and reachable examples. A selected job that fails, is cancelled or is skipped blocks the required check.

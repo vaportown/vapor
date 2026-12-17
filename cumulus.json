@@ -273,8 +273,8 @@
       "statement": "The diagram labels five seconds as a local goal. On a pull request changing only one crate, the terminal UI skips formal jobs, the terminal parser runs Kani, and the core runs TLC and Lean.",
       "sources": [
         {"path": "AGENTS.md", "contains": "Local `cargo test --workspace` must stay **under 5 seconds**"},
-        {"path": ".github/workflows/ci.yml", "range": {"start": "grep -Eq '^(specs/|crates/vapor-core/|crates/vapor-store/src/(missions|sealed/)|crates/vapord/src/missions|crates/vapor-proto/src/missions|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tla=true\" >> \"$GITHUB_OUTPUT\" || echo \"tla=false\" >> \"$GITHUB_OUTPUT\"", "end": "grep -Eq '^(specs/tamarin/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tamarin=true\" >> \"$GITHUB_OUTPUT\" || echo \"tamarin=false\" >> \"$GITHUB_OUTPUT\""}},
-        {"path": ".github/workflows/ci.yml", "line": "grep -Eq '^(crates/vapor-vt/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\""},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "grep -Eq '^(specs/|Cargo\\.(toml|lock)$|crates/vapor-(core|kernel|sim|proto)/|crates/vapor/src/swap(\\.rs$|/)|crates/vapor/tests/e2e_pty_rotation\\.rs$|crates/vapor-store/src/(missions|mission_effects|sealed/)|crates/vapord/src/(missions|mission_executor|trigger_runs)|crates/vapor-triggers/src/definition\\.rs$|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tla=true\" >> \"$GITHUB_OUTPUT\" || echo \"tla=false\" >> \"$GITHUB_OUTPUT\"", "end": "grep -Eq '^(specs/tamarin/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tamarin=true\" >> \"$GITHUB_OUTPUT\" || echo \"tamarin=false\" >> \"$GITHUB_OUTPUT\""}},
+        {"path": ".github/workflows/ci.yml", "line": "grep -Eq '^(crates/vapor-vt/|scripts/(check|test)-kani\\.py$|Cargo\\.(toml|lock)$|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\""},
         {"path": ".github/workflows/ci.yml", "line": "if: needs.changes.outputs.tla == 'true'"},
         {"path": ".github/workflows/ci.yml", "line": "if: needs.changes.outputs.lean == 'true'"},
         {"path": ".github/workflows/ci.yml", "line": "if: needs.changes.outputs.kani == 'true'"},
@@ -335,7 +335,7 @@
       "maxAgeDays": 120,
       "statement": "Cumulus reports edits to a passage even when its sources match. The source filter omits these edits. On pull requests, the coverage step compares tracked Markdown with the base revision and flags matching text that lost its last claim. It catches a tracked file that leaves the registry at the same path or in an unambiguous staged move with identical contents. A candidate points to an unmarked use of a search term on either side of an edit. It leaves the exit code unchanged. The required check also catches unrelated expired or missing reviews.",
       "sources": [
-        {"path": ".github/workflows/ci.yml", "range": {"start": "required:", "end": "[[ \"$result\" == success || \"$result\" == skipped ]]"}},
+        {"path": ".github/workflows/ci.yml", "range": {"start": "required:", "end": "raise SystemExit(f\"Unexpected selection or result: {', '.join(failed)}\")"}},
         {"path": ".github/workflows/ci.yml", "line": "pull_request:"},
         {"path": ".github/workflows/ci.yml", "range": {"start": "pull_request:", "end": "workflow_dispatch:"}},
         {"path": ".github/workflows/ci.yml", "range": {"start": "changes:", "end": "- name: Check names and citations against the pinned spec"}},
@@ -2301,7 +2301,8 @@
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def archive(target, stage):", "end": "if trail > config[\"trailExecutableMiB\"] * 1024**2:"}},
-        {"path": "scripts/test-release-archive.py", "line": "subprocess.run([\"python3\", \"scripts/runtime-sizes.py\", \"--archive\", target, str(extracted)], check=True)"},
+        {"path": "scripts/test-release-archive.py", "line": "sizes = subprocess.run([\"python3\", \"scripts/runtime-sizes.py\", \"--archive\", target, str(extracted)], timeout=30)"},
+        {"path": "scripts/test-release-archive.py", "line": "sizes.check_returncode()"},
         {"path": ".github/workflows/release-build.yml", "line": "python3 scripts/test-release-archive.py --package-only \"$TARGET\""},
         {"path": ".github/workflows/release-build.yml", "line": "python3 scripts/test-release-archive.py \"$TARGET\""}
       ],

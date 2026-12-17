@@ -47,6 +47,12 @@ private def formatTier : ModelTier → String
   | .Standard => "standard"
   | .Hydrogen => "hydrogen"
 
+private def formatLease (l : Lease) : String :=
+  String.intercalate "\t"
+    [ toString l.token, l.sessionId, l.hostId, l.accountId,
+      formatProvider l.provider, formatTier l.tier,
+      toString l.acquiredAtSecs, toString l.expiresAtSecs ]
+
 private def formatBand : QuotaBand → String
   | .Spare => "Spare"
   | .Unknown => "Unknown"
@@ -158,8 +164,12 @@ private def handleCommand (state : PoolState) (parts : List String) :
     | none =>
       return (state', "OK\tNONE")
     | some l =>
-      return (state',
-        s!"OK\tLEASE\t{l.token}\t{l.accountId}\t{formatProvider l.provider}\t{formatTier l.tier}\t{l.acquiredAtSecs}\t{l.expiresAtSecs}")
+      return (state', s!"OK\tLEASE\t{formatLease l}")
+  | ["LEASES"] =>
+    -- New leases are prepended. Return every retained row in token order,
+    -- including expired rows that have not yet been reclaimed.
+    let header := s!"OK\tLEASES\t{state.nextToken}\t{state.leases.length}"
+    return (state, String.intercalate "\t" (header :: state.leases.reverse.map formatLease))
   | ["RENEW", tokStr, nowStr, ttlStr] =>
     let some tok := parseNat? tokStr | throw "BAD_TOKEN"
     let some nowSecs := parseNat? nowStr | throw "BAD_NOW"

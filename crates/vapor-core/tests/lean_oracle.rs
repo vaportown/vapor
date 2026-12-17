@@ -7,7 +7,14 @@
 //! When `VAPOR_LEAN_ORACLE` is set (as in `bash proofs/check.sh` and the
 //! `formal-lean` CI job), missing or failing oracle binaries fail the suite
 //! unconditionally. When unset, `cargo test --workspace` exercises wire
-//! formatting without spawning stale or cross-architecture binaries.
+//! formatting and rejection of malformed state replies without spawning
+//! stale or cross-architecture binaries.
+//!
+//! The base ledger is compared on bounded sequences from token 1, before
+//! allocator exhaustion. Clock and TTL inputs include the full u64 boundary.
+//! Restarts use unmodified snapshots of accounts with stable providers.
+//! Daemon admission and the choice of authoritative handoff destination
+//! are outside this comparison.
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +26,7 @@ use vapor_core::contracts::RoutingPolicy;
 use vapor_core::lease::PoolLedger;
 use vapor_core::ranking::{QuotaBucket, RankKey, rank_accounts, rank_key};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints, HostId,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints, HostId, Lease,
     LeaseToken, ModelTier, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
 };
 
@@ -196,6 +203,152 @@ fn format_acquire_cmd(now_secs: u64, req: &AcquireLeaseRequest, policy: &Routing
         encode_bool(policy.allow_cross_provider),
         policy.frontier_sessions_per_account,
     )
+}
+
+// Exact canonical replies check every field and reject extra or missing data.
+fn lease_fields(lease: &Lease) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        lease.token.0,
+        lease.session_id.0,
+        lease.host_id.0,
+        lease.account_id.0,
+        encode_provider(lease.provider),
+        encode_tier(lease.tier),
+        lease.acquired_at_secs,
+        lease.expires_at_secs,
+    )
+}
+
+fn check_lease_state(
+    ledger: &PoolLedger,
+    mut query: impl FnMut(&str) -> String,
+) -> Result<(), TestCaseError> {
+    ledger.verify_invariants().map_err(TestCaseError::fail)?;
+    // Time only affects readiness in snapshot(), never the watermark.
+    let snapshot = ledger.snapshot(0);
+    let watermark: u64 = snapshot.metadata["lease_token_watermark"].parse().unwrap();
+    let next = watermark.checked_add(1).expect("bounded token domain");
+    let mut expected = format!("OK\tLEASES\t{next}\t{}", snapshot.leases.len());
+    for lease in ledger.leases() {
+        expected.push('\t');
+        expected.push_str(&lease_fields(lease));
+    }
+    prop_assert_eq!(query("LEASES"), expected);
+    for acc in ledger.accounts() {
+        let actual = query(&format!("COUNTS\t{}", acc.id.0));
+        let expected = format!(
+            "OK\tCOUNTS\t{}\t{}\t{next}",
+            acc.active_sessions, acc.active_frontier_sessions
+        );
+        prop_assert_eq!(actual, expected, "account {}", acc.id.0);
+    }
+    Ok(())
+}
+
+struct LedgerComparison<'a> {
+    ledger: PoolLedger,
+    oracle: &'a mut OracleClient,
+}
+
+impl<'a> LedgerComparison<'a> {
+    fn new(oracle: &'a mut OracleClient) -> Result<Self, TestCaseError> {
+        prop_assert_eq!(oracle.request("RESET"), "OK\tRESET");
+        let mut pair = Self {
+            ledger: PoolLedger::new(),
+            oracle,
+        };
+        pair.check_state()?;
+        Ok(pair)
+    }
+
+    fn check_state(&mut self) -> Result<(), TestCaseError> {
+        check_lease_state(&self.ledger, |command| self.oracle.request(command))
+    }
+
+    fn upsert(&mut self, account: AccountRecord) -> Result<(), TestCaseError> {
+        let id = account.id.clone();
+        let reply = self.oracle.request(&format_upsert_cmd(&account));
+        self.ledger.upsert_account(account);
+        let stored = self
+            .ledger
+            .get_account(&id)
+            .expect("upserted account present");
+        prop_assert_eq!(
+            reply,
+            format!(
+                "OK\tUPSERT\t{}\t{}",
+                stored.active_sessions, stored.active_frontier_sessions
+            )
+        );
+        self.check_state()
+    }
+
+    fn acquire(
+        &mut self,
+        req: &AcquireLeaseRequest,
+        now: u64,
+        policy: &RoutingPolicy,
+    ) -> Result<Option<Lease>, TestCaseError> {
+        let lease = self.ledger.acquire(req, now, policy);
+        let reply = self.oracle.request(&format_acquire_cmd(now, req, policy));
+        let expected = match &lease {
+            None => "OK\tNONE".to_string(),
+            Some(l) => format!("OK\tLEASE\t{}", lease_fields(l)),
+        };
+        prop_assert_eq!(reply, expected);
+        self.check_state()?;
+        Ok(lease)
+    }
+
+    fn renew(&mut self, token: LeaseToken, now: u64, ttl: u64) -> Result<bool, TestCaseError> {
+        let renewed = self.ledger.renew(token, now, ttl);
+        let reply = self
+            .oracle
+            .request(&format!("RENEW\t{}\t{now}\t{ttl}", token.0));
+        prop_assert_eq!(reply, format!("OK\tRENEW\t{}", encode_bool(renewed)));
+        self.check_state()?;
+        Ok(renewed)
+    }
+
+    fn release(&mut self, token: LeaseToken) -> Result<bool, TestCaseError> {
+        let removed = self.ledger.release(token).is_some();
+        let reply = self.oracle.request(&format!("RELEASE\t{}", token.0));
+        prop_assert_eq!(reply, format!("OK\tRELEASE\t{}", encode_bool(removed)));
+        self.check_state()?;
+        Ok(removed)
+    }
+
+    fn expire(&mut self, now: u64) -> Result<usize, TestCaseError> {
+        let expired = self.ledger.expire_stale(now).len();
+        self.check_expiry(now, expired)?;
+        Ok(expired)
+    }
+
+    // For valid, provider-stable snapshots the model should simply discard
+    // expired rows and keep its token frontier across a Rust restart.
+    fn restart(&mut self, now: u64) -> Result<(), TestCaseError> {
+        let snapshot = self.ledger.snapshot(now);
+        let before = snapshot.leases.len();
+        let mut restored = PoolLedger::new();
+        for account in snapshot.accounts {
+            restored.upsert_account(account);
+        }
+        restored
+            .restore_token_watermark(snapshot.metadata["lease_token_watermark"].parse().unwrap());
+        restored.restore_leases(snapshot.leases, now);
+        self.ledger = restored;
+        self.check_expiry(now, before - self.ledger.leases().count())
+    }
+
+    fn check_expiry(&mut self, now: u64, expired: usize) -> Result<(), TestCaseError> {
+        let reply = self.oracle.request(&format!("EXPIRE\t{now}"));
+        prop_assert_eq!(
+            reply,
+            format!("OK\tEXPIRE\t{expired}\t{}", self.ledger.leases().count())
+        );
+        self.check_state()
+    }
 }
 
 // Proptest strategies covering boundary basis points (0, 7999, 8000, 8999, 9000, 10000),
@@ -406,6 +559,182 @@ fn ledger_op_strategy() -> impl Strategy<Value = LedgerOp> {
     ]
 }
 
+fn ready_account(id: &str, provider: ProviderKind) -> AccountRecord {
+    AccountRecord {
+        facets: Default::default(),
+        id: AccountId(id.into()),
+        label: id.into(),
+        provider,
+        host_id: None,
+        pinned_host: None,
+        config_dir: None,
+        readiness: AccountReadiness::Ready,
+        usage: None,
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: true,
+    }
+}
+
+fn request_for(provider: ProviderKind, tier: ModelTier, ttl_secs: u64) -> AcquireLeaseRequest {
+    AcquireLeaseRequest {
+        session_id: SessionId("handoff".into()),
+        host_id: HostId("host-1".into()),
+        provider,
+        tier,
+        ttl_secs,
+        has_queued_images: false,
+        exclude_accounts: Vec::new(),
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+    }
+}
+
+#[test]
+fn ledger_comparison_rejects_corrupt_fields() {
+    let mut ledger = PoolLedger::new();
+    ledger.upsert_account(ready_account("account", ProviderKind::Claude));
+    let req = request_for(ProviderKind::Claude, ModelTier::Frontier, 20);
+    ledger
+        .acquire(&req, 100, &RoutingPolicy::default())
+        .unwrap();
+    let replies = [
+        (
+            "LEASES",
+            "OK\tLEASES\t2\t1\t1\thandoff\thost-1\taccount\tclaude\tfrontier\t100\t120",
+        ),
+        ("COUNTS\taccount", "OK\tCOUNTS\t1\t1\t2"),
+    ];
+    let check = |target: &str, index: usize| {
+        check_lease_state(&ledger, |cmd| {
+            let (_, reply) = replies.iter().find(|(query, _)| *query == cmd).unwrap();
+            let mut fields: Vec<_> = reply.split('\t').collect();
+            if cmd == target {
+                if index == fields.len() {
+                    fields.push("EXTRA");
+                } else {
+                    fields[index] = "INVALID";
+                }
+            }
+            fields.join("\t")
+        })
+    };
+    check("", 0).unwrap();
+    for (cmd, reply) in replies {
+        for index in 0..=reply.split('\t').count() {
+            assert!(check(cmd, index).is_err(), "accepted {cmd} field {index}");
+        }
+    }
+}
+
+// Every generated case must actually extend a lease, stage two distinct
+// tokens for one session and keep a later holder safe from stale commands.
+fn exercise_handoff(
+    oracle: &mut OracleClient,
+    start: u64,
+    elapsed: u64,
+    remaining: u64,
+    provider: ProviderKind,
+    tier: ModelTier,
+    commit: bool,
+) -> Result<(), TestCaseError> {
+    let mut pair = LedgerComparison::new(oracle)?;
+    pair.upsert(ready_account("source", provider))?;
+    pair.upsert(ready_account("target", provider))?;
+    let policy = RoutingPolicy::default();
+    let ttl = elapsed + remaining;
+    let mut req = request_for(provider, tier, ttl);
+    let original = pair
+        .acquire(&req, start, &policy)?
+        .ok_or_else(|| TestCaseError::fail("expected initial lease"))?;
+    let now = start + elapsed;
+    prop_assert!(pair.renew(original.token, now, ttl)?);
+    let deadline = now + ttl;
+    prop_assert!(deadline > original.expires_at_secs);
+    prop_assert_eq!(
+        pair.ledger
+            .get_lease(original.token)
+            .unwrap()
+            .expires_at_secs,
+        deadline
+    );
+
+    req.exclude_accounts.push(original.account_id.clone());
+    let staged = pair
+        .acquire(&req, now, &policy)?
+        .ok_or_else(|| TestCaseError::fail("expected staged lease"))?;
+    prop_assert_eq!(&original.session_id, &staged.session_id);
+    prop_assert_ne!(&original.account_id, &staged.account_id);
+    prop_assert!(staged.token.0 > original.token.0);
+    pair.restart(now)?;
+    prop_assert_eq!(pair.ledger.leases().count(), 2);
+
+    let (retired, retained) = if commit {
+        (original.token, staged.token)
+    } else {
+        (staged.token, original.token)
+    };
+    prop_assert!(pair.release(retired)?);
+    prop_assert!(!pair.release(retired)?);
+    prop_assert!(!pair.renew(retired, now, ttl)?);
+    prop_assert_eq!(pair.expire(deadline - 1)?, 0);
+    // The ledger may keep a row until cleanup. Authority ends at equality.
+    prop_assert!(!pair.renew(retained, deadline, ttl)?);
+    prop_assert!(!pair.renew(retained, deadline + 1, ttl)?);
+    pair.restart(deadline + 1)?;
+    prop_assert_eq!(pair.ledger.leases().count(), 0);
+    pair.restart(deadline + 1)?; // Only the watermark survives.
+    req.exclude_accounts.clear();
+    let fresh = pair
+        .acquire(&req, deadline + 1, &policy)?
+        .ok_or_else(|| TestCaseError::fail("expected post-restart lease"))?;
+    prop_assert!(fresh.token.0 > staged.token.0);
+    for stale in [retired, retained] {
+        prop_assert!(!pair.release(stale)?);
+        prop_assert!(!pair.renew(stale, deadline + 1, ttl)?);
+    }
+    prop_assert_eq!(pair.ledger.get_lease(fresh.token), Some(&fresh));
+    prop_assert_eq!(pair.expire(fresh.expires_at_secs)?, 1);
+    Ok(())
+}
+
+#[test]
+fn oracle_lease_handoff_and_deadline_boundaries() {
+    let Some(oracle_mutex) = shared_oracle() else {
+        return;
+    };
+    let mut oracle = oracle_mutex.lock().expect("oracle mutex");
+    for commit in [true, false] {
+        exercise_handoff(
+            &mut oracle,
+            100,
+            1,
+            1,
+            ProviderKind::Claude,
+            ModelTier::Frontier,
+            commit,
+        )
+        .unwrap();
+    }
+
+    let mut pair = LedgerComparison::new(&mut oracle).unwrap();
+    pair.upsert(ready_account("boundary", ProviderKind::Codex))
+        .unwrap();
+    let req = request_for(ProviderKind::Codex, ModelTier::Standard, 2);
+    let lease = pair
+        .acquire(&req, u64::MAX - 1, &RoutingPolicy::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.expires_at_secs, u64::MAX);
+    assert!(pair.renew(lease.token, u64::MAX - 1, u64::MAX).unwrap());
+    assert_eq!(
+        pair.ledger.get_lease(lease.token).unwrap().expires_at_secs,
+        u64::MAX
+    );
+    assert!(!pair.renew(lease.token, u64::MAX, 1).unwrap());
+    assert_eq!(pair.expire(u64::MAX).unwrap(), 1);
+}
+
 #[test]
 fn wire_formatting_covers_all_rank_buckets_and_commands() {
     let mut acc = AccountRecord {
@@ -507,17 +836,28 @@ fn oracle_catches_planted_rust_disagreements() {
     assert_ne!(lean_reply, wrong_floor_reply);
 
     // 3. 5-hour demotion boundary (`8999` healthy vs `9000` demoted).
-    let boundary_8999 = oracle.request("RANK_KEY\t1000\t0\ta\t8999,18000,2000\t-");
-    let boundary_9000 = oracle.request("RANK_KEY\t1000\t0\ta\t9000,18000,2000\t-");
-    assert!(boundary_8999.starts_with("OK\tRANK_KEY\t0\t"));
-    assert!(boundary_9000.starts_with("OK\tRANK_KEY\t1\t"));
+    for (used, demoted) in [(8999, false), (9000, true)] {
+        let mut acc = short_acc.clone();
+        let usage = acc.usage.as_mut().unwrap();
+        usage.five_hour = Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(2_000),
+            window_secs: 18_000,
+        });
+        usage.weekly = None;
+        let key = rank_key(&acc, 1_000);
+        assert_eq!(key.demoted_5h, demoted);
+        assert_eq!(
+            oracle.request(&format_rank_key_cmd(&acc, 1_000)),
+            expected_rank_key_reply(&key)
+        );
+    }
 
     // 4. `window_limited` boundaries on full (`10_000` bps) windows:
     //    - resetless full window blocks for `now - observed <= 900`, unblocks at `901`,
     //      and unblocks when `now < observed`;
     //    - full window with `resets_at_secs = 2000` blocks at `1999`, unblocks at `2000`.
-    assert_eq!(oracle.request("RESET"), "OK\tRESET");
-    let mut ledger = PoolLedger::new();
+    let mut pair = LedgerComparison::new(&mut oracle).unwrap();
     let full_resetless = AccountRecord {
         facets: Default::default(),
         id: AccountId("claude:resetless".into()),
@@ -542,11 +882,7 @@ fn oracle_catches_planted_rust_disagreements() {
         active_frontier_sessions: 0,
         supports_images: true,
     };
-    assert_eq!(
-        oracle.request(&format_upsert_cmd(&full_resetless)),
-        "OK\tUPSERT\t0\t0"
-    );
-    ledger.upsert_account(full_resetless);
+    pair.upsert(full_resetless).unwrap();
     let policy = RoutingPolicy::default();
     for (now, should_acquire) in [
         (999u64, true),
@@ -565,23 +901,14 @@ fn oracle_catches_planted_rust_disagreements() {
             allow_model_fallback: false,
             allow_cross_provider: false,
         };
-        let rust_got = ledger.acquire(&req, now, &policy);
-        let lean_got = oracle.request(&format_acquire_cmd(now, &req, &policy));
-        assert_eq!(rust_got.is_some(), should_acquire, "now={now}");
-        if let Some(lease) = rust_got {
-            assert!(lean_got.starts_with(&format!("OK\tLEASE\t{}\t", lease.token.0)));
-            assert!(ledger.release(lease.token).is_some());
-            assert_eq!(
-                oracle.request(&format!("RELEASE\t{}", lease.token.0)),
-                "OK\tRELEASE\t1"
-            );
-        } else {
-            assert_eq!(lean_got, "OK\tNONE");
+        let lease = pair.acquire(&req, now, &policy).unwrap();
+        assert_eq!(lease.is_some(), should_acquire, "now={now}");
+        if let Some(lease) = lease {
+            assert!(pair.release(lease.token).unwrap());
         }
     }
 
-    assert_eq!(oracle.request("RESET"), "OK\tRESET");
-    let mut ledger2 = PoolLedger::new();
+    let mut pair = LedgerComparison::new(&mut oracle).unwrap();
     let full_timed = AccountRecord {
         facets: Default::default(),
         id: AccountId("claude:timed".into()),
@@ -606,11 +933,7 @@ fn oracle_catches_planted_rust_disagreements() {
         active_frontier_sessions: 0,
         supports_images: true,
     };
-    assert_eq!(
-        oracle.request(&format_upsert_cmd(&full_timed)),
-        "OK\tUPSERT\t0\t0"
-    );
-    ledger2.upsert_account(full_timed);
+    pair.upsert(full_timed).unwrap();
     for (now, should_acquire) in [(1_999u64, false), (2_000, true)] {
         let req = AcquireLeaseRequest {
             session_id: SessionId(format!("st-{now}")),
@@ -623,10 +946,8 @@ fn oracle_catches_planted_rust_disagreements() {
             allow_model_fallback: false,
             allow_cross_provider: false,
         };
-        let rust_got = ledger2.acquire(&req, now, &policy);
-        let lean_got = oracle.request(&format_acquire_cmd(now, &req, &policy));
-        assert_eq!(rust_got.is_some(), should_acquire, "now={now}");
-        assert_eq!(lean_got == "OK\tNONE", !should_acquire);
+        let lease = pair.acquire(&req, now, &policy).unwrap();
+        assert_eq!(lease.is_some(), should_acquire, "now={now}");
     }
 }
 
@@ -686,6 +1007,20 @@ proptest! {
     })]
 
     #[test]
+    fn differential_issued_lease_handoffs_match_lean_oracle(
+        start in 0u64..=2_000_000,
+        elapsed in 1u64..=25_000,
+        remaining in 1u64..=25_000,
+        provider in provider_strategy(),
+        tier in tier_strategy(),
+        commit in any::<bool>(),
+    ) {
+        let Some(oracle_mutex) = shared_oracle() else { return Ok(()) };
+        let mut oracle = oracle_mutex.lock().expect("oracle mutex");
+        exercise_handoff(&mut oracle, start, elapsed, remaining, provider, tier, commit)?;
+    }
+
+    #[test]
     fn differential_pool_ledger_state_machine_matches_lean_oracle(
         ops in prop::collection::vec(ledger_op_strategy(), 1..=25),
     ) {
@@ -693,36 +1028,21 @@ proptest! {
             return Ok(());
         };
         let mut oracle = oracle_mutex.lock().expect("oracle mutex");
-        prop_assert_eq!(oracle.request("RESET"), "OK\tRESET");
-
-        let mut ledger = PoolLedger::new();
+        let mut pair = LedgerComparison::new(&mut oracle)?;
         for op in ops {
             match op {
-                LedgerOp::Upsert(acc) => {
-                    let acc = *acc;
-                    let id = acc.id.clone();
-                    let cmd = format_upsert_cmd(&acc);
-                    ledger.upsert_account(acc);
-                    let stored = ledger.get_account(&id).expect("upserted account present");
-                    let reply = oracle.request(&cmd);
-                    prop_assert_eq!(
-                        reply,
-                        format!(
-                            "OK\tUPSERT\t{}\t{}",
-                            stored.active_sessions, stored.active_frontier_sessions
-                        )
-                    );
-                }
+                LedgerOp::Upsert(acc) => pair.upsert(*acc)?,
                 LedgerOp::RankPool { now_secs } => {
-                    let all: Vec<AccountRecord> = ledger.accounts().cloned().collect();
+                    let all: Vec<AccountRecord> = pair.ledger.accounts().cloned().collect();
                     let rust_ranked = rank_accounts(&all, now_secs);
                     let rust_ids = rust_ranked
                         .iter()
                         .map(|a| a.id.0.as_str())
                         .collect::<Vec<_>>()
                         .join(",");
-                    let reply = oracle.request(&format!("RANK_POOL\t{now_secs}"));
+                    let reply = pair.oracle.request(&format!("RANK_POOL\t{now_secs}"));
                     prop_assert_eq!(reply, format!("OK\tRANK_POOL\t{rust_ids}"));
+                    pair.check_state()?;
                 }
                 LedgerOp::Acquire {
                     now_secs,
@@ -756,69 +1076,17 @@ proptest! {
                         frontier_sessions_per_account: frontier_per_account,
                         preferred_host: None,
                     };
-                    let cmd = format_acquire_cmd(now_secs, &req, &policy);
-                    let rust_res = ledger.acquire(&req, now_secs, &policy);
-                    let lean_res = oracle.request(&cmd);
-                    match rust_res {
-                        None => prop_assert_eq!(lean_res, "OK\tNONE"),
-                        Some(lease) => {
-                            let expected = format!(
-                                "OK\tLEASE\t{}\t{}\t{}\t{}\t{}\t{}",
-                                lease.token.0,
-                                lease.account_id.0,
-                                encode_provider(lease.provider),
-                                encode_tier(lease.tier),
-                                lease.acquired_at_secs,
-                                lease.expires_at_secs,
-                            );
-                            prop_assert_eq!(lean_res, expected);
-                        }
-                    }
+                    pair.acquire(&req, now_secs, &policy)?;
                 }
-                LedgerOp::Renew {
-                    token,
-                    now_secs,
-                    ttl_secs,
-                } => {
-                    let rust_ok = ledger.renew(LeaseToken(token), now_secs, ttl_secs);
-                    let lean_res =
-                        oracle.request(&format!("RENEW\t{token}\t{now_secs}\t{ttl_secs}"));
-                    prop_assert_eq!(lean_res, format!("OK\tRENEW\t{}", encode_bool(rust_ok)));
+                LedgerOp::Renew { token, now_secs, ttl_secs } => {
+                    pair.renew(LeaseToken(token), now_secs, ttl_secs)?;
                 }
                 LedgerOp::Release { token } => {
-                    let rust_removed = ledger.release(LeaseToken(token)).is_some();
-                    let lean_res = oracle.request(&format!("RELEASE\t{token}"));
-                    prop_assert_eq!(
-                        lean_res,
-                        format!("OK\tRELEASE\t{}", encode_bool(rust_removed))
-                    );
+                    pair.release(LeaseToken(token))?;
                 }
                 LedgerOp::ExpireStale { now_secs } => {
-                    let expired = ledger.expire_stale(now_secs);
-                    let remaining = ledger.leases().count();
-                    let lean_res = oracle.request(&format!("EXPIRE\t{now_secs}"));
-                    prop_assert_eq!(
-                        lean_res,
-                        format!("OK\tEXPIRE\t{}\t{remaining}", expired.len())
-                    );
+                    pair.expire(now_secs)?;
                 }
-            }
-
-            ledger
-                .verify_invariants()
-                .expect("PoolLedger invariants must hold after every step");
-
-            for acc in ledger.accounts() {
-                let counts = oracle.request(&format!("COUNTS\t{}", acc.id.0));
-                let prefix = format!(
-                    "OK\tCOUNTS\t{}\t{}\t",
-                    acc.active_sessions, acc.active_frontier_sessions
-                );
-                prop_assert!(
-                    counts.starts_with(&prefix),
-                    "account {} count mismatch: got {counts}, expected prefix {prefix}",
-                    acc.id.0
-                );
             }
         }
     }

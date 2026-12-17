@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+use vapor_kernel::Now;
 use vapor_kernel::decisions::{DecisionKind, DecisionState, Stage};
 use vapor_kernel::effects::{
     Command, EffectRow, EffectState, Intent, Origin, Outcome, Reason, ResolvedBy, Restart,
-    blocked_by_unknown,
 };
 use vapor_kernel::grants::GrantSet;
 use vapor_kernel::ids::{ChildName, ChildRef, DecisionId, EffectKey, MissionId};
@@ -24,9 +24,10 @@ use vapor_kernel::step::{Committed, StepInput, TIMER_LOST};
 use vapor_kernel::tables::{
     ChildKind, ChildRow, ChildStatus, Clock, MissionRecord, Status, Tables, Timer,
 };
-use vapor_kernel::{Config, Now};
 
 use super::{ReqState, Sim, Store, Tx, World};
+
+mod unknown;
 
 /// Every invariant a run can report, by name.
 pub const INVARIANTS: [&str; 44] = [
@@ -723,7 +724,6 @@ fn resolved_by_person(row: &EffectRow) -> bool {
 #[allow(clippy::too_many_lines)]
 fn outside(sim: &Sim, tx: Tx, before: &Snapshot, after: &Snapshot) -> Found {
     let t = &sim.store.t;
-    let rules = Config::default();
     for (address, n) in &after.performed {
         if *n > 1 {
             return bad("OperationOnce", format!("{address} carried out {n} times"));
@@ -805,7 +805,7 @@ fn outside(sim: &Sim, tx: Tx, before: &Snapshot, after: &Snapshot) -> Found {
             &other.mission == m
                 && other.key != *k
                 && other.state == EffectState::Unknown
-                && blocked_by_unknown(&row.intent, other, &rules)
+                && unknown::blocks(&other.intent, &row.intent)
         }) {
             return bad(
                 "UnknownPendingRefused",

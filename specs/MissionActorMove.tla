@@ -32,6 +32,7 @@
  *
  * `Flaw` selects a liar configuration:
  *   "none"           the design as modelled
+ *   "drop_routed"    the router advances past a session event without enqueuing it
  *   "direct_left"    `child.left` and `child.joined` are written by the move's
  *                    own transaction, ahead of earlier events the router has
  *                    not reached
@@ -129,7 +130,8 @@ Route ==
                IF status[m] = "ended"
                THEN /\ dropped' = dropped \cup {q}
                     /\ UNCHANGED mailbox
-               ELSE /\ mailbox' = Enter(mailbox, m, <<"s", q>>)
+               ELSE /\ mailbox' = IF Flaw = "drop_routed" THEN mailbox
+                                  ELSE Enter(mailbox, m, <<"s", q>>)
                     /\ UNCHANGED dropped
           ELSE IF Flaw = "direct_left"
           THEN UNCHANGED <<mailbox, dropped>>
@@ -243,6 +245,10 @@ EventsToOneMailbox ==
          log[q][1] = "s" =>
             Cardinality({m \in Missions : <<m, q>> \in handled
                                            \/ <<"s", q>> \in {mailbox[m][i] : i \in 1..Len(mailbox[m])}}) = 1
+
+\* Witness the first session event arriving in its owner's mailbox.
+NothingRouted ==
+    cursor = 0 \/ log[1][1] # "s" \/ mailbox[Owner(1)] # <<<<"s", 1>>>>
 
 \* A move carries with S every event about it that the old mission has not
 \* acted on: no event about S is handled by a mission that no longer holds S.

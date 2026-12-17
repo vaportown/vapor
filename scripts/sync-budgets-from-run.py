@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import math
 import re
@@ -20,6 +21,7 @@ FAST_METRICS = (
     "runtime_image_mb",
     "installed_executables_mb",
 )
+FAST_RELEASE_JOB = "Fast (Linux release budgets & host qualification)"
 
 RELEASE_TARGETS = (
     "x86_64-unknown-linux-gnu",
@@ -38,6 +40,35 @@ ARCHIVE_SIZE_RE = re.compile(
     + "|".join(re.escape(t) for t in RELEASE_TARGETS)
     + r"):\s+runtime\s+(?P<image>[0-9,]+)\s+bytes,\s+Vapor native executables\s+(?P<total>[0-9,]+)\s+bytes"
 )
+SIZE_REPORT_RE = re.compile(r"^(?:[0-9T:.-]+Z )?VAPOR_SIZE_V1 (.*)$", re.MULTILINE)
+
+
+def parse_size_reports(log_text: str) -> list[dict]:
+    """Use only complete, internally consistent observations for comparisons."""
+    reports = []
+    for raw in SIZE_REPORT_RE.findall(log_text):
+        row = json.loads(raw)
+        if (set(row) != {"build", "target", "mode", "sha", "observed_at", "size_failure_at", "metrics"}
+                or row["mode"] not in ("standard", "official") or row["target"] not in RELEASE_TARGETS
+                or not re.fullmatch("[0-9a-f]{40}", row["sha"])):
+            raise ValueError("invalid size report identity")
+        expected = {"workspace": FAST_METRICS,
+                    "archive": ("imageMiB", "executablesMiB", "trailExecutableMiB")}
+        if row["build"] not in expected or set(row["metrics"]) != set(expected[row["build"]]):
+            raise ValueError("unexpected size metrics")
+        datetime.strptime(row["observed_at"], "%Y-%m-%dT%H:%M:%S.%fZ")
+        over = False
+        for metric in row["metrics"].values():
+            size, limit, delta = metric["bytes"], metric["limit_bytes"], metric["delta_bytes"]
+            if (set(metric) != {"bytes", "limit_bytes", "delta_bytes"}
+                    or any(type(n) is not int for n in (size, limit, delta))
+                    or min(size, limit) <= 0 or size - limit != delta):
+                raise ValueError("invalid byte count or delta")
+            over |= delta > 0
+        if row["size_failure_at"] != (row["observed_at"] if over else None):
+            raise ValueError("inconsistent size failure timestamp")
+        reports.append(row)
+    return reports
 
 
 def ceil_mib(value_mib: float, headroom_mib: float = 0.05, step_mib: float = 0.25) -> float:
@@ -70,12 +101,19 @@ def parse_archive_log(log_text: str) -> dict[str, tuple[int, int]]:
         target = match.group("target")
         image = int(match.group("image").replace(",", ""))
         total = int(match.group("total").replace(",", ""))
-        found[target] = (image, total)
+        # A release candidate measures two modes. Keep the larger size for
+        # each ceiling even when the official configuration is smaller.
+        prior = found.get(target, (0, 0))
+        found[target] = (max(image, prior[0]), max(total, prior[1]))
     return found
 
 
 def parse_trail_log(log_text: str) -> dict[str, int]:
-    return {m["target"]: int(m["size"].replace(",", "")) for m in TRAIL_SIZE_RE.finditer(log_text)}
+    found: dict[str, int] = {}
+    for m in TRAIL_SIZE_RE.finditer(log_text):
+        target = m["target"]
+        found[target] = max(found.get(target, 0), int(m["size"].replace(",", "")))
+    return found
 
 
 def apply_measurements(
@@ -166,6 +204,7 @@ def run_gh(args: list[str]) -> str:
         check=True,
         capture_output=True,
         text=True,
+        timeout=90,
     )
     return proc.stdout
 
@@ -196,7 +235,7 @@ def resolve_pr_run_id(repo: str, pr: int) -> int:
     return int(runs[0]["databaseId"])
 
 
-def fetch_run_measurements(repo: str, run_id: int) -> tuple[dict[str, float], dict[str, tuple[int, int]], dict[str, int]]:
+def completed_size_logs(repo: str, run_id: int):
     jobs_json = run_gh(
         ["api", "--paginate", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"]
     )
@@ -212,27 +251,72 @@ def fetch_run_measurements(repo: str, run_id: int) -> tuple[dict[str, float], di
         while idx < len(text) and text[idx].isspace():
             idx += 1
 
-    fast_metrics: dict[str, float] = {}
-    archive_sizes: dict[str, tuple[int, int]] = {}
-    trail_sizes: dict[str, int] = {}
+    # Older runs measured Linux sizes in the combined Fast job. Newer
+    # runs need only the dedicated job, never the large unrelated test logs.
+    dedicated = any(job.get("name") == FAST_RELEASE_JOB for job in jobs)
     for job in jobs:
         name = str(job.get("name", ""))
         job_id = job.get("id")
         if not job_id:
             continue
-        is_fast = name.startswith("Fast (Linux")
+        is_fast = name == FAST_RELEASE_JOB if dedicated else name.startswith("Fast (Linux")
         is_release = "Release / Build (" in name
         if not (is_fast or is_release):
             continue
-        if job.get("status") != "completed":
+        if job.get("status") != "completed" or job.get("conclusion") == "skipped":
             continue
-        log_text = run_gh(["api", f"repos/{repo}/actions/jobs/{job_id}/logs"])
-        if is_fast:
+        yield job, run_gh(["api", f"repos/{repo}/actions/jobs/{job_id}/logs"])
+
+
+def fetch_run_measurements(repo: str, run_id: int) -> tuple[dict[str, float], dict[str, tuple[int, int]], dict[str, int]]:
+    fast_metrics: dict[str, float] = {}
+    archive_sizes: dict[str, tuple[int, int]] = {}
+    trail_sizes: dict[str, int] = {}
+    for job, log_text in completed_size_logs(repo, run_id):
+        if job["name"].startswith("Fast (Linux"):
             fast_metrics.update(parse_fast_log(log_text))
-        if is_release:
+        else:
             archive_sizes.update(parse_archive_log(log_text))
             trail_sizes.update(parse_trail_log(log_text))
     return fast_metrics, archive_sizes, trail_sizes
+
+
+def compare_green(repo: str, run_id: int, green_id: int) -> dict:
+    """Read-only comparison. Legacy logs do not establish the build mode."""
+    if run_id == green_id:
+        raise ValueError("choose a distinct successful baseline")
+    green = json.loads(run_gh(["api", f"repos/{repo}/actions/runs/{green_id}"]))
+    if (green["id"] != green_id or green["path"] != ".github/workflows/ci.yml"
+            or green["status"] != "completed" or green["conclusion"] != "success"):
+        raise ValueError("baseline must be a completed successful CI run")
+
+    def reports(source):
+        found = {}
+        for job, text in completed_size_logs(repo, source):
+            for row in parse_size_reports(text):
+                if source == green_id and (job["conclusion"] != "success" or row["size_failure_at"]):
+                    raise ValueError("baseline has a failed size check")
+                target = row["target"]
+                expected = f"Release / Build ({target})" if row["build"] == "archive" else FAST_RELEASE_JOB
+                key = row["build"], target, row["mode"]
+                if job["name"] != expected or key in found:
+                    raise ValueError(f"misattributed or duplicate size report for {key}")
+                found[key] = row
+        return found
+
+    baseline, current = reports(green_id), reports(run_id)
+    if not baseline.keys() & current.keys():
+        raise ValueError("no comparable size reports with matching build, target and mode")
+    for key, row in current.items():
+        previous = baseline.get(key)
+        row["green_sha"] = previous["sha"] if previous else None
+        for metric, value in row["metrics"].items():
+            value["delta_from_green_bytes"] = (
+                value["bytes"] - previous["metrics"][metric]["bytes"] if previous else None
+            )
+    failures = [r["size_failure_at"] for r in current.values() if r["size_failure_at"]]
+    return {"run": run_id, "green_run": green_id, "first_size_failure_at": min(failures, default=None),
+            "reports": list(current.values())}
 
 
 def main(argv: list[str]) -> int:
@@ -241,6 +325,10 @@ def main(argv: list[str]) -> int:
     src.add_argument("--run", type=int, help="GitHub Actions CI run id")
     src.add_argument("--pr", type=int, help="Pull request number (uses latest CI run for head SHA)")
     parser.add_argument("--repo", default="vaportown/vapor", help="GitHub owner/name")
+    parser.add_argument(
+        "--compare-green", type=int, metavar="RUN",
+        help="Print same-mode byte deltas from completed jobs against a successful CI run, without changing budgets. Both runs need VAPOR_SIZE_V1 reports.",
+    )
     parser.add_argument(
         "--budgets",
         type=Path,
@@ -282,6 +370,12 @@ def main(argv: list[str]) -> int:
         parser.error("--step must be finite and > 0")
 
     run_id = args.run if args.run is not None else resolve_pr_run_id(args.repo, args.pr)
+    if args.compare_green is not None:
+        try:
+            print(json.dumps(compare_green(args.repo, run_id, args.compare_green), indent=2))
+        except (ValueError, KeyError, TypeError) as exc:
+            parser.error(f"could not compare size reports: {exc}")
+        return 0
     fast_metrics, archive_sizes, trail_sizes = fetch_run_measurements(args.repo, run_id)
     if not fast_metrics and not archive_sizes and not trail_sizes:
         print(f"No completed Fast or Release / Build size logs found in run {run_id}.", file=sys.stderr)

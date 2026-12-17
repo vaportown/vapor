@@ -4,7 +4,7 @@ EXTENDS Integers, FiniteSets
 \* Each durable ID represents one bounded pass of one installation's Mission.
 \* A permit belongs to the controller whose SQLite claim transaction succeeded.
 \* A crash can lose a permit or a Rex acknowledgement. Neither is reissued.
-CONSTANTS Runs, Actors, Capacity, Reserve
+CONSTANTS Runs, Actors, Capacity, Reserve, Flaw
 None == "none"
 VARIABLES mode, wake, active, phase, permit, up, starts, billed, cash
 vars == <<mode,wake,active,phase,permit,up,starts,billed,cash>>
@@ -35,13 +35,14 @@ Claim(a,r) ==
 Launch(a,r) ==
     /\ a \in up /\ permit[a] = r
     /\ starts' = [starts EXCEPT ![r] = @ + 1]
-    /\ permit' = [permit EXCEPT ![a] = None]
+    /\ permit' = IF Flaw = "reuse_permit" THEN permit ELSE [permit EXCEPT ![a] = None]
     /\ UNCHANGED <<mode,wake,active,phase,up,billed,cash>>
 \* The immutable wrapper receipt elects either a start or an unstarted-pass fence.
 FenceUnstarted(r) ==
     /\ up # {} /\ active = r /\ phase[r] = "claimed" /\ starts[r] = 0
     /\ phase' = [phase EXCEPT ![r] = "cancelled"] /\ active' = None
-    /\ permit' = [a \in Actors |-> IF permit[a] = r THEN None ELSE permit[a]]
+    /\ permit' = IF Flaw = "keep_fenced_permit" THEN permit
+                 ELSE [a \in Actors |-> IF permit[a] = r THEN None ELSE permit[a]]
     /\ cash' = cash + Reserve /\ wake' = (mode # "ended")
     /\ UNCHANGED <<mode,up,starts,billed>>
 Crash(a) ==
@@ -97,6 +98,9 @@ TypeOK ==
 SingleActive == {r \in Runs : phase[r] \in Open} = (IF active = None THEN {} ELSE {active})
 SingleStart == \A r \in Runs : starts[r] <= 1
 CancellationIsFinal == \A r \in Runs : phase[r] = "cancelled" => starts[r] = 0
+\* Witness the choice between launching and fencing the same claimed pass.
+NoLaunchFenceRace ==
+    ~(\E a \in Actors, r \in Runs : ENABLED Launch(a,r) /\ ENABLED FenceUnstarted(r))
 ReadyOnlyWhileActive == \A r \in Runs : phase[r] = "reserved" => mode = "active"
 NoFutureWakeAfterEnd == mode = "ended" => ~wake
 \* Sum finite usage classes without choosing an iteration order over run IDs.

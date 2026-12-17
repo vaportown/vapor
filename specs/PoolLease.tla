@@ -4,8 +4,9 @@
  * with monotonic fencing tokens (`LeaseToken`), TTL expiry, and active
  * session counters (`active_sessions`, `active_frontier_sessions`).
  *
- * Matches `Lease`, `LeaseToken`, `AccountRecord`, `AccountReadiness`, and
- * `ModelTier` in `crates/vapor-proto/src/lib.rs`.
+ * A role describes how the wrapper routes new input. The ledger counts both
+ * holdings. The raw Lease record has no role field or per-session uniqueness
+ * requirement. Promotion here combines the route change and old release.
  *)
 
 EXTENDS Integers, FiniteSets
@@ -17,6 +18,8 @@ CONSTANTS
     Tiers,          \* ModelTier values (e.g., {"frontier", "standard"})
     MaxTime,        \* Logical clock upper bound for finite TLC model checking
     LeaseTTL,       \* Lease time-to-live in clock ticks (>= 1)
+    EnableStaging,  \* Exercise a handoff on a single host
+    Flaw,           \* "none", "late_expiry" or "keep_serving"
     MaxToken        \* Upper bound on LeaseToken for finite TLC model checking
 
 ReadinessStates == {"ready", "limited", "held", "signed_out"}
@@ -48,6 +51,7 @@ vars == <<
 IsLeaseRecord(l) ==
     /\ l.token \in 1..MaxToken
     /\ l.session \in Sessions
+    /\ l.role \in {"serving", "staged"}
     /\ l.host \in Hosts
     /\ l.account \in Accounts
     /\ l.tier \in Tiers
@@ -76,10 +80,11 @@ Init ==
 AcquireLease(s, h, a, tier) ==
     /\ next_token <= MaxToken
     /\ readiness[a] = "ready"
-    /\ ~\E l \in leases : l.session = s
-    /\ LET tok == next_token
+    /\ LET held == {l \in leases : l.session = s}
+           tok == next_token
            new_lease == [
                token       |-> tok,
+               role        |-> IF held = {} THEN "serving" ELSE "staged",
                session     |-> s,
                host        |-> h,
                account     |-> a,
@@ -88,6 +93,8 @@ AcquireLease(s, h, a, tier) ==
                expires_at  |-> now + LeaseTTL
            ]
        IN
+        /\ held = {} \/
+           (EnableStaging /\ \A l \in held : l.role = "serving" /\ l.account # a /\ l.host = h)
         /\ next_token' = next_token + 1
         /\ last_issued_token' = tok
         /\ session_max_token' = [session_max_token EXCEPT ![s] = tok]
@@ -134,7 +141,8 @@ RejectStaleToken(tok) ==
 TickAndExpire ==
     /\ now < MaxTime
     /\ LET next_now == now + 1
-           expired == {l \in leases : l.expires_at <= next_now}
+           expired == {l \in leases :
+               IF Flaw = "late_expiry" THEN l.expires_at < next_now ELSE l.expires_at <= next_now}
        IN
         /\ now' = next_now
         /\ leases' = leases \ expired
@@ -157,6 +165,25 @@ SetAccountReadiness(a, r) ==
        >>
 
 -----------------------------------------------------------------------------
+\* The staged holder becomes authoritative. Losing either lease first requires
+\* recovery outside this step. Neither expiry nor stale release promotes it.
+Promote ==
+    /\ EnableStaging
+    /\ \E old, staged \in leases :
+        /\ old.session = staged.session
+        /\ old.role = "serving" /\ staged.role = "staged"
+        /\ LET removed == IF Flaw = "keep_serving" THEN {} ELSE {old}
+               promoted == [staged EXCEPT !.role = "serving"]
+           IN
+            /\ leases' = (leases \ (removed \cup {staged})) \cup {promoted}
+            /\ active_sessions' =
+                [active_sessions EXCEPT ![old.account] = @ - Cardinality(removed)]
+            /\ active_frontier_sessions' =
+                IF old.tier = "frontier"
+                THEN [active_frontier_sessions EXCEPT ![old.account] = @ - Cardinality(removed)]
+                ELSE active_frontier_sessions
+        /\ UNCHANGED <<now, next_token, last_issued_token, session_max_token, readiness>>
+
 (* Next-state relation and Specification *)
 
 Next ==
@@ -165,6 +192,7 @@ Next ==
     \/ \E tok \in 1..MaxToken : RenewLease(tok)
     \/ \E tok \in 1..MaxToken : ReleaseLease(tok)
     \/ \E tok \in 1..MaxToken : RejectStaleToken(tok)
+    \/ Promote
     \/ TickAndExpire
     \/ \E a \in Accounts, r \in ReadinessStates : SetAccountReadiness(a, r)
 
@@ -183,10 +211,22 @@ TypeOK ==
     /\ active_frontier_sessions \in [Accounts -> 0..Cardinality(Sessions)]
     /\ readiness \in [Accounts -> ReadinessStates]
 
-\* No two active leases share a fencing token or a session.
+\* One routing destination and at most one staged handoff per session.
 NoDoubleLease ==
     \A l1, l2 \in leases :
-        (l1 # l2) => (l1.token # l2.token /\ l1.session # l2.session)
+        (l1 # l2) =>
+            /\ l1.token # l2.token
+            /\ (l1.session = l2.session =>
+                /\ EnableStaging
+                /\ l1.role # l2.role
+                /\ l1.account # l2.account
+                /\ l1.host = l2.host)
+
+NoExpiredHoldings == \A l \in leases : now < l.expires_at
+
+\* Negative checks must exhibit a real extension and a change in authority.
+NeverExtended == \A l \in leases : l.expires_at = l.acquired_at + LeaseTTL
+NeverPromoted == [][~Promote]_vars
 
 \* Fencing tokens are strictly monotonic and never exceed last_issued_token.
 FencingMonotonic ==

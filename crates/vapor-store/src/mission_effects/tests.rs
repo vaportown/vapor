@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod recovery;
+
 #[test]
 fn upgrading_an_inbox_preserves_ordinary_claims_and_prevents_repeat_of_effect_prompts() {
     let store = VaporStore::open_in_memory("fixture").unwrap();
@@ -365,8 +367,12 @@ fn a_prompt_is_started_with_its_inbox_row_and_recovery_fences_only_untaken_reque
 }
 
 fn keyed_fixture(store: &VaporStore, request_id: &str) -> MissionEffect {
+    keyed_start(store, request_id, false)
+}
+
+fn keyed_start(store: &VaporStore, request_id: &str, kept: bool) -> MissionEffect {
     let request = serde_json::from_value(serde_json::json!({
-        "request_id":request_id,"start":{"prompt":{"text":"synthetic"}}
+        "request_id":request_id,"kept":kept,"start":{"prompt":{"text":"synthetic"}}
     }))
     .unwrap();
     let answer = store
