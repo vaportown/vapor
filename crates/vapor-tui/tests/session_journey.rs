@@ -2714,8 +2714,8 @@ fn find_session_then_recover_chapters() {
     assert_eq!(earlier.expand, Some(1));
     let mut history = chapter_response();
     history["chapters"][0]["turns"] = serde_json::json!([
-        {"turn":1,"exchange_id":"a","summary":"Moved the search field."},
-        {"turn":2,"exchange_id":"b","summary":"Verified the narrow screen."}
+        {"turn":1,"exchange_id":"e_000000000000000000000001","summary":"Moved the search field."},
+        {"turn":2,"exchange_id":"e_000000000000000000000002","summary":"Verified the narrow screen."}
     ]);
     assert!(state.finish_chapters(&earlier, Some(history)));
     state.set_terminal_width(110);
@@ -2725,6 +2725,56 @@ fn find_session_then_recover_chapters() {
         "{expanded}"
     );
     assert!(expanded.find("Moved the").unwrap() < expanded.find("Verified the").unwrap());
+    // spec[verify summary.reader.disclosure]
+    let (y, line) = expanded
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("Moved the"))
+        .unwrap();
+    let Some(TuiAction::ReadOriginal(first)) = state.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: line.find("Moved the").unwrap() as u16,
+        row: y as u16,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    }) else {
+        panic!("click on a historical summary must open its original")
+    };
+    assert_eq!(first.turn, 1);
+    let report = |turn: u32| {
+        serde_json::from_value(serde_json::json!({
+            "state":"ready","host_id":"desk","task_id":"a","session_id":"wrap",
+            "trail_session_id":"codex:22635b11502532f4bbc60355","turn":turn,
+            "exchange_id":format!("e_{turn:024}"), "source_revision":"b".repeat(64),
+            "response":"Field aligned to the left margin.","attachments":[]
+        }))
+        .unwrap()
+    };
+    state.finish_original(&first, Some(report(1)));
+    state.set_terminal_width(40);
+    let full = checkpoint(&state, 40, "chapter-original.svg");
+    assert!(
+        full.contains("Field aligned") && full.contains("Collapse"),
+        "{full}"
+    );
+    state.handle_key(KeyCode::Esc);
+    let returned = checkpoint(&state, 40, "chapter-return.svg");
+    assert!(
+        returned.contains("Phone layout") && returned.contains("Verified the narrow"),
+        "{returned}"
+    );
+    state.handle_key(KeyCode::Tab);
+    let Some(TuiAction::ReadOriginal(second)) = state.handle_key(KeyCode::Char('x')) else {
+        panic!()
+    };
+    assert_eq!(second.turn, 2);
+    state.finish_original(&second, Some(report(1)));
+    let stale = checkpoint(&state, 40, "chapter-stale.svg");
+    assert!(
+        stale.contains("unavailable") && !stale.contains("aligned"),
+        "{stale}"
+    );
+    state.handle_key(KeyCode::Char('x'));
+    state.set_terminal_width(110);
     assert!(state.handle_key(KeyCode::Enter).is_none());
     state.handle_key(KeyCode::Right);
     assert_eq!(
@@ -4258,6 +4308,42 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     };
     state.finish_original(&query, Some(report("e_22635b11502532f4bbc60355")));
     assert!(!checkpoint(&state, 54, "original-pending.svg").contains("Evidence."));
+    // spec[verify summary.media.render]
+    {
+        let mut mixed = state.clone();
+        let mut reply = report("e_22635b11502532f4bbc60355");
+        let mut video = reply.attachments[0].clone();
+        video.id = "1".repeat(64);
+        video.kind = "video".into();
+        video.label = "Demo clip".into();
+        reply.attachments.insert(0, video);
+        mixed.finish_original(&current, Some(reply));
+        let clip = checkpoint(&mixed, 39, "original-video.svg");
+        assert!(
+            clip.contains("Demo clip") && clip.contains("s Save") && !clip.contains("m Preview"),
+            "{clip}"
+        );
+        assert!(mixed.handle_key(KeyCode::Char('m')).is_none());
+        let Some(TuiAction::ReadAttachment {
+            request,
+            save: true,
+        }) = mixed.handle_key(KeyCode::Char('s'))
+        else {
+            panic!()
+        };
+        assert_eq!(request.attachment_id, "1".repeat(64));
+        mixed.handle_key(KeyCode::Char(']'));
+        mixed.finish_attachment(&request, vapor_tui::app::original::Preview::Missing);
+        let image = checkpoint(&mixed, 39, "original-video-next.svg");
+        assert!(
+            image.contains("First alternative") && image.contains("m Preview"),
+            "{image}"
+        );
+        assert!(matches!(
+            mixed.handle_key(KeyCode::Char('m')),
+            Some(TuiAction::ReadAttachment { save: false, .. })
+        ));
+    }
     state.finish_original(&current, Some(report("e_22635b11502532f4bbc60355")));
     let top = checkpoint(&state, 54, "original-open.svg");
     assert!(
@@ -4679,7 +4765,35 @@ fn launch_mission_question_keeps_the_target_and_never_wakes_a_pass() {
     assert!(uncertain.contains("Check Sessions"), "{uncertain}");
     assert_eq!(state.handle_key(KeyCode::Enter), None);
     state.handle_key(KeyCode::Esc);
+    let mut second = state.missions[0].clone();
+    second.host = "laptop".into();
+    second.brief.title = "Review the index".into();
+    state.missions.push(second);
+    for key in [
+        KeyCode::Esc,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Char('i'),
+    ] {
+        state.handle_key(key);
+    }
+    state.paste_reply("Where is the index?");
+    let separate = checkpoint(&state, 62, "mission-chat-other.svg");
+    assert!(
+        separate.contains("Where is the index?") && !separate.contains("Friday"),
+        "{separate}"
+    );
+    for key in [KeyCode::Esc, KeyCode::Esc, KeyCode::Up, KeyCode::Enter] {
+        state.handle_key(key);
+    }
     state.handle_key(KeyCode::Char('i'));
+    let resumed = checkpoint(&state, 62, "mission-chat-resume.svg");
+    assert!(
+        resumed.contains("Check Sessions")
+            && resumed.contains("Friday")
+            && !resumed.contains("index?"),
+        "{resumed}"
+    );
     assert_eq!(state.handle_key(KeyCode::Enter), None);
     state.handle_modified_key(KeyCode::Char('z'), crossterm::event::KeyModifiers::CONTROL);
     state.paste_reply("What was completed?");

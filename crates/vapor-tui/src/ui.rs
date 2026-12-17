@@ -173,9 +173,12 @@ pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
         || state.reviewing_mission()
         || state.workflows.is_some()
         || state.apps.is_some()
-        || state.chapters.is_some()
         || area.height < 6
     {
+        return out;
+    }
+    if state.chapters.is_some() {
+        state.attachment_overlay(&mut out);
         return out;
     }
     if state.workspace == WorkspaceTab::Pool {

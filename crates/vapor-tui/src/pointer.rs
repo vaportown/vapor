@@ -31,6 +31,7 @@ pub(crate) enum WidgetId {
     Reply,
     Chat,
     Original,
+    ChapterTurn(usize),
     Attachment(KeyCode, String),
     Panel(crate::app::panel::Control),
     DetailPage(KeyCode),
@@ -391,6 +392,7 @@ impl TuiState {
             }
             (WidgetId::Reply, _) if left => self.begin_reply(),
             (WidgetId::Chapter, _) if left => self.open_chapters(),
+            (WidgetId::ChapterTurn(index), _) if left => self.open_chapter_turn(*index),
             (WidgetId::DetailPage(key), _) if left => self.handle_key(*key),
             (
                 WidgetId::Session(host, id),

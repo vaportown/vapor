@@ -68,6 +68,14 @@ pub(crate) struct Chat {
     width: Cell<u16>,
 }
 
+impl Chat {
+    fn belongs_to(&self, m: &Mission) -> bool {
+        self.question
+            .as_ref()
+            .is_some_and(|q| q.host == m.host && q.id == m.id)
+    }
+}
+
 impl std::fmt::Debug for Chat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mission draft").finish_non_exhaustive()
@@ -84,7 +92,7 @@ impl TuiState {
     }
 
     pub(super) fn chat_focused(&self) -> bool {
-        self.chat.focused
+        self.chat.focused && self.chat_target().is_some_and(|m| self.chat.belongs_to(m))
     }
 
     pub(super) fn scroll_chat(&self, key: Key) {
@@ -104,10 +112,25 @@ impl TuiState {
         if self.chat.pending.is_some() {
             return;
         }
-        if let Some(draft) = &mut self.chat.question
-            && draft.host == question.host
-            && draft.id == question.id
-        {
+        // Park the editor and its uncertain delivery together. A Mission ID
+        // can occur on several hosts, and a newer revision requires review.
+        if !self.chat.belongs_to(m) {
+            let index = self.other_chats.iter().position(|chat| chat.belongs_to(m));
+            let mut previous = std::mem::take(&mut self.chat);
+            previous.focused = false;
+            if let Some(i) = index {
+                self.chat = self.other_chats.swap_remove(i);
+            }
+            if previous.blocked.is_some()
+                || previous
+                    .question
+                    .as_ref()
+                    .is_some_and(|q| !q.prompt.is_empty())
+            {
+                self.other_chats.push(previous);
+            }
+        }
+        if let Some(draft) = &mut self.chat.question {
             draft.revision = question.revision;
         } else {
             self.chat = Chat {
@@ -200,13 +223,22 @@ impl TuiState {
         let Some(m) = self.chat_target() else {
             return area;
         };
-        let chat = &self.chat;
+        let chat = if self.chat.belongs_to(m) {
+            &self.chat
+        } else {
+            self.other_chats
+                .iter()
+                .find(|draft| draft.belongs_to(m))
+                .unwrap_or(&self.chat)
+        };
         let question = chat
             .question
             .as_ref()
             .filter(|q| q.host == m.host && q.id == m.id);
         let focused = chat.focused && question.is_some();
-        let label = if chat.pending.is_some() {
+        let label = if self.chat.pending.is_some() && !self.chat.belongs_to(m) {
+            "Waiting for the previous Mission chat…"
+        } else if chat.pending.is_some() {
             "Opening Mission chat…"
         } else if !focused && question.is_some_and(|q| !q.prompt.is_empty()) {
             "i Edit Mission question"

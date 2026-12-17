@@ -27,6 +27,12 @@ bash "$ROOT_DIR/scripts/verify-repo.sh"
 if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
   echo "==> Checking spec names and citations in the final tree..."
   (cd "$ROOT_DIR" && cumulus spec check --summary --diff-base "$PLATFORM_LEDGER_BASE")
+  # An extra copy of a replay command can make a documentation edit ambiguous.
+  if ! git -C "$ROOT_DIR" diff --quiet "$PLATFORM_LEDGER_BASE" -- '*.md' cumulus.json cumulus.tests.json; then
+    echo "==> Replaying documentation edits..."
+    (cd "$ROOT_DIR" && cumulus test)
+    (cd "$ROOT_DIR" && cumulus check --require-reviews --selectors --since "$PLATFORM_LEDGER_BASE")
+  fi
 fi
 
 echo "==> Preflight OK."
