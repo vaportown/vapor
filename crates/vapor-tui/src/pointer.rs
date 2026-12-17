@@ -384,10 +384,14 @@ impl TuiState {
                 }
                 None
             }
-            (WidgetId::MissionKey(key @ (KeyCode::Char('x' | '[' | ']') | KeyCode::Enter)), _)
-                if left
-                    && self.workspace == vapor_app_core::WorkspaceTab::Missions
-                    && self.mission_detail =>
+            (
+                WidgetId::MissionKey(
+                    key @ (KeyCode::Char('x' | '[' | ']' | 'c' | 'i') | KeyCode::Enter),
+                ),
+                _,
+            ) if left
+                && self.workspace == vapor_app_core::WorkspaceTab::Missions
+                && self.mission_detail =>
             {
                 self.handle_key(*key)
             }
