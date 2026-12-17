@@ -127,7 +127,12 @@ pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
 
 // Read only metadata until both the *first* and the selected turn prove
 // eligibility. A late index update cannot enroll a pre-existing conversation.
-async fn advance(state: &DaemonState, db: &VaporStore, w: &Work) -> Option<Progress> {
+async fn advance(
+    state: &DaemonState,
+    db: &VaporStore,
+    w: &Work,
+    local_only: bool,
+) -> Option<Progress> {
     let q = ChapterQuery {
         host_id: w.host.clone(),
         task_id: w.record.clone(),
@@ -186,6 +191,11 @@ async fn advance(state: &DaemonState, db: &VaporStore, w: &Work) -> Option<Progr
         selected = Some(meta);
     }
     let selected = selected?;
+    // Do not select private text, lease a helper, or reserve fuel in the
+    // second lane. An eligible call starts over with fresh consent and inputs.
+    if local_only && outcome(&selected)? == Outcome::Completed {
+        return Some(Progress::Deferred);
+    }
     let grant = digest::request(
         &json!({"session_id":sid,"exchange_id":row.exchange_id,"source_revision":selected["source_revision"],
         "context":"session_chapter_summaries","retain":"local_summaries","vendors":["claude"],"max_microfuel":w.policy.per_turn_microfuel}),
@@ -204,24 +214,63 @@ async fn advance(state: &DaemonState, db: &VaporStore, w: &Work) -> Option<Progr
     }
 }
 
+async fn finish(db: &VaporStore, work: Work, progress: Progress) {
+    let now = DaemonState::now_secs();
+    let store = db.clone();
+    let _ = crate::blocking::run(move || store.finish_summary(&work, progress, now)).await;
+}
+
 pub(crate) async fn worker(state: DaemonState) {
     let Ok(db) = state.vapor_store() else { return };
     let mut head = state.event_log().follow();
+    // Hold at most one helper and one local read. Keep only queue references
+    // for other calls so a slow helper cannot trigger repeated source reads.
+    const MAX_DEFERRED: usize = 16;
+    let mut calls = tokio::task::JoinSet::new();
+    let mut active = String::new();
+    let mut deferred = Vec::new();
     loop {
+        if deferred.len() == MAX_DEFERRED {
+            let _ = calls.join_next().await;
+        } else {
+            let _ = calls.try_join_next();
+        }
+        if calls.is_empty() {
+            active.clear();
+            for job in deferred.drain(..) {
+                finish(&db, job, Progress::Deferred).await;
+            }
+        }
         let store = db.clone();
         let host = state.host_id().0.clone();
-        let next =
-            crate::blocking::run(move || store.next_summary(&host, DaemonState::now_secs())).await;
+        let skip = active.clone();
+        let next = crate::blocking::run(move || {
+            store.next_summary_except(&host, DaemonState::now_secs(), &skip)
+        })
+        .await;
         if let Ok(Ok(Some(work))) = next {
-            let progress = advance(&state, &db, &work)
-                .await
-                .unwrap_or(Progress::Pending);
-            let now = DaemonState::now_secs();
-            let store = db.clone();
-            let _ = crate::blocking::run(move || store.finish_summary(&work, progress, now)).await;
+            if calls.is_empty() {
+                active.clone_from(&work.record);
+                let (state, db) = (state.clone(), db.clone());
+                calls.spawn(async move {
+                    let progress = advance(&state, &db, &work, false)
+                        .await
+                        .unwrap_or(Progress::Pending);
+                    finish(&db, work, progress).await;
+                });
+            } else {
+                match advance(&state, &db, &work, true)
+                    .await
+                    .unwrap_or(Progress::Pending)
+                {
+                    Progress::Deferred => deferred.push(work),
+                    progress => finish(&db, work, progress).await,
+                }
+            }
             continue;
         }
         tokio::select! {
+            _=calls.join_next(), if !calls.is_empty()=>{}
             update=head.changed()=>if update.is_err(){break},
             _=tokio::time::sleep(Duration::from_secs(2))=>{}
         }
