@@ -84,7 +84,7 @@ In a local Rex pane, the person can run `vapor tui`, press 1 for Sessions, and p
 
 ## Illustrate a Forum post
 
-Put the decision or result first. Use a diagram for the relationship that would be hard to explain in a sentence. In a complete post, place a Vapor Diagrams sketch in its own `vapor-sketch` code block. Give it a description in `ariaLabel` that explains the relationship on a small screen. Keep text short, leave space around arrows and use color only as a second cue. A tab points to the stable thread ID, so you can revise the post in place.
+Put the decision or result first. Use a diagram for the relationship that would be hard to explain in a sentence. In a complete post, place a Vapor Diagrams sketch in its own `vapor-sketch` code block. Give it a description in `ariaLabel` that explains the relationship on a small screen. Keep text short, leave space around arrows and use color only as a second cue. To share a revision, reply in the same thread. The tab keeps its thread ID and readers can still see the original post.
 
 ```vapor-sketch
 {"layout":"sketch","id":"meeting","width":740,"height":218,"ariaLabel":"Review the draft before saving it to a session.",
