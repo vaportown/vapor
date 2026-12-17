@@ -5,7 +5,7 @@
 //! Only the local CLI can supply the service and import operations.
 use crate::ui::{color, shortcut_rows_with_targets};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{
     Frame, Terminal,
@@ -371,7 +371,7 @@ pub(super) fn run(
             continue;
         }
         let action = match event::read()? {
-            Event::Key(k) if k.kind == KeyEventKind::Press => {
+            Event::Key(k) if crate::scroll::navigable_event(k) => {
                 if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                     break;
                 }

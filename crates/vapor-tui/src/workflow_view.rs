@@ -6,9 +6,7 @@ use crate::{
     TerminalGuard,
     ui::{color, shortcut_rows},
 };
-use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{self, Event, KeyCode, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -231,7 +229,7 @@ pub fn run(mut panel: WorkflowPanel) -> io::Result<()> {
     loop {
         terminal.draw(|frame| panel.draw(frame))?;
         match event::read()? {
-            Event::Key(event) if event.kind == KeyEventKind::Press && panel.key(event.code) => {
+            Event::Key(event) if crate::scroll::navigable_event(event) && panel.key(event.code) => {
                 return Ok(());
             }
             Event::Mouse(mouse) => panel.mouse(mouse),

@@ -7,7 +7,7 @@ use crate::{
     ui::{color, shortcut_rows},
 };
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    self, Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::{
     Frame, Terminal,
@@ -399,7 +399,7 @@ pub fn run(
         match event::read()? {
             Event::Resize(..) | Event::FocusGained => redraw = true,
             Event::Mouse(mouse) => redraw |= state.mouse(mouse, &mut navigate),
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
+            Event::Key(key) if crate::scroll::navigable_event(key) => {
                 if (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
                     || state.key(key.code, &mut navigate)
                 {
