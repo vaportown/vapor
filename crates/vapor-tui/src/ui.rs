@@ -109,10 +109,16 @@ pub(crate) fn workspace_areas(state: &TuiState, area: Rect) -> [Rect; 3] {
     let extra = u16::from(
         state.keep_awake.is_some() && state.editor == InputMode::Normal && area.height >= 12,
     );
+    // The reply footer replaces all workspace tabs with one row of commands.
+    let footer = if state.workspace == WorkspaceTab::Sessions && state.replying() {
+        1
+    } else {
+        1 + tab_rows(state, area) + extra
+    };
     Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(6),
-        Constraint::Length(1 + tab_rows(state, area) + extra),
+        Constraint::Length(footer),
     ])
     .areas(area)
 }

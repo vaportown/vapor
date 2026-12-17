@@ -1325,6 +1325,8 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     };
     let t = &row.task;
+    // spec[impl session.timeline.composer]
+    // Reserve the reply below the conversation before laying out pinned tabs.
     let detail_area = state.reply_area(frame, detail_area);
     let detail_area = state.panel_area(frame, detail_area);
     let title = session_title(state, t, S::SESSION_DETAIL_HEADER_VISUAL);
@@ -1344,43 +1346,54 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     if state.draw_original(frame, inner, &crate::forum_panel::clean(&title, false)) {
         return;
     }
-    let mut body = Text::from(vec![
-        Line::styled(title, Style::default().add_modifier(Modifier::BOLD)),
-        Line::styled(
-            format!(
-                "{} · {}",
-                crate::forum_panel::clean(&t.project, false),
-                crate::ui::provider(t.provider).1
-            ),
-            Style::default().fg(MUTED),
-        ),
-        Line::default(),
-    ]);
-    // spec[impl session.live.freshness]
-    // A state change can carry the last activity in the headline. Keep the
-    // detail and list in sync without hiding a question or an attention card.
-    if t.state == vapor_proto::TaskState::Working {
-        let (status, tone) = session_status(row);
-        body.push_line(Line::styled(status, Style::default().fg(tone)));
-    } else {
-        let headline = if t.headline.is_empty()
-            || vapor_proto::LiveActivity::from_label(&t.headline).is_some()
-        {
-            session_status(row).0
-        } else {
-            &t.headline
-        };
-        body.extend(Text::from(projected(
-            state,
-            Some(t),
-            S::SESSION_DETAIL_ATTENTION_CARD,
-            headline,
-        )));
-    }
     let prompt = state.session_prompt(t);
     let sections = state
         .session_summary(t)
         .and_then(|row| session_sections(state, row, prompt));
+    // A preview needs four rows for the heading and four for both summaries.
+    // While writing, keep live activity first even when long titles wrap.
+    let compact = state.replying() || inner.height < 4 || (sections.is_some() && inner.height < 8);
+    let (status, tone) = session_status(row);
+    let label = Span::styled(title, Style::default().add_modifier(Modifier::BOLD));
+    let mut body = if compact {
+        Text::from(Line::from(vec![
+            Span::styled(format!("{status} · "), Style::default().fg(tone)),
+            label,
+        ]))
+    } else {
+        Text::from(vec![
+            Line::from(label),
+            Line::styled(
+                format!(
+                    "{} · {}",
+                    crate::forum_panel::clean(&t.project, false),
+                    crate::ui::provider(t.provider).1
+                ),
+                Style::default().fg(MUTED),
+            ),
+            Line::default(),
+        ])
+    };
+    // spec[impl session.live.freshness]
+    // A state change can carry the last activity in the headline. Keep the
+    // detail and list in sync without hiding a question or an attention card.
+    if t.state == vapor_proto::TaskState::Working {
+        if !compact {
+            body.push_line(Line::styled(status, Style::default().fg(tone)));
+        }
+    } else {
+        let headline = if t.headline.is_empty()
+            || vapor_proto::LiveActivity::from_label(&t.headline).is_some()
+        {
+            status
+        } else {
+            &t.headline
+        };
+        let attention = projected(state, Some(t), S::SESSION_DETAIL_ATTENTION_CARD, headline);
+        if !compact || attention != status {
+            body.extend(Text::from(attention));
+        }
+    }
     if sections.is_none() || state.slot(Some(t), S::SESSION_DETAIL_BODY_CARDS).is_some() {
         let fallback = if sections.is_none() { prompt } else { "" };
         let content = projected(state, Some(t), S::SESSION_DETAIL_BODY_CARDS, fallback);

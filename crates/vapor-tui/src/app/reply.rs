@@ -406,7 +406,14 @@ impl TuiState {
             return area;
         }
         let height = if input.is_some() {
-            area.height.saturating_sub(2).clamp(2, 4)
+            // Leave room for one pinned tab row and the conversation even
+            // when a short terminal needs a one-line scrolling editor.
+            let reserve = if target == WidgetId::Reply {
+                crate::session_detail::SUMMARY_ROWS + 1
+            } else {
+                2
+            };
+            area.height.saturating_sub(reserve).clamp(2, 4)
         } else {
             1
         };

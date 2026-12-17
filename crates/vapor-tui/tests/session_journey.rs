@@ -4371,6 +4371,139 @@ fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
     assert!(!revised.contains("Verified the sources."));
 }
 
+// spec[verify session.timeline.composer] spec[verify ui.focus.prompt]
+#[test]
+fn session_reply_keeps_live_context_and_yields_to_grid_navigation() {
+    use vapor_proto::{
+        ViewNode,
+        panel::App,
+        session_input::{Availability, Target},
+    };
+    use vapor_tui::app::{
+        panel::{Answer, Request},
+        reply::{InputRequest, InputResponse},
+    };
+    let (mut state, _) = chapter_session();
+    let mut sample = state.selected_task().unwrap().clone();
+    sample.headline = "Reading files".into();
+    state.update_tasks(vec![sample.clone(), host_session("south")]);
+    state.enable_session_input(true);
+    let read = state.summary_query("desk", &["a".into()]).unwrap();
+    state.handle_key(KeyCode::Enter);
+    let now = pin_reading_tab(&mut state, App::Forum, "Plan");
+    let forum = state.panel_request(now, true).unwrap();
+    assert!(matches!(&*forum, Request::Forum { .. }));
+    let section = serde_json::from_value(serde_json::json!({
+        "id": "threads", "title": "Threads",
+        "items": [{"id": "one", "title": "Screen sizes"}]
+    }))
+    .unwrap();
+    state.finish_panel(
+        &forum,
+        Some(Answer::Forum(ViewNode::SectionList {
+            sections: vec![section],
+        })),
+    );
+    let Some(TuiAction::SessionInput(request)) = state.handle_key(KeyCode::Char('i')) else {
+        panic!()
+    };
+    let InputRequest::Read(subject) = &*request else {
+        panic!()
+    };
+    let offer = Availability {
+        prompt_revision: 1,
+        target: Target {
+            subject: subject.clone(),
+            instance: "a".repeat(32),
+            generation: "b".repeat(32),
+        },
+        idle: false,
+    };
+    state.finish_session_input(&request, Some(InputResponse::Offer(offer.clone())));
+    state.paste_reply("Check tablet?");
+    let first = support::sized_surface(32, 12, "reply-context-first.svg", |f| {
+        ui::draw_frame(f, &state)
+    });
+    let (before, _) = first.split_once("Check tablet?").expect("first draft");
+    assert!(before.contains("Reading files"), "{first}");
+    assert!(!first.contains('✦'), "{first}");
+    assert!(state.apply_session_summaries(&read, Some(chapter_batch())));
+    let compact = checkpoint(&state, 32, "reply-context-narrow.svg");
+    sample.headline = "Thinking".into();
+    state.update_tasks(vec![sample, host_session("south")]);
+    state.set_terminal_width(118);
+    assert_eq!(state.handle_key(KeyCode::Left), None);
+    assert_eq!(state.handle_key(KeyCode::Char('s')), None);
+    assert_eq!(state.selected_task().unwrap().id, "a");
+    let wide = support::sized_surface(118, 32, "reply-context-wide.svg", |f| {
+        ui::draw_frame(f, &state)
+    });
+    assert!(!wide.contains("Reading files"));
+    assert_eq!(state.handle_key(KeyCode::Esc), None);
+    assert_eq!(state.handle_key(KeyCode::Right), None);
+    assert_eq!(state.selected_task().unwrap().title, "south");
+    assert_eq!(state.handle_key(KeyCode::Left), None);
+    assert_eq!(state.selected_task().unwrap().id, "a");
+    let Some(TuiAction::SessionInput(request)) = state.handle_key(KeyCode::Char('i')) else {
+        panic!()
+    };
+    state.finish_session_input(&request, Some(InputResponse::Offer(offer)));
+    state.set_terminal_width(32);
+    let restored = support::sized_surface(32, 18, "reply-context-restored.svg", |f| {
+        ui::draw_frame(f, &state)
+    });
+    let short = support::sized_surface(32, 12, "reply-context-short.svg", |f| {
+        ui::draw_frame(f, &state)
+    });
+    for (text, width, activity, draft) in [
+        (&compact, 32, "Reading files", "Check tablet?"),
+        (&wide, 118, "Thinking", "Check tablets?"),
+        (&restored, 32, "Thinking", "Check tablets?"),
+        (&short, 32, "Thinking", "Check tablets?"),
+    ] {
+        // The grid repeats the status and latest turn. Check the detail
+        // positions explicitly so a list-only match cannot pass this test.
+        let rows: Vec<_> = text.lines().collect();
+        let line = |value: &str| {
+            rows.iter()
+                .rposition(|row| row.contains(value))
+                .unwrap_or_else(|| panic!("missing {value} in {text}"))
+        };
+        let order = [
+            "Plan",
+            activity,
+            "Compared both tablet sizes.",
+            "The columns fit.",
+            "Enter queue",
+            draft,
+            "Esc keep draft",
+        ]
+        .map(line);
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{text}");
+        assert_eq!(line("Two columns"), line(activity), "{text}");
+        assert!(!text.contains("Terminal · Codex"), "{text}");
+        if rows.len() <= 18 {
+            assert!(text.contains("✦ Compared both tablet sizes."), "{text}");
+            assert!(text.contains("✦ The columns fit."), "{text}");
+        } else {
+            assert!(
+                text.contains("✦ Chapter") && text.contains("✦ Latest turn"),
+                "{text}"
+            );
+        }
+        if width == 118 {
+            assert!(text.contains("south"), "{text}");
+            for value in ["Plan", activity, "The columns fit.", draft] {
+                let (before, _) = rows[line(value)].rsplit_once(value).unwrap();
+                assert!(before.chars().count() > width / 2, "{text}");
+            }
+        }
+        if rows.len() >= 18 {
+            assert!(line("Screen sizes") < line(activity), "{text}");
+        }
+    }
+}
+
 #[test]
 fn launch_session_reply_is_bound_across_resize_recovery_and_replacement() {
     use vapor_proto::session_input::{Availability, Phase, Receipt, Target, Timing};
@@ -5373,11 +5506,17 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
 }
 
 fn reading_panel(app: vapor_proto::panel::App) -> (TuiState, Instant) {
-    use vapor_proto::panel::{Panel, Tab};
-    use vapor_tui::app::panel::{Answer, Request};
     let mut state = compact_sessions(vec![host_session("studio")]);
     state.enable_session_input(true);
     state.handle_key(KeyCode::Enter);
+    let now = pin_reading_tab(&mut state, app, &format!("{app:?}"));
+    state.handle_key(KeyCode::Char('v'));
+    (state, now)
+}
+
+fn pin_reading_tab(state: &mut TuiState, app: vapor_proto::panel::App, title: &str) -> Instant {
+    use vapor_proto::panel::{Panel, Tab};
+    use vapor_tui::app::panel::{Answer, Request};
     let now = Instant::now();
     let read = state.panel_request(now, true).unwrap();
     let Request::Read(subject) = &*read else {
@@ -5385,7 +5524,7 @@ fn reading_panel(app: vapor_proto::panel::App) -> (TuiState, Instant) {
     };
     let tab = Tab {
         id: "reading".into(),
-        title: format!("{app:?}"),
+        title: title.into(),
         app,
         pinned: true,
         target: None,
@@ -5399,8 +5538,7 @@ fn reading_panel(app: vapor_proto::panel::App) -> (TuiState, Instant) {
             focus: None,
         })),
     );
-    state.handle_key(KeyCode::Char('v'));
-    (state, now)
+    now
 }
 
 fn reading_reply(
