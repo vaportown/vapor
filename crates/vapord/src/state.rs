@@ -5143,6 +5143,7 @@ impl DaemonState {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
                 for (account, identity, native) in updated {
+                    let native_claude = native && account.provider == ProviderKind::Claude;
                     let native = native && account.provider == ProviderKind::Codex;
                     if revisions.get(&account.id).copied() != ledger.account_revision(&account.id) {
                         continue;
@@ -5179,11 +5180,19 @@ impl DaemonState {
                             AccountReadiness::Limited { reason, .. }
                                 if reason == vapor_core::ranking::LIMIT_SEEN
                         );
+                    // A limit seen in a Claude session that this pass's native meter puts
+                    // on some models alone returns the harness to routing.
+                    let clear_claude_model_limit = native_claude
+                        && current.readiness == before.readiness
+                        && crate::probe::claude_model_only_session_limit(current, &account, now);
                     let update_claude_readiness = account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness;
                     let mut updated = update_claude_readiness
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
+                    if clear_claude_model_limit {
+                        updated = ledger.confirm_account_quota_reset(&account.id);
+                    }
                     if clear_stale_codex_limit {
                         updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
                             ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
@@ -6995,6 +7004,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // Regression: a session that hit Claude's Fable limit puts the harness in `Limited` on
+    // the limit report (never trusting a pre-limit meter), and lifts on the next native
+    // probe strictly after `limit_noted_at` when all-model windows have room and only some
+    // models are full.
+    #[tokio::test]
+    async fn a_claude_session_limit_with_only_one_model_full_lifts_on_a_post_limit_probe() {
+        use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
+        let now = DaemonState::now_secs();
+        let window = |used, resets| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(now + resets),
+            window_secs: 604_800,
+        };
+        let usage = |observed_at, five_hour_used, weekly_used| UsageSnapshot {
+            observed_at_secs: observed_at,
+            five_hour: Some(window(five_hour_used, 3_600)),
+            weekly: Some(window(weekly_used, 4 * 86_400)),
+            groups: vec![QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: Some(window(10_000, 4 * 86_400)),
+            }],
+            earned_reset_available: false,
+        };
+        let state = DaemonState::new(Default::default(), None, None);
+        let session = vapor_proto::SessionId("s1".into());
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id": "claude:test-1", "provider":"claude", "label":"Test",
+            "readiness":"ready", "active_sessions":0, "active_frontier_sessions":0,
+            "supports_images":true,
+        }))
+        .unwrap();
+        let id = account.id.clone();
+        state.upsert_account(account).await.unwrap();
+        let lease = state
+            .acquire_lease(vapor_proto::AcquireLeaseRequest {
+                session_id: session.clone(),
+                host_id: vapor_proto::HostId("local".into()),
+                provider: ProviderKind::Claude,
+                tier: vapor_proto::ModelTier::Standard,
+                exclude_accounts: vec![],
+                allow_model_fallback: false,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.account_id, id);
+
+        // 1. Even with a pre-limit meter showing only Fable full, `note_limit_seen` puts
+        // the harness in `Limited` (`LIMIT_SEEN`).
+        state
+            .inner
+            .ledger
+            .write()
+            .await
+            .update_account_usage(&id, usage(now, 1_000, 5_400))
+            .unwrap();
+        state
+            .note_limit_seen(&session, &id, ProviderKind::Claude)
+            .await
+            .unwrap();
+        let after_limit = state.account(&id).await.unwrap();
+        assert!(
+            matches!(
+                &after_limit.readiness,
+                AccountReadiness::Limited { reason, .. } if reason == vapor_core::ranking::LIMIT_SEEN
+            ),
+            "{:?}",
+            after_limit.readiness
+        );
+
+        // 2. A pre-limit or same-second meter (`observed_at_secs <= limit_noted_at`) and
+        // meters where all-model `five_hour` or `weekly` is full stay `Limited`.
+        let current = state
+            .inner
+            .ledger
+            .read()
+            .await
+            .get_account(&id)
+            .unwrap()
+            .clone();
+        let noted_at = vapor_core::lease::session_limit_noted_at(&current, DaemonState::now_secs())
+            .unwrap()
+            .unwrap();
+        for (obs, fh, wk) in [
+            (noted_at, 1_000, 5_400),
+            (noted_at - 1, 1_000, 5_400),
+            (noted_at + 1, 10_000, 5_400),
+            (noted_at + 1, 1_000, 10_000),
+        ] {
+            let mut fresh = after_limit.clone();
+            fresh.usage = Some(usage(obs, fh, wk));
+            assert!(
+                !crate::probe::claude_model_only_session_limit(&current, &fresh, noted_at + 1),
+                "unexpectedly lifted for obs={obs}, fh={fh}, wk={wk}"
+            );
+        }
+
+        // 3. A fresh post-limit native meter (`observed_at_secs > limit_noted_at`) with room
+        // in both all-model windows lifts `Limited` -> `Ready`.
+        let mut fresh_post_limit = after_limit.clone();
+        fresh_post_limit.usage = Some(usage(noted_at + 1, 1_000, 5_400));
+        {
+            let mut ledger = state.inner.ledger.write().await;
+            let current = ledger.get_account(&id).unwrap();
+            assert!(crate::probe::claude_model_only_session_limit(
+                current,
+                &fresh_post_limit,
+                noted_at + 1
+            ));
+            ledger.confirm_account_quota_reset(&id).unwrap();
+        }
+        assert_eq!(
+            state.account(&id).await.unwrap().readiness,
+            AccountReadiness::Ready
+        );
     }
 
     #[tokio::test]
