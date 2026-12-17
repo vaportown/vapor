@@ -89,7 +89,7 @@ impl TuiState {
         self.guide_button(frame, row, label, WidgetId::ShowKeys);
     }
 
-    // Leave v Session in the header and keep Esc visible in the footer.
+    // Share the header with the return button when the footer has no rows.
     pub(crate) fn panel_keys_trigger(&self, frame: &mut Frame, mut row: Rect) -> Rect {
         if row.width >= 16 && row.height > 0 && self.can_show_keys() {
             self.guide_button(frame, row, "? Keys", WidgetId::ShowKeys);
@@ -139,6 +139,10 @@ impl Guide {
             return guide;
         }
         guide.section(state.workspace.label());
+        let folded_link = state.temporary_reader();
+        if folded_link {
+            guide.action("b/v return from Links");
+        }
         let current = state.frame.borrow();
         let jump = current.mission_jump().map(|jump| jump.shortcut());
         for &label in &current.shortcuts {
@@ -173,7 +177,7 @@ impl Guide {
                 guide.action("o Open in Rex");
             }
         }
-        if state.owns_panel() {
+        if !folded_link && state.owns_panel() {
             guide.action("v focus tabs");
             if state.can_pin_reference() {
                 guide.action("+ choose an app");

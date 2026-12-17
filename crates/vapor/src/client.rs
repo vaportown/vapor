@@ -3954,7 +3954,12 @@ where
     // response before parsing headers or decoding chunks. Allow 1 MiB for
     // framing above the largest decoded mailbox page. Other callers, including
     // snapshots and downloads, keep their own response contracts.
-    let bounded = raw_req.starts_with(b"GET /api/native/spaces ")
+    let mission = raw_req
+        .strip_prefix(b"GET /v2/missions")
+        .or_else(|| raw_req.strip_prefix(b"POST /v2/missions"))
+        .is_some_and(|rest| matches!(rest.first(), Some(b' ' | b'?' | b'/')));
+    let bounded = mission
+        || raw_req.starts_with(b"GET /api/native/spaces ")
         || raw_req.starts_with(b"POST /api/native/spaces ")
         || raw_req.starts_with(b"POST /v2/dispatch ")
         || raw_req.starts_with(b"POST /v2/dispatch?")
@@ -3966,6 +3971,7 @@ where
         || raw_req.starts_with(b"POST /v2/session-views/")
         || raw_req.starts_with(b"POST /v2/selection-effects/")
         || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
+        || raw_req.starts_with(b"GET /v2/files/preview/visit ")
         || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
         || raw_req.starts_with(b"GET /v2/notifications/")
         || raw_req.starts_with(b"POST /v2/paired-notifications/")
@@ -5067,6 +5073,16 @@ exit 1
         for (method, path) in [
             ("POST", "/v2/dispatch"),
             ("GET", "/v2/meta"),
+            ("GET", "/v2/missions"),
+            ("GET", "/v2/missions?host_id=local"),
+            ("GET", "/v2/missions/kept?host_id=local&after=m_one"),
+            ("GET", "/v2/missions/root/requests/keep"),
+            ("GET", "/v2/missions/m_one/requests/work"),
+            ("POST", "/v2/missions"),
+            ("POST", "/v2/missions?host_id=local"),
+            ("POST", "/v2/missions/keep"),
+            ("POST", "/v2/missions/m_one/prompt"),
+            ("POST", "/v2/missions/m_one/commands"),
             ("POST", "/v2/session-approval/sync"),
             ("POST", "/v2/session-input/receive"),
             ("POST", "/v2/paired-session-input/approve"),
@@ -5074,6 +5090,7 @@ exit 1
             ("POST", "/v2/session-approval/launch-choice"),
             ("POST", "/v2/selection-effects/confirm"),
             ("POST", "/v2/field/fuel-marks/prepare"),
+            ("GET", "/v2/files/preview/visit"),
             ("GET", "/v2/notifications?mailbox_for=mac&limit=32"),
             ("GET", "/v2/notifications/ntf_one"),
             ("POST", "/v2/notifications/ntf_one/answer"),
@@ -5098,12 +5115,18 @@ exit 1
                     }
                 }
             });
-            let reply = exchange_http_async(stream, &request).await;
-            task.await.unwrap();
+            let wait = Duration::from_secs(5);
+            let reply = tokio::time::timeout(wait, exchange_http_async(stream, &request))
+                .await
+                .expect("bounded duplex reply");
             assert!(
                 reply.is_err_and(|error| error.contains("response exceeded")),
                 "{path}"
             );
+            tokio::time::timeout(wait, task)
+                .await
+                .expect("bounded mock server join")
+                .unwrap();
         }
     }
 

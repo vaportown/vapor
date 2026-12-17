@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/directory.rs"]
+mod directory;
 #[path = "documents/forum_full.rs"]
 mod forum_full;
 #[path = "documents/generated_summary.rs"]
@@ -7336,8 +7338,30 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     );
     assert_eq!(state.handle_key(KeyCode::Char('i')), None);
     assert!(session_frame(&state).contains("b Back"));
+    let mut folded = state.clone();
+    folded.handle_key(KeyCode::Char(' '));
+    // A refresh reveals the parent Mission while the citation is folded.
+    let mut child = folded.selected_task().unwrap().clone();
+    child.facets.insert(
+        "vapor.mission".into(),
+        serde_json::json!({"mission_id":"guides","run_id":child.id}),
+    );
+    folded.update_tasks(vec![child]);
+    let fold = scrolling::screen(&folded, 54, 22);
+    assert!(
+        fold.contains("b Back") && !fold.contains("b Mission"),
+        "{fold}"
+    );
+    folded.handle_key(KeyCode::Char('b'));
+    assert_eq!(folded.handle_key(KeyCode::Char('b')), None);
     state.handle_key(KeyCode::Char('b'));
     assert_eq!(checkpoint(&state, 54, "forum-citation-return.svg"), chosen);
+    assert_eq!(
+        scrolling::screen(&folded, 54, 22),
+        scrolling::screen(&state, 54, 22)
+    );
+    folded.handle_key(KeyCode::Char('v'));
+    assert!(scrolling::screen(&folded, 54, 22).contains("b Missions"));
     state.handle_key(KeyCode::F(7));
     click_label(&mut state, &before, "Search");
     state.paste_reading("quiet cove");

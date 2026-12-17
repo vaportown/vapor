@@ -134,8 +134,8 @@
   "files.session": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The private wrapper imported Markdown and PNG and read the exact stored content. The person-only preview source reconfirmed each current selection and refused a different wrapper or digest. A second session could not use the original ID. After restarting the host, the original session recovered access with its own credential. Separate unit checks revoked a grant between blocks and withheld a document whose later page failed screening.",
-    "fingerprint": "93eb9e6d59e756617738b0167804894929595572c9140281b2df23fd96268168"
+    "evidence": "On f56d80b3 the private packaged-command fixture imported an exact Markdown copy, compared bytes and metadata, recovered after restart, and denied blank credentials, a mismatched request, another session, and a missing grant. Filtering launch markers in the enrolled shell preserved only its own link. The local folder visit required the person, host and opened directory identity. CLI and OS tests covered replaced roots, same-length file changes, links, depth and scan limits. The paired API list includes the local folder feature once on supported hosts. An isolated Swift pipe exercise also read two blocks and refused stale rows.",
+    "fingerprint": "f73920ebd649220b84bfa56889f5a479062e6a88f9d7145e6be609c7a168a1ad"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -380,8 +380,14 @@
   "mission.keep": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On 43ed67de4a06 the paired vapord tests rejected missing and unknown callers and duplicate credentials on all six Mission routes. The synthetic Keep journey preserved the wrapper, native conversation, Mission, journal and Trail exchange. All six requests from the running wrapper using the fixture person credential returned 403, including the old command and receipt paths. Person receipts still worked. A second prompt waited for capacity and kept the selected project. Both replies survived restart without another launch.",
-    "fingerprint": "74c6cc88cd37bc1ccdc14716bf9622585f258fc324fd53b0e39718aaf8beff3c"
+    "evidence": "On f56d80b3 test-mission-lifecycle.py --case keep retained the wrapper, native session, Mission, Trail exchange and journal. The second named session waited for capacity. Stale selection and six wrapped requests were refused. The CLI recovered both receipts after restart without a duplicate start. Repeated on the explicitly enabled limits build. The API tests confirm that an ordinary local host never offers editing by default.",
+    "fingerprint": "05bf1a8c79bf8dc69db79e0b9e184025c6c14ff1add1813cc4fbea1173f74815"
+  },
+  "mission.limits": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "On f56d80b3 the opt-in local daemon and store tests checked the exact proposal and refused a changed owner, project, policy, or revision. The limits lifecycle exercised stale and discarded previews, one confirmed acceptance, and restart. The same receipt survived a second check without another command. The next start was refused after editing was disabled. The kernel and opt-in gates remain unchanged.",
+    "fingerprint": "a11462903d0d9122bb22f73c94435a49ac317e6637feb7cac58df267ac3c6a75"
   },
   "mission.private": {
     "assessment": "supported",
@@ -512,14 +518,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50162068371 measured 21.120682 MiB in Fast. Archive runtime and installed bytes were 22,134,040 and 28,793,152 on GNU, 23,450,688 and 31,400,320 on x86-64 musl, 18,907,480 and 25,820,080 on ARM64 musl, and 16,878,320 and 22,625,744 on Apple silicon. Both release_limits tests and all seven sync tests passed. Both release-build modes call test-release-archive.py with the archive size check. Checked each table row with hard-linked commands and a distinct helper. Exact limits passed. One byte over the runtime, combined installation or 6.25 MiB Trail limit failed separately on all four targets. The individual CLI and daemon shares are unchanged.",
-    "fingerprint": "8905974a98b562c7bbe480a713a26f535ff9779674fa5f67aab4bd07ab6db055"
+    "evidence": "CI 50172711319 measured 21.477715 MiB for the Linux Fast runtime. Archive runtime and installed bytes were 22,513,824 and 29,175,720 on GNU, 23,827,520 and 31,773,056 on x86-64 musl, 19,169,624 and 26,082,224 on ARM64 musl, and 17,193,296 and 22,940,688 on Apple silicon. Both release_limits tests and all seven sync tests passed. Both release-build modes call test-release-archive.py with the archive size check. All four table rows match. Hard-linked commands and a separate plugin host passed at each limit. Each runtime, installation, and 6.25 MiB Trail limit rejected one extra byte independently.",
+    "fingerprint": "28e6ea49e6975966b6c709a97363d0fc61162ea55d1860db9c18b04c3d3ecf03"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Fast CI 50142787449 measured CLI 9.005180359 and daemon 11.975357056 MiB. The guide and the enforced limits are 9.25 and 12.25 MiB. Traced CI --release-budgets through check-budgets.sh and runtime-sizes.py. Both standalone shares minus half the link savings rounded up to the byte matched the actual script for 0, 3, 4 and 99 bytes saved.",
-    "fingerprint": "a22bac4b6c98e0d9d38c958210a2a319e6d5f8e608f8d0733b24d195ac2deeed"
+    "evidence": "CI 50172711319 measured 9.383216858 MiB for the CLI and 12.094497681 MiB for the daemon. The guide matches the limits of 9.5 and 12.25 MiB. Traced the Linux release step through check-budgets.sh and runtime-sizes.py. Both shares matched the standalone sizes minus half the link savings rounded up to the byte at 0, 3, 4, and 99 bytes saved.",
+    "fingerprint": "9216d8eac51f6683e5f8b15fff46ae9c4ff7eaae2fd6f7c1cba392b5df4e857e"
   },
   "reset.background": {
     "assessment": "supported",

@@ -967,7 +967,10 @@ fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
 }
 
 // spec[impl session.grid.activity]
-fn session_status<'a>(state: &'a TuiState, row: &PresentedSessionRow) -> (&'a str, Color) {
+pub(crate) fn session_status<'a>(
+    state: &'a TuiState,
+    row: &PresentedSessionRow,
+) -> (&'a str, Color) {
     use vapor_proto::{AttentionKind, TaskState};
     let task = &row.task;
     if row.bucket == vapor_app_core::SessionBucket::NeedsYou

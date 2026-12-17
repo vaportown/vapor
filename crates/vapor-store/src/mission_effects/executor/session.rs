@@ -26,7 +26,7 @@ impl VaporStore {
         inner.conn.with_tx(|conn| {
             let rows = conn.query_cached(
                 "SELECT e.target,e.generation,e.once_key,a.claim,e.claim,a.claim_state,a.status,
-                 c.name,c.generation,e.args FROM mission_effects e JOIN mission_actors a ON a.id=e.mission
+                 c.name,c.generation,e.args,a.definition_hash,a.definition_owner_rev FROM mission_effects e JOIN mission_actors a ON a.id=e.mission
                  LEFT JOIN mission_children c ON c.mission=e.mission AND c.child='session/'||e.target
                  WHERE e.mission=?1 AND e.key=?2 AND e.command='session.start@1' AND e.state='planned'
                  AND a.origin_host=?3",
@@ -107,11 +107,21 @@ impl VaporStore {
                     at.saturating_sub(3600).into(),
                 ],
             )?;
-            if usage[0].get_u64(2) >= policy.starts_per_hour {
+            // Resolve the actor pin under this same immediate transaction. A
+            // control committed after selection must also bind a waiting start.
+            let Some(limit) = super::super::limits::ceiling(
+                conn, &effect.mission, row.text(10), row.get_u64(11)
+            )? else {
+                effect.fail(conn, "settings", at)?;
+                return Ok(false);
+            };
+            if usage[0].get_u64(2) >= limit.starts_per_hour(policy.starts_per_hour) {
                 effect.fail(conn, "rate", at)?;
                 return Ok(false);
             }
-            if usage[0].get_u64(0) >= policy.max_parallel || usage[0].get_u64(1) >= policy.unattended {
+            if usage[0].get_u64(0) >= limit.max_parallel(policy.max_parallel)
+                || usage[0].get_u64(1) >= policy.unattended
+            {
                 defer(conn, effect, "waiting_slot", at)?;
                 return Ok(false);
             }
