@@ -48,6 +48,14 @@ In [Vapor for Mac](https://vapor.town/download), open **Sessions** in the footer
 
 To reuse a draft, choose **New session** and type your prompt. With an unsent text prompt and no attachments, **New Mission** copies the text into the brief. The original draft stays in place. If you attach a file or change the text while the host loads, the brief opens blank.
 
+## Keep a running session
+
+On a host that offers [kept Missions](mission-actor.md#keep-a-running-session), open `vapor tui` outside a session. In **Sessions**, open the running session and press **F8 Keep Mission**. Check the host and session, then press **Ctrl+S**. The session keeps its ID, Trail and journal. Vapor starts no new work.
+
+To send new work to a kept Mission, press **n**, type a prompt without attachments and press **F8 Kept Mission**. Use the arrows to select a Mission and press **Enter** to review it. Check its ID, project and prompt. **Esc** returns to the draft. **Ctrl+S** asks the host to start a separate session in that Mission. A queued prompt can wait for capacity.
+
+If the Mission changed, press **r** to refresh and choose again. If the host’s reply is missing, **Ctrl+S Retry** repeats the same request. After **Esc**, use **F8** to reopen the review. While the prompt is unconfirmed, **Enter** cannot send it as a new session. If you lose access, check the Mission and edit the draft before sending again.
+
 ## Decide when to return
 
 | If you want the agent to return… | Choose |

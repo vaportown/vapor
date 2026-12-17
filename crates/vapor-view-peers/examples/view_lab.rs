@@ -3,7 +3,8 @@
 
 //! Build the offscreen Browser fixture with
 //! `cargo build -p vapor-view-peers --example view_lab`.
-//! The test process owns both peers. Only frames and input cross its pipes.
+//! The test process owns both peers. The pipes carry frames, input, and
+//! the connected peers' DTLS fingerprint digests for the binding test.
 
 #[path = "../tests/common/lab.rs"]
 mod lab;

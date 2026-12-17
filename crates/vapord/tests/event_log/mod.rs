@@ -320,6 +320,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     }
     if cfg!(feature = "paired-session-input") {
         expected.push(vapor_proto::session_input::paired::FEATURE);
+        expected.push("sessions-paired-while-shared-v1");
     }
     let mut actual: Vec<_> = meta.features.iter().map(|f| f.name.as_str()).collect();
     actual.sort_unstable();

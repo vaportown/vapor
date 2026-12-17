@@ -993,6 +993,10 @@ async fn meta(
                 name: vapor_proto::session_input::paired::FEATURE.into(),
                 levels: Vec::new(),
             });
+            meta.features.push(vapor_events::Feature {
+                name: crate::session_views::WHILE_SHARED_FEATURE.into(),
+                levels: Vec::new(),
+            });
         }
         if state.database_path().is_some() {
             meta.features.push(vapor_events::Feature {
@@ -1067,10 +1071,22 @@ async fn meta(
             levels: Vec::new(),
         });
     }
-    if state
-        .vapor_store()
-        .is_ok_and(|db| db.mission_shadow_enabled())
-    {
+    let local = state.clone();
+    let (shadow, effects) = crate::blocking::run(move || {
+        local
+            .vapor_store()
+            .map(|db| (db.mission_shadow_enabled(), db.mission_effects_enabled()))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    if effects && matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        meta.features.push(vapor_events::Feature {
+            name: vapor_proto::missions::local::FEATURE.into(),
+            levels: Vec::new(),
+        });
+    }
+    if shadow {
         meta.features.push(vapor_events::Feature {
             name: "missions".into(),
             levels: vec!["shadow".into()],
@@ -1323,6 +1339,30 @@ pub(crate) mod tests {
             map.append(*name, HeaderValue::from_str(value).unwrap());
         }
         map
+    }
+
+    // spec[verify naming.compat.features]
+    #[tokio::test]
+    async fn while_shared_is_a_local_person_capability_only() {
+        let home = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+        for rule in [
+            HostRule::Socket,
+            HostRule::Loopback(7845),
+            HostRule::Remote,
+            HostRule::Relay,
+        ] {
+            let Json(reply) = meta(State(state.clone()), axum::Extension(rule), false).await;
+            assert_eq!(
+                reply
+                    .features
+                    .iter()
+                    .any(|f| f.name == crate::session_views::WHILE_SHARED_FEATURE),
+                cfg!(feature = "paired-session-input")
+                    && matches!(rule, HostRule::Socket | HostRule::Loopback(_))
+            );
+        }
     }
 
     #[test]

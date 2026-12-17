@@ -179,9 +179,15 @@ fn enroll_one(
                     generation.into(),
                 ],
             )?;
+            // Only a temporary Mission follows the lifetime of its session.
+            // A resumed child cannot undo a person's pause or end a kept Mission.
             conn.execute_cached(
-                "UPDATE mission_actors SET revision=revision+1,status=?2,outcome=?3,ended_at=?4,
-                updated=?5 WHERE id=?1",
+                "UPDATE mission_actors SET revision=revision+1,
+                    status=CASE WHEN kept=0 THEN ?2 ELSE status END,
+                    outcome=CASE WHEN kept=0 THEN ?3 ELSE outcome END,
+                    ended_at=CASE WHEN kept=0 THEN ?4 ELSE ended_at END,
+                    updated=CASE WHEN kept=0 THEN ?5 ELSE max(updated,?5) END
+                 WHERE id=?1",
                 &[
                     mission.as_str().into(),
                     if outcome.is_some() { "ended" } else { "active" }.into(),

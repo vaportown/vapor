@@ -522,7 +522,7 @@ impl TuiState {
     }
 
     pub(crate) fn original_button(&self, frame: &mut Frame, border: Rect) {
-        if self.current_turn().is_none() {
+        if !self.detail_buttons() || self.current_turn().is_none() {
             return;
         }
         let label = if self.current_original().is_some() {
@@ -563,6 +563,8 @@ impl TuiState {
             .report
             .as_ref()
             .and_then(|r| r.attachments.get(reading.index));
+        let buttons = self.detail_buttons();
+        let keys = self.detail_shortcuts();
         // On a short terminal prioritize the attachment and one line of
         // the response. The bottom border can hold its controls.
         if area.height >= 3 || (area.height == 2 && item.is_none()) {
@@ -573,6 +575,8 @@ impl TuiState {
         let Some((report, body)) = reading.report.as_ref().zip(reading.body.as_ref()) else {
             if reading.loading {
                 frame.render_widget(Line::styled("Opening original…", muted), area);
+            } else if !buttons {
+                frame.render_widget(Line::styled("Original unavailable", muted), area);
             } else {
                 let status = match area.width {
                     30.. => "Original unavailable · ",
@@ -580,8 +584,14 @@ impl TuiState {
                     _ => "",
                 };
                 frame.render_widget(Line::styled(status, muted), area);
-                let rect = Rect::new(area.x + status.chars().count() as u16, area.y, 7, 1);
-                frame.render_widget(Line::styled("r Retry", accent), rect.intersection(area));
+                let label = if keys { "r Retry" } else { "Retry" };
+                let rect = Rect::new(
+                    area.x + status.chars().count() as u16,
+                    area.y,
+                    label.len() as u16,
+                    1,
+                );
+                frame.render_widget(Line::styled(label, accent), rect.intersection(area));
                 if rect.right() <= area.right() {
                     self.record(rect, WidgetId::RetryOriginal(Arc::clone(&reading.query)));
                 }
@@ -619,7 +629,13 @@ impl TuiState {
             let preview = reading.preview.as_deref();
             let compact = area.width < 32;
             let gap = if compact { " " } else { "  " };
-            let next = if compact { "[]" } else { "[] Next" };
+            let next = if !keys {
+                "Next"
+            } else if compact {
+                "[]"
+            } else {
+                "[] Next"
+            };
             let diagram = item.kind == "diagram";
             let missing = matches!(preview, Some(Preview::Missing));
             let save = if missing
@@ -640,6 +656,16 @@ impl TuiState {
                 "m View"
             } else {
                 "m Preview"
+            };
+            let save = if keys {
+                save
+            } else {
+                save.trim_start_matches("s ")
+            };
+            let open = if keys {
+                open
+            } else {
+                open.trim_start_matches("m ")
             };
             let hint = match preview {
                 Some(Preview::Image { pixels, .. }) if area.height >= 3 => {
@@ -662,7 +688,16 @@ impl TuiState {
                 _ if item.kind != "image" && !diagram => save.to_owned(),
                 _ => format!("{open}{gap}{save}"),
             };
-            let controls = if count > 1 {
+            let controls = if !buttons
+                && reading.media.is_none()
+                && !matches!(preview, Some(Preview::Saved(_)))
+            {
+                if matches!(preview, Some(Preview::Unsupported)) {
+                    "No preview".to_owned()
+                } else {
+                    String::new()
+                }
+            } else if buttons && count > 1 {
                 format!("{next}{gap}{hint}")
             } else {
                 hint
@@ -692,14 +727,14 @@ impl TuiState {
                     }
                 }
             };
-            if count > 1 {
+            if buttons && count > 1 {
                 button(next, ']');
             }
-            if reading.media.is_none() && !matches!(preview, Some(Preview::Saved(_))) {
+            if buttons && reading.media.is_none() && !matches!(preview, Some(Preview::Saved(_))) {
                 button(open, 'm');
                 button(save, 's');
             }
-            if area.height > 1 {
+            if !controls.is_empty() && area.height > 1 {
                 area.y += 1;
                 area.height -= 1;
             }
@@ -716,21 +751,24 @@ impl TuiState {
             );
             return true;
         }
-        if area.height >= 2
+        if buttons
+            && area.height >= 2
             && area.width >= 12
             && self.can_pin_reference()
             && let Some(file) = reading.files.get(reading.file_index)
         {
             let mut chip = Rect::new(area.x, area.y, area.width.min(20), 1);
-            let label = format!("f Pin file …{}", &file[file.len() - 8..]);
+            let action = if keys { "f Pin file" } else { "Pin file" };
+            let label = format!("{action} …{}", &file[file.len() - 8..]);
             frame.render_widget(Line::styled(label, accent), chip);
             self.record(chip, WidgetId::DetailPage(Key::Char('f')));
             if reading.files.len() > 1 && area.width > 24 {
                 chip.x += 21;
                 chip.width = (area.width - 21).min(17);
+                let next = if keys { "F6 Next" } else { "Next" };
                 frame.render_widget(
                     Line::styled(
-                        format!("F6 Next {}/{}", reading.file_index + 1, reading.files.len()),
+                        format!("{next} {}/{}", reading.file_index + 1, reading.files.len()),
                         accent,
                     ),
                     chip,
@@ -741,7 +779,8 @@ impl TuiState {
             area.height -= 1;
         }
         // spec[impl library.reader.chip]
-        if area.height >= 2
+        if buttons
+            && area.height >= 2
             && area.width >= 12
             && self.can_open_reading_chip()
             && let Some(chip) = reading.readings.get(reading.reading_index)

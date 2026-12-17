@@ -65,6 +65,126 @@ fn panel_with_review(mission: bool) -> (TuiState, Instant, Panel) {
     (state, now, panel)
 }
 
+// spec[verify ui.focus.navigation] spec[verify field.tab.several]
+#[test]
+fn panel_keys_return_to_the_same_tab_and_leave_the_title_to_the_editor() {
+    use super::scrolling::screen;
+    use KeyCode::{Char, Delete, Esc, F};
+    for mission in [false, true] {
+        let (mut state, now, _) = panel_with_review(mission);
+        let width = if mission { 128 } else { 30 };
+        state.set_terminal_width(width);
+        let before = screen(&state, width, 22);
+        assert!(
+            before.contains("? Keys") && before.contains("Esc back"),
+            "{before}"
+        );
+        if mission {
+            state.handle_key(F(1));
+        } else {
+            assert!(before.contains("v Session"), "{before}");
+            click_label(&mut state, &before, "? Keys");
+        }
+        let guide = checkpoint(
+            &state,
+            width,
+            if mission {
+                "keys-panel-wide.svg"
+            } else {
+                "keys-panel.svg"
+            },
+        );
+        for hint in [
+            "Space collapse",
+            "-/= resize",
+            "F2 rename",
+            "p pin or unpin",
+            "[/] move",
+            "Del close",
+            "+ then d",
+            "Esc back",
+        ] {
+            assert!(guide.contains(hint), "{hint} missing in {guide}");
+        }
+        assert!(guide.contains(if mission {
+            "v return to Mission"
+        } else {
+            "v return to session"
+        }));
+        assert!(!guide.contains("New prompt") && !guide.contains("Care for the guides"));
+        for key in [Delete, Char('p'), F(2), Char('+'), Char('d')] {
+            assert_eq!(state.handle_key(key), None);
+        }
+        click_label(&mut state, &guide, "Esc back");
+        state.handle_key(Delete);
+        state.handle_key(Char('p'));
+        assert!(state.panel_request(now, true).is_none());
+        assert_eq!(screen(&state, width, 22), before);
+        state.handle_key(F(2));
+        state.paste_reading("Review");
+        click_label(&mut state, &before, "? Keys");
+        state.handle_modified_key(Char('?'), KeyModifiers::SHIFT);
+        state.handle_key(F(1));
+        let draft = if mission {
+            chapter_frame_at(&state, width)
+        } else {
+            checkpoint(&state, width, "keys-panel-title.svg")
+        };
+        assert!(
+            draft.contains("Review?") && !draft.contains("? Keys"),
+            "{draft}"
+        );
+        state.handle_key(Esc);
+        let back = screen(&state, width, 22);
+        assert_eq!(back, before);
+        state.handle_modified_key(Char('?'), KeyModifiers::SHIFT);
+        assert_eq!(screen(&state, width, 22), guide.trim_end_matches('\n'));
+        assert!(!screen(&state, 30, 8).contains("+ then d"));
+        state.handle_key(KeyCode::End);
+        assert!(screen(&state, 30, 8).contains("+ then d"));
+        state.handle_key(Esc);
+        assert_eq!(screen(&state, width, 22), before);
+        state.handle_key(Char('+'));
+        state.handle_key(Char('?'));
+        assert_eq!(state.handle_key(Char('d')), Some(TuiAction::OpenPanelDocs));
+        assert!(state.panel_request(now, true).is_none());
+    }
+}
+
+// spec[verify field.tab.several] spec[verify field.agent.tabs+2]
+#[test]
+fn panel_keys_never_apply_a_buffered_edit_to_a_replacement_tab() {
+    use super::scrolling::screen;
+    let (mut state, now, mut panel) = panel_with_review(false);
+    state.set_terminal_width(30);
+    let ready = screen(&state, 30, 22);
+    state.handle_key(KeyCode::Char('?'));
+    let guide = screen(&state, 30, 22);
+    let later = now + Duration::from_secs(6);
+    let refresh = state.panel_request(later, true).unwrap();
+    assert!(matches!(&*refresh, Request::Read(_)));
+    panel.revision += 1;
+    panel.tabs[0].id = "new".into();
+    panel.tabs[0].title = "Reference".into();
+    panel.tabs[0].app = App::Browser;
+    panel.focus = Some("new".into());
+    state.finish_panel(&refresh, Some(Answer::Panel(panel.clone())));
+    assert_eq!(screen(&state, 30, 22), guide);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Delete);
+    click_label(&mut state, &ready, "F2 Rename");
+    assert!(state.panel_request(later, true).is_none());
+    let current = screen(&state, 30, 22);
+    assert!(
+        current.contains("Reference") && current.contains("? Keys"),
+        "{current}"
+    );
+    state.handle_key(KeyCode::Char('p'));
+    let edit = state.panel_request(later, true).unwrap();
+    panel.tabs[0].pinned = false;
+    assert_eq!(&*edit, &Request::Set(panel));
+}
+
 // spec[verify field.tab.several] spec[verify field.agent.tabs+2]
 #[test]
 fn rename_the_same_tab_after_a_conflict_and_reconcile_a_lost_reply_once() {

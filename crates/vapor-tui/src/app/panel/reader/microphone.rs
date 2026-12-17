@@ -38,7 +38,7 @@ impl Microphone {
         if self.active() {
             "Starting microphone · F2 stop".into()
         } else {
-            "F2 record · up to 2 min per segment".into()
+            "F2 record · 2 min per segment".into()
         }
     }
     pub(super) fn preview(&self) -> Option<&str> {

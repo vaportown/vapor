@@ -29,6 +29,14 @@ A page holds up to 50 of at most 256 reviewed sources. A stale cursor takes the 
 
 On a signed-in host, the local person can create a separate view for an active iOS device paired under the same sign-in. Send the local person request to `POST /v2/session-views/create-paired` with `host_id`, `project`, `instance_id` and the phone’s `device_id`. Review, admit, forget and revoke rows through the same local routes. A new grant starts empty. The host checks the issuer and both currently paired devices. Copy only the returned public locator to the phone. It contains the version, issuer, audience, host and grant ID.
 
+A reusable view stays available when you forget its last row. To end a new view with that row, first check local host metadata for `sessions-paired-while-shared-v1`. If present, wrap the usual `create-paired` request in a single `while_shared` field.
+
+```json
+{"while_shared":{"host_id":"studio","project":"books","instance_id":"sessions","device_id":"phone"}}
+```
+
+When the person forgets a row, the host also retires this grant if no rows remain. A pending review keeps the grant open. If creation or review stops before admission, revoke the new view with its original grant ID. Older hosts reject the wrapper. Check sharing after a lost reply before issuing another request.
+
 The phone opens the locator with its own signed-in device credential. The relay routes only the typed Sessions read and subscription to the selected online host. Each request checks the issuing identity, host connection, receiving phone and reviewed grant. Sessions labels, source membership and host reader credentials stay out of cloud storage. Without the supported paired reader on the chosen host and relay, the phone cannot open the view.
 
 ## Restoring the host

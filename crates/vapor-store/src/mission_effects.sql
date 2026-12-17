@@ -1,6 +1,12 @@
 -- Copyright 2026 XTE Industries LLC
 -- SPDX-License-Identifier: FSL-1.1-MIT
 
+-- The local person pages only kept root actors and their current session.
+CREATE INDEX IF NOT EXISTS mission_actor_kept_page ON mission_actors(origin_host,id)
+    WHERE kept=1 AND parent='root' AND v1_ledger IS NULL;
+CREATE INDEX IF NOT EXISTS mission_child_current_session ON mission_children(mission,child)
+    WHERE kind='session' AND status IN ('starting','running','paused');
+
 CREATE TABLE IF NOT EXISTS mission_effects (
     mission TEXT NOT NULL, key TEXT NOT NULL, claim INTEGER NOT NULL, step INTEGER NOT NULL,
     idx INTEGER NOT NULL, command TEXT NOT NULL, class TEXT NOT NULL, args TEXT NOT NULL,
