@@ -32,7 +32,10 @@ pub(super) struct Activity {
 
 impl Activity {
     pub(super) fn start(&mut self, state: &mut TuiState, host: &str, handle: &Handle) {
-        if self.pending.0.is_some() || self.started.is_some_and(|s| s.elapsed() < INTERVAL) {
+        if !vapor_os::codex::ACTIVE_ROLLOUT_SUPPORTED
+            || self.pending.0.is_some()
+            || self.started.is_some_and(|s| s.elapsed() < INTERVAL)
+        {
             return;
         }
         let Some(read) = state.begin_tool_read(host) else {

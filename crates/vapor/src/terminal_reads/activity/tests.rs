@@ -44,6 +44,19 @@ async fn measured(
 async fn a_local_client_must_own_the_same_rollout_and_turn_throughout_the_read() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
+    if !vapor_os::codex::ACTIVE_ROLLOUT_SUPPORTED {
+        assert!(
+            active_rollout(
+                std::process::id(),
+                &home,
+                THREAD,
+                1024,
+                Instant::now() + WINDOW
+            )
+            .is_none()
+        );
+        return;
+    }
     let root = home.join("sessions/2026/12/17");
     fs::create_dir_all(&root).unwrap();
     let file = root.join(format!("rollout-2026-12-17T12-34-56-{THREAD}.jsonl"));
