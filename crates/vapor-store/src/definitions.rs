@@ -4,15 +4,14 @@
 //! Definitions in `vapor.db`: content-addressed documents, each owner's append-only
 //! version history, and each owner's newest version.
 //!
-//! This is a stand-in for the kernel's definition store, with exactly its columns, so
-//! the kernel adopts these rows as they are. Today only the host's global definition is
-//! written, by the `routing.scoped` switch. Host-local: nothing here feeds the
-//! replication outbox.
+//! This uses the kernel's columns so the kernel can adopt these rows as they are.
+//! The `routing.scoped` switch writes the host's global definition. A local Mission
+//! can own a reviewed limit. Neither operation feeds the replication outbox.
 //!
 //! No retention applies yet: every version and its diff is kept. While the switch carries
 //! today's files, each save that changes them adds a version (an unchanged save adds
 //! none). The kernel's store brings retention and the size checks it enforces itself;
-//! here the one caller canonicalizes and bounds what it writes.
+//! each caller canonicalizes and bounds what it writes.
 
 use sha2::{Digest, Sha256};
 
@@ -122,61 +121,77 @@ impl VaporStore {
         &self,
         new: &NewDefinitionVersion<'_>,
     ) -> Result<Option<DefinitionHead>, String> {
-        if new.reason.chars().count() > MAX_REASON_CHARS {
-            return Err(format!(
-                "a version's reason is at most {MAX_REASON_CHARS} characters"
-            ));
-        }
-        let hash = definition_hash(new.body);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
-            let current = head(conn, new.owner)?;
-            if current.as_ref().map(|h| h.revision) != new.expected_revision {
-                return Ok(None);
-            }
-            let revision = new.expected_revision.map_or(1, |r| r + 1);
-            conn.execute(
-                "INSERT OR IGNORE INTO definitions (hash, kind, body, bytes, created) \
-                 VALUES (?1, 'definition', ?2, ?3, ?4)",
-                &[
-                    hash.as_str().into(),
-                    new.body.to_vec().into(),
-                    (new.body.len() as u64).into(),
-                    new.created.into(),
-                ],
-            )?;
-            conn.execute(
-                "INSERT INTO definition_versions (owner, revision, hash, parent_hash, author, \
-                 author_session, cause, reason, diff, decision, created) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                &[
-                    new.owner.into(),
-                    revision.into(),
-                    hash.as_str().into(),
-                    current.map(|h| h.hash).into(),
-                    new.author.into(),
-                    new.author_session.map(str::to_owned).into(),
-                    new.cause.into(),
-                    new.reason.into(),
-                    new.diff.map(str::to_owned).into(),
-                    new.decision.map(str::to_owned).into(),
-                    new.created.into(),
-                ],
-            )?;
-            conn.execute(
-                "INSERT INTO definition_heads (owner, revision, hash) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT(owner) DO UPDATE SET revision = excluded.revision, hash = excluded.hash",
-                &[new.owner.into(), revision.into(), hash.as_str().into()],
-            )?;
-            Ok(Some(DefinitionHead {
-                owner: new.owner.to_owned(),
-                revision,
-                hash: hash.clone(),
-                cause: new.cause.to_owned(),
-                body: new.body.to_vec(),
-            }))
-        })
+        guard.conn.with_tx(|conn| append_in_tx(conn, new))
     }
+}
+
+/// The Mission control and its new immutable version must commit together.
+pub(crate) fn append_in_tx(
+    conn: &SqliteConn,
+    new: &NewDefinitionVersion<'_>,
+) -> Result<Option<DefinitionHead>, String> {
+    if new.reason.chars().count() > MAX_REASON_CHARS {
+        return Err(format!(
+            "a version's reason is at most {MAX_REASON_CHARS} characters"
+        ));
+    }
+    let hash = definition_hash(new.body);
+    let current = head(conn, new.owner)?;
+    if current.as_ref().map(|h| h.revision) != new.expected_revision {
+        return Ok(None);
+    }
+    let revision = new.expected_revision.map_or(1, |r| r + 1);
+    let inserted = conn.execute(
+        "INSERT INTO definitions (hash, kind, body, bytes, created) \
+         VALUES (?1, 'definition', ?2, ?3, ?4) ON CONFLICT(hash) DO NOTHING",
+        &[
+            hash.as_str().into(),
+            new.body.to_vec().into(),
+            (new.body.len() as u64).into(),
+            new.created.into(),
+        ],
+    )?;
+    // Owners share immutable documents. A damaged row at the expected hash
+    // must never become another owner's newly approved version.
+    if inserted == 0
+        && conn.query(
+            "SELECT 1 FROM definitions WHERE hash=?1 AND kind='definition' AND body=?2 AND bytes=?3",
+            &[hash.as_str().into(), new.body.to_vec().into(), (new.body.len() as u64).into()],
+        )?.is_empty()
+    {
+        return Err("stored definition differs from the reviewed document".into());
+    }
+    conn.execute(
+        "INSERT INTO definition_versions (owner, revision, hash, parent_hash, author, \
+         author_session, cause, reason, diff, decision, created) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        &[
+            new.owner.into(),
+            revision.into(),
+            hash.as_str().into(),
+            current.map(|h| h.hash).into(),
+            new.author.into(),
+            new.author_session.map(str::to_owned).into(),
+            new.cause.into(),
+            new.reason.into(),
+            new.diff.map(str::to_owned).into(),
+            new.decision.map(str::to_owned).into(),
+            new.created.into(),
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO definition_heads (owner, revision, hash) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(owner) DO UPDATE SET revision = excluded.revision, hash = excluded.hash",
+        &[new.owner.into(), revision.into(), hash.as_str().into()],
+    )?;
+    Ok(Some(DefinitionHead {
+        owner: new.owner.to_owned(),
+        revision,
+        hash: hash.clone(),
+        cause: new.cause.to_owned(),
+        body: new.body.to_vec(),
+    }))
 }
 
 #[cfg(test)]

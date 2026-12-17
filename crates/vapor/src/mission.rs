@@ -39,6 +39,7 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission keep --json-stdin
   vapor mission kept [--after <mission-id>]
   vapor mission prompt <mission-id> --json-stdin
+  vapor mission limits <mission-id> --json-stdin
   vapor mission start --json-stdin
   vapor mission command <mission-id> --json-stdin
   vapor mission request <mission-id|root> <request-id>
@@ -55,6 +56,11 @@ session_id. Only the person outside a session can keep it. Save the returned
 Mission ID. Use kept to find its current revision. Send prompt with host_id,
 request_id, expected_revision and prompt to start a new child. Repeat the
 same input to recover a lost reply. Check request for the launch result.
+
+On a host offering local-mission-limit-preview-v1, use limits with action
+preview, host_id, expected_revision and a lower starts_per_hour. Check the
+limit and project. Use accept, discard or status with the same host_id
+and proposal_id. A confirmed lower ceiling cannot be raised here.
 
 Set VAPOR_HOST_ID when selecting a paired host. The command form accepts a
 MissionCommand with a request ID and expected revision for repeatable writes.";
@@ -313,7 +319,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         .transpose()?;
     let tail = args.get(1..).unwrap_or_default();
     use crate::client::encode_path_segment;
-    if matches!(cmd, "keep" | "kept" | "prompt") {
+    if matches!(cmd, "keep" | "kept" | "prompt" | "limits") {
         crate::client::require_person_context("Local Missions")?;
         if !std::env::var(crate::client::AUTH_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
         {
@@ -333,6 +339,10 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             Some(format!("/v2/missions/{}/prompt", encode_path_segment(id)))
         }
         ("prompt", _) => return Err("usage: vapor mission prompt <mission-id> --json-stdin".into()),
+        ("limits", [id, flag]) if flag == "--json-stdin" => {
+            Some(format!("/v2/missions/{}/limits", encode_path_segment(id)))
+        }
+        ("limits", _) => return Err("usage: vapor mission limits <mission-id> --json-stdin".into()),
         ("start", [flag]) if flag == "--json-stdin" => Some("/v2/missions".to_owned()),
         ("command", [id, flag]) if flag == "--json-stdin" => {
             Some(format!("/v2/missions/{}/commands", encode_path_segment(id)))

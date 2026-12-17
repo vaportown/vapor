@@ -95,6 +95,7 @@ pub mod automatic;
 pub mod browser;
 pub mod digest;
 mod executor;
+pub mod limits;
 pub(crate) mod local;
 mod retention;
 pub(crate) mod step;

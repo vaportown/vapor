@@ -18,6 +18,7 @@
       {"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}
     ],
     "field.tab.forum-pinned": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "files.preview.directory": [{"kind": "journey", "file": "vlint.journeys.json", "key": "browse-directory"}],
     "forum.page.diagrams": [{"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}],
     "forum.page.search": [{"kind": "journey", "file": "vlint.journeys.json", "key": "read-forum"}],
     "app.notes.open": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
@@ -51,6 +52,7 @@
       {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-terminal-mission"}
     ],
     "session.timeline.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "session.timeline.live-history": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "ui.focus.prompt": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "keyboard-focus"}

@@ -246,32 +246,52 @@ fn launch_policy(
     db: &VaporStore,
     project: Option<&str>,
 ) -> Result<Option<vapor_store::mission_effects::LaunchPolicy>, String> {
+    Ok(resolve_launch_policy(
+        db.mission_launch_definition(vapor_core::settings::MAX_DEFINITION_BYTES)?,
+        project,
+    ))
+}
+
+// Resolve the inherited limit with the same project and settings checks as dispatch.
+// The approved limit is a ceiling on top of this policy, never a wider override.
+pub(crate) fn preview_start_limit(
+    definition: vapor_store::mission_effects::LaunchDefinition,
+    project: Option<&str>,
+) -> Option<u64> {
+    let scoped = project.map(|p| format!("project/{}", p.strip_prefix("project/").unwrap_or(p)));
+    let policy = resolve_launch_policy(definition, scoped.as_deref())?;
+    Some(policy.starts_per_hour)
+}
+
+fn resolve_launch_policy(
+    definition: vapor_store::mission_effects::LaunchDefinition,
+    project: Option<&str>,
+) -> Option<vapor_store::mission_effects::LaunchPolicy> {
     use vapor_core::settings::{Layers, resolve};
     use vapor_store::mission_effects::LaunchDefinition;
     use vapor_store::mission_effects::LaunchPolicy;
-    let (hash, verified_bytes, document) =
-        match db.mission_launch_definition(vapor_core::settings::MAX_DEFINITION_BYTES)? {
-            LaunchDefinition::Invalid => return Ok(None),
-            LaunchDefinition::Missing => (None, 0, serde_json::Value::Null),
-            LaunchDefinition::Present { hash, body } => {
-                let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                    return Ok(None);
-                };
-                if doc.get("vapor").and_then(|v| v.as_str())
-                    != Some(vapor_core::settings::DEFINITION_FORMAT)
-                    || doc.get("vocabulary").and_then(|v| v.as_u64()) != Some(1)
-                    || !doc.get("settings").is_some_and(|v| v.is_object())
-                    || doc.get("projects").is_some_and(|v| !v.is_object())
-                {
-                    return Ok(None);
-                }
-                (Some(hash), body.len(), doc)
+    let (hash, verified_bytes, document) = match definition {
+        LaunchDefinition::Invalid => return None,
+        LaunchDefinition::Missing => (None, 0, serde_json::Value::Null),
+        LaunchDefinition::Present { hash, body } => {
+            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                return None;
+            };
+            if doc.get("vapor").and_then(|v| v.as_str())
+                != Some(vapor_core::settings::DEFINITION_FORMAT)
+                || doc.get("vocabulary").and_then(|v| v.as_u64()) != Some(1)
+                || !doc.get("settings").is_some_and(|v| v.is_object())
+                || doc.get("projects").is_some_and(|v| !v.is_object())
+            {
+                return None;
             }
-        };
+            (Some(hash), body.len(), doc)
+        }
+    };
     let section = project.and_then(|id| document["projects"].get(id));
     if section.is_some_and(|p| !p.is_object() || p.get("settings").is_some_and(|s| !s.is_object()))
     {
-        return Ok(None);
+        return None;
     }
     let project = section.and_then(|p| p.get("settings"));
     let built_in = serde_json::json!({"limits":{"max_parallel":1}});
@@ -282,7 +302,7 @@ fn launch_policy(
         ..Layers::default()
     });
     if !resolved.problems.is_empty() {
-        return Ok(None);
+        return None;
     }
     let number = |path: &str| {
         resolved
@@ -292,7 +312,7 @@ fn launch_policy(
     };
     let pin = resolved.value("/route/pin");
     let named = |key: &str| pin.and_then(|p| p[key].as_str()).map(str::to_owned);
-    Ok(Some(LaunchPolicy {
+    Some(LaunchPolicy {
         global_head: hash,
         verified_bytes,
         max_parallel: number("/limits/max_parallel"),
@@ -300,7 +320,7 @@ fn launch_policy(
         starts_per_hour: number("/limits/starts_per_hour"),
         harness: named("harness"),
         model: named("model"),
-    }))
+    })
 }
 
 async fn stop(

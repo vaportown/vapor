@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Commands for files kept by the local daemon.
+pub(crate) mod directory;
 pub(crate) mod panel;
 mod transport;
 
@@ -29,6 +30,8 @@ Use vapor files ls to check which files this session can read.
   vapor files meta <id>                     Show size, digest, name and type as JSON
   vapor files cat <id>
   vapor files preview --stdin               Check or read one block for a nearby Files preview
+  vapor files directory --stdin             Serve a read-only visit to this folder over JSON lines
+  vapor tui --directory                     Browse this folder without adding it to Vapor
   vapor files path <id>
   vapor files pin <id>
   vapor files unpin <id>
@@ -51,6 +54,7 @@ enum Action {
     Meta(FileId),
     Cat(FileId),
     Preview,
+    Directory,
     Path(FileId),
     Change(Method, FileId, &'static str),
     Status,
@@ -106,6 +110,7 @@ fn parse(args: &[String]) -> Result<Action, String> {
         [] | ["--help" | "-h" | "help"] => Ok(Action::Help),
         ["status"] => Ok(Action::Status),
         ["preview", "--stdin"] => Ok(Action::Preview),
+        ["directory", "--stdin"] => Ok(Action::Directory),
         ["export", "--to", dir] => Ok(Action::Export(dir.into())),
         ["add", file] => Ok(Action::Add(file.into(), file_type(Path::new(file)).0)),
         ["add", file, "--kind", k] => Ok(Action::Add(file.into(), kind(k)?)),
@@ -299,6 +304,9 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         println!("{HELP}");
         return Ok(0);
     }
+    if matches!(action, Action::Directory) {
+        return directory::serve().await;
+    }
     if matches!(action, Action::Preview) {
         use std::io::Read;
         crate::client::local_history_home("Nearby Files previews")?;
@@ -324,7 +332,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     }
     let client = Client::from_env().await?;
     match action {
-        Action::Help | Action::Preview => unreachable!(),
+        Action::Help | Action::Preview | Action::Directory => unreachable!(),
         Action::Add(path, kind) => {
             let name = path
                 .file_name()
@@ -440,6 +448,13 @@ mod tests {
     #[test]
     fn preview_uses_only_bounded_standard_input() {
         assert!(matches!(command("preview --stdin"), Ok(Action::Preview)));
+        assert!(matches!(
+            command("directory --stdin"),
+            Ok(Action::Directory)
+        ));
+        for bad in ["directory", "directory ..", "directory --stdin ./drafts"] {
+            assert!(command(bad).is_err());
+        }
         for invalid in [
             "preview",
             "preview /path",

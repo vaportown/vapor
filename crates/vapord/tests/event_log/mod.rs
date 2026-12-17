@@ -322,6 +322,9 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         expected.push(vapor_proto::session_input::paired::FEATURE);
         expected.push("sessions-paired-while-shared-v1");
     }
+    if vapor_os::import_file::directory::SUPPORTED {
+        expected.push("files-directory-person-v1");
+    }
     let mut actual: Vec<_> = meta.features.iter().map(|f| f.name.as_str()).collect();
     actual.sort_unstable();
     expected.sort_unstable();

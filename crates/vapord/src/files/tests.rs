@@ -6,6 +6,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 mod nearby;
+mod visit;
 #[cfg(feature = "paired-file-preview")]
 mod paired_files;
 

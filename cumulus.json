@@ -3281,7 +3281,7 @@
       "maxAgeDays": 120,
       "statement": "A person on the host can keep the selected session in place. A later prompt at the displayed Mission revision requests a separate child. Both requests survive a lost reply.",
       "sources": [
-        {"path": "crates/vapor/src/mission.rs", "range": {"start": "if matches!(cmd, \"keep\" | \"kept\" | \"prompt\") {", "end": "(\"prompt\", _) => return Err(\"usage: vapor mission prompt <mission-id> --json-stdin\".into()),"}},
+        {"path": "crates/vapor/src/mission.rs", "range": {"start": "if matches!(cmd, \"keep\" | \"kept\" | \"prompt\" | \"limits\") {", "end": "(\"prompt\", _) => return Err(\"usage: vapor mission prompt <mission-id> --json-stdin\".into()),"}},
         {"path": "crates/vapor-proto/src/missions/local.rs"},
         {"path": "crates/vapord/src/events_v2.rs", "line": "if effects && matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {"},
         {"path": "crates/vapord/src/mission_commands/kept.rs", "range": {"start": "pub(super) fn routes() -> Router<DaemonState> {", "end": "local(caller, target.host_id, Action::Prompt(mission, body)).await"}},
@@ -3297,6 +3297,28 @@
       "terms": ["local-session-keep-v1", "vapor mission keep", "vapor mission kept", "vapor mission prompt", "vlint walk keep-session"],
       "review": "Compare the session, wrapper and Mission IDs before and after Keep. Try stale and agent requests. Check the second prompt waits for capacity and that both admissions replay after restart.",
       "dependsOn": ["mission.admission"]
+    },
+    "mission.limits": {
+      "maxAgeDays": 120,
+      "statement": "A person on a test host can preview and confirm a lower hourly limit for a kept Mission. Accepted limits apply to waiting launches and survive restarts with editing disabled.",
+      "sources": [
+        {"path": "crates/vapor/src/mission.rs", "line": "(\"limits\", _) => return Err(\"usage: vapor mission limits <mission-id> --json-stdin\".into()),"},
+        {"path": "crates/vapord/Cargo.toml", "line": "mission-limit-preview = []"},
+        {"path": "crates/vapord/src/mission_shadow.rs", "range": {"start": "if cfg!(feature = \"mission-limit-preview\")", "end": "db.enable_mission_limit_edits()?;"}},
+        {"path": "crates/vapord/src/events_v2.rs", "line": "name: vapor_store::mission_effects::limits::FEATURE.into(),"},
+        {"path": "crates/vapord/src/mission_commands/kept.rs", "range": {"start": "Self::Limit(id, body) => db.mission_limit_request(", "end": "local(caller, target.host_id, Action::Limit(mission, body)).await"}},
+        {"path": "crates/vapord/src/mission_executor.rs", "range": {"start": "pub(crate) fn preview_start_limit(", "end": "Some(policy.starts_per_hour)"}},
+        {"path": "crates/vapor-store/src/mission_effects/limits.rs"},
+        {"path": "crates/vapor-store/src/mission_effects/limits/control.rs"},
+        {"path": "crates/vapor-store/src/mission_effects/executor/session.rs", "range": {"start": "let Some(limit) = super::super::limits::ceiling(", "end": "defer(conn, effect, \"waiting_slot\", at)?;"}},
+        {"path": "crates/vapor-store/src/definitions.rs", "range": {"start": "pub(crate) fn append_in_tx(", "end": "return Err(\"stored definition differs from the reviewed document\".into());"}},
+        {"path": "crates/vapor-store/src/mission_effects/adopt.rs", "range": {"start": "if row.get_string(5) != \"core/default.1\"", "end": "|| row.get_string(8) != \"core/default.1\"))"}},
+        {"path": "scripts/test-mission-limits.py"},
+        {"path": "vlint.journeys.json", "line": "\"run\":[\"python3\",\"scripts/test-mission-lifecycle.py\",\"--case\",\"limits\",\"target/debug\"],"}
+      ],
+      "mentions": ["vapor mission limits", "On a host offering local-mission-limit-preview-v1"],
+      "terms": ["mission-limit-preview", "vapor mission limits", "vlint walk mission-limits"],
+      "review": "Reject changes to the policy, owner, project, and revision after preview. Discard a proposal, repeat an acceptance, and check the next launch after disabling edits."
     },
     "mission.admission": {
       "maxAgeDays": 120,

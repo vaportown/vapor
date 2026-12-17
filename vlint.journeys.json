@@ -1,6 +1,22 @@
 {
   "version": 1,
   "journeys": {
+    "browse-directory": {
+      "title":"Browse one selected folder without adding it to Vapor",
+      "start":"Run vapor tui --directory from a synthetic folder. The local host confirms the person and the folder for one visit.",
+      "steps":[
+        {"action":"Read the top level at 30 columns.","expect":"Drafts and a PNG are available. The selection is read only.","image":"directory-root.svg"},
+        {"action":"Open Drafts with Enter and widen the window.","expect":"The folder contains a Markdown file. Escape leads back.","image":"directory-drafts.svg"},
+        {"action":"Open the file and narrow the window.","expect":"The preview shows the note with no edit or copy controls.","image":"directory-preview.svg"},
+        {"action":"Return to Drafts, return to the selected folder and press Down.","expect":"The host confirms both levels. The PNG is selected.","image":"directory-return.svg"},
+        {"action":"Click the PNG in a terminal without graphics support.","expect":"A cell image appears above the Back action.","image":"directory-image.svg"},
+        {"action":"Move focus away from the window.","expect":"The preview and its name disappear.","image":"directory-hidden.svg"},
+        {"action":"Return after the host withdraws access.","expect":"The visit ends. The terminal tells you how to select the folder again.","image":"directory-ended.svg"},
+        {"action":"Open a new visit and page through sixteen items.","expect":"The next page shows later items. The previous page is available.","image":"directory-page.svg"}
+      ],
+      "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/tests/documents/directory.rs","crates/vapor-tui/src/directory.rs","crates/vapor-tui/src/directory/viewer.rs","crates/vapor/src/file_cli/directory.rs","crates/vapor/src/file_cli/directory/visit.rs","crates/vapor/src/file_cli/directory/wire.rs","crates/vapord/src/files.rs","crates/vapor-os/src/import_file/directory.rs"]
+    },
     "keep-terminal-mission": {
       "title": "Keep a session and send new work to its Mission",
       "start": "Open a synthetic live session on the local host. The host offers kept Missions to the person.",
@@ -81,6 +97,18 @@
       ],
       "run":["python3","scripts/test-mission-lifecycle.py","--case","keep","target/debug"],
       "sources":["scripts/test-mission-keep.py","scripts/test-mission-lifecycle.py","crates/vapor/src/mission.rs","crates/vapord/src/mission_commands/kept.rs","crates/vapor-store/src/mission_effects/admission/keep.rs"]
+    },
+    "mission-limits": {
+      "title": "Review a lower hourly limit for a kept Mission",
+      "start": "A disposable local host runs a scripted session with the limit preview enabled.",
+      "steps": [
+        {"action":"Keep the session and preview a lower limit as the person on the host.","expect":"The preview shows the selected project and the hourly limit. The running session keeps its history."},
+        {"action":"Queue another session and try the earlier preview. Discard a fresh proposal.","expect":"The host rejects the stale approval and the discarded proposal. The second session waits for capacity."},
+        {"action":"Review and accept one start per hour. Repeat the acceptance and release the first session.","expect":"One control step records the change. One queued child starts."},
+        {"action":"Restart the host and check the receipt. Restart with editing disabled and request another child.","expect":"The receipt survives the first restart. The hourly limit blocks another start after the second restart."}
+      ],
+      "run":["python3","scripts/test-mission-lifecycle.py","--case","limits","target/debug"],
+      "sources":["scripts/test-mission-limits.py","scripts/test-mission-keep.py","scripts/test-mission-lifecycle.py","crates/vapor/src/mission.rs","crates/vapord/src/mission_commands/kept.rs","crates/vapor-store/src/mission_effects/limits.rs","crates/vapor-store/src/mission_effects/limits/control.rs","crates/vapor-store/src/mission_effects/executor/session.rs"]
     },
     "nearby-file-source": {
       "title": "Read a session file for a nearby preview",
@@ -225,6 +253,8 @@
         {"action":"Pause the Mission on the host while the guide is open. Press Esc and p before the workspace redraws.","expect":"The Mission stays paused. Only a new press after p resume appears can resume it."},
         {"action":"Read a session with pinned Notes at 30 columns.","expect":"The session owns n. The Meeting button remains clickable.","image":"keys-session.svg"},
         {"action":"Press v and click the previous New prompt button before the panel redraws.","expect":"Notes owns n. Pressing v returns to the session.","image":"keys-notes.svg"},
+        {"action":"Focus Forum in a session with only 30 columns and eight rows.","expect":"The header offers ? Keys and v Session. Each button works even without a footer.","image":"keys-session-short.svg"},
+        {"action":"Focus Forum in a Mission at the same size. Open and close the guide, then press v or click twice.","expect":"The header keeps ? Keys and v Mission. Both ways back leave focus on the Mission.","image":"keys-mission-short.svg"},
         {"action":"Focus the Forum tab of a session at 30 columns and click ? Keys.","expect":"The panel guide shows how to resize, collapse, rename, pin, move and close tabs. It points to the app documentation.","image":"keys-panel.svg"},
         {"action":"Try Delete in the guide and immediately after closing it. Press F2, paste Review and type a question mark.","expect":"The tab remains open. F1 leaves the title in the editor. Esc cancels and ? opens the guide again.","image":"keys-panel-title.svg"},
         {"action":"Press F1 with the Forum tab of a Mission focused at 128 columns.","expect":"The guide names the return key for the Mission. Esc returns to the tab, then + and d open app documentation.","image":"keys-panel-wide.svg"},
@@ -289,8 +319,15 @@
         {"action":"Press Escape.","expect":"The same chapter and both turn summaries return.","image":"chapter-return.svg"},
         {"action":"Press Tab and x to read the second turn, then receive a response for the first.","expect":"The reader rejects the mismatched response and offers to retry or collapse.","image":"chapter-stale.svg"},
         {"action":"Collapse, move right, and expand the current chapter.","expect":"The latest turn appears once.","image":"chapter-latest.svg"},
+        {"action":"Expand two turns in the latest chapter at 30 columns and eight rows.","expect":"The footer shows the earlier chapter, turn selection and original text controls.","image":"chapter-latest-short.svg"},
+        {"action":"Read that chapter after a newer chapter arrives. Follow each direction and return.","expect":"Both arrows remain available. Tab and x open the selected fourth turn.","image":"chapter-middle-short.svg"},
         {"action":"In a narrow terminal, select turn two of an earlier chapter and scroll to the end as a new summary arrives.","expect":"The reader stays on the same lines and x opens turn two after the host confirms the chapter.","image":"chapter-kept.svg"},
         {"action":"Close the original, widen the terminal and move right.","expect":"The current chapter shows the new result from the third size.","image":"chapter-advanced.svg"},
+        {"action":"Read the end of an older chapter at 30 columns and 8 rows.","expect":"Reading files stays above the selected second turn.","image":"chapter-live-reading.svg"},
+        {"action":"Receive an approval request without a new summary.","expect":"Approval replaces the activity. The turn and reading position stay put.","image":"chapter-live-approval.svg"},
+        {"action":"Open the second original and widen to 128 columns as a question arrives.","expect":"Question appears above the selected original without revealing the private request.","image":"chapter-live-question.svg"},
+        {"action":"Return to the older chapter while the session resumes.","expect":"Working replaces Question. Both turn summaries remain readable.","image":"chapter-live-resumed.svg"},
+        {"action":"Open the same turn, withdraw access to summaries and narrow to 30 columns.","expect":"The reader closes. A late summary restores neither the chapter nor its status line.","image":"chapter-live-withdrawn.svg"},
         {"action":"Open a Mission chapter, lose the reply while expanding it, and retry with a different Trail.","expect":"The reader offers a retry and hides both conversations.","image":"chapter-retry.svg"},
         {"action":"Retry when the original Trail returns.","expect":"The reader shows the original chapter again.","image":"chapter-recovered.svg"},
         {"action":"Attach a new session to the same row.","expect":"Editing files replaces Waiting. A late reply cannot restore the previous summary.","image":"summary-rebound.svg"},
@@ -336,7 +373,9 @@
         {"action":"Open a cited reply.","expect":"The chip offers a guide and another reference.","image":"chip-open.svg"},
         {"action":"Scroll to the end.","expect":"Guide and its source fit above the last line.","image":"chip-turn.svg"},
         {"action":"Click Guide.","expect":"Links offers a single Back control and the list. Pin and move shortcuts stay hidden.","image":"chip-reader.svg"},
-        {"action":"Choose Back.","expect":"The same reply and reading position return.","image":"chip-return.svg"},
+        {"action":"Press Space and shrink the terminal to 30 columns and eight rows.","expect":"The article folds away. The header keeps b Back available.","image":"chip-folded.svg"},
+        {"action":"Open ? Keys and press Esc.","expect":"The guide explains how to leave Links with b or v. A b queued before the next frame leaves Links in place.","image":"chip-folded-keys.svg"},
+        {"action":"Press b after folding or click Back with Links open.","expect":"Both return to the same reply and reading position.","image":"chip-return.svg"},
         {"action":"Press F7 and l before repaint, then widen.","expect":"Map stays selected and waits for another key to open.","image":"chip-wide.svg"},
         {"action":"Press l without host access.","expect":"Retry replaces the reading.","image":"chip-offline.svg"},
         {"action":"Reconnect and press r.","expect":"The cited PDF page opens.","image":"chip-pdf.svg"},

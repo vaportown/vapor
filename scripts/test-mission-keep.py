@@ -72,7 +72,7 @@ def harness(args, home):
         time.sleep(.05)
 
 
-def replay(directory, home, env, sock, host, profile, eventually, request):
+def replay(directory, home, env, sock, host, profile, eventually, request, limits=False):
     # The additional child uses the host's ordinary routine work route.
     (home / "fixture-model").write_text("claude-opus-4-6")
     # A prompt can mention another known project. The Mission already has its own project.
@@ -137,10 +137,16 @@ def replay(directory, home, env, sock, host, profile, eventually, request):
     eventually(lambda: api(home, "POST", "/v2/session-approval/read", subject)[0] == 200,
                "the first wrapper did not enroll", 16)
     original_wrapper = wrapper()
+    feature = "local-mission-limit-preview-v1"
+    assert (feature in [f["name"] for f in meta["features"]]) == limits
     attempt = home / "agent-request"
     prompt_path = f"/v2/missions/{mission}/prompt"
     checks = [["POST", "/v2/missions/keep", target], ["GET", "/v2/missions/kept", None],
               ["POST", prompt_path, {"request_id":"compare", "host_id":host, "expected_revision":1, "prompt":NEXT}]]
+    if limits:
+        checks.append(["POST",f"/v2/missions/{mission}/limits",
+                       {"action":"preview","host_id":host,"expected_revision":1,"starts_per_hour":1}])
+
     def assert_agent_refused(requests):
         status = home / "agent-status"
         status.unlink(missing_ok=True)
@@ -194,6 +200,10 @@ def replay(directory, home, env, sock, host, profile, eventually, request):
     row = kept()
     assert row["subject"] == subject
     assert cli("kept","--after",mission) == {"host_id":host,"missions":[],"next":None}
+    if limits:
+        test = Path(__file__).with_name("test-mission-limits.py")
+        edit = runpy.run_path(str(test))["Limit"](host, mission, cli, kept, read, starts, eventually)
+        edit.preview()
     command = {"request_id":"compare", "host_id":host, "expected_revision":row["revision"], "prompt":NEXT}
     for changed, expected in [({"host_id":"elsewhere"},404), ({"prompt":"  "},422), ({"prompt":"é"*4097},422),
                               ({"expected_revision":row["revision"]-1},409),({"harness":"override"},422)]:
@@ -210,6 +220,9 @@ def replay(directory, home, env, sock, host, profile, eventually, request):
     eventually(lambda: effect().get("reason") == "waiting_slot", "the second child did not wait for capacity", 15)
     os.kill(pid, 0)
     assert wrapper() == original_wrapper and starts() == live
+    if limits:
+        edit.confirm()
+        assert wrapper() == original_wrapper and starts() == live
     (home / "allow-checkpoint").touch()
     eventually(lambda: len(starts()) == 2, "next session did not launch", 24)
     _, other, other_session, other_native, _, later = starts()[1]
@@ -224,7 +237,12 @@ def replay(directory, home, env, sock, host, profile, eventually, request):
     assert len(starts()) == len((home / "wrappers").read_text().splitlines()) == 2
     assert steps()[:len(prior)] == prior and exchange() == receipt
     print("verified one new named child after capacity returned")
-    def recover():
+    def recover(disabled=False):
+        if disabled:
+            assert limits
+            assert feature not in [f["name"] for f in api(home,"GET","/v2/meta")[1]["features"]]
+            edit.reject_start()
+            return
         assert kept()["subject"] is None
         assert cli("keep", "--json-stdin", body=target) == result
         assert cli("prompt", mission, "--json-stdin", body=command) == accepted
@@ -233,4 +251,6 @@ def replay(directory, home, env, sock, host, profile, eventually, request):
         assert read("SELECT count(*) FROM mission_effects") == [(1,)]
         assert len(starts()) == 2 and exchange() == receipt
         print("recovered both replies after restart without a duplicate launch")
+        if limits:
+            edit.recover()
     return recover
