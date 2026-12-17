@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Cumulus 0.18.0 linked field.evidence to the guide and the host validator for one to eight observations. The accepted one-trail statement matched the index. In a disposable copy changing only the lock to dc685c7 passed the local scan but both --verify-pin and the historical check rejected it. Both guides and justfile use vlint 0.10.0. Ran the recipe body with Bash for all 22 terminal goals and for two named goals. An unknown goal failed. Inspected the four search and recovery checkpoints.",
-    "fingerprint": "bad4f5db90895363343c484465b812f7796dbff9a8676970e464ae9a483cf6e6"
+    "evidence": "Cumulus 0.18.0 traced field.evidence to docs/field-memory.md and verified the one-to-eight limit in vapor-store/src/field_memory.rs. The one-trail wording and accepted status match .spec/index.json. Substituting dc685c7 in a disposable copy passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and justfile use vlint 0.10.0. Ran the Bash recipe body for all 22 terminal goals, for two named goals and with an invalid goal. Verified the four search and recovery screens.",
+    "fingerprint": "1bdd3474465c9914f4a5a81c27689027d652b7ab8282702ac303db898be12b6a"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -446,14 +446,14 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "At f522a086 with the staged 0.7.55 runtime and pinned Trail 0.6.12, test-mission-lifecycle.py saved and retried a synthetic 7,300 second meeting. Its list omitted the transcript and the panel held the generic Meeting label with the note ID. A wrong host and a wrong session could not read it. Removal left no list entry and the read returned 404. The session CLI refused all five Notes operations before opening the socket. Title editing excludes the private library and routes only title keys while focused.",
-    "fingerprint": "13e43424172d38b7b7895a70406792299d06a509b03419b02d9121ecdb1a89dd"
+    "evidence": "The isolated 0.7.56 host and CLI with pinned Trail passed test-mission-lifecycle.py including test-panel-readers.py. A 7300-second transcript survived an exact retry. Metadata omitted the transcript and the tab used Meeting plus the note ID. A wrong host or session failed, and reading after removal returned 404. In a disposable home VAPOR_SESSION_ID blocked all five notes commands before transport. Checked the terminal Notes detail and library paths in the combined replay.",
+    "fingerprint": "49631ff2ee95016d617b5576a7e48dc80a9cd1c169be96766b6708bba79d4c01"
   },
   "notification.permission": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "For permission.rs blob fa9f17b3, scripts/test-session-approval.py verified a scoped one-time answer, rejection, expiry, stale and repeated answers, and a late approval after an interruption. The synthetic wrapper received no input and kept its approval settings. The old host refused without opening a request. The CLI tests rejected altered content, identity, deadline, and actions.",
-    "fingerprint": "13cdb62aa052df0b6f1a1a5f70d99449bb9de0537a08c8bffabbe163c142e74c"
+    "evidence": "In test-session-approval.py the 0.7.56 CLI, isolated host and synthetic wrapper verified expiry, Allow once, interruption and Reject once with distinct host and session bound records. An altered version failed with 409, the interrupted call left no typed input, and a later verdict did not create a second request. The compatibility run against 0.7.54 accepted the same form. Only Allow once returns 0.",
+    "fingerprint": "310488ffaedaaae657362baa61e33939c7c3253679d0047ad06b78cf920fadab"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -644,8 +644,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Ran the pinned vlint 0.10.0 find-session journey and the extracted session_list test. At 110 columns Search receipts appears under Needs you, before Working and Review sidebar. At 54 columns the detail shows the headline and prompt. An empty search hides both rows until Esc restores them. All four SVGs matched byte for byte with both output variables and with only the legacy destination available. Verified all three search mutation cases still exercise the moved test.",
-    "fingerprint": "a900c877d97b4704fab321323ddf55f8f2806494df0c83508159f7bc38c1d7a0"
+    "evidence": "Ran vlint 0.10.0 on all 22 terminal journeys and again on find-session and read-forum. The 110-column screen places Search receipts under Needs you above Review sidebar under Working. The 54-column detail shows the prompt and headline. A failed search hides both rows and Escape restores them. The four SVGs were byte-identical with both output variables set and with only RA_WALK_DIR, and the old destination stayed empty when VLINT_WALK_DIR was set.",
+    "fingerprint": "bcb81e2dfb4bac753b11fbe47f5f9c01451737a8c168fc4643e325c3d964fa39"
   },
   "trail.approvals": {
     "assessment": "supported",
