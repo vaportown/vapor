@@ -990,6 +990,12 @@ async fn meta(
                 levels: Vec::new(),
             });
         }
+        if state.database_path().is_some() {
+            meta.features.push(vapor_events::Feature {
+                name: crate::files::PREVIEW_FEATURE.into(),
+                levels: Vec::new(),
+            });
+        }
         if state.mission_checkpoint_reminders() {
             meta.features.push(vapor_events::Feature {
                 name: vapor_proto::session_approval::CHECKPOINT_FEATURE.into(),

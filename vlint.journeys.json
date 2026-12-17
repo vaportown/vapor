@@ -46,6 +46,16 @@
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
+    "nearby-file-source": {
+      "title": "Read a session file for a nearby preview",
+      "start": "An isolated host and a registered wrapper own a synthetic Markdown document and a one-pixel PNG.",
+      "steps": [
+        {"action":"Confirm a selection and request a block of the document and image.","expect":"Confirmation returns no content. The blocks match the originals byte for byte."},
+        {"action":"Change the wrapper or file digest and retry.","expect":"The host refuses both requests without returning any file content."}
+      ],
+      "run":["python3","scripts/test-session-approval.py","target/debug"],
+      "sources":["scripts/test-session-approval.py","crates/vapor/src/file_cli.rs","crates/vapord/src/files/nearby.rs","crates/vapor-files/src/preview.rs"]
+    },
     "mission-lifecycle": {
       "title": "Start a Mission and return after a Forum answer",
       "start": "A private temporary daemon owns a synthetic project, fixture provider, and real fuel ledger.",

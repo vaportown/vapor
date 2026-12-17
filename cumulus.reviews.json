@@ -134,8 +134,8 @@
   "files.session": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The wrapper import, session boundaries and host restart checks from 856eb0d5 still apply. Only the reply socket test changed. It now runs in an isolated process. All three local reply tests passed. A duplicate descriptor kept the socket in place until closed. The next launch reclaimed it and left other sockets and files intact.",
-    "fingerprint": "821ff9b217b94b5e930090bc935795aeaa09b80483772004b79965d703813008"
+    "evidence": "The private wrapper imported Markdown and PNG and read the exact stored content. The person-only preview source reconfirmed each current selection and refused a different wrapper or digest. A second session could not use the original ID. After restarting the host, the original session recovered access with its own credential. Separate unit checks revoked a grant between blocks and withheld a document whose later page failed screening.",
+    "fingerprint": "93eb9e6d59e756617738b0167804894929595572c9140281b2df23fd96268168"
   },
   "forum.claim": {
     "assessment": "supported",
