@@ -8,6 +8,8 @@ use ratatui::{Terminal, backend::TestBackend};
 mod generated_summary;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/mission_sessions.rs"]
+mod mission_sessions;
 #[path = "documents/reading_chips.rs"]
 mod reading_chips;
 #[path = "documents/scrolling.rs"]

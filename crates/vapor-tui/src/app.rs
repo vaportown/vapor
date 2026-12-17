@@ -7,6 +7,7 @@ pub(crate) mod chapters;
 pub(crate) mod guide;
 pub(crate) mod mission;
 pub mod mission_chat;
+pub(crate) mod mission_jump;
 mod navigation;
 pub mod original;
 pub mod panel;
@@ -1767,6 +1768,9 @@ impl TuiState {
             if key == KeyCode::Char('o') {
                 return self.open_in_rex();
             }
+            if key == KeyCode::Char('b') {
+                return self.mission_jump_key(key);
+            }
             if compact_reader && matches!(key, KeyCode::Up | KeyCode::Down) {
                 self.detail_reader
                     .wheel(if key == KeyCode::Up { -1 } else { 1 });
@@ -1857,6 +1861,7 @@ impl TuiState {
                     return None;
                 }
                 KeyCode::Char('c') if self.mission_detail => return self.continue_chat(),
+                KeyCode::Char('s') if self.mission_detail => return self.mission_jump_key(key),
                 KeyCode::Char('x') if self.mission_detail => {
                     let mission = self.missions.get(self.mission_selection)?;
                     if self.mission_reading.toggle_result(mission) {
@@ -1874,7 +1879,9 @@ impl TuiState {
                 KeyCode::Char('[') if !self.mission_detail && !self.mission_cursors.is_empty() => {
                     return Some(TuiAction::PreviousMissions);
                 }
-                KeyCode::Char('r') => return Some(TuiAction::LoadMissions),
+                KeyCode::Char('r') => {
+                    return self.mission_jump_key(key).or(Some(TuiAction::LoadMissions));
+                }
                 KeyCode::Char(c @ ('p' | 'w')) => {
                     let mission = self.missions.get(self.mission_selection)?;
                     let (_, _, action) = self

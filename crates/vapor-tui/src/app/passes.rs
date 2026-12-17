@@ -37,6 +37,9 @@ impl Request {
 pub struct Page {
     pub rows: Vec<String>,
     pub next: Option<String>,
+    /// The first run on the host's newest page. Pass IDs are random and
+    /// two launches can share a timestamp.
+    pub latest_run_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +50,7 @@ pub enum Failure {
 
 #[derive(Clone, Debug, Default)]
 pub struct History {
+    latest: Option<(Request, String)>,
     body: Document,
     index: RefCell<(usize, Vec<usize>)>,
     count: usize,
@@ -60,6 +64,11 @@ pub struct History {
 }
 
 impl History {
+    pub(super) fn latest_run(&self, mission: &Mission) -> Option<&str> {
+        let (page, run) = self.latest.as_ref()?;
+        page.matches(mission).then_some(run)
+    }
+
     pub fn clear(&mut self) {
         *self = Self {
             generation: self.generation.wrapping_add(1),
@@ -265,6 +274,12 @@ impl TuiState {
                 self.page_scroll.set(usize::MAX);
             }
             Direction::First => {}
+        }
+        if request.after.is_none() {
+            history.latest = page
+                .latest_run_id
+                .filter(|_| !page.rows.is_empty())
+                .map(|id| (request.clone(), id));
         }
         history.body = Document::default();
         history.count = 0;

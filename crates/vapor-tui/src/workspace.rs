@@ -1365,6 +1365,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     // spec[impl session.timeline.composer]
     // Reserve the reply below the conversation before laying out pinned tabs.
     let detail_area = state.reply_area(frame, detail_area);
+    let detail_area = state.mission_jump_area(frame, detail_area);
     let detail_area = state.panel_area(frame, detail_area);
     let title = session_title(state, t, S::SESSION_DETAIL_HEADER_VISUAL);
     let border = if layout.list.is_none() {
@@ -1531,6 +1532,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             MissionWake::Question { question_id } => format!("Forum question {question_id}"),
         };
         let area = state.chat_area(frame, area);
+        let area = state.mission_jump_area(frame, area);
         let area = state.panel_area(frame, area);
         let border = back_block(state, area, "", "‹ Missions");
         let inner = border.inner(area);

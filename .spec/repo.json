@@ -28,6 +28,7 @@
     ],
     "summary.media.context": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "summary.media.render": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "mission.reader.target": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
     "session.timeline.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "ui.focus.prompt": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},

@@ -30,6 +30,7 @@ fn page(first: usize, next: Option<&str>) -> Page {
             .map(|n| format!("Pass {n} · 0.25 used"))
             .collect(),
         next: next.map(str::to_owned),
+        latest_run_id: None,
     }
 }
 

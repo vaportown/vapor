@@ -122,7 +122,16 @@ fn pass_page(data: &Value, after: Option<&str>) -> Option<Page> {
         Value::String(id) if Some(id.as_str()) == last => Some(id.clone()),
         _ => return None,
     };
-    Some(Page { rows, next })
+    let latest_run_id = passes
+        .first()
+        .filter(|_| after.is_none())
+        .and_then(|pass| pass["id"].as_str())
+        .map(str::to_owned);
+    Some(Page {
+        rows,
+        next,
+        latest_run_id,
+    })
 }
 
 impl MissionPanel {
@@ -436,6 +445,19 @@ mod tests {
         let mut data = serde_json::json!({"passes":passes,"next_cursor":"p32"});
         data["passes"][31]["routes"] = Value::Array(routes);
         let page = pass_page(&data, None).unwrap();
+        assert_eq!(page.latest_run_id.as_deref(), Some("p1"));
+        assert!(
+            pass_page(&data, Some("prior"))
+                .unwrap()
+                .latest_run_id
+                .is_none()
+        );
+        assert!(
+            pass_page(&serde_json::json!({"passes":[]}), None)
+                .unwrap()
+                .latest_run_id
+                .is_none()
+        );
         assert_eq!(page.next.as_deref(), Some("p32"));
         assert_eq!(page.rows.len(), 32 + 128);
         assert_eq!(
