@@ -34,6 +34,25 @@
       "after": "The two minutes start when the wrapper types the message",
       "expect": ["messaging.fallback"]
     },
+    "messaging.reset-waiter": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": ".find(|reader| reader.current_record() == Some(record_id))",
+      "after": ".next()",
+      "expect": ["messaging.reset"],
+      "expectBroken": ["messaging.reset"]
+    },
+    "messaging.reset-waiter-owner": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": "Arc::ptr_eq(reader, &notice.recipient)",
+      "after": "true",
+      "expect": ["messaging.reset"]
+    },
+    "messaging.reset-waiter-control": {
+      "path": "crates/vapord/src/landing.rs",
+      "before": "struct WaitSignal(tokio::sync::watch::Sender<u64>);",
+      "after": "struct WaitSignal(tokio::sync::watch::Sender<u32>);",
+      "expect": []
+    },
     "messaging.reset-register": {
       "path": "crates/vapor-store/src/landings.rs",
       "before": "WHERE excluded.muted = 0",

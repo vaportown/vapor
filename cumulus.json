@@ -2242,7 +2242,7 @@
         {"path": "crates/vapord/src/landing.rs", "line": ".route(\"/v1/landings/wait\", post(register_wait))"},
         {"path": "crates/vapord/src/landing.rs", "line": ".route(\"/v1/landings/{id}/wait\", post(wait_poll))"},
         {"path": "crates/vapord/src/landing.rs", "range": {"start": "pub(crate) async fn register_waiting_landing(", "end": "crate::tokens::Writer::Person => (self.landing_session(&req), false),"}},
-        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let (merge_enabled, allow_upgrade) = (req.merge, req.upgrade_merge);", "end": ".landing_join_after_lookup(&new, forbid_foreign_session, now, recipient)"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "let (merge_enabled, allow_upgrade) = (req.merge, req.upgrade_merge);", "end": ".landing_join_after_lookup(&new, forbid_foreign_session, now, recipient.clone())"}},
         {"path": "crates/vapord/src/landing.rs", "line": "want_merge: req.merge,"},
         {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "if new.upgrade_merge && new.merge {", "end": "(new.id.to_owned(), true)"}},
         {"path": "crates/vapor-core/src/landing.rs", "range": {"start": "if self.phase == LandingPhase::Merging {", "end": "self.required_ready = ready;"}},
@@ -2641,12 +2641,15 @@
         {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn landing_recipient(&self, record: &str, wrapper: Option<&str>) -> Arc<LandingRecipient> {", "end": "let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];"}},
         {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "if let Some((session, wrapper)) = new.session {", "end": "Ok(LandingJoin::Joined(Box::new(row), created))"}},
         {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn inbox_reset(", "end": "pub fn inbox_reader_put(&self, wrapper_session: &str, now: u64) -> Result<(), String> {"}},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "fn holds(&self, notice: &HeldNotification) -> bool {", "end": "struct PendingNotify {"}},
+        {"path": "crates/vapord/src/landing.rs", "line": ".find(|reader| reader.current_record() == Some(record_id))"},
+        {"path": "crates/vapord/src/landing.rs", "range": {"start": "fn take_expired_waiter_notifications(&self, now: u64) -> Vec<(String, Vec<HeldNotification>)> {", "end": "fn next_held_waiter_expiry(&self) -> Option<u64> {"}},
         {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn inbox_put_checked(", "end": "pub fn inbox_claim("}}
       ],
       "targets": [
         {"path": "crates/vapor/src/guide.md", "quote": "If the wrapper reports that messages are paused", "context": "line"}
       ],
-      "review": "Test reset rejection on an older host, a successful reset with fresh traffic, a claim crossing a reset, a reset during registration, and a reset between publication and enqueue. Confirm earlier watches keep running."
+      "review": "Test reset rejection on an older host, a successful reset with fresh traffic, a claim crossing a reset, a reset during registration, and a reset between publication and enqueue. Check acknowledgment and expiry after a new registration. Confirm earlier watches keep running."
     },
     "messaging.fallback": {
       "maxAgeDays": 365,

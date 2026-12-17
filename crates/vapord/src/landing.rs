@@ -48,8 +48,8 @@ use vapor_proto::{
 };
 use vapor_store::VaporStore;
 use vapor_store::landings::{
-    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingRow,
-    LandingSave, NewLanding,
+    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingNotice,
+    LandingRecipient, LandingRow, LandingSave, NewLanding,
 };
 
 use crate::DaemonState;
@@ -866,7 +866,7 @@ const WAIT_POLL_MAX_MS: u64 = 15_000;
 #[derive(Clone)]
 struct WaiterLease {
     owner: crate::tokens::Writer,
-    bound_record: Option<String>,
+    recipient: Option<Arc<LandingRecipient>>,
     want_merge: bool,
     expires_at: u64,
     stale_sha: Option<String>,
@@ -875,10 +875,18 @@ struct WaiterLease {
 #[derive(Clone)]
 struct HeldNotification {
     seq: u64,
-    bound_record: String,
+    recipient: Arc<LandingRecipient>,
     kind: NotifyKind,
     key: String,
     text: String,
+}
+
+impl WaiterLease {
+    fn holds(&self, notice: &HeldNotification) -> bool {
+        self.recipient
+            .as_ref()
+            .is_some_and(|reader| Arc::ptr_eq(reader, &notice.recipient))
+    }
 }
 
 struct PendingNotify {
@@ -1055,12 +1063,20 @@ impl LandingNotes {
             .is_some_and(|entry| entry.leases.values().any(|lease| lease.expires_at > now))
     }
 
-    fn has_active_bound_waiter(&self, id: &str, record_id: &str, now: u64) -> bool {
-        self.waiters().get(id).is_some_and(|entry| {
-            entry.leases.values().any(|lease| {
-                lease.expires_at > now && lease.bound_record.as_deref() == Some(record_id)
-            })
-        })
+    fn active_recipient(
+        &self,
+        id: &str,
+        record_id: &str,
+        now: u64,
+    ) -> Option<Arc<LandingRecipient>> {
+        self.waiters()
+            .get(id)?
+            .leases
+            .values()
+            .filter(|lease| lease.expires_at > now)
+            .filter_map(|lease| lease.recipient.as_ref())
+            .find(|reader| reader.current_record() == Some(record_id))
+            .cloned()
     }
 
     fn issue_waiter(&self, landing_id: &str, waiter_id: &str, lease: WaiterLease) {
@@ -1119,11 +1135,9 @@ impl LandingNotes {
                 "this waiter belongs to another session or token".into(),
             ));
         }
-        if let Some(lease) = entry.leases.remove(waiter_id)
-            && let Some(rec) = lease.bound_record
-        {
+        if let Some(lease) = entry.leases.remove(waiter_id) {
             entry.held_notifications.retain(|n| {
-                !(n.bound_record == rec
+                !(lease.holds(n)
                     && n.seq <= ack_seq
                     && (lease.want_merge || n.kind != NotifyKind::MergeFailed))
             });
@@ -1165,16 +1179,24 @@ impl LandingNotes {
         }
     }
 
-    fn finish_commit(&self, landing_id: &str, next_seq: u64, staged: Vec<(String, PendingNotify)>) {
+    fn finish_commit(
+        &self,
+        landing_id: &str,
+        next_seq: u64,
+        staged: Vec<(Arc<LandingRecipient>, PendingNotify)>,
+    ) {
         let mut map = self.waiters();
         let entry = map.entry(landing_id.to_owned()).or_default();
         entry.committed_seq = next_seq;
         entry.committing = false;
-        for (bound_record, item) in staged {
+        entry
+            .held_notifications
+            .retain(|n| n.recipient.current_record().is_some());
+        for (recipient, item) in staged {
             if !entry.held_notifications.iter().any(|h| h.key == item.key) {
                 entry.held_notifications.push(HeldNotification {
                     seq: next_seq,
-                    bound_record,
+                    recipient,
                     kind: item.kind,
                     key: item.key,
                     text: item.text,
@@ -1214,23 +1236,21 @@ impl LandingNotes {
             .map(|(_, reason)| reason.clone())
     }
 
-    fn take_expired_waiter_notifications(&self, now: u64) -> Vec<(String, Vec<(String, String)>)> {
+    fn take_expired_waiter_notifications(&self, now: u64) -> Vec<(String, Vec<HeldNotification>)> {
         let mut map = self.waiters();
         let mut expired = Vec::new();
         map.retain(|landing_id, entry| {
             entry.leases.retain(|_, lease| lease.expires_at > now);
             let mut ready = Vec::new();
             entry.held_notifications.retain(|n| {
-                let still_held = entry
-                    .leases
-                    .values()
-                    .any(|lease| lease.bound_record.as_deref() == Some(n.bound_record.as_str()));
-                if still_held {
-                    true
-                } else {
-                    ready.push((n.key.clone(), n.text.clone()));
-                    false
+                if n.recipient.current_record().is_none() {
+                    return false;
                 }
+                if entry.leases.values().any(|lease| lease.holds(n)) {
+                    return true;
+                }
+                ready.push(n.clone());
+                false
             });
             if !ready.is_empty() {
                 expired.push((landing_id.clone(), ready));
@@ -1251,9 +1271,7 @@ impl LandingNotes {
                     entry
                         .leases
                         .values()
-                        .filter(|lease| {
-                            lease.bound_record.as_deref() == Some(n.bound_record.as_str())
-                        })
+                        .filter(|lease| lease.holds(n) && n.recipient.current_record().is_some())
                         .map(|lease| lease.expires_at)
                         .max()
                         .unwrap_or(0)
@@ -2447,7 +2465,7 @@ impl DaemonState {
             session: session_pair,
         };
         let (mut row, created) = match db
-            .landing_join_after_lookup(&new, forbid_foreign_session, now, recipient)
+            .landing_join_after_lookup(&new, forbid_foreign_session, now, recipient.clone())
             .map_err(store_error)?
         {
             LandingJoin::Joined(joined, created) => (*joined, created),
@@ -2552,13 +2570,12 @@ impl DaemonState {
             &crate::local_auth::generate().map_err(store_error)?[..16]
         );
         let expires_at = notes.now_secs().saturating_add(WAITER_LEASE_SECS);
-        let bound_record = bound.map(|(record_id, _)| record_id);
         notes.issue_waiter(
             &row.id,
             &waiter_id,
             WaiterLease {
                 owner: writer.clone(),
-                bound_record,
+                recipient,
                 want_merge: req.merge,
                 expires_at,
                 stale_sha: stale_sha.clone(),
@@ -2959,8 +2976,9 @@ impl DaemonState {
                 continue;
             };
             let mut undelivered = false;
-            for (key, text) in notifications {
-                match self.message_landing(&row, &key, &text) {
+            for notice in notifications {
+                match self.message_landing(&row, &notice.key, &notice.text, Some(&notice.recipient))
+                {
                     Ok(sent) => undelivered |= !sent,
                     Err(err) => {
                         eprintln!(
@@ -3047,7 +3065,13 @@ impl DaemonState {
     /// to type its lines, or else for the newest that runs: a line for a session
     /// that reads none would wait unread while another could take it. Returns
     /// whether a session took it, now or under the same key before.
-    fn message_landing(&self, row: &LandingRow, key: &str, text: &str) -> Result<bool, String> {
+    fn message_landing(
+        &self,
+        row: &LandingRow,
+        key: &str,
+        text: &str,
+        held_for: Option<&LandingRecipient>,
+    ) -> Result<bool, String> {
         let (readers, others): (Vec<_>, Vec<_>) = row
             .sessions
             .iter()
@@ -3055,7 +3079,11 @@ impl DaemonState {
             .filter(|session| !session.muted)
             .partition(|session| self.session_reads(&session.session) == Some(true));
         for session in readers.into_iter().chain(others) {
-            match self.queue_notice(&session.session, key, text, Some(&row.id)) {
+            let notice = LandingNotice {
+                id: &row.id,
+                held_for,
+            };
+            match self.queue_notice(&session.session, key, text, Some(notice)) {
                 Ok(Queued::Queued | Queued::AlreadyQueued) => return Ok(true),
                 Ok(Queued::NoSession) => {}
                 Err(err) => return Err(err.to_string()),
@@ -3284,20 +3312,18 @@ impl DaemonState {
         self.publish_landing(&row, &state).await;
         let merge_sha = queued.as_deref().or(row.merge_sha.as_deref());
         let at = now.saturating_add(started.elapsed().as_secs());
-        let target = self.landing_message_target(&row).map(str::to_owned);
-        let hold_for = target
-            .as_deref()
-            .filter(|rec| notes.has_active_bound_waiter(id, rec, at));
+        let hold_for = self
+            .landing_message_target(&row)
+            .and_then(|rec| notes.active_recipient(id, rec, at));
         let mut to_stage = Vec::new();
         let mut undelivered = false;
         if let Some(rec) = hold_for {
-            let rec = rec.to_owned();
             for item in pending_notifies {
                 to_stage.push((rec.clone(), item));
             }
         } else {
             for item in pending_notifies {
-                let sent = self.message_landing(&row, &item.key, &item.text)?;
+                let sent = self.message_landing(&row, &item.key, &item.text, None)?;
                 if !sent && !notes.has_active_waiter(id, at) {
                     undelivered = true;
                 }
@@ -4602,6 +4628,93 @@ mod tests {
         }
     }
 
+    fn wait_for_original() -> LandRequest {
+        serde_json::from_value(serde_json::json!({
+            "repo": "vaportown/vapor", "pr": 85, "url": "", "session_id": "original",
+            "merge": false, "types_lines": true,
+        }))
+        .unwrap()
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_retired_waiter_cannot_suppress_or_acknowledge_a_fresh_notice() {
+        for fresh_waiter in [false, true] {
+            let h = WaitHarness::new().await;
+            let db = h.state.landing_store().unwrap();
+            let (record, _) = h.adopt_session("original").await;
+            let writer = crate::tokens::Writer::Session {
+                session: "original".into(),
+            };
+            h.state.register_landing(wait_for_original()).await.unwrap();
+            h.forge
+                .update(|f| f.reset_during_read = Some((db.clone(), record.clone())));
+            let old = h
+                .state
+                .register_waiting_landing(&writer, wait_for_original())
+                .await
+                .unwrap();
+            if fresh_waiter {
+                h.state
+                    .register_waiting_landing(&writer, wait_for_original())
+                    .await
+                    .unwrap();
+            } else {
+                h.state.register_landing(wait_for_original()).await.unwrap();
+            }
+            let now = DaemonState::now_secs();
+            h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+            h.state.landing_tick(now + 5).await.unwrap();
+            let mut poll = LandingWaitPollRequest {
+                waiter_id: old.waiter_id,
+                timeout_ms: Some(0),
+                ..Default::default()
+            };
+            let result = h
+                .state
+                .wait_landing(&writer, &old.landing.id, poll.clone())
+                .await
+                .unwrap();
+            assert!(result.done && result.exit_code == 1);
+            poll.ack_seq = Some(result.ack_seq);
+            h.state
+                .wait_landing(&writer, &old.landing.id, poll)
+                .await
+                .unwrap();
+            // Only a waiter from the new conversation can hold this failure.
+            assert_eq!(db.inbox(&record).unwrap().is_empty(), fresh_waiter);
+            h.state
+                .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+            let inbox = db.inbox(&record).unwrap();
+            assert_eq!(inbox.len(), 1);
+            assert!(inbox[0].text.contains("Required"));
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_retired_waiter_cannot_flush_a_held_notice_after_reregistration() {
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (record, _) = h.adopt_session("original").await;
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        h.state
+            .register_waiting_landing(&writer, wait_for_original())
+            .await
+            .unwrap();
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state.landing_tick(now + 5).await.unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+        db.inbox_reset("original", Some(&record), now + 6).unwrap();
+        h.state.register_landing(wait_for_original()).await.unwrap();
+        h.state
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 10);
+        assert!(db.inbox(&record).unwrap().is_empty());
+    }
+
     // spec[verify session.commands.durable+2]
     #[tokio::test]
     async fn a_reset_between_publication_and_enqueue_skips_the_old_recipient() {
@@ -4634,7 +4747,7 @@ mod tests {
         let published = register(&last, "last", 20);
         let notify = |row: &LandingRow, key| {
             h.state
-                .message_landing(row, key, "A check failed.")
+                .message_landing(row, key, "A check failed.", None)
                 .unwrap()
         };
         assert_eq!(

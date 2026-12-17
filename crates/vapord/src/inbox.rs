@@ -43,7 +43,7 @@ use vapor_proto::{
     InboxMessage, InboxSettle, MessageDeliveryMode, ReplySessionMessageRequest,
     SendSessionMessageRequest, SendSessionMessageResponse, SessionDeliveryState, TaskState,
 };
-use vapor_store::landings::InboxPut;
+use vapor_store::landings::{InboxPut, LandingNotice};
 use vapor_store::shepherd::InboxMessageMeta;
 
 use crate::DaemonState;
@@ -116,7 +116,7 @@ impl DaemonState {
         record_id: &str,
         key: &str,
         text: &str,
-        landing: Option<&str>,
+        landing: Option<LandingNotice<'_>>,
     ) -> io::Result<Queued> {
         let text = validate_exact_inline_line(text, MessageDeliveryMode::MainTurn)?;
         if !valid_key(key) || text.is_empty() {

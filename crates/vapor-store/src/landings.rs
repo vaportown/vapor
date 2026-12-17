@@ -8,7 +8,10 @@
 //! the one-line messages a session's wrapper claims, types at an empty prompt, and
 //! settles. Both are host-local: neither feeds the replication outbox.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use vapor_proto::{InboxMessage, InboxSettle, MessageDeliveryMode};
 
 use super::VaporStore;
@@ -60,11 +63,25 @@ const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, 
     claimed_at, settled_at, outcome";
 const INBOX_MODE: &str = "(SELECT delivery_mode FROM session_inbox_meta WHERE message_id = i.id)";
 
-/// A request waiting for a forge reply. The store keeps only a weak
-/// reference, so a cancelled request needs no cleanup or deadline.
+/// Registrations and waiters share this identity until a successful reset.
+/// The store holds it weakly, so cancelled requests need no cleanup.
 pub struct LandingRecipient {
     record: String,
     wrapper: Option<String>,
+    retired: AtomicBool,
+}
+
+impl LandingRecipient {
+    /// A waiter can finish after reset, but it cannot speak for the reader.
+    pub fn current_record(&self) -> Option<&str> {
+        (!self.retired.load(Ordering::Acquire)).then_some(self.record.as_str())
+    }
+}
+
+/// A held notice may cross a reset while the waiter is disconnecting.
+pub struct LandingNotice<'a> {
+    pub id: &'a str,
+    pub held_for: Option<&'a LandingRecipient>,
 }
 
 /// One session record registered on a landing.
@@ -365,14 +382,23 @@ impl VaporStore {
     /// request and its reader share the daemon's store, including across clones.
     #[must_use]
     pub fn landing_recipient(&self, record: &str, wrapper: Option<&str>) -> Arc<LandingRecipient> {
-        let reader = Arc::new(LandingRecipient {
-            record: record.to_owned(),
-            wrapper: wrapper.map(str::to_owned),
-        });
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .landing_lookups
             .retain(|pending| pending.strong_count() != 0);
+        if let Some(reader) = guard
+            .landing_lookups
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|r| r.record == record && r.wrapper.as_deref() == wrapper)
+        {
+            return reader;
+        }
+        let reader = Arc::new(LandingRecipient {
+            record: record.to_owned(),
+            wrapper: wrapper.map(str::to_owned),
+            retired: AtomicBool::new(false),
+        });
         guard.landing_lookups.push(Arc::downgrade(&reader));
         reader
     }
@@ -703,18 +729,22 @@ impl VaporStore {
         &self,
         put: &InboxPut<'_>,
         meta: Option<&InboxMessageMeta>,
-        landing: Option<&str>,
+        landing: Option<LandingNotice<'_>>,
         now: u64,
     ) -> Result<Queued, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
-            if let Some(id) = landing
-                && conn.query_cached(
-                    "SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0",
-                    &[id.into(), put.session.into()],
-                )?.is_empty()
-            {
-                return Ok(Queued::NoSession);
+            if let Some(notice) = landing {
+                // A fresh registration can unmute the same record while an old
+                // fallback moves from the waiter list to the inbox.
+                if notice.held_for.is_some_and(|r| r.current_record().is_none())
+                    || conn.query_cached(
+                        "SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0",
+                        &[notice.id.into(), put.session.into()],
+                    )?.is_empty()
+                {
+                    return Ok(Queued::NoSession);
+                }
             }
             super::selection_effects::prune_listings(conn, now)?;
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
@@ -1016,8 +1046,12 @@ impl VaporStore {
         // either identity, as for registrations already stored above.
         guard.landing_lookups.retain(|entry| {
             entry.upgrade().is_some_and(|reader| {
-                reader.wrapper.as_deref() != Some(wrapper_session)
-                    && Some(reader.record.as_str()) != session_record
+                let retire = reader.wrapper.as_deref() == Some(wrapper_session)
+                    || Some(reader.record.as_str()) == session_record;
+                if retire {
+                    reader.retired.store(true, Ordering::Release);
+                }
+                !retire
             })
         });
         Ok(changed)
@@ -1856,6 +1890,40 @@ mod tests {
             }
             other => panic!("unexpected join outcome: {other:?}"),
         }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_detached_fallback_cannot_enter_a_new_conversation_with_the_same_record() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let landing = new("l-1", 81, "record-1");
+        store.landing_register(&landing, 100).unwrap();
+        let held = store.landing_recipient("record-1", Some("wrapper-1"));
+        let same = store.landing_recipient("record-1", Some("wrapper-1"));
+        assert!(Arc::ptr_eq(&held, &same));
+
+        // The waiter expired before the reset, but the insert comes afterward.
+        store.inbox_reset("wrapper-1", None, 101).unwrap();
+        store.landing_register(&landing, 102).unwrap();
+        let fresh = store.landing_recipient("record-1", Some("wrapper-1"));
+        let queue = |reader: &LandingRecipient| {
+            let notice = LandingNotice {
+                id: "l-1",
+                held_for: Some(reader),
+            };
+            store
+                .inbox_put_checked(
+                    &put("landing/l-1/failed/abc", "Check failed."),
+                    None,
+                    Some(notice),
+                    103,
+                )
+                .unwrap()
+        };
+        assert_eq!(queue(&held), Queued::NoSession);
+        assert!(store.inbox("record-1").unwrap().is_empty());
+        assert_eq!(queue(&fresh), Queued::Queued);
+        assert_eq!(queue(&fresh), Queued::AlreadyQueued);
     }
 
     // spec[verify session.commands.durable+2]

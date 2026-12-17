@@ -278,8 +278,8 @@
   "land.forges": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared both forms of vapor land --forges with the catalog, forge_client, and landing handlers in 50e28a1f. The ten adapters include seven with merge support and three with recall. GitHub, GitLab, and Azure Repos support recall. The forge, landing, and CLI tests cover parsing, method selection, and provider responses. The reader captured before the forge read scopes notice delivery. It leaves the key for each host, repository, and pull request, authentication method, CI classification, and merge and recall requests intact.",
-    "fingerprint": "587f48ec5270a72053745a46a5d2dacda3df743b424e2154701e5e4a53c9d71b"
+    "evidence": "Compared both vapor land --forges outputs on ecec9074 with the adapters and the registration changes in 0e3284ec. All ten forge families passed the offline replay. Seven support merge and three support recall. The waiter holds a recipient until a reset. The host, repository, and pull request number identify each watch. The adapters keep their check and log readers, merge requests, and recall behavior. The 34 daemon API cases passed, including registration, recall, cancellation, and an unreadable forge.",
+    "fingerprint": "d46514f2db0d2e25e770302a222f1c5870494fe2f2e7a6d962891b0d295e7bc8"
   },
   "land.head": {
     "assessment": "supported",
@@ -290,8 +290,8 @@
   "land.wait": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the command reference and agent guide with land_cli and the registration path in 50e28a1f. The CLI and loopback tests covered exit 0 and 1, a caller outside a session, a draft, cancellation, conflict, a new head after failed checks, and joining an active merge. The captured recipient only controls future notices. A watch without a new merge request preserves a merge in progress.",
-    "fingerprint": "25a8189711846bfc0cb670cc1a02e6c569e58db1bf52a6b55ca44c9e1f5d760d"
+    "evidence": "Traced register_waiting_landing, wait_landing, and the CLI exits in 0e3284ec. The loopback tests covered a draft, a disconnected caller, waiting outside a session, an active merge, a failed check and new head, conflict, and cancellation. A waiter whose read crossed a reset returned exit 1 and acknowledged the failure. The fresh conversation received the notice once, either immediately or when its own waiter expired. Acknowledgment within one conversation suppressed the duplicate.",
+    "fingerprint": "94f9b8eba11ff15fd167a0f03980cc3a0a77de3ad89d2ae003bff4a86d55d267"
   },
   "land.watch": {
     "assessment": "supported",
@@ -314,8 +314,8 @@
   "messaging.reset": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In 50e28a1f the store and daemon tests muted a registration whose forge read crossed a reset. A late read left a newer registration and an unrelated reader intact. Earlier watches continued. A reset before enqueue retired the recipient. The wrapper tests and fc866206 mock-host trials with 204, 404, and 405 rejected a claim across reset, paused delivery on an unsupported host, and admitted fresh messages after success.",
-    "fingerprint": "fd17215f15986cd2ba49c124efd0b98c0c7ff595230364097cd950c2ec717820"
+    "evidence": "In 0e3284ec a waiter whose lookup crossed a reset could finish without suppressing or acknowledging a fresh notice. A held notice from the previous conversation expired without entering the new inbox. At 0a2213b7 a reset between expiry and insertion rejected the old fallback and queued the fresh notice once. The registration, publication, and enqueue tests preserved the watch. On ecec9074 the isolated wrapper rejected a stale claim across 204, 404, and 405. Only a successful reset admitted fresh traffic.",
+    "fingerprint": "7b3829c876defaa589c46f66a7f41b814ef350234811c3db276b9bcd792cdda9"
   },
   "mission.admission": {
     "assessment": "supported",
