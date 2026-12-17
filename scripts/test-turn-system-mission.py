@@ -310,11 +310,11 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     from urllib.parse import parse_qs, urlencode, urlsplit
     path = "/v1/history/auto-summaries"
     assert not api("GET", path)["enabled"]
-    settings = {"action":"on", "source":"claude", "daily_fuel":4, "turn_fuel":1}
+    settings = {"action":"on", "source":"claude", "daily_fuel":5, "turn_fuel":1}
     api("POST", path, settings | {"source":"unspecified"}, expected_status=400)
     policy = api("POST", path, settings)
     assert policy["enabled"] and policy["used_microfuel"] == 0
-    assert policy["daily_microfuel"] == 4_000_000 and policy["per_turn_microfuel"] == 1_000_000
+    assert policy["daily_microfuel"] == 5_000_000 and policy["per_turn_microfuel"] == 1_000_000
 
     def bind(wrapper, conversation, provider="claude"):
         task = api("POST", "/v1/sessions/adopt", {"pid":0, "host_id":host, "session_id":wrapper,
@@ -356,6 +356,8 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
             if ordinal == 3:
                 user["message"]["content"] = "Draft the announcement."
                 assistant["message"]["content"][0]["text"] = "Drafted the news."
+            if suffix == "68":
+                assistant["message"]["content"][0]["text"] = "x" * 65536
             lines.extend((user, assistant))
         copy.write_text("".join(json.dumps(row)+"\n" for row in lines))
         trail(["sync", "--claude", copy])
@@ -444,10 +446,24 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     report("withdrawn", "pending")
     eventually(lambda: len(calls.read_text().splitlines()) == 6, "No automatic dispatch", 30)
     assert api("GET", path)["used_microfuel"] == 3_250_000
+    # The first helper is waiting on the barrier. A repeated event and a
+    # second paid turn must leave a different session's local status reachable.
+    report("withdrawn", "while-running")
+    queued = bind("queued", fixture("67", 1))
+    report("queued", "queued")
+    local = bind("separate", fixture("68", 1))
+    report("separate", "local")
+    def local_status():
+        value = api("GET", local)
+        return (value.get("latest_turn") or {}).get("summary") == "Summary unavailable. Turn exceeds the size limit."
+    eventually(local_status, "A slow helper blocked another session's local status", 12)
+    assert api("GET", path)["used_microfuel"] == 3_250_000
+    assert len(calls.read_text().splitlines()) == 6
     assert not api("POST", path, {"action":"off"})["enabled"]
     barrier.unlink()
     eventually(lambda: api("GET", path)["used_microfuel"] == 2_700_000, "Missing late receipt", 30)
     assert "Sample verification" not in json.dumps(api("GET", late))
+    assert "Sample verification" not in json.dumps(api("GET", queued))
     assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2", "1"]
     assert api("GET", route)["chapters"] == ready["chapters"]
     reset = api("POST", path, settings | {"daily_fuel":2})
