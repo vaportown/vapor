@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50063825369 measured 16545808 image bytes and 22293168 installed bytes on Apple silicon. Set limits of 16 and 21.5 MiB using the repository script. The other three archive targets and the separate Trail limit remain unchanged. Linux measured 27.006165 MiB installed and now allows 27.25 MiB.",
-    "fingerprint": "276973fe19cbd24c7842a03dbd20a136f1585cd7cff941c9f4f4c6923a5cddb6"
+    "evidence": "Run 50063825369 measured 16545808 image bytes and 22293168 installed bytes on Apple silicon. Matched the guide and the other three targets against the release table test. Verified four archive rows, both Linux shares and the separate Trail limit in preflight. Linux measured 27.006165 MiB installed and now allows 27.25 MiB.",
+    "fingerprint": "396f543096c588348b68239bf43939ae9555490aa6239249d89234606996f664"
   },
   "release.shares": {
     "assessment": "supported",
