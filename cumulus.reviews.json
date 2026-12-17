@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked local Health against handoff and review outcomes. An exact receipt at 94 seconds corrected one miss. One follow-up reached the terminal. A different reply did not confirm it. Verified retry, person input, policy changes, a stale reader, a partial row, an in-place rewrite and oversized choices. A moving title allowed the paste and Enter exactly once. A dialog or draft change stopped delivery. Verified that ordinary polls stayed bounded after a large tool result. Confirmed the absence of conversation text in Health and tested capture off.",
-    "fingerprint": "75a6559934005465dbf12fca52d2c807c4915615d63f884aee73c7376dda284c"
+    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
+    "fingerprint": "4cfb2e99c51dd166ee66f528503db8bc4f204444f5c74e5c6e21587c481dc8b3"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked four targets against the guide and separate 6.25 MiB Trail limit. CI run 50001210317 measured a 18383192-byte Linux ARM64 musl image. The size sync set 17.75 MiB. The 29.5 MiB x86-64 musl limit already matches main and covers the 30675328 installed bytes in run 49997020353. Verified the release table, installed helpers and both archive modes. Four exact fits passed and twelve independent one-byte excesses failed.",
-    "fingerprint": "a66da423cc24ba56f0664b8ca17053dfd2459d71a4f85a983c6e8dedae910e38"
+    "evidence": "Checked four targets against the guide and the separate 6.25 MiB Trail limit. Linux ARM64 musl measured 18383192 runtime bytes in run 50001210317. Linux x86-64 measured 21507640 GNU and 22807616 musl runtime bytes in run 50008107584. The corresponding image limits are 17.75, 20.75 and 22 MiB. The 29.5 MiB x86-64 musl installation limit matches main. Four exact fits passed and twelve independent one-byte excesses failed.",
+    "fingerprint": "90978cf37fb74efc9bd20a4d954c002e560173a938f877bfc98dae7a1545e3a3"
   },
   "release.shares": {
     "assessment": "supported",
