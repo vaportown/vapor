@@ -48,6 +48,7 @@ fn checkpoint(id: &str, wake: MissionWake) -> MissionCheckpoint {
     MissionCheckpoint {
         run_id: id.into(),
         result: "Reviewed the changes".into(),
+        summary: None,
         goals: vec![MissionGoal {
             title: "Review".into(),
             done: true,
@@ -1904,5 +1905,65 @@ fn a_checkpoint_reminder_claims_one_current_unchanged_pass_and_never_supersedes_
             )
             .unwrap();
         assert!(!claimed, "{case}");
+    }
+}
+
+#[test]
+fn latest_mission_summary_requires_current_consent_and_never_enters_the_journal() {
+    for (source, claude_only, since, accepted) in [
+        ("all", false, 98, true),
+        ("all", true, 100, false),
+        ("claude", false, 98, false),
+        ("claude", true, 98, true),
+        ("off", false, 98, false),
+    ] {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        if source != "off" {
+            db.set_auto_summary(HOST, source, 10, 1, since).unwrap();
+        }
+        create(&db, MissionWake::At { at_secs: 100 });
+        let run = db.mission_admit(HOST, 100).unwrap().unwrap();
+        db.mission_claim_launch(HOST, &run.id).unwrap();
+        let mut input = checkpoint(&run.id, MissionWake::Manual);
+        input.result = format!("{}\nWhich draft should ship?", "Evidence. ".repeat(4096));
+        let summary = "Both drafts passed. Which draft should ship?";
+        let mut wire = serde_json::to_value(&input).unwrap();
+        wire["summary"] = serde_json::json!(summary);
+        let incoming: MissionCheckpoint = serde_json::from_value(wire).unwrap();
+        db.mission_checkpoint_from_pass(HOST, &incoming, claude_only, 101)
+            .unwrap();
+        let view = read_mission(&db, 101);
+        assert_eq!(view.last_summary.as_deref(), accepted.then_some(summary));
+        assert_eq!(view.last_result, Some(input.result.clone()));
+        if source != "off" {
+            let saved = db.set_auto_summary(HOST, source, 10, 1, 101).unwrap();
+            assert_eq!(saved.since, since);
+            assert_eq!(read_mission(&db, 101).last_summary, view.last_summary);
+        }
+        assert_eq!(
+            db.mission_run(HOST, &run.id).unwrap().unwrap().checkpoint,
+            Some(input)
+        );
+        db.mission_settle(HOST, &run.id, Some(1), 101).unwrap();
+        for (key, action, status) in [
+            ("pause", MissionAction::Pause, MissionStatus::Paused),
+            ("end", MissionAction::End, MissionStatus::Ended),
+        ] {
+            let revision = read_mission(&db, 101).revision;
+            db.mission_command(HOST, &command("m", key, revision, action), 101)
+                .unwrap();
+            let settled = read_mission(&db, 101);
+            assert_eq!(settled.status, status);
+            assert_eq!(settled.last_summary.as_deref(), accepted.then_some(summary));
+            assert_eq!(read_mission(&db, 101), settled);
+            assert!(!settled.pending_wake);
+            assert!(db.mission_admit(HOST, 101).unwrap().is_none());
+        }
+        db.set_auto_summary(HOST, "off", 0, 0, 102).unwrap();
+        assert!(read_mission(&db, 102).last_summary.is_none());
+        db.set_auto_summary(HOST, "all", 10, 1, 103).unwrap();
+        db.mission_checkpoint_from_pass(HOST, &incoming, claude_only, 104)
+            .unwrap();
+        assert!(read_mission(&db, 104).last_summary.is_none());
     }
 }

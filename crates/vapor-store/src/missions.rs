@@ -23,7 +23,9 @@ const MISSION_READ: &str = "SELECT m.data,
     CASE WHEN json_extract(m.data,'$.mission.brief.wake.kind')='event' THEN EXISTS(
         SELECT 1 FROM _vapor_mission_mailboxes b WHERE b.key=json_extract(m.data,'$.mission.brief.wake.key') AND b.host=m.host
         AND b.mission=m.id AND b.generation=json_extract(m.data,'$.brief_generation')
-        AND b.reason IN ('answered','expired')) ELSE q.answer IS NOT NULL END FROM mission_records AS m
+        AND b.reason IN ('answered','expired')) ELSE q.answer IS NOT NULL END,
+    (SELECT summary FROM _vapor_mission_summaries WHERE mission=m.id AND host=m.host)
+    FROM mission_records AS m
     LEFT JOIN _vapor_mission_answers AS q ON q.id=m.waiting_question AND q.project=m.project";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -310,6 +312,7 @@ fn project_mission(row: &SqlRow, now: u64) -> Result<Mission, String> {
     let mut state: Ledger = decode(&row.get_string(0))?;
     state.accrue(now);
     let mut mission = state.mission;
+    mission.last_summary = row.get_opt_string(2);
     if mission.status == MissionStatus::Active && mission.active_run_id.is_none() {
         mission.pending_wake |= match mission.brief.wake {
             MissionWake::At { at_secs } => at_secs <= now,
@@ -397,6 +400,7 @@ fn apply_command(
                 balance_microfuel: brief.capacity_microfuel,
                 goals: Vec::new(),
                 last_result: None,
+                last_summary: None,
                 active_run_id: None,
                 pending_wake: false,
                 pending_event: None,
@@ -1172,6 +1176,21 @@ impl VaporStore {
         checkpoint: &MissionCheckpoint,
         now: u64,
     ) -> Result<Mission, String> {
+        self.mission_checkpoint_from_pass(host, checkpoint, false, now)
+    }
+
+    // Route evidence comes from the host. The writer cannot select a provider
+    // in its checkpoint. Retries compare only the permanent checkpoint fields.
+    pub fn mission_checkpoint_from_pass(
+        &self,
+        host: &str,
+        incoming: &MissionCheckpoint,
+        claude_only: bool,
+        now: u64,
+    ) -> Result<Mission, String> {
+        let mut original = incoming.clone();
+        let summary = original.summary.take();
+        let checkpoint = &original;
         if checkpoint.result.trim().is_empty()
             || checkpoint.result.len() > 65536
             || checkpoint.goals.len() > 128
@@ -1238,6 +1257,29 @@ impl VaporStore {
             )?;
             s.mission.goals = checkpoint.goals.clone();
             s.mission.last_result = Some(checkpoint.result.clone());
+            db.execute_cached(
+                "DELETE FROM _vapor_mission_summaries WHERE mission=?1 AND host=?2",
+                &[s.mission.id.as_str().into(), host.into()],
+            )?;
+            // An optional malformed preview cannot cost a pass its original result.
+            if let Some(text) = summary
+                .as_deref()
+                .and_then(|s| usable_summary(s, &checkpoint.result))
+                && !run.waits_for_mailbox()
+                && !request_wait::is_wait(&checkpoint.next_wake)
+                && crate::mission_effects::automatic::mission_permitted(
+                    db,
+                    host,
+                    run.run.started_at_secs,
+                    claude_only,
+                    now,
+                )
+            {
+                db.execute_cached(
+                    "INSERT INTO _vapor_mission_summaries(mission,host,summary) VALUES(?1,?2,?3)",
+                    &[s.mission.id.as_str().into(), host.into(), text.into()],
+                )?;
+            }
             // A checkpoint from an older brief cannot replace an owner's newer wake policy.
             if s.brief_generation == row.get_u64(8) {
                 s.mission.next_work_class = checkpoint.next_work_class.or_else(|| {

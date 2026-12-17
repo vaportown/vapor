@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The synthetic automatic and digest replays passed with Trail 0.6.12. Two signed-out jobs survived a duplicate settings save. One oversized Codex turn used no helper call. Only turn two was charged, and a same-length edit invalidated the pair. Also checked interrupted turns, sign-in recovery, chapter transitions, pre-consent exclusion and withdrawal after dispatch.",
-    "fingerprint": "f36fe3d8fb7bd5d8258654d1a5e606f08108056db0be7e7468da3c9595e9caa1"
+    "evidence": "Compared Mission preview consent with the automatic and digest replays on 7ba67f81 and published Trail 0.6.12. Repeated saves keep the original policy and both signed-out jobs. Changed settings clear queued sessions and Mission previews. Turn two alone reached the synthetic helper after a 65,537-byte reply. A middle edit invalidated both. Also checked interrupted turns, sign-in recovery, two chapters, pre-consent exclusion and withdrawal after dispatch.",
+    "fingerprint": "a0ab13baa75b713ae90f92c11f83d456e4f50e3e04a51f61c5ccd58cad8f3038"
   },
   "history.import": {
     "assessment": "supported",
@@ -319,9 +319,9 @@
   },
   "mission.answers": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "forum_answers.sql 3e3f65ddcd54 and receipts.rs adeab60aabc0. Store tests exercised competing and rejected choices, pauses, signed cutoff, both wake paths, and lost receipts. In a database from 6bc01e3b the pending answer survived upgrade and the relay merge function accepted its successor after confirmation. The lifecycle replay resumed with one successor after a paused answer.",
-    "fingerprint": "4f644a767a2a4ce42faf688479facc633b5fe33520d1df4554a6181b599b768e"
+    "date": "2026-12-17",
+    "evidence": "Reviewed both wake paths and the lifecycle fixture against 2e44e386. Store tests verified the exact question, unrelated answers, a projected answer before funding and single consumption. Reading a local preview in the list or detail left paused and ended Missions idle. The shared prompt still includes the approved Forum answer.",
+    "fingerprint": "d0c3150a4307d1e3b242090d759b372d25127220e1171f67b496deefc555baa2"
   },
   "mission.checkpoint": {
     "assessment": "supported",
@@ -373,9 +373,9 @@
   },
   "mission.private": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor 29062c1a with source patch da0c16b8. The private mailbox branch runs before either review route. The CLI tests verified that Auto, Review, and Off left the choice to the person and withheld private reply text from the records. Turning review back on preserved those limits. The prewarm, context shape, and daemon mailbox claim tests passed. Removing the fixed rule or reversing the escalation condition broke support. The other mailbox paths from fd87b7b0 were outside this patch.",
-    "fingerprint": "d6b06eba594b4df4825785f9651a94388900fddd44f0feec9fe607b6a8d0d408"
+    "date": "2026-12-17",
+    "evidence": "Reviewed pass_prompt and both mailbox paths against 2e44e386. The daemon test withheld the answer from the shared prompt, excluded previews on a private wait and omitted the summary request on resumption. Store tests exercised withdrawal, forgotten text, late expiry, unrelated signals and exactly one eligible successor.",
+    "fingerprint": "540a5d5cf4fbd936529896a2564c3b66d87598b9d1bf90be0f656f8c34279fce"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -391,9 +391,9 @@
   },
   "mission.result": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Ran the same synthetic session with and without an agent checkpoint. Both passes showed measured. Only the early exit produced the host’s message and a manual wake. Pausing and editing the brief during each pass preserved the owner’s event in both runs. Renaming result or dropping the measured fuel at settlement reopened review.",
-    "fingerprint": "e9cf264d22c1a5a36ffd53e28eb1b0b3249393c8cb3d33405d27953fb264d049"
+    "date": "2026-12-17",
+    "evidence": "Compared reconciliation against 2e44e386. An exit without a checkpoint still writes the host result and a manual wake. Both mock Rex recovery tests passed. A verified checkpoint retained its full result, even after a pause, end, withdrawal and replay. The store tests covered an owner edit during a pass and late fuel settlement.",
+    "fingerprint": "502425e49cfc4f74c27afa692a9200775abd83e3b85d510c86055c200bfdfde9"
   },
   "mission.retry": {
     "assessment": "supported",
@@ -403,9 +403,9 @@
   },
   "mission.sessions": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Pinned glossary and trail.identity.one-per-session, plus the 64a66dc Mission replay. The session definition allows a harness switch. Separate passes shared the saved brief and checkpoint goals and ran in separate sessions. One trail per session is accepted. Stable trail identifiers across switches are proposed. A native client identifier alone does not establish that property. The two README paragraphs now carry inline markers. All 1,753 cases, including edits to those lines, pass in the pinned and installed versions of Cumulus.",
-    "fingerprint": "33d468a845bb1ff2569f71b16d31687c453908dac0ea9858c99ce427d603a817"
+    "date": "2026-12-17",
+    "evidence": "Read the pinned glossary and the lifecycle fixture at 2e44e386. A harness switch preserves the session. Separate passes use separate wrappers and share the Mission brief. The store test compared the checkpoint with the stored run. The local preview did not enter either the checkpoint or the next prompt.",
+    "fingerprint": "ede4a6c911345bb258318583ee81341fe193928c916aa4b55be867ad0e0c6b22"
   },
   "mission.shares": {
     "assessment": "supported",
