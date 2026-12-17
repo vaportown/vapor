@@ -5,6 +5,40 @@
 
 use super::*;
 
+// spec[verify session.rotation.none-left]
+#[test]
+fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
+    use vapor_vt::samples::{CLAUDE_FOLDER_QUESTION, CLAUDE_LIMIT_MENU, CLAUDE_WORKING};
+    for previous in [
+        None,
+        Some(CLAUDE_WORKING),
+        Some(CLAUDE_FOLDER_QUESTION),
+        Some(CLAUDE_LIMIT_MENU),
+    ] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        if let Some(frame) = previous {
+            reader
+                .send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                .unwrap();
+        }
+        reader
+            .send(PtyEvent::Output(b"\x1b[2J\x1b[HStarting".to_vec()))
+            .unwrap();
+        reader.send(PtyEvent::Eof).unwrap();
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(1),
+            &SessionApproval::new(false),
+            FolderAnswerer::finished(Instant::now()),
+        );
+        assert_eq!(
+            matches!(result, AdmissionResult::Exited),
+            previous.is_none()
+        );
+        assert!(written.0.lock().unwrap().is_empty());
+    }
+}
+
 // spec[verify session.rotation.at-limit]
 #[test]
 fn only_a_flushed_submission_advances_the_limit_menu_boundary() {

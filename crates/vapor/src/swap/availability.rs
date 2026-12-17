@@ -280,6 +280,51 @@ mod tests {
         assert!(watch.update(ready(1, 0)));
     }
 
+    // spec[verify session.rotation.none-left]
+    #[test]
+    fn retry_only_a_failed_start_once_without_replacing_the_reset_wait() {
+        use SwitchMiss::{DidNotStart, Limited, ModelChange, StartupFailed};
+        let runner = runner();
+        let a = account("a");
+        let (mut park, _) = runner.park_at_limit(&a, false, 7, &Snapshot::default());
+        let normal = park.rewalk_at;
+        let mut launch = StartupRetry::default();
+        let misses = |kinds: &[SwitchMiss]| {
+            kinds
+                .iter()
+                .map(|&kind| ("b".into(), kind))
+                .collect::<Vec<_>>()
+        };
+        for ineligible in [
+            vec![],
+            vec![Limited],
+            vec![DidNotStart],
+            vec![ModelChange],
+            vec![StartupFailed, DidNotStart],
+            vec![ModelChange, StartupFailed],
+        ] {
+            assert!(!launch.schedule(&mut park, &misses(&ineligible)));
+            assert_eq!(park.rewalk_at, normal);
+            assert!(!launch.take());
+        }
+        let transient = misses(&[Limited, StartupFailed]);
+        let now = Instant::now();
+        assert!(launch.schedule(&mut park, &transient));
+        assert!(park.rewalk_at >= now + Duration::from_secs(3));
+        assert!(park.rewalk_at < normal);
+        assert!(!launch.schedule(&mut park, &transient));
+        assert!(launch.take());
+        assert!(!launch.take());
+        park.rewalk_at = normal;
+        assert!(!launch.schedule(&mut park, &transient));
+        assert_eq!(park.rewalk_at, normal);
+
+        let earlier = Instant::now() + Duration::from_secs(1);
+        park.rewalk_at = earlier;
+        assert!(StartupRetry::default().schedule(&mut park, &transient));
+        assert_eq!(park.rewalk_at, earlier);
+    }
+
     #[test]
     fn a_slow_or_failed_probe_keeps_the_last_snapshot_and_reset_timer() {
         let runner = runner();

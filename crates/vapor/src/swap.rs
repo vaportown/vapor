@@ -4,6 +4,8 @@
 //! In-place PTY swap engine (`PtySessionRunner`) driving `portable-pty`,
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
+mod admission;
+use admission::{AdmissionResult, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
 mod limit_input;
@@ -4566,6 +4568,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         warning,
                         failure_id: transcript_failure_id.as_deref(),
                         reader: &failures,
+                        startup_retry: limit.startup_retry.take(),
                         input_at_detection,
                     },
                 )?;
@@ -4717,14 +4720,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         suppressed_limit_epoch = None;
                     } else if still_at_limit {
                         let images = rotation.queued_prompts().iter().any(|p| p.has_images);
-                        let (waiting, wait) = self.park_at_limit(
+                        let (mut waiting, wait) = self.park_at_limit(
                             &active.account,
                             images,
                             selection.generation,
                             &before_lease,
                         );
+                        let retry_start = limit
+                            .startup_retry
+                            .schedule(&mut waiting, &self.switch_misses.borrow());
                         park = Some(waiting);
-                        let notice = rotation_wait_notice(wait, &self.switch_misses.borrow());
+                        let notice = if retry_start {
+                            "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned()
+                        } else {
+                            rotation_wait_notice(wait, &self.switch_misses.borrow())
+                        };
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -5913,7 +5923,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut before_lease = availability::Snapshot::default();
         let mut delivered = SwitchDelivery::Other;
         let mut staged = None;
-        let mut timing = self.health.switching(evidence.input_at_detection);
+        let mut timing = self
+            .health
+            .switching(evidence.input_at_detection, evidence.startup_retry);
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
@@ -6096,7 +6108,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .map_or_else(|_| lease.account_id.0.clone(), |a| a.label);
                             self.switch_misses
                                 .borrow_mut()
-                                .push((label, SwitchMiss::DidNotStart));
+                                .push((label, SwitchMiss::StartupFailed));
                             let (next, _) = rotation.step(RotationInput::ReplacementLimited {
                                 now_secs: now_secs(),
                                 reason,
@@ -6126,6 +6138,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let miss = match admission {
                         AdmissionResult::Admitted => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
+                        AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
                         AdmissionResult::ModelChange => Some(SwitchMiss::ModelChange),
                     };
@@ -6144,11 +6157,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             now_secs: now_secs(),
                             reason,
                         },
-                        AdmissionResult::TimedOut | AdmissionResult::ModelChange => {
-                            RotationInput::ReplacementTimedOut {
-                                now_secs: now_secs(),
-                            }
-                        }
+                        AdmissionResult::Exited
+                        | AdmissionResult::TimedOut
+                        | AdmissionResult::ModelChange => RotationInput::ReplacementTimedOut {
+                            now_secs: now_secs(),
+                        },
                     };
                     let (next, _) = rotation.step(input);
                     queue.extend(next);
@@ -6532,7 +6545,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .switch_misses
             .borrow()
             .iter()
-            .any(|(_, miss)| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::ModelChange))
+            .any(|(_, miss)| !matches!(miss, SwitchMiss::Limited))
         {
             timing.failed();
         }
@@ -7346,13 +7359,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
-enum AdmissionResult {
-    Admitted,
-    ModelChange,
-    Limited(String),
-    TimedOut,
-}
-
 /// Drops one-shot CLI initial prompts and Codex `resume`/`fork` subcommand targets from
 /// `extra_args` on replacement launches so a rotated client opens at an empty prompt and
 /// takes Vapor's staged handoff instead of replaying the first turn's prompt or failing to
@@ -7503,94 +7509,6 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
         i += 1;
     }
     Some(out)
-}
-
-/// Waits for a replacement client to reach an empty prompt. It is not attached to the host
-/// terminal yet, so nothing but this loop can answer its capability query or the folder
-/// question it asks at launch.
-fn wait_for_replacement_admission(
-    rep: &mut LivePty,
-    timeout: Duration,
-    gate: &SessionApproval,
-    mut answerer: FolderAnswerer,
-) -> AdmissionResult {
-    let mut deadline = Instant::now() + timeout;
-    let mut view = ScreenView::default();
-    let mut last = Instant::now();
-    let admitted_policy = gate.current();
-
-    loop {
-        let now = Instant::now();
-        // The time spent looking up the login the copy question may be answered for is
-        // not the client's: the deadline moves by it. The lookup ends on its own timeout.
-        if rep.copier.awaits_login() {
-            deadline += now.saturating_duration_since(last);
-        }
-        last = now;
-        if now >= deadline {
-            return AdmissionResult::TimedOut;
-        }
-        let remaining = deadline.saturating_duration_since(now).min(POLL_INTERVAL);
-
-        match rep.rx.recv_timeout(remaining) {
-            Ok(PtyEvent::Output(chunk)) => {
-                rep.absorb(&chunk, true);
-                view = ScreenView::read(rep);
-            }
-            Ok(PtyEvent::Wake) => {}
-            Ok(PtyEvent::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return AdmissionResult::TimedOut;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
-        let now = Instant::now();
-        rep.observe_launch_choice(gate, &view, 0);
-        let permitted = gate.if_current(admitted_policy, || {
-            rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
-            rep.answer_copy(now, view.account_copy.as_ref(), None);
-        });
-        // No person can answer on the hidden terminal. Wait for a redraw
-        // after Enter and consume any newer output before giving up.
-        let cannot_answer_folder = view.folder_question.is_some()
-            && !answerer.engaged()
-            && !answerer.answered()
-            && rep.output_current();
-        if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
-            || cannot_answer_folder
-            || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
-        {
-            rep.choice_audit.waiting();
-            return AdmissionResult::TimedOut;
-        }
-        // This client has no attached terminal for the person to decide in.
-        // Decline the handoff without approving a switch or charging a limit.
-        if view.person_question() && rep.output_current() {
-            return AdmissionResult::TimedOut;
-        }
-        if view.model_change || is_codex_warning(view.classification) {
-            if rep.output_current() {
-                return AdmissionResult::ModelChange;
-            }
-            continue;
-        }
-        if view.account_copy.is_some() {
-            // Nobody else will answer it: a replacement left to wait cannot take over.
-            if !rep.copier.enabled() {
-                return AdmissionResult::TimedOut;
-            }
-            continue;
-        }
-        if view.folder_question.is_some() {
-            continue;
-        }
-        if let Some(reason) = is_limit_state(view.classification) {
-            return AdmissionResult::Limited(reason.to_string());
-        }
-        if view.at_empty_prompt && rep.delivery_refusal(false, false).is_none() {
-            return AdmissionResult::Admitted;
-        }
-    }
 }
 
 /// What the session loop reads off a client's screen each time it changes.
@@ -7925,6 +7843,7 @@ struct WalkEvidence<'a> {
     failure_id: Option<&'a str>,
     reader: &'a FailureReader,
     input_at_detection: u64,
+    startup_retry: bool,
 }
 
 /// At most one process-tree query per active client. A result belongs only to
@@ -8932,6 +8851,7 @@ struct CodexLimit {
 /// redraw can pass through screens that read as no state or even as a prompt.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct LimitLatch {
+    startup_retry: StartupRetry,
     /// A person who takes over a limit screen keeps the original editor.
     codex_limit: Option<CodexLimit>,
     /// Staging again for the same refusal must not report or claim twice.
@@ -9103,7 +9023,9 @@ fn at_work(cls: ScreenClassification) -> bool {
 enum SwitchMiss {
     /// Its client showed a usage limit too.
     Limited,
-    /// Its client did not start, or did not reach an empty prompt in time.
+    /// The client failed to launch or exited before reaching its prompt.
+    StartupFailed,
+    /// A prompt did not become available. The client may need the person.
     DidNotStart,
     /// Codex asked the person to change models.
     ModelChange,
@@ -9144,7 +9066,8 @@ fn rotation_failed_headline(
             .collect()
     };
     let limited = named(SwitchMiss::Limited);
-    let stuck = named(SwitchMiss::DidNotStart);
+    let mut stuck = named(SwitchMiss::DidNotStart);
+    stuck.extend(named(SwitchMiss::StartupFailed));
     let mut outcomes = Vec::new();
     match limited.as_slice() {
         [] => {}
@@ -9973,6 +9896,7 @@ mod tests {
     ];
 
     const SET: LimitLatch = LimitLatch {
+        startup_retry: StartupRetry::Available,
         codex_limit: Some(CodexLimit {
             generation: 1,
             seen_ms: 1,
@@ -13624,6 +13548,7 @@ mod tests {
                         warning: false,
                         failure_id: None,
                         reader: &failures,
+                        startup_retry: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -13839,6 +13764,7 @@ mod tests {
                         warning: false,
                         failure_id: None,
                         reader: &failures,
+                        startup_retry: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -14036,6 +13962,7 @@ mod tests {
                         warning: false,
                         failure_id: None,
                         reader: &failures,
+                        startup_retry: false,
                         input_at_detection: router.input_generation(),
                     },
                 )

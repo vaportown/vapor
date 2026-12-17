@@ -177,7 +177,44 @@ fn switch(outcome: SwitchOutcome, ms: u64) -> Sample {
         preparation_ms: None,
         admission_ms: Some(13),
         attempts: 1,
+        startup_retry: false,
     }
+}
+
+#[test]
+fn startup_retries_preserve_the_first_miss_and_accept_old_switch_records() {
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let writer = health.writer().unwrap().unwrap();
+    for (time, outcome, retry) in [
+        (100, SwitchOutcome::Failed, false),
+        (101, SwitchOutcome::Continued, true),
+        (102, SwitchOutcome::Failed, true),
+        (103, SwitchOutcome::Continued, false),
+    ] {
+        let mut sample = switch(outcome, 20);
+        if let Sample::Switch { startup_retry, .. } = &mut sample {
+            *startup_retry = retry;
+        }
+        assert_eq!(
+            serde_json::to_string(&sample)
+                .unwrap()
+                .contains("startup_retry"),
+            retry
+        );
+        assert!(writer.append(context(), &sample, None, "v", time).unwrap());
+    }
+    let totals = health.read(context(), "v", 110).unwrap().current.switches;
+    assert_eq!((totals.failed, totals.continued), (2, 2));
+    assert_eq!(
+        (totals.startup_retries, totals.continued_after_startup_retry),
+        (2, 1)
+    );
+    assert_eq!(
+        (totals.failure.numerator, totals.failure.denominator),
+        (2, 4)
+    );
 }
 
 #[test]

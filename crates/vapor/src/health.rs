@@ -777,6 +777,13 @@ impl Snapshot {
             switches.unconfirmed,
             switches.exhausted
         );
+        if switches.startup_retries > 0 {
+            let _ = writeln!(
+                text,
+                "  Continued after a startup retry  {} of {}",
+                switches.continued_after_startup_retry, switches.startup_retries
+            );
+        }
         if switches.withdrawn > 0 {
             let unit = if switches.withdrawn == 1 {
                 "switch"
@@ -1092,6 +1099,8 @@ mod tests {
         let window = &mut report.development.current;
         window.observations = 18;
         window.switches.withdrawn = 2;
+        window.switches.startup_retries = 3;
+        window.switches.continued_after_startup_retry = 1;
         let changes = &mut window.account_changes;
         changes.verified = 6;
         changes.failed = 1;
@@ -1116,6 +1125,10 @@ mod tests {
         };
         let text = report.text();
         assert!(text.contains("2 withdrawn switches"), "{text}");
+        assert!(
+            text.contains("Continued after a startup retry  1 of 3"),
+            "{text}"
+        );
         assert!(text.contains("40.0% (4 of 10)"));
         assert!(text.contains("1 failed") && text.contains("3 wrong sign-ins"));
         assert!(text.contains("4 refused") && text.contains("2 unconfirmed"));
@@ -1137,6 +1150,7 @@ mod tests {
         let text = report.text();
         assert!(!text.contains("Sign-in failure rate"));
         assert!(!text.contains("withdrawn switch"));
+        assert!(!text.contains("startup retry"));
         report.development.current.account_changes.unconfirmed = 1;
         let text = report.text();
         assert!(text.contains("Sign-in failure rate  unavailable"));

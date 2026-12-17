@@ -429,6 +429,7 @@
         {"action":"Answer one of Claude's two questions before a limit. Repeat with both answers.","expect":"Vapor keeps your choices. The new client recaps the partial form and resumes work after both answers."},
         {"action":"Wrap Antigravity's quota notice at an empty prompt. Try finished work and continuation off.","expect":"Codex resumes or recaps the last edit. The native log stays behind."},
         {"action":"Type, paste or submit before Antigravity echoes input at a limit.","expect":"Antigravity keeps the session and your input."},
+        {"action":"Let the only replacement exit during startup. Leave the pool unchanged.","expect":"Vapor keeps the first client visible and retries once. The second launch receives one handoff. The first limit is reported once."},
         {"action":"Update the log during admission. Redraw the refusal. Try another profile's writer.","expect":"A redraw cannot restart a canceled switch. An unrelated log cannot authorize one."},
         {"action":"Open the Antigravity log during admission. Try fresh and older edits.","expect":"Fresh work keeps the client. Earlier work allows a switch after a second check."},
         {"action":"Replace the admitted editor with a draft.","expect":"Vapor preserves it and shows the saved handoff path."}

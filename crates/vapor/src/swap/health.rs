@@ -189,7 +189,7 @@ impl Health {
         }
     }
 
-    pub(super) fn switching(&self, input: u64) -> Switch<'_> {
+    pub(super) fn switching(&self, input: u64, startup_retry: bool) -> Switch<'_> {
         let mut origin = None;
         self.with(|state| {
             state.activity(None, Instant::now());
@@ -200,7 +200,10 @@ impl Health {
             origin,
             health: self,
             input,
-            time: SwitchTime::new(Instant::now()),
+            time: SwitchTime {
+                startup_retry,
+                ..SwitchTime::new(Instant::now())
+            },
             complete: false,
         }
     }
@@ -755,6 +758,7 @@ struct SwitchTime {
     preparation: Option<Duration>,
     admission: Option<Duration>,
     attempts: u64,
+    startup_retry: bool,
     failed: bool,
     delivered: bool,
     result: Option<SwitchOutcome>,
@@ -770,6 +774,7 @@ impl SwitchTime {
             preparation: None,
             admission: None,
             attempts: 0,
+            startup_retry: false,
             failed: false,
             delivered: false,
             result: None,
@@ -827,6 +832,7 @@ impl SwitchTime {
             preparation_ms: self.preparation.map(ms),
             admission_ms: self.admission.map(ms),
             attempts: self.attempts,
+            startup_retry: self.startup_retry,
         }
     }
 }
@@ -1073,7 +1079,7 @@ mod tests {
             let now = Instant::now();
             let mut watch = health.watch();
             watch.handoff(RecoveryKind::Recap, now, true, true);
-            let mut switch = health.switching(7);
+            let mut switch = health.switching(7, matches!(case, "cleared" | "withdrawn"));
             switch.delivery(delivery);
             let receipt = switch.await_receipt().unwrap();
             switch.finish(&WalkOutcome::Committed);
@@ -1116,6 +1122,9 @@ mod tests {
             (window.switches.continued, window.switches.unconfirmed),
             (2, 2)
         );
+        // The later receipt changes the same retry; it cannot add another.
+        assert_eq!(window.switches.startup_retries, 2);
+        assert_eq!(window.switches.continued_after_startup_retry, 1);
     }
 
     fn observe_delivery(
@@ -1128,7 +1137,7 @@ mod tests {
         let store = Development::in_state(directory.path());
         store.configure(true).unwrap();
         let health = client(&store, "synthetic");
-        let mut switching = health.switching(7);
+        let mut switching = health.switching(7, false);
         // The committed lease is visible by the time delivery returns.
         health.with(|session| {
             session.harness = Some("to".into());

@@ -25,6 +25,9 @@ Suppose three sessions continued, one switch failed, and two attempts exhausted 
 
 The [calculation](../crates/vapor-store/src/local_health/report.rs) divides `failed` by `failed + continued`. Vapor counts `exhausted`, `withdrawn`, and `unconfirmed` separately. The same distinction applies to other figures in the report. A fraction with no denominator has a null percentage. An empty distribution has a count of zero and null statistics.
 
+<!-- claim[health.recovery] -->
+A replacement can exit before its editor appears. Vapor can check the pool again after three seconds if the original session is still waiting at the same limit. It makes at most one quick retry. A new choice or a keystroke can cancel the wait. Under `switches`, `startup_retries` counts retries that actually began. `continued_after_startup_retry` counts how many led to confirmed work. A successful retry leaves the first failure in `failed`. A single limit can therefore produce two checks and two switch attempts.
+
 ## Did the new client pick up the request?
 
 <!-- claim[health.recovery] -->

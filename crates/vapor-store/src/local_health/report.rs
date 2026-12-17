@@ -93,6 +93,8 @@ pub struct Switches {
     pub preparation_ms: Distribution,
     pub admission_ms: Distribution,
     pub attempts: Distribution,
+    pub startup_retries: u64,
+    pub continued_after_startup_retry: u64,
 }
 
 /// The last stage observed for a withdrawal. A missing measurement
@@ -501,8 +503,15 @@ impl Window {
                 preparation_ms,
                 admission_ms,
                 attempts,
+                startup_retry,
             } => {
                 let switches = &mut self.switches;
+                if startup_retry {
+                    switches.startup_retries += 1;
+                    if outcome == SwitchOutcome::Continued {
+                        switches.continued_after_startup_retry += 1;
+                    }
+                }
                 match outcome {
                     SwitchOutcome::Continued => {
                         switches.continued += 1;

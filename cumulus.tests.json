@@ -4228,6 +4228,27 @@
       "expect": ["rotation.signals"],
       "expectBroken": []
     },
+    "rotation.pane-retry-once": {
+      "path": "crates/vapor/src/swap/admission.rs",
+      "before": "*self = Self::Spent;",
+      "after": "*self = Self::Available;",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-startup-choice": {
+      "path": "crates/vapor/src/swap/admission.rs",
+      "before": "starting &= matches!(",
+      "after": "starting = matches!(",
+      "expect": ["rotation.order", "rotation.pane"],
+      "expectBroken": []
+    },
+    "health.recovery-startup-retry": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "switches.continued_after_startup_retry += 1;",
+      "after": "switches.continued_after_startup_retry += 0;",
+      "expect": ["health.recovery"],
+      "expectBroken": ["health.recovery"]
+    },
     "rotation.pane-wake": {
       "path": "crates/vapor/src/swap.rs",
       "before": "|| waiting.watch.changed(now, &self, &active.account)",
@@ -4324,8 +4345,8 @@
     },
     "rotation.timeout": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "AdmissionResult::TimedOut | AdmissionResult::ModelChange => {\n                            RotationInput::ReplacementTimedOut",
-      "after": "AdmissionResult::TimedOut | AdmissionResult::ModelChange => {\n                            RotationInput::ReplacementAdmitted",
+      "before": "| AdmissionResult::TimedOut\n                        | AdmissionResult::ModelChange => RotationInput::ReplacementTimedOut",
+      "after": "| AdmissionResult::TimedOut\n                        | AdmissionResult::ModelChange => RotationInput::ReplacementAdmitted",
       "expect": ["rotation.order"]
     },
     "handoff.claude-count": {

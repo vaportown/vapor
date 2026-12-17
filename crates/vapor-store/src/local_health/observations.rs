@@ -372,6 +372,8 @@ pub enum Sample {
         preparation_ms: Option<u64>,
         admission_ms: Option<u64>,
         attempts: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        startup_retry: bool,
     },
     Approval {
         outcome: ReviewOutcome,

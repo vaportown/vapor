@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. The new recap module kept the same blocking decisions. The new case detected an edit that would repeat the first request after more work. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
-    "fingerprint": "3ef11da609882964aac6d0e89d6c676c6daa9a63743a3849ddbb123905b18dbf"
+    "evidence": "Verified the correction for a 94-second receipt. One review and one follow-up reached the terminal. A different reply did not confirm it. Tested person input, a policy change, a file rewrite and a partial row. A second switch retained progress after an oversized result. After a repeated prompt, a question or tool blocked further input. Verified that a moving title permits one paste and Enter and that the editor stays untouched after a change. After a startup exit, four service replays each recorded one failed switch, one retry and one continuation. Only unfinished work got a follow-up. Compared status events and screens on 25000 streams. Health stored no conversation text. Tested capture off.",
+    "fingerprint": "dd8fe8e45e06a68ac79fe1defb0cde35d9cdef84042ecd6ab11f960237400fb5"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -548,14 +548,14 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.48 recovery patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
-    "fingerprint": "a21cc48e7ac90bf82ae254e10346470952ad0293bd22a7dcd5bf2dba8b73c95b"
+    "evidence": "Traced the empty prompt check, the last read of the original and the handoff commit. A failed private launch must still pass selection and admission on the next attempt. In terminal replays typing or new work kept the original. The hidden client received no prompt when it showed a decision or refusal. The original progress and switch property tests passed before the admission code moved.",
+    "fingerprint": "e6c1ff5392bbe1951a6ba1169cacedf1f36fc9794a5321dc06da65676fd780ce"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "For 0.7.48 I compared the three spawn directories and replayed a repeated lease, a reset and a new harness. A harness added between the failed lease and the wait notice used to be missed. Capturing the pool before selection made that case and an arrival after the notice switch once, keeping the pane. An unchanged pool and a failed lookup preserved the last sample. A 23-second test socket outage left the original running. After restoration and new capacity the session sent one recap and one follow-up.",
-    "fingerprint": "cf2377989a884f6b2956ebb23961d540637552d7e98e84bd4c6c7c7bb099ed07"
+    "evidence": "The only other client exited on its first start. On the same two profiles, the hard limit and rate picker each used to announce a 30-minute wait. Each now tried once more and transferred one prompt. The real terminal test counted one limit. A second startup failure returned to the regular wait. Typing, new work, a choice, a draft or another refusal prevented a quick retry. Tests for capacity added on either side of the wait notice passed. All three adapters still use the session directory.",
+    "fingerprint": "beb47f80ecde112b5784dd9c6c176b0e6dacd43203ecdd88501a0ff9632680e6"
   },
   "rotation.reset": {
     "assessment": "supported",

@@ -5640,17 +5640,22 @@ printf x >> attempts"#,
     }
 
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
-        check_new_capacity("No harness has capacity");
+        check_new_capacity(Some("No harness has capacity"));
     }
 
     /// The failed lease and the wait notice are separate. A new harness
     /// in that gap was never considered by the failed search.
     fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
-        check_new_capacity("No other harness is available");
+        check_new_capacity(Some("No other harness is available"));
+    }
+
+    // spec[verify session.rotation.none-left]
+    fn real_pty_moves_to_a_new_harness_after_a_single_startup_exit() {
+        check_new_capacity(None);
     }
 
     /// There is no known reset and the fallback delay exceeds the watchdog.
-    fn check_new_capacity(trigger: &'static str) {
+    fn check_new_capacity(add_after: Option<&'static str>) {
         let dir = unique_temp_dir("park-added");
         let store = LocalPoolStore::in_memory();
         let account = |id: &str| {
@@ -5659,13 +5664,19 @@ printf x >> attempts"#,
             a
         };
         store.upsert_account(account("codex:a")).unwrap();
+        let spare = if add_after.is_none() {
+            store.upsert_account(account("codex:b")).unwrap();
+            None
+        } else {
+            Some(account("codex:b"))
+        };
         let client = vapor::client::VaporClient::standalone(store);
         let screen = SharedBuf::default();
         let output = AddAfterNotice {
-            trigger,
+            trigger: add_after.unwrap_or_default(),
             screen: screen.clone(),
             client: client.clone(),
-            spare: Some(account("codex:b")),
+            spare,
         };
         let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
@@ -5675,10 +5686,20 @@ printf x >> attempts"#,
             &first,
             &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
         );
+        // Launch the existing candidate twice without changing the pool.
+        // The first process exits before any editor or input is available.
+        let startup = if add_after.is_none() {
+            format!(
+                "if mkdir '{}/first-try' 2>/dev/null; then printf 'Starting'; exit 18; fi",
+                dir.display()
+            )
+        } else {
+            String::new()
+        };
         write_executable_script(
             &second,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                "#!/bin/sh\n{startup}\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
                  IFS= read -r line || exit 3\n\
                  printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
             ),
@@ -5705,7 +5726,13 @@ printf x >> attempts"#,
         let captured = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{captured}");
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
-        assert_eq!(captured.matches("No harness has capacity").count(), 1);
+        let notice = if add_after.is_none() {
+            "A replacement failed to start"
+        } else {
+            "No harness has capacity"
+        };
+        assert_eq!(captured.matches(notice).count(), 1, "{captured}");
+        assert_eq!(outcome.handoff_receipts.len(), 1, "{captured}");
         assert_eq!(captured.matches("RECEIVED_HANDOFF").count(), 1);
         assert_eq!(
             events
@@ -7599,6 +7626,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
+        real_pty_moves_to_a_new_harness_after_a_single_startup_exit,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
         real_pty_limit_menu_yields_to_input_with_an_available_replacement,
