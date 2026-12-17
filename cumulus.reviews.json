@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "A cleared editor stayed unconfirmed. A question took priority then restored the warning, and a late matching response confirmed delivery without a second paste. Private replays with three clients saw two limits, two recaps and one follow-up after an outage. A tool, unanswered form or unknown event before the second limit withheld review. Tests checked missing request times, error rates, saved context and a regression with 21 matches per build. The exact interrupted_recap line protects the review transfer. Removing it broke the claim in the edit test.",
-    "fingerprint": "2199ec325d0549d51519207b2a3e1d91971a9942f769845c9f050623d38bc6b9"
+    "evidence": "Reviewed 0.7.50 delivery, follow-up, turn readers and local Health. A 94-second delayed terminal reply confirmed one switch and one recap with confirmed_late 1, followed by one review and one follow-up. An unrelated reply stayed unconfirmed. Tests cover replayed markers after 512 KiB and 2 MiB results, an unanswered form, a missing answer, provisional write order, attempt counts across retries, timing, denominators, attribution and matched builds.",
+    "fingerprint": "8706898ac0a486b88e29703a683537547f29ea439e585b72811a5817ae5f90c5"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.48 recovery patch swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
-    "fingerprint": "abc8b3801e969dc43a45977cdd3c09c35db37b012141e00623df0130ddb0f3df"
+    "evidence": "Checked the 0.7.50 stage, Claude and Codex readers against the README table, image caption and guide. The build_handoff and oversized rollout tests preserve the 20-entry bound, skip records over 2 MiB and keep the original watermark separate from a staged copy. Codex skips that copy for Claude. Antigravity passes up to 80 terminal lines and leaves its log behind. Replayed mixed answer events retained 24 choices once across the bounded public history. Private and unrelated tool fields stayed out.",
+    "fingerprint": "64ab60aab8d539a2e1c6c8a6c8989ea6439cec5a91852aec9da24140ee9cb952"
   },
   "rotation.opus": {
     "assessment": "supported",

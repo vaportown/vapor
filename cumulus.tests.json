@@ -112,6 +112,20 @@
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },
+    "health.recovery-clipped-turn": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "let mut saw_start = false;",
+      "after": "let mut saw_start = true;",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-overdue-followup": {
+      "path": "crates/vapor/src/followup.rs",
+      "before": "self.watch.overdue(seen.now);",
+      "after": "self.watch.note(RecoveryOutcome::Started, seen.now);",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-answer-task": {
       "path": "crates/vapor-providers/src/completed_turn.rs",
       "before": "if vapor_core::followup::is_question_reply(text) {",

@@ -64,6 +64,10 @@ fn decoded(data: &Value) -> Option<std::borrow::Cow<'_, Value>> {
     }
 }
 
+fn successful_record(row: &Value) -> bool {
+    crate::questions::successful(row) && crate::questions::successful(&row["payload"])
+}
+
 enum Call {
     Async(AsyncForm),
     Native(crate::questions::Form),
@@ -71,10 +75,12 @@ enum Call {
 }
 
 impl Call {
-    fn parse(item: &Value, data: &Value, asynchronous: bool) -> Self {
-        let Some(args) = decoded(data)
-            .filter(|v| crate::questions::available(item) && crate::questions::available(v))
-        else {
+    fn parse(row: &Value, data: &Value, asynchronous: bool) -> Self {
+        let Some(args) = decoded(data).filter(|v| {
+            [row, &row["payload"], v.as_ref()]
+                .into_iter()
+                .all(crate::questions::available)
+        }) else {
             return Self::Invalid;
         };
         if asynchronous {
@@ -114,11 +120,17 @@ pub(super) struct Forms {
 // Both log representations use a user message for an answer. Retain
 // just matching replies and coalesce duplicates from the two streams.
 impl Forms {
-    fn apply_reply(&mut self, item: &Value, text: &str) -> Option<PublicTurn> {
+    fn apply_reply(&mut self, row: &Value, text: &str) -> Option<PublicTurn> {
         if !vapor_core::followup::is_question_reply(text) {
             return None;
         }
-        if !crate::questions::successful(item) {
+        // Some transcripts mark just one content block. Treat the
+        // entire envelope as private when any part cannot be shared.
+        if !successful_record(row)
+            || row["payload"]["content"]
+                .as_array()
+                .is_some_and(|parts| !parts.iter().all(crate::questions::available))
+        {
             self.unknown = true;
             return None;
         }
@@ -204,19 +216,19 @@ impl Forms {
             {
                 self.start(
                     &item["call_id"],
-                    Call::parse(item, &item["arguments"], item["name"] == ASK),
+                    Call::parse(row, &item["arguments"], item["name"] == ASK),
                 );
             }
             (Some("event_msg"), Some("user_message")) => {
-                return self.apply_reply(item, item["message"].as_str()?);
+                return self.apply_reply(row, item["message"].as_str()?);
             }
             (Some("response_item"), Some("message"))
                 if !self.calls.is_empty() && item["role"] == "user" =>
             {
-                return self.apply_reply(item, &super::response_request(row)?);
+                return self.apply_reply(row, &super::response_request(row)?);
             }
             (Some("event_msg"), Some("request_user_input")) => {
-                self.start(&item["call_id"], Call::parse(item, item, false));
+                self.start(&item["call_id"], Call::parse(row, item, false));
             }
             (Some("event_msg"), Some("item_started" | "item_completed"))
                 if item["item"]["type"] == "RequestUserInput" =>
@@ -224,21 +236,21 @@ impl Forms {
                 let record = &item["item"];
                 let id = &record["id"];
                 if item["type"] == "item_started" {
-                    self.start(id, Call::parse(item, record, false));
+                    self.start(id, Call::parse(row, record, false));
                 } else if !id
                     .as_str()
                     .is_some_and(|id| matches!(self.calls.get(id), Some(Call::Native(_))))
                 {
                     self.unknown = true;
-                } else if crate::questions::successful(item) {
+                } else if successful_record(row) {
                     if record.get("questions").is_some() {
-                        self.start(id, Call::parse(item, record, false));
+                        self.start(id, Call::parse(row, record, false));
                     }
                     return self.answer(id, record);
                 }
             }
             (Some("response_item"), Some("function_call_output"))
-                if !self.calls.is_empty() && crate::questions::successful(item) =>
+                if !self.calls.is_empty() && successful_record(row) =>
             {
                 return self.answer(&item["call_id"], &item["output"]);
             }

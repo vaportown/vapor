@@ -963,6 +963,12 @@ mod tests {
         assert_eq!(first.user_prompt.as_deref(), Some("Check the builds."));
         assert_eq!(history.active_prompt, first.user_prompt);
         assert!(first.has_pending_question);
+        // Older completions lack an ID. Two open markers still carry
+        // their own matching ID and refer to this same request.
+        let without_id = log.replace(&complete("a").to_string(),&json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done."}}).to_string());
+        let legacy = crate::completed_turn::codex_completed_turn(&without_id).unwrap();
+        assert_eq!(legacy.user_prompt, first.user_prompt);
+        assert!(legacy.has_pending_question);
         let next = append(
             &mut log,
             &mut history,

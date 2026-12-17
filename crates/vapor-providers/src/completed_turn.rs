@@ -332,10 +332,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 assistant_response.as_ref()?;
                 if in_current_turn
                     && matches!(ev["type"].as_str(), Some("task_started" | "turn_started"))
-                    && let (Some(start), Some(end)) =
-                        (ev["turn_id"].as_str(), payload["turn_id"].as_str())
+                    && let Some(start) = ev["turn_id"].as_str()
                 {
-                    if start != end {
+                    if payload["turn_id"].as_str().is_some_and(|end| start != end) {
                         return None;
                     }
                     // Walk back to the first of two equivalent start records,
@@ -612,7 +611,12 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
                     .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
         });
     }
-    let mut completions = 0;
+    // A client may replay the same start (or end) after the original
+    // request and form have scrolled out of this read. A clipped window
+    // needs evidence of a *previous* turn. A lone start is insufficient.
+    let mut saw_start = false;
+    let mut start_id = None;
+    let mut end_id = None;
     for line in tail.lines().rev() {
         if ![
             "task_started",
@@ -625,19 +629,27 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
         {
             continue;
         }
-        if let Ok(row) = serde_json::from_str::<Value>(line)
-            && row["type"] == "event_msg"
-        {
-            match row["payload"]["type"].as_str() {
-                Some("task_started" | "turn_started") => return true,
-                Some("task_complete" | "turn_complete") => {
-                    completions += 1;
-                    if completions == 2 {
-                        return true;
-                    }
-                }
-                _ => {}
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if row["type"] != "event_msg" {
+            continue;
+        }
+        let item = &row["payload"];
+        let latest = match item["type"].as_str() {
+            Some("task_started" | "turn_started") => {
+                saw_start = true;
+                &mut start_id
             }
+            Some("task_complete" | "turn_complete") if saw_start => return true,
+            Some("task_complete" | "turn_complete") => &mut end_id,
+            _ => continue,
+        };
+        if let Some(id) = item["turn_id"].as_str().filter(|v| !v.trim().is_empty()) {
+            if latest.as_deref().is_some_and(|newer| newer != id) {
+                return true;
+            }
+            latest.get_or_insert_with(|| id.to_owned());
         }
     }
     false
@@ -894,6 +906,16 @@ mod tests {
             let mut message = reply(item.clone());
             message["payload"][flag] = json!(true);
             check(vec![ask.clone(), message]);
+            let mut outer = reply(item.clone());
+            outer[flag] = json!(true);
+            check(vec![ask.clone(), outer]);
+            let mut part =
+                json!({"type":"input_text","text":reply(item.clone())["payload"]["message"]});
+            part[flag] = json!(true);
+            check(vec![
+                ask.clone(),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[part]}}),
+            ]);
             let mut marked = item.clone();
             marked[flag] = json!(true);
             check(vec![ask.clone(), reply(marked)]);
@@ -907,6 +929,12 @@ mod tests {
                 json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":output}}),
             ]);
         }
+        let mut flagged = ask.clone();
+        flagged["isSecret"] = json!(true);
+        check(vec![
+            flagged,
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":{"answers":{"target":{"answers":["private marker"]}}}}}),
+        ]);
         let mut hidden = ask.clone();
         hidden["payload"]["is_secret"] = json!(true);
         check(vec![
@@ -1162,6 +1190,25 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn a_replayed_marker_in_a_clipped_tail_does_not_prove_the_turn_start() {
+        let start =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":id}});
+        let end =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id}});
+        let known = |events: &[Value]| tail_has_boundary(ProviderKind::Codex, &lines(events));
+        // The unseen prefix can include another start with the same
+        // ID, the original request and unanswered questions.
+        assert!(!known(&[start("b"), end("b")]));
+        assert!(!known(&[start("b"), start("b"), end("b")]));
+        assert!(known(&[end("a"), start("b"), start("b"), end("b")]));
+        assert!(known(&[start("a"), start("b"), end("b")]));
+        assert!(!known(&[end("b"), end("b")]));
+        assert!(known(&[end("a"), end("b")]));
+        assert!(known(&[end("a"), start("b")]));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn a_wide_turn_still_pairs_the_question_and_the_request_with_its_answer() {
         let path = std::env::temp_dir().join(format!("vapor-wide-{}.jsonl", rand::random::<u64>()));
         fs::File::create_new(&path).unwrap();
@@ -1170,6 +1217,7 @@ mod tests {
             json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the build"}}),
             json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"c","arguments":{"questions":[{"title":"Which target?"}]}}}),
             json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(DEFAULT_TAIL_BYTES)}}),
+            json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"t"}}),
             json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Please choose."}}),
         ]);
         fs::write(&path, &log).unwrap();

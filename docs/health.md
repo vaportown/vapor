@@ -47,7 +47,7 @@ A handoff stays at `submitted` until Vapor sees work begin or finds the matching
 When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. A `done` decision means the reviewer found no work to continue. With `needs_person`, the decision belongs to you. Both leave the editor alone. A `withheld` review can mean the start of the original turn was missing, so Vapor could not rule out an open question. Vapor can still switch and recap the saved answer.
 
 <!-- claim[health.recovery] -->
-Check `followup` for ordinary reviews. If a client takes longer than expected to record a follow-up, Vapor releases the editor. A later reply to that exact line can still confirm the attempt. Vapor never sends another Enter for that submission. Starting with 0.7.49, `confirmed_late` counts starts that replaced an unconfirmed attempt. They count once in `started`. Waiting longer adds no retry.
+Check `followup` for ordinary reviews. If a client takes longer than expected to record a follow-up, Vapor releases the editor. A later reply to that exact line can still confirm the attempt. Vapor never sends another Enter for that submission. Starting with 0.7.50, `confirmed_late` counts starts that replaced an unconfirmed attempt. They count once in `started`. Waiting longer adds no retry.
 
 <!-- claim[health.recovery] -->
 If you see `answers_too_long`, the matching form replies together exceeded the review budget. Vapor skips the follow-up to avoid dropping one of your choices. Under `question`, a cleared panel means it left the screen. Vapor cannot tell which answer you gave from that change. Check `transient` for retries after temporary errors.

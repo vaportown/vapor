@@ -6641,6 +6641,11 @@ exit 0
             replacement,
             Replacement::AnsweredForm | Replacement::NativeForm
         );
+        let start = if native {
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"source"}}"#
+        } else {
+            ""
+        };
         let answers = if native {
             r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask-a","arguments":{"questions":[{"id":"a","question":"Which target?"},{"id":"b","question":"Which test group?"}]}}}
 {"type":"response_item","payload":{"type":"function_call_output","call_id":"ask-a","output":{"answers":{"a":{"answers":["Desktop"]},"b":{"answers":["Smoke"]},"unrelated":{"answers":["PRIVATE_MARKER"]}}}}}"#
@@ -6674,6 +6679,7 @@ cat '{working}'
 now=$({STAMP})
 cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
+{start}
 {{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
 EOF
 if {answered_form}; then
@@ -6684,9 +6690,12 @@ ANSWERS
         printf '{{"type":"event_msg","payload":{{"type":"agent_message","phase":"commentary","message":"Progress %s"}}}}\n' "$i" >&3
     done
 fi
-if {chain}; then
+if {chain} || {native}; then
     # A large tool result moves the request outside the completion reader's tail.
     perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
+fi
+if {native}; then
+    echo '{{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"source"}}}}' >&3
 fi
 cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
