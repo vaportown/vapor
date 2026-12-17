@@ -29,13 +29,29 @@ async fn recipient(
     state: &DaemonState,
     host: &str,
     phone: &str,
+    notification: &str,
 ) -> Option<(CloudConfig, Audience)> {
     if host != state.host_id().0 || !device_identifier(host) || !device_identifier(phone) {
         return None;
     }
-    let cfg = linked(state).await?;
-    let path =
-        format!("/api/relay/v2/paired-notifications/recipient?host_id={host}&device_id={phone}");
+    // Approval locators never carry an action hint from the phone. Check the
+    // source at both local review steps, then recheck its digest under the lock.
+    let state = state.clone();
+    let id = notification.to_owned();
+    let (cfg, permission) = crate::blocking::run(move || {
+        let cfg = pairing(&state)?;
+        let row = state.vapor_store().ok()?.notification(&id).ok()??;
+        Some((
+            cfg,
+            row.content.need == Some(vapor_notify::Need::Permission),
+        ))
+    })
+    .await
+    .ok()??;
+    let mode = if permission { "&decisions=once" } else { "" };
+    let path = format!(
+        "/api/relay/v2/paired-notifications/recipient?host_id={host}&device_id={phone}{mode}"
+    );
     let raw = current_issuer(&cfg, &path, None).await?;
     let who: Audience = serde_json::from_slice(&raw).ok()?;
     if who.host_id != host
@@ -53,7 +69,7 @@ pub(crate) async fn prepare(state: DaemonState, d: Prepare) -> Result<Response, 
         return Err(StatusCode::BAD_REQUEST);
     }
     let seen = d.seen_updated;
-    let (cfg, who) = recipient(&state, &d.host_id, &d.device_id)
+    let (cfg, who) = recipient(&state, &d.host_id, &d.device_id, &d.notification_id)
         .await
         .ok_or(StatusCode::FORBIDDEN)?;
     crate::blocking::run(move || {
@@ -85,7 +101,7 @@ pub(crate) async fn approve(state: DaemonState, loc: Locator) -> Result<Response
     if !loc.valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let (cfg, who) = recipient(&state, &loc.host_id, &loc.device_id)
+    let (cfg, who) = recipient(&state, &loc.host_id, &loc.device_id, &loc.notification_id)
         .await
         .ok_or(StatusCode::FORBIDDEN)?;
     crate::blocking::run(move || {

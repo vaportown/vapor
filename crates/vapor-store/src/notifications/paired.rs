@@ -13,7 +13,7 @@ use crate::{VaporStore, scrub_text_secrets};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vapor_events::{Timestamp, Trust};
-use vapor_notify::{AnswerPath, Kind, State};
+use vapor_notify::{AnswerPath, How, Kind, Need, State};
 use vapor_proto::session_views::opaque_id;
 use wire::{Audience, Disposition, Locator, Submission};
 
@@ -99,6 +99,22 @@ fn form(
     if request.answer_path != AnswerPath::Mailbox || request.expires.is_some_and(|t| t <= now) {
         return Ok(None);
     }
+    if row.content.need == Some(Need::Permission) || wire::has_permission(request) {
+        let source = &row.content;
+        let Some(session) = source.refs.session.as_deref() else {
+            return Ok(None);
+        };
+        if source.need != Some(Need::Permission)
+            || source.origin.how != How::Declared
+            || !matches!(source.origin.signal.as_str(), "agent" | "client")
+            || source.refs.browser_tab.is_some()
+            || !row.key.starts_with(&format!("session/{session}/ask/"))
+            || !wire::one_time(request, Some(session), source.refs.mission.as_deref())
+            || actions.len() != 2
+        {
+            return Ok(None);
+        }
+    }
     let mut allowed = Vec::with_capacity(actions.len());
     for (i, id) in actions.iter().enumerate() {
         if actions[..i].contains(id) || !wire::offered_answer(id) {
@@ -140,6 +156,16 @@ fn digest(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
     Ok(Sha256::digest(data).to_vec())
 }
 
+// Older grants preceded the exact-pair and single-recipient checks. Even
+// identical display text now needs a fresh review. Question receipts are unchanged.
+fn form_digest(value: &Value, actions: &[String]) -> Result<Vec<u8>, String> {
+    if actions.iter().any(|a| wire::decision(a)) {
+        digest(&(wire::DECISIONS_FEATURE, value))
+    } else {
+        digest(value)
+    }
+}
+
 fn reviewed(
     conn: &SqliteConn,
     loc: &Locator,
@@ -153,7 +179,7 @@ fn reviewed(
     let Some(value) = form(&row, loc, &g.actions, now, check)? else {
         return Ok(None);
     };
-    Ok((digest(&value)? == g.form_digest).then_some(value))
+    Ok((form_digest(&value, &g.actions)? == g.form_digest).then_some(value))
 }
 
 /// Recheck the same host and deadline on the locked source immediately before a write.
@@ -208,7 +234,7 @@ impl VaporStore {
                 who.account_id.as_str().into(), who.host_device_id.as_str().into(),
                 who.device_id.as_str().into(), notification.into(), seen.millis().into(),
                 serde_json::to_string(actions).map_err(|_| "invalid actions")?.into(),
-                digest(&value)?.into(),
+                form_digest(&value, actions)?.into(),
             ];
             const SAME: &str = "SELECT id FROM _vapor_paired_answers
                 WHERE host=?1 AND issuer=?2 AND audience=?3 AND account=?4 AND host_device=?5
@@ -217,6 +243,15 @@ impl VaporStore {
             if let Some(prior) = conn.query_cached(SAME, &scope)?.first() {
                 loc.grant_id = prior.get_string(0);
                 return Ok(who.matches(&loc).then_some(Review {locator: loc, form: value}));
+            }
+
+            // Leave the reviewed phone in place until the person explicitly
+            // withdraws it. A second prepare never silently transfers a decision.
+            if actions.iter().any(|a| wire::decision(a)) && !conn.query_cached(
+                "SELECT 1 FROM _vapor_paired_answers WHERE notification=?1 AND state IN ('pending','active') LIMIT 1",
+                &[notification.into()],
+            )?.is_empty() {
+                return Ok(None);
             }
 
             // Only an already withdrawn locator can be forgotten under pressure.

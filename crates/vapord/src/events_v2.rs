@@ -984,6 +984,10 @@ async fn meta(
         });
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
+        meta.features.push(vapor_events::Feature {
+            name: vapor_store::notifications::paired::wire::DECISIONS_FEATURE.into(),
+            levels: Vec::new(),
+        });
         if cfg!(feature = "paired-session-input") {
             meta.features.push(vapor_events::Feature {
                 name: vapor_proto::session_input::paired::FEATURE.into(),
