@@ -199,7 +199,7 @@
         {"path": "crates/vapord/src/approvals.rs", "line": ".with_deadline(review.deadline.into_std())"},
         {"path": "crates/vapor-providers/src/judge.rs", "range": {"start": "let mut window = config.remote_budget();", "end": "let share = config.timeout.min(left / eligible.max(1));"}},
         {"path": "crates/vapor/src/approvals.rs", "range": {"start": "_ if self.route == ReviewRoute::Native => {", "end": "_ if held => {"}},
-        {"path": "crates/vapor/src/approvals.rs", "contains": "let phase = if self.route != ReviewRoute::Terminal ||"},
+        {"path": "crates/vapor/src/approvals.rs", "line": "let phase = if self.route != ReviewRoute::Terminal || cause.is_some() {"},
         {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "self.escalated.get_or_insert(now);", "end": "decision.checked_duration_since(start).map(ms)"}},
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "approvals.reached_person += u64::from(reached_person);", "end": "*approvals.causes.entry(why).or_default() += 1;"}},
         {"path": "crates/vapor-store/src/local_health/report.rs", "range": {"start": "series.judge_ms.extend(timing.judge_ms);", "end": "series.review.extend(review_ms);"}}

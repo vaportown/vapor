@@ -11996,8 +11996,8 @@
       "path": "crates/vapor/src/approvals.rs",
       "before": "let phase = if self.route != ReviewRoute::Terminal || cause.is_some() {",
       "after": "let phase = if self.route != ReviewRoute::Terminal || cause.is_none() {",
-      "expect": ["mission.private"],
-      "expectBroken": ["mission.private"]
+      "expect": ["health.native-approval", "mission.private"],
+      "expectBroken": ["health.native-approval", "mission.private"]
     },
     "routing.runner-pin": {
       "path": "crates/vapor/src/swap.rs",

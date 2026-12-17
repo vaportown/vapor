@@ -194,8 +194,8 @@
   "health.native-approval": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The prior 9f57c26e hook exercise on 062de4a2 covered both clients, local rules, judge decisions, 62-second replies with an 80-second timeout, cancellation and a fresh request. I rechecked the unchanged deadline and shared-judge paths with the native hook, late result, cancellation and silent-judge tests. The endpoint credited one approval and no terminal timings. I repeated the consent case 512 times. With the sole worker busy, the queued write finished before drain returned. Two stalled writes consumed one 750 ms deadline in paused time.",
-    "fingerprint": "afee7456f702858303d1cff23506db121faa69f8753434e8b20dbac1d55c2a61"
+    "evidence": "The native hook and deadline code tested in 9f57c26e is unchanged by this candidate. I traced the full terminal or fixed-cause branch and repeated the unchanged approval tests for hook ownership, missing capability, judge expiry and the private mailbox. The decision predicate mutation now also breaks this claim.",
+    "fingerprint": "4db9791228dfd4af9b7e70824ab1b7c5feb70cbabbf65f798e1e860b36170739"
   },
   "health.recovery": {
     "assessment": "supported",
