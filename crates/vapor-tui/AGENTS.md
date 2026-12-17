@@ -14,6 +14,7 @@
 | `src/workspace.rs` | Sessions, Forum, Missions, and Plugins tab renderers, context menu items, and composer draft transforms | `draw`, `DRAFT_ACTIONS`, `draft_action_label`, `menu_items`, `ForumIndexScroll`, `visible_icons` |
 | `src/pointer.rs` | Frame-scoped mouse hit testing and hover/click/scroll dispatch | `WidgetId`, `FrameCtx`, `TuiState::handle_mouse` |
 | `src/scroll.rs` | Visible rows, page distances, scrollbar geometry and wheel events | `Pane`, `position`, `track` |
+| `src/app/guide.rs` | Scrollable workspace shortcuts, input ownership and the header trigger | `Guide`, `guide_key` |
 | `src/app/navigation.rs` | Route scroll gestures and page boundaries to the active workspace | `scroll_workspace`, `session_page`, `seek` |
 | `src/graphics.rs` | `tiny-skia` 2D vector gauges and sparklines, Kitty Graphics PNG chunking, DEC 2026 sync, and OSC 8 links | `GraphicsMode`, `detect_graphics_mode`, `render_capacity_gauge_pixmap`, `encode_kitty_png`, `encode_osc8_link` |
 | `src/canvas.rs` | Bounded raster cache and half-block fallback for `ViewNode::Canvas2D` plugin surfaces | `CanvasCache`, `find`, `draw` |
@@ -97,6 +98,8 @@ just vlint-walks keyboard-focus
 just vlint-walks find-session inspect-pool read-forum
 just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
 ```
+
+Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from a short footer. Click `? Keys` or press `?` or `F1` in a workspace. Wheel, page and drag to the last line, resize, then press `Esc`. Check the same selection, reply and saved prompt on return. The guide reuses the original turn reader. It owns input until closed and clears pointer targets, Kitty images and OSC 8 links. Editors keep `?` as text.
 
 The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. Use `just vlint-walks scroll-terminal` to replay wheel input, page keys, resizing and returning from a later Forum page. These journeys use synthetic data with the terminal renderer and run headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
 

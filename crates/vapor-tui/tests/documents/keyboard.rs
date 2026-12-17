@@ -290,3 +290,131 @@ fn keyboard_preserves_the_typed_prompt_and_undo_across_search() {
     state.handle_modified_key(KeyCode::Char('z'), crossterm::event::KeyModifiers::CONTROL);
     assert!(state.draft.is_empty());
 }
+
+// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
+#[test]
+fn guide_scrolls_without_borrowing_the_selection_or_typing_in_the_draft() {
+    use KeyCode as Key;
+    use crossterm::event::{
+        KeyModifiers as Mods, MouseButton::Left, MouseEvent, MouseEventKind::*,
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut state = compact_sessions(vec![host_session("north"), host_session("south")]);
+    let frame = |state: &TuiState, w, h| {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| ui::draw_frame(f, state)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(w as usize)
+            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: Mods::NONE,
+    };
+    state.set_terminal_width(30);
+    state.handle_key(Key::Char('n'));
+    state.paste_draft("Run tests");
+    state.handle_modified_key(Key::Char('?'), Mods::SHIFT);
+    assert_eq!(state.draft, "Run tests?");
+    state.handle_key(Key::Esc);
+    state.handle_key(Key::Char('/'));
+    state.handle_key(Key::Char('?'));
+    assert_eq!(state.draft, "?");
+    state.handle_key(Key::Esc);
+    state.handle_key(Key::End);
+    let before = frame(&state, 30, 13);
+    let start = before.find("? Keys").expect("header shortcut") as u16;
+    let click = mouse(Down(Left), start, 0);
+    state.handle_mouse(MouseEvent {
+        modifiers: Mods::SHIFT,
+        ..click
+    });
+    assert_eq!(frame(&state, 30, 13), before);
+    state.handle_mouse(click);
+    // No stale click or command is allowed through, including before the first paint.
+    state.handle_mouse(mouse(Down(Left), 0, 12));
+    for key in [
+        Key::Enter,
+        Key::Char('2'),
+        Key::Char('n'),
+        Key::Char('g'),
+        Key::Char('i'),
+    ] {
+        assert_eq!(state.handle_key(key), None);
+    }
+    let guide = support::sized_surface(30, 13, "keys-guide.svg", |f| ui::draw_frame(f, &state));
+    assert!(
+        guide.contains("j/k select")
+            && guide.contains("n Open draft")
+            && guide.contains("Esc back"),
+        "{guide}"
+    );
+    let top = frame(&state, 30, 13);
+    let down = mouse(ScrollDown, 5, 7);
+    state.handle_mouse(MouseEvent {
+        modifiers: Mods::SHIFT,
+        ..down
+    });
+    assert_eq!(frame(&state, 30, 13), top);
+    state.handle_mouse(down);
+    let step = frame(&state, 30, 13);
+    assert_ne!(step, top);
+    let content = |screen: &str, row| {
+        screen
+            .lines()
+            .nth(row)
+            .unwrap()
+            .chars()
+            .take(29)
+            .collect::<String>()
+    };
+    assert_eq!(content(&top, 2), content(&step, 1));
+    state.handle_key(Key::Char('k'));
+    assert_eq!(frame(&state, 30, 13), top);
+    state.handle_key(Key::Char('j'));
+    assert_eq!(frame(&state, 30, 13), step);
+    state.handle_key(Key::PageDown);
+    let page = frame(&state, 30, 13);
+    assert_ne!(page, step);
+    let row = page.lines().position(|line| line.ends_with('┃')).unwrap() as u16;
+    state.handle_mouse(mouse(Down(Left), 29, row));
+    state.handle_mouse(mouse(Drag(Left), 29, 11));
+    state.handle_mouse(mouse(Up(Left), 29, 11));
+    let end = support::sized_surface(30, 13, "keys-graphics.svg", |f| ui::draw_frame(f, &state));
+    assert!(
+        end.contains("--no-graphics")
+            && end.contains("Graphics · Unicode")
+            && end.contains("g use Kitty"),
+        "{end}"
+    );
+    let bottom = frame(&state, 30, 13);
+    assert!(frame(&state, 16, 6).contains("-graphics"));
+    assert_eq!(frame(&state, 30, 13), bottom);
+    state.handle_key(Key::PageUp);
+    assert_ne!(frame(&state, 30, 13), bottom);
+    state.handle_key(Key::End);
+    assert_eq!(frame(&state, 30, 13), bottom);
+    state.handle_key(Key::Home);
+    assert_eq!(frame(&state, 30, 13), top);
+    state.set_terminal_width(54);
+    let wider = frame(&state, 54, 22);
+    let close = wider.find("Esc back").unwrap() as u16;
+    state.handle_mouse(mouse(Down(Left), close, 0));
+    state.set_terminal_width(30);
+    assert_eq!(frame(&state, 30, 13), before);
+    state.handle_modified_key(Key::Char('?'), Mods::SHIFT);
+    assert_eq!(frame(&state, 30, 13), top);
+    state.handle_key(Key::F(1));
+    assert_eq!(frame(&state, 30, 13), before);
+    state.set_terminal_width(54);
+    state.handle_key(Key::Char('n'));
+    let resume = checkpoint(&state, 54, "keys-resume.svg");
+    assert!(resume.contains("Run tests?"), "{resume}");
+}
