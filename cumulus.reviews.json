@@ -500,8 +500,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50063825369 measured 16545808 image bytes and 22293168 installed bytes on Apple silicon. Matched the guide and the other three targets against the release table test. Verified four archive rows, both Linux shares and the separate Trail limit in preflight. Linux measured 27.006165 MiB installed and now allows 27.25 MiB.",
-    "fingerprint": "396f543096c588348b68239bf43939ae9555490aa6239249d89234606996f664"
+    "evidence": "Installed native bytes were 28,334,352 GNU and 30,933,376 musl on x86-64 (run 50077501354), and 25,492,400 musl on ARM (run 50071976871). Both archive paths call the same check. Using hard-linked commands and a separate host on every target, the exact runtime, combined and Trail limits passed and one byte over each failed. Both release_limits tests passed, including the guide and the separate 6.25 MiB Trail limit.",
+    "fingerprint": "ca6d4acc8d2b90d112a46879e33877e2261e795668fb3a192c9f3c8235f415fc"
   },
   "release.shares": {
     "assessment": "supported",

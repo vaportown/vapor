@@ -139,8 +139,36 @@ fn main() -> Result<(), String> {
         RenderAction::Page { page, state } => {
             serde_json::to_value(engine.evaluate_page(&page, &state)?)
         }
-        RenderAction::SessionSlots { slots, rows } => {
-            Ok(engine.evaluate_session_slots(&slots, rows)?)
+        RenderAction::SessionSlots {
+            slots,
+            mut rows,
+            reuse,
+        } => {
+            // Validate the *current* sources, limits and grants in this
+            // process, including ejected presenters edited between reads.
+            if let Some(hints) = reuse
+                && rows.len() <= 129
+                && engine.uses_bundled_session_slots()
+            {
+                use sha2::{Digest, Sha256};
+                let renderer = format!(
+                    "{}:{:x}",
+                    env!("CARGO_PKG_VERSION"),
+                    Sha256::digest(vapor_app_core::BONSAI_NAMER_TS)
+                );
+                if hints.renderer == renderer {
+                    let mut index = 0;
+                    rows.retain(|(id, _)| {
+                        let keep = id.is_empty() || !hints.unchanged.contains(&index);
+                        index += 1;
+                        keep
+                    });
+                }
+                let projected = engine.evaluate_session_slots(&slots, rows)?;
+                Ok(serde_json::Value::Array(vec![renderer.into(), projected]))
+            } else {
+                Ok(engine.evaluate_session_slots(&slots, rows)?)
+            }
         }
         RenderAction::Slots { slot, rows } => {
             if rows.len() > 128 {

@@ -10,6 +10,9 @@ use std::time::Duration;
 use vapor_proto::ViewNode;
 use vapor_store::{RegisteredPluginRecord, VaporStore};
 
+mod session_cache;
+pub use session_cache::{SessionHints, SessionSlotCache};
+
 static LOCAL_SOURCES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 pub(crate) fn local_directory() -> Option<&'static std::path::PathBuf> {
@@ -31,6 +34,8 @@ pub enum RenderAction {
     SessionSlots {
         slots: Vec<String>,
         rows: Vec<(String, Value)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reuse: Option<SessionHints>,
     },
     Page {
         page: String,
@@ -62,7 +67,14 @@ pub fn session_slots(
     slots: Vec<String>,
     rows: Vec<(String, Value)>,
 ) -> Result<Value, String> {
-    invoke(db, RenderAction::SessionSlots { slots, rows })
+    invoke(
+        db,
+        RenderAction::SessionSlots {
+            slots,
+            rows,
+            reuse: None,
+        },
+    )
 }
 
 pub fn workspace_pages(db: &VaporStore) -> Result<Vec<vapor_proto::WorkspacePage>, String> {
@@ -383,8 +395,16 @@ fn invoke_reporting(db: &VaporStore, action: RenderAction) -> Result<(Value, Str
                     .any(|s| !scopes.is_empty() && (s == "*" || scopes.contains(&s.as_str())))
         })
         .collect();
-    let input =
-        serde_json::to_string(&RenderRequest { action, plugins }).map_err(|e| e.to_string())?;
+    let mut request = RenderRequest { action, plugins };
+    let mut input = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    // Optional hints must never displace a valid request at the size limit.
+    if input.len() > 4 * 1024 * 1024
+        && let RenderAction::SessionSlots { reuse, .. } = &mut request.action
+        && reuse.take().is_some()
+    {
+        input = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    }
+    drop(request);
     if input.len() > 4 * 1024 * 1024 {
         return Err("projection input exceeds 4 MiB".into());
     }
