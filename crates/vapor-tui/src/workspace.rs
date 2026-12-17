@@ -1706,13 +1706,42 @@ pub(crate) struct ForumIndexScroll {
     pub(crate) reading: std::cell::Cell<bool>,
     /// A positional fallback after refresh must be visible before Enter can open it.
     pub(crate) can_open: std::cell::Cell<bool>,
+    /// Index after matching by identity, and the title row in the old viewport.
+    pub(crate) restore: std::cell::Cell<Option<(usize, usize)>>,
     offset: std::cell::Cell<usize>,
     page_step: std::cell::Cell<usize>,
     layout: std::cell::RefCell<Option<ForumIndexLayout>>,
 }
 
 impl ForumIndexScroll {
+    pub(crate) fn title_row(&self, index: usize) -> Option<usize> {
+        if self.reading.get() {
+            return None;
+        }
+        if let Some((pending, row)) = self.restore.get()
+            && pending == index
+        {
+            return Some(row);
+        }
+        let cached = self.layout.borrow();
+        let title = cached.as_ref()?.threads.get(index)?.start;
+        title.checked_sub(self.offset.get())
+    }
+
+    /// A title must be in the last painted page. A buffered scroll or a
+    /// replaced document retires this target until the next frame.
+    pub(crate) fn visible_title(&self, view: crate::scroll::Viewport) -> Option<usize> {
+        if self.offset.get() != view.first || view.area.is_empty() {
+            return None;
+        }
+        let cached = self.layout.borrow();
+        let threads = &cached.as_ref()?.threads;
+        let first = threads.partition_point(|rows| rows.start < view.first);
+        (threads.get(first)?.start < view.first + view.visible).then_some(first)
+    }
+
     pub(crate) fn seek(&self, offset: usize) {
+        self.restore.set(None);
         self.reading.set(true);
         self.offset.set(offset);
     }
@@ -1874,6 +1903,14 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
         && height > 0
         && let Some(rows) = layout.threads.get(state.forum_selection)
     {
+        if let Some((index, row)) = scroll.restore.take()
+            && index == state.forum_selection
+        {
+            top = rows
+                .start
+                .saturating_sub(row)
+                .min(count.saturating_sub(height));
+        }
         top = top.clamp(rows.end.saturating_sub(height).min(rows.start), rows.start);
         selected = Some(rows.start - top);
         scroll.can_open.set(inner.width > 0);

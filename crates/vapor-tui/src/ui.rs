@@ -949,7 +949,18 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         );
     } else {
         let actions = workspace_actions(state, can_reset, area.width);
-        frame.render_widget(shortcuts(rows[0].width, &actions), rows[0]);
+        let area = rows[0];
+        let help = shortcut_rows_with_targets(area.width, 1, &actions, |i, mut rect| {
+            let target = match actions[i] {
+                FOCUS_THREAD => crate::pointer::WidgetId::FocusThread,
+                "Esc threads" | "Esc list" => crate::pointer::WidgetId::Back,
+                _ => return,
+            };
+            rect.x += area.x;
+            rect.y += area.y;
+            state.record(rect, target);
+        });
+        frame.render_widget(Paragraph::new(help), area);
     }
     draw_tabs(frame, rows[1], state);
 }
@@ -1035,6 +1046,8 @@ fn reading_hint(width: u16, source: bool, panels: bool) -> &'static str {
 fn scroll_hint(width: u16) -> &'static str {
     if width < 34 { "↑↓" } else { "j/k scroll" }
 }
+
+const FOCUS_THREAD: &str = "Tab focus";
 
 fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'static str> {
     let mut keys = Vec::with_capacity(8);
@@ -1139,7 +1152,15 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                 } else {
                     "Esc threads"
                 };
-                keys.extend([back, "j/k scroll", "PgUp/PgDn page"]);
+                keys.push(back);
+                if state
+                    .viewport(crate::scroll::Pane::Threads)
+                    .and_then(|page| state.forum_index.visible_title(page))
+                    .is_some()
+                {
+                    keys.push(FOCUS_THREAD);
+                }
+                keys.extend(["j/k scroll", "PgUp/PgDn page"]);
             } else if state.forum_thread.is_none() {
                 let threads = state.forum_threads().len();
                 if threads > 0 {

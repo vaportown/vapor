@@ -74,6 +74,7 @@ pub(crate) struct TerminalReads {
     requested_rows: bool,
     icons: Vec<(String, Read<Option<SessionIcon>>)>,
     remaining: Vec<String>,
+    last_icon: Option<String>,
     panel: Option<(Destination, Read<Panel>)>,
 }
 
@@ -166,9 +167,16 @@ impl TerminalReads {
     ) {
         // Keep shared requests alive when the viewport moves. Stop stale
         // work before reserving one of the four slots for a new image.
-        shas.truncate(8);
         self.icons.retain(|(key, _)| shas.contains(key));
+        // Resume after the last read actually started. Missing blobs near
+        // the top must not consume every refresh, but may recover later.
+        if let Some(last) = self.last_icon.as_ref()
+            && let Some(index) = shas.iter().position(|key| key == last)
+        {
+            shas.rotate_left(index + 1);
+        }
         shas.retain(|key| !self.icons.iter().any(|(active, _)| active == key));
+        shas.truncate(8 - self.icons.len());
         shas.reverse();
         self.remaining = shas;
         self.next_icons(state, client, handle);
@@ -179,6 +187,7 @@ impl TerminalReads {
             let Some(sha) = self.remaining.pop() else {
                 break;
             };
+            self.last_icon = Some(sha.clone());
             let client = client.clone();
             let mut image = Read::default();
             let key = sha.clone();
@@ -311,6 +320,7 @@ impl TerminalReads {
         } else {
             self.icons.clear();
             self.remaining.clear();
+            self.last_icon = None;
         }
         self.collect_panel(state, client);
         let probing = state.status_message.as_deref() == Some(PROBING_POOL);
@@ -389,6 +399,43 @@ mod tests {
         .unwrap();
         assert_eq!(answer, Ok(2));
         assert!(read.take().is_none());
+    }
+
+    // spec[verify summary.media.render]
+    #[tokio::test]
+    async fn missing_icons_rotate_on_refresh_without_interrupting_visible_reads() {
+        let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        let handle = Handle::current();
+        let mut state = state();
+        state.workspace = serde_json::from_str(r#""sessions""#).unwrap();
+        state.graphics_mode = vapor_tui::GraphicsMode::KittyGraphics;
+        let mut reads = TerminalReads::default();
+        let visible = || (1..=9).map(|i| i.to_string()).collect();
+        reads.icons(&state, &client, &handle, visible());
+        // Finish both waves as misses before the next viewport refresh.
+        for first in ["1", "5"] {
+            assert_eq!(reads.icons.len(), 4);
+            assert_eq!(reads.icons[0].0, first);
+            for (_, read) in &mut reads.icons {
+                *read = completed(Err(String::new()));
+            }
+            reads.collect(&mut state, &client, &handle, FeedStatus::Active);
+        }
+        assert!(reads.icons.is_empty() && reads.remaining.is_empty());
+        reads.icons(&state, &client, &handle, visible());
+        assert_eq!(reads.icons[0].0, "9");
+        assert_eq!(reads.icons[1].0, "1"); // Retry earlier misses too.
+        let (slow, rx) = oneshot::channel();
+        reads.icons[0].1 = Read(Some(rx));
+        for _ in 0..3 {
+            reads.icons(&state, &client, &handle, visible());
+            assert!(!slow.is_closed());
+            assert_eq!((reads.icons.len(), reads.remaining.len()), (4, 4));
+        }
+        reads.icons(&state, &client, &handle, vec!["10".into()]);
+        assert!(slow.is_closed());
+        assert_eq!(reads.icons[0].0, "10");
+        assert!(reads.remaining.is_empty());
     }
 
     #[tokio::test]
