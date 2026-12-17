@@ -82,6 +82,12 @@ impl Reader {
             .min(page.last);
         self.0.set(page);
     }
+
+    pub(crate) fn seek(&self, offset: usize) {
+        let mut page = self.0.get();
+        page.offset = offset.min(page.last);
+        self.0.set(page);
+    }
 }
 
 struct Part<'a> {
@@ -185,7 +191,11 @@ pub(crate) fn draw(
     let last = total.saturating_sub(usize::from(area.height));
     let old = state.detail_reader.0.get();
     let offset = if old.pending == pending {
-        old.offset.min(last)
+        if old.offset > 0 && old.offset == old.last {
+            last
+        } else {
+            old.offset.min(last)
+        }
     } else {
         0
     };
@@ -207,7 +217,8 @@ pub(crate) fn draw(
         first_step: step.min(contiguous.saturating_sub(1).max(1)),
         step,
     });
-    if last > 0 && state.editor == InputMode::Normal {
+    if state.editor == InputMode::Normal {
+        state.document(frame, crate::scroll::Pane::Detail, area, offset, total);
         state.record(area, WidgetId::DetailBody);
     }
     let count = parts.len();

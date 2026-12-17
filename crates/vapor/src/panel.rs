@@ -14,7 +14,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["read"] if in_session => ("read", b"{}".to_vec()),
+        [op @ ("read" | "context")] if in_session => (*op, b"{}".to_vec()),
         [op @ ("read" | "set"), "--json-stdin"] => {
             let mut input = vec![];
             std::io::stdin()
@@ -27,7 +27,11 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
             }
             (*op, input)
         }
-        _ => return Err("usage: vapor panel read [--json-stdin] | set --json-stdin".into()),
+        _ => {
+            return Err(
+                "usage: vapor panel read [--json-stdin] | context | set --json-stdin".into(),
+            );
+        }
     };
     send("panel", action, body).await
 }

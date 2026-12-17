@@ -171,21 +171,20 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
             }
         }
         val invitations = data.rows("invites")
-        if (invitations.isNotEmpty()) text("Invitations", bold = true)
-        invitations.forEach { invite ->
-            entry(invite.getString("name")) { invitation(reader, invite) }
-        }
         val spaces = data.rows("spaces")
-        if (spaces.isEmpty()) {
-            text("Create a space or share your code to get an invitation.")
-        } else {
-            text("Your spaces", bold = true)
+        collection("spaces/$reader") { list ->
+            if (invitations.isNotEmpty()) list.heading("invitations", "Invitations")
+            invitations.forEach { invite ->
+                list.entry("invite/" + invite.getString("id"), invite.getString("name")) { invitation(reader, invite) }
+            }
+            if (spaces.isNotEmpty()) list.heading("spaces", "Your spaces")
             spaces.forEach { space ->
                 val id = space.getString("id")
                 val name = space.getString("name") + if (space.getBoolean("archived")) " · Archived" else ""
-                entry(name) { load(reader, id) }
+                list.entry(id, name) { load(reader, id) }
             }
         }
+        if (spaces.isEmpty()) text("Create a space or share your code to get an invitation.")
         button("Open post") {
             screen("Open post", ::open)
             val link = input("Post address")
@@ -279,6 +278,7 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
         private val archived = data.getBoolean("archived")
         private val me = data.getString("me")
         private val members = data.rows("members")
+        private val nameCounts by lazy { members.groupingBy { it.getString("label") }.eachCount() }
         private val posts = data.rows("items")
         private val offers = data.rows("offers")
         private val key = "$reader/$id/" + data.getString("generation") + "/"
@@ -312,15 +312,19 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
                     else -> ""
                 }
             }
-            for ((group, rows) in groups.toSortedMap()) {
-                if (group.isNotEmpty()) text(group, bold = true)
-                rows.forEach { item ->
-                    val values = fields.filter { it != order }.map {
-                        item.getString(if (it == "author") "authorLabel" else it)
+            collection(key + "posts") { list ->
+                for ((group, rows) in groups.toSortedMap()) {
+                    if (group.isNotEmpty()) list.heading("group/" + rows.first().getString("id"), group)
+                    rows.forEach { item ->
+                        val post = item.getString("id")
+                        list.entry(post, {
+                            val values = fields.filter { it != order }.map {
+                                item.getString(if (it == "author") "authorLabel" else it)
+                            }
+                            val label = listOf((if (favorite(item)) "★ " else "") + item.getString("title")) + values
+                            label.filter(String::isNotBlank).joinToString(if (order == "cards") "\n" else " · ")
+                        }, card = order == "cards") { load(reader, id, post) }
                     }
-                    val label = listOf((if (favorite(item)) "★ " else "") + item.getString("title")) + values
-                    entry(label.filter(String::isNotBlank).joinToString(if (order == "cards") "\n" else " · "),
-                        card = order == "cards") { load(reader, id, item.getString("id")) }
                 }
             }
             button("Refresh") { refreshList() }
@@ -368,7 +372,7 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
 
         private fun displayName(member: JSONObject): String {
             val label = member.getString("label")
-            val duplicate = members.count { it.getString("label") == label } > 1
+            val duplicate = nameCounts.getValue(label) > 1
             return if (duplicate) label + " · " + member.getString("id").take(8) else label
         }
 
@@ -394,13 +398,18 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
                     fields.forEach { (key, field) -> draftValues.put(key, field.text.toString()) }
                     screen("Choose an app", { compose(null, draftValues) })
                     text("Choose a copy to review. Editing the post leaves the original item on this device.")
-                    apps.forEach { local ->
-                        val appName = local.getJSONObject("view").getString("name")
-                        entry(appName) {
-                            screen(appName, { compose(null, draftValues) })
-                            local.rows("items").forEach { row ->
-                                val values = row.getJSONObject("values")
-                                entry(values.getString("title")) { compose(null, values) }
+                    collection(key + "private-apps") { list ->
+                        apps.forEach { local ->
+                            val appId = local.getString("id")
+                            val appName = local.getJSONObject("view").getString("name")
+                            list.entry(appId, appName) {
+                                screen(appName, { compose(null, draftValues) })
+                                collection(key + "private-items/$appId") { items ->
+                                    local.rows("items").forEach { row ->
+                                        val values = row.getJSONObject("values")
+                                        items.entry(row.getString("id"), values.getString("title")) { compose(null, values) }
+                                    }
+                                }
                             }
                         }
                     }
@@ -429,10 +438,12 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
                 personal.edit().remove(key + "app").apply()
                 refreshList()
             }
-            snapshot.rows("apps").forEach { local ->
-                entry(local.getJSONObject("view").getString("name")) {
-                    personal.edit().putString(key + "app", local.getString("id")).apply()
-                    refreshList()
+            collection(key + "layouts") { list ->
+                snapshot.rows("apps").forEach { local ->
+                    list.entry(local.getString("id"), local.getJSONObject("view").getString("name")) {
+                        personal.edit().putString(key + "app", local.getString("id")).apply()
+                        refreshList()
+                    }
                 }
             }
             if (!archived && snapshot.rows("apps").isNotEmpty()) button("Share an app") { shareDesign() }
@@ -453,16 +464,18 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
         // spec[impl app.share.definition]
         private fun shareDesign(): Unit = with(ui) {
             screen("Share an app", ::layouts)
-            snapshot.rows("apps").forEach { local ->
-                val appId = local.getString("id")
-                entry(local.getJSONObject("view").getString("name")) {
-                    update(command("preview_share", appId)) {
-                        screen("Review app", ::shareDesign)
-                        audience()
-                        designDetails(snapshot.getJSONObject("review"))
-                        button("Share app", Style.Primary) {
-                            update(command("share", appId)) {
-                                change("offer", JSONObject().put("package", snapshot.getString("file")))
+            collection(key + "share-design") { list ->
+                snapshot.rows("apps").forEach { local ->
+                    val appId = local.getString("id")
+                    list.entry(appId, local.getJSONObject("view").getString("name")) {
+                        update(command("preview_share", appId)) {
+                            screen("Review app", ::shareDesign)
+                            audience()
+                            designDetails(snapshot.getJSONObject("review"))
+                            button("Share app", Style.Primary) {
+                                update(command("share", appId)) {
+                                    change("offer", JSONObject().put("package", snapshot.getString("file")))
+                                }
                             }
                         }
                     }
@@ -474,23 +487,25 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
         // Installation leaves the choice of app for this space untouched.
         private fun designs(): Unit = with(ui) {
             screen("Shared apps", ::refreshList)
-            offers.forEachIndexed { index, offer ->
-                entry("App ${index + 1} · " + offer.getString("authorLabel")) {
-                    val file = offer.getString("package")
-                    update(command("preview_open").put("file", file)) {
-                        val review = snapshot.getJSONObject("review")
-                        screen("Review app", ::designs)
-                        val install = when (review.getString("kind")) {
-                            "add" -> "Add app"
-                            "update" -> "Update app"
-                            else -> return@update problem(404)
-                        }
-                        designDetails(review)
-                        val conflicts = review.names("conflicts")
-                        if (conflicts.isNotEmpty()) text("Keeping yours · " + conflicts.joinToString { describe(it) })
-                        text("Choose this app separately to use it in $name.")
-                        button(install, Style.Primary) {
-                            update(command("open").put("file", file)) { layouts() }
+            collection(key + "designs") { list ->
+                offers.forEachIndexed { index, offer ->
+                    list.entry("offer/$index", "App ${index + 1} · " + offer.getString("authorLabel")) {
+                        val file = offer.getString("package")
+                        update(command("preview_open").put("file", file)) {
+                            val review = snapshot.getJSONObject("review")
+                            screen("Review app", ::designs)
+                            val install = when (review.getString("kind")) {
+                                "add" -> "Add app"
+                                "update" -> "Update app"
+                                else -> return@update problem(404)
+                            }
+                            designDetails(review)
+                            val conflicts = review.names("conflicts")
+                            if (conflicts.isNotEmpty()) text("Keeping yours · " + conflicts.joinToString { describe(it) })
+                            text("Choose this app separately to use it in $name.")
+                            button(install, Style.Primary) {
+                                update(command("open").put("file", file)) { layouts() }
+                            }
                         }
                     }
                 }
@@ -531,44 +546,48 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
             if (!archived) button("Copy setup") { create(reader, name, app()) }
             val target = if (data.isNull("transferTo")) null else data.getString("transferTo")
             if (owner && !archived) button("Invite someone", Style.Primary) { invite() }
-            members.forEach { member ->
-                val memberId = member.getString("id")
-                val label = displayName(member)
-                val summary = label + (if (memberId == me) " · You" else "") +
-                    (if (member.getString("role") == "owner") " · Owner" else "") +
-                    (if (memberId == target) " · Ownership offered" else "")
-                if (owner && memberId != me && !archived) {
-                    entry(summary) {
-                        screen(label, ::people)
-                        text(name)
-                        text(memberId, code = true)
-                        val fields = JSONObject().put("memberId", memberId)
-                        if (target == null) button("Offer ownership") {
-                            confirm("Offer ownership?", "$label can manage members and archive the space once they accept.",
-                                "Offer ownership", "transfer", fields)
+            collection(key + "members") { list ->
+                members.forEach { member ->
+                    val memberId = member.getString("id")
+                    val label = displayName(member)
+                    val summary = label + (if (memberId == me) " · You" else "") +
+                        (if (member.getString("role") == "owner") " · Owner" else "") +
+                        (if (memberId == target) " · Ownership offered" else "")
+                    if (owner && memberId != me && !archived) {
+                        list.entry(memberId, summary) {
+                            screen(label, ::people)
+                            text(name)
+                            text(memberId, code = true)
+                            val fields = JSONObject().put("memberId", memberId)
+                            if (target == null) button("Offer ownership") {
+                                confirm("Offer ownership?", "$label can manage members and archive the space once they accept.",
+                                    "Offer ownership", "transfer", fields)
+                            }
+                            button("Remove member", Style.Delete) {
+                                confirm("Remove member?", "$label will lose access to this space.", "Remove", "remove", fields)
+                            }
                         }
-                        button("Remove member", Style.Delete) {
-                            confirm("Remove member?", "$label will lose access to this space.", "Remove", "remove", fields)
+                    } else list.heading(memberId, summary)
+                }
+                if (!archived && target != null && (target == me || owner)) {
+                    if (target == me) list.action("accept", "Accept ownership") {
+                        confirm("Accept ownership?", "You’ll manage members and invitations.", "Accept", "acceptTransfer")
+                    }
+                    list.action("cancel", if (owner) "Cancel transfer" else "Decline ownership") { change("cancelTransfer") }
+                }
+                if (owner && !archived) {
+                    val invites = data.rows("invites")
+                    if (invites.isNotEmpty()) list.heading("invites", "Invitations")
+                    invites.forEach { invite ->
+                        val hint = invite.getString("code")
+                        list.action("invite/" + invite.getString("id"), "Revoke $hint") {
+                            confirm("Revoke invitation?", "$hint won’t be able to join using this invitation.",
+                                "Revoke", "revoke", JSONObject().put("inviteId", invite.getString("id")))
                         }
                     }
-                } else text(summary, bold = true)
-            }
-            if (!archived && target != null && (target == me || owner)) {
-                if (target == me) button("Accept ownership") {
-                    confirm("Accept ownership?", "You’ll manage members and invitations.", "Accept", "acceptTransfer")
                 }
-                button(if (owner) "Cancel transfer" else "Decline ownership") { change("cancelTransfer") }
             }
             if (owner && !archived) {
-                val invites = data.rows("invites")
-                if (invites.isNotEmpty()) text("Invitations", bold = true)
-                invites.forEach { invite ->
-                    val hint = invite.getString("code")
-                    button("Revoke $hint") {
-                        confirm("Revoke invitation?", "$hint won’t be able to join using this invitation.",
-                            "Revoke", "revoke", JSONObject().put("inviteId", invite.getString("id")))
-                    }
-                }
                 button("Archive space", Style.Delete) {
                     confirm("Archive space?", "Members can read posts. Nobody can join or make changes. This is permanent.",
                         "Archive", "archive")

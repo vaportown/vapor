@@ -497,6 +497,29 @@
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/sessions_view.rs","crates/vapor-tui/tests/tui_render.rs"]
+    },
+    "scroll-terminal": {
+      "title": "Read past the first screen and return to the same place",
+      "start": "The terminal shows synthetic lists, a prompt, and two pages of a Forum thread. No host or display is required.",
+      "steps": [
+        {"action":"Open a long Forum thread in 30 columns and hold Shift while scrolling.","expect":"The title and first line stay in view. The terminal receives the modified gesture.","image":"scroll-thread.svg"},
+        {"action":"Use the wheel, PgDn, and End.","expect":"The last line appears with the next page command.","image":"scroll-thread-end.svg"},
+        {"action":"Scroll down once more and widen the terminal.","expect":"One request loads the next page at its first reply.","image":"scroll-next.svg"},
+        {"action":"Scroll up past the first reply.","expect":"The previous page opens at the last line. Home returns to the first line.","image":"scroll-previous.svg"},
+        {"action":"Scroll the Forum index and click a visible thread after the host replaces the list.","expect":"Only a thread that matches the painted row can open."},
+        {"action":"Open Sessions. Press PgDn and End.","expect":"The selected session appears at the end of the list.","image":"scroll-sessions.svg"},
+        {"action":"Read its detail to the end and resize across the grid breakpoint.","expect":"The grid and last line refer to the same session. Narrowing the window keeps the last line visible.","image":"scroll-detail-wide.svg"},
+        {"action":"Scroll a long prompt back to the top, then type a letter.","expect":"Scrolling leaves the draft and caret intact. Typing returns to the caret without sending.","image":"scroll-draft.svg"},
+        {"action":"Scroll the Mission list, press End, and choose a Mission.","expect":"The selected row opens only when its host, ID, and revision match the drawn item.","image":"scroll-missions.svg"},
+        {"action":"Press End in the Mission reader.","expect":"The last pass on the current page and the shortcut for older passes are visible.","image":"scroll-pass-edge.svg"},
+        {"action":"Scroll down once more while the host is unavailable.","expect":"The current passes remain visible. Retry requires a click or Enter.","image":"scroll-pass-retry.svg"},
+        {"action":"Click Retry and widen the terminal.","expect":"The next page starts at the first older pass, with a way back to newer passes.","image":"scroll-pass-older.svg"},
+        {"action":"Scroll up from the first older pass.","expect":"The last pass from the newer page returns to view.","image":"scroll-pass-return.svg"},
+        {"action":"Press End on the oldest page.","expect":"End of passes marks the final entry. Further scrolling sends no request.","image":"scroll-pass-end.svg"},
+        {"action":"Scroll to the last workspace page and switch to lifecycle plugins with Tab.","expect":"Each list keeps its position. Enter on a plugin cannot open a workspace page.","image":"scroll-plugins.svg"}
+      ],
+      "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs"]
     }
   }
 }

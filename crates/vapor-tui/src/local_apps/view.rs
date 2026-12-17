@@ -229,6 +229,7 @@ impl AppsPage {
         if body.is_empty() {
             return;
         }
+        self.visible.set(usize::from(body.height));
         match &self.screen {
             Screen::Spaces => self.spaces.draw(frame, state, body, &self.library),
             Screen::Pending(pending) => paragraph(frame, body, pending.label),
@@ -261,6 +262,7 @@ impl AppsPage {
                 } else {
                     1
                 };
+                self.visible.set(usize::from(body.height / height));
                 rows_at(
                     frame,
                     state,
@@ -278,6 +280,7 @@ impl AppsPage {
                 .expect("active review")
                 .draw(frame, state, body),
             Screen::History(selected) => {
+                self.visible.set(usize::from(body.height / 2));
                 let history = &self.current().history;
                 rows_at(frame, state, body, history.len(), *selected, 2, |i| {
                     let app = &history[i];

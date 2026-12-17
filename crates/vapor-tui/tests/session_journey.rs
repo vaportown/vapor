@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/scrolling.rs"]
+mod scrolling;
 mod support;
 use std::time::{Duration, Instant};
 use support::checkpoint;
@@ -1005,11 +1007,14 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
     assert!(
         ui::render_kitty_overlay(&state, screen)
             .unwrap()
-            .contains("f=100,i=2")
+            .contains("f=100,i=")
     );
     state.handle_key(KeyCode::Esc);
     assert!(!checkpoint(&state, 72, "lens-chart-back.svg").contains('▀'));
-    assert!(ui::render_kitty_overlay(&state, screen).is_none());
+    // Returning to the compact list removes the canvas; the provider mark remains.
+    let overlay = ui::render_kitty_overlay(&state, screen).unwrap();
+    assert_eq!(overlay.matches("a=T,").count(), 1);
+    assert!(overlay.contains("c=2,r=1,C=1,"));
 }
 
 #[test]
@@ -4325,7 +4330,14 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     else {
         panic!()
     };
-    let pixels = tiny_skia::Pixmap::new(4, 3).unwrap().encode_png().unwrap();
+    let pixels = vapor_tui::graphics::render_pool_sparkline_pixmap(
+        144,
+        60,
+        &[2500, 4800, 3100, 7400, 8900, 6000],
+    )
+    .unwrap()
+    .encode_png()
+    .unwrap();
     let mut media: AttachmentReport = serde_json::from_value(serde_json::json!({
         "state":"ready","host_id":"studio","task_id":"shared","session_id":"wrapper",
         "trail_session_id":"codex:22635b11502532f4bbc60355","turn":2,
@@ -4368,7 +4380,10 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     );
     state.graphics_mode = GraphicsMode::UnicodeTruecolor;
     let fallback = checkpoint(&state, 39, "original-fallback.svg");
-    assert!(fallback.contains("s Save copy"), "{fallback}");
+    assert!(
+        fallback.contains("s Save copy") && fallback.contains('▀'),
+        "{fallback}"
+    );
     assert!(ui::render_kitty_overlay(&state, bounds).is_none());
     state.set_terminal_width(54);
     state.handle_key(KeyCode::End);
@@ -4672,6 +4687,38 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
         "{page}"
     );
     assert!(state.panel_request(now, true).is_none());
+    // Space and the pointer use the same focus transition. A stale click
+    // from the previous frame cannot trigger a copy after collapse.
+    state.handle_key(KeyCode::Char('v'));
+    state.handle_key(KeyCode::Char(' '));
+    click_label(&mut state, &page, "Open copy");
+    assert!(state.panel_request(now, true).is_none());
+    let collapsed = session_frame(&state);
+    assert!(
+        collapsed.contains("Expand") && collapsed.contains("v Tabs"),
+        "{collapsed}"
+    );
+    state.handle_key(KeyCode::Char('s'));
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('v'));
+    let expanded = session_frame(&state);
+    assert!(
+        expanded.contains("Open copy") && expanded.contains("Esc back"),
+        "{expanded}"
+    );
+    for _ in 0..5 {
+        state.handle_key(KeyCode::Char('-'));
+    }
+    let short = chapter_frame_at(&state, 30);
+    assert!(short.contains("Second review."), "{short}");
+    state.handle_key(KeyCode::End);
+    let end = chapter_frame_at(&state, 30);
+    assert!(end.contains("Next step."), "{end}");
+    state.handle_key(KeyCode::Home);
+    for _ in 0..2 {
+        state.handle_key(KeyCode::Char('='));
+    }
+    assert!(session_frame(&state).contains("Open copy"));
     click_label(&mut state, &page, "Open copy");
     let open = state.panel_request(now, true).unwrap();
     assert!(
@@ -4948,6 +4995,11 @@ fn meeting_receipt_requires_the_same_transcript_identity_and_timing() {
     state.paste_reading("Private review");
     state.handle_key(KeyCode::Enter);
     state.paste_reading("Synthetic transcript.");
+    let compact = chapter_frame_at(&state, 30);
+    assert!(
+        compact.contains("Synthetic transcript.") && compact.contains("Ctrl-S save"),
+        "{compact}"
+    );
     state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
     let request = state.panel_request(now, true).unwrap();
     let Request::Reader(save) = &*request else {
@@ -5193,6 +5245,13 @@ fn filtered_links_open_the_matching_pdf_page_and_keep_search_context() {
     });
     state.handle_key(KeyCode::Down);
     state.handle_key(KeyCode::Enter);
+    // A queued Enter cannot save a selection before its URL is painted.
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    assert!(session_frame(&state).contains("Save this link?"));
+    assert!(!chapter_frame_at(&state, 20).contains("Enter save"));
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
     let review = checkpoint(&state, 54, "links-choice.svg");
     assert!(
         review.contains("Save this link?") && review.contains("example.org/review"),

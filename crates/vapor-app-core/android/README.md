@@ -15,6 +15,8 @@ Use x86-64 Linux with JDK 17, `kotlinc`, `libjna-java`, Python 3, `curl`, `unzip
 
 Tap **Add item** to enter a title. To give a friend the design, tap **Share**, review it, and choose **Save app file**. Your items stay on the phone.
 
+In long lists, drag the scroll thumb to move quickly. When you return from an item or refresh a space, Apps keeps the same row in view if it still exists.
+
 ## Share a space
 
 1. Tap **Shared spaces**, choose **Sign in**, approve the code at vapor.town, and return to Apps.

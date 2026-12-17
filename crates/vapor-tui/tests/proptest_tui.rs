@@ -353,7 +353,8 @@ fn verify_kitty_png_sequence(seq: &str, image_id: u32, cols: u16, rows: u16) {
     let chunks = &chunks[..chunks.len() - 1];
     assert!(!chunks.is_empty(), "must emit at least one Kitty chunk");
 
-    let expected_first_prefix = format!("\x1b_Ga=T,f=100,i={image_id},c={cols},r={rows},q=2,m=");
+    let expected_first_prefix =
+        format!("\x1b_Ga=T,f=100,i={image_id},c={cols},r={rows},C=1,q=2,m=");
     let mut reassembled_b64 = String::new();
 
     for (idx, chunk) in chunks.iter().enumerate() {

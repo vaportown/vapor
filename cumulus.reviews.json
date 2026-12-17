@@ -2,8 +2,8 @@
   "apps.terminal": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Replayed native_apps_share_a_design_between_devices and inspected the emitted empty, pinned, item, design, signing, receiving and review states. Sharing creates a second design without private items. The local directory and item stay on the originating device, and suggestions include only selected changes.",
-    "fingerprint": "3b16887c0449881b6b085ec39d9e3b6d4ffc4e30142c3a878007f50259808e60"
+    "evidence": "Against Vapor 402da9db, vlint 0.10.0 native-apps passed from an empty library through a signed design review and an empty second installation. Inspected command.rs, local_apps, the preview and release signing in vapor-store and the no-clobber file writer. The round-trip tests kept the private item and local name across an update. The suggestion contained only the selected layout change.",
+    "fingerprint": "a0932fd0bb3dceda1170d3dd995c117f85fd64a83af3c664ce800baaaad4cdfa"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The pinned read-forum journey exercised opening, paging, source view and back navigation. Compared the keys with the terminal handler. In Vapor for Mac and iOS v0.14.56 the full Forum connects Your answer and Answer in MainWindowView.swift and IOSForumPage.swift. The inline preview has separate controls.",
-    "fingerprint": "21048134d4e41e571f32b1072ce44ad5b7484733aab48959e1e5578cf557c5ab"
+    "evidence": "Against Vapor 402da9db, vlint 0.10.0 read-forum and scroll-terminal passed. Checked 3, Enter, brackets, Esc and Tab against workspace_keys.rs, app.rs and app/navigation.rs. LoadForum in command.rs passes the selected project, thread and cursor. Wheel paging returns to the preceding page at its last line. Verified the answer handlers in the full Forum in MainWindowView.swift and IOSForumPage.swift at vapor-mac v0.14.58.",
+    "fingerprint": "aa7456ed6a0ed978f080994e488dce62d2c97576b1cce06afe2ffe2c16f3ef32"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -169,8 +169,8 @@
   },
   "health.approval-retention": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.47 recovery patch, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
     "fingerprint": "2626d28ae6ce617b34c18bb55343ececd96f52411987cf2775ef669da2ccf107"
   },
   "health.approval-route": {
@@ -200,7 +200,7 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.46 tree a cleared editor stayed unconfirmed. A temporary question took priority and restored the warning on close. A matching late response confirmed the handoff without a second paste. Service replays checked the first signal, saved context, partial forms, withheld review for an incomplete log and one follow-up after a reviewer outage. Health tests retained time and harness, excluded open and withheld attempts from the rate, and flagged a regression at 21 matches per build.",
+    "evidence": "In the 0.7.47 recovery patch a cleared editor stayed unconfirmed. A temporary question took priority and restored the warning on close. A matching late response confirmed the handoff without a second paste. Service replays checked the first signal, saved context, partial forms, withheld review for an incomplete log and one follow-up after a reviewer outage. Health tests retained time and harness, excluded open and withheld attempts from the rate, and flagged a regression at 21 matches per build.",
     "fingerprint": "ae0e88b662a80f4cea67772bc86aff0b9c0e45ca848f93a6e1198467227a207a"
   },
   "health.screen-labels": {
@@ -235,9 +235,9 @@
   },
   "install.first-run": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At f30d309, test-install-target.py and test-install-release-choice.py passed for scripts/install.sh and the script from vapor.town. With --open, only a successful install in a terminal ran the installed CLI, even with a different vapor on PATH. An isolated 0.7.37 install without --open printed its version on request. The first-run journey and onboarding tests covered consent, a failed import, retry, and a configured host.",
-    "fingerprint": "cad95e33b9cd044b20236380a36c8aef8e98bfa3881db592fb25ef92f03291b9"
+    "date": "2026-12-16",
+    "evidence": "Against Vapor 402da9db, the installer fetched from https://vapor.town/install.sh was byte-identical to scripts/install.sh (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). test-install-target.py and test-install-release-choice.py passed. With --open, only a successful installation in a terminal opened the installed CLI, including with another vapor on PATH. The first-run journey and onboarding tests cover explicit choices, failed import and an existing configured host.",
+    "fingerprint": "4ae2f37515cfaaf3fceb9984c77c57d2943c2ff4daa9875fd0e44e026a16b441"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -325,8 +325,8 @@
   },
   "mission.checkpoint": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.47 recovery patch, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
     "fingerprint": "3303732d2580ecb03e81370391fa9c992ef7a9bd5872de6f90442149a6ad94de"
   },
   "mission.commands": {
@@ -367,9 +367,9 @@
   },
   "mission.history": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Compared show with show --json on a waiting, paused, and reserved Mission. Each JSON reply included brief.wake. The paused and reserved summaries showed status instead. The host returned the latest pass first. Passing its ID after --after returned the older entry. The store orders equal start times by descending row ID. The client checks the host and Mission ID. Renaming brief or wake and reversing the returned passes reopened the guide.",
-    "fingerprint": "f2ee9b3f1761117ec6661cdfadaf47d613076a71eda5bc32e0a921dccde9fd54"
+    "date": "2026-12-16",
+    "evidence": "On 1600e733 with the pass reader change, the show command and JSON still use brief.wake and the latest pass for waiting, paused, and reserved Missions as verified at d453545. The CLI and panel share the same request, identity checks, and returned order. All five mission_panel tests and 14 Mission journey tests passed. The fixture verified a host-bound request with an encoded --after cursor, equal start times, all 32 passes and 128 routes, a retry on 503, and rejection of the wrong host, Mission, or cursor.",
+    "fingerprint": "fb3a7f1202a5f0c865f8d6714ac9f9f406b9285fe46831b876d380db977db2aa"
   },
   "mission.private": {
     "assessment": "supported",
@@ -422,8 +422,8 @@
   "mission.start": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Vapor 0.7.0 (b66e00d3), mission.rs, state.rs, and the Rex installation guide (macOS 15). The interview asks for the brief, daily fuel, cap, estimate, and first wake. The CLI on f0b06fde with this change explained five invalid directory and project choices against both 0.7.39 and the local host. The matching checkout appeared once in the list. The lifecycle replay reserved one pass before an eligible harness existed, restarted the host, added the harness, and ran the same pass once. The two README paragraphs now carry inline markers. All 1,753 cases, including edits to those lines, pass in the pinned and installed versions of Cumulus.",
-    "fingerprint": "2a8b308e8537c8dc6b0a97996e0c499ae4a6d9ffa17e02720d6c069984628b12"
+    "evidence": "The source project check still requires a matching canonical Git directory. The local CLI and host fixture refused an unknown directory. Redirected and missing-directory tests preserved committed replies. The lifecycle replay reserved a pass with no eligible harness, restarted the host and ran that pass once after harness recovery. The setup interview covers the brief, daily fuel, cap, estimate and first wake. The guide retains Vapor 0.7.0 and macOS 15 for local Rex dispatch. Editing the Git check now breaks the range selector.",
+    "fingerprint": "00f04fcc012566a98bb1be5ed5ca4895a9455d2e8b5c5d9545763712e9cd51b4"
   },
   "mission.table": {
     "assessment": "supported",
@@ -439,15 +439,15 @@
   },
   "notes.private": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "The 0.7.45 fixture host saved a 7,300-second meeting and replayed a lost answer. Closing the tab preserved the note. Removing a synthetic session blocked saves and pins but preserved local discovery, read and removal by exact subject and ID. Two same-ID meetings remained separate. The index omitted text and the CLI refused agent callers. The terminal tested host changes, pages, timing mismatches, lost receipts, discard and a session-bound new save. Escaped and multibyte transcripts at 1 MiB reopened and one extra byte failed.",
-    "fingerprint": "9a4277f11c14873c64a9d002e2b9a192aedb68ae19a393e65775da997562a420"
+    "date": "2026-12-17",
+    "evidence": "Reviewed the reader on ffc0889c with the latest compact panel changes. Only a painted Links choice can confirm a link. Notes still requires the original host, subject and opaque note ID, with a metadata-only list. All 127 session journeys passed, including the compact editor, same-note retry, 1 MiB escaped transcript, recovery after session removal and scroll without changing the insertion point. The host suite on ffc0889c checked wrong-subject and agent refusal, per-host metadata, removal and the privacy of the shared tab.",
+    "fingerprint": "94389bd621f37d7dd92895e8de091bdfc76acdea7cd61773f7b4a8ef7639ed1f"
   },
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The 0.7.45 host pinned a saved note by ID without exposing the transcript, refused a pin for a removed session and kept library recovery separate. Terminal journeys covered a refused file preview and refresh above the same reply, pinned proposal acceptance and rejection, changed host and stale edits. The extra Notes JSON allowance left panel and Links write limits unchanged.",
-    "fingerprint": "b3c451bdd8b4514a890f3e23e479d3867128f1ae8dbfa9282670aff854508071"
+    "evidence": "The 0.7.45 host pinned a saved note by ID without exposing the transcript, refused a pin for a removed session and kept library recovery separate. Terminal journeys covered a refused file preview, refresh above the same reply, proposal handling, changed hosts and stale edits. The Notes JSON allowance left panel and Links limits intact. In a disposable host the new CLI returned the caller’s own panel and verified project. Missing credentials, another session, wrapper and person requests and a named subject were refused. The panel replay checked focus, duplicate delivery, revisions and URL rejection. Confirmed the sensitive-label path test uses the approved sample home.",
+    "fingerprint": "023fd93079fa6fd8609cecbde8f257eb439a9584015d3c214500a18ce68922d5"
   },
   "plugin.output": {
     "assessment": "supported",
@@ -494,7 +494,7 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "I checked all four releaseTargets rows and the separate Trail cap against the guide. Both archive modes call runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed exactly at every limit. One extra byte in the image, total or Trail failed on all four targets. The release_limits tests passed. The changed limits use the bytes reported by CI 49931928325 and 49937595510.",
+    "evidence": "I compared the four releaseTargets entries and Trail cap with the guide and runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed at each limit. One extra byte in the image, total or Trail failed on every target. The release_limits tests passed. CI 49937595510 measured 30,409,088 bytes on Linux x86-64 musl. The repository script raised that total to 29.25 MiB. CI 49941110144 then passed.",
     "fingerprint": "be07ce5ce960b07b3d76e51771b60202c5e56322c28aa8914f3b8553ad9b584b"
   },
   "release.shares": {
@@ -536,7 +536,7 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.46 tree swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
+    "evidence": "In the 0.7.47 recovery patch swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
     "fingerprint": "abc8b3801e969dc43a45977cdd3c09c35db37b012141e00623df0130ddb0f3df"
   },
   "rotation.opus": {
@@ -547,8 +547,8 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.47 recovery patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
     "fingerprint": "a21cc48e7ac90bf82ae254e10346470952ad0293bd22a7dcd5bf2dba8b73c95b"
   },
   "rotation.pane": {
@@ -565,8 +565,8 @@
   },
   "rotation.signals": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree I compared the screen and log parsers with the guide and replayed the quota cases. The wrapped Antigravity refusal with an empty editor switched. A draft, a quote and a log without the screen were insufficient. The Claude Code limit menu and the complete Codex picker switched. A live question blocked an otherwise verified refusal.",
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.47 recovery patch I compared the screen and log parsers with the guide and replayed the quota cases. The wrapped Antigravity refusal with an empty editor switched. A draft, a quote and a log without the screen were insufficient. The Claude Code limit menu and the complete Codex picker switched. A live question blocked an otherwise verified refusal.",
     "fingerprint": "3307b1606203c9b5b5ddc5a9c03bfd3a2340606860ea494f9084fff310ce2de0"
   },
   "routing.threshold": {
@@ -577,15 +577,15 @@
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.47 recovery patch interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
     "fingerprint": "04f02156aa15630e669f9afe7ffd066acf2b06b2b4fca734744ddf695580a13d"
   },
   "spaces.terminal": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Against 29b4f7de, traced the terminal reader and confirmed request paths. The workspace tests covered invitations, private copies, offers, addresses, audience changes, and retries. The final_departure_warns regression failed on 9d2d9cbc and passed with the last-member warning. The deletion matches the departure trigger in vaportown/vaportown at acbc749f, migration 0008. bash scripts/test-cumulus-field.sh verified the isolated Field evidence claims.",
-    "fingerprint": "d9a6b8778a5d1d53351497fa4ce8779c0a01366de7afb0ed5bbe493d80a7a0bf"
+    "date": "2026-12-16",
+    "evidence": "Against Vapor 402da9db, inspected the local Apps and Spaces shortcuts, address checks, actions, wire transport and reader. The local_apps::tests::spaces cases passed for explicit joining and owner decisions, reading an address without installing an app, the signed design without items and a post with only the reviewed fields. A lost reply reuses the reviewed bytes. A changed audience requires another review.",
+    "fingerprint": "c213e32c6cc8de486594cf2dbf24f578dbd72f2af71f6b7e8c8e5f7a193a612c"
   },
   "sync.live-relay": {
     "assessment": "supported",
@@ -703,8 +703,8 @@
   },
   "workflow.keys": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, app.rs, workflow_view.rs, and vlint 0.9.4. The inspect-workflow and steer-mission replays passed 22 steps with distinct captures, including a withdrawn link and the viewer at 64 and 30 columns. The key handlers distinguish W from the Mission wake key w and provide step navigation, examples, scrolling, return, and close.",
-    "fingerprint": "069a3046608418da6a27c16a0b4886eda16bb274480d55902d8b1547d45cc7ca"
+    "date": "2026-12-16",
+    "evidence": "Against Vapor 402da9db, vlint 0.10.0 inspect-workflow, steer-mission and scroll-terminal passed. Checked W and the distinct Mission wake key w in app.rs, then inspected the link list, step, example, return and withdrawn-link captures. The viewer keeps q, Esc, Tab, arrows and page keys available at 30 columns. The resize and wheel tests also preserve the originating thread.",
+    "fingerprint": "71a16efe12fa63937538dc340a708cfa33926d86b79f5abe3c7ecf97269da8f2"
   }
 }

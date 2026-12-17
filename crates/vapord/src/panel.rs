@@ -1,6 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+mod context;
 mod library;
 mod semantic;
 
@@ -20,6 +21,7 @@ use vapor_store::panel::ResultPanel;
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/panel/read", post(handle))
+        .route("/v1/panel/context", post(handle))
         .route("/v1/panel/set", post(handle))
         .layer(DefaultBodyLimit::max(65536))
         .route(
@@ -42,6 +44,15 @@ async fn handle(
     body: Bytes,
 ) -> Result<Response, StatusCode> {
     let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
+    // spec[impl field.agent.own-session-only]
+    let context = uri.path() == "/v1/panel/context";
+    if context
+        && (!matches!(writer, Writer::Session { .. })
+            || !headers.contains_key("vapor-acting-session")
+            || body.as_ref() != b"{}")
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let session = match &writer {
         Writer::Person => {
             if let Some(r) =
@@ -111,7 +122,7 @@ async fn handle(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    if guard.authenticated_writer(&headers).ok() != Some(writer) {
+    if guard.authenticated_writer(&headers).ok().as_ref() != Some(&writer) {
         return Err(StatusCode::FORBIDDEN);
     }
     let db = state
@@ -124,6 +135,16 @@ async fn handle(
             .and_then(Result::ok)
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     match result {
+        ResultPanel::Ready(p) if context => {
+            let Writer::Session { session } = &writer else {
+                return Err(StatusCode::FORBIDDEN);
+            };
+            let reply = context::read(&state, p, session).await?;
+            if guard.authenticated_writer(&headers).ok() != Some(writer) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Ok(([(header::CACHE_CONTROL, "no-store")], Json(reply)).into_response())
+        }
         ResultPanel::Ready(p) => {
             Ok(([(header::CACHE_CONTROL, "no-store")], Json(p)).into_response())
         }

@@ -57,6 +57,7 @@ pub(crate) struct ThreadView {
     pub(crate) workflow_links: Vec<String>,
     pub(crate) source: bool,
     pub(crate) offset: Cell<usize>,
+    last: Cell<usize>,
     layout: RefCell<Option<Layout>>,
 }
 
@@ -149,6 +150,7 @@ impl ThreadView {
             workflow_links,
             source: false,
             offset: Cell::new(0),
+            last: Cell::new(0),
             layout: RefCell::new(None),
         }
     }
@@ -187,17 +189,28 @@ impl ThreadView {
         }
     }
 
+    pub(crate) fn rows(&self) -> usize {
+        self.layout
+            .borrow()
+            .as_ref()
+            .and_then(|layout| layout.parts.last())
+            .map_or(0, |p| p.end)
+    }
+
+    // spec[impl ui.terminal.reflow]
     pub(crate) fn visible(&self, width: u16, height: u16) -> Vec<(Role, Line<'_>)> {
         if width == 0 || height == 0 {
             return Vec::new();
         }
         let mut cached = self.layout.borrow_mut();
+        let mut offset = self.offset.get();
+        let at_end = offset > 0 && offset == self.last.get();
         if !cached
             .as_ref()
             .is_some_and(|l| l.width == width && l.source == self.source)
         {
             let mut end = 0;
-            let parts = self
+            let parts: Vec<_> = self
                 .parts
                 .iter()
                 .map(|part| {
@@ -209,6 +222,19 @@ impl ThreadView {
                     PartRows { end, starts }
                 })
                 .collect();
+            // Preserve the byte at the top of this post through a width change.
+            if let Some(old) = cached.as_ref().filter(|old| old.source == self.source) {
+                let index = old.parts.partition_point(|part| part.end <= offset);
+                if let Some(part) = old.parts.get(index) {
+                    let byte = part.starts[offset - (part.end - part.starts.len())];
+                    let next = &parts[index];
+                    offset = next.end - next.starts.len()
+                        + next
+                            .starts
+                            .partition_point(|n| *n <= byte)
+                            .saturating_sub(1);
+                }
+            }
             *cached = Some(Layout {
                 width,
                 source: self.source,
@@ -218,7 +244,12 @@ impl ThreadView {
         let rows = &cached.as_ref().expect("layout initialized").parts;
         let height = usize::from(height);
         let total = rows.last().map_or(0, |p| p.end);
-        let first = self.offset.get().min(total.saturating_sub(height));
+        self.last.set(total.saturating_sub(height));
+        let first = if at_end {
+            self.last.get()
+        } else {
+            offset.min(self.last.get())
+        };
         self.offset.set(first);
         let part_index = rows.partition_point(|p| p.end <= first);
         let mut output = Vec::with_capacity(height.min(total));

@@ -324,6 +324,7 @@ impl Spaces {
         let [info, list] =
             Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(area);
         self.last.set(text.rows.saturating_sub(usize::from(height)));
+        self.info_area.set(info);
         if !info.is_empty() {
             text.draw(frame, info, self.scroll.min(self.last.get()));
         }
@@ -332,6 +333,8 @@ impl Spaces {
                 .view(library)
                 .is_some_and(|a| a.layout == AppLayout::Cards)
             && list.height > 2;
+        self.visible
+            .set(usize::from(list.height) / if cards { 2 } else { 1 });
         rows_at(
             frame,
             state,

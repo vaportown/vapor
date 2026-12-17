@@ -517,6 +517,109 @@ fn reviewed_sessions_page_only_within_the_authorized_list() {
         assert!(matches!(request, SessionsNavigation::Page(0)));
         true
     }));
+    // Reverse navigation restores the last authorized row. Another wheel
+    // crosses the boundary once, and loading cannot queue a second request.
+    view.update(&page(0));
+    let wheel = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        row: 4,
+        column: 3,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    assert!(view.mouse(
+        wheel,
+        |request| matches!(request,SessionsNavigation::Page(o) if usize::from(o)==PAGE_SIZE)
+    ));
+    assert!(!view.mouse(wheel, |_| panic!("repeated page request")));
+    view.update(&page(PAGE_SIZE));
+    assert!(view.mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            ..wheel
+        },
+        |request| {
+            assert!(matches!(request, SessionsNavigation::Page(0)));
+            true
+        }
+    ));
+
+    // A single host page can be taller than a short terminal.
+    let mut local: serde_json::Value = serde_json::from_str(&page(0)).unwrap();
+    local["total"] = PAGE_SIZE.into();
+    let mut local_view = SessionsPanel::default();
+    local_view.update(&local.to_string());
+    let mut term = Terminal::new(TestBackend::new(54, 12)).unwrap();
+    term.draw(|f| local_view.draw(f, &layout)).unwrap();
+    assert!(buffer_to_string(&term).contains("Review 0"));
+    for _ in 0..2 {
+        local_view.key(KeyCode::PageDown, |_| panic!("no next host page"));
+    }
+    term.draw(|f| local_view.draw(f, &layout)).unwrap();
+    assert!(!buffer_to_string(&term).contains("Review 0"));
+    for _ in 0..2 {
+        local_view.key(KeyCode::PageUp, |_| panic!("no previous host page"));
+    }
+    term.draw(|f| local_view.draw(f, &layout)).unwrap();
+    assert!(buffer_to_string(&term).contains("Review 0"));
+}
+
+#[test]
+fn kitty_detection_respects_the_terminal_that_receives_the_output() {
+    let detect = |term: &str, key: &str, value: &str| {
+        detect_graphics_mode_from(None, |k| match k {
+            "TERM" => Some(term.into()),
+            _ if k == key => Some(value.into()),
+            _ => None,
+        })
+    };
+    for term in ["xterm-kitty", "xterm-ghostty"] {
+        assert_eq!(detect(term, "", ""), GraphicsMode::KittyGraphics);
+    }
+    for term in ["dumb", "screen-256color", "tmux-256color"] {
+        assert_eq!(
+            detect(term, "KITTY_WINDOW_ID", "5"),
+            GraphicsMode::UnicodeTruecolor
+        );
+    }
+    for name in ["TMUX", "STY"] {
+        assert_eq!(
+            detect("xterm-kitty", name, "active"),
+            GraphicsMode::UnicodeTruecolor
+        );
+    }
+}
+
+#[test]
+fn pool_pages_clamp_each_pane_and_the_wheel_in_the_header_picks_the_right_table() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    let mut pool = sample_snapshot();
+    pool.accounts = (0..42)
+        .map(|i| {
+            let mut row = pool.accounts[0].clone();
+            row.id = AccountId(format!("demo-{i}"));
+            row
+        })
+        .collect();
+    pool.leases = vec![pool.leases[0].clone(); 50];
+    let mut state = TuiState::new(pool, GraphicsMode::UnicodeTruecolor, "Desk", "Local");
+    let mut terminal = Terminal::new(TestBackend::new(160, 22)).unwrap();
+    terminal.draw(|f| draw_frame(f, &state)).unwrap();
+    state.handle_key(KeyCode::PageDown);
+    assert!(state.selected_account > 1 && state.selected_account < 20);
+    state.handle_key(KeyCode::End);
+    assert_eq!(state.selected_account, 41);
+    state.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 117,
+        row: 4,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(state.selected_session, 1);
+    state.handle_key(KeyCode::End);
+    assert_eq!(state.selected_session, 49);
+    state.handle_key(KeyCode::Home);
+    assert_eq!(state.selected_session, 0);
+    assert_eq!(state.selected_account, 41);
 }
 
 #[test]
@@ -574,7 +677,7 @@ fn tiny_skia_pixmaps_and_kitty_chunking() {
 
     // Verify first chunk header and base64 payload lengths.
     assert!(
-        chunks[0].starts_with("\x1b_Ga=T,f=100,i=42,c=20,r=2,q=2,m="),
+        chunks[0].starts_with("\x1b_Ga=T,f=100,i=42,c=20,r=2,C=1,q=2,m="),
         "first chunk header mismatch: {}",
         &chunks[0][..chunks[0].len().min(60)]
     );
@@ -640,7 +743,7 @@ fn dec_2026_osc8_and_kitty_overlay() {
     let area = Rect::new(0, 0, 120, 30);
     let overlay = render_kitty_overlay(&state, area).expect("overlay emitted in KittyGraphics");
     assert!(overlay.starts_with("\x1b[s\x1b["));
-    assert!(overlay.contains("\x1b_Ga=T,f=100,i=1,c=20,r=1,q=2,m="));
+    assert!(overlay.contains(",c=20,r=1,C=1,q=2,m="));
     assert!(overlay.ends_with("\x1b[u"));
 
     state.graphics_mode = GraphicsMode::UnicodeTruecolor;

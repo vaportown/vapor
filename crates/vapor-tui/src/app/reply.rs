@@ -142,6 +142,14 @@ impl TuiState {
         self.reply.focused || self.chat_focused()
     }
 
+    pub(crate) fn scroll_reply(&self, key: Key) {
+        if self.chat_focused() {
+            self.scroll_chat(key);
+        } else {
+            self.reply.editor.wheel(&self.reply.draft, key);
+        }
+    }
+
     pub(crate) fn begin_reply(&mut self) -> Option<TuiAction> {
         let subject = self.reply_target()?;
         if self.reply.focused {

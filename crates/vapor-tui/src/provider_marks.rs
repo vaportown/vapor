@@ -6,12 +6,12 @@
 //! Codex marks come from Lobe Icons (see provider_marks/LobeHub-LICENSE.txt).
 //! Tint from the shared theme and cover the underlying two-cell text icon.
 
-use std::{fmt::Write, sync::LazyLock};
+use std::sync::LazyLock;
 
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 use vapor_proto::{ProviderKind, surface};
 
-use crate::graphics::encode_kitty_png;
+use crate::graphics::{KittyImage, Overlay};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mark {
@@ -30,7 +30,7 @@ const MASKS: [(&[u8], surface::Swatch); 3] = [
     ),
 ];
 
-fn render(index: usize) -> Option<String> {
+fn render(index: usize) -> Option<KittyImage> {
     let (mask, tint) = MASKS[index / 2];
     let background = if index % 2 == 1 {
         surface::SELECTION
@@ -47,13 +47,12 @@ fn render(index: usize) -> Option<String> {
         };
         *pixel = PremultipliedColorU8::from_rgba(channel(0), channel(1), channel(2), 255)?;
     }
-    encode_kitty_png(2 + index as u32, &image, 2, 1).ok()
+    KittyImage::new(3 + index as u8, &image)
 }
 
 // spec[impl harness.provider.grouping-everywhere]
-pub(crate) fn append(out: &mut String, marks: &[Mark]) {
-    static ICONS: LazyLock<[Option<String>; 6]> = LazyLock::new(|| std::array::from_fn(render));
-    let mut sent = [false; 6];
+pub(crate) fn append(out: &mut Overlay, marks: &[Mark]) {
+    static ICONS: LazyLock<[Option<KittyImage>; 6]> = LazyLock::new(|| std::array::from_fn(render));
     for mark in marks {
         let index = match mark.provider {
             ProviderKind::Claude => 0,
@@ -63,14 +62,6 @@ pub(crate) fn append(out: &mut String, marks: &[Mark]) {
         let Some(transfer) = &ICONS[index] else {
             continue;
         };
-        let _ = write!(out, "\x1b[s\x1b[{};{}H", mark.y + 1, mark.x + 1);
-        if sent[index] {
-            // Place another copy without sending the same PNG again.
-            let _ = write!(out, "\x1b_Ga=p,i={},c=2,r=1,q=2;\x1b\\", 2 + index);
-        } else {
-            out.push_str(transfer);
-            sent[index] = true;
-        }
-        out.push_str("\x1b[u");
+        out.place(transfer, ratatui::layout::Rect::new(mark.x, mark.y, 2, 1));
     }
 }
