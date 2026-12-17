@@ -123,6 +123,7 @@ pub enum Preview {
         image: KittyImage,
     },
     Saved(String),
+    Unsupported,
     Missing,
 }
 
@@ -207,6 +208,9 @@ impl Original {
 
 impl TuiState {
     pub(crate) fn current_turn(&self) -> Option<TurnQuery> {
+        if let Some(reader) = &self.chapters {
+            return reader.turn_query();
+        }
         if self.workspace != WorkspaceTab::Sessions
             || self.editor != InputMode::Normal
             || !(self.detail_open || self.sessions.viewport == ViewportClass::Regular)
@@ -251,7 +255,8 @@ impl TuiState {
         // Replacement, withdrawal, or a correction at the same turn closes it.
         (reading.source.matches(self.selected_task()?)
             && (active == *reading.query
-                || (active.turn > reading.query.turn
+                || (self.chapters.is_none()
+                    && active.turn > reading.query.turn
                     && active.trail_session_id == reading.query.trail_session_id
                     && active.host_id == reading.query.host_id
                     && active.session_id == reading.query.session_id
@@ -267,12 +272,17 @@ impl TuiState {
 
     pub(super) fn toggle_original(&mut self) -> Option<TuiAction> {
         if self.original.take().is_some() {
+            self.frame.borrow_mut().clear();
             return None;
         }
         let query = Arc::new(self.current_turn()?);
-        self.detail_reader.clear();
         self.frame.borrow_mut().clear();
-        self.open_session_detail();
+        // A chapter keeps its own position under the original, including
+        // when it was opened from the compact session list.
+        if self.chapters.is_none() {
+            self.detail_reader.clear();
+            self.open_session_detail();
+        }
         self.original = Some(Original {
             source: SessionSource::capture(self.selected_task()?),
             query: Arc::clone(&query),
@@ -349,7 +359,9 @@ impl TuiState {
         };
         reading.loading = false;
         if let Some(report) = report.filter(|r| query.accepts(r)) {
-            reading.files = referenced_files(&report.response);
+            if self.chapters.is_none() {
+                reading.files = referenced_files(&report.response);
+            }
             reading.body = Some(Arc::new(Document::read(&report.response)));
             reading.report = Some(Arc::new(report));
         }
@@ -469,6 +481,10 @@ impl TuiState {
                 Some(Preview::Image { .. }) => save.to_owned(),
                 Some(Preview::Saved(path)) => crate::forum_panel::clean(path, false),
                 _ if reading.media.is_some() => "Opening attachment…".to_owned(),
+                // Only still images have a terminal decoder. Always leave
+                // enough room for the explicit save action on narrow screens.
+                Some(Preview::Unsupported) => format!("{save}{gap}No preview"),
+                _ if item.kind != "image" => save.to_owned(),
                 _ => format!("{open}{gap}{save}"),
             };
             let controls = if count > 1 {

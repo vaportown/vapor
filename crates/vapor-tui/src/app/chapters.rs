@@ -13,14 +13,14 @@ use crate::{
 use crossterm::event::KeyCode as Key;
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout},
-    style::Style,
+    layout::{Constraint, Layout, Rect},
+    style::{Modifier, Style},
     widgets::Paragraph,
 };
 use serde::Deserialize;
 use std::{cell::RefCell, sync::Arc};
 use vapor_proto::{
-    chapters::{ChapterQuery, ChapterSummary, SessionSummaries, TurnSummary},
+    chapters::{ChapterQuery, ChapterSummary, SessionSummaries, TurnQuery, TurnSummary},
     surface,
 };
 
@@ -69,6 +69,21 @@ impl SessionSource {
 }
 
 impl History {
+    fn original(&self, turn: &TurnSummary) -> Option<TurnQuery> {
+        if !vapor_proto::chapters::has_original(&turn.summary) {
+            return None;
+        }
+        let query = TurnQuery {
+            host_id: self.host_id.clone(),
+            task_id: self.task_id.clone(),
+            session_id: self.session_id.clone()?,
+            trail_session_id: self.trail_session_id.clone(),
+            turn: turn.turn,
+            exchange_id: turn.exchange_id.clone(),
+        };
+        query.valid().then_some(query)
+    }
+
     fn read(
         value: serde_json::Value,
         query: &ChapterQuery,
@@ -176,6 +191,12 @@ impl History {
 }
 
 #[derive(Clone)]
+struct TurnLink {
+    bytes: std::ops::Range<usize>,
+    query: TurnQuery,
+}
+
+#[derive(Clone)]
 pub(crate) struct Reader {
     selected: SessionSource,
     pending: Option<Arc<ChapterQuery>>,
@@ -186,6 +207,8 @@ pub(crate) struct Reader {
     saw_batch: bool,
     history: Option<History>,
     index: usize,
+    links: Vec<TurnLink>,
+    cursor: usize,
     page: Document,
     rows: RefCell<(u16, Vec<usize>)>,
 }
@@ -215,6 +238,7 @@ impl TuiState {
 
     pub(crate) fn open_chapters(&mut self) -> Option<TuiAction> {
         let selected = self.chapter_source()?.clone();
+        self.original = None;
         self.editor = vapor_app_core::InputMode::Normal;
         self.chapters = Some(Box::new(Reader {
             selected,
@@ -224,6 +248,8 @@ impl TuiState {
             saw_batch: false,
             history: None,
             index: 0,
+            links: Vec::new(),
+            cursor: 0,
             page: Default::default(),
             rows: Default::default(),
         }));
@@ -232,6 +258,7 @@ impl TuiState {
 
     pub(super) fn close_chapters(&mut self) {
         if self.chapters.take().is_some() {
+            self.original = None;
             self.detail_reader.clear();
             self.frame.borrow_mut().clear();
         }
@@ -357,7 +384,23 @@ impl TuiState {
         true
     }
 
+    // spec[impl summary.reader.disclosure]
+    pub(crate) fn open_chapter_turn(&mut self, index: usize) -> Option<TuiAction> {
+        let open = self.chapters.as_mut()?;
+        if open.pending.is_some() || self.original.is_some() || index >= open.links.len() {
+            return None;
+        }
+        open.cursor = index;
+        self.toggle_original()
+    }
+
     pub(super) fn chapter_key(&mut self, key: Key) -> Option<TuiAction> {
+        if key == Key::Char('x') {
+            return self.toggle_original();
+        }
+        if self.original.is_some() && key != Key::Char('q') {
+            return self.original_key(key);
+        }
         if key == Key::Esc {
             self.close_chapters();
             return None;
@@ -383,6 +426,15 @@ impl TuiState {
             return None;
         }
         match key {
+            Key::Tab | Key::BackTab if open.links.len() > 1 => {
+                let count = open.links.len();
+                open.cursor = (open.cursor + if key == Key::Tab { 1 } else { count - 1 }) % count;
+                let start = open.links[open.cursor].bytes.start;
+                let row = open.rows.borrow().1.partition_point(|&pos| pos < start);
+                self.detail_reader.seek(row);
+                self.frame.borrow_mut().clear();
+                return None;
+            }
             Key::Left if open.index > 0 => open.index -= 1,
             Key::Right if open.index + 1 < open.count() => open.index += 1,
             Key::Enter => open.toggle(),
@@ -396,6 +448,10 @@ impl TuiState {
 }
 
 impl Reader {
+    pub(super) fn turn_query(&self) -> Option<TurnQuery> {
+        Some(self.links.get(self.cursor)?.query.clone())
+    }
+
     fn count(&self) -> usize {
         self.history.as_ref().map_or(0, |h| h.chapters.len())
     }
@@ -443,6 +499,8 @@ impl Reader {
         let accent = Style::new().fg(color(surface::ACCENT));
         self.page = Document::default();
         self.rows = Default::default();
+        self.links.clear();
+        self.cursor = 0;
         if self.pending.is_some() {
             self.page.push("Reading chapters", accent);
             return;
@@ -482,10 +540,17 @@ impl Reader {
             } else {
                 "Turn"
             };
-            self.page
-                .push(&format!("\n\n{label} {}\n", turn.turn), accent);
+            self.page.push("\n\n", accent);
+            let start = self.page.text().len();
+            self.page.push(&format!("{label} {}\n", turn.turn), accent);
             self.page
                 .push(&source_text(&turn.summary), Style::default());
+            if let Some(query) = history.original(turn) {
+                self.links.push(TurnLink {
+                    bytes: start..self.page.text().len(),
+                    query,
+                });
+            }
         }
     }
 
@@ -495,7 +560,15 @@ impl Reader {
             return;
         }
         let mut actions = vec![("Esc back", Key::Esc)];
-        if self.pending.is_none() {
+        if state.original.is_some() {
+            actions.push(("x Collapse", Key::Char('x')));
+        } else if self.pending.is_none() {
+            if !self.links.is_empty() {
+                actions.push(("x Original", Key::Char('x')));
+            }
+            if self.links.len() > 1 {
+                actions.push(("Tab turn", Key::Tab));
+            }
             let current = self
                 .history
                 .as_ref()
@@ -535,6 +608,12 @@ impl Reader {
         if body.is_empty() {
             return;
         }
+        if state.original.is_some()
+            && let Some(link) = self.links.get(self.cursor)
+            && state.draw_original(frame, body, &format!("Turn {} · Original", link.query.turn))
+        {
+            return;
+        }
         let mut cache = self.rows.borrow_mut();
         if cache.0 != body.width {
             *cache = (body.width, row_starts(self.page.text(), body.width.into()));
@@ -542,5 +621,59 @@ impl Reader {
         let mut text = Wrapped::new(Default::default(), body.width);
         text.indexed(&self.page, &cache.1);
         crate::session_detail::draw(frame, state, body, border.y, text, None);
+        // Register only visible rows. The byte ranges survive line wrapping
+        // and keep long turns clickable after a resize or scroll.
+        let first = state.detail_reader.offset();
+        for (y, &start) in cache
+            .1
+            .iter()
+            .skip(first)
+            .take(usize::from(body.height))
+            .enumerate()
+        {
+            let index = self.links.partition_point(|link| link.bytes.end <= start);
+            let Some(link) = self
+                .links
+                .get(index)
+                .filter(|link| link.bytes.contains(&start))
+            else {
+                continue;
+            };
+            let region = Rect::new(body.x, body.y + y as u16, body.width, 1);
+            let target = WidgetId::ChapterTurn(index);
+            if (self.cursor == index && start == link.bytes.start) || state.hovered(&target) {
+                frame
+                    .buffer_mut()
+                    .set_style(region, Style::new().add_modifier(Modifier::UNDERLINED));
+            }
+            state.record(region, target);
+        }
+    }
+}
+
+// spec[verify summary.reader.disclosure]
+#[test]
+fn historical_statuses_have_no_original_even_with_a_valid_turn_identity() {
+    use vapor_proto::chapters::{FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
+
+    let history = History {
+        state: "ready".into(),
+        host_id: "desk".into(),
+        task_id: "sample".into(),
+        session_id: Some("wrap".into()),
+        trail_session_id: "codex:22635b11502532f4bbc60355".into(),
+        source: "supplied_digests".into(),
+        chapters: Vec::new(),
+        latest_turn: None,
+    };
+    let mut turn = TurnSummary {
+        turn: 1,
+        exchange_id: "e_000000000000000000000001".into(),
+        summary: "Updated the layout.".into(),
+    };
+    assert!(history.original(&turn).is_some());
+    for status in [FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN] {
+        turn.summary = status.into();
+        assert!(history.original(&turn).is_none());
     }
 }
