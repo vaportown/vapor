@@ -205,7 +205,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:62aa4a7e1845a7c7b864abd9ce30b7a3dff70817701296b40ced387d09f00f8b",
-      "line": 368,
+      "line": 394,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -5405,7 +5405,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:f9a5c125f2b6069a33c6cd3ecd0be2795efafe132b236d15c09b005bbe1bf393",
-      "line": 360,
+      "line": 386,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -13649,7 +13649,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:ddad77cf31aab8d0421268b97b51e43444a94c8f8a60f875b50b839c126741e7",
-      "line": 353,
+      "line": 379,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -26560,7 +26560,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:3f933c8eac8f6a5aeaf349357b49a47eef0b1393c7cf17e5c1ff2b9fd975ea95",
-      "line": 346,
+      "line": 372,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",
@@ -31401,6 +31401,82 @@
       "version": 1,
       "was": []
     },
+    "ui.focus.navigation": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/launch.md",
+      "hash": "sha256:2df819e87dc8f87d5493a283a164d4750b3123b964d4d6fa062d0417b54dd06e",
+      "line": 347,
+      "note": [
+        "Milestone MVP"
+      ],
+      "replaced-by": null,
+      "source": "owner 2026-12-16",
+      "status": "accepted",
+      "text": "Grids, lists, and selectors MUST let a person move the visible selection with the arrow keys along the displayed axes. Only the active control may handle a given navigation key. Moving through choices MUST NOT submit a prompt.",
+      "version": 1,
+      "was": []
+    },
+    "ui.focus.prompt": {
+      "applies": [
+        "ui",
+        "mac",
+        "ios",
+        "tui"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/launch.md",
+      "hash": "sha256:d564cb1b47a3cb78a6c1137157c388776ee4aeb4dbf1dbac287599a4f3de5c0c",
+      "line": 339,
+      "note": [
+        "Milestone MVP"
+      ],
+      "replaced-by": null,
+      "source": "owner 2026-12-16",
+      "status": "accepted",
+      "text": "A person MUST be able to leave the prompt without sending or losing the draft and immediately use the arrow keys to browse visible sessions. Returning to the prompt MUST restore the draft for its original destination.",
+      "version": 1,
+      "was": []
+    },
+    "ui.focus.touch": {
+      "applies": [
+        "ui",
+        "ios"
+      ],
+      "critical": false,
+      "editorial": [],
+      "evidence": [
+        "test",
+        "journey"
+      ],
+      "file": "behaviour/launch.md",
+      "hash": "sha256:dc7ea769cebc0396293958a473979d49a9e897122cc856261234647baaf15c46",
+      "line": 355,
+      "note": [
+        "Milestone MVP"
+      ],
+      "replaced-by": null,
+      "source": "owner 2026-12-16",
+      "status": "accepted",
+      "text": "On mobile, a person MUST be able to leave the editor, browse the same choices, and open a result by touch without a hardware keyboard or hover.",
+      "version": 1,
+      "was": []
+    },
     "ui.glyphs.no-raw-pua": {
       "applies": [
         "ui",
@@ -32401,7 +32477,7 @@
       ],
       "file": "behaviour/launch.md",
       "hash": "sha256:daa54789c62ae87a7208b9729f47b32944eebfe29562e2001aa0648f973dfbe0",
-      "line": 339,
+      "line": 365,
       "note": [],
       "replaced-by": null,
       "source": "decisions/2700-conversations-and-apps.md",

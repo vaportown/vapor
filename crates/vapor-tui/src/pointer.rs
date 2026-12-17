@@ -46,6 +46,8 @@ pub(crate) enum WidgetId {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameCtx {
     pub grid_columns: usize,
+    pub side_by_side: bool,
+    pub app_choice: Option<usize>,
     pub panel: Option<Rect>,
     pub views: Vec<crate::scroll::Viewport>,
     pub attachment: Option<Rect>,
@@ -59,6 +61,8 @@ pub(crate) struct FrameCtx {
 impl FrameCtx {
     pub fn clear(&mut self) {
         self.grid_columns = 0;
+        self.side_by_side = false;
+        self.app_choice = None;
         self.views.clear();
         self.panel = None;
         self.attachment = None;

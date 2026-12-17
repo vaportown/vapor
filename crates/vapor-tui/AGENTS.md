@@ -44,6 +44,12 @@
 
 ## Keybinding and input conventions
 
+Use the most specific visible control first. A menu or app picker owns its arrows, Enter and Escape. Only activate the displayed choice. A text editor owns caret movement and pasted text. Escape leaves a reply without sending it. In a wide session grid Tab moves between reply and grid, and `i` opens a reply directly. In a narrow list Enter opens detail and Escape returns to the list.
+
+Keep the selected session and draft through reflow. Within a running TUI preserve text, caret and undo when leaving a new prompt or switching between live sessions. Bind replies and outstanding deliveries to their original live session, clear them if it ends or is replaced, and require a fresh target before sending. Never focus a different reply on return.
+
+Arrow keys follow the rendered grid, including the preferred column through short rows. Use `scroll::position` for vertical selectors with bounded arrows and Home/End. Side-by-side panes can also use left/right. Keep Tab available for stacked panes. Show relevant controls with the selection, including at the narrow breakpoint.
+
 - **Shared intent resolution.** General navigation, tab switches, search, composer entry, and dismissal route through `vapor_app_core::resolve_key_intent(&KeyStroke { ... })` in `TuiState::handle_modified_key`.
 - **Consistent escape and quit semantics.** `Esc` returns from detail views, overlays, search, context menus, and the composer. `q` quits from normal workspace mode. `Ctrl-C` sets `should_quit` outside active voice recording (and pauses recording while keeping dictated words).
 - **Voice-first event order in the composer.** `lib.rs::handle_event` passes composer key and paste events to `voice_key` / `voice_paste` before `handle_modified_key`. Only voice reads releases. All terminal event loops use `scroll::navigable_event` to accept presses and repeats of unmodified arrows, Page Up, Page Down, Home and End. Holding a command or confirmation key must not repeat an action.
@@ -84,6 +90,7 @@ With `just` 1.29 or later, run every journey that names `vapor-tui` in its repla
 
 ```bash
 just vlint-walks
+just vlint-walks keyboard-focus
 just vlint-walks find-session inspect-pool read-forum
 just vlint-walks find-session terminal-pointer steer-mission scroll-terminal
 ```

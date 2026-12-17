@@ -365,7 +365,9 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&AccountRecord]) {
-    let chunks = if area.width >= 155 {
+    let side_by_side = area.width >= 155;
+    state.frame.borrow_mut().side_by_side = side_by_side;
+    let chunks = if side_by_side {
         Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
@@ -805,11 +807,22 @@ fn wrap_composer_controls(state: &TuiState, width: u16) -> bool {
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool) {
     if state.replying() {
+        let actions: &[&str] = if state.has_reply_tab() {
+            &["Esc keep draft", "Tab grid", "Ctrl+Z undo", "Ctrl+Y redo"]
+        } else {
+            &["Esc keep draft", "Ctrl+Z undo", "Ctrl+Y redo"]
+        };
+        frame.render_widget(shortcuts(area.width, actions), area);
+        return;
+    }
+    if state.choosing_app() {
         frame.render_widget(
-            shortcuts(
+            Paragraph::new(shortcut_rows_with_targets(
                 area.width,
-                &["Esc keep draft", "Ctrl+Z undo", "Ctrl+Y redo"],
-            ),
+                area.height,
+                &["Esc back", "↑↓ select", "Enter choose", "Home/End jump"],
+                |_, _| {},
+            )),
             area,
         );
         return;
@@ -1043,6 +1056,9 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                     }
                     keys.push("j/k select");
                 }
+                if !compact && state.has_reply_tab() {
+                    keys.push("Tab reply");
+                }
             } else if !state.tasks.is_empty() {
                 keys.push("/ search");
             }
@@ -1082,6 +1098,9 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
             }
             if !state.snapshot.accounts.is_empty() || !state.snapshot.leases.is_empty() {
                 keys.extend(["Tab pane", "j/k nav", "p probe"]);
+                if state.frame.borrow().side_by_side {
+                    keys.push("←→ pane");
+                }
             }
             keys.push("g graphics");
         }

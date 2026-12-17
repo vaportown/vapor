@@ -13,9 +13,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Cumulus traced field.evidence to the eight-observation limit in docs/field-memory.md. The pinned statement for one trail per session matches the accepted index. In a disposable copy a c843d8b lock alone passed local checks, while --verify-pin and the historical gate refused the moved index. Both guides and the recipe pin vlint 0.10.0. The recipe selects the same 19 terminal goals as the map. A named subset passed and a missing goal exited 2.",
-    "fingerprint": "a62220409616343aff58c487d0169a65407814e2b1ac6290420f027ba2c628f1"
+    "date": "2026-12-17",
+    "evidence": "Cumulus 0.16.0 traced field.evidence to the guide and its one-to-eight validator. The accepted one-trail rule matched the index. A disposable copy with dc685c7 in the lock alone passed the local check, while --verify-pin and the historical CI gate both rejected it. Both guides match the vlint 0.10.0 package in justfile. Ran the recipe body directly with Bash. It passed all 21 terminal goals by default, two named goals, and rejected an unknown goal. Inspected the four find-session checkpoints.",
+    "fingerprint": "c756261c63480b6ec55f75d6e25b167088b3d4ef6e12a054d51cd7dea949ecc5"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -631,9 +631,9 @@
   },
   "terminal.replay": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "The pinned find-session replay showed the approval above the working session at 110 columns. At 54 columns the selected session showed its prompt and headline. Empty search and Esc restored both titles. Replayed the compiled journey using VLINT_WALK_DIR and RA_WALK_DIR and byte-compared all four SVGs.",
-    "fingerprint": "9150d4c4fc3d6e40592cb3f2261945a34fd4a88d2e78efab7c92ba2e5ebb1ca5"
+    "date": "2026-12-17",
+    "evidence": "The pinned vlint 0.10.0 find-session walk placed Search receipts under Needs you, above Working and Review sidebar at 110 columns. At 54 columns its detail showed the prompt and headline. The empty search hid both rows until Escape restored both titles. Replayed the compiled test with both output variables, then with the legacy fallback. The primary directory won and all four images matched byte for byte.",
+    "fingerprint": "2b7f20c9ac9fe0409424990a06243f040afe0f71f2e183d4dbd2bc52530c894f"
   },
   "trail.approvals": {
     "assessment": "supported",

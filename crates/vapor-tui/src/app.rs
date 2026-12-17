@@ -115,8 +115,11 @@ pub struct TuiState {
     pub(crate) external_editor_requested: bool,
     pub(crate) composer_width: std::cell::Cell<u16>,
     pub detail_open: bool,
+    // Keep a preferred column while traversing short rows within one layout.
+    grid_column: Option<(usize, usize)>,
     allow_session_input: bool,
     reply: reply::Reply,
+    other_replies: Vec<reply::Reply>,
     chat: mission_chat::Chat,
     original: Option<original::Original>,
     panel: panel::Shared,
@@ -377,10 +380,12 @@ impl TuiState {
             external_editor_requested: false,
             composer_width: std::cell::Cell::new(70),
             detail_open: false,
+            grid_column: None,
             chapters: None,
             detail_reader: Default::default(),
             allow_session_input: false,
             reply: Default::default(),
+            other_replies: Vec::new(),
             chat: Default::default(),
             original: None,
             panel: Default::default(),
@@ -566,6 +571,7 @@ impl TuiState {
     }
 
     pub(crate) fn tasks_changed(&mut self) {
+        self.prune_replies();
         self.frame.borrow_mut().invalidate_rex();
         let menu = self.current_menu();
         self.slots
@@ -604,6 +610,7 @@ impl TuiState {
                     }))
         });
         if changed {
+            self.grid_column = None;
             self.frame.borrow_mut().invalidate_rex();
             self.detail_reader.clear();
             if self.editor == InputMode::ContextMenu {
@@ -622,9 +629,11 @@ impl TuiState {
     }
 
     /// Arrows move by screen position. j and k keep their linear order.
+    // spec[impl ui.focus.navigation]
     pub(crate) fn move_grid(&mut self, key: KeyCode) -> bool {
         let columns = self.frame.borrow().grid_columns;
-        if columns < 2
+        if self.sessions.viewport != ViewportClass::Regular
+            || columns < 2
             || !matches!(
                 key,
                 KeyCode::Left | KeyCode::Right | KeyCode::Down | KeyCode::Up
@@ -643,17 +652,25 @@ impl TuiState {
                 previous = Some(band);
                 continue;
             };
+            let preferred = self
+                .grid_column
+                .filter(|(width, _)| *width == columns)
+                .map_or(column, |(_, col)| col);
             let target = match key {
                 KeyCode::Left => band.get(column.wrapping_sub(1)),
                 KeyCode::Right => band.get(column + 1),
-                KeyCode::Down => bands.next().map(|row| &row[column.min(row.len() - 1)]),
-                KeyCode::Up => previous.map(|row| &row[column.min(row.len() - 1)]),
+                KeyCode::Down => bands.next().map(|row| &row[preferred.min(row.len() - 1)]),
+                KeyCode::Up => previous.map(|row| &row[preferred.min(row.len() - 1)]),
                 _ => None,
             };
             if let Some(cell) = target {
                 self.status_message = None;
                 self.browser.select_record(&cell.task);
+                self.detail_open = false;
                 self.present();
+                if matches!(key, KeyCode::Up | KeyCode::Down) {
+                    self.grid_column = Some((columns, preferred));
+                }
             }
             break;
         }
@@ -1046,6 +1063,7 @@ impl TuiState {
     pub fn set_terminal_width(&mut self, cols: u16) {
         let viewport = ViewportClass::from_terminal_cols(cols);
         if self.sessions.viewport != viewport {
+            self.grid_column = None;
             self.sessions.viewport = viewport;
             self.present();
             self.restrict_detail();
@@ -1552,6 +1570,13 @@ impl TuiState {
             self.edit_reading_key(key, modifiers);
             return None;
         }
+        if self.choosing_app() {
+            return if modifiers.is_empty() {
+                self.picker_key(key)
+            } else {
+                None
+            };
+        }
         if self.panel_focused() && modifiers.is_empty() && matches!(key, KeyCode::Char('i' | 'x')) {
             self.panel_key(KeyCode::Char('v'));
         }
@@ -1585,13 +1610,22 @@ impl TuiState {
         {
             let compact_reader =
                 self.detail_open && self.sessions.viewport == ViewportClass::Compact;
-            if key == KeyCode::Char('i') {
+            if key == KeyCode::Char('i')
+                || (key == KeyCode::Tab && self.sessions.viewport == ViewportClass::Regular)
+            {
                 return self.begin_reply();
             }
             if key == KeyCode::Char('x') {
                 return self.toggle_original();
             }
+            // With the grid visible its arrows stay spatial, including
+            // after leaving a reply above an expanded turn. Page keys
+            // and a wheel over the original still scroll the document.
+            let grid_arrow = self.sessions.viewport == ViewportClass::Regular
+                && self.sessions.total_matching > 1
+                && matches!(key, KeyCode::Up | KeyCode::Down);
             if self.original.is_some()
+                && !grid_arrow
                 && matches!(
                     key,
                     KeyCode::Esc
@@ -1770,6 +1804,8 @@ impl TuiState {
             KeyCode::Tab => "Tab".into(),
             KeyCode::Down => "Down".into(),
             KeyCode::Up => "Up".into(),
+            KeyCode::Left => "Left".into(),
+            KeyCode::Right => "Right".into(),
             _ => return None,
         };
         let intent = resolve_key_intent(&KeyStroke {
@@ -1801,7 +1837,7 @@ impl TuiState {
                     if self.editor == InputMode::Composer {
                         self.mission_review = None;
                         self.voice_closing();
-                        if self.dispatch_notice().is_some() && !self.draft.is_empty() {
+                        if !self.draft.is_empty() {
                             self.closed_prompt = Some(std::mem::take(&mut self.draft));
                         }
                     }
@@ -2047,14 +2083,18 @@ impl TuiState {
             return None;
         }
         match key {
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.status_message = None;
-                self.move_selection_down();
-                None
+            KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up if modifiers.is_empty() => {
+                self.scroll_workspace(key)
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Left | KeyCode::Right
+                if modifiers.is_empty() && self.frame.borrow().side_by_side =>
+            {
                 self.status_message = None;
-                self.move_selection_up();
+                self.active_pane = if key == KeyCode::Left {
+                    ActivePane::Pool
+                } else {
+                    ActivePane::Sessions
+                };
                 None
             }
             KeyCode::Tab => {
@@ -2092,34 +2132,6 @@ impl TuiState {
             "Switched graphics mode to {}",
             self.graphics_mode.badge()
         ));
-    }
-
-    fn move_selection_down(&mut self) {
-        match self.active_pane {
-            ActivePane::Pool => {
-                let len = self.snapshot.accounts.len();
-                if len > 0 {
-                    self.selected_account = (self.selected_account + 1).min(len - 1);
-                }
-            }
-            ActivePane::Sessions => {
-                let len = self.snapshot.leases.len();
-                if len > 0 {
-                    self.selected_session = (self.selected_session + 1).min(len - 1);
-                }
-            }
-        }
-    }
-
-    fn move_selection_up(&mut self) {
-        match self.active_pane {
-            ActivePane::Pool => {
-                self.selected_account = self.selected_account.saturating_sub(1);
-            }
-            ActivePane::Sessions => {
-                self.selected_session = self.selected_session.saturating_sub(1);
-            }
-        }
     }
 
     pub(crate) fn can_reset(&self, account: &AccountRecord) -> bool {
