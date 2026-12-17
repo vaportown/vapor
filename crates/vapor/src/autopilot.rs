@@ -1091,6 +1091,15 @@ impl ScreenQuestion {
     }
 }
 
+/// A warning changes only the report sent to the host. An idle client
+/// must remain eligible for a handoff, an inbox reply, or checkpoint exit.
+#[derive(Debug)]
+struct IdleMission {
+    since: Instant,
+    checked: Option<Instant>,
+    warning: Option<Status>,
+}
+
 /// Decides when a change of status is worth telling the daemon.
 #[derive(Debug)]
 pub struct StatusTracker {
@@ -1112,6 +1121,7 @@ pub struct StatusTracker {
     desired_since: Instant,
     desired_since_secs: u64,
     sent: Option<Status>,
+    idle_mission: Option<IdleMission>,
 }
 
 impl StatusTracker {
@@ -1129,6 +1139,7 @@ impl StatusTracker {
             desired_since: now,
             desired_since_secs: 0,
             sent: None,
+            idle_mission: None,
         }
     }
 
@@ -1139,6 +1150,7 @@ impl StatusTracker {
     /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.
     pub(crate) fn forget_base(&mut self) {
         self.base = None;
+        self.idle_mission = None;
     }
 
     pub fn set_hold(&mut self, status: Option<Status>) {
@@ -1257,10 +1269,60 @@ impl StatusTracker {
             .then_some(status.detail.unwrap_or(LiveActivity::Working))
     }
 
+    // spec[impl notification.needs-you.detected]
+    pub(crate) fn observe_mission_idle(
+        &mut self,
+        now: Instant,
+        started: Instant,
+        watching: bool,
+        checkpointed: impl FnOnce() -> bool,
+    ) {
+        if !watching || !self.is_idle() {
+            self.idle_mission = None;
+            return;
+        }
+        let idle = self.idle_mission.get_or_insert(IdleMission {
+            since: now,
+            checked: None,
+            warning: None,
+        });
+        let quiet = now.saturating_duration_since(idle.since);
+        let overdue = now.saturating_duration_since(started) >= Duration::from_secs(2 * 3600);
+        // Allow the client to finish its turn even after a long pass.
+        if idle.warning.is_some() || quiet < Duration::from_secs(5 * 60) {
+            return;
+        }
+        // Check the local marker at most once a minute while waiting
+        // for the two-hour threshold. No file read on ordinary ticks.
+        if !overdue
+            && (quiet < Duration::from_secs(30 * 60)
+                || idle.checked.is_some_and(|last| {
+                    now.saturating_duration_since(last) < Duration::from_secs(60)
+                }))
+        {
+            return;
+        }
+        idle.checked = Some(now);
+        let message = if checkpointed() {
+            "This Mission saved a checkpoint but its session is idle. Check the terminal before closing the session."
+        } else if overdue {
+            "This Mission pass has been open for two hours and the session is idle. Check the terminal before resuming the pass."
+        } else {
+            return;
+        };
+        idle.warning = Some(Status::needs_you(AttentionKind::Error, message));
+    }
+
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
         let desired = self.hold.as_ref().or(self.base.as_ref());
+        let desired = self
+            .idle_mission
+            .as_ref()
+            .filter(|_| self.is_idle())
+            .and_then(|idle| idle.warning.as_ref())
+            .or(desired);
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
             self.desired_since = now;
@@ -3000,6 +3062,115 @@ mod tests {
         tracker.set_base(Status::working());
         assert!(matches!(tracker.poll(start, 100, false),
             Some(PoolEvent::SessionStatus {detail: Some(label), ..}) if label == "Working"));
+    }
+
+    // spec[verify notification.needs-you.detected]
+    #[test]
+    fn an_idle_mission_warns_once_without_blocking_recovery() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        for (saved, threshold) in [(false, 7200u64), (true, 1800u64)] {
+            let mut tracker = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
+            tracker.set_base(Status::idle());
+            let observe = |t: &mut StatusTracker, s| {
+                t.observe_mission_idle(at(s), start, true, || saved);
+                status_event(t.poll(at(s), s, false))
+            };
+            assert_eq!(
+                observe(&mut tracker, 0),
+                Some((SessionActivity::Idle, None))
+            );
+            assert_eq!(observe(&mut tracker, threshold - 1), None);
+            observe(&mut tracker, threshold);
+            let Some((SessionActivity::NeedsYou, Some(note))) =
+                observe(&mut tracker, threshold + 3)
+            else {
+                panic!("the host needs a warning for a pass left idle");
+            };
+            assert_eq!(note.kind, AttentionKind::Error);
+            assert_eq!(note.since_secs, threshold);
+            assert_eq!(note.message.contains("saved"), saved);
+            assert!(tracker.is_idle());
+            assert_eq!(tracker.hold_kind(), None);
+            assert_eq!(observe(&mut tracker, threshold + 90), None);
+            tracker.set_base(Status::working());
+            assert_eq!(
+                observe(&mut tracker, threshold + 91),
+                Some((SessionActivity::Working, None))
+            );
+            tracker.set_base(Status::idle());
+            assert_eq!(
+                observe(&mut tracker, threshold + 92),
+                Some((SessionActivity::Idle, None))
+            );
+            assert_eq!(observe(&mut tracker, threshold + 100), None);
+        }
+    }
+
+    #[test]
+    fn a_late_checkpoint_is_observed_without_reading_a_file_on_every_tick() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut t = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
+        t.set_base(Status::idle());
+        t.observe_mission_idle(start, start, true, || panic!("fresh idle"));
+        t.poll(start, 0, false);
+        for s in [1800, 1859, 1860] {
+            t.observe_mission_idle(at(s), start, true, || {
+                assert_ne!(s, 1859);
+                s == 1860
+            });
+            assert!(t.poll(at(s), s, false).is_none());
+        }
+        assert!(matches!(
+            status_event(t.poll(at(1861), 1861, false)),
+            Some((
+                SessionActivity::NeedsYou,
+                Some(TaskAttention {
+                    kind: AttentionKind::Error,
+                    ..
+                })
+            ))
+        ));
+        t.forget_base();
+        t.set_base(Status::idle());
+        t.observe_mission_idle(at(1862), start, true, || panic!("new screen"));
+        assert_eq!(
+            status_event(t.poll(at(1862), 1862, false)),
+            Some((SessionActivity::Idle, None))
+        );
+    }
+
+    #[test]
+    fn mission_warnings_wait_for_continuous_idle_and_yield_to_decisions() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut t = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
+        t.set_base(Status::idle());
+        t.poll(start, 0, false);
+        for s in [0, 1799, 7200] {
+            t.observe_mission_idle(at(s), start, s != 7200, || panic!("not due"));
+            assert!(t.poll(at(s), s, false).is_none());
+        }
+        for s in [7201, 7500] {
+            t.observe_mission_idle(at(s), start, true, || panic!("too soon after a pause"));
+            assert!(t.poll(at(s), s, false).is_none());
+        }
+        t.observe_mission_idle(at(7501), start, true, || false);
+        assert!(t.poll(at(7501), 7501, false).is_none());
+        assert!(t.poll(at(7502), 7502, false).is_some());
+        t.set_hold_immediate(Some(Status::needs_you(AttentionKind::Permission, "Allow?")));
+        t.observe_mission_idle(at(7503), start, true, || panic!("permission pending"));
+        let (_, Some(request)) = status_event(t.poll(at(7503), 7503, false)).unwrap() else {
+            panic!("missing permission request")
+        };
+        assert_eq!(request.kind, AttentionKind::Permission);
+        t.set_hold(None);
+        t.observe_mission_idle(at(7510), start, true, || panic!("fresh idle"));
+        assert_eq!(
+            status_event(t.poll(at(7510), 7510, false)),
+            Some((SessionActivity::Idle, None))
+        );
     }
 
     #[test]

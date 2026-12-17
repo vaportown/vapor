@@ -3693,6 +3693,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.pace,
         );
         let mut refresh_work = false;
+        let first_start = active.started;
         let mut tracker = StatusTracker::new(
             self.config.session_id.clone(),
             Instant::now(),
@@ -5835,6 +5836,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let checking_limit = screen_limit.is_some()
                 && writer_recheck
                     .is_some_and(|retry| retry.misses <= 6 && now_for_limit < retry.next);
+            if let Some(run) = self.config.mission_run_id.as_deref() {
+                tracker.observe_mission_idle(
+                    now,
+                    first_start,
+                    park.is_none()
+                        && !checking_limit
+                        && !answering
+                        && !verifying_handoff
+                        && rotation.phase() == RotationPhase::Running
+                        && typed_ago.is_none_or(|ago| ago >= Duration::from_secs(2)),
+                    || crate::trail::mission_checkpointed(run),
+                );
+            }
             if let Some(event) = tracker.poll(
                 now,
                 now_secs(),

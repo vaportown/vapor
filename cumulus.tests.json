@@ -1,6 +1,24 @@
 {
   "version": 1,
   "cases": {
+    "mission.idle-threshold": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "since(started) >= Duration::from_secs(2 * 3600)",
+      "after": "since(started) >= Duration::from_secs(90)",
+      "expect": ["mission.idle"]
+    },
+    "mission.idle-control": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "fn a_late_checkpoint_is_observed_without_reading_a_file_on_every_tick()",
+      "after": "fn a_late_checkpoint_test()",
+      "expect": []
+    },
+    "rotation.antigravity-screen-in-prompt": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "let continuation_prompt = if target_account.provider == ProviderKind::Codex {",
+      "after": "let continuation_prompt = if false {",
+      "expect": ["rotation.handoff"]
+    },
     "rex.recovery-working": {
       "path": "crates/vapord/src/tasks.rs",
       "before": "let working = task.state == TaskState::Working && task.attention.is_none();",

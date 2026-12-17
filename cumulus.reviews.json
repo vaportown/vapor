@@ -371,6 +371,12 @@
     "evidence": "On 1600e733 with the pass reader change, the show command and JSON still use brief.wake and the latest pass for waiting, paused, and reserved Missions as verified at d453545. The CLI and panel share the same request, identity checks, and returned order. All five mission_panel tests and 14 Mission journey tests passed. The fixture verified a host-bound request with an encoded --after cursor, equal start times, all 32 passes and 128 routes, a retry on 503, and rejection of the wrong host, Mission, or cursor.",
     "fingerprint": "fb3a7f1202a5f0c865f8d6714ac9f9f406b9285fe46831b876d380db977db2aa"
   },
+  "mission.idle": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "Compared docs/missions.md with the idle observer, poll order, swap conditions, and Codex footer. cargo test --workspace passed supplied-clock boundary, late checkpoint, warning withdrawal, capacity wait, and permission cases. bash scripts/long-tests.sh switched a disposable Antigravity Mission to Codex. A question and an unsent draft prevented checkpoint exit. The empty prompt released it. All four vapor-vt Kani proofs passed.",
+    "fingerprint": "bc0ccc99f775f1db60f45fd312cff5d3a54c3b93755e8e3707530fef6b413535"
+  },
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-17",
@@ -463,9 +469,9 @@
   },
   "pool.ranking": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Checked health.rs 6d999ee35229 against both input orders using the default and spread strategies. The default preferred a used harness at 1%, 35%, and 89%, then the untouched one at 90% and 98%. Spread chose the untouched one. An active session, a passed reset, and a missing reading gave the expected reserve flags. The lease tests rejected an ineligible preferred harness and a change of provider. The Antigravity PTY started on the requested provider and crossed to Codex at the quota refusal.",
-    "fingerprint": "eacabe934aaa7d649fdbfdeb0e668da6800a590d75663061a574b60bdf145295"
+    "date": "2026-12-17",
+    "evidence": "Source at 9a593e89 with the complete SELECT_ACCOUNT_PLUGIN_TIMEOUT line in state.rs. The 2,000 ms edit still breaks this claim and the neighboring timeout does not. A disposable Rust fixture linked against vapor-core checked both input orders and strategies at 35%, 89%, 89.99%, and 90%, healthy and degraded choices, reset times, active sessions, missing readings, and all five README launch cases. The ledger rejected held, unknown, foreign, and capped suggestions. Traced the 1,000 ms shared wait through state.rs and plugins.rs.",
+    "fingerprint": "e9f07a2c558030a70addec34d2e42b7cbda7c3e79c4b32205c3b9aaa44a332fe"
   },
   "pro.monthly": {
     "assessment": "supported",
@@ -536,8 +542,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified native and asynchronous forms, 24 choices, conflicting answers and delayed messages. Replayed 32768 later completions. A cancelled turn remains closed. Explicit resubmission under a new ID can proceed, even with identical text. An old tagged request cannot replace the current one. Checked the staged Codex copy and public-only Claude Code and Antigravity transfers. Fourteen completed-answer cases sent one review and one follow-up for the right request, including after a cancelled form and across a large result.",
-    "fingerprint": "69904cd533045601882eb24021cbcaf0b14e6d791e048b14fe42b8376fb09b0f"
+    "evidence": "Read both 20-message history readers, the 2 MiB Codex record filter, the original watermark and target-specific staging in codex.rs and claude.rs, the 80-line screen tail in swap.rs, and the Antigravity continuation branch. Compared README, guide, and JSON. cargo test --workspace passed the oversized record, same-client stage, non-Codex target, watermark, and saved-screen tests. bash scripts/long-tests.sh passed the short request, recap and changed-draft terminal cases.",
+    "fingerprint": "4f17f987e4cf4e02e1246329772fdb2ebc5a81052955486d97d5c8b310e2dbef"
   },
   "rotation.opus": {
     "assessment": "supported",
