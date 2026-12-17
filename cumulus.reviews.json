@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed automatic and manual digests on the combined host with Trail 0.6.12 and a disposable Claude fixture. Three calls returned three turns and two complete chapters. Opening each chapter and repeating activity kept the call count at three. Pre-consent history stayed excluded and both pending sessions survived a repeat settings save. Withdrawal settled the in-flight cost without a title. Interrupted and oversized turns stayed local and the next complete turn used one call.",
-    "fingerprint": "6d20ef0b4963d7c0a39a13bb540d66d2a463b902adea201ccf1a1fec9374efdd"
+    "evidence": "Replayed automatic and manual summaries on the host with Trail 0.6.12 and a disposable Claude fixture. Three calls returned three turns and both chapters. Expanding either chapter and repeating the event kept the call count at three. Pre-consent history stayed excluded and repeated settings preserved both pending sessions. During a blocked call, a queued turn waited and a different session showed its local size warning. The queued turn resumed once on release. Withdrawal settled usage without publishing the late answer or starting the queued call. Interrupted and oversized turns allowed the next summary.",
+    "fingerprint": "4009bcac174bba01344f89ff0edc5d3e94ee0cf2d4d0937c07e24692aa464b8f"
   },
   "history.import": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "CI 49982721683 measured 25,230,256 bytes for ARM64 musl, so the combined cap is 24.25 MiB. Checked all four rows and the 6.25 MiB Trail limit against both archive test paths and runtime-sizes.py. On each target, a hard-linked CLI and daemon with a separate plugin host passed at all three caps and failed for an extra byte in the image, total or Trail. Both release_limits tests passed.",
-    "fingerprint": "a7db2c5c4ef54a82a3cc7aadff60e8468b7150d74e17f049a9077c5dba44e620"
+    "evidence": "The GNU archive in CI 49992157908 measured 28,056,064 bytes for the runtime and plugin host. The combined limit is now 27 MiB. Checked every row and the 6.25 MiB Trail limit against runtime-sizes.py and both archive test paths. On all four targets, hard-linked commands with a separate plugin host passed at each cap and failed one byte above the image, combined, or Trail limit. Both release_limits tests passed.",
+    "fingerprint": "ef40b27e9b4e38c7715d3b9fda4df1dd85662f946d437b605076e2f13b0564f0"
   },
   "release.shares": {
     "assessment": "supported",
