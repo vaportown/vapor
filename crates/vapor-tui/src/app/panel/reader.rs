@@ -1154,6 +1154,9 @@ impl TuiState {
                 .is_some_and(|seen| Arc::ptr_eq(&seen, current));
         }
         matches!(control, Control::ReadKey(_) | Control::FindKey(_))
+            || (matches!(control, Control::ReturnToTurn)
+                && self.panel.return_to_turn.is_some()
+                && matches!(self.panel.reader.editing, Some(Edit::Search(_))))
             || (self.panel.reader.confirming() && matches!(control, Control::Add | Control::Toggle))
     }
 

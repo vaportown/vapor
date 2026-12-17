@@ -164,7 +164,10 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     let list = checkpoint(&state, 132, "chip-search-cancelled.svg");
     assert!(!list.contains("bv+") && list.contains("b Back"), "{list}");
     assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('/'));
     state.handle_key(KeyCode::Char('b'));
+    let second = checkpoint(&state, 132, "chip-search-back.svg");
+    click_label(&mut state, &second, "Back");
     assert_eq!(checkpoint(&state, 132, "chip-pdf-return.svg"), wide);
     state.handle_key(KeyCode::Char('i'));
     let reopened = checkpoint(&state, 132, "chip-draft.svg");

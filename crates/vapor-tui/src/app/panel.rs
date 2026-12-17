@@ -1046,7 +1046,9 @@ impl TuiState {
             } else {
                 " b Back"
             };
-            self.panel_item(frame, add, Control::ReturnToTurn, back, false);
+            if !panel.reader.editing() || self.reader_control_allowed(&Control::ReturnToTurn) {
+                self.panel_item(frame, add, Control::ReturnToTurn, back, false);
+            }
         } else {
             self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
         }
