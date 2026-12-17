@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use vapor_proto::{
     selection_effects::request_id,
     session_input::{
-        Receipt,
+        Phase, Receipt, Timing,
         paired::{Form, LIFETIME, Locator, Submission},
     },
     session_views::PAIRED_ISSUER,
@@ -78,7 +78,10 @@ impl Operation {
             Self::Status(id) | Self::Cancel(id) => id,
         };
         let receipt: Receipt = serde_json::from_slice(body).map_err(|_| unavailable())?;
-        if receipt.request_id != *expected {
+        if receipt.request_id != *expected
+            || (receipt.phase == Phase::Queued
+                && matches!(self, Self::Send(item) if item.timing == Timing::Steer))
+        {
             return Err(unavailable());
         }
         serde_json::to_vec(&receipt).map_err(|_| unavailable())
@@ -172,7 +175,7 @@ pub async fn cancel_paired_session_input(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_proto::session_input::{Timing, paired::AUDIENCE};
+    use vapor_proto::session_input::paired::AUDIENCE;
 
     fn locator() -> Locator {
         Locator {
@@ -208,6 +211,9 @@ mod tests {
         assert!(read(&form, 301).is_err());
         form["idle"] = json!(true);
         assert!(read(&form, 1).is_err());
+        form["steer_turn"] = serde_json::Value::Null;
+        assert!(read(&form, 1).is_err());
+        form["steer_turn"] = json!("4".repeat(32));
         form["idle"] = json!(false);
         form["locator"]["row_id"] = json!(format!("r-{}", "7".repeat(32)));
         assert!(read(&form, 1).is_err());
@@ -228,6 +234,12 @@ mod tests {
         submission.steer_turn = Some("b".repeat(32));
         let send = Operation::Send(submission.clone());
         assert!(send.body(&loc).is_ok());
+        let queued = serde_json::to_vec(&json!({"request_id":id,"phase":"queued"})).unwrap();
+        assert!(send.project(&loc, &queued, 10).is_err());
+        let mut null_turn = json!(submission);
+        null_turn["timing"] = json!("queue");
+        null_turn["steer_turn"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Submission>(null_turn).is_err());
         submission.text = "/quit".into();
         assert!(Operation::Send(submission).body(&loc).is_err());
         assert!(Operation::Cancel("short".into()).body(&loc).is_err());
