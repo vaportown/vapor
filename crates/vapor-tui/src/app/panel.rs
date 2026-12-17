@@ -458,7 +458,7 @@ impl TuiState {
         });
     }
 
-    fn owns_panel(&self) -> bool {
+    pub(super) fn owns_panel(&self) -> bool {
         self.panel.owner.is_some() && self.panel.owner == self.panel_owner()
     }
 

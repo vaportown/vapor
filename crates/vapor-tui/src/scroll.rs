@@ -153,6 +153,7 @@ impl Lists {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pane {
+    Guide,
     Sessions,
     Detail,
     Pool(ActivePane),

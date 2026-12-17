@@ -12,6 +12,8 @@ use vapor_app_core::{InputMode, WorkspaceTab as Tab};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetId {
+    ShowKeys,
+    CloseKeys,
     Overlay,
     Sessions,
     MenuItem(usize),
@@ -47,6 +49,7 @@ pub(crate) enum WidgetId {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameCtx {
+    pub shortcuts: Vec<&'static str>,
     pub grid_columns: usize,
     pub side_by_side: bool,
     pub app_choice: Option<usize>,
@@ -62,6 +65,7 @@ pub(crate) struct FrameCtx {
 
 impl FrameCtx {
     pub fn clear(&mut self) {
+        self.shortcuts.clear();
         self.grid_columns = 0;
         self.side_by_side = false;
         self.app_choice = None;
@@ -267,6 +271,20 @@ impl TuiState {
             self.hover = target;
             return None;
         }
+        let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        if self.guide.is_some() {
+            if left && target == Some(WidgetId::CloseKeys) {
+                return self.handle_key(KeyCode::Esc);
+            }
+            if let Some(key) = scroll::wheel(event) {
+                return self.handle_key(key);
+            }
+            self.rail(event);
+            return None;
+        }
+        if left && target == Some(WidgetId::ShowKeys) && self.can_show_keys() {
+            return self.handle_key(KeyCode::Char('?'));
+        }
         if let Some(key) = scroll::wheel(event) {
             return self.wheel(event, key, target);
         }
@@ -278,7 +296,6 @@ impl TuiState {
         {
             return None;
         }
-        let left = event.kind == MouseEventKind::Down(MouseButton::Left);
         if left
             && self.editor == InputMode::Composer
             && !self.reviewing_mission()

@@ -245,6 +245,33 @@ fn key_navigation_pane_switching_and_actions() {
 }
 
 #[test]
+fn opening_the_key_guide_hides_kitty_and_closing_restores_the_same_images() {
+    let mut state = TuiState::new(
+        sample_snapshot(),
+        GraphicsMode::KittyGraphics,
+        "Rex",
+        "Local",
+    );
+    let area = Rect::new(0, 0, 110, 22);
+    let mut view = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    view.draw(|f| draw_frame(f, &state)).unwrap();
+    assert_eq!(view.backend().buffer()[(area.width - 1, 0)].symbol(), "╮");
+    let overlay = render_kitty_overlay(&state, area).unwrap();
+    state.handle_key(KeyCode::F(1));
+    view.draw(|f| draw_frame(f, &state)).unwrap();
+    assert_eq!(render_kitty_overlay(&state, area), None);
+    for (w, h) in [(1, 1), (4, 2), (15, 4), (27, 5), (55, 19)] {
+        let mut small = Terminal::new(TestBackend::new(w, h)).unwrap();
+        small.draw(|f| draw_frame(f, &state)).unwrap();
+        state.handle_key(KeyCode::End);
+        small.draw(|f| draw_frame(f, &state)).unwrap();
+    }
+    state.handle_key(KeyCode::Esc);
+    view.draw(|f| draw_frame(f, &state)).unwrap();
+    assert_eq!(render_kitty_overlay(&state, area), Some(overlay));
+}
+
+#[test]
 fn pool_keys_follow_the_visible_panes() {
     let mut state = TuiState::new(
         sample_snapshot(),

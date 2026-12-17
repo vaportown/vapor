@@ -115,10 +115,13 @@
         {"action":"Widen a session with a long original open and two neighboring sessions.","expect":"The original remains readable and the grid offers Tab to reply.","image":"keys-original.svg"},
         {"action":"Press Tab, type a reply, then press Escape and Down.","expect":"The next grid row has focus without the first session’s original or reply.","image":"keys-below.svg"},
         {"action":"Press Up and Tab to return.","expect":"The first session’s reply is still editable.","image":"keys-restored.svg"},
-        {"action":"In the wide pool, use End and Right to move into the running session list.","expect":"The right pane has focus. Left restores the selected harness.","image":"keys-pool.svg"}
+        {"action":"In the wide pool, use End and Right to move into the running session list.","expect":"The right pane has focus. Left restores the selected harness.","image":"keys-pool.svg"},
+        {"action":"Select a session in a 30-column window and click ? Keys.","expect":"The guide includes the actions missing from the short footer. Enter and number keys cannot open a session or switch workspaces behind it.","image":"keys-guide.svg"},
+        {"action":"Scroll with the wheel, use Page Down, then drag the scrollbar to the end.","expect":"The last section shows how to switch between Kitty and Unicode. The guide can still be closed from the top row.","image":"keys-graphics.svg"},
+        {"action":"Resize, click Esc back and open the saved draft.","expect":"The selected session and the question mark typed into the draft are intact.","image":"keys-resume.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/tests/tui_render.rs"]
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/tests/tui_render.rs"]
     },
     "find-session": {
       "title": "Find and read a session on wide and narrow terminals",

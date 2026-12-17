@@ -60,7 +60,7 @@ fn workspace_web_surface(node: &vapor_proto::ViewNode) -> bool {
 
 /// Coordinates refer to exactly the visible label painted by the footer.
 pub(crate) fn page_hyperlink(state: &TuiState, area: Rect) -> Option<(u16, u16, &str)> {
-    if state.workflows.is_some() || state.apps.is_some() {
+    if state.guide.is_some() || state.workflows.is_some() || state.apps.is_some() {
         return None;
     }
     if state.workspace != WorkspaceTab::Plugins
@@ -128,6 +128,10 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
     state.frame.borrow_mut().clear();
     state.returning_to_prompt.set(false);
+    if let Some(guide) = &state.guide {
+        guide.draw(frame, state);
+        return;
+    }
     if let Some(review) = state.mission_review.as_deref().filter(|r| r.open) {
         review.draw(frame, state);
         return;
@@ -175,6 +179,7 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
 pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
     let mut out = Overlay::for_viewport(area);
     if state.graphics_mode != GraphicsMode::KittyGraphics
+        || state.guide.is_some()
         || state.editor != InputMode::Normal
         || state.reviewing_mission()
         || state.workflows.is_some()
@@ -274,8 +279,10 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
                 text.push_str(&count);
             }
         }
+        let title = Line::from(text);
+        let used = title.width();
         frame.render_widget(
-            Paragraph::new(text)
+            Paragraph::new(title)
                 .style(Style::default().fg(TEXT_PRIMARY).bg(BG_PANEL))
                 .block(
                     Block::default()
@@ -287,6 +294,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         if state.workspace == WorkspaceTab::Sessions {
             session_shortcuts(frame, area, state);
         }
+        state.draw_keys_trigger(frame, area, used);
         return;
     }
     let total_accounts = state.snapshot.accounts.len();
@@ -371,6 +379,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     let header = Paragraph::new(Line::from(spans)).block(block);
     frame.render_widget(header, area);
+    state.draw_keys_trigger(frame, area, 1);
 }
 
 fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState, ranked: &[&AccountRecord]) {
@@ -939,6 +948,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         return;
     }
 
+    let actions = workspace_actions(state, can_reset, area.width);
     if page_hyperlink(state, frame.area()).is_some() {
         let link = if rows[0].width >= (PAGE_LINK_LABEL.len() + 12) as u16 {
             format!("{PAGE_LINK_LABEL} · Esc pages")
@@ -954,7 +964,6 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             rows[0],
         );
     } else {
-        let actions = workspace_actions(state, can_reset, area.width);
         let area = rows[0];
         let help = shortcut_rows_with_targets(area.width, 1, &actions, |i, mut rect| {
             let target = match actions[i] {
@@ -968,6 +977,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         });
         frame.render_widget(Paragraph::new(help), area);
     }
+    state.frame.borrow_mut().shortcuts = actions;
     draw_tabs(frame, rows[1], state);
 }
 
@@ -1416,6 +1426,9 @@ mod native_page_links {
         let url = "vapor://workspace/page?id=chart&plugin_id=example%2Fdata&host_id=host-1";
         state.page_link = Some(url.into());
         assert_eq!(page_hyperlink(&state, area), Some((0, 18, url)));
+        state.handle_key(crossterm::event::KeyCode::Char('?'));
+        assert!(page_hyperlink(&state, area).is_none());
+        state.handle_key(crossterm::event::KeyCode::Esc);
         assert_eq!(
             page_hyperlink(&state, Rect::new(0, 0, 30, 20)),
             Some((0, 17, url))

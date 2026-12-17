@@ -4,6 +4,7 @@
 //! TUI state model, pane navigation, and keybinding actions.
 
 pub(crate) mod chapters;
+pub(crate) mod guide;
 pub(crate) mod mission;
 pub mod mission_chat;
 mod navigation;
@@ -160,6 +161,7 @@ pub struct TuiState {
     pub page_link: Option<String>,
     pub terminal_links: bool,
     pub(crate) frame: std::cell::RefCell<crate::pointer::FrameCtx>,
+    pub(crate) guide: Option<Box<guide::Guide>>,
     pub(crate) lists: scroll::Lists,
     pub(crate) hover: Option<crate::pointer::WidgetId>,
     pub(crate) drag: Option<scroll::Drag>,
@@ -469,6 +471,7 @@ impl TuiState {
             page_link: None,
             terminal_links: false,
             frame: Default::default(),
+            guide: None,
             lists: Default::default(),
             drag: None,
             lifecycle_focused: false,
@@ -1635,6 +1638,9 @@ impl TuiState {
         key: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<TuiAction> {
+        if self.guide_key(key, modifiers) {
+            return None;
+        }
         if self.replying() {
             return self.reply_key(key, modifiers);
         }
