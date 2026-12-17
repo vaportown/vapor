@@ -191,10 +191,10 @@ opt-level = 2
 [profile.test.package.rusqlite]
 opt-level = 2
 
-# Builds that bundle SQLite (macOS, musl, Android, and Windows) parse the store schema
-# and every statement in its C code, about 1,200 schema loads per run of the store and
-# daemon tests. Optimized, those test binaries ran about 10 percent faster on macOS.
-# Linux glibc builds link the system library, which this does not change.
+# In builds that bundle SQLite (macOS, musl, Android, and Windows), its C code parses
+# the store schema and every statement: about 1,200 schema loads per run of the store
+# and daemon tests. With SQLite at opt-level 2, those test binaries ran about 10 percent
+# faster on macOS. Linux glibc builds link the system library, which this does not change.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2
 
