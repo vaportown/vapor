@@ -457,7 +457,7 @@ def check_input(home, frame, subject, instance, person, draw, received):
     return both
 
 
-def exercise(binaries, home, parent_namespace, read_trail, steering=None):
+def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired_input_only=False):
     if parent_namespace is not None:
         helpers["check_namespace"](parent_namespace)
     project, shim, profile = [home / name for name in ("project", "bin", "profile")]
@@ -541,6 +541,24 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None):
         code, meta = request("/v2/meta")
         assert code == 200
         assert any(f["name"] == "local-session-input-v1" for f in meta["features"])
+        if paired_input_only or parent_namespace is not None:
+            assert any(f["name"] == "paired-session-input-v1" for f in meta["features"])
+            # A packaged host can offer review. A device ID and invented row
+            # cannot confer access without a signed-in recipient and approval.
+            base = "/v2/paired-session-input/"
+            subject = dict(host_id=meta["host"], task_id="unshared", session_id="fixture", created_at_secs=1)
+            selection = dict(subject=subject, device_id="test-phone")
+            empty = dict(actions=[], views=[])
+            assert request(base + "selection", selection)[0] in (401, 403)
+            assert request(base + "selection", selection, True) == (200, empty)
+            prepare = dict(selection, view_id="g-" + "1" * 32, row_id="r-" + "2" * 32, actions=["reply"])
+            assert request(base + "prepare", prepare, True)[0] == 403
+            assert request(base + "selection", {"subject": subject}, True) == (200, empty)
+            if parent_namespace is not None:
+                cmd = [binaries / "vapor", "sessions", "input", "paired", "selection", "--stdin"]
+                result = subprocess.check_output(cmd, input=json.dumps(selection).encode(),
+                                                 cwd=project, env=env, timeout=5)
+                assert json.loads(result) == empty
         assert any(f["name"] == "local-report-enrollment-v1" for f in meta["features"])
         approval, = (f for f in meta["features"] if f["name"] == "local-session-vapor-approve-v1")
         levels = approval.get("levels")
@@ -558,6 +576,8 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None):
     with process(host, project, env) as daemon:
         wait_for(ready, "private daemon did not start")
         check_launch_offer()
+        if paired_input_only:
+            return
         if steering:
             return steering(binaries / "vapor", home, env, account, frame, request, running, person)
         check_delivery(binaries / "vapor", home, env, account, frame, request, running,
@@ -695,6 +715,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="extracted binaries or a verified release archive")
     parser.add_argument("--person-cli", type=int, metavar="PARENT_NETNS_INODE")
+    parser.add_argument("--paired-input-only", action="store_true", help="check packaged grant controls offline")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vsa-", dir="/tmp") as temporary:
         home = Path(temporary).resolve()
@@ -707,5 +728,9 @@ if __name__ == "__main__":
                 archive.extractall(extracted, filter="data")
             (package,) = extracted.iterdir()
         # A release must include the helper. Debug-only builds can exercise the wrapper alone.
-        exercise(package, home, args.person_cli, archive_input or any(package.glob("vapor-trail-*")))
+        exercise(package, home, args.person_cli, archive_input or any(package.glob("vapor-trail-*")),
+                 paired_input_only=args.paired_input_only)
+    if args.paired_input_only:
+        print("Verified packaged input controls, denied unauthenticated selection and offline grant issuance.")
+        sys.exit(0)
     print("Session approval, personal replies, PTY, Files, Forum, private host restart and exact wrapper acknowledgment passed.")
