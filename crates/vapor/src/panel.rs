@@ -65,7 +65,8 @@ pub(crate) async fn library(app: &str, args: &[String]) -> Result<i32, String> {
         | (
             "links",
             [
-                op @ ("save" | "list" | "search" | "choices" | "read" | "edit" | "keep" | "forget"),
+                op @ ("save" | "list" | "search" | "choices" | "read" | "edit" | "keep" | "forget"
+                | "status" | "on" | "off"),
                 "--json-stdin",
             ],
         ) => {

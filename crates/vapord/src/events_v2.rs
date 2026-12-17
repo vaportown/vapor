@@ -789,7 +789,7 @@ impl Guard {
         )
     }
 
-    fn new(state: DaemonState, rule: HostRule, token: Option<String>) -> Arc<Self> {
+    pub(crate) fn new(state: DaemonState, rule: HostRule, token: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             rule,
             state,
@@ -974,6 +974,10 @@ async fn meta(
         });
     }
     if rule != HostRule::Remote {
+        meta.features.push(vapor_events::Feature {
+            name: vapor_proto::dispatch::WRITING_FEATURE.into(),
+            levels: Vec::new(),
+        });
         meta.features.push(vapor_events::Feature {
             name: vapor_proto::dispatch::MODEL_SELECTION_FEATURE.into(),
             levels: Vec::new(),

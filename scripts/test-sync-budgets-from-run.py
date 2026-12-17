@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -23,6 +24,26 @@ SPEC.loader.exec_module(MOD)
 
 
 class TestSyncBudgetsFromRun(unittest.TestCase):
+    def test_preflight_catches_stale_archive_and_share_limits_after_sync(self) -> None:
+        # Run before compiling all release targets. The packaged release test
+        # also checks that the complete table contains exactly these rows.
+        root = SCRIPT.parents[1]
+        limits = json.loads((root / "budgets.json").read_text())
+        guide = (root / "docs/mission-delivery.md").read_text()
+        labels = {
+            "x86_64-unknown-linux-gnu": "Linux x86-64 (GNU)",
+            "x86_64-unknown-linux-musl": "Linux x86-64 (musl)",
+            "aarch64-unknown-linux-musl": "Linux ARM64 (musl)",
+            "aarch64-apple-darwin": "Apple silicon Mac",
+        }
+        for target, sizes in limits["releaseTargets"].items():
+            row = f"| {labels[target]} | {sizes['imageMiB']:g} | {sizes['executablesMiB']:g} |"
+            self.assertTrue(row in guide.splitlines(), f"Update docs/mission-delivery.md to include {row}")
+        for binary, label in [("vapor", "CLI"), ("vapord", "daemon")]:
+            value = limits["budgets"][binary + "_bin_mb"]["max"]
+            self.assertTrue(f"{value:g} MiB for the {label} share" in guide, "Update docs/mission-delivery.md")
+        self.assertIn(f"Trail's separate {limits['trailExecutableMiB']:g} MiB limit", guide)
+
     def test_parses_fast_and_archive_logs(self) -> None:
         fast_log = """
         PERF_METRIC route_dispatch_us_p99=2.8

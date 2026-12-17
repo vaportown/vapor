@@ -379,8 +379,15 @@
     },
     "links.saved": {
       "maxAgeDays": 120,
-      "statement": "A confirmed session reply can add eligible URLs when automatic saving is on. Agents propose revisions to kept readings and only the person can accept an edit.",
+      "statement": "New confirmed prompts, submitted replies and saved personal notes can add eligible URLs under the matching host preference. Agents propose revisions to kept readings and only the person can accept an edit.",
       "sources": [
+        {
+          "path": "crates/vapord/src/writing_links.rs"
+        },
+        {
+          "path": "crates/vapor/src/client.rs",
+          "range": {"start": "pub(crate) async fn dispatch_composed(", "end": "self.dispatch_from_panel(&req, panel).await"}
+        },
         {
           "path": "crates/vapor-library/src/capture.rs"
         },
@@ -458,7 +465,7 @@
       "targets": [
         {
           "path": "crates/vapor/src/guide.md",
-          "quote": "A Notes tab points to a private transcript."
+          "quote": "A Notes tab points to a private transcript or personal note."
         },
         {
           "path": "crates/vapor/src/guide.md",
@@ -1462,7 +1469,7 @@
       "sources": [
         {"path": "crates/vapor/src/command.rs", "range": {"start": "\"--provider\" if provider.is_none() => {", "end": "host_id = Some(HostId(dispatch_value(&mut iter, \"--host\")?));"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "Ok(Command::Dispatch {", "end": "/// Strips `--session <id>` (or `--session=<id>`) from provider args, returning"}},
-        {"path": "crates/vapor/src/command.rs", "range": {"start": "crate::client::dispatch_with_route(&request, json).await", "end": "Command::SessionResume { ids, all } => {"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "crate::client::dispatch_with_route(&request, json, person_prompt).await", "end": "Command::SessionResume { ids, all } => {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "pub fn matches(", "end": "pub fn to_route_override(&self) -> RouteOverride {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"default_provider\" => {", "end": "config.default_provider = Some(parse_provider(&s, &key, line)?);"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "if name == \"rules\" {", "end": "section = Section::Rule;"}},
@@ -1562,7 +1569,7 @@
         {"path": "crates/vapor-tui/src/app.rs", "line": "return self.open_in_rex();"},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn host_supports_panel(&self) -> bool {", "end": "fn open_in_rex(&mut self) -> Option<TuiAction> {"}},
         {"path": "crates/vapord/src/state.rs", "line": ".insert(panel::SNAPSHOT_KEY.into(), \"1\".into());"},
-        {"path": "crates/vapor/src/rex_panel.rs", "range": {"start": "let panel = crate::rex::RexEnv::detect().block;", "end": ".dispatch_from_panel(&req, panel.as_deref())"}},
+        {"path": "crates/vapor/src/rex_panel.rs", "range": {"start": "let panel = crate::rex::RexEnv::detect().block;", "end": ".dispatch_composed(req, panel.as_deref())"}},
         {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {", "end": "Ok(focus.needs_app_activate)"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if resp.pins_placement() {", "end": "let base_intent = resolved.intent.clone();"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));", "end": "let _ = panel::place(&mut plan, &rex_sessions, block, overflow);"}},
@@ -2287,8 +2294,8 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 29.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 24.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 15.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 16.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.5},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.25},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},

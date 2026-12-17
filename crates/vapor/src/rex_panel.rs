@@ -105,7 +105,7 @@ impl RexPanel {
                 host_id: None,
             };
             let result = client
-                .dispatch_from_panel(&req, panel.as_deref())
+                .dispatch_composed(req, panel.as_deref())
                 .await
                 .map(|r| r.task);
             let _ = tx.send(result);
@@ -165,6 +165,8 @@ impl RexPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod writing;
 
     // spec[verify ui.action.check-before-repeat]
     #[test]
