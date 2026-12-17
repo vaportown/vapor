@@ -26,7 +26,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
-use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_updates};
+use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_feed};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1686,7 +1686,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
                 let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
-                let result = run_tui_with_updates(
+                let result = run_tui_with_feed(
                     config,
                     |action, state| match action {
                         _ if status.get() == FeedStatus::Denied => {}
@@ -1825,6 +1825,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         summary_panel
                             .borrow_mut()
                             .collect(state, status.get() != FeedStatus::Denied);
+                    },
+                    || {
+                        if status.get() != FeedStatus::Active {
+                            return None;
+                        }
+                        feed.borrow().as_ref().map(|session| session.ready())
                     },
                 );
                 if let Some(session) = feed.into_inner() {

@@ -1323,9 +1323,10 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.detail_reader.clear();
         return;
     };
-    let Some(t) = state.selected_task() else {
+    let Some(row) = state.selected_session_row() else {
         return;
     };
+    let t = &row.task;
     let detail_area = state.reply_area(frame, detail_area);
     let detail_area = state.panel_area(frame, detail_area);
     let title = session_title(state, t, S::SESSION_DETAIL_HEADER_VISUAL);
@@ -1357,14 +1358,25 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         ),
         Line::default(),
     ]);
+    // spec[impl session.live.freshness]
+    // A state change can carry the last activity in the headline. Keep the
+    // detail and list in sync without hiding a question or an attention card.
     if t.state == vapor_proto::TaskState::Working {
-        body.push_line(Line::styled(live_activity(t), Style::default().fg(ACCENT)));
+        let (status, tone) = session_status(row);
+        body.push_line(Line::styled(status, Style::default().fg(tone)));
     } else {
+        let headline = if t.headline.is_empty()
+            || vapor_proto::LiveActivity::from_label(&t.headline).is_some()
+        {
+            session_status(row).0
+        } else {
+            &t.headline
+        };
         body.extend(Text::from(projected(
             state,
             Some(t),
             S::SESSION_DETAIL_ATTENTION_CARD,
-            &t.headline,
+            headline,
         )));
     }
     let sections = state

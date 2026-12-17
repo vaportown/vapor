@@ -13,6 +13,7 @@ import pty
 import re
 import select
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -120,7 +121,7 @@ def exercise_pending_read(root):
             assert not worker.is_alive()
 
 
-def exercise_terminal(root, env, cli, endpoint):
+def exercise_terminal(root, env, cli, endpoint, provider):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 35, 135, 0, 0))
     terminal = subprocess.Popen([BINARIES / 'vapor'], cwd=root, env=env,
@@ -131,7 +132,12 @@ def exercise_terminal(root, env, cli, endpoint):
         assert cli('tasks', 'rename', 'session-demo', 'Manual').returncode != 0
         # A terminal sends only changed cells. Moving from Working through
         # Thinking changes every column before the Reading files update.
-        for label in ('Thinking', 'Reading files'):
+        # spec[verify session.live.freshness]
+        # Send one event at a time. The next event cannot wake the terminal
+        # or satisfy an earlier sample. Include the local HTTP round trip.
+        samples = []
+        for label in ('Thinking', 'Reading files') * 10:
+            started = time.monotonic_ns()
             connection = http.client.HTTPConnection(endpoint.removeprefix('http://'), timeout=5)
             try:
                 event = dict(type='session_status', session_id='demo-wrapper',
@@ -143,6 +149,13 @@ def exercise_terminal(root, env, cli, endpoint):
             finally:
                 connection.close()
             read_until(master, label.encode())
+            samples.append((time.monotonic_ns() - started) / 1_000_000)
+        median = statistics.median(samples)
+        print(f'{provider}: {len(samples)}/20 live events, median {median:.1f} ms, '
+              f'p95 {sorted(samples)[18]:.1f} ms, maximum {max(samples):.1f} ms')
+        # A full 250 ms idle tick per status caused a visible lag. Allow
+        # scheduling outliers on shared runners while catching that delay.
+        assert median < 125, (provider, samples)
         children = subprocess.run(['pgrep', '-P', str(terminal.pid)], capture_output=True, text=True, check=True)
         helpers = {int(pid) for pid in children.stdout.split()}
         assert helpers, 'live session helper exited before terminal closed'
@@ -178,7 +191,7 @@ def scoped_summary_denial(root):
         assert b"requires the person's local client" in denied.stderr, (key, denied.stderr)
 
 
-def qualify(root):
+def qualify(root, provider):
     scoped_summary_denial(root)
     plugins = root / 'plugins'
     plugins.mkdir()
@@ -186,7 +199,7 @@ def qualify(root):
     env = {'USERPROFILE': str(root), 'PATH': str(plugins), 'TERM': 'xterm-256color',
            'VAPOR_DAEMON_URL': 'unix://' + str(sock), 'VAPOR_AUTH_TOKEN': 'surface-test-token'}
     row = dict(id='session-demo', session_id='demo-wrapper', prompt='synthetic', title='ORIGINALTITLE', cwd='', project='Fixture',
-               rex_session='', provider='codex', state='working', headline='', created_at_secs=5, updated_at_secs=5)
+               rex_session='', provider=provider, state='working', headline='', created_at_secs=5, updated_at_secs=5)
     (root / 'tasks.json').write_text(json.dumps([row]))
     log = root / 'daemon.log'
     with log.open('wb') as output:
@@ -208,7 +221,7 @@ def qualify(root):
             assert original.returncode == 0 and b'ORIGINALTITLE' in original.stdout, original.stderr
         denied = cli('tasks', environment={**env, 'VAPOR_AUTH_TOKEN': 'wrong'})
         assert denied.returncode != 0 and b'401' in denied.stderr and b'ORIGINALTITLE' not in denied.stdout
-        exercise_terminal(root, env, cli, address[1])
+        exercise_terminal(root, env, cli, address[1], provider)
     finally:
         daemon.terminate()
         daemon.wait(timeout=5)
@@ -216,6 +229,7 @@ def qualify(root):
 
 with tempfile.TemporaryDirectory(prefix='vapor-input-') as fixture:
     exercise_pending_read(Path(fixture))
-with tempfile.TemporaryDirectory(prefix='vapor-session-') as fixture:
-    qualify(Path(fixture))
+for provider in ('codex', 'claude', 'antigravity'):
+    with tempfile.TemporaryDirectory(prefix='vapor-session-') as fixture:
+        qualify(Path(fixture), provider)
 print('Packaged TCP and Unix reads, live terminal events, denied bearer, and helper cleanup passed.')
