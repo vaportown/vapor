@@ -6,12 +6,14 @@
 
 import argparse
 import base64
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
 import runpy
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,6 +31,12 @@ if not os.isatty(0):
     sys.exit(1)
 tty.setraw(0)
 home=Path(os.environ["HOME"])
+if (home / "records").exists():
+    path=home/"profile/sessions/2026/12/17/rollout-2026-12-17T12-34-56-11111111-2222-4333-8444-555555555555.jsonl"
+    path.parent.mkdir(mode=0o700, parents=True)
+    os.umask(0o077)
+    writer=path.open("ab",buffering=0)
+    writer.write((home / "records").read_bytes())
 last=None
 while True:
     frame=(home / "screen").read_bytes()
@@ -125,7 +133,20 @@ class Script:
             self.failed.append(error)
 
 
-def check(vapor, home, env, account, frame, request, running, person):
+def tool_records(home):
+    def row(kind, **payload):
+        return json.dumps(dict(type=kind, timestamp="2026-12-17T12:34:56.123Z", payload=payload)) + "\n"
+
+    records = row("session_meta", id=THREAD, cwd=str(home / "project"), model_provider="openai",
+                  originator="codex-tui", source="cli", thread_source="user")
+    records += row("event_msg", type="task_started", turn_id=TURN)
+    for external, tool in [("first", "read_file"), ("third", "exec_command"), ("second", "exec_command")]:
+        records += row("response_item", type="function_call", call_id=external, name=tool,
+                       arguments="Private synthetic input")
+    (home / "records").write_text(records)
+
+
+def check(vapor, home, env, account, frame, request, running, person, *, activity_probe=None):
     profile = home / "profile"
     fake = home / "bin/codex"
     fake.write_text("#!" + sys.executable + "\n" + CLIENT)
@@ -136,6 +157,9 @@ def check(vapor, home, env, account, frame, request, running, person):
     working = "\r\n".join(["\x1b[2J\x1b[H• Working (2s • esc to interrupt)", rule,
                            "› Ask Codex to do anything", rule, "  gpt-5.4 default · " + THREAD,
                            "  ← for agents · ? for shortcuts"])
+    if activity_probe:
+        tool_records(home)
+        working = working.replace("[H• Working", "[999;1H• Running private")
     (home / "screen").write_text(working)
     endpoint = profile / "app-server-control/app-server-control.sock"
     endpoint.parent.mkdir(mode=0o700)
@@ -165,7 +189,8 @@ def check(vapor, home, env, account, frame, request, running, person):
             assert call("send", attempted) == (200, dict(request_id=attempted["request_id"], phase="refused"))
 
         unsupported = wait_for(offer, "a missing server must not offer steering")
-        refused(dict(unsupported, steer_turn="c" * 32), 4)
+        if not activity_probe:
+            refused(dict(unsupported, steer_turn="c" * 32), 4)
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(endpoint))
             endpoint.chmod(0o600)
@@ -175,6 +200,34 @@ def check(vapor, home, env, account, frame, request, running, person):
             worker.start()
             try:
                 first = wait_for(lambda: offer(True), "the working turn did not accept steering")
+                if activity_probe:
+                    def identified():
+                        row = running(wrapper.pid)
+                        if row and row.get("headline") == "Running commands" and row.get("facets", {}).get("vapor.native_session"):
+                            return row
+
+                    task = wait_for(identified, "missing active Codex conversation")
+                    snapshot = request("/v1/snapshot")[1]
+
+                    def observe(current, expected):
+                        # Only the subject, pool and opaque offer are replayed.
+                        # The test must find the file on the real wrapper's child.
+                        check = subprocess.run(
+                            [activity_probe, "--nocapture", "--exact",
+                             "terminal_reads::activity::tests::a_local_client_must_own_the_same_rollout_and_turn_throughout_the_read"],
+                            input=json.dumps([snapshot, task, current, expected]).encode(),
+                            cwd=home, env=dict(env, VAPOR_TEST_TOOL_OBSERVATION="1"), timeout=8,
+                            capture_output=True)
+                        assert check.returncode == 0 and b"Verified the packaged tool observation." in check.stdout, "tool observation failed"
+
+                    observe(offer(True), 2)
+                    observe(unsupported, None)
+                    script.turn = NEXT
+                    changed = wait_for(lambda: (v := offer(True)) and v["steer_turn"] != first["steer_turn"] and v,
+                                       "missing turn replacement")
+                    observe(changed, None)
+                    assert not script.effects and not (home / "keys").exists()
+                    return
                 delivery = message(first, 1)
                 key = dict(subject=subject, request_id=delivery["request_id"])
                 assert call("send", delivery)[0] == 200
@@ -211,7 +264,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
     parser.add_argument("--person-cli", type=int, metavar="PARENT_NETNS_INODE")
+    parser.add_argument("--activity-probe", type=Path, help="Vapor library test executable for local counts")
     args = parser.parse_args()
+    run = partial(check, activity_probe=args.activity_probe.resolve() if args.activity_probe else None)
     with tempfile.TemporaryDirectory(prefix="vst-", dir="/tmp") as directory:
-        fixture["exercise"](args.package.resolve(), Path(directory).resolve(), args.person_cli, False, check)
+        fixture["exercise"](args.package.resolve(), Path(directory).resolve(), args.person_cli, False, run)
+    if args.activity_probe:
+        print("Two native starts counted. An old offer and a replacement showed no count.")
+        sys.exit(0)
     print("The host confirmed one correction. A changed turn refused it and no key reached the terminal.")

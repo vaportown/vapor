@@ -41,6 +41,8 @@ struct Metadata<'a> {
     agent_path: Option<serde::de::IgnoredAny>,
     source: Option<&'a str>,
     originator: Option<&'a str>,
+    cwd: Option<&'a str>,
+    model_provider: Option<&'a str>,
     error: Option<serde::de::IgnoredAny>,
 }
 
@@ -51,6 +53,14 @@ struct Start<'a> {
     returned: bool,
 }
 
+/// Opaque turn reference shared with the local steering offer.
+#[must_use]
+pub fn turn_token(thread: &str, turn: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{thread}:{turn}"));
+    format!("{digest:x}")[..32].to_owned()
+}
+
 /// A complete bounded snapshot of the current primary rollout is required.
 /// The thread and turn must come from a live, unblocked client. Re-check that
 /// binding before showing the result. Never infer either ID from file names.
@@ -59,11 +69,20 @@ struct Start<'a> {
 /// that call. Unknown tools break a group without supplying any display text.
 // spec[impl session.activity.tools-summarized] spec[impl session.activity.no-arguments]
 #[must_use]
-pub fn active_tool_run(rollout: &[u8], thread: &str, turn: &str) -> Option<(ToolKind, NonZeroU8)> {
-    if !uuid(thread) || !uuid(turn) || rollout.len() > crate::interrupted::DEFAULT_TAIL_BYTES {
+pub fn active_tool_run(
+    rollout: &[u8],
+    thread: &str,
+    token: &str,
+    cwd: &str,
+) -> Option<(ToolKind, NonZeroU8)> {
+    if !uuid(thread)
+        || !vapor_proto::selection_effects::request_id(token)
+        || cwd.is_empty()
+        || rollout.len() > crate::interrupted::DEFAULT_TAIL_BYTES
+    {
         return None;
     }
-    let mut open = false;
+    let mut open = None;
     let mut starts = Vec::<Start<'_>>::new();
     let mut since_response = 0;
     for (i, line) in rollout
@@ -95,6 +114,8 @@ pub fn active_tool_run(rollout: &[u8], thread: &str, turn: &str) -> Option<(Tool
                 || p.id? != thread
                 || p.source? != "cli"
                 || p.originator? != "codex-tui"
+                || p.cwd? != cwd
+                || p.model_provider? != "openai"
             {
                 return None;
             }
@@ -105,14 +126,16 @@ pub fn active_tool_run(rollout: &[u8], thread: &str, turn: &str) -> Option<(Tool
         }
         let start =
             row.kind == "event_msg" && matches!(p.kind, Some("task_started" | "turn_started"));
-        if !open {
-            open = start && p.turn_id == Some(turn);
-            if !open {
-                continue;
+        if start {
+            if open.is_some() {
+                return None;
             }
-        } else if start {
-            return None;
+            let turn = p.turn_id.filter(|id| uuid(id))?;
+            if turn_token(thread, turn) == token {
+                open = Some(turn);
+            }
         }
+        let Some(turn) = open else { continue };
         if row.turn_id.is_some_and(|id| id != turn)
             || p.turn_id.is_some_and(|id| id != turn)
             || p.error.is_some()
@@ -204,7 +227,7 @@ mod tests {
     fn header() -> String {
         record(
             "session_meta",
-            json!({"id":THREAD,"source":"cli","thread_source":"user","originator":"codex-tui"}),
+            json!({"id":THREAD,"source":"cli","thread_source":"user","originator":"codex-tui","cwd":"/work","model_provider":"openai"}),
         ) + &record("event_msg", json!({"type":"task_started","turn_id":TURN}))
             + &record(
                 "event_msg",
@@ -229,7 +252,8 @@ mod tests {
     }
 
     fn run(text: &str) -> Option<(ToolKind, u8)> {
-        active_tool_run(text.as_bytes(), THREAD, TURN).map(|(kind, n)| (kind, n.get()))
+        active_tool_run(text.as_bytes(), THREAD, &turn_token(THREAD, TURN), "/work")
+            .map(|(kind, n)| (kind, n.get()))
     }
 
     // spec[verify session.activity.tools-summarized] spec[verify session.activity.no-arguments]
@@ -287,8 +311,13 @@ mod tests {
     fn an_incomplete_foreign_or_ambiguous_turn_has_no_count() {
         let ok = header() + &call("first", "exec_command");
         assert_eq!(run(&ok), Some((ToolKind::Execute, 1)));
-        assert!(active_tool_run(ok.as_bytes(), TURN, THREAD).is_none());
-        assert!(active_tool_run(ok.as_bytes(), THREAD, THREAD).is_none());
+        let token = turn_token(THREAD, TURN);
+        assert!(active_tool_run(ok.as_bytes(), TURN, &token, "/work").is_none());
+        assert!(active_tool_run(ok.as_bytes(), THREAD, &token, "/other").is_none());
+        assert!(
+            active_tool_run(ok.as_bytes(), THREAD, &turn_token(THREAD, THREAD), "/work").is_none()
+        );
+        assert!(active_tool_run(ok.as_bytes(), THREAD, THREAD, "/work").is_none());
         assert_eq!(run(ok.trim_end()), None);
         assert_eq!(run(&ok.replace("user\"", "subagent\"")), None);
         assert_eq!(run(&ok.replace("codex-tui", "background")), None);

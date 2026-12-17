@@ -3,6 +3,7 @@
 
 //! TUI state model, pane navigation, and keybinding actions.
 
+pub mod activity;
 pub(crate) mod chapters;
 pub(crate) mod guide;
 pub(crate) mod mission;
@@ -103,6 +104,7 @@ const CHECK_REX: &str = "May have started. Check Rex.";
 /// Complete state for the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiState {
+    activity: activity::Activity,
     pub(crate) replies: crate::replies::Replies,
     pub(crate) apps_directory: Option<std::path::PathBuf>,
     pub(crate) apps: Option<crate::local_apps::AppsPage>,
@@ -418,6 +420,7 @@ impl TuiState {
         daemon_label: impl Into<String>,
     ) -> Self {
         Self {
+            activity: Default::default(),
             replies: Default::default(),
             apps_directory: None,
             apps: None,
@@ -517,6 +520,7 @@ impl TuiState {
     /// Advance the display from the last host clock sample. A usage event
     /// cannot move that clock, even if its reading is dated in the future.
     pub fn advance_pool_clock(&mut self, now: Instant) {
+        self.check_activity_focus();
         let anchor = *self.pool_anchor.get_or_insert(now);
         self.pool_age_secs = self
             .pool_age_secs
@@ -577,6 +581,7 @@ impl TuiState {
             self.selected_session = index;
         }
         self.clamp_selections();
+        self.check_activity();
         result
     }
 
@@ -685,6 +690,7 @@ impl TuiState {
         }
         self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
         self.sessions = next;
+        self.check_activity();
         self.recheck_reply();
         self.recheck_original();
         self.check_chapters();

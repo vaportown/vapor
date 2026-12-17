@@ -14,7 +14,7 @@ use vapor_tui::{
     app::reply::{InputRequest, InputResponse},
 };
 
-async fn input(request: &InputRequest) -> Option<InputResponse> {
+pub(super) async fn input(request: &InputRequest) -> Option<InputResponse> {
     let (method, body) = match request {
         InputRequest::Read(subject) => ("read", serde_json::to_vec(subject)),
         InputRequest::Send(send) => ("send", serde_json::to_vec(send)),

@@ -136,9 +136,7 @@ async fn rpc<S: AsyncRead + AsyncWrite + Unpin>(
 impl<S: AsyncRead + AsyncWrite + Unpin> Turn<S> {
     // The app echoes only an opaque reference bound to this thread and turn.
     pub(crate) fn token(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(format!("{}:{}", self.thread, self.id));
-        format!("{digest:x}")[..32].to_owned()
+        vapor_providers::codex::turn_token(&self.thread, &self.id)
     }
 
     async fn clear(&mut self, id: u32) -> bool {
@@ -318,7 +316,7 @@ mod tests {
             cwd: "/work".into(),
         };
         let records = [
-            json!({"type":"session_meta","payload":{"id":THREAD,"originator":"codex-tui","source":"cli"}}),
+            json!({"type":"session_meta","payload":{"id":THREAD,"originator":"codex-tui","source":"cli","cwd":"/work","model_provider":"openai"}}),
             json!({"type":"event_msg","payload":{"type":"task_started","turn_id":TURN}}),
             json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"first","arguments":"private"}}),
             json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"first","output":"private"}}),
@@ -331,7 +329,7 @@ mod tests {
             let (stream, client) = duplex(16384);
             let probe = async {
                 let turn = channel.discover(stream).await?;
-                Some((turn.thread, turn.id))
+                Some((turn.thread.clone(), turn.token()))
             };
             let (result, ()) = tokio::join!(probe, scripted(client, case));
             result
@@ -339,9 +337,13 @@ mod tests {
 
         timeout(Duration::from_secs(3), async {
             let before = header(&channel, "tools").await.unwrap();
-            let (kind, count) =
-                vapor_providers::codex::active_tool_run(records.as_bytes(), &before.0, &before.1)
-                    .unwrap();
+            let (kind, count) = vapor_providers::codex::active_tool_run(
+                records.as_bytes(),
+                &before.0,
+                &before.1,
+                "/work",
+            )
+            .unwrap();
             let label = tool_activity(kind);
             let mut tracker = StatusTracker::new(
                 SessionId("fixture".into()),

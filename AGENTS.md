@@ -226,6 +226,8 @@ Build `vapor` and `vapord` on macOS or Linux and run `vlint walk nearby-file-sou
 
 Build `vapor` and `vapord` on macOS or Linux and run `python3 scripts/test-session-steering.py target/debug`. A private host, a real wrapper and a scripted Codex client check the selected turn, a lost receipt, replacement and an approval. The fixture uses a temporary home and Unix sockets. No login or model is needed.
 
+For the local tool count in `find-session`, run `cargo test -p vapor --lib --no-run` and use the printed test executable in `python3 scripts/test-session-steering.py target/debug --activity-probe <executable>`. The synthetic terminal checks tied tool starts, a missing turn and a replacement without sending input. Only a selected local Codex client that writes its own private rollout can show a count. Other sessions keep their activity label.
+
 The `find-session` and `steer-mission` replays cover opening earlier turns, saving attachments, and switching Mission drafts after a lost reply. Both run headlessly with synthetic data.
 
 - Use `cargo test -p vapor-tui --test session_journey <test>` or `cargo test -p vapor-tui --test tui_render <test>` for a focused edit. The terminal journeys share one Cargo invocation across both targets. The tests check capture names against `vlint.journeys.json`. They build SVGs only when `VLINT_WALK_DIR` or its fallback `RA_WALK_DIR` is set.
