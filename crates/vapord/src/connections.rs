@@ -312,12 +312,10 @@ fn the_person_here(writer: Option<&Writer>, rule: HostRule) -> Result<(), Refuse
 /// The process ids of the session wrappers running on this host, as the daemon tracks
 /// them.
 fn wrapper_pids(state: &DaemonState) -> Vec<u32> {
-    use vapor_proto::TaskState;
     state
-        .list_tasks()
+        .watched_tasks()
+        .unwrap_or_default()
         .into_iter()
-        .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
-        .filter(|t| t.host_id.as_ref().is_none_or(|id| id == state.host_id()))
         .filter_map(|t| t.pid)
         .collect()
 }

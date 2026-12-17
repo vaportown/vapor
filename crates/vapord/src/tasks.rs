@@ -183,16 +183,36 @@ impl TaskStore {
         Ok(())
     }
 
+    fn newest_first(a: &TaskRecord, b: &TaskRecord) -> std::cmp::Ordering {
+        b.updated_at_secs
+            .cmp(&a.updated_at_secs)
+            .then_with(|| b.created_at_secs.cmp(&a.created_at_secs))
+            .then_with(|| a.id.cmp(&b.id))
+    }
+
     /// Lists all retained tasks ordered by most recently updated first.
     pub fn list(&self) -> Vec<TaskRecord> {
-        let mut out: Vec<TaskRecord> = self.tasks.values().cloned().collect();
-        out.sort_by(|a, b| {
-            b.updated_at_secs
-                .cmp(&a.updated_at_secs)
-                .then_with(|| b.created_at_secs.cmp(&a.created_at_secs))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        out
+        self.list_matching(|_| true)
+    }
+
+    pub(crate) fn list_matching(&self, include: impl Fn(&TaskRecord) -> bool) -> Vec<TaskRecord> {
+        let mut rows: Vec<_> = self.records().filter(|task| include(task)).collect();
+        rows.sort_by(|a, b| Self::newest_first(a, b));
+        rows.into_iter().cloned().collect()
+    }
+
+    /// The first matching row in list order. A wrapper can have both a
+    /// finished record and a running one, so filter before breaking ties.
+    pub(crate) fn newest_for_wrapper(
+        &self,
+        wrapper: &str,
+        include: impl Fn(&TaskRecord) -> bool,
+    ) -> Option<&TaskRecord> {
+        self.records()
+            .filter(|task| {
+                task.session_id.as_ref().is_some_and(|s| s.0 == wrapper) && include(task)
+            })
+            .min_by(|a, b| Self::newest_first(a, b))
     }
 
     pub(crate) fn records(&self) -> impl Iterator<Item = &TaskRecord> {
@@ -833,6 +853,44 @@ mod tests {
             origin: TaskOrigin::Dispatch,
             facets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn wrapper_matches_keep_list_order_after_live_filter_and_replacement() {
+        let mut store = TaskStore::new();
+        for (id, wrapper, created, updated, state) in [
+            ("unrelated", "other", 9, 10, TaskState::Working),
+            ("newest", "same", 2, 9, TaskState::Exited),
+            ("old", "same", 1, 7, TaskState::Working),
+            ("b", "same", 3, 7, TaskState::Waiting),
+            ("a", "same", 3, 7, TaskState::Idle),
+            ("failed", "same", 4, 8, TaskState::Failed),
+        ] {
+            let mut row = sample_task(id, updated, state);
+            row.created_at_secs = created;
+            row.session_id = Some(SessionId(wrapper.into()));
+            store.upsert(row);
+        }
+        let live = |t: &TaskRecord| !matches!(t.state, TaskState::Exited | TaskState::Failed);
+        let ids = |rows: Vec<TaskRecord>| rows.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.list()),
+            ["unrelated", "newest", "failed", "a", "b", "old"]
+        );
+        assert_eq!(
+            ids(store.list_matching(live)),
+            ["unrelated", "a", "b", "old"]
+        );
+        assert_eq!(
+            store.newest_for_wrapper("same", |_| true).unwrap().id,
+            "newest"
+        );
+        assert_eq!(store.newest_for_wrapper("same", live).unwrap().id, "a");
+        assert!(store.newest_for_wrapper("missing", live).is_none());
+        store.refresh_synced("a", Some(sample_task("a", 12, TaskState::Working)));
+        assert_eq!(store.newest_for_wrapper("same", live).unwrap().id, "b");
+        store.refresh_synced("b", None);
+        assert_eq!(store.newest_for_wrapper("same", live).unwrap().id, "old");
     }
 
     #[test]

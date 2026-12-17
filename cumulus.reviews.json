@@ -289,9 +289,9 @@
   },
   "land.wait": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "At d7cd7d47 with the follow-up, register_waiting_landing and landing_join preserve a joined watch. The CLI and daemon loopback tests covered both exit codes, draft, concurrent merge, conflict, cancelled watch, disconnect, and a new head. On the same commit evaluate_wait kept exit 1 through a pass and a different failure. Only the first job owned the saved log and URL.",
-    "fingerprint": "30fb427c092abd09eeafaad0a414264039e55c570bd920118bcb4eec24c2b78b"
+    "date": "2026-12-17",
+    "evidence": "On 027437fd with borrowed wrapper lookup, explicit session IDs still take precedence. Wrapper matches use the same update, creation and ID order. The landing guide matches the CLI exit codes and the daemon join logic. Workspace loopback tests covered both exit codes, outside-session waits, a draft, cancellation, a concurrent merge, a disconnected caller, conflicts and waiting for a new head after failed checks.",
+    "fingerprint": "f7955beaca7375e31932625fd3b799cb0028c66138c3ac7a617c796131593ad8"
   },
   "land.watch": {
     "assessment": "supported",
@@ -667,9 +667,9 @@
   },
   "update.manual": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "At c38f5c6 the CLI checks service identity and both counts. The restart guard test with signed Vapor 0.7.27 and a simulated service accepted idle counts, refused busy, unknown, and changed service responses, and warned on force. The restart logic matches that release.",
-    "fingerprint": "b95bee5740fc6382d0d67c5a398af1ace710e279dc933993654a94e04b5c152c"
+    "date": "2026-12-17",
+    "evidence": "On 027437fd with live_sessions counting records under the read lock, the count still takes the larger of held leases and launching, working, waiting or idle sessions. The CLI checks the managed service identity and both counts. scripts/test-daemon-restart-guard.py passed on the built 0.7.50 CLI with a simulated service manager, including busy, idle, incomplete, unverified and replaced services and force recovery.",
+    "fingerprint": "3a161a07ac0966b7e49f5b34dc193779687cf785056d8356b29df5e555715915"
   },
   "update.request": {
     "assessment": "supported",
@@ -679,9 +679,9 @@
   },
   "update.restart": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "On 29c1bf3 with the running path fixed at startup, the daemon tracks the original command for changes and the physical release for its marker and helpers. The pending release test passed. A simulated clock replayed the session and job counts and timer through 59 and 60 seconds. Each live session state, a lease alone, a trigger run, a landing advance or cancellation, and a missing pending release reset the wait. Daemon status reports the version from its health response.",
-    "fingerprint": "2403ed08ac92b98ec424ff09b5f2b31b5c4ba7a819616fc375dd3b6c1fc85022"
+    "date": "2026-12-17",
+    "evidence": "On 027437fd with the borrowed session count, remember_start still checks the physical release and the installed command. The pending-release test passed. Replaying the timer branch against a simulated clock waited at 59 seconds and restarted at 60. A launching, working, waiting or idle session, lease alone, trigger, landing or loss of the pending version at 59 each moved restart to 120. Exited and failed sessions did not delay it.",
+    "fingerprint": "8e5efdc650a20e5d383158a94038a0920056c8caa42d1ae46e1ddf8a091c6aab"
   },
   "update.rollback": {
     "assessment": "supported",

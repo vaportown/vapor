@@ -293,11 +293,8 @@ fn scoped_router(
 }
 
 async fn list_hosts(State(state): State<DaemonState>) -> Json<Vec<HostSummary>> {
-    let active_tasks = state
-        .list_tasks()
-        .iter()
-        .filter(|task| !matches!(task.state, TaskState::Exited | TaskState::Idle))
-        .count();
+    let active_tasks =
+        state.count_tasks(|task| !matches!(task.state, TaskState::Exited | TaskState::Idle));
     Json(vec![HostSummary {
         host_id: state.host_id().clone(),
         name: crate::state::local_hostname(),
