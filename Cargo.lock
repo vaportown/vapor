@@ -4402,6 +4402,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "vapor-core",
  "vapor-events",
  "vapor-files",

@@ -146,6 +146,7 @@ fn keyboard_focus_follows_the_editor_grid_and_picker_across_resizes() {
         // One online host, one unavailable. Neither move may send a prompt.
         let answer = (host == "north").then(|| {
             InputResponse::Offer(Availability {
+                steer_turn: None,
                 prompt_revision: 1,
                 target: Target {
                     subject: subject.clone(),
@@ -417,4 +418,99 @@ fn guide_scrolls_without_borrowing_the_selection_or_typing_in_the_draft() {
     state.handle_key(Key::Char('n'));
     let resume = checkpoint(&state, 54, "keys-resume.svg");
     assert!(resume.contains("Run tests?"), "{resume}");
+}
+
+// spec[verify session.live.steer]
+#[test]
+fn steer_only_the_advertised_turn_and_keep_the_correction_on_refusal() {
+    use vapor_proto::session_input::{Availability, Phase, Receipt, Target, Timing};
+    use vapor_tui::app::reply::{InputRequest, InputResponse};
+    let mut state = compact_sessions(vec![host_session("north")]);
+    state.enable_session_input(true);
+    state.handle_key(KeyCode::Enter);
+    state.set_terminal_width(32);
+    let Some(TuiAction::SessionInput(read)) = state.handle_key(KeyCode::Char('i')) else {
+        panic!("read")
+    };
+    let InputRequest::Read(subject) = &*read else {
+        panic!("read")
+    };
+    let token = "c".repeat(32);
+    let mut offer = Availability {
+        target: Target {
+            subject: subject.clone(),
+            instance: "a".repeat(32),
+            generation: "b".repeat(32),
+        },
+        prompt_revision: 8,
+        idle: false,
+        steer_turn: Some(token.clone()),
+    };
+    state.finish_session_input(&read, Some(InputResponse::Offer(offer.clone())));
+    state.paste_reply("Use the second mirror");
+    let ready = checkpoint(&state, 32, "reply-steer.svg");
+    assert!(
+        ready.contains("F7 steer") && ready.contains("Enter queue"),
+        "{ready}"
+    );
+    let Some(TuiAction::SessionInput(send)) = state.handle_key(KeyCode::F(7)) else {
+        panic!("steer")
+    };
+    let InputRequest::Send(sent) = &*send else {
+        panic!("send")
+    };
+    assert_eq!(sent.steer_turn.as_ref(), Some(&token));
+    assert_eq!(sent.timing, Timing::Steer);
+    assert_eq!(sent.text, "Use the second mirror");
+    state.finish_session_input(&send, None);
+    assert_eq!(state.handle_key(KeyCode::F(7)), None);
+    let Some(TuiAction::SessionInput(status)) = state.handle_key(KeyCode::Enter) else {
+        panic!("status")
+    };
+    assert!(matches!(&*status, InputRequest::Status(key) if key.request_id == sent.request_id));
+    state.finish_session_input(
+        &status,
+        Some(InputResponse::Receipt(Receipt {
+            request_id: sent.request_id.clone(),
+            phase: Phase::Refused,
+        })),
+    );
+    let refused = checkpoint(&state, 32, "reply-steer-refused.svg");
+    assert!(
+        refused.contains("Use the second mirror") && refused.contains("Not sent"),
+        "{refused}"
+    );
+    let Some(TuiAction::SessionInput(read)) = state.handle_key(KeyCode::Enter) else {
+        panic!("read")
+    };
+    offer.steer_turn = None;
+    state.finish_session_input(&read, Some(InputResponse::Offer(offer.clone())));
+    let Some(TuiAction::SessionInput(check)) = state.handle_key(KeyCode::F(7)) else {
+        panic!("check")
+    };
+    assert!(matches!(&*check, InputRequest::Read(_)));
+    state.finish_session_input(&check, Some(InputResponse::Offer(offer.clone())));
+    let unavailable = checkpoint(&state, 32, "reply-steer-unavailable.svg");
+    assert!(
+        !unavailable.contains("F7 steer") && unavailable.contains("Use the second mirror"),
+        "{unavailable}"
+    );
+    let Some(TuiAction::SessionInput(check)) = state.handle_key(KeyCode::F(7)) else {
+        panic!("check")
+    };
+    assert!(matches!(&*check, InputRequest::Read(_)));
+    offer.steer_turn = Some("d".repeat(32));
+    offer.prompt_revision += 1;
+    state.finish_session_input(&check, Some(InputResponse::Offer(offer.clone())));
+    let restored = session_frame(&state);
+    assert!(
+        restored.contains("F7 steer") && restored.contains("Use the second mirror"),
+        "{restored}"
+    );
+    let Some(TuiAction::SessionInput(send)) = state.handle_key(KeyCode::Enter) else {
+        panic!("queue")
+    };
+    assert!(
+        matches!(&*send,InputRequest::Send(msg) if msg.timing==Timing::Queue && msg.steer_turn.is_none())
+    );
 }

@@ -181,6 +181,7 @@ struct State {
     wrapper: Option<(String, String)>,
     selection_actions: bool,
     session_input: bool,
+    steering: bool,
     /// Reasons already given for sending a report through v1, at most [`MAX_TOLD`].
     told: Vec<String>,
     /// Until when a timed-out `/v2/meta` probe is not repeated.
@@ -324,6 +325,7 @@ impl Reports {
                 wrapper: None,
                 selection_actions: false,
                 session_input: false,
+                steering: false,
                 told: Vec::new(),
                 quiet_until: None,
                 types: None,
@@ -375,6 +377,10 @@ impl Reports {
             return None;
         }
         state.wrapper_for(session)
+    }
+
+    pub(super) async fn steering(&self) -> bool {
+        self.state.lock().await.steering
     }
 
     pub(super) async fn input_token(&self, session: &str) -> Option<String> {
@@ -668,6 +674,7 @@ impl Reports {
                         };
                         state.selection_actions = supports(vapor_proto::selection_effects::FEATURE);
                         state.session_input = supports(vapor_proto::session_input::FEATURE);
+                        state.steering = supports(vapor_proto::session_input::STEER_FEATURE);
                         state.types = meta["event_types"].as_array().map(|types| {
                             types
                                 .iter()

@@ -224,11 +224,18 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 
 const INPUT_HELP: &str = "vapor sessions input read|send|status|cancel --stdin
 Read takes host_id, task_id, created_at_secs, and session_id. It returns a target,
-prompt_revision, and idle flag. Send takes that target and prompt_revision, a fresh
-32-character lowercase hex request_id, timing (reply or queue),
-and one line of text up to 500 bytes. Reply requires an idle session. A queue entry expires
-after one hour. Status and cancel take the original subject and request_id. If you lose
-the response, check status. An unknown outcome may mean the client received the turn.";
+prompt_revision, idle flag, and steer_turn when you can correct the running turn.
+Send takes that target and prompt_revision, a fresh 32-character lowercase hex
+request_id, timing (reply, queue, or steer), and one line of text up to 500 bytes.
+For steer, include the exact steer_turn from read. A refused correction stays unsent.
+Reply requires an idle session. A queue entry expires after one hour.
+Status and cancel take the original subject and request_id. If you lose the response,
+check status. An unknown outcome may mean the client received the turn.
+
+Steering requires a local Codex app server on macOS or Linux. In /statusline, choose
+Model with reasoning and Session ID in that order. Keep the full ID visible below
+the working prompt. In the Vapor terminal, F7 check refreshes availability without
+sending. Press F7 when you see F7 steer to correct the running turn. Enter queues.";
 
 fn checked_input(operation: &str, body: &[u8], reply: &[u8]) -> Result<String, String> {
     use vapor_proto::{selection_effects::request_id, session_approval::Subject, session_input::*};
@@ -244,6 +251,10 @@ fn checked_input(operation: &str, body: &[u8], reply: &[u8]) -> Result<String, S
                 || !s.valid()
                 || !request_id(&offer.target.generation)
                 || !request_id(&offer.target.instance)
+                || offer
+                    .steer_turn
+                    .as_deref()
+                    .is_some_and(|token| offer.idle || !request_id(token))
             {
                 return Err(invalid.into());
             }
