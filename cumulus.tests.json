@@ -147,6 +147,27 @@
       "expect": ["health.recovery", "rotation.handoff"],
       "expectBroken": []
     },
+    "health.recovery-stale-replay": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "if status.disputed_completion {",
+      "after": "if false {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-fresh-choice": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "answered_previous |= item.open_at_completion && !reply.answer.trim().is_empty();",
+      "after": "answered_previous = true;",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.disputed-completion": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "if self.completions.disputed",
+      "after": "if false",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
     "health.recovery-reserve-choices": {
       "path": "crates/vapor-core/src/followup.rs",
       "before": "remaining = remaining.checked_sub(text.chars().count())?;",

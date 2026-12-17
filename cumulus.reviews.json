@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked handoff and follow-up readers against local Health and the comparison rules. In isolated terminals a delayed 94-second reply confirmed one switch, one late recap, one review and one follow-up. An unrelated reply left the miss. Replayed starts and ends around 512 KiB and 2 MiB results, a missing answer, reviewer retries, unanswered forms, and oversize choices. Confirmed that a replay kept its original time and identity. Checked attribution, denominators, retry counts, provisional write order and matched build comparisons.",
-    "fingerprint": "baee227f7e32421605b2fd3329be4a38de8ddcbd596eba4f7c0746683e6542b7"
+    "evidence": "Checked handoff and follow-up readers against local Health and the comparison rules. In isolated terminals a delayed 94-second reply confirmed one switch, one late recap, one review and one follow-up. An unrelated reply left the miss. Replayed starts and ends around 512 KiB and 2 MiB results, a missing answer, reviewer retries, unanswered forms, and oversize choices. Confirmed that a replay kept its original time and identity. Checked attribution, denominators, retry counts, provisional write order and matched build comparisons. Hard limits after a conflicting completion or intervening work produced one recap, a withheld review and no new input.",
+    "fingerprint": "ad682c6b17acd92650a245e7a57a07e5163c515c4d2624f6378aaf54f85c5f0f"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Read the staging, Codex and Claude Code paths against the guide, caption and table. Replayed public replies, repeated starts and completions, unlabelled answers, conflicting choices and 24 distinct answers in a 20-entry history. Checked both log orders when only one copy was private. Native and asynchronous forms kept only matching public choices. The source watermark stays separate from a staged Codex copy. A switch to Claude Code skips that copy. Antigravity supplies up to 80 terminal rows and leaves its log behind.",
-    "fingerprint": "065bdbcc55cc4c60ff83f21e86679a721df30610ebc94f44ec281af35cf1d27b"
+    "evidence": "Read the staging, Codex and Claude Code paths against the guide, caption and table. Replayed public replies, repeated starts and completions, unlabelled answers, conflicting choices and 24 distinct answers in a 20-entry history. Checked both log orders when only one copy was private. Native and asynchronous forms kept only matching public choices. The source watermark stays separate from a staged Codex copy. A switch to Claude Code skips that copy. Antigravity supplies up to 80 terminal rows and leaves its log behind. Checked the real terminal journey with a first choice echoed on another turn before the second arrived. Both choices reached review exactly once. Conflicting completions preserved the first proven final.",
+    "fingerprint": "b2eec4ca71b9b847ca7e1ff83ed7a60240c9d906b0333566a7b24ef257556b49"
   },
   "rotation.opus": {
     "assessment": "supported",
