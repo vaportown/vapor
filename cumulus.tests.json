@@ -2210,7 +2210,7 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.75 | 24.25 |",
+      "before": "| Linux ARM64 (musl) | 17.75 | 24.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
@@ -8765,7 +8765,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.75 | 24.25 |",
+      "before": "| Linux ARM64 (musl) | 17.75 | 24.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
@@ -8793,7 +8793,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "12 MiB for the daemon share",
+      "before": "12.25 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"
