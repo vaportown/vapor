@@ -101,6 +101,17 @@ impl SurfaceCore {
     ) -> Result<String, SurfaceError> {
         self.review_signed_package(&id, &sha256, Some(&approval_token))
     }
+    /// Whether the shipped avatar is the only active session presenter.
+    /// Check again after installing a package or switching device stores.
+    pub fn uses_bundled_session_slots(&self) -> bool {
+        self.store
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ts_engine
+            .uses_bundled_session_slots()
+    }
+
     pub fn evaluate_slot(
         &self,
         slot: String,
@@ -182,6 +193,18 @@ impl SurfaceCore {
 #[cfg(all(test, feature = "plugins"))]
 mod registry_tests {
     use super::*;
+
+    // spec[verify plugin.region.compose-data]
+    #[test]
+    fn a_badge_extension_also_requires_device_projection() {
+        let core = SurfaceCore::open("mobile".into(), None).unwrap();
+        assert!(core.uses_bundled_session_slots());
+        core.store.register_ts_plugin("example/badges", r#"export default definePlugin({
+            id:"example/badges",slots:{"session.row.badges":{render(){return {kind:"default_slot"}}}}
+        });"#).unwrap();
+        assert!(!core.uses_bundled_session_slots());
+    }
+
     #[test]
     fn reviewed_package_survives_reopen_and_requires_approval_on_each_device() {
         let dir = std::env::temp_dir().join(format!(
@@ -196,12 +219,15 @@ mod registry_tests {
         let path = dir.join("ios.db").to_string_lossy().into_owned();
         let left = SurfaceCore::open("first".into(), Some(path.clone())).unwrap();
         let right = SurfaceCore::open("other".into(), None).unwrap();
+        assert!(left.uses_bundled_session_slots());
         let (key, publisher) = vapor_store::generate_ed25519_keypair().unwrap();
         let permissions = vapor_proto::PluginPermissions {
-            ui_slots: vec!["workspace.pages".into()],
+            ui_slots: vec!["workspace.pages".into(), "composer.chips".into()],
             ..Default::default()
         };
-        let source = r#"export default definePlugin({id:"example/page",pages:{sample:{render(){return {kind:"default_slot"};}}}});"#;
+        let source = r#"export default definePlugin({id:"example/page",
+            slots:{"composer.chips":{render(){return {kind:"default_slot"}}}},
+            pages:{sample:{render(){return {kind:"default_slot"};}}}});"#;
         let signature = vapor_store::sign_plugin_bundle(
             &key,
             "example/page",
@@ -241,6 +267,8 @@ mod registry_tests {
                 .is_err()
         );
         left.install_signed_package(id, digest, token).unwrap();
+        assert!(!left.uses_bundled_session_slots());
+        assert!(right.uses_bundled_session_slots());
         assert!(
             left.evaluate_page("sample".into(), "{}".into())
                 .unwrap()
@@ -248,6 +276,7 @@ mod registry_tests {
         );
         drop(left);
         let reopened = SurfaceCore::open("first".into(), Some(path)).unwrap();
+        assert!(!reopened.uses_bundled_session_slots());
         assert!(
             reopened
                 .evaluate_page("sample".into(), "{}".into())
