@@ -167,6 +167,10 @@ async fn exercise(cli_path: &Path) {
             assert!(stderr.contains("401"), "{stderr}");
         }
     }
+    let binary = cli_path.to_path_buf();
+    tokio::task::spawn_blocking(move || exercise_terminal(&binary, &url))
+        .await
+        .unwrap();
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), server)
         .await
@@ -176,4 +180,161 @@ async fn exercise(cli_path: &Path) {
     println!(
         "Authenticated vapor sessions returned the fixture session; missing and incorrect bearers returned 401."
     );
+}
+
+// spec[ref ui.terminal.parity]
+// Native PTYs catch platform input and raw-mode failures that rendering
+// to an in-memory buffer cannot detect. The parent clears the environment
+// and points profile folders at a temporary directory.
+fn exercise_terminal(binary: &Path, url: &str) {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let wide = PtySize {
+        rows: 30,
+        cols: 120,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let pair = native_pty_system().openpty(wide).unwrap();
+    let mut command = CommandBuilder::new(binary);
+    command.args(["tui", "--no-graphics"]);
+    command.cwd(std::env::current_dir().unwrap());
+    command.env_clear();
+    for (key, value) in std::env::vars_os() {
+        command.env(key, value);
+    }
+    command.env("TERM", "xterm-256color");
+    command.env("VAPOR_DAEMON_URL", url);
+    command.env("VAPOR_AUTH_TOKEN", "fixture-reader-bearer");
+    let mut input = pair.master.take_writer().unwrap();
+    let mut output = pair.master.try_clone_reader().unwrap();
+    let (send, receive) = mpsc::sync_channel(16);
+    let (closed, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = [0; 8192];
+        let mut watching = true;
+        while let Ok(n) = output.read(&mut bytes) {
+            if n == 0 {
+                break;
+            }
+            // ConPTY can wait for its final output during close. Drain the
+            // rest of the stream even after a failed assertion ends the read.
+            if watching {
+                watching = send.send(bytes[..n].to_vec()).is_ok();
+            }
+        }
+        let _ = closed.send(());
+    });
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let wait_for = |input: &mut dyn Write, expected: &str| {
+        let mut recent = Vec::new();
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(bytes) = receive.recv_timeout(remaining) else {
+                break;
+            };
+            recent.extend(bytes);
+            // portable-pty starts ConPTY with INHERIT_CURSOR. A terminal
+            // must answer its position request before the child can paint.
+            if !answer_cursor(&mut recent, input) {
+                return false;
+            }
+            if recent
+                .windows(expected.len())
+                .any(|text| text == expected.as_bytes())
+            {
+                return true;
+            }
+            let consumed = recent.len().saturating_sub(512);
+            recent.drain(..consumed);
+        }
+        eprintln!(
+            "Last bytes from the isolated terminal: {:?}",
+            String::from_utf8_lossy(&recent)
+        );
+        false
+    };
+    let result = (|| -> Result<(), &'static str> {
+        // The terminal opens on Sessions. ConPTY can deliver the entire
+        // first frame, including the header and reader, in one read.
+        if !wait_for(&mut input, "Session detail") {
+            return Err("The session reader did not appear in a wide terminal");
+        }
+        pair.master
+            .resize(PtySize { cols: 48, ..wide })
+            .map_err(|_| "resize terminal")?;
+        if pair
+            .master
+            .get_size()
+            .map_err(|_| "read terminal size")?
+            .cols
+            != 48
+        {
+            return Err("The terminal did not shrink to 48 columns");
+        }
+        // Nothing from the wide frame can satisfy the search assertion.
+        for _ in receive.try_iter().take(16) {}
+        input.write_all(b"/").map_err(|_| "start search")?;
+        if !wait_for(&mut input, "Search sessions") {
+            return Err("The compact terminal did not enter search");
+        }
+        input
+            .write_all(b"\rq")
+            .map_err(|_| "finish search and quit")?;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().map_err(|_| "read terminal exit status")? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("The terminal exited unsuccessfully")
+                };
+            }
+            let _ = receive.recv_timeout(Duration::from_millis(25));
+        }
+        Err("The terminal did not quit")
+    })();
+    drop(receive);
+    drop(input);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    drop(pair.master);
+    done.recv_timeout(Duration::from_secs(5))
+        .expect("terminal output did not close");
+    result.expect("terminal interaction failed");
+    println!(
+        "The packaged terminal opened a session reader, entered search at 48 columns, and quit."
+    );
+}
+
+fn answer_cursor(recent: &mut [u8], input: &mut dyn std::io::Write) -> bool {
+    const REQUEST: &[u8] = b"\x1b[6n";
+    while let Some(start) = recent.windows(REQUEST.len()).position(|w| w == REQUEST) {
+        if input
+            .write_all(b"\x1b[1;1R")
+            .and_then(|_| input.flush())
+            .is_err()
+        {
+            return false;
+        }
+        recent[start] = 0;
+    }
+    true
+}
+
+#[test]
+fn respond_once_to_a_fragmented_cursor_request() {
+    let mut response = Vec::new();
+    let mut frame = b"\x1b[6".to_vec();
+    assert!(answer_cursor(&mut frame, &mut response));
+    assert!(response.is_empty());
+    frame.extend_from_slice(b"nSession detail");
+    assert!(answer_cursor(&mut frame, &mut response));
+    assert!(answer_cursor(&mut frame, &mut response));
+    assert_eq!(response, b"\x1b[1;1R");
+    assert!(frame.ends_with(b"Session detail"));
 }
