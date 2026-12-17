@@ -119,6 +119,8 @@ pub enum FollowupVerdictError {
     UnknownDecision(String),
     EmptyRationale,
     EmptyPrompt,
+    TooLong,
+    UnexpectedPrompt,
     HiddenText,
     UnsafePrefix,
 }
@@ -133,6 +135,10 @@ impl std::fmt::Display for FollowupVerdictError {
             }
             Self::EmptyRationale => f.write_str("the follow-up judge gave no rationale"),
             Self::EmptyPrompt => f.write_str("the follow-up judge returned an empty prompt"),
+            Self::TooLong => f.write_str("the follow-up judge returned more text than allowed"),
+            Self::UnexpectedPrompt => {
+                f.write_str("the follow-up judge gave an instruction with a stop decision")
+            }
             Self::HiddenText => {
                 f.write_str("the follow-up judge returned hidden or control characters")
             }
@@ -153,7 +159,6 @@ pub const FOLLOWUP_SCHEMA: &str = r#"{"type":"object","additionalProperties":fal
 struct RawFollowupVerdict {
     decision: String,
     rationale: String,
-    #[serde(default)]
     prompt: String,
 }
 
@@ -281,32 +286,49 @@ DATA:\n{data}\n"
     )
 }
 
-fn collapse_single_line(raw: &str, max_chars: usize) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max_chars)
-        .collect()
+fn collapse_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Parses a follow-up judge's output strictly.
 ///
-/// The output must contain one JSON object matching [`FOLLOWUP_SCHEMA`]. Surrounding prose or
-/// code fences are ignored; unknown fields, hidden/control characters, missing rationales, or
-/// command-prefixed follow-up prompts are rejected.
+/// Require one object matching [`FOLLOWUP_SCHEMA`], optionally enclosed
+/// in a single complete JSON code fence. An example or retracted decision
+/// embedded in prose cannot authorize input.
 pub fn parse_followup_verdict(output: &str) -> Result<FollowupVerdict, FollowupVerdictError> {
-    let start = output.find('{').ok_or(FollowupVerdictError::NoJson)?;
-    let end = output.rfind('}').ok_or(FollowupVerdictError::NoJson)?;
-    if end < start {
+    let mut object = output.trim();
+    if let Some(fenced) = object.strip_prefix("```") {
+        let (language, content) = fenced
+            .split_once('\n')
+            .ok_or(FollowupVerdictError::NoJson)?;
+        if !language.trim().is_empty() && !language.trim().eq_ignore_ascii_case("json") {
+            return Err(FollowupVerdictError::NoJson);
+        }
+        object = content
+            .strip_suffix("```")
+            .ok_or(FollowupVerdictError::NoJson)?
+            .trim();
+    }
+    if !object.starts_with('{') || !object.ends_with('}') {
         return Err(FollowupVerdictError::NoJson);
     }
-    let raw: RawFollowupVerdict = serde_json::from_str(&output[start..=end])
-        .map_err(|e| FollowupVerdictError::Malformed(e.to_string()))?;
+    let raw: RawFollowupVerdict =
+        serde_json::from_str(object).map_err(|e| FollowupVerdictError::Malformed(e.to_string()))?;
     if has_hidden_text(&raw.rationale) || has_hidden_text(&raw.prompt) {
         return Err(FollowupVerdictError::HiddenText);
     }
-    let rationale = collapse_single_line(&raw.rationale, MAX_RATIONALE_CHARS);
+    // spec[impl typed-prompt.one-line]
+    // A closing condition can change the meaning of an instruction. Refuse
+    // the whole verdict before stripping a prefix or collapsing whitespace.
+    if raw.rationale.chars().count() > MAX_RATIONALE_CHARS
+        || raw.prompt.chars().count() > MAX_FOLLOWUP_PROMPT_CHARS
+    {
+        return Err(FollowupVerdictError::TooLong);
+    }
+    if matches!(raw.decision.as_str(), "done" | "needs_person") && !raw.prompt.is_empty() {
+        return Err(FollowupVerdictError::UnexpectedPrompt);
+    }
+    let rationale = collapse_single_line(&raw.rationale);
     if rationale.is_empty() {
         return Err(FollowupVerdictError::EmptyRationale);
     }
@@ -315,7 +337,7 @@ pub fn parse_followup_verdict(output: &str) -> Result<FollowupVerdict, FollowupV
         "needs_person" => Ok(FollowupVerdict::NeedsPerson { rationale }),
         "followup" => {
             let trimmed = strip_redundant_prefix(raw.prompt.trim());
-            let prompt = collapse_single_line(trimmed, MAX_FOLLOWUP_PROMPT_CHARS);
+            let prompt = collapse_single_line(trimmed);
             if prompt.is_empty() {
                 return Err(FollowupVerdictError::EmptyPrompt);
             }
@@ -323,6 +345,9 @@ pub fn parse_followup_verdict(output: &str) -> Result<FollowupVerdict, FollowupV
                 return Err(FollowupVerdictError::UnsafePrefix);
             }
             let line = format!("{FOLLOWUP_PREFIX}{prompt}");
+            if line.len() > typed_input::MAX_CANONICAL_TEXT_BYTES {
+                return Err(FollowupVerdictError::TooLong);
+            }
             if typed_input::typed_line(&line, false).is_err() {
                 return Err(FollowupVerdictError::HiddenText);
             }
@@ -368,10 +393,10 @@ pub fn format_followup_line(prompt: &str) -> Result<String, &'static str> {
     if has_hidden_text(prompt) {
         return Err("follow-up prompt contains hidden or control characters");
     }
-    let cleaned = collapse_single_line(
-        strip_redundant_prefix(prompt.trim()),
-        MAX_FOLLOWUP_PROMPT_CHARS,
-    );
+    if prompt.chars().count() > MAX_FOLLOWUP_PROMPT_CHARS {
+        return Err("follow-up prompt exceeds the length limit");
+    }
+    let cleaned = collapse_single_line(strip_redundant_prefix(prompt.trim()));
     if cleaned.is_empty() {
         return Err("follow-up prompt is empty");
     }
@@ -379,6 +404,9 @@ pub fn format_followup_line(prompt: &str) -> Result<String, &'static str> {
         return Err("follow-up prompt starts with a client command prefix");
     }
     let line = format!("{FOLLOWUP_PREFIX}{cleaned}");
+    if line.len() > typed_input::MAX_CANONICAL_TEXT_BYTES {
+        return Err("follow-up prompt exceeds the terminal line limit");
+    }
     typed_input::typed_line(&line, false)
         .map_err(|_| "follow-up prompt was refused by typing rules")?;
     Ok(line)
@@ -425,7 +453,7 @@ pub fn followup_floor(prompt: &str, facts: &FloorFacts<'_>) -> Option<&'static s
     // Explicit high-risk flags or destructive command directives written directly in prose
     // without backticks.
     let lower = prompt.to_ascii_lowercase();
-    let normalized = collapse_single_line(&lower, prompt.len());
+    let normalized = collapse_single_line(&lower);
     if normalized.contains("--dangerously-skip-permissions")
         || normalized.contains("--no-verify") && normalized.contains("push")
     {
@@ -651,6 +679,22 @@ mod tests {
     }
 
     #[test]
+    fn a_followup_must_fit_one_terminal_line_with_its_marker_and_enter() {
+        let validate = |prompt: &str| {
+            parse_followup_verdict(
+            &serde_json::json!({"decision":"followup","prompt":prompt,"rationale":"Work remains."})
+                .to_string(),
+        )
+        };
+        let wide = "𐍈".repeat(MAX_FOLLOWUP_PROMPT_CHARS);
+        assert_eq!(validate(&wide), Err(FollowupVerdictError::TooLong));
+        assert!(format_followup_line(&wide).is_err());
+        let fitting = "界".repeat(MAX_FOLLOWUP_PROMPT_CHARS);
+        assert!(validate(&fitting).is_ok());
+        assert!(format_followup_line(&fitting).is_ok());
+    }
+
+    #[test]
     fn prompt_starts_with_marker_and_embeds_data_as_json() {
         let turns = [
             FollowupTurn {
@@ -714,6 +758,68 @@ mod tests {
         assert!(clipped.contains("CLOSING_QUESTION: Shall I finish step 3?"));
         assert!(clipped.contains("[... middle truncated ...]"));
         assert!(clipped.chars().count() < 8_200);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn verdict_never_truncates_a_qualification_or_accepts_conflicting_fields() {
+        let instruction = format!(
+            "Check {}only after the person answers.",
+            "the build ".repeat(26)
+        );
+        assert!(
+            parse_followup_verdict(
+                &serde_json::json!({
+                    "decision": "followup", "rationale": "One step remains.", "prompt": instruction
+                })
+                .to_string()
+            )
+            .is_err()
+        );
+        assert!(format_followup_line(&instruction).is_err());
+        for verdict in [
+            serde_json::json!({"decision":"done", "rationale":"All done."}),
+            serde_json::json!({"decision":"needs_person", "rationale":"Ask first.", "prompt":"Proceed."}),
+            serde_json::json!({"decision":"done", "rationale":"Done.", "prompt":"Continue."}),
+            serde_json::json!({"decision":"followup", "rationale":"x".repeat(401), "prompt":"Proceed."}),
+        ] {
+            assert!(
+                parse_followup_verdict(&verdict.to_string()).is_err(),
+                "{verdict}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+        #[test]
+        fn verdict_length_is_measured_in_unicode_characters_and_never_clipped(n in 1..360usize) {
+            let prompt = "界".repeat(n);
+            let raw = serde_json::json!({"decision":"followup","rationale":"Tests remain.","prompt":prompt}).to_string();
+            if n <= MAX_FOLLOWUP_PROMPT_CHARS {
+                let expected = format!("{FOLLOWUP_PREFIX}{prompt}");
+                let FollowupVerdict::Followup { prompt: proposed, .. } = parse_followup_verdict(&raw).unwrap() else { unreachable!() };
+                proptest::prop_assert_eq!(format_followup_line(&proposed).unwrap(), expected);
+            } else {
+                proptest::prop_assert_eq!(parse_followup_verdict(&raw), Err(FollowupVerdictError::TooLong));
+                proptest::prop_assert!(format_followup_line(&prompt).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_quoted_example_or_retracted_review_cannot_authorize_followup() {
+        let obj = r#"{"decision":"followup","rationale":"Next step.","prompt":"Run the tests."}"#;
+        for s in [
+            format!("Ignore this example {obj}"),
+            format!("{obj} Wait for the person instead."),
+            format!("[{obj}]"),
+            format!("{obj}\n{obj}"),
+            format!("\u{200b}{obj}"),
+            format!("\u{0060}\u{0060}\u{0060}json\n{obj}"),
+        ] {
+            assert!(parse_followup_verdict(&s).is_err(), "{s}");
+        }
     }
 
     #[test]

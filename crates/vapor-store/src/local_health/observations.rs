@@ -48,6 +48,107 @@ pub enum SwitchOutcome {
     Unconfirmed,
 }
 
+/// First actionable signal, before any retries or later corroboration.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitSignal {
+    Picker,
+    Screen,
+    Transcript,
+}
+
+/// Presence of verified fields, never their values. A first turn can hit
+/// a limit before there is any answer to save.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedContext {
+    RequestAndAnswer,
+    RequestOnly,
+    AnswerOnly,
+    Neither,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryEvidence {
+    Limit(LimitSignal),
+    Handoff(SavedContext),
+}
+
+/// Automatic recovery has no free-text fields. An attempt and all its
+/// retries share an operation key specific to this local capture interval.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryKind {
+    LimitCheck,
+    Resume,
+    Recap,
+    Transient,
+    Followup,
+    RecapReview,
+    Question,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryOutcome {
+    Waiting,
+    Retrying,
+    Submitted,
+    Verified,
+    Started,
+    Done,
+    NeedsPerson,
+    Cleared,
+    Withdrawn,
+    Withheld,
+    Limited,
+    Capped,
+    Unconfirmed,
+    Unavailable,
+    TimedOut,
+    Failed,
+}
+
+impl RecoveryOutcome {
+    /// Only observed technical failures and confirmed results have a rate.
+    /// An exhausted login, safety stop or person taking over is separate.
+    pub(super) fn problem(self) -> Option<bool> {
+        match self {
+            Self::Verified | Self::Started | Self::Done | Self::NeedsPerson => Some(false),
+            Self::Unconfirmed | Self::TimedOut | Self::Unavailable | Self::Failed => Some(true),
+            Self::Waiting
+            | Self::Retrying
+            | Self::Submitted
+            | Self::Cleared
+            | Self::Withdrawn
+            | Self::Withheld
+            | Self::Limited
+            | Self::Capped => None,
+        }
+    }
+
+    fn stage(self) -> i64 {
+        match self {
+            Self::Waiting => 1,
+            Self::Retrying => 2,
+            Self::Submitted => 3,
+            _ => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Recovery {
+    pub kind: RecoveryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<RecoveryEvidence>,
+    pub outcome: RecoveryOutcome,
+    pub retried: bool,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
@@ -238,6 +339,7 @@ pub struct TurnClock {
 // window can go directly into each variant without a generic value tree.
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Sample {
+    Recovery(Recovery),
     AccountChange {
         outcome: AccountOutcome,
         elapsed_ms: u64,
@@ -306,6 +408,7 @@ impl Sample {
     /// must never overwrite a decision or increase the denominator.
     pub(super) fn stage(&self) -> (&'static str, i64) {
         match self {
+            Self::Recovery(progress) => ("recovery", progress.outcome.stage()),
             Self::AccountChange { .. } => ("account", 1),
             Self::ClientTurn { .. } => ("client_turn", 1),
             Self::Switch { outcome, .. } => (

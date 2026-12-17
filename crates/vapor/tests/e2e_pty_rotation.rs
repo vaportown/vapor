@@ -1704,6 +1704,17 @@ printf x >> attempts"#,
             _ => assert!(typed.is_empty(), "{typed}"),
         }
         assert_eq!(dir.join("moved").exists(), rotating);
+        if case == ChangedDraft {
+            let events = events.lock().unwrap();
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    PoolEvent::SessionStatus { activity: SessionActivity::NeedsYou, attention: Some(why), .. }
+                        if why.kind == AttentionKind::Question && why.message.contains("Check the Antigravity draft")
+                )),
+                "{events:?}"
+            );
+        }
         if case == Recap {
             let prompt = fs::read_to_string(dir.join("moved")).unwrap();
             assert!(prompt.contains("recap"), "{prompt}");
@@ -2723,8 +2734,9 @@ printf x >> attempts"#,
             ),
         );
         let script = dir.join("mock_claude_b.sh");
-        // Every automatic Enter leaves the draft in place. Once Vapor reports it to the
-        // menu, the test sends a person's key and the client starts working.
+        // The first Enter leaves a visible draft. Even a full repaint cannot
+        // prove it was missed. Require exactly one Enter before the person
+        // verifies the warning, edits the draft and submits it.
         write_executable_script(
             &script,
             &format!(
@@ -2740,7 +2752,7 @@ printf x >> attempts"#,
                c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                case $c in\n\
                  0d) if [ $editing = 1 ]; then cat '{working}'; break; fi; enters=$((enters+1)); cat '{draft}';;\n\
-                 72) [ $enters = 3 ] || exit 3; editing=1;;\n\
+                 72) [ $enters = 1 ] || exit 3; editing=1;;\n\
                  *) exit 2;;\n\
                esac\n\
              done\n\
@@ -2772,7 +2784,7 @@ printf x >> attempts"#,
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
-            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("Enter")),
+            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("check whether the handoff was submitted")),
             "status after the swap: {statuses:?}"
         );
     }
@@ -3434,14 +3446,19 @@ printf x >> attempts"#,
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
-        check_continuation(true);
+        check_continuation(true, false);
     }
 
     fn real_pty_does_not_submit_a_replaced_continuation() {
-        check_continuation(false);
+        check_continuation(false, false);
     }
 
-    fn check_continuation(matching: bool) {
+    // spec[verify typed-prompt.one-line]
+    fn real_pty_new_work_in_the_log_cancels_a_continuation_enter() {
+        check_continuation(true, true);
+    }
+
+    fn check_continuation(matching: bool, resumed: bool) {
         let dir = unique_temp_dir("auto-continue");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -3469,6 +3486,7 @@ printf x >> attempts"#,
                  stty raw -echo\n\
                  cat '{idle}'\n\
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
+                 if {resumed}; then printf '{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"Wait here.\"}}}}\\n' >> \"{project}/$2.jsonl\"; fi\n\
                  cat '{draft}'\n\
                  stty raw -echo min 0 time 9\n\
                  {read}\n\
@@ -3518,7 +3536,11 @@ printf x >> attempts"#,
             captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
             "the interrupted turn should be continued:\n{captured}"
         );
-        let expected = if matching { "ENTER=[0d]" } else { "ENTER=[]" };
+        let expected = if matching && !resumed {
+            "ENTER=[0d]"
+        } else {
+            "ENTER=[]"
+        };
         assert!(captured.contains(expected), "captured:\n{captured}");
         assert!(
             captured.contains("AFTER more=[]"),
@@ -5193,14 +5215,56 @@ printf x >> attempts"#,
     }
 
     fn real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried() {
-        limit_menu_yields_to_input(false);
+        limit_menu_yields_to_input(false, false, b"\x1b[B");
     }
 
     fn real_pty_limit_menu_yields_to_input_during_a_split_redraw() {
-        limit_menu_yields_to_input(true);
+        limit_menu_yields_to_input(true, false, b"\x1b[B");
     }
 
-    fn limit_menu_yields_to_input(split: bool) {
+    fn real_pty_limit_menu_yields_to_input_with_an_available_replacement() {
+        limit_menu_yields_to_input(true, true, b"\x1b[B");
+    }
+
+    fn real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted() {
+        limit_menu_yields_to_input(true, false, b"2\r");
+    }
+
+    fn real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity() {
+        limit_menu_yields_to_input(true, true, b"2\r");
+    }
+
+    struct AddAfterNotice {
+        trigger: &'static str,
+        screen: SharedBuf,
+        client: vapor::client::VaporClient,
+        spare: Option<AccountRecord>,
+    }
+    impl Write for AddAfterNotice {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let written = self.screen.write(bytes)?;
+            if self.spare.is_some()
+                && self.screen.as_string().contains(self.trigger)
+                && let Some(spare) = self.spare.take()
+            {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(self.client.upsert_account(&spare))
+                    .unwrap();
+            }
+            Ok(written)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn limit_menu_yields_to_input(split: bool, ready: bool, keys: &'static [u8]) {
+        let expected = keys
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let dir = unique_temp_dir("limit-input");
         let menu = weekly_limit_menu(2);
         let (first, rest) = if split {
@@ -5223,12 +5287,13 @@ printf x >> attempts"#,
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 5\ncat '{menu}'\n\
-                 key=$(dd bs=3 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\033[B')\" ] || exit 2\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 30\ncat '{menu}'\n\
+                 key=$(dd bs={n} count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 [ \"$key\" = '{expected}' ] || exit 2\n\
                  : > '{received}'\ncat '{rest}'\n\
                  extra=$(dd bs=1 count=1 2>/dev/null | od -An -tx1)\n\
                  if [ -n \"$extra\" ]; then printf 'UNEXPECTED_KEY=%s\\r\\n' \"$extra\"; exit 3; fi\n",
+                n = keys.len(),
                 received = received.display(),
             ),
         );
@@ -5236,9 +5301,24 @@ printf x >> attempts"#,
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &dir))
             .unwrap();
+        let spare = make_claude_account("claude:b", "B", &dir.join("b"));
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let second = dir.join("spare.sh");
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nexit 0\n"
+            ),
+        );
+        if ready {
+            store.upsert_account(spare.clone()).unwrap();
+        }
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-limit-input".into());
         config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
         config.handoff_dir = dir.join("handoffs");
         let (host_tx, host_rx) = std::sync::mpsc::channel();
         let host = SharedBuf::default();
@@ -5251,17 +5331,29 @@ printf x >> attempts"#,
                     assert!(std::time::Instant::now() < deadline, "menu was not exposed");
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                host_tx.send(b"\x1b[B".to_vec()).unwrap();
+                host_tx.send(keys.to_vec()).unwrap();
             })
         });
-        let result = PtySessionRunner::new(config, store)
-            .with_spawn_customizer(move |_, mut spec| {
-                spec.program = script.to_string_lossy().into_owned();
+        let client = vapor::client::VaporClient::standalone(store);
+        let output = AddAfterNotice {
+            trigger: "No harness has capacity",
+            screen: host.clone(),
+            client: client.clone(),
+            spare: (!ready).then_some(spare),
+        };
+        let result = PtySessionRunner::new(config, client)
+            .with_spawn_customizer(move |account, mut spec| {
+                let path = if account.id.0 == "claude:a" {
+                    &script
+                } else {
+                    &second
+                };
+                spec.program = path.to_string_lossy().into_owned();
                 spec
             })
             .with_event_callback(move |event| {
                 if !split && matches!(event, PoolEvent::LimitHit { .. }) && !received.exists() {
-                    host_tx.send(b"\x1b[B".to_vec()).unwrap();
+                    host_tx.send(keys.to_vec()).unwrap();
                     let deadline = std::time::Instant::now() + Duration::from_secs(2);
                     while !received.exists() {
                         assert!(
@@ -5272,11 +5364,13 @@ printf x >> attempts"#,
                     }
                 }
             })
-            .run_with_writer(host.clone(), Some(host_rx))
+            .run_with_writer(output, Some(host_rx))
             .unwrap();
         if let Some(input) = input {
             input.join().unwrap();
         }
+        assert_eq!(result.active_account_id, AccountId("claude:a".into()));
+        assert!(result.handoff_receipts.is_empty());
         assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
     }
 
@@ -5365,6 +5459,220 @@ printf x >> attempts"#,
         );
     }
 
+    /// A startup message may look like the beginning of a menu. The next
+    /// drafted turn can reach a limit before the first working frame.
+    fn real_pty_codex_warning_after_a_submitted_turn_without_a_spinner() {
+        immediate_limit(
+            ProviderKind::Codex,
+            samples::CODEX_IDLE,
+            samples::CODEX_RATE_WARNING,
+            false,
+        );
+    }
+
+    fn real_pty_claude_menu_after_a_submitted_turn_without_a_spinner() {
+        immediate_limit(
+            ProviderKind::Claude,
+            samples::CLAUDE_IDLE,
+            samples::CLAUDE_LIMIT_MENU,
+            false,
+        );
+    }
+
+    fn real_pty_claude_menu_allows_a_fresh_submission_after_dismissal() {
+        immediate_limit(
+            ProviderKind::Claude,
+            samples::CLAUDE_IDLE,
+            samples::CLAUDE_LIMIT_MENU,
+            true,
+        );
+    }
+
+    fn real_pty_codex_warning_allows_a_fresh_submission_after_dismissal() {
+        immediate_limit(
+            ProviderKind::Codex,
+            samples::CODEX_IDLE,
+            samples::CODEX_RATE_WARNING,
+            true,
+        );
+    }
+
+    fn immediate_limit(provider: ProviderKind, prompt: &str, refusal: &str, dismiss: bool) {
+        let dir = unique_temp_dir("immediate-limit");
+        let store = LocalPoolStore::in_memory();
+        for id in ["a", "b"] {
+            let mut harness = make_claude_account(id, id, &dir.join(id));
+            harness.provider = provider;
+            store.upsert_account(harness).unwrap();
+        }
+        let idle = frame_file(&dir, "idle", prompt);
+        let limit = frame_file(&dir, "limit", refusal);
+        let a = dir.join("limited");
+        let b = dir.join("ready");
+        let (menu, choice, confirm) = if provider == ProviderKind::Codex {
+            (
+                samples::CODEX_RATE_WARNING.to_owned(),
+                "Keep current model",
+                "enter select",
+            )
+        } else {
+            (
+                weekly_limit_menu(2),
+                "Add funds to continue",
+                "Enter to confirm",
+            )
+        };
+        let entry = if dismiss {
+            let (first, rest) = menu.split_once(confirm).unwrap();
+            let top = frame_file(&dir, "first", first);
+            let bottom = frame_file(&dir, "rest", &format!("{confirm}{rest}"));
+            format!(
+                "stty raw -echo min 0 time 40\ncat '{top}'\n\
+                 [ \"$(dd bs=3 count=1 2>/dev/null)\" = \"$(printf '\\033[B')\" ] || exit 8\n\
+                 cat '{bottom}'\n[ \"$(dd bs=1 count=1 2>/dev/null)\" = \"$(printf '\\033')\" ] || exit 9\n\
+                 stty sane -echo\n"
+            )
+        } else {
+            "printf '\\033[2J\\033[HStarting\\033]0;STARTUP\\007'\n\
+             n=0\nwhile [ ! -f 'start.ok' ]; do n=$((n+1)); [ $n -lt 500 ] || exit 2; sleep 0.01; done\n".to_string()
+        };
+        let request = if dismiss { "2" } else { "Check both builds" };
+        write_executable_script(
+            &a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\n{entry}cat '{idle}'\n\
+             printf '\\033]0;ENTER_PROMPT\\007'\nIFS= read -r line || exit 3\n\
+             [ \"$line\" = '{request}' ] || exit 4\ncat '{limit}'\nsleep 12\nexit 5\n"
+            ),
+        );
+        write_executable_script(
+            &b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n\
+             printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
+            ),
+        );
+        let start = dir.join("start.ok");
+        let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        let host = SharedBuf::default();
+        let screen = host.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            let wait = |marker| {
+                while !screen.as_string().contains(marker) {
+                    assert!(std::time::Instant::now() < deadline, "missing {marker}");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            if dismiss {
+                wait(choice);
+                tx.send(b"\x1b[B".to_vec()).unwrap();
+                wait(confirm);
+                tx.send(b"\x1b".to_vec()).unwrap();
+            } else {
+                wait("STARTUP");
+                fs::write(start, b"go\n").unwrap();
+            }
+            wait("ENTER_PROMPT");
+            tx.send(format!("{request}\r").into_bytes()).unwrap();
+        });
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |harness, mut spec| {
+                let path = if harness.id.0 == "a" { &a } else { &b };
+                spec.program = path.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host.clone(), Some(rx))
+            .unwrap();
+        input.join().unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+        assert_eq!(outcome.active_account_id, AccountId("b".into()));
+        assert_eq!(outcome.handoff_receipts.len(), 1);
+        assert_eq!(host.as_string().matches("RECEIVED_HANDOFF").count(), 1);
+    }
+
+    fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
+        check_new_capacity("No harness has capacity");
+    }
+
+    /// The failed lease and the wait notice are separate. A new harness
+    /// in that gap was never considered by the failed search.
+    fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
+        check_new_capacity("No other harness is available");
+    }
+
+    /// There is no known reset and the fallback delay exceeds the watchdog.
+    fn check_new_capacity(trigger: &'static str) {
+        let dir = unique_temp_dir("park-added");
+        let store = LocalPoolStore::in_memory();
+        let account = |id: &str| {
+            let mut a = make_claude_account(id, id, &dir.join(id));
+            a.provider = ProviderKind::Codex;
+            a
+        };
+        store.upsert_account(account("codex:a")).unwrap();
+        let client = vapor::client::VaporClient::standalone(store);
+        let screen = SharedBuf::default();
+        let output = AddAfterNotice {
+            trigger,
+            screen: screen.clone(),
+            client: client.clone(),
+            spare: Some(account("codex:b")),
+        };
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        let first = dir.join("limited");
+        let second = dir.join("ready");
+        write_executable_script(
+            &first,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\n\
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
+        let (events, emit) = event_log();
+        let outcome = PtySessionRunner::new(config, client)
+            .with_event_callback(emit)
+            .with_spawn_customizer(move |account, mut spec| {
+                let path = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = path.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(output, None)
+            .unwrap();
+        let captured = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
+        assert_eq!(captured.matches("No harness has capacity").count(), 1);
+        assert_eq!(captured.matches("RECEIVED_HANDOFF").count(), 1);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, PoolEvent::LimitHit { .. }))
+                .count(),
+            1
+        );
+    }
+
     /// When no Claude harness has room, a Codex harness takes the session: its client gets
     /// the handoff, and none of the Claude client's options or model.
     fn real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room() {
@@ -5381,6 +5689,11 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once() {
+        check_cross_provider_rotation(false, CodexStartup::SlowEditor);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft() {
         check_cross_provider_rotation(false, CodexStartup::AfterPaste);
     }
@@ -5394,6 +5707,7 @@ printf x >> attempts"#,
     enum CodexStartup {
         Ready,
         BeforePaste,
+        SlowEditor,
         AfterPaste,
         Erased,
     }
@@ -5428,15 +5742,20 @@ printf x >> attempts"#,
             // Either the redraw starts before typing, or the client receives
             // the paste and redraws before showing it. Only a matching draft
             // can take Enter once the original editor is gone.
+            let pause = if startup == CodexStartup::SlowEditor {
+                "1.10"
+            } else {
+                "0.20"
+            };
             let welcome = format!(
                 "printf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'\n\
-                 sleep 0.20\ncat '{painted}'"
+                 sleep {pause}\ncat '{painted}'"
             );
             let echo = "printf '\\033[2J\\033[H› '\n\
                         printf '%s' \"$handoff\" | perl -pe 's/(.{68})/$1\\r\\n  /g'\n\
                         printf '\\r\\n\\r\\n  GPT-6.3-Astra persistent · ~/src/demo\\r\\n'";
             match startup {
-                CodexStartup::BeforePaste => {
+                CodexStartup::BeforePaste | CodexStartup::SlowEditor => {
                     format!("sleep 0.05\n{welcome}\n{READ_HANDOFF}\n{echo}\n{READ_ENTER}")
                 }
                 CodexStartup::AfterPaste => {
@@ -5535,6 +5854,12 @@ printf x >> attempts"#,
         check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
+    // spec[verify session.rotation.at-limit]
+    // spec[verify notification.needs-you.withdrawn]
+    fn real_pty_codex_question_holds_a_logged_limit_until_the_person_answers() {
+        check_rollout_limit(RolloutLimit::Question);
+    }
+
     fn real_pty_original_progress_during_admission_cancels_the_rotation() {
         check_rollout_limit(RolloutLimit::Resumed);
     }
@@ -5587,6 +5912,7 @@ printf x >> attempts"#,
     #[derive(PartialEq, Eq)]
     enum RolloutLimit {
         UnknownScreen,
+        Question,
         Resumed,
         Reopens,
         DuringAdmission,
@@ -5735,6 +6061,13 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root = root_rollout.display()
             ),
+            RolloutLimit::Question => format!(
+                "stty raw -echo min 0 time 6\ncat '{}'\n\
+                 dd bs=1 count=1 of=unexpected-input 2>/dev/null\n\
+                 cat '{}'\nsleep 0.15\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0",
+                frame_file(&dir, "question", "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\nPick one.\r\n  › 1. First\r\n    2. Second\r\n  tab to add notes | enter to\r\n  submit answer | esc to interrupt"),
+                frame_file(&dir, "resumed", samples::CODEX_WORKING)
+            ),
             RolloutLimit::Person => format!(
                 "stty raw -echo\n{publish}\ncat '{refusal}'\n\
                  dd bs=1 count=1 of=person-input 2>/dev/null\nsleep 0.22\n\
@@ -5780,7 +6113,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             ),
         );
         let launcher_a = dir.join("mock_profile_launcher.sh");
-        let launch = if person {
+        let launch = if person || case == RolloutLimit::Question {
             format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
         } else {
             format!(
@@ -5871,7 +6204,23 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
         }
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
-        let attempted = !person && !resumed_early;
+        let question = case == RolloutLimit::Question;
+        if question {
+            assert!(fs::read(dir.join("unexpected-input")).unwrap().is_empty());
+            let log = events.lock().unwrap();
+            let waiting = log.iter().position(|event| matches!(event,
+                PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
+                if why.kind == AttentionKind::Question)).expect("the client needs an answer");
+            assert!(log[waiting + 1..].iter().any(|event| matches!(
+                event,
+                PoolEvent::SessionStatus {
+                    activity: SessionActivity::Working,
+                    attention: None,
+                    ..
+                }
+            )));
+        }
+        let attempted = !person && !resumed_early && !question;
         let starts = replacement_starts.load(Ordering::SeqCst);
         assert_eq!(starts > 0, attempted, "captured:\n{captured}");
         if case == RolloutLimit::WarningCompleted {
@@ -5889,7 +6238,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
         assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
-        if resumed || new_turn || person || resumed_early {
+        if resumed || new_turn || person || resumed_early || question {
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
             assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
@@ -5965,8 +6314,40 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice() {
+        check_warning_recap(Replacement::LateReceipt);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged() {
+        check_warning_recap(Replacement::FirstResponseRefused);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_a_reply_between_screen_updates() {
+        check_warning_recap(Replacement::InstantAnswer);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_flags_a_cleared_editor_without_started_work() {
+        check_warning_recap(Replacement::SilentClear);
+        check_warning_recap(Replacement::RepaintAfterReceipt);
+        check_warning_recap(Replacement::FirstEchoAfterReceipt);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_settles_with_a_live_terminal_title() {
+        check_warning_recap(Replacement::Title);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recaps_then_reviews_the_original_answer() {
         check_warning_recap(Replacement::Ready);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recaps_a_request_with_two_answered_questions() {
+        check_warning_recap(Replacement::AnsweredForm);
     }
 
     // spec[verify session.rotation.at-limit]
@@ -6012,10 +6393,30 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress() {
         check_warning_recap(Replacement::PartialReply);
+        check_warning_recap(Replacement::DatedCommentary);
+        check_warning_recap(Replacement::CommentaryAfterTool);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw() {
+        check_warning_recap(Replacement::PartialRecord);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recovers_across_repeated_split_frames() {
+        check_warning_recap(Replacement::Repainting);
     }
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_yields_to_navigation_during_redraw() {
+        codex_warning_ownership(b"\x1b[B");
+    }
+
+    fn real_pty_codex_warning_yields_to_a_numeric_choice_during_redraw() {
+        codex_warning_ownership(b"2\r");
+    }
+
+    fn codex_warning_ownership(keys: &'static [u8]) {
         let dir = unique_temp_dir("warning-keys");
         let menu = samples::CODEX_RATE_WARNING;
         let (top, bottom) = menu.split_once("  3.").unwrap();
@@ -6027,16 +6428,21 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
 {WATCHDOG}
 stty raw -echo min 0 time 30
 cat '{top}'
-key=$(dd bs=3 count=1 2>/dev/null)
-[ "$key" = "$(printf '\033[B')" ] || exit 2
+key=$(dd bs={len} count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
+[ "$key" = "{expected}" ] || exit 2
 cat '{bottom}'
 sleep 0.08
 cat '{top}'
 sleep 0.08
 cat '{bottom}'
-sleep 0.65
+sleep 2
 exit 0
 "#,
+                len = keys.len(),
+                expected = keys
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
                 top = frame_file(&dir, "top", top),
                 bottom = frame_file(&dir, "bottom", &format!("  3.{bottom}"))
             ),
@@ -6059,7 +6465,7 @@ exit 0
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
-            tx.send(b"\x1b[B".to_vec()).unwrap();
+            tx.send(keys.to_vec()).unwrap();
         });
         let started = AtomicBool::new(false);
         let outcome = PtySessionRunner::new(config, store)
@@ -6079,6 +6485,16 @@ exit 0
 
     enum Replacement {
         Ready,
+        AnsweredForm,
+        InstantAnswer,
+        FirstResponseRefused,
+        LateReceipt,
+        SilentClear,
+        RepaintAfterReceipt,
+        FirstEchoAfterReceipt,
+        Title,
+        Repainting,
+        PartialRecord,
         Refuses,
         StartsThenRefuses,
         FinishesThenWarns,
@@ -6088,10 +6504,29 @@ exit 0
         RequestOnly,
         SpinnerWithoutLog,
         PartialReply,
+        DatedCommentary,
+        CommentaryAfterTool,
     }
 
     fn check_warning_recap(replacement: Replacement) {
-        let chain = !matches!(replacement, Replacement::Ready);
+        let repaint = matches!(replacement, Replacement::Repainting);
+        let partial_record = matches!(replacement, Replacement::PartialRecord);
+        let late = matches!(replacement, Replacement::LateReceipt);
+        let instant = late || matches!(replacement, Replacement::InstantAnswer);
+        let early_refusal = matches!(replacement, Replacement::FirstResponseRefused);
+        let deferred = matches!(replacement, Replacement::FirstEchoAfterReceipt);
+        let logged = deferred || matches!(replacement, Replacement::RepaintAfterReceipt);
+        let silent = logged || matches!(replacement, Replacement::SilentClear);
+        let title = matches!(replacement, Replacement::Title);
+        let chain = !matches!(
+            replacement,
+            Replacement::Ready
+                | Replacement::AnsweredForm
+                | Replacement::Repainting
+                | Replacement::PartialRecord
+        ) && !instant
+            && !silent
+            && !title;
         let answered = matches!(replacement, Replacement::FinishesThenWarns);
         let paid = matches!(replacement, Replacement::PaidBeforeEnter);
         let unverified = matches!(
@@ -6101,8 +6536,18 @@ exit 0
                 | Replacement::RequestOnly
                 | Replacement::SpinnerWithoutLog
         );
-        let partial = matches!(replacement, Replacement::PartialReply);
-        let recap_only = answered || unverified || partial;
+        let dated = matches!(replacement, Replacement::DatedCommentary);
+        let tool = matches!(replacement, Replacement::CommentaryAfterTool);
+        let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
+        let recap_only = answered || unverified || (partial && !dated) || early_refusal;
+        let answered_form = matches!(replacement, Replacement::AnsweredForm);
+        let answers = if answered_form {
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask-a","arguments":{"questions":[{"title":"Which target?"},{"title":"Which test group?"}]}}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<send_user_message_question_reply>\n[{\"question\":\"Which target?\",\"answer\":\"Desktop\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",0]\"}]\n</send_user_message_question_reply>"}]}}
+{"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>\n[{\"question\":\"Which test group?\",\"answer\":\"Smoke\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",1]\"}]\n</send_user_message_question_reply>"}}"#
+        } else {
+            ""
+        };
         let dir = unique_temp_dir("warning-recap");
         let cwd = dir.to_string_lossy().into_owned();
         let profile = dir.join("codex");
@@ -6128,6 +6573,11 @@ cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
 {{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
 EOF
+if {answered_form}; then
+    cat >&3 <<'ANSWERS'
+{answers}
+ANSWERS
+fi
 if {chain}; then
     # A large tool result moves the request outside the completion reader's tail.
     perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
@@ -6135,7 +6585,24 @@ fi
 cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
 EOF
+if {partial_record}; then printf '{{"type":"event_msg","payload":{{"type":"token_count"}}}}' >&3; fi
 cat '{warning}'
+if {partial_record}; then
+    sleep 0.85
+    printf '\n' >&3
+    sleep 2.5
+    exit 8
+fi
+if {repaint}; then
+    for i in $(seq 1 16); do
+        sleep 0.1
+        [ -e admitted ] && break
+        printf '\033[2J\033[H  Approaching rate limits'
+        sleep 0.04
+        cat '{warning}'
+    done
+    [ -e admitted ] || exit 8
+fi
 if ! {chain}; then
     # Redraw the title without changing the choices.
     for i in $(seq 1 99); do
@@ -6174,6 +6641,8 @@ exit 8
             Replacement::StartsThenRefuses
                 | Replacement::SpinnerWithoutLog
                 | Replacement::PartialReply
+                | Replacement::DatedCommentary
+                | Replacement::CommentaryAfterTool
         ) {
             format!(
                 "cat '{}'\nsleep 0.4",
@@ -6192,10 +6661,28 @@ exit 8
             fs::create_dir_all(&day).unwrap();
             let log =
                 day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000002.jsonl");
-            let request = if matches!(replacement, Replacement::HeaderOnly) {
+            let request = if early_refusal {
+                r#"printf '{"type":"event_msg","payload":{"type":"task_started","turn_id":"second"}}\n' >&3"#
+            } else if matches!(replacement, Replacement::HeaderOnly) {
                 ""
             } else {
                 r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",payload=>{type=>"message",role=>"user",content=>[{type=>"input_text",text=>$ARGV[0]}]}}),"\n"' "$line" >&3"#
+            };
+            // Only a dated matching request followed by text alone can keep
+            // the pending review. An earlier tool call changes that decision.
+            let request = if dated || tool {
+                let stamp = format!("now=$({STAMP})");
+                let request = request
+                    .replace("payload=>", "timestamp=>$ARGV[1],payload=>")
+                    .replace("\"$line\" >&3", "\"$line\" \"$now\" >&3");
+                let call = if tool {
+                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","name":"run"}}\n' "$now" >&3"#
+                } else {
+                    ""
+                };
+                format!("{stamp}\n{request}\n{call}")
+            } else {
+                request.to_owned()
             };
             let partial_reply = if partial {
                 r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Read the build report."}]}}\n' "$now" >&3"#
@@ -6258,23 +6745,67 @@ now=$({STAMP})
                 r#"#!/bin/sh
 {WATCHDOG}
 stty -echo
+if {repaint}; then : > admitted; fi
 cat '{idle}'
+if {title}; then
+    for i in $(seq 1 60); do
+        printf '\033]0;waiting %d\007' "$i"
+        sleep 0.02
+    done
+fi
+if {silent}; then
+    stty raw -echo min 0 time 40
+    {READ_HANDOFF}
+    printf '%s' "$handoff" > received
+    if ! {deferred}; then cat '{held}'; fi
+    {READ_ENTER}
+    if {logged}; then
+        now=$({STAMP})
+        perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$handoff" > "{project}/$2.jsonl"
+        printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
+        cat '{held}'
+    else
+        cat '{idle}'
+    fi
+    sleep 2.35
+    if ! {logged}; then
+        printf '\033[2J\033[H  Ask · Drink\r\n  Which drink?\r\n  ❯ 1. Tea\r\n    2. Coffee\r\n  ↑/↓ to navigate · Enter to select · Esc to cancel'
+        sleep 1.05
+        cat '{idle}'
+        sleep 1
+    fi
+    stty raw -echo min 0 time 0
+    dd bs=65536 count=1 of=unexpected 2>/dev/null
+    exit 0
+fi
 IFS= read -r line || exit 2
 printf '%s' "$line" > received
-cat '{working}'
+if ! {instant}; then cat '{working}'; fi
+if {late}; then
+    cat '{idle}'
+    sleep 2.15
+    # The reader need not see a new screen to discover the answer.
+fi
 if {recap_only}; then exit 0; fi
 now=$({STAMP})
 perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
-stty raw -echo min 0 time 120
-cat '{idle}'
+stty raw -echo min 0 time 60
+if ! {late}; then cat '{idle}'; fi
 line=$(dd bs=1 count={size} 2>/dev/null)
+[ -n "$line" ] || exit 3
 cat '{draft}'
 {READ_ENTER}
 printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
 "#,
                 project = project.display(),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                held = frame_file(
+                    &dir,
+                    "held",
+                    &samples::CLAUDE_IDLE
+                        .replace("❯ ", "❯ You are continuing an active coding session")
+                ),
                 working = frame_file(&dir, "claude-working", samples::CLAUDE_WORKING),
                 draft = frame_file(&dir, "echo", &draft),
                 size = expected.len(),
@@ -6398,10 +6929,15 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             return;
         }
         assert_eq!(bundle.active_prompt.as_deref(), Some("Check both builds."));
-        assert_eq!(bundle.last_final_answer_index, Some(1));
+        let answer_index = if answered_form { 3 } else { 1 };
+        assert_eq!(bundle.last_final_answer_index, Some(answer_index));
         assert!(bundle.staged_transcript_path.is_none());
+        if answered_form {
+            assert!(bundle.recent_turns[1].text.contains("Desktop"));
+            assert!(bundle.recent_turns[2].text.contains("Smoke"));
+        }
         assert_eq!(
-            bundle.recent_turns[1].text,
+            bundle.recent_turns[answer_index].text,
             "First build passed. Second build pending."
         );
         assert_eq!(
@@ -6409,16 +6945,58 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let prompts: Vec<_> = rx.try_iter().collect();
+        if silent {
+            assert!(prompts.is_empty());
+            let extra = fs::read(dir.join("unexpected")).unwrap();
+            assert!(
+                extra.is_empty(),
+                "logged={logged}, deferred={deferred}, extra input {extra:?}"
+            );
+            if logged {
+                assert!(
+                    !output.contains("Resume from the handoff file at"),
+                    "{output}"
+                );
+                return;
+            }
+            let log = events.lock().unwrap();
+            let warning = |e: &PoolEvent| {
+                matches!(
+                    e, PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
+                    if why.message.contains("check whether the handoff was submitted")
+                )
+            };
+            let question = log.iter().position(|e| matches!(e,
+                PoolEvent::SessionStatus { activity: SessionActivity::NeedsYou, attention: Some(why), .. }
+                if why.kind == AttentionKind::Question)).expect("the live question takes precedence");
+            assert!(log[..question].iter().any(warning), "{output}");
+            assert!(
+                log[question + 1..].iter().any(warning),
+                "an unanswered handoff still needs attention after the panel closes: {log:?}"
+            );
+            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
+            return;
+        }
         if partial {
             assert_eq!(bundle.recent_turns.len(), 3);
             assert_eq!(bundle.recent_turns[2].text, "Read the build report.");
         }
-        if unverified || partial {
+        if late {
+            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
+        }
+        if unverified || (partial && !dated) || early_refusal {
             assert!(prompts.is_empty());
             assert!(received.contains("Stop after the recap."));
             return;
         }
         assert_eq!(prompts.len(), 1);
+        if answered_form {
+            let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
+            let task: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(task["user_prompt"], "Check both builds.");
+            assert!(task["recent_turns"].to_string().contains("Desktop"));
+            assert!(task["recent_turns"].to_string().contains("Smoke"));
+        }
         assert!(
             prompts[0].contains("Check both builds.")
                 && prompts[0].contains("Second build pending.")
@@ -6655,7 +7233,17 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log,
         real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress,
         real_pty_codex_warning_yields_to_navigation_during_redraw,
+        real_pty_codex_warning_yields_to_a_numeric_choice_during_redraw,
+        real_pty_codex_warning_recovers_across_repeated_split_frames,
+        real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw,
+        real_pty_codex_question_holds_a_logged_limit_until_the_person_answers,
+        real_pty_codex_warning_recovers_a_reply_between_screen_updates,
+        real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice,
+        real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged,
+        real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
+        real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
+        real_pty_codex_warning_recaps_a_request_with_two_answered_questions,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
         real_pty_failed_client_returns_mouse_and_keys_to_the_shell,
@@ -6663,6 +7251,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_a_provider_pin_applies_only_to_the_first_launch,
         real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw,
         real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft,
+        real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
         real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
         real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
@@ -6682,8 +7271,17 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
+        real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
+        real_pty_claude_menu_after_a_submitted_turn_without_a_spinner,
+        real_pty_claude_menu_allows_a_fresh_submission_after_dismissal,
+        real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
+        real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
+        real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
+        real_pty_moves_to_a_new_harness_before_the_reset_timer,
+        real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
+        real_pty_limit_menu_yields_to_input_with_an_available_replacement,
         // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:
         // each holds a slot through several settle windows or a full rotation.
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
@@ -6702,6 +7300,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
         // pacing waits, moved when the timed run neared its budget again.
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,
+        real_pty_new_work_in_the_log_cancels_a_continuation_enter,
         real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,

@@ -23,6 +23,7 @@ use crate::approvals::ApprovalNotice;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::swap::health::RecoveryWatch;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_proto::session_input;
 use vapor_proto::{
@@ -32,6 +33,7 @@ use vapor_proto::{
 use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
+use vapor_store::local_health::{RecoveryKind, RecoveryOutcome};
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
     StatusReport,
@@ -1066,6 +1068,29 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
 /// remains active, but this does not establish work or a successful switch.
 pub(crate) const AWAITING_CLIENT: &str = "Waiting for client status";
 
+/// A menu read off the screen. An answer is never an authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScreenQuestion {
+    Answer,
+    Permission(&'static str),
+}
+
+impl ScreenQuestion {
+    pub(crate) fn kind(self) -> AttentionKind {
+        match self {
+            Self::Answer => AttentionKind::Question,
+            Self::Permission(_) => AttentionKind::Permission,
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Answer => "Answer the question in the terminal.",
+            Self::Permission(message) => message,
+        }
+    }
+}
+
 /// Decides when a change of status is worth telling the daemon.
 #[derive(Debug)]
 pub struct StatusTracker {
@@ -1076,6 +1101,8 @@ pub struct StatusTracker {
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// Only a wait published for the client's panel belongs to its redraw.
+    panel_question: bool,
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
     /// and must be reported on the same tick without waiting out `needs_you_hold`.
     hold_immediate: bool,
@@ -1095,6 +1122,7 @@ impl StatusTracker {
             needs_you_hold: pace.needs_you_hold,
             base: None,
             hold: None,
+            panel_question: false,
             hold_immediate: false,
             last_approval: None,
             desired: None,
@@ -1114,6 +1142,7 @@ impl StatusTracker {
     }
 
     pub fn set_hold(&mut self, status: Option<Status>) {
+        self.panel_question = false;
         self.hold = status;
         self.hold_immediate = false;
     }
@@ -1121,8 +1150,13 @@ impl StatusTracker {
     /// Sets a wrapper-owned hold that is already confirmed (such as an approval request
     /// that Vapor explicitly escalated) and should be reported immediately with zero hold delay.
     pub fn set_hold_immediate(&mut self, status: Option<Status>) {
+        self.panel_question = false;
         self.hold_immediate = status.is_some();
         self.hold = status;
+    }
+
+    pub(crate) fn wrapper_question(&self) -> bool {
+        self.hold_kind() == Some(AttentionKind::Question) && !self.panel_question
     }
 
     /// One permission menu can replace another without an idle frame between
@@ -1130,11 +1164,16 @@ impl StatusTracker {
     // spec[impl approval-request.left-needs-you]
     pub(crate) fn sync_permission(
         &mut self,
-        question: Option<&'static str>,
+        question: Option<ScreenQuestion>,
         approval: Option<ApprovalNotice>,
         drawn: bool,
     ) {
-        if !matches!(self.hold_kind(), None | Some(AttentionKind::Permission)) {
+        if self.wrapper_question()
+            || !matches!(
+                self.hold_kind(),
+                None | Some(AttentionKind::Permission | AttentionKind::Question)
+            )
+        {
             return;
         }
         if let Some(notice) = approval {
@@ -1164,7 +1203,7 @@ impl StatusTracker {
             self.last_approval = Some(notice);
             return;
         }
-        let Some(message) = question else {
+        let Some(question) = question else {
             // Preserve the question until the first complete redraw after a resize.
             if drawn && self.hold.is_some() {
                 self.set_hold(None);
@@ -1176,11 +1215,12 @@ impl StatusTracker {
                 .hold
                 .as_ref()
                 .and_then(|s| s.attention.as_ref())
-                .is_some_and(|(_, held)| held == message)
+                .is_some_and(|(kind, held)| *kind == question.kind() && held == question.message())
         {
             return;
         }
-        self.set_hold(Some(Status::needs_you(AttentionKind::Permission, message)));
+        self.set_hold(Some(Status::needs_you(question.kind(), question.message())));
+        self.panel_question = question == ScreenQuestion::Answer;
     }
 
     /// The hold's kind, if one is set.
@@ -1235,7 +1275,7 @@ impl StatusTracker {
             // we published even in that case.
             if !matches!(
                 self.sent.as_ref()?.attention,
-                Some((AttentionKind::Permission, _))
+                Some((AttentionKind::Permission | AttentionKind::Question, _))
             ) {
                 return None;
             }
@@ -1289,6 +1329,13 @@ impl StatusTracker {
 /// How far before the typed sentence a keystroke still counts as typed after it.
 const TYPED_SLACK_MS: u64 = 5;
 
+/// An asynchronous writer lookup has its own wakeup. Do not spend an idle
+/// interval, or discard the pending retry, while it is still in flight.
+pub(crate) enum FailureRead {
+    Pending,
+    Ready(Option<TurnFailure>),
+}
+
 /// What the session loop saw at one instant.
 #[derive(Debug, Clone, Copy)]
 pub struct Observed {
@@ -1323,6 +1370,8 @@ pub enum ContinueAction {
 /// with a growing wait between attempts and a cap, and never once a person has typed.
 #[derive(Debug)]
 pub struct Continuation {
+    pub(crate) watch: RecoveryWatch,
+    submitted: Option<(Instant, u64)>,
     enabled: bool,
     policy: ContinuationPolicy,
     pace: Pace,
@@ -1335,8 +1384,8 @@ pub struct Continuation {
     /// A failure to continue once its wait is over: its id and when it is due.
     waiting: Option<(String, u64)>,
     /// Enter still to be sent for a typed sentence: when it is due, and when the sentence
-    /// went in (Unix milliseconds).
-    pending_enter: Option<(Instant, u64)>,
+    /// went in (Unix milliseconds), and the failure that authorized it.
+    pending_enter: Option<(Instant, u64, String)>,
     gave_up_on: Option<String>,
     /// This client was seen running a turn. Until it has, it has written no conversation
     /// of its own, and one found on disk would be somebody else's.
@@ -1350,6 +1399,8 @@ impl Continuation {
     pub fn new(enabled: bool, client_started_ms: u64) -> Self {
         Self {
             enabled,
+            watch: RecoveryWatch::default(),
+            submitted: None,
             policy: ContinuationPolicy::default(),
             pace: Pace::default(),
             client_started_ms,
@@ -1375,6 +1426,8 @@ impl Continuation {
     /// A new client took over the session (an account switch). Attempts already made still
     /// count toward the cap.
     pub fn client_replaced(&mut self, client_started_ms: u64) {
+        self.watch.note(RecoveryOutcome::Withdrawn, Instant::now());
+        self.submitted = None;
         self.client_started_ms = client_started_ms;
         self.idle_since = None;
         self.next_read = None;
@@ -1392,9 +1445,16 @@ impl Continuation {
     /// Discard the planned Enter if the text write failed or lost its permission.
     /// A partial write may have reached the editor. Keep the attempt charged.
     pub(crate) fn withheld(&mut self) {
+        self.watch.note(RecoveryOutcome::Withheld, Instant::now());
         self.pending_enter = None;
         self.idle_since = None;
         self.next_read = None;
+    }
+
+    /// Only the wrapper can confirm the write itself succeeded.
+    pub(crate) fn submitted(&mut self, seen: Observed) {
+        self.watch.note(RecoveryOutcome::Submitted, seen.now);
+        self.submitted = Some((seen.now + self.pace.answer_grace * 2, seen.now_ms));
     }
 
     /// One supervision step. When Enter is due, clear_to_submit must also
@@ -1405,7 +1465,12 @@ impl Continuation {
         modes: &TermModes,
         read_failure: &mut dyn FnMut() -> Option<TurnFailure>,
     ) -> ContinueAction {
-        self.tick_in_editor(seen, modes, read_failure, |_| seen.clear_to_submit)
+        self.tick_in_editor(
+            seen,
+            modes,
+            &mut || FailureRead::Ready(read_failure()),
+            |_| seen.clear_to_submit,
+        )
     }
 
     /// The terminal can distinguish a safe frame from the exact echoed draft.
@@ -1414,7 +1479,7 @@ impl Continuation {
         &mut self,
         seen: Observed,
         modes: &TermModes,
-        read_failure: &mut dyn FnMut() -> Option<TurnFailure>,
+        read_failure: &mut dyn FnMut() -> FailureRead,
         draft_shown: impl FnOnce(&str) -> bool,
     ) -> ContinueAction {
         let Observed {
@@ -1431,7 +1496,23 @@ impl Continuation {
         if working {
             self.turn_seen = true;
         }
-        if let Some((due, typed_ms)) = self.pending_enter {
+        if let Some((until, sent)) = self.submitted {
+            let outcome =
+                if last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= sent) {
+                    RecoveryOutcome::Withdrawn
+                } else if working {
+                    RecoveryOutcome::Started
+                } else if now >= until {
+                    RecoveryOutcome::Unconfirmed
+                } else if !clear_to_submit {
+                    RecoveryOutcome::Withdrawn
+                } else {
+                    return ContinueAction::Nothing;
+                };
+            self.watch.note(outcome, now);
+            self.submitted = None;
+        }
+        if let Some((due, typed_ms, expected)) = &self.pending_enter {
             // Enter submits whatever the composer holds and answers whatever has focus. It
             // is sent only if the sentence is still all there is: a person who typed since,
             // or a question or menu that appeared since, keeps it. The sentence then stays
@@ -1440,24 +1521,36 @@ impl Continuation {
             // different instants, and a key from just before the sentence would have
             // stopped the sentence itself.
             let person_typed_since =
-                last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typed_ms);
+                last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= *typed_ms);
             if person_typed_since
                 || !clear_to_submit
                 || working
-                || now.saturating_duration_since(due) >= self.pace.answer_grace
+                || now.saturating_duration_since(*due) >= self.pace.answer_grace
             {
                 self.withheld();
                 return ContinueAction::Nothing;
             }
-            if now < due || !draft_shown(self.prompt) {
+            if now < *due || !draft_shown(self.prompt) {
                 return ContinueAction::Nothing;
+            }
+            // A live conversation can advance without changing the composer.
+            // Verify the same unresolved failure immediately before Enter.
+            match read_failure() {
+                FailureRead::Pending => return ContinueAction::Nothing,
+                FailureRead::Ready(Some(latest))
+                    if latest.id == *expected
+                        && latest.kind == vapor_providers::interrupted::FailureKind::Transient => {}
+                _ => {
+                    self.withheld();
+                    return ContinueAction::Nothing;
+                }
             }
             self.pending_enter = None;
             self.idle_since = None;
             self.next_read = None;
             return ContinueAction::Type(b"\r".to_vec());
         }
-        if !at_empty_prompt || !self.turn_seen {
+        if !at_empty_prompt || !clear_to_submit || working || !self.turn_seen {
             self.idle_since = None;
             self.next_read = None;
             return ContinueAction::Nothing;
@@ -1475,12 +1568,14 @@ impl Continuation {
                 }
             }
         }
+        // Always a fresh read. An unfinished probe keeps the original
+        // deadline and failure identity, and wakes this loop on completion.
+        let FailureRead::Ready(read) = read_failure() else {
+            return ContinueAction::Nothing;
+        };
         self.next_read = Some(now + self.pace.idle_recheck);
-
-        // Always a fresh read: a wait that has run out is acted on only if the same
-        // failure is still the last thing in the conversation.
         let waited_for = self.waiting.take().map(|(id, _)| id);
-        let Some(failure) = read_failure() else {
+        let Some(failure) = read else {
             return ContinueAction::Nothing;
         };
         match self.policy.decide(
@@ -1500,14 +1595,17 @@ impl Continuation {
                     self.next_read = None;
                     return ContinueAction::Nothing;
                 }
+                self.watch.begin(RecoveryKind::Transient, now);
                 match modes.typed_text(self.prompt) {
                     Ok(bytes) => {
                         self.attempts_ms.push(now_ms);
-                        self.pending_enter = Some((now + self.pace.enter_delay, now_ms));
+                        self.pending_enter =
+                            Some((now + self.pace.enter_delay, now_ms, failure.id));
                         ContinueAction::Type(bytes)
                     }
                     Err(refused) => {
                         // The sentence is fixed: a refusal now is a refusal every time.
+                        self.watch.note(RecoveryOutcome::Withheld, now);
                         self.enabled = false;
                         ContinueAction::Refused(refused)
                     }
@@ -1515,6 +1613,8 @@ impl Continuation {
             }
             ContinuationDecision::LeaveToPerson(reason) => {
                 if reason == TOO_MANY && self.gave_up_on.as_deref() != Some(failure.id.as_str()) {
+                    self.watch.begin(RecoveryKind::Transient, now);
+                    self.watch.note(RecoveryOutcome::Capped, now);
                     self.gave_up_on = Some(failure.id);
                     return ContinueAction::GaveUp(failure.summary);
                 }
@@ -2966,7 +3066,11 @@ mod tests {
         let (_, attention) = status_event(tracker.poll(start, 1, true)).unwrap();
         assert_eq!(attention.unwrap().message, "Review timed out");
         assert!(tracker.poll(start, 2, false).is_none());
-        tracker.sync_permission(Some("Folder question"), None, true);
+        tracker.sync_permission(
+            Some(ScreenQuestion::Permission("Folder question")),
+            None,
+            true,
+        );
         assert!(tracker.poll(start, 3, false).is_none());
         let later = start + NEEDS_YOU_HOLD;
         let (_, attention) = status_event(tracker.poll(later, 4, false)).unwrap();
@@ -3019,7 +3123,11 @@ mod tests {
     #[test]
     fn approval_notice_during_review_preserves_unrelated_holds_and_the_client_status() {
         let now = Instant::now();
-        for kind in [AttentionKind::Error, AttentionKind::Limit] {
+        for kind in [
+            AttentionKind::Error,
+            AttentionKind::Limit,
+            AttentionKind::Question,
+        ] {
             let mut tracker = StatusTracker::new(SessionId("s".into()), now, Pace::default());
             tracker.set_base(Status::idle());
             tracker.set_hold(Some(Status::needs_you(kind, "Other hold")));
@@ -3050,7 +3158,11 @@ mod tests {
         let start = Instant::now();
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
         tracker.set_base(Status::idle());
-        tracker.sync_permission(Some("Folder question"), None, true);
+        tracker.sync_permission(
+            Some(ScreenQuestion::Permission("Folder question")),
+            None,
+            true,
+        );
         assert!(tracker.poll(start, 1, false).is_none());
 
         let mut t = start + Duration::from_millis(1);
@@ -3250,6 +3362,39 @@ mod tests {
         (c, typed_at, typed_ms)
     }
 
+    // spec[verify typed-prompt.one-line]
+    #[test]
+    fn continuation_keeps_the_deadline_across_a_probe_and_rechecks_before_enter() {
+        for still_failed in [true, false] {
+            let (mut c, at, millis) = typed_and_awaiting_enter();
+            let seen = Observed {
+                now: at + ENTER_DELAY,
+                now_ms: millis + 150,
+                at_empty_prompt: false,
+                working: false,
+                last_typed_ms: None,
+                clear_to_submit: true,
+            };
+            let modes = TermModes::default();
+            assert_eq!(
+                c.tick_in_editor(seen, &modes, &mut || FailureRead::Pending, |_| true),
+                ContinueAction::Nothing
+            );
+            assert!(c.typing());
+            let mut read =
+                || FailureRead::Ready(still_failed.then(|| failure("f1", STARTED_MS + 60_000, 1)));
+            assert_eq!(
+                c.tick_in_editor(seen, &modes, &mut read, |_| true),
+                if still_failed {
+                    ContinueAction::Type(vec![b'\r'])
+                } else {
+                    ContinueAction::Nothing
+                }
+            );
+            assert!(!c.typing());
+        }
+    }
+
     #[test]
     fn disabling_vapor_approve_after_typing_never_sends_the_unfinished_enter() {
         let (mut continuation, at, millis) = typed_and_awaiting_enter();
@@ -3292,7 +3437,7 @@ mod tests {
                 c.withheld();
             }
             let modes = TermModes::default();
-            let mut read = || panic!("no new failure is due");
+            let mut read = || FailureRead::Ready(Some(failure("f1", STARTED_MS + 60_000, 1)));
             assert_eq!(
                 c.tick_in_editor(seen, &modes, &mut read, |_| false),
                 ContinueAction::Nothing
@@ -3381,6 +3526,31 @@ mod tests {
             clear_to_submit: true,
         };
         assert_eq!(c.tick(later, &modes, &mut read), ContinueAction::Nothing);
+    }
+
+    #[test]
+    fn recovery_never_pastes_during_a_modal_or_while_working() {
+        let now = Instant::now();
+        for working in [false, true] {
+            let mut c = Continuation::new(true, STARTED_MS);
+            c.turn_seen = true;
+            let failed = STARTED_MS + 1000;
+            let mut read = || Some(failure("transient", failed, 1));
+            for elapsed in [Duration::ZERO, IDLE_SETTLE] {
+                let seen = Observed {
+                    now: now + elapsed,
+                    now_ms: failed + 20_000,
+                    at_empty_prompt: true,
+                    working,
+                    last_typed_ms: None,
+                    clear_to_submit: working,
+                };
+                assert_eq!(
+                    c.tick(seen, &TermModes::default(), &mut read),
+                    ContinueAction::Nothing
+                );
+            }
+        }
     }
 
     #[test]

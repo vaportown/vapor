@@ -27,7 +27,7 @@ USAGE:
       VAPOR_AUTO_FOLLOWUP=0.
       At a usage limit the session moves to a harness with room, even one of another
       provider. When none has room, it answers Claude's limit menu with its choice to wait
-      here and tries the other harnesses again at the earliest reset Vapor knows of.
+      here. Vapor checks for new capacity while it waits for the next reset.
       Each client also gets the primer, a short note on working in a Vapor session that
       points the agent at `vapor guide`. Switch it off with --no-primer or VAPOR_PRIMER=0.
       When the client asks permission to run a command, edit a file or fetch a page,

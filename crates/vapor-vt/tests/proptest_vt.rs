@@ -178,6 +178,23 @@ proptest! {
     }
 
     #[test]
+    fn person_questions_survive_arbitrary_byte_splits(
+        chunk_sizes in prop::collection::vec(1usize..=31, 1..=24),
+        codex in any::<bool>(),
+    ) {
+        use vapor_vt::{ClientDialog, ProviderKind, client_dialog_lines};
+        let (provider, stream) = if codex {
+            (ProviderKind::Codex, "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Pick one.\r\n  › 1. First\r\n    2. Second\r\n  tab to add notes | enter to submit answer | esc to interrupt".as_bytes())
+        } else {
+            (ProviderKind::ClaudeCode, include_bytes!("fixtures/claude-ask-user-question-120x40.raw").as_slice())
+        };
+        let mut screen = VtScreen::new(40, 120, 4);
+        feed_in_chunks(&mut screen, stream, &chunk_sizes);
+        prop_assert_eq!(client_dialog_lines(provider, &screen.visible_lines()), Some(ClientDialog::Question));
+        prop_assert!(vapor_vt::read_approval_request(provider, &screen).is_none());
+    }
+
+    #[test]
     fn chunk_boundary_invariance_arbitrary_raw_bytes(
         rows in 1usize..=8,
         cols in 1usize..=16,

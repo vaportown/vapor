@@ -20,9 +20,9 @@ use crate::interrupted::{
     read_tail, record_ms,
 };
 
-/// Maximum tail read when retrying a Claude transcript whose latest `user_prompt` was pushed
-/// past [`DEFAULT_TAIL_BYTES`] by large tool outputs.
-const EXPANDED_CLAUDE_TAIL_BYTES: usize = 2 * 1024 * 1024;
+/// Read more only when a large tool result can have pushed a request or
+/// turn boundary past [`DEFAULT_TAIL_BYTES`].
+const EXPANDED_TAIL_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum prior public turns returned for conversation-arc context.
 const MAX_PRIOR_TURNS: usize = 4;
@@ -42,6 +42,8 @@ pub struct CompletedTurn {
     pub recent_turns: Vec<PublicTurn>,
     /// Whether the transcript records active background subagents or shells still running.
     pub has_active_background: bool,
+    /// At least one explicit question in this turn still needs a reply.
+    pub has_pending_question: bool,
 }
 
 fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
@@ -59,34 +61,6 @@ fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
-}
-
-fn extract_claude_text(content: &Value) -> Option<String> {
-    if let Some(s) = content.as_str() {
-        let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    let arr = content.as_array()?;
-    let mut parts = Vec::new();
-    for block in arr {
-        if matches!(
-            block["type"].as_str(),
-            Some("text" | "input_text" | "output_text")
-        ) && let Some(text) = block["text"].as_str()
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed);
-            }
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-fn claude_has_tool_use(content: &Value) -> bool {
-    content
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("tool_use")))
 }
 
 pub(crate) fn is_claude_synthetic_user_text(text: &str) -> bool {
@@ -116,7 +90,7 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
-        if row["isSidechain"] == true || !row["agentId"].is_null() {
+        if !crate::claude::main_record(&row) {
             continue;
         }
         rows.push((line, row));
@@ -140,13 +114,6 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         }
     }
     let (final_line, final_row) = rows.get(idx)?;
-    if final_row["type"] != "assistant"
-        || final_row["isApiErrorMessage"] == true
-        || final_row["message"]["model"] == "<synthetic>"
-        || final_row["message"]["stop_reason"].as_str() == Some("tool_use")
-    {
-        return None;
-    }
     let final_msg_id = final_row["message"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -159,37 +126,17 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         .unwrap_or_default();
     let id = turn_id("claude", key, final_line);
 
-    // Coalesce multi-row assistant messages sharing the same `message.id`.
-    let mut group_texts = Vec::new();
-    let mut end_group = idx;
-    while end_group < rows.len() {
-        let (_, row) = &rows[end_group];
-        if row["type"] != "assistant" {
-            break;
-        }
-        let row_msg_id = row["message"]["id"].as_str().filter(|s| !s.is_empty());
-        if end_group > idx {
-            match (final_msg_id.as_deref(), row_msg_id) {
-                (Some(expected), Some(actual)) if expected == actual => {}
-                _ => break,
-            }
-        }
-        if row["isApiErrorMessage"] == true
-            || row["message"]["model"] == "<synthetic>"
-            || claude_has_tool_use(&row["message"]["content"])
-        {
-            return None;
-        }
-        if let Some(text) = extract_claude_text(&row["message"]["content"]) {
-            group_texts.push(text);
-        }
+    let mut end_group = idx + 1;
+    while end_group < rows.len()
+        && crate::claude::same_answer(final_msg_id.as_deref(), &rows[end_group].1)
+    {
         end_group += 1;
     }
-    group_texts.reverse();
-    let assistant_response = group_texts.join("\n");
-    if assistant_response.trim().is_empty() {
-        return None;
+    let mut message = crate::claude::AssistantMessage::default();
+    for (_, row) in rows[idx..end_group].iter().rev() {
+        message.append(row);
     }
+    let assistant_response = message.final_text()?;
 
     // Walk backward from `end_group` to find this turn's `user_prompt` and prior turns.
     let mut user_prompt: Option<String> = None;
@@ -197,15 +144,9 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
     for (_, row) in &rows[end_group..] {
         match row["type"].as_str() {
             Some("user") => {
-                if row["isMeta"] == true || row["isCompactSummary"] == true {
-                    continue;
-                }
-                let Some(text) = extract_claude_text(&row["message"]["content"]) else {
+                let Some(text) = crate::claude::request_text(row) else {
                     continue;
                 };
-                if is_claude_synthetic_user_text(&text) {
-                    continue;
-                }
                 if user_prompt.is_none() {
                     user_prompt = Some(text);
                 } else if prior_rev.len() < MAX_PRIOR_TURNS {
@@ -223,7 +164,8 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
                     continue;
                 }
                 if prior_rev.len() < MAX_PRIOR_TURNS
-                    && let Some(text) = extract_claude_text(&row["message"]["content"])
+                    && let Some(text) =
+                        crate::claude::extract_text_content(&row["message"]["content"])
                 {
                     if let Some(last) = prior_rev.last_mut()
                         && last.role == "assistant"
@@ -252,6 +194,7 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         assistant_response,
         recent_turns: prior_rev,
         has_active_background: !crate::claude::interrupted_background(transcript_tail).is_empty(),
+        has_pending_question: crate::claude::question_pending(transcript_tail),
     })
 }
 
@@ -266,6 +209,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     }
     let body = rollout_tail.strip_suffix('\n')?;
     let mut events: Vec<(&str, Value)> = Vec::new();
+    let mut found_end = false;
     for line in body.rsplit('\n') {
         if line.trim().is_empty() {
             continue;
@@ -273,6 +217,19 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
+        // spec[impl session.rotation.at-limit]
+        // A request, reply, pending question or tool can arrive without a new
+        // turn-start event. Use the same activity fence as the failure reader.
+        if !found_end {
+            if crate::interrupted::codex_turn_activity(&row) {
+                return None;
+            }
+            found_end = row["type"] == "event_msg"
+                && matches!(
+                    row["payload"]["type"].as_str(),
+                    Some("task_complete" | "turn_complete")
+                );
+        }
         if row["type"] == "event_msg" {
             events.push((line, row));
         } else if let Some(request) = crate::codex::response_request(&row) {
@@ -327,7 +284,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 else {
                     continue;
                 };
-                if assistant_response.is_none() && ev["phase"] != "commentary" {
+                if assistant_response.is_none()
+                    && (ev["phase"].is_null() || ev["phase"] == "final_answer")
+                {
                     assistant_response = Some(text.to_owned());
                 } else if user_prompt.is_some()
                     && prior_rev.len() < MAX_PRIOR_TURNS
@@ -348,9 +307,18 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 else {
                     continue;
                 };
-                if user_prompt.is_none() && in_current_turn {
+                // Keep form answers in the review context. A reply can
+                // appear twice, once as an event and once as a response.
+                if user_prompt.is_none()
+                    && in_current_turn
+                    && crate::codex::question_reply_body(text).is_none()
+                {
                     user_prompt = Some(text.to_owned());
-                } else if user_prompt.as_deref() != Some(text) && prior_rev.len() < MAX_PRIOR_TURNS
+                } else if user_prompt.as_deref() != Some(text)
+                    && prior_rev.len() < MAX_PRIOR_TURNS
+                    && prior_rev
+                        .last()
+                        .is_none_or(|t| t.role != "user" || t.text != text)
                 {
                     prior_rev.push(PublicTurn {
                         role: "user".into(),
@@ -360,6 +328,14 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
             }
             Some("task_started" | "turn_started" | "task_complete" | "turn_complete") => {
                 assistant_response.as_ref()?;
+                if in_current_turn
+                    && matches!(ev["type"].as_str(), Some("task_started" | "turn_started"))
+                    && let (Some(start), Some(end)) =
+                        (ev["turn_id"].as_str(), payload["turn_id"].as_str())
+                    && start != end
+                {
+                    return None;
+                }
                 in_current_turn = false;
             }
             Some("error" | "turn_aborted" | "task_aborted") if in_current_turn => {
@@ -367,7 +343,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
             }
             _ => {}
         }
-        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
+        if !in_current_turn && user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
             break;
         }
     }
@@ -384,6 +360,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         (None, None) => String::new(),
     };
     let id = turn_id("codex", &key, complete_line);
+    let status = crate::codex::turn_status(rollout_tail);
 
     Some(CompletedTurn {
         id,
@@ -391,7 +368,8 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         user_prompt,
         assistant_response,
         recent_turns: prior_rev,
-        has_active_background: false,
+        has_active_background: status.has_active_background,
+        has_pending_question: status.has_pending_question,
     })
 }
 
@@ -546,28 +524,109 @@ pub fn antigravity_completed_turn(
         assistant_response,
         recent_turns: prior_rev,
         has_active_background: false,
+        has_pending_question: false,
     })
+}
+
+/// A terminal refusal can remain visible after a long result pushes the
+/// request, open questions and earlier work beyond both read windows.
+/// Keep the evidence for switching. Do not infer consent to continue.
+pub struct TurnTail {
+    records: String,
+    start_known: bool,
+}
+
+impl TurnTail {
+    /// Inspect the latest records for a refusal or progress after it.
+    pub fn records(&self) -> &str {
+        &self.records
+    }
+
+    /// A complete turn start is necessary for a retry or follow-up. Readers
+    /// still check the last line and the client's completion marker.
+    pub fn for_automation(&self) -> Option<&str> {
+        self.start_known.then_some(&self.records)
+    }
+}
+
+/// Widen only when a turn boundary is missing. Never splice two reads
+/// of a changing conversation.
+// spec[impl session.rotation.at-limit]
+pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<TurnTail> {
+    use crate::interrupted::read_tail_window;
+    let read = |size| -> std::io::Result<TurnTail> {
+        let (records, from_start) = read_tail_window(path, size)?;
+        let start_known = provider == ProviderKind::Antigravity
+            || from_start
+            || tail_has_boundary(provider, &records);
+        Ok(TurnTail {
+            records,
+            start_known,
+        })
+    };
+    let tail = read(DEFAULT_TAIL_BYTES)?;
+    if tail.start_known {
+        return Ok(tail);
+    }
+    let wider = read(EXPANDED_TAIL_BYTES)?;
+    if !wider.start_known && wider.records.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "waiting for a complete conversation record",
+        ));
+    }
+    Ok(wider)
+}
+
+fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
+    if provider == ProviderKind::Claude {
+        return tail.lines().rev().any(|line| {
+            line.contains("user")
+                && serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|row| crate::claude::request_text(&row))
+                    .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
+        });
+    }
+    let mut completions = 0;
+    for line in tail.lines().rev() {
+        if ![
+            "task_started",
+            "task_complete",
+            "turn_started",
+            "turn_complete",
+        ]
+        .iter()
+        .any(|s| line.contains(s))
+        {
+            continue;
+        }
+        if let Ok(row) = serde_json::from_str::<Value>(line)
+            && row["type"] == "event_msg"
+        {
+            match row["payload"]["type"].as_str() {
+                Some("task_started" | "turn_started") => return true,
+                Some("task_complete" | "turn_complete") => {
+                    completions += 1;
+                    if completions == 2 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Reads the latest completed turn from a verified conversation file `path` on disk.
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
-    let tail = read_tail(path, DEFAULT_TAIL_BYTES).ok()?;
+    let window = read_turn_tail(provider, path).ok()?;
+    let tail = window.for_automation()?;
     match provider {
-        ProviderKind::Claude => {
-            let turn = claude_completed_turn(&tail)?;
-            if turn.user_prompt.is_none()
-                && fs::symlink_metadata(path)
-                    .ok()
-                    .is_some_and(|m| m.len() as usize > DEFAULT_TAIL_BYTES)
-                && let Ok(wider) = read_tail(path, EXPANDED_CLAUDE_TAIL_BYTES)
-                && let Some(enriched) = claude_completed_turn(&wider)
-            {
-                return Some(enriched);
-            }
-            Some(turn)
-        }
-        ProviderKind::Codex => codex_completed_turn(&tail),
+        ProviderKind::Claude => claude_completed_turn(tail),
+        ProviderKind::Codex => codex_completed_turn(tail),
         ProviderKind::Antigravity => {
             let needs_full = tail
                 .lines()
@@ -591,7 +650,7 @@ pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<Comple
             } else {
                 None
             };
-            antigravity_completed_turn(&tail, full_tail.as_deref())
+            antigravity_completed_turn(tail, full_tail.as_deref())
         }
     }
 }
@@ -609,6 +668,149 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn native_questions_need_answers_for_the_same_call_and_every_item() {
+        let args = json!({"questions":[{"id":"first"},{"id":"second"}]});
+        let ask = json!({"type":"event_msg","payload":{"type":"request_user_input","call_id":"c","questions":args["questions"]}});
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c","arguments":args.to_string()}});
+        let panel = |kind: &str| json!({"type":"event_msg","payload":{"type":kind,"item":{"type":"RequestUserInput","id":"c","questions":args["questions"]}}});
+        let answer = |id: &str, second: &str| {
+            let data =
+                json!({"answers":{"first":{"answers":["one"]},"second":{"answers":[second]}}});
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":data.to_string()}})
+        };
+        let done = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Here is the status."}});
+        for form in [ask, call, panel("item_started")] {
+            let waiting = |response: Value| {
+                codex_completed_turn(&lines(&[form.clone(), response, done.clone()]))
+                    .unwrap()
+                    .has_pending_question
+            };
+            assert!(waiting(panel("item_completed")));
+            assert!(waiting(answer("other", "two")));
+            assert!(waiting(answer("c", " ")));
+            assert!(!waiting(answer("c", "two")));
+        }
+    }
+
+    #[test]
+    fn accepting_a_question_is_not_a_persons_reply() {
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"choice","arguments":
+            json!({"questions":[{"title":"Which build?"},{"title":"Which tests?"}]}).to_string()}});
+        let accepted = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"choice","output":"{\"accepted\":true}"}});
+        let finish = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"The build is ready."}});
+        let reply = |call: &str, index: usize, answer: &str| {
+            let id = json!(["request_user_input_async", call, index]).to_string();
+            let body = json!([{"questionItemId":id,"question":if index == 0 {"Which build?"} else {"Which tests?"},"answer":answer}]);
+            format!(
+                "<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>"
+            )
+        };
+        let user = |text: String| json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+        let first = user(reply("choice", 0, "Debug"));
+        let second = user(reply("choice", 1, "Smoke"));
+        let pending = |rows: &[Value]| {
+            let mut events = vec![ask.clone(), accepted.clone()];
+            events.extend_from_slice(rows);
+            events.push(finish.clone());
+            codex_completed_turn(&lines(&events))
+                .unwrap()
+                .has_pending_question
+        };
+        assert!(pending(&[]));
+        for other in [
+            first.clone(),
+            user(reply("other", 1, "Smoke")),
+            user(reply("choice", 2, "Smoke")),
+            user(reply("choice", 1, " ")),
+            user(format!("Quoted: {}", reply("choice", 1, "Smoke"))),
+            json!({"type":"response_item","payload":{"type":"function_call_output","output":reply("choice",1,"Smoke")}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":reply("choice",1,"Smoke")}}),
+        ] {
+            assert!(pending(&[first.clone(), other]));
+        }
+        assert!(!pending(&[second.clone(), first.clone()]));
+        assert!(pending(&[
+            second,
+            first,
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"another","arguments":"{}"}})
+        ]));
+        assert!(!pending(&[
+            json!({"type":"event_msg","payload":{"type":"task_started"}})
+        ]));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn stale_completion_cannot_outrank_new_work_or_an_unanswered_question() {
+        let completed = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Should I run the tests?"}});
+        for later in [
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output"}}),
+            json!({"type":"event_msg","payload":{"type":"item_started","item":{"type":"CommandExecution"}}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"McpToolCall"}}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"Building."}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":"A newer result."}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"<turn_aborted>stopped</turn_aborted>"}}),
+        ] {
+            assert_eq!(
+                codex_completed_turn(&lines(&[completed.clone(), later.clone()])),
+                None,
+                "{later}"
+            );
+        }
+        let usage = json!({"type":"event_msg","payload":{"type":"token_count"}});
+        assert!(codex_completed_turn(&lines(&[completed, usage])).is_some());
+    }
+
+    // spec[verify session.rotation.at-limit]
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn claude_question_waits_for_a_matching_result_or_a_new_persons_turn() {
+        for name in ["AskUserQuestion", "ExitPlanMode"] {
+            let ask = json!({"type":"assistant","sessionId":"a","message":{"id":"form","content":[{"type":"tool_use","name":name,"id":"ask","input":{}}],"stop_reason":"tool_use"}});
+            let end = json!({"type":"assistant","sessionId":"a","message":{"id":"end","content":[{"type":"text","text":"One step remains."}],"stop_reason":"end_turn"}});
+            let result = |session: &str, id: &str, err: bool, body: &str| json!({"type":"user","sessionId":session,"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":body,"is_error":err}]}});
+            let open = |rows: &[Value]| {
+                let mut events = vec![ask.clone()];
+                events.extend_from_slice(rows);
+                events.push(end.clone());
+                claude_completed_turn(&lines(&events))
+                    .unwrap()
+                    .has_pending_question
+            };
+            assert!(open(&[]));
+            let mut side = result("a", "ask", false, "Yes");
+            side["isSidechain"] = json!(true);
+            assert!(open(&[
+                side,
+                result("a", "ask", true, "interrupted"),
+                result("a", "other", false, "Yes"),
+                result("b", "ask", false, "Yes"),
+                result("a", "ask", false, " ")
+            ]));
+            assert!(!open(&[result("a", "ask", false, "Yes")]));
+            assert!(!open(&[
+                json!({"type":"user","sessionId":"a","message":{"content":"Instead check both."}})
+            ]));
+        }
+    }
+
+    #[test]
+    fn stale_completion_excludes_claude_stops_that_are_not_final_answers() {
+        for reason in [
+            "pause_turn",
+            "max_tokens",
+            "refusal",
+            "tool_use",
+            "model_context_window_exceeded",
+        ] {
+            let part = json!({"type":"assistant","message":{"id":"m","role":"assistant","stop_reason":reason,"content":"The next step is to run the build"}});
+            assert_eq!(claude_completed_turn(&lines(&[part])), None, "{reason}");
+        }
     }
 
     #[test]
@@ -668,6 +870,81 @@ mod tests {
             json!({"type":"assistant","timestamp":"2026-12-15T10:00:03.000Z","message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Launched reviewer in the background; I will apply fixes when it finishes."}]}}),
         ]);
         assert!(claude_completed_turn(&bg).unwrap().has_active_background);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn unrelated_completion_cannot_borrow_an_answer_or_request_from_a_different_turn() {
+        let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"one"}});
+        let user = json!({"type":"event_msg","payload":{"type":"user_message","message":"Finish the edits"}});
+        let answer = json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"Work remains."}});
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"two"}});
+        assert!(codex_completed_turn(&lines(&[start, user, answer, end])).is_none());
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_wide_turn_still_pairs_the_question_and_the_request_with_its_answer() {
+        let path = std::env::temp_dir().join(format!("vapor-wide-{}.jsonl", rand::random::<u64>()));
+        fs::File::create_new(&path).unwrap();
+        let mut log = lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the build"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"c","arguments":{"questions":[{"title":"Which target?"}]}}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(DEFAULT_TAIL_BYTES)}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Please choose."}}),
+        ]);
+        fs::write(&path, &log).unwrap();
+        let current = read_completed_turn(ProviderKind::Codex, &path).unwrap();
+        assert!(current.has_pending_question);
+        assert_eq!(current.user_prompt.as_deref(), Some("Check the build"));
+        // Even a single larger result can move both the open form and the
+        // turn start beyond the wider window. Never review the isolated end.
+        let large = log.replace(
+            &"x".repeat(DEFAULT_TAIL_BYTES),
+            &"x".repeat(EXPANDED_TAIL_BYTES + 1),
+        );
+        fs::write(&path, &large).unwrap();
+        assert!(
+            read_completed_turn(ProviderKind::Codex, &path).is_none_or(|t| t.has_pending_question)
+        );
+        log.push_str(&"x".repeat(DEFAULT_TAIL_BYTES + 1));
+        fs::write(&path, log).unwrap();
+        assert!(read_completed_turn(ProviderKind::Codex, &path).is_none());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unrelated_completion_cannot_review_an_answer_while_another_agent_is_still_active() {
+        let agent = |id: &str, kind: &str| json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","agent_thread_id":id,"kind":kind,"id":"call"}}});
+        let finish = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"I am waiting on review."}});
+        let call = |tool: &str| json!({"type":"response_item","payload":{"type":"function_call","name":tool,"call_id":"call"}});
+        let has_work = |events: &[Value]| {
+            let mut rows = vec![call("followup_task")];
+            rows.extend_from_slice(events);
+            rows.push(finish.clone());
+            codex_completed_turn(&lines(&rows))
+                .unwrap()
+                .has_active_background
+        };
+        assert!(has_work(&[
+            agent("one", "interacted"),
+            agent("two", "completed")
+        ]));
+        assert!(!has_work(&[
+            agent("one", "interacted"),
+            agent("one", "completed")
+        ]));
+        assert!(has_work(&[
+            agent("one", "completed"),
+            agent("one", "interacted")
+        ]));
+        let sent = lines(&[
+            call("send_message"),
+            agent("one", "interacted"),
+            finish.clone(),
+        ]);
+        assert!(!codex_completed_turn(&sent).unwrap().has_active_background);
     }
 
     #[test]
@@ -813,6 +1090,19 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn work_after_a_completion_takes_precedence_over_the_previous_answer(
+            prompt in "[a-zA-Z0-9 ]{1,32}",
+            tool in "[a-z_]{1,24}",
+            tokens in 0..4usize,
+        ) {
+            let mut rows = vec![json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"A result."}})];
+            rows.extend((0..tokens).map(|_| json!({"type":"event_msg","payload":{"type":"token_count"}})));
+            prop_assert!(codex_completed_turn(&lines(&rows)).is_some());
+            rows.push(json!({"type":"response_item","payload":{"type":"function_call","name":tool,"arguments":prompt}}));
+            prop_assert!(codex_completed_turn(&lines(&rows)).is_none());
+        }
 
         #[test]
         fn completed_turn_parsers_never_panic_on_arbitrary_tails(tail in ".*") {

@@ -447,6 +447,7 @@ pub(crate) fn is_dialog_hint(line: &str) -> bool {
     [
         "enter to confirm",
         "enter to select",
+        "enter to submit answer",
         "esc to cancel",
         "press enter to continue",
         "[y/n]",

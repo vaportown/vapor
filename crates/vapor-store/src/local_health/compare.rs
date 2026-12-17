@@ -4,7 +4,9 @@
 //! Compare the same mix of harnesses, models, and client builds. The two
 //! windows retain every observation. Only the comparison is balanced.
 
-use super::{AccountOutcome, DispatchOutcome, ReviewMode, Sample, Scope, SwitchOutcome};
+use super::{
+    AccountOutcome, DispatchOutcome, RecoveryKind, ReviewMode, Sample, Scope, SwitchOutcome,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -13,6 +15,12 @@ use std::collections::BTreeMap;
 pub enum Metric {
     SwitchLatency,
     SwitchFailure,
+    LimitCheckProblem,
+    ResumeProblem,
+    RecapProblem,
+    TransientProblem,
+    FollowupProblem,
+    RecapReviewProblem,
     AccountLatency,
     AccountFailure,
     DispatchAdmission,
@@ -100,6 +108,20 @@ impl Comparisons {
                 SwitchOutcome::Failed => add(SwitchFailure, 1),
                 _ => {}
             },
+            Sample::Recovery(row) => {
+                if let Some(problem) = row.outcome.problem() {
+                    let metric = match row.kind {
+                        RecoveryKind::LimitCheck => LimitCheckProblem,
+                        RecoveryKind::Resume => ResumeProblem,
+                        RecoveryKind::Recap => RecapProblem,
+                        RecoveryKind::Transient => TransientProblem,
+                        RecoveryKind::Followup => FollowupProblem,
+                        RecoveryKind::RecapReview => RecapReviewProblem,
+                        RecoveryKind::Question => return,
+                    };
+                    add(metric, u64::from(problem));
+                }
+            }
             Sample::Dispatch {
                 outcome,
                 admission_ms,
@@ -167,6 +189,12 @@ impl Comparisons {
             }
             let unit = match metric {
                 Metric::SwitchFailure
+                | Metric::LimitCheckProblem
+                | Metric::ResumeProblem
+                | Metric::RecapProblem
+                | Metric::TransientProblem
+                | Metric::FollowupProblem
+                | Metric::RecapReviewProblem
                 | Metric::AccountFailure
                 | Metric::DispatchFailure
                 | Metric::AutoReviewFailure => Unit::FailurePercent,

@@ -42,10 +42,142 @@
       "after": "pub struct WrittenAnswers {",
       "expect": []
     },
+    "health.recovery-keeps-retried-attempt": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "record.retried += u64::from(row.retried);",
+      "after": "record.retried += 1;",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-counts-problems": {
+      "path": "crates/vapor-store/src/local_health/observations.rs",
+      "before": "Self::Unconfirmed | Self::TimedOut | Self::Unavailable | Self::Failed => Some(true),",
+      "after": "Self::Unconfirmed | Self::TimedOut | Self::Unavailable | Self::Failed => Some(false),",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-second-limit": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "if at < started_ms || at > latest {",
+      "after": "if at < started_ms {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-review-transfer": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "codex_tail.and_then(|tail| followup.interrupted_recap(tail))",
+      "after": "None",
+      "expect": ["health.recovery"],
+      "expectBroken": ["health.recovery"]
+    },
+    "health.recovery-delivery": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "&& turn.at_ms >= unix_ms(active.started_at)",
+      "after": "&& turn.at_ms > 0",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-saved-answer": {
+      "path": "crates/vapor/src/swap/health.rs",
+      "before": "(true, false) => SavedContext::RequestOnly,",
+      "after": "(true, false) => SavedContext::RequestAndAnswer,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-judge-fallback": {
+      "path": "crates/vapor-providers/src/judge.rs",
+      "before": "attempt();",
+      "after": "let _ = &attempt;",
+      "expect": ["health.recovery"],
+      "expectBroken": ["health.recovery"]
+    },
+    "rotation.unlabelled": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "self.public.mark_answer(answer);",
+      "after": "drop(answer);",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.question-reply": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "if question_reply_body(&turn.text).is_none() {",
+      "after": "if true {",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.tool-group": {
+      "path": "crates/vapor-providers/src/claude.rs",
+      "before": "self.complete = !self.blocked && final_message(row);",
+      "after": "self.complete = final_message(row);",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "health.recovery-answer-task": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "&& crate::codex::question_reply_body(text).is_none()",
+      "after": "&& true",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-panel-hold": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "} else if view.dialog.is_some() {",
+      "after": "} else if false {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-truncated-turn": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "self.start_known.then_some(&self.records)",
+      "after": "Some(&self.records)",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-native-form": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "|| native.unknown",
+      "after": "|| false",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-question-heading": {
+      "path": "crates/vapor-vt/src/dialog.rs",
+      "before": "if header.ends_with(')') {",
+      "after": "if header.is_empty() {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "rotation.terminal-bytes": {
+      "path": "crates/vapor-core/src/typed_input.rs",
+      "before": "pub const MAX_CANONICAL_TEXT_BYTES: usize = 1024 -",
+      "after": "pub const MAX_CANONICAL_TEXT_BYTES: usize = 4096 -",
+      "expect": ["rotation.handoff"],
+      "expectBroken": ["rotation.handoff"]
+    },
+    "rotation.final-sequence": {
+      "path": "crates/vapor-providers/src/claude.rs",
+      "before": "Some(reason) => matches!(reason.as_str(), Some(\"end_turn\" | \"stop_sequence\")),",
+      "after": "Some(reason) => reason == \"end_turn\",",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "health.recovery-control": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "pub struct RecoverySummary {",
+      "after": "pub struct AttemptTotals {",
+      "expect": []
+    },
     "health.approval-retention-size": {
       "path": "crates/vapor-store/src/local_health/capture.rs",
       "before": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 8;",
       "after": "const RESERVED_APPROVALS: u64 = MAX_ROWS / 16;",
+      "expect": ["health.approval-retention"],
+      "expectBroken": ["health.approval-retention"]
+    },
+    "health.recovery-retention-size": {
+      "path": "crates/vapor-store/src/local_health/capture.rs",
+      "before": "const RESERVED_RECOVERIES: u64 = MAX_ROWS / 16;",
+      "after": "const RESERVED_RECOVERIES: u64 = MAX_ROWS / 64;",
       "expect": ["health.approval-retention"],
       "expectBroken": ["health.approval-retention"]
     },
@@ -141,6 +273,20 @@
       "before": "const HOOK_OFFER_WAIT: Duration = Duration::from_millis(100);",
       "after": "const HOOK_OFFER_WAIT: Duration = Duration::from_millis(95);",
       "expect": []
+    },
+    "health.native-approval-drain": {
+      "path": "crates/vapord/src/blocking.rs",
+      "before": "tokio::time::timeout(std::time::Duration::from_millis(750), self.0.closed())",
+      "after": "tokio::time::timeout(std::time::Duration::from_millis(100), self.0.closed())",
+      "expect": ["health.native-approval"],
+      "expectBroken": ["health.native-approval"]
+    },
+    "health.native-approval-shutdown": {
+      "path": "crates/vapord/src/command.rs",
+      "before": "if !state.health_writes().drain().await {",
+      "after": "if false {",
+      "expect": ["health.native-approval"],
+      "expectBroken": ["health.native-approval"]
     },
     "health.native-approval-clock": {
       "path": "crates/vapor-providers/src/approval_hook.rs",
@@ -3771,10 +3917,52 @@
     },
     "rotation.pane-wait": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "park = Some(Park::new(Instant::now() + wait));",
+      "before": "park = Some(waiting);",
       "after": "return Err(\"no replacement\".into());",
       "expect": ["rotation.pane"],
       "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-before-lease": {
+      "path": "crates/vapor/src/swap/availability.rs",
+      "before": "Ok(accounts) => *before = Snapshot { accounts, at },",
+      "after": "Ok(_) => (),",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.signals-editor": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "if submit <= previous || submit > before.generation || !editor() {",
+      "after": "if submit <= previous || submit > before.generation {",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.signals-split-input": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "ProviderKind::Claude => limit_input.map(|first| first.selection),",
+      "after": "ProviderKind::Claude => None,",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.pane-wake": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "|| waiting.watch.changed(now, &self, &active.account)",
+      "after": "|| false",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-frees-slot": {
+      "path": "crates/vapor/src/swap/availability.rs",
+      "before": "total < prev || frontier < prior_frontier",
+      "after": "total > prev || frontier > prior_frontier",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-eligibility": {
+      "path": "crates/vapor/src/swap/availability.rs",
+      "before": "&& vapor_core::ranking::is_account_eligible(",
+      "after": "|| vapor_core::ranking::is_account_eligible(",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
     },
     "rotation.pane-directory": {
       "path": "crates/vapor/src/swap.rs",
@@ -3859,6 +4047,12 @@
       "path": "crates/vapor-providers/src/claude.rs",
       "before": "const MAX_RECENT_TURNS: usize = 20;",
       "after": "const MAX_RECENT_TURNS: usize = 12;",
+      "expect": ["rotation.handoff"]
+    },
+    "handoff.compact-prompt": {
+      "path": "crates/vapor-providers/src/stage.rs",
+      "before": "if join_lines(&bundle.continuation_prompt).len() > MAX_HANDOFF_LINE {",
+      "after": "if false {",
       "expect": ["rotation.handoff"]
     },
     "handoff.codex-eviction": {
@@ -4873,15 +5067,15 @@
     },
     "continue.draft": {
       "path": "crates/vapor/src/autopilot.rs",
-      "before": "if now < due || !draft_shown(self.prompt) {",
-      "after": "if now < due {",
+      "before": "if now < *due || !draft_shown(self.prompt) {",
+      "after": "if now < *due {",
       "expect": ["session.continuation"],
       "expectBroken": []
     },
     "continue.trigger": {
       "path": "crates/vapor/src/autopilot.rs",
-      "before": "if !at_empty_prompt || !self.turn_seen {",
-      "after": "if !self.turn_seen {",
+      "before": "if !at_empty_prompt || !clear_to_submit || working || !self.turn_seen {",
+      "after": "if !clear_to_submit || working || !self.turn_seen {",
       "expect": ["session.continuation"]
     },
     "continue.env": {
@@ -8068,7 +8262,7 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 20.25",
+      "before": "\"imageMiB\": 20.5",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8080,9 +8274,16 @@
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
     },
+    "release.musl-runtime": {
+      "path": "budgets.json",
+      "before": "\"imageMiB\": 21.75",
+      "after": "\"imageMiB\": 19.5",
+      "expect": ["release.archive"],
+      "expectBroken": ["release.archive"]
+    },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 29.0",
+      "before": "\"executablesMiB\": 29.25",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

@@ -197,15 +197,24 @@ def check_latency(timings, enforce):
     assert len(timings) == 20
     assert all(menu <= verdict <= enter for menu, verdict, enter in timings)
     budgets = json.loads((Path(__file__).resolve().parents[1] / "budgets.json").read_text())["budgets"]
+    failures = []
     for start, name in enumerate(("menu", "verdict")):
         key = f"approval_{name}_to_enter_ms_p95"
         spec = budgets[key]
         assert spec["runner"] == "linux-approval" and spec["unit"] == "ms"
         # Nearest rank. One delayed scheduler tick cannot set the 95th percentile.
-        p95 = sorted(entry[2] - entry[start] for entry in timings)[18] / 1e6
+        sample = sorted(timings, key=lambda entry: entry[2] - entry[start])[18]
+        p95 = (sample[2] - sample[start]) / 1e6
         print(f"{name.capitalize()} to Enter p95 over 20 synthetic approvals  {p95:.2f} ms")
+        if name == "menu":
+            # Split the same slow sample. Independent percentiles need not add up.
+            menu, verdict, enter = sample
+            print(f"That request took {(verdict - menu) / 1e6:.2f} ms to reach a verdict "
+                  f"and {(enter - verdict) / 1e6:.2f} ms to deliver Enter.")
         if enforce and p95 > spec["max"]:
-            raise AssertionError(f"{key} took {p95:.2f} ms, above {spec['max']} ms")
+            failures.append(f"{key} took {p95:.2f} ms, above {spec['max']} ms")
+    if failures:
+        raise AssertionError("\n".join(failures))
 
 
 # spec[verify approval-request.reread]

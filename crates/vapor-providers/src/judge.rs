@@ -990,6 +990,23 @@ pub fn run_followup_judge_while(
     deadline: Option<Instant>,
     current: impl Fn() -> bool,
 ) -> FollowupReviewResult {
+    run_followup_judge_observed(config, accounts, session, prompt, deadline, current, || {})
+}
+
+/// Like [`run_followup_judge_while`], with a local observation just before
+/// each eligible judge runs. No account, prompt or result enters the callback.
+///
+/// # Errors
+/// Returns the same failures as [`run_followup_judge_while`].
+pub fn run_followup_judge_observed(
+    config: &JudgeConfig,
+    accounts: &[AccountRecord],
+    session: Option<&AccountId>,
+    prompt: &str,
+    deadline: Option<Instant>,
+    current: impl Fn() -> bool,
+    mut attempt: impl FnMut(),
+) -> FollowupReviewResult {
     let active = || deadline.is_none_or(|end| Instant::now() < end) && current();
     let review = Review {
         current: &active,
@@ -1021,6 +1038,7 @@ pub fn run_followup_judge_while(
         Vec::new(),
         pool,
         |choice, account, timeout| {
+            attempt();
             run_one_followup(
                 choice,
                 account,

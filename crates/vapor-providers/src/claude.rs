@@ -5,7 +5,7 @@
 
 use crate::stage::{
     HandoffAction, HandoffHistory, HandoffSource, capture_watermark, generate_handoff_id,
-    handoff_json_path, stage_file_atomic, write_handoff_json,
+    handoff_json_path, stage_file_atomic,
 };
 use serde_json::Value;
 use std::fs;
@@ -858,57 +858,173 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     public_history(jsonl, max_turns).finish().0
 }
 
+/// Keep the completion reader and the handoff index on the same message.
+/// An explicit null is a streamed fragment. Older standalone messages can
+/// omit the field, but anonymous progress lines must not replace a final.
+pub(crate) fn final_message(row: &Value) -> bool {
+    let message = &row["message"];
+    match message.get("stop_reason") {
+        Some(reason) => matches!(reason.as_str(), Some("end_turn" | "stop_sequence")),
+        None => [&message["id"], &row["uuid"], &row["timestamp"]]
+            .into_iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.is_empty())),
+    }
+}
+
+// The handoff and the follow-up review must see the same public message.
+// A worker or metadata row can appear between two fragments of one answer.
+pub(crate) fn main_record(row: &Value) -> bool {
+    row["isSidechain"] != true
+        && row["agentId"].is_null()
+        && row["isMeta"] != true
+        && row["isCompactSummary"] != true
+}
+
+pub(crate) fn same_answer(id: Option<&str>, row: &Value) -> bool {
+    row["type"] == "assistant" && id.is_some_and(|id| !id.is_empty() && row["message"]["id"] == id)
+}
+
+/// Claude can put the end marker on a row with no text at all. Read the
+/// marker from the newest part, but never let it erase an earlier tool call.
+#[derive(Default)]
+pub(crate) struct AssistantMessage {
+    text: String,
+    blocked: bool,
+    complete: bool,
+}
+
+impl AssistantMessage {
+    pub fn append(&mut self, row: &Value) {
+        let message = &row["message"];
+        self.blocked |= row["isApiErrorMessage"] == true
+            || message["model"] == "<synthetic>"
+            || message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+        self.complete = !self.blocked && final_message(row);
+        if let Some(turn) = parse_claude_turn(row).filter(|t| t.role == "assistant") {
+            if !self.text.is_empty() {
+                self.text.push('\n');
+            }
+            self.text.push_str(&turn.text);
+        }
+    }
+
+    pub fn final_text(self) -> Option<String> {
+        (self.complete && !self.text.is_empty()).then_some(self.text)
+    }
+
+    fn flush(&mut self, turns: &mut HandoffHistory) {
+        let value = std::mem::take(self);
+        if !value.text.is_empty() {
+            turns.push(
+                PublicTurn {
+                    role: "assistant".into(),
+                    text: value.text,
+                },
+                value.complete,
+            );
+        }
+    }
+}
+
 fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
     let mut turns = HandoffHistory::new(max_turns);
-    // Claude can split one answer across adjacent assistant records,
-    // setting end_turn only on its last part. Count it as one message.
-    let mut partial: Option<(String, PublicTurn)> = None;
+    let mut partial = AssistantMessage::default();
+    let mut id = None;
     for line in jsonl.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        let val = serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null);
-        let mut public = parse_claude_turn(&val);
-        let id = val["message"]["id"].as_str().filter(|s| !s.is_empty());
-        if let Some((previous, mut text)) = partial.take() {
-            if let Some(turn) = &mut public
-                && turn.role == "assistant"
-                && id == Some(previous.as_str())
-            {
-                text.text.push('\n');
-                text.text.push_str(&turn.text);
-                *turn = text;
-            } else {
-                turns.push(text, false);
-            }
+        let val = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
+        if !main_record(&val) {
+            continue;
         }
-        if let Some(turn) = public {
-            let complete = val["message"]["stop_reason"] == "end_turn";
-            if !complete
-                && turn.role == "assistant"
-                && let Some(id) = id
-            {
-                partial = Some((id.to_owned(), turn));
-            } else {
-                turns.push(turn, complete);
-            }
+        if !same_answer(id.as_deref(), &val) {
+            partial.flush(&mut turns);
+            id = val["message"]["id"]
+                .as_str()
+                .filter(|_| val["type"] == "assistant")
+                .map(str::to_owned);
+        }
+        if val["type"] == "assistant" {
+            partial.append(&val);
+        } else if let Some(turn) = parse_claude_turn(&val) {
+            turns.push(turn, final_message(&val));
         }
     }
-    if let Some((_, turn)) = partial {
-        turns.push(turn, false);
-    }
+    partial.flush(&mut turns);
     turns
+}
+
+/// A client question can still be open after a tool interruption. Treat
+/// only a matching successful result in the main conversation as settled.
+/// This observes that the exchange ended. It never infers a choice.
+// spec[impl session.rotation.at-limit]
+pub(crate) fn question_pending(jsonl: &str) -> bool {
+    if !jsonl.contains("AskUserQuestion") && !jsonl.contains("ExitPlanMode") {
+        return false;
+    }
+    let mut pending = std::collections::HashSet::new();
+    let mut unknown = false;
+    for line in jsonl.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !main_record(&row) {
+            continue;
+        }
+        let content = &row["message"]["content"];
+        let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
+        let key = |id: &str| (row["sessionId"].as_str().map(str::to_owned), id.to_owned());
+        if row["type"] == "assistant" {
+            for block in blocks {
+                if block["type"] == "tool_use"
+                    && matches!(
+                        block["name"].as_str(),
+                        Some("AskUserQuestion" | "ExitPlanMode")
+                    )
+                {
+                    if let Some(id) = block["id"].as_str().filter(|s| !s.is_empty()) {
+                        pending.insert(key(id));
+                    } else {
+                        unknown = true;
+                    }
+                }
+            }
+        } else if row["type"] == "user" && (unknown || !pending.is_empty()) {
+            for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                if matches!(block.get("is_error"), None | Some(Value::Bool(false)))
+                    && let Some(id) = block["tool_use_id"].as_str()
+                    && extract_text_content(&block["content"]).is_some_and(|s| !s.trim().is_empty())
+                {
+                    pending.remove(&key(id));
+                }
+            }
+            if request_text(&row)
+                .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
+            {
+                pending.clear();
+                unknown = false;
+            }
+        }
+    }
+    unknown || !pending.is_empty()
+}
+
+pub(crate) fn request_text(row: &Value) -> Option<String> {
+    if row["type"] != "user" {
+        return None;
+    }
+    let turn = parse_claude_turn(row)?;
+    (turn.role == "user").then_some(turn.text)
 }
 
 fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     let msg = val.get("message").unwrap_or(val);
     // A worker's reply or Claude's own refusal is not the final answer.
-    if val["isSidechain"] == true
-        || !val["agentId"].is_null()
+    if !main_record(val)
         || val["isApiErrorMessage"] == true
-        || val["isMeta"] == true
-        || val["isCompactSummary"] == true
         || val["type"] == "api-request-blob"
         || msg["model"] == "<synthetic>"
     {
@@ -924,6 +1040,15 @@ fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     }
 
     let content = msg.get("content")?;
+    // Text attached to a tool result is tool context. Treating it as
+    // a request can hide an unresolved question or reset the retry cap.
+    if role == "user"
+        && content
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result"))
+    {
+        return None;
+    }
     let text = extract_text_content(content)?;
     if text.is_empty()
         || (role == "user" && crate::completed_turn::is_claude_synthetic_user_text(&text))
@@ -937,7 +1062,7 @@ fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     })
 }
 
-fn extract_text_content(content: &Value) -> Option<String> {
+pub(crate) fn extract_text_content(content: &Value) -> Option<String> {
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_string());
@@ -1150,6 +1275,9 @@ impl ClaudeAdapter {
             let raw = fs::read_to_string(src_transcript)
                 .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
             history = public_history(&raw, MAX_RECENT_TURNS);
+            if question_pending(&raw) {
+                source.action = HandoffAction::Recap;
+            }
             background = background_note(&interrupted_background(&raw));
 
             if let Some(file_name) = src_transcript.file_name() {
@@ -1199,10 +1327,10 @@ impl ClaudeAdapter {
             continuation_prompt,
         };
 
-        write_handoff_json(handoff_dir, &bundle)
-            .map_err(|err| format!("failed to write Claude handoff JSON: {err}"))?;
-
-        Ok(bundle)
+        source
+            .action
+            .save(handoff_dir, bundle)
+            .map_err(|err| format!("failed to write Claude handoff JSON: {err}"))
     }
 }
 
@@ -2250,6 +2378,108 @@ mod tests {
     }
 
     // spec[verify session.rotation.at-limit]
+    #[test]
+    fn handoff_and_completion_agree_on_the_last_claude_answer() {
+        use crate::completed_turn::claude_completed_turn;
+        for (reason, final_answer) in [
+            (r#","stop_reason":"stop_sequence""#, true),
+            (r#","stop_reason":"end_turn""#, true),
+            ("", true),
+            (r#","stop_reason":null"#, false),
+            (r#","stop_reason":0"#, false),
+            (r#","stop_reason":"pause_turn""#, false),
+            (r#","stop_reason":"max_tokens""#, false),
+        ] {
+            let rows = format!(
+                r#"{{"type":"user","message":{{"content":"Old request."}}}}
+{{"type":"assistant","message":{{"id":"o","stop_reason":"end_turn","content":"Old reply."}}}}
+{{"type":"user","message":{{"content":"New request."}}}}
+{{"type":"assistant","message":{{"id":"n","stop_reason":null,"content":"First part."}}}}
+{{"type":"assistant","message":{{"id":"n","content":"New reply."{reason}}}}}
+"#
+            );
+            let (turns, index) = public_history(&rows, 20).finish();
+            let expected = if final_answer {
+                "First part.\nNew reply."
+            } else {
+                "Old reply."
+            };
+            assert_eq!(turns[index.unwrap()].text, expected, "{reason}");
+            assert_eq!(
+                claude_completed_turn(&rows).map(|turn| turn.assistant_response),
+                final_answer.then(|| expected.to_owned()),
+                "{reason}"
+            );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn recovery_groups_only_public_claude_fragments_even_when_the_last_one_is_empty() {
+        use crate::completed_turn::claude_completed_turn;
+        use serde_json::json;
+        for (last, expected) in [
+            (json!([]), "First part."),
+            (json!("  "), "First part."),
+            (
+                json!([{"type":"thinking","thinking":"private"}]),
+                "First part.",
+            ),
+            (json!("Last part."), "First part.\nLast part."),
+        ] {
+            for flag in ["isSidechain", "agentId", "isMeta", "isCompactSummary"] {
+                let private = if flag == "agentId" {
+                    json!("subagent")
+                } else {
+                    json!(true)
+                };
+                let hidden = json!({"type":"assistant",(flag):private,"message":{"id":"n","content":"Hidden fragment."}});
+                let mut log = String::new();
+                for row in [
+                    json!({"type":"user","message":{"content":"Old request."}}),
+                    json!({"type":"assistant","message":{"id":"o","stop_reason":"end_turn","content":"Old reply."}}),
+                    hidden.clone(),
+                    json!({"type":"user","message":{"content":"New request."}}),
+                    json!({"type":"assistant","message":{"id":"n","stop_reason":null,"content":"First part."}}),
+                    hidden,
+                    json!({"type":"assistant","message":{"id":"n","stop_reason":"end_turn","content":last}}),
+                ] {
+                    log.push_str(&row.to_string());
+                    log.push('\n');
+                }
+                let completed = claude_completed_turn(&log).unwrap();
+                let (turns, index) = public_history(&log, 20).finish();
+                assert_eq!(turns[index.unwrap()].text, expected, "{flag} {last}");
+                assert_eq!(completed.assistant_response, expected, "{flag} {last}");
+                assert_eq!(completed.user_prompt.as_deref(), Some("New request."));
+                assert!(
+                    completed
+                        .recent_turns
+                        .iter()
+                        .chain(&turns)
+                        .all(|t| !t.text.contains("Hidden"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_finish_a_tool_group_from_a_later_text_marker() {
+        let log = concat!(
+            r#"{"type":"assistant","message":{"id":"o","stop_reason":"end_turn","content":"Last final."}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":"Next request."}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"n","stop_reason":null,"content":[{"type":"tool_use","id":"q","name":"AskUserQuestion"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"n","stop_reason":"end_turn","content":"Still asking."}}"#,
+            "\n",
+        );
+        let (turns, index) = public_history(log, 20).finish();
+        assert_eq!(turns[index.unwrap()].text, "Last final.");
+        assert!(crate::completed_turn::claude_completed_turn(log).is_none());
+    }
+
     #[test]
     fn handoff_keeps_the_last_answer_past_progress_updates() {
         let rows = concat!(
