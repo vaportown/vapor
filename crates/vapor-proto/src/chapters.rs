@@ -20,8 +20,14 @@ pub const BOUND_SUMMARIES_FEATURE: &str = "history-session-summaries-v2";
 pub const REPLY_EXCERPT_FEATURE: &str = "history-reply-excerpt-v1";
 pub const MAX_SESSION_SUMMARIES: usize = 32;
 /// These local status entries preserve the timeline without exposing partial replies.
+pub const OVERSIZED_TURN: &str = "Summary unavailable. Turn exceeds the size limit.";
 pub const FAILED_TURN: &str = "Summary unavailable. Turn failed.";
 pub const INTERRUPTED_TURN: &str = "Summary unavailable. Turn interrupted.";
+
+/// A local status preserves the turn's place but has no selectable content.
+pub fn has_original(text: &str) -> bool {
+    !matches!(text, FAILED_TURN | INTERRUPTED_TURN | OVERSIZED_TURN)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

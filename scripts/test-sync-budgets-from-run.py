@@ -46,9 +46,9 @@ class TestSyncBudgetsFromRun(unittest.TestCase):
 
     def test_shared_trail_limit_uses_largest_build_and_never_shrinks_from_a_partial_run(self):
         sizes = MOD.parse_trail_log("""
-            release  x86_64-unknown-linux-musl: vapor-trail-0.6.11 6,322,048 bytes
-            release  aarch64-apple-darwin: vapor-trail-0.6.11 4,765,000 bytes
-            ignored  unknown-platform: vapor-trail-0.6.11 8,888,888 bytes
+            release  x86_64-unknown-linux-musl: vapor-trail-0.6.12 6,322,048 bytes
+            release  aarch64-apple-darwin: vapor-trail-0.6.12 4,765,000 bytes
+            ignored  unknown-platform: vapor-trail-0.6.12 8,888,888 bytes
         """)
         self.assertEqual(sizes, {"x86_64-unknown-linux-musl": 6322048, "aarch64-apple-darwin": 4765000})
         config = {"budgets": {}, "releaseTargets": {}, "trailExecutableMiB": 6.0}

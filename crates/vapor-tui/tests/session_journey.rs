@@ -4563,16 +4563,30 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
     click_label(&mut state, &current, "Collapse");
     let status = checkpoint(&state, 100, "original-interrupted.svg");
     assert!(
-        status.contains("Turn interrupted.")
+        status.matches("Turn interrupted.").count() == 2
             && !status.contains("x Original")
             && !status.contains("Evidence.")
             && status.contains("i Reply"),
         "{status}"
     );
     assert!(state.handle_key(KeyCode::Char('x')).is_none());
-    newer.sessions[0].chapter.last_turn = 4;
-    newer.sessions[0].latest_turn.turn = 4;
-    newer.sessions[0].latest_turn.exchange_id = "e_22635b11502532f4bbc60357".into();
+    let mut oversized = newer.clone();
+    oversized.sessions[0].chapter.last_turn = 4;
+    oversized.sessions[0].latest_turn.turn = 4;
+    oversized.sessions[0].latest_turn.exchange_id = "e_22635b11502532f4bbc60357".into();
+    oversized.sessions[0].latest_turn.summary = vapor_proto::chapters::OVERSIZED_TURN.into();
+    assert!(state.apply_session_summaries(&refreshed, Some(oversized)));
+    let status = checkpoint(&state, 100, "original-oversized.svg");
+    assert!(
+        status.matches("Turn exceeds the size limit.").count() == 2
+            && !status.contains("x Original")
+            && status.contains("i Reply"),
+        "{status}"
+    );
+    assert!(state.handle_key(KeyCode::Char('x')).is_none());
+    newer.sessions[0].chapter.last_turn = 5;
+    newer.sessions[0].latest_turn.turn = 5;
+    newer.sessions[0].latest_turn.exchange_id = "e_22635b11502532f4bbc60358".into();
     assert!(state.apply_session_summaries(&refreshed, Some(newer)));
     let closed = checkpoint(&state, 100, "original-closed.svg");
     assert!(

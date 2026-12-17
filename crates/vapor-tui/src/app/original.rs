@@ -219,14 +219,11 @@ impl TuiState {
         }
         let task = self.selected_task()?;
         let row = self.session_summary(task)?;
-        // A failed or interrupted turn has no readable original. Keep the
+        // A local status has no readable original. Keep the
         // identity available only to collapse an earlier, open result.
         if row.pending_turn.is_none()
             && row.reply_excerpt.is_none()
-            && matches!(
-                row.latest_turn.summary.as_str(),
-                vapor_proto::chapters::FAILED_TURN | vapor_proto::chapters::INTERRUPTED_TURN
-            )
+            && !vapor_proto::chapters::has_original(&row.latest_turn.summary)
             && self
                 .original
                 .as_ref()

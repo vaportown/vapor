@@ -12,7 +12,7 @@ use axum::{
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use vapor_proto::chapters::{ChapterQuery, FAILED_TURN, INTERRUPTED_TURN};
+use vapor_proto::chapters::{ChapterQuery, FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
     VaporStore,
@@ -104,8 +104,8 @@ pub(crate) async fn current(state: &DaemonState, approval: &Approval) -> bool {
         && admitted(state, &approval.session).await == Ok(true)
 }
 
-/// A failed or interrupted turn occupies a position in Trail, but only
-/// completed turns can reach the helper.
+/// Trail verifies local status positions without returning any content.
+/// Only a completed turn within the selection limits can reach the helper.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Completed,
@@ -118,6 +118,7 @@ pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
     }
     match (meta["action"].as_str()?, meta["status"].as_str()?) {
         ("ready", "Completed") => Some(Outcome::Completed),
+        ("oversized", "Completed") => Some(Outcome::Local(OVERSIZED_TURN)),
         ("terminal", "Interrupted") => Some(Outcome::Local(INTERRUPTED_TURN)),
         ("terminal", "Failed") => Some(Outcome::Local(FAILED_TURN)),
         _ => None,
@@ -235,12 +236,18 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
     assert!(matches!(outcome(&row), Some(Outcome::Local(s)) if s.contains("failed")));
     row["status"] = json!("Completed");
     assert_eq!(outcome(&row), None);
+    row["action"] = json!("oversized");
+    assert_eq!(outcome(&row), Some(Outcome::Local(OVERSIZED_TURN)));
+    row["segments"] = json!([]);
+    assert_eq!(outcome(&row), None);
+    row.as_object_mut().unwrap().remove("segments");
     row["action"] = json!("ready");
     assert_eq!(outcome(&row), Some(Outcome::Completed));
     row["segments"] = json!([]);
     assert_eq!(outcome(&row), None);
     for state in ["Failed", "Interrupted", "Working", "Unknown"] {
         assert_eq!(outcome(&json!({"action":"ready","status":state})), None);
+        assert_eq!(outcome(&json!({"action":"oversized","status":state})), None);
     }
     assert_eq!(
         outcome(&json!({"action":"suppress","status":"Failed"})),
