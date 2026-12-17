@@ -554,7 +554,7 @@
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On 0.7.47 the spawn tests used the session directory for each provider. The terminal replay kept the original client after a repeated offer. The parked session moved once at reset and once in a separate test when a harness joined before the timer. In isolated CLI replays, a new account took over after 22.2 seconds and restored capacity after 23.9 seconds. Each run sent one recap and one follow-up. An unchanged pool and a failed lookup kept the previous snapshot.",
+    "evidence": "On 0.7.47 the spawn tests used the session directory for each provider. The terminal replay kept the original client after a repeated offer. The parked session moved once at reset and once in a separate test when a harness joined before the timer. In isolated CLI replays, a new harness took over after 22.2 seconds. A harness with restored capacity took over after 23.9 seconds. Each run sent one recap and one follow-up. A failed lookup kept the previous snapshot. A keypress left the original in place when capacity returned.",
     "fingerprint": "9f22c55ff8e640315acd2c85901a6021939cb8994ca58e597923038e51e2ad19"
   },
   "rotation.reset": {
