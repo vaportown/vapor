@@ -13,6 +13,18 @@
       "after": "fn a_late_checkpoint_test()",
       "expect": []
     },
+    "mission.idle-visible": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "|| !seen.at_empty_prompt",
+      "after": "|| false",
+      "expect": ["mission.idle"]
+    },
+    "mission.idle-withdrawal": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "if !self.sent_mission_warning",
+      "after": "if false",
+      "expect": ["mission.idle"]
+    },
     "rotation.antigravity-screen-in-prompt": {
       "path": "crates/vapor-providers/src/antigravity.rs",
       "before": "let continuation_prompt = if target_account.provider == ProviderKind::Codex {",

@@ -5838,13 +5838,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .is_some_and(|retry| retry.misses <= 6 && now_for_limit < retry.next);
             if let Some(run) = self.config.mission_run_id.as_deref() {
                 tracker.observe_mission_idle(
-                    now,
+                    seen,
                     first_start,
-                    park.is_none()
+                    fresh_status
+                        && park.is_none()
                         && !checking_limit
                         && !answering
-                        && !verifying_handoff
-                        && rotation.phase() == RotationPhase::Running
+                        && pending_handoff.is_none()
+                        && view.approval.is_none()
+                        && !reminder_owns_frame
+                        && !continuation.typing()
+                        && !followup.typing()
+                        && !inbox.holding()
+                        && !router.has_draft()
+                        && router.input_current(input_at_detection)
+                        && active.output_current()
                         && typed_ago.is_none_or(|ago| ago >= Duration::from_secs(2)),
                     || crate::trail::mission_checkpointed(run),
                 );

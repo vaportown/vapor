@@ -1121,6 +1121,7 @@ pub struct StatusTracker {
     desired_since: Instant,
     desired_since_secs: u64,
     sent: Option<Status>,
+    sent_mission_warning: bool,
     idle_mission: Option<IdleMission>,
 }
 
@@ -1139,6 +1140,7 @@ impl StatusTracker {
             desired_since: now,
             desired_since_secs: 0,
             sent: None,
+            sent_mission_warning: false,
             idle_mission: None,
         }
     }
@@ -1272,12 +1274,19 @@ impl StatusTracker {
     // spec[impl notification.needs-you.detected]
     pub(crate) fn observe_mission_idle(
         &mut self,
-        now: Instant,
+        seen: Observed,
         started: Instant,
         watching: bool,
         checkpointed: impl FnOnce() -> bool,
     ) {
-        if !watching || !self.is_idle() {
+        let now = seen.now;
+        // A retained native Idle cannot overrule a busy or unreadable screen.
+        if !watching
+            || !seen.at_empty_prompt
+            || !seen.clear_to_submit
+            || seen.working
+            || !self.is_idle()
+        {
             self.idle_mission = None;
             return;
         }
@@ -1317,12 +1326,12 @@ impl StatusTracker {
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
         let desired = self.hold.as_ref().or(self.base.as_ref());
-        let desired = self
+        let warning = self
             .idle_mission
             .as_ref()
             .filter(|_| self.is_idle())
-            .and_then(|idle| idle.warning.as_ref())
-            .or(desired);
+            .and_then(|idle| idle.warning.as_ref());
+        let desired = warning.or(desired);
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
             self.desired_since = now;
@@ -1335,14 +1344,19 @@ impl StatusTracker {
             // spec[impl notification.needs-you.withdrawn]
             // A clipped question has no approval record. Retire the wait
             // we published even in that case.
-            if !matches!(
-                self.sent.as_ref()?.attention,
-                Some((AttentionKind::Permission | AttentionKind::Question, _))
-            ) {
+            // A full reset can also invalidate our idle warning. Only
+            // withdraw errors the idle observer itself published.
+            if !self.sent_mission_warning
+                && !matches!(
+                    self.sent.as_ref()?.attention,
+                    Some((AttentionKind::Permission | AttentionKind::Question, _))
+                )
+            {
                 return None;
             }
             self.last_approval = None;
             self.sent = None;
+            self.sent_mission_warning = false;
             return Some(PoolEvent::SessionStatus {
                 session_id: self.session_id.clone(),
                 activity: SessionActivity::Working,
@@ -1367,6 +1381,7 @@ impl StatusTracker {
         if !self.hold_immediate {
             self.last_approval = None;
         }
+        self.sent_mission_warning = warning.is_some();
         self.sent = Some(desired.clone());
         Some(PoolEvent::SessionStatus {
             session_id: self.session_id.clone(),
@@ -3073,7 +3088,7 @@ mod tests {
             let mut tracker = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
             tracker.set_base(Status::idle());
             let observe = |t: &mut StatusTracker, s| {
-                t.observe_mission_idle(at(s), start, true, || saved);
+                t.observe_mission_idle(quiet(start, Duration::from_secs(s)), start, true, || saved);
                 status_event(t.poll(at(s), s, false))
             };
             assert_eq!(
@@ -3108,15 +3123,75 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_idle_report_cannot_count_a_working_unknown_or_blocked_screen() {
+        let start = Instant::now();
+        let mut t = StatusTracker::new(SessionId("mission".into()), start, Pace::default());
+        t.set_base(Status::idle());
+        for frame in [
+            turn(start, Duration::from_secs(7200)),
+            drafted(start, Duration::from_secs(7200)),
+            Observed {
+                clear_to_submit: false,
+                ..quiet(start, Duration::from_secs(7200))
+            },
+        ] {
+            t.observe_mission_idle(quiet(start, Duration::ZERO), start, true, || false);
+            // A native Idle can outlast the screen that reported it.
+            t.observe_mission_idle(frame, start, true, || panic!("no current idle editor"));
+            t.observe_mission_idle(quiet(start, Duration::from_secs(7201)), start, true, || {
+                panic!("fresh idle")
+            });
+            assert!(t.is_idle());
+            t.forget_base();
+            t.set_base(Status::idle());
+        }
+    }
+
+    #[test]
+    fn a_reset_withdraws_only_the_idle_mission_error() {
+        let start = Instant::now();
+        for mission in [true, false] {
+            let mut t = StatusTracker::new(SessionId("mission".into()), start, Pace::default());
+            if mission {
+                t.set_base(Status::idle());
+                for s in [0, 7200] {
+                    t.observe_mission_idle(
+                        quiet(start, Duration::from_secs(s)),
+                        start,
+                        true,
+                        || false,
+                    );
+                }
+            } else {
+                t.set_base(Status::needs_you(AttentionKind::Error, "client error"));
+            }
+            let at = |s| start + Duration::from_secs(s);
+            assert!(t.poll(at(7200), 7200, false).is_none());
+            let (_, Some(alert)) = status_event(t.poll(at(7201), 7201, false)).unwrap() else {
+                panic!("expected a published error")
+            };
+            assert_eq!(alert.kind, AttentionKind::Error);
+            t.forget_base();
+            assert_eq!(
+                status_event(t.poll(at(7202), 7202, false)),
+                mission.then_some((SessionActivity::Working, None))
+            );
+            assert!(t.poll(at(7203), 7203, false).is_none());
+        }
+    }
+
+    #[test]
     fn a_late_checkpoint_is_observed_without_reading_a_file_on_every_tick() {
         let start = Instant::now();
         let at = |s| start + Duration::from_secs(s);
         let mut t = StatusTracker::new(SessionId("pass".into()), start, Pace::default());
         t.set_base(Status::idle());
-        t.observe_mission_idle(start, start, true, || panic!("fresh idle"));
+        t.observe_mission_idle(quiet(start, Duration::ZERO), start, true, || {
+            panic!("fresh idle")
+        });
         t.poll(start, 0, false);
         for s in [1800, 1859, 1860] {
-            t.observe_mission_idle(at(s), start, true, || {
+            t.observe_mission_idle(quiet(start, Duration::from_secs(s)), start, true, || {
                 assert_ne!(s, 1859);
                 s == 1860
             });
@@ -3134,7 +3209,9 @@ mod tests {
         ));
         t.forget_base();
         t.set_base(Status::idle());
-        t.observe_mission_idle(at(1862), start, true, || panic!("new screen"));
+        t.observe_mission_idle(quiet(start, Duration::from_secs(1862)), start, true, || {
+            panic!("new screen")
+        });
         assert_eq!(
             status_event(t.poll(at(1862), 1862, false)),
             Some((SessionActivity::Idle, None))
@@ -3149,24 +3226,37 @@ mod tests {
         t.set_base(Status::idle());
         t.poll(start, 0, false);
         for s in [0, 1799, 7200] {
-            t.observe_mission_idle(at(s), start, s != 7200, || panic!("not due"));
+            t.observe_mission_idle(
+                quiet(start, Duration::from_secs(s)),
+                start,
+                s != 7200,
+                || panic!("not due"),
+            );
             assert!(t.poll(at(s), s, false).is_none());
         }
         for s in [7201, 7500] {
-            t.observe_mission_idle(at(s), start, true, || panic!("too soon after a pause"));
+            t.observe_mission_idle(quiet(start, Duration::from_secs(s)), start, true, || {
+                panic!("too soon after a pause")
+            });
             assert!(t.poll(at(s), s, false).is_none());
         }
-        t.observe_mission_idle(at(7501), start, true, || false);
+        t.observe_mission_idle(quiet(start, Duration::from_secs(7501)), start, true, || {
+            false
+        });
         assert!(t.poll(at(7501), 7501, false).is_none());
         assert!(t.poll(at(7502), 7502, false).is_some());
         t.set_hold_immediate(Some(Status::needs_you(AttentionKind::Permission, "Allow?")));
-        t.observe_mission_idle(at(7503), start, true, || panic!("permission pending"));
+        t.observe_mission_idle(quiet(start, Duration::from_secs(7503)), start, true, || {
+            panic!("permission pending")
+        });
         let (_, Some(request)) = status_event(t.poll(at(7503), 7503, false)).unwrap() else {
             panic!("missing permission request")
         };
         assert_eq!(request.kind, AttentionKind::Permission);
         t.set_hold(None);
-        t.observe_mission_idle(at(7510), start, true, || panic!("fresh idle"));
+        t.observe_mission_idle(quiet(start, Duration::from_secs(7510)), start, true, || {
+            panic!("fresh idle")
+        });
         assert_eq!(
             status_event(t.poll(at(7510), 7510, false)),
             Some((SessionActivity::Idle, None))

@@ -374,8 +374,8 @@
   "mission.idle": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared docs/missions.md with the idle observer, poll order, swap conditions, and Codex footer. cargo test --workspace passed supplied-clock boundary, late checkpoint, warning withdrawal, capacity wait, and permission cases. bash scripts/long-tests.sh switched a disposable Antigravity Mission to Codex. A question and an unsent draft prevented checkpoint exit. The empty prompt released it. All four vapor-vt Kani proofs passed.",
-    "fingerprint": "bc0ccc99f775f1db60f45fd312cff5d3a54c3b93755e8e3707530fef6b413535"
+    "evidence": "Compared the manual to the idle observer, swap conditions, and Codex footer. Two failing regressions passed after requiring a current empty prompt and retiring the wrapper’s own warning on a terminal reset. The supplied-clock cases cover both thresholds, contradictory work, an unreadable editor, capacity wait, permissions, and resumption. The long terminal test switched a disposable Mission from Antigravity to Codex, waited for a question and draft, and exited at the empty prompt. Four vapor-vt Kani proofs passed.",
+    "fingerprint": "6aff723fc9c09d2ba213a82246889a2c6411e702db5a436a44500a3d5a58a4cb"
   },
   "mission.private": {
     "assessment": "supported",
@@ -470,7 +470,7 @@
   "pool.ranking": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Source at 9a593e89 with the complete SELECT_ACCOUNT_PLUGIN_TIMEOUT line in state.rs. The 2,000 ms edit still breaks this claim and the neighboring timeout does not. A disposable Rust fixture linked against vapor-core checked both input orders and strategies at 35%, 89%, 89.99%, and 90%, healthy and degraded choices, reset times, active sessions, missing readings, and all five README launch cases. The ledger rejected held, unknown, foreign, and capped suggestions. Traced the 1,000 ms shared wait through state.rs and plugins.rs.",
+    "evidence": "Source at 9a593e89 with the complete plugin timeout declaration at state.rs line 109. The 2,000 ms edit still breaks this claim and the neighboring timeout does not. A disposable Rust fixture linked against vapor-core checked both input orders and strategies at 35%, 89%, 89.99%, and 90%, healthy and degraded choices, reset times, active sessions, missing readings, and all five README launch cases. The ledger rejected held, unknown, foreign, and capped suggestions. Traced the 1,000 ms shared wait through state.rs and plugins.rs.",
     "fingerprint": "e9f07a2c558030a70addec34d2e42b7cbda7c3e79c4b32205c3b9aaa44a332fe"
   },
   "pro.monthly": {
