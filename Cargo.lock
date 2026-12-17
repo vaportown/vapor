@@ -4837,6 +4837,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nix",
+ "portable-pty",
  "proptest",
  "ring",
  "rusqlite",
