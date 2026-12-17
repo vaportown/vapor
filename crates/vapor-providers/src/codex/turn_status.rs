@@ -235,14 +235,27 @@ impl Forms {
         let Some(id) = id.as_str() else {
             return;
         };
-        let Some(Call::Native(form)) = self.calls.get_mut(id) else {
+        let Some(call) = self.calls.get_mut(id) else {
             return;
         };
         if !successful_record(row) {
             self.replies.withhold(id.to_owned());
-        } else if let Some(data) = decoded(data) {
-            self.replies
-                .answer(id.to_owned(), form, &data, crate::questions::Format::Codex);
+            return;
+        }
+        let Some(data) = decoded(data) else {
+            return;
+        };
+        match call {
+            Call::Native(form) => {
+                self.replies
+                    .answer(id.to_owned(), form, &data, crate::questions::Format::Codex)
+            }
+            // An acknowledgement can veto delivery, but can never
+            // supply an answer or undo an earlier refusal.
+            Call::Async(_) if !crate::questions::available(&data) || data["accepted"] == false => {
+                self.replies.withhold(id.to_owned());
+            }
+            _ => {}
         }
     }
 

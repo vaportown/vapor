@@ -1703,6 +1703,58 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
+        // spec[verify session.rotation.at-limit]
+        #[test]
+        fn a_rejected_form_cannot_be_reopened_by_a_replayed_reply(
+            cancelled in any::<bool>(), delayed in any::<bool>(),
+            string_output in any::<bool>(), answer in "[A-Z]{5,12}",
+            repeats in 1..5usize,
+        ) {
+            let call = |id: &str| json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":id,"arguments":{"questions":[{"title":"Target?"}]}}});
+            let reply = |id: &str, choice: &str| {
+                let data = json!([{"questionItemId":json!(["request_user_input_async",id,0]).to_string(),"question":"Target?","answer":choice}]);
+                json!({"type":"event_msg","payload":{"type":"user_message","message":format!("<send_user_message_question_reply>{data}</send_user_message_question_reply>")}})
+            };
+            let accepted = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":{"accepted":true}}});
+            let mut failed = accepted.clone();
+            if cancelled {
+                failed["payload"]["cancelled"] = json!(true);
+            } else {
+                failed["payload"]["output"] = json!({"accepted":false});
+            }
+            if string_output {
+                failed["payload"]["output"] = json!(failed["payload"]["output"].to_string());
+            }
+            for failure in [
+                failed,
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"{\"accepted\":true,\"isSecret\":true}"}}),
+            ] {
+                let mut events = vec![call("a"), call("b"), reply("b", "Desktop")];
+                if !delayed {
+                    events.push(failure.clone());
+                }
+                for _ in 0..repeats {
+                    events.push(accepted.clone());
+                    events.push(reply("a", &format!("choice-{answer}")));
+                }
+                if delayed {
+                    events.push(failure);
+                }
+                events.push(json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","last_agent_message":"Ready."}}));
+                let log = lines(&events);
+                let turn = codex_completed_turn(&log).unwrap();
+                prop_assert!(turn.has_pending_question);
+                for turns in [
+                    turn.recent_turns,
+                    crate::codex::extract_public_turns(&log, 20),
+                ] {
+                    let text = turns.into_iter().map(|t| t.text).collect::<String>();
+                    prop_assert!(!text.contains("choice-"));
+                    prop_assert_eq!(text.matches("Desktop").count(), 1);
+                }
+            }
+        }
+
         #[test]
         fn work_after_a_completion_takes_precedence_over_the_previous_answer(
             prompt in "[a-zA-Z0-9 ]{1,32}",

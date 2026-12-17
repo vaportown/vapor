@@ -140,6 +140,13 @@
       "expect": ["health.recovery", "rotation.handoff"],
       "expectBroken": []
     },
+    "health.recovery-rejected-form": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": " || data[\"accepted\"] == false",
+      "after": " || false",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
     "health.recovery-reserve-choices": {
       "path": "crates/vapor-core/src/followup.rs",
       "before": "remaining = remaining.checked_sub(text.chars().count())?;",

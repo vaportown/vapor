@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed 0.7.50 delivery, follow-up, turn readers and local Health. A 94-second delayed terminal reply confirmed one switch and one recap with confirmed_late 1, followed by one review and one follow-up. An unrelated reply stayed unconfirmed. Tests cover replayed markers after 512 KiB and 2 MiB results, an unanswered form, a missing answer, provisional write order, attempt counts across retries, timing, denominators, attribution and matched builds.",
-    "fingerprint": "8706898ac0a486b88e29703a683537547f29ea439e585b72811a5817ae5f90c5"
+    "evidence": "Checked handoff and follow-up readers against local Health and the comparison rules. In isolated terminals a delayed 94-second reply confirmed one switch, one late recap, one review and one follow-up. An unrelated reply left the miss. Replayed starts and ends around 512 KiB and 2 MiB results, a missing answer, reviewer retries, unanswered forms, and oversize choices. Confirmed that a replay kept its original time and identity. Checked attribution, denominators, retry counts, provisional write order and matched build comparisons.",
+    "fingerprint": "baee227f7e32421605b2fd3329be4a38de8ddcbd596eba4f7c0746683e6542b7"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "CI 49982721683 measured 25,230,256 bytes for ARM64 musl, so the combined cap is 24.25 MiB. Checked all four rows and the 6.25 MiB Trail limit against both archive test paths and runtime-sizes.py. On each target, a hard-linked CLI and daemon with a separate plugin host passed at all three caps and failed for an extra byte in the image, total or Trail. Both release_limits tests passed.",
-    "fingerprint": "a7db2c5c4ef54a82a3cc7aadff60e8468b7150d74e17f049a9077c5dba44e620"
+    "evidence": "Checked all four releaseTargets against the guide and the separate 6.25 MiB Trail limit. CI run 49985412952 measured 28058936 bytes for the GNU executables and 26.768288 MiB in Fast. The prescribed sync set the GNU ceiling to 27 MiB. The ARM64 Linux archive is covered by the 24.25 MiB limit on main. Ran cargo test -p vapor --test release_limits and traced package-only and full archive tests through runtime-sizes.py. With a hard-linked CLI and daemon and a distinct host, all four exact fits passed and twelve one-byte excesses failed.",
+    "fingerprint": "ef40b27e9b4e38c7715d3b9fda4df1dd85662f946d437b605076e2f13b0564f0"
   },
   "release.shares": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked the 0.7.50 stage, Claude and Codex readers against the README table, image caption and guide. The build_handoff and oversized rollout tests preserve the 20-entry bound, skip records over 2 MiB and keep the original watermark separate from a staged copy. Codex skips that copy for Claude. Antigravity passes up to 80 terminal lines and leaves its log behind. Replayed mixed answer events retained 24 choices once across the bounded public history. Private and unrelated tool fields stayed out.",
-    "fingerprint": "64ab60aab8d539a2e1c6c8a6c8989ea6439cec5a91852aec9da24140ee9cb952"
+    "evidence": "Read the staging, Codex and Claude Code paths against the guide, caption and table. Replayed public replies, repeated starts and completions, unlabelled answers, conflicting choices and 24 distinct answers in a 20-entry history. Checked both log orders when only one copy was private. Native and asynchronous forms kept only matching public choices. The source watermark stays separate from a staged Codex copy. A switch to Claude Code skips that copy. Antigravity supplies up to 80 terminal rows and leaves its log behind.",
+    "fingerprint": "065bdbcc55cc4c60ff83f21e86679a721df30610ebc94f44ec281af35cf1d27b"
   },
   "rotation.opus": {
     "assessment": "supported",
