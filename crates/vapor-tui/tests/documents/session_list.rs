@@ -156,15 +156,18 @@ fn local_commands_stay_with_the_selected_working_turn() {
         "provider":"codex","id":"11111111-2222-4333-8444-555555555555","account_id":"codex:fixture"
     }));
     let mut state = compact_sessions(vec![row.clone()]);
+    // The task carries a host path. Its local profile needs a drive on Windows.
+    let profile = std::path::absolute("fixture").unwrap();
     state.update_snapshot(serde_json::from_value(serde_json::json!({
         "generated_at_secs":21,"metadata":{},
-        "accounts":[{"id":"codex:fixture","label":"Local","provider":"codex","config_dir":"/private/fixture",
+        "accounts":[{"id":"codex:fixture","label":"Local","provider":"codex","config_dir":profile,
             "readiness":"ready","active_sessions":1,"active_frontier_sessions":1,"supports_images":true}],
         "leases":[{"account_id":"codex:fixture","host_id":"studio","provider":"codex","token":7,
             "session_id":"wrapper","tier":"frontier","acquired_at_secs":12,"expires_at_secs":45}]
     })).unwrap());
     state.set_terminal_width(110);
     let read = state.begin_tool_read("studio").unwrap();
+    assert_eq!(read.profile, profile);
     state.finish_tool_read(&read, Some(2));
     let wide = checkpoint(&state, 110, "local-command-count.svg");
     assert_eq!(wide.matches("Running commands ×2").count(), 2, "{wide}");

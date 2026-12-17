@@ -225,7 +225,7 @@ mod tests {
     fn fixture() -> (TuiState, TaskRecord) {
         let account = "codex:fixture";
         let pool = serde_json::from_value(json!({"generated_at_secs":11,
-            "accounts":[{"id":account,"label":"Local","provider":"codex","config_dir":"/private/profile","readiness":"ready",
+            "accounts":[{"id":account,"label":"Local","provider":"codex","config_dir":std::path::absolute("profile").unwrap(),"readiness":"ready",
                 "active_sessions":1,"active_frontier_sessions":1,"supports_images":true}],
             "leases":[{"token":7,"account_id":account,"host_id":"local","session_id":"wrapper","provider":"codex",
                 "tier":"frontier","acquired_at_secs":1,"expires_at_secs":19}],"metadata":{}})).unwrap();
@@ -307,6 +307,15 @@ mod tests {
         assert!(s.counted_activity(&task).is_none());
     }
 
+    #[test]
+    fn a_relative_profile_cannot_authorize_a_tool_read() {
+        let (mut state, _) = fixture();
+        let read = state.begin_tool_read("studio").unwrap();
+        assert!(read.profile.is_absolute());
+        state.change_pool(|p| p.accounts[0].config_dir = Some("profile".into()));
+        assert!(state.begin_tool_read("studio").is_none());
+    }
+
     // spec[verify session.live.freshness]
     #[test]
     fn tool_counts_retire_on_contact_or_identity_changes_even_after_returning() {
@@ -338,7 +347,8 @@ mod tests {
                     s.change_pool(|p| p.leases[0].token.0 += 1);
                 }
                 "profile" => {
-                    s.change_pool(|p| p.accounts[0].config_dir = Some("/replacement".into()));
+                    let other = std::path::absolute("replacement").unwrap();
+                    s.change_pool(|p| p.accounts[0].config_dir = Some(other.display().to_string()));
                 }
                 "clock" => {
                     s.change_pool(|p| p.generated_at_secs = 19);
