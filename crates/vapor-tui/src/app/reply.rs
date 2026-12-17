@@ -57,6 +57,7 @@ pub(crate) struct Reply {
     // Buffered keys must not cancel a new selection or steer a turn
     // discovered by the preceding key until the change is visible.
     painted: Cell<bool>,
+    checked_steering: bool,
     focused: bool,
     width: Cell<u16>,
 }
@@ -71,6 +72,7 @@ impl Reply {
     fn start(&mut self, operation: InputRequest) -> Option<TuiAction> {
         let operation = Arc::new(operation);
         self.painted.set(false);
+        self.checked_steering = false;
         self.pending = Some(Arc::clone(&operation));
         self.active.notice = None;
         Some(TuiAction::SessionInput(operation))
@@ -153,6 +155,7 @@ impl Reply {
         match self.offer.as_ref() {
             Some(a) if a.idle => "Enter reply · Esc keep",
             Some(a) if a.steer_turn.is_some() => "F7 steer · Enter queue",
+            Some(_) if self.checked_steering => "Can't steer · Enter queue",
             Some(_) => "Enter queue · F7 check",
             None => "Unavailable · Enter retry",
         }
@@ -292,6 +295,18 @@ impl TuiState {
                 &["Enter check", "Esc back"]
             });
         }
+        if reply.checked_steering
+            && reply
+                .offer
+                .as_ref()
+                .is_some_and(|o| !o.idle && o.steer_turn.is_none())
+        {
+            return Some(if reply.has_others() {
+                &["F7 recheck", "F6 switch", "Esc keep draft"]
+            } else {
+                &["F7 recheck", "Esc keep draft"]
+            });
+        }
         reply
             .has_others()
             .then_some(&["F6 switch", "Esc keep draft", "Tab grid", "Ctrl+Z undo"])
@@ -402,7 +417,9 @@ impl TuiState {
             // A check can reveal a later turn. Only another explicit press
             // can send the preserved draft to the newly displayed turn.
             reply.offer = None;
-            return reply.start(InputRequest::Read(subject));
+            let action = reply.start(InputRequest::Read(subject));
+            reply.checked_steering = true;
+            return action;
         }
         if offer.target.subject != subject || (steering && !reply.painted.get()) {
             return None;
@@ -522,7 +539,11 @@ impl TuiState {
                     Phase::Refused | Phase::Cancelled | Phase::Expired => {
                         reply.active.submitted = None;
                         reply.offer = None;
-                        reply.active.notice = Some("Not sent · Enter reconnect");
+                        reply.active.notice = Some(match receipt.phase {
+                            Phase::Cancelled => "Cancelled · Enter reconnect",
+                            Phase::Expired => "Expired · Enter reconnect",
+                            _ => "Not sent · Enter reconnect",
+                        });
                     }
                 }
             }
@@ -550,8 +571,8 @@ impl TuiState {
         {
             let current = reply.before.len() + 1;
             let count = current + reply.after.len();
-            let next = if reply.can_add() { " · ↓ add" } else { "" };
-            position = format!("Queued {current}/{count}{next} · ^X cancel");
+            let next = if reply.can_add() { "↓ add" } else { "·" };
+            position = format!("Queued {current}/{count} {next} Ctrl+X cancel");
             &position
         } else {
             reply.hint()

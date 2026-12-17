@@ -492,7 +492,9 @@ fn steer_only_the_advertised_turn_and_keep_the_correction_on_refusal() {
     state.finish_session_input(&check, Some(InputResponse::Offer(offer.clone())));
     let unavailable = checkpoint(&state, 32, "reply-steer-unavailable.svg");
     assert!(
-        !unavailable.contains("F7 steer") && unavailable.contains("Use the second mirror"),
+        unavailable.contains("Can't steer")
+            && unavailable.contains("F7 recheck")
+            && unavailable.contains("Use the second mirror"),
         "{unavailable}"
     );
     let Some(TuiAction::SessionInput(check)) = state.handle_key(KeyCode::F(7)) else {
@@ -650,7 +652,10 @@ fn follow_ups_keep_their_own_receipts_and_one_editable_draft() {
     state.finish_session_input(&check, receipt(&second, Phase::Cancelled));
     let stopped = checkpoint(&state, 32, "follow-up-cancel.svg");
     assert!(
-        stopped.contains("Then check") && stopped.contains("F6") && !stopped.contains("Keep this"),
+        stopped.contains("Then check")
+            && stopped.contains("Cancelled")
+            && stopped.contains("F6")
+            && !stopped.contains("Keep this"),
         "{stopped}"
     );
     let read = input(state.handle_key(KeyCode::F(6)));
