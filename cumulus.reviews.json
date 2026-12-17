@@ -169,9 +169,9 @@
   },
   "health.approval-retention": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "capture.rs 5483d350 on 062de4a2 protects the latest 1,024 rows by class. The SQLite tests filled 8,192 slots, crossed 1,025 approvals, completed an older request, expired it, and invalidated writes on opt-out. The preceding writer trims by sequence alone.",
-    "fingerprint": "acf7cdd5fab3d55ff06c4f0f0aecbc061086cbacc271eb77d5611ad9d7bafff3"
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.48 recovery patch, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
+    "fingerprint": "2626d28ae6ce617b34c18bb55343ececd96f52411987cf2775ef669da2ccf107"
   },
   "health.approval-route": {
     "assessment": "supported",
@@ -193,9 +193,15 @@
   },
   "health.native-approval": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "vapord approvals.rs 9f57c26e on 062de4a2. Both synthetic clients approved by local rule and judge without a PTY write. With 80 seconds configured, each 62-second reply handed off at 55 seconds. Cancellation stopped the judge and each follow-up succeeded. The shared-deadline test bounded the third judge after two silent attempts.",
-    "fingerprint": "0072413aaf74c1ed7d9569bba7b33debc4fe51f43da33f674d9df0e8c886dcba"
+    "date": "2026-12-17",
+    "evidence": "The prior 9f57c26e hook exercise on 062de4a2 covered both clients, local rules, judge decisions, 62-second replies with an 80-second timeout, cancellation and a fresh request. I rechecked the unchanged deadline and shared-judge paths with the native hook, late result, cancellation and silent-judge tests. The endpoint credited one approval and no terminal timings. I repeated the consent case 512 times. With the sole worker busy, the queued write finished before drain returned. Two stalled writes consumed one 750 ms deadline in paused time.",
+    "fingerprint": "afee7456f702858303d1cff23506db121faa69f8753434e8b20dbac1d55c2a61"
+  },
+  "health.recovery": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "A cleared editor stayed unconfirmed. A question took priority then restored the warning, and a late matching response confirmed delivery without a second paste. Private replays with three clients saw two limits, two recaps and one follow-up after an outage. A tool, unanswered form or unknown event before the second limit withheld review. Tests checked missing request times, error rates, saved context and a regression with 21 matches per build. The exact interrupted_recap line protects the review transfer. Removing it broke the claim in the edit test.",
+    "fingerprint": "2199ec325d0549d51519207b2a3e1d91971a9942f769845c9f050623d38bc6b9"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -319,9 +325,9 @@
   },
   "mission.checkpoint": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Verified docs/missions.md and crates/vapor/src/guide.md against crates/vapor/src/swap.rs and checkpoint_reminder.rs; AutoFollowup is disabled on Mission runs and yields composer ownership to checkpoint_reminder; cargo test --workspace and scripts/long-tests.sh passed.",
-    "fingerprint": "d1ac4e55e9f779730c0b94c488758ae383a18e0c86fb31927803e5fc8e017528"
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.48 recovery patch, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
+    "fingerprint": "3303732d2580ecb03e81370391fa9c992ef7a9bd5872de6f90442149a6ad94de"
   },
   "mission.commands": {
     "assessment": "supported",
@@ -487,9 +493,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Vapor 0.7.46 with measured limits from run 49930751291. Both release_limits tests passed. The release table agrees with all four target pairs and the 6.25 MiB Trail limit. Both release modes use the same archive check. An isolated archive with hard-linked command names and a separate plugin host passed. Copies, a linked helper, an oversized image, an oversized combined install, and a Trail over its own limit were rejected. The second sync dry run found all measured targets covered.",
-    "fingerprint": "1a387e809ae8d45eaa13067139d59a256445c7f88fec301d48cfeec773e9f539"
+    "date": "2026-12-17",
+    "evidence": "I compared all four releaseTargets and Trail with the guide and runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed at each cap and failed at one byte over for each image, total and Trail. Both release_limits tests passed. CI 49937595510 measured 30,409,088 bytes for the x86-64 musl total. After #570, CI 49944228448 measured GNU, Apple and musl images of 21,249,192, 16,262,960 and 22,557,760 bytes. CI 49953036345 measured 22,027,024 bytes for the Apple silicon native total. The repository script updated only exceeded caps.",
+    "fingerprint": "5df8f74c603c8ab9bd6c0e75ff29d4e3e619b9bbc56950e4fb8fb2fec83cd005"
   },
   "release.shares": {
     "assessment": "supported",
@@ -523,15 +529,15 @@
   },
   "rex.recovery": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Reviewed crates/vapor/src/rex/recovery/recorder.rs after tagging ready-channel observations with a follow generation and draining stale pre-follow observations inside Recorder::follow. Checkpoint format, OSC 7577 reporting, idle vs working continuation, and recovery opt-in behavior remain unchanged. Verified via cargo test --workspace (including rex::recovery unit tests) and bash scripts/long-tests.sh pty daemon_api; full Rex server crash/upgrade replay remains unchanged since abccabee.",
-    "fingerprint": "a5431e6aa8cb307711be7d8ee505a79cc2a62d10bdfeaf36663bcaf2cd70cff4"
+    "date": "2026-12-17",
+    "evidence": "I checked the recorder and launch gate. On an isolated Rex server, working and idle synthetic clients restored with a delayed service. Only working clients got a prompt. A lost wrapper opened a background tab and retained the old draft and focus. After losing the layout, the test recovered each conversation once. Normal exits, closed panes and opt-out stayed closed. An upgrade from the 0.7.35 service restored all three conversations without an automatic prompt.",
+    "fingerprint": "42d61cc5991319f64f00b21a60fcbb5005ee81fa7a6625385bd7a245b8d74aa7"
   },
   "rotation.handoff": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "I traced the 80-line screen copy, the 20-message Claude Code and Codex filters, and the oversized record guard. At antigravity.rs 85a149877279 the adapter kept the public request and answer only on an exact ongoing handoff, plus the visible edit. A different request inherited neither. The JSON omitted native log text, path, and watermark. Recap and resume prompts matched the saved files.",
-    "fingerprint": "cb2668ca194ef64af89bd2f06d0499ff7d778fe29e89817966f3aff02bb9778c"
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.48 recovery patch swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
+    "fingerprint": "abc8b3801e969dc43a45977cdd3c09c35db37b012141e00623df0130ddb0f3df"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -541,15 +547,15 @@
   },
   "rotation.order": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "At swap.rs 5452713df19c and interrupted.rs 05a05614d6ea I traced the original check after admission. An append or a newly opened log with fresh work kept Antigravity active across redraws. A late writer with a completed earlier step permitted a second check and one switch. The parser rejected running and failed steps, and a timestamp overlapping the notice. Tests covered seconds and one, two, three, and six fractional digits. I also tested stale IDs and conflicting writers.",
-    "fingerprint": "616e1ea68cc83493cc6f3742d88246827b68978fe7b625fe5dad3fd17555598a"
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.48 recovery patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
+    "fingerprint": "a21cc48e7ac90bf82ae254e10346470952ad0293bd22a7dcd5bf2dba8b73c95b"
   },
   "rotation.pane": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "For 0.7.42 I checked the three spawn directories and the terminal tests for a handoff, a repeated lease, and a pool out of capacity. The replacement used the session folder and terminal. An exhausted pool left the original in place until another harness had room.",
-    "fingerprint": "72da661ea5eba293a8d4b1759caab51d0b139bae7595359eff4734a4e19bd822"
+    "date": "2026-12-17",
+    "evidence": "For 0.7.48 I compared the three spawn directories and replayed a repeated lease, a reset and a new harness. A harness added between the failed lease and the wait notice used to be missed. Capturing the pool before selection made that case and an arrival after the notice switch once, keeping the pane. An unchanged pool and a failed lookup preserved the last sample. A 23-second test socket outage left the original running. After restoration and new capacity the session sent one recap and one follow-up.",
+    "fingerprint": "cf2377989a884f6b2956ebb23961d540637552d7e98e84bd4c6c7c7bb099ed07"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -559,21 +565,21 @@
   },
   "rotation.signals": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "On eafc0dfd plus the 0.7.44 changes, classify.rs and antigravity_screen.rs require the full notice, reset time, and error ID above a blank editor. The byte split properties, interrupted log tests, and PTY tests for the 54-column refusal, draft, and new input passed. A log record alone cannot start a switch. A new notice above either a draft or blank prompt cancels the retry even when the footer changes or disappears. All four Kani checks passed.",
-    "fingerprint": "d431117a03ea981f05f363e56771529419732785b0d875b49c62764478aa52f1"
+    "date": "2026-12-17",
+    "evidence": "The 0.7.48 screen and log parsers agreed with the guide on Antigravity. A wrapped refusal at an empty prompt switched. A draft, a quote or a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup message, an immediate refusal and split menus. Down and a numeric menu choice left the client in place. After Escape the same digit submitted at the editor could start a fresh switch without a spinner.",
+    "fingerprint": "2a7005de5f42ecccc0b51dc3a714ce57decce5965a15d879d423931ebde29d34"
   },
   "routing.threshold": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "crates/vapor-core/src/ranking.rs, proofs/VaporProofs/Ranking.lean; cargo test -p vapor --lib readme_claude_launch (passed), cargo test -p vapor-core (326 passed), proofs/check.sh (passed): 90% 5-hour demotion and 80% weekly Frontier thresholds are unchanged.",
-    "fingerprint": "5e0d01dd135455d9b2412b5cf55eecf122700dd4c557917c7f1d6faadbbf84ce"
+    "date": "2026-12-17",
+    "evidence": "I traced the 0.7.48 lease request to default and Mission routing. The readme_claude_launch test and ranking and lease properties passed. At 89% A won and at 90% B won on both strategies. With a 10-fuel reserve B took Frontier at 79% weekly use and A took it at 80%. With the default reserve the latter case chose B on Standard.",
+    "fingerprint": "0806d51605603739b38ebd939216079400ad3ea433c0f6218beeefeb9856883b"
   },
   "session.continuation": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.44 tree, interrupted.rs keeps the 15-second first wait, 30-minute cap, and 12 attempts per six hours. The workspace policy tests, 64 autopilot tests, and PTY tests for changed input and disabled automatic continuation passed. The same Antigravity conversation can take one Opus turn on a quota notice outside that timed retry.",
-    "fingerprint": "ba4d0bafdf0ed2f151d42a19ca042f8e3e85be81319d3ef835fc71465d23aaad"
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.48 recovery patch interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
+    "fingerprint": "04f02156aa15630e669f9afe7ffd066acf2b06b2b4fca734744ddf695580a13d"
   },
   "spaces.terminal": {
     "assessment": "supported",

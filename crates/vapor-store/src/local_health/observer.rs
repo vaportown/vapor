@@ -29,15 +29,15 @@ struct Entry {
 
 pub(super) enum WriteKind<'a> {
     Other,
-    SessionApproval {
+    SessionDecision {
         queued: Instant,
         closing: &'a OnceLock<Instant>,
     },
     NativeApproval,
 }
 
-// Time in the queue counts toward the approval limit. On shutdown, cap
-// every pending approval at the same deadline. A retry already in progress
+// Time in the queue counts toward the write limit. On shutdown, cap
+// approvals, switches and recovery observations at the same deadline. A retry already in progress
 // can use the remaining drain time, even if it started before shutdown.
 // spec[impl health.review.outcomes]
 pub(super) fn write_queued(
@@ -47,14 +47,14 @@ pub(super) fn write_queued(
     kind: WriteKind<'_>,
 ) {
     const DRAIN: Duration = Duration::from_millis(150);
-    const APPROVAL: Duration = Duration::from_millis(500);
+    const DECISION: Duration = Duration::from_millis(500);
     let mut step = Duration::from_millis(1);
     while let Err(error) = with_fault(&mut append) {
         let limit = match kind {
-            WriteKind::NativeApproval => APPROVAL,
-            WriteKind::SessionApproval { queued, closing } => {
-                closing.get().map_or(APPROVAL, |at| {
-                    APPROVAL.min(at.saturating_duration_since(queued) + DRAIN)
+            WriteKind::NativeApproval => DECISION,
+            WriteKind::SessionDecision { queued, closing } => {
+                closing.get().map_or(DECISION, |at| {
+                    DECISION.min(at.saturating_duration_since(queued) + DRAIN)
                 })
             }
             WriteKind::Other => DRAIN,
@@ -124,7 +124,9 @@ impl Development {
                         || entry.queued.elapsed(),
                         thread::sleep,
                         match entry.sample {
-                            Sample::Approval { .. } => WriteKind::SessionApproval {
+                            Sample::Approval { .. }
+                            | Sample::Switch { .. }
+                            | Sample::Recovery(_) => WriteKind::SessionDecision {
                                 queued: entry.queued,
                                 closing: &stop,
                             },

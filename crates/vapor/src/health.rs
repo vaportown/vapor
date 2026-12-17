@@ -11,8 +11,9 @@ use serde::Serialize;
 use std::fmt::Write;
 use vapor_os::host_health::HostHealth;
 use vapor_store::local_health::{
-    Comparison, Development, Distribution, Fraction, Interval, Metric, Report, ReviewCause, Scope,
-    Signal, UnreadableReason, WithdrawalEvent, WithdrawalStage, Work,
+    Comparison, Development, Distribution, Fraction, Interval, LimitSignal, Metric, RecoveryKind,
+    RecoveryOutcome, Report, ReviewCause, SavedContext, Scope, Signal, UnreadableReason,
+    WithdrawalEvent, WithdrawalStage, Work,
 };
 
 const USAGE: &str = "usage: vapor health [--json] [--session ID] [--mission ID] [--harness ID] [--model ID] [--client VERSION] | development on|off";
@@ -297,17 +298,128 @@ fn approval_change(change: &Comparison) -> Option<String> {
         Metric::AutoReviewLatency => ("Median approval time in Auto", " ms"),
         _ => return None,
     };
+    Some(comparison_line(change, name, suffix))
+}
+
+fn recovery_change(change: &Comparison) -> Option<String> {
+    let name = match change.metric {
+        Metric::LimitCheckProblem => "Limit check problems",
+        Metric::ResumeProblem => "Resume problems",
+        Metric::RecapProblem => "Recap problems",
+        Metric::TransientProblem => "Retry problems",
+        Metric::FollowupProblem => "Follow-up problems",
+        Metric::RecapReviewProblem => "Review problems after recap",
+        _ => return None,
+    };
+    Some(comparison_line(change, name, "%"))
+}
+
+fn comparison_line(change: &Comparison, name: &str, suffix: &str) -> String {
     let n = change.per_build;
     let signal = match change.signal {
-        Signal::TooFew => return Some(format!("{name}  Too few matched samples ({n} per build)")),
+        Signal::TooFew => return format!("{name}  Too few matched samples ({n} per build)"),
         Signal::Overlap => "ranges overlap",
         Signal::Review => "review",
         Signal::Improved => "improved",
     };
-    Some(format!(
+    format!(
         "{name}  {:.1}{suffix} to {:.1}{suffix} ({n} matched per build, {signal})",
         change.previous, change.current
-    ))
+    )
+}
+
+// spec[impl health.sample.evidence]
+fn recovery_text(text: &mut String, report: &Report) {
+    if report.current.recovery.is_empty() {
+        return;
+    }
+    let _ = writeln!(text, "Automatic recovery");
+    for (kind, row) in &report.current.recovery {
+        let label = match kind {
+            RecoveryKind::LimitCheck => "Limit check",
+            RecoveryKind::Resume => "Resume after switch",
+            RecoveryKind::Recap => "Recap after switch",
+            RecoveryKind::Transient => "Interrupted turn",
+            RecoveryKind::Followup => "Follow-up",
+            RecoveryKind::RecapReview => "Review after recap",
+            RecoveryKind::Question => "Client questions",
+        };
+        let _ = write!(text, "  {label}  ");
+        for (i, (outcome, count)) in row.outcomes.iter().enumerate() {
+            let name = match outcome {
+                RecoveryOutcome::Waiting => "waiting",
+                RecoveryOutcome::Retrying => "retry in progress",
+                RecoveryOutcome::Submitted => "submitted, awaiting confirmation",
+                RecoveryOutcome::Verified => "verified",
+                RecoveryOutcome::Started => "started",
+                RecoveryOutcome::Done => "finished",
+                RecoveryOutcome::NeedsPerson => "need you",
+                RecoveryOutcome::Cleared => "cleared",
+                RecoveryOutcome::Withdrawn => "withdrawn",
+                RecoveryOutcome::Withheld => "withheld",
+                RecoveryOutcome::Limited => "limited again",
+                RecoveryOutcome::Capped => "at cap",
+                RecoveryOutcome::Unconfirmed => "unconfirmed",
+                RecoveryOutcome::Unavailable => "review unavailable",
+                RecoveryOutcome::TimedOut => "timed out",
+                RecoveryOutcome::Failed => "failed",
+            };
+            let sep = if i == 0 { "" } else { ", " };
+            let _ = write!(text, "{sep}{count} {name}");
+        }
+        text.push('\n');
+        if !row.detected_by.is_empty() {
+            text.push_str("    First detected by  ");
+            for (i, (signal, count)) in row.detected_by.iter().enumerate() {
+                let name = match signal {
+                    LimitSignal::Picker => "picker",
+                    LimitSignal::Screen => "screen",
+                    LimitSignal::Transcript => "transcript",
+                };
+                let sep = if i == 0 { "" } else { ", " };
+                let _ = write!(text, "{sep}{name} {count}");
+            }
+            text.push('\n');
+        }
+        if !row.saved.is_empty() {
+            text.push_str("    Saved in handoff  ");
+            for (i, (saved, count)) in row.saved.iter().enumerate() {
+                let name = match saved {
+                    SavedContext::RequestAndAnswer => "request and answer",
+                    SavedContext::RequestOnly => "request only",
+                    SavedContext::AnswerOnly => "answer only",
+                    SavedContext::Neither => "neither",
+                };
+                let sep = if i == 0 { "" } else { ", " };
+                let _ = write!(text, "{sep}{name} {count}");
+            }
+            text.push('\n');
+        }
+        if row.retried > 0 {
+            let _ = writeln!(
+                text,
+                "    Confirmed after retry  {} of {}",
+                row.recovered_after_retry, row.retried
+            );
+        }
+        if row.problem.denominator > 0 {
+            let _ = writeln!(
+                text,
+                "    Problems including unconfirmed attempts  {}",
+                percent(&row.problem)
+            );
+        }
+        if row.confirmed_ms.count > 0 {
+            let _ = writeln!(
+                text,
+                "    Time to confirmation  {}",
+                latency(&row.confirmed_ms)
+            );
+        }
+    }
+    for line in report.comparisons.iter().filter_map(recovery_change) {
+        let _ = writeln!(text, "  {line}");
+    }
 }
 
 impl Snapshot {
@@ -674,6 +786,7 @@ impl Snapshot {
             "Time to continue  {}",
             latency(&switches.continued_ms)
         );
+        recovery_text(&mut text, &self.development);
         let _ = writeln!(
             text,
             "Dispatch failure rate  {}, {} unconfirmed, {} rejected",
@@ -1043,6 +1156,71 @@ mod tests {
 
     // spec[verify health.development.revisions]
     #[test]
+    fn recovery_separates_silent_submissions_from_decisions_and_human_input() {
+        let mut report = snapshot();
+        let current = &mut report.development.current;
+        current.observations = 11;
+        let saved = current.recovery.entry(RecoveryKind::Resume).or_default();
+        saved.attempts = 2;
+        saved.outcomes.insert(RecoveryOutcome::Submitted, 2);
+        saved.saved.extend([
+            (SavedContext::RequestAndAnswer, 1),
+            (SavedContext::Neither, 1),
+        ]);
+        let check = current
+            .recovery
+            .entry(RecoveryKind::LimitCheck)
+            .or_default();
+        check.attempts = 3;
+        check.outcomes.insert(RecoveryOutcome::Waiting, 3);
+        check
+            .detected_by
+            .extend([(LimitSignal::Picker, 1), (LimitSignal::Transcript, 2)]);
+        let row = current
+            .recovery
+            .entry(RecoveryKind::RecapReview)
+            .or_default();
+        row.attempts = 5;
+        row.outcomes.extend([
+            (RecoveryOutcome::Done, 1),
+            (RecoveryOutcome::NeedsPerson, 1),
+            (RecoveryOutcome::Submitted, 1),
+            (RecoveryOutcome::Unconfirmed, 1),
+            (RecoveryOutcome::Started, 1),
+        ]);
+        row.retried = 2;
+        row.recovered_after_retry = 1;
+        row.problem = Fraction {
+            numerator: 1,
+            denominator: 4,
+            percent: Some(25.0),
+        };
+        row.confirmed_ms = measured(250);
+        let question = current.recovery.entry(RecoveryKind::Question).or_default();
+        question.attempts = 1;
+        question.outcomes.insert(RecoveryOutcome::Cleared, 1);
+        let output = report.text();
+        assert!(output.contains("Review after recap  1 submitted, awaiting confirmation, 1 started, 1 finished, 1 need you, 1 unconfirmed"));
+        assert!(output.contains("First detected by  picker 1, transcript 2"));
+        assert!(output.contains("Saved in handoff  request and answer 1, neither 1"));
+        assert!(output.contains("Confirmed after retry  1 of 2"));
+        assert!(output.contains("Time to confirmation  250 ms median"));
+        assert!(output.contains("Problems including unconfirmed attempts  25.0% (1 of 4)"));
+        assert!(output.contains("Client questions  1 cleared"));
+        assert_eq!(output.matches("Problems including").count(), 1);
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(
+            json["development"]["current"]["recovery"]["resume"]["saved"]["neither"],
+            1
+        );
+        assert_eq!(
+            json["development"]["current"]["recovery"]["recap_review"]["outcomes"]["submitted"],
+            1
+        );
+    }
+
+    // spec[verify health.development.revisions]
+    #[test]
     fn auto_comparisons_keep_handoffs_separate_from_errors_and_omit_sparse_rates() {
         use vapor_store::local_health::Unit;
         let mut change = Comparison {
@@ -1085,8 +1263,14 @@ mod tests {
                 .unwrap()
                 .contains("50.0 ms to 5.0 ms")
         );
+        change.metric = Metric::RecapReviewProblem;
+        change.unit = Unit::FailurePercent;
+        assert!(recovery_change(&change).unwrap().contains("50.0% to 5.0%"));
+        change.signal = Signal::TooFew;
+        assert!(!recovery_change(&change).unwrap().contains('%'));
         change.metric = Metric::SwitchLatency;
         assert_eq!(approval_change(&change), None);
+        assert_eq!(recovery_change(&change), None);
     }
 
     // spec[verify health.review.outcomes]

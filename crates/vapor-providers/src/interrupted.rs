@@ -348,6 +348,9 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
                 if kind == FailureKind::UsageLimit {
                     return Some(failure);
                 }
+                if crate::claude::question_pending(transcript_tail) {
+                    return None;
+                }
                 latest = Some(failure);
             }
             // The client's own notes on the turn that ended.
@@ -457,6 +460,8 @@ fn codex_work_item(event: &Value) -> bool {
                 | "Reasoning"
                 | "Plan"
                 | "ContextCompaction"
+                | "RequestUserInput"
+                | "Extension"
         )
     )
 }
@@ -477,10 +482,16 @@ fn codex_response_work(item: &Value) -> bool {
 }
 
 /// Activity that invalidates an earlier failure, on the screen or in the log.
-fn codex_turn_activity(row: &Value) -> bool {
+pub(crate) fn codex_turn_activity(row: &Value) -> bool {
     let item = &row["payload"];
     match (row["type"].as_str(), item["type"].as_str()) {
         (Some("event_msg"), _) if codex_work_item(item) => true,
+        (Some("event_msg"), Some("item_started" | "item_completed"))
+            if item["item"]["type"] == "UserMessage" =>
+        {
+            true
+        }
+        (Some("event_msg"), Some("request_user_input")) => true,
         (
             Some("event_msg"),
             Some(
@@ -513,7 +524,7 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
     let mut bare_completion = false;
     // An error that no completion followed came after whatever is found before it.
     let mut loose_error = false;
-    let lines = rollout_tail.split('\n').rev();
+    let lines = rollout_tail.strip_suffix('\n')?.rsplit('\n');
     for line in lines.filter(|line| !line.trim().is_empty()) {
         // The first record of a tail can be cut short. Nothing before it is read.
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -664,6 +675,77 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
         return row["status"] == "DONE"
             && row["error"].is_null()
             && record_interval(&row["created_at"]).is_some_and(|time| time.end <= seen_ms);
+    }
+    false
+}
+
+/// A replacement can reach another limit while writing a recap. Keep the
+/// original review only for a dated, exact request followed by commentary
+/// alone. This cannot authorize replay of an interrupted task. Unknown rows,
+/// tool calls, new turns, questions and even an unphased reply close the path.
+// spec[impl session.rotation.at-limit]
+#[must_use]
+pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {
+    if !crate::stage::is_recap_prompt(prompt)
+        || !codex_turn_failure(tail)
+            .is_some_and(|f| f.kind == FailureKind::UsageLimit && f.at_ms > started_ms)
+        || crate::codex::turn_status(tail).waiting()
+    {
+        return false;
+    }
+    let mut latest = u64::MAX;
+    let mut ended = false;
+    let mut commentary = false;
+    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let Some(at) = record_ms(&row["timestamp"]) else {
+            return false;
+        };
+        if at < started_ms || at > latest {
+            return false;
+        }
+        latest = at;
+        let item = &row["payload"];
+        match (row["type"].as_str(), item["type"].as_str()) {
+            (Some("event_msg"), Some("token_count")) => {}
+            (Some("event_msg"), Some("error")) if !commentary && codex_usage_limit(item) => {}
+            (Some("event_msg"), Some("task_complete" | "turn_complete"))
+                if !commentary && !ended && item["last_agent_message"].is_null() =>
+            {
+                ended = true;
+            }
+            (Some("event_msg"), Some("agent_message"))
+                if item["phase"] == "commentary" && item["message"].is_string() =>
+            {
+                commentary = true;
+            }
+            (Some("response_item"), Some("message"))
+                if item["role"] == "assistant"
+                    && item["phase"] == "commentary"
+                    && item["content"].as_array().is_some_and(|parts| {
+                        !parts.is_empty()
+                            && parts
+                                .iter()
+                                .all(|p| p["type"] == "output_text" && p["text"].is_string())
+                    }) =>
+            {
+                commentary = true;
+            }
+            (Some("event_msg"), Some("user_message")) => {
+                return commentary && item["message"] == prompt;
+            }
+            (Some("response_item"), Some("message")) if item["role"] == "user" => {
+                return commentary
+                    && item["content"].as_array().is_some_and(|parts| {
+                        parts.len() == 1
+                            && parts[0]["type"] == "input_text"
+                            && parts[0]["text"] == prompt
+                    });
+            }
+            _ => return false,
+        }
     }
     false
 }
@@ -928,6 +1010,12 @@ pub fn antigravity_turn_failure(steps_text: &str) -> Option<TurnFailure> {
 /// treat an unfinished one as "not yet". Only a regular file is read, and a link is not
 /// followed. Bytes that are not UTF-8 are replaced rather than refused.
 pub fn read_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
+    read_tail_window(path, max_bytes).map(|(text, _)| text)
+}
+
+/// Report whether the read reached the beginning of the same open file.
+/// A later metadata query could instead see a shorter replacement.
+pub(crate) fn read_tail_window(path: &Path, max_bytes: usize) -> io::Result<(String, bool)> {
     if !fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -940,7 +1028,7 @@ pub fn read_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
     let mut bytes = Vec::new();
     if start == 0 {
         file.take(max_bytes).read_to_end(&mut bytes)?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return Ok((String::from_utf8_lossy(&bytes).into_owned(), true));
     }
     // One byte earlier, so a tail that begins exactly at a line's start keeps that line.
     file.seek(SeekFrom::Start(start - 1))?;
@@ -950,7 +1038,7 @@ pub fn read_tail(path: &Path, max_bytes: usize) -> io::Result<String> {
         Some(end) => &bytes[end + 1..],
         None => &[],
     };
-    Ok(String::from_utf8_lossy(whole).into_owned())
+    Ok((String::from_utf8_lossy(whole).into_owned(), false))
 }
 
 /// When a dropped turn is asked again, and when it is left alone.

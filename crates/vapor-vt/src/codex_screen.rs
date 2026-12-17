@@ -15,10 +15,10 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    contains_ci, display_width, ends_with_ci, eq_norm_str, eq_norm_words, hint_eq_clauses,
-    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char,
-    split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci,
-    strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
+    contains_ci, display_width, ends_with_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter,
+    hint_eq_clauses, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
+    norm_char, split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame,
+    strip_prefix_ci, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
 };
 
 const HEADING: &str = "Folder access";
@@ -726,7 +726,7 @@ pub fn codex_model_change_lines(lines: &[String]) -> bool {
 
 /// An approval can keep an unchanged editor visible underneath it. It can also
 /// sit in the other pane, where the combined lines no longer match the form.
-fn pane_has_dialog(lines: &[String]) -> bool {
+pub(crate) fn pane_has_dialog(lines: &[String]) -> bool {
     codex_model_change_lines(lines)
         || folder_question(lines).is_some()
         || dialog_above(lines, editor(lines).map_or(lines.len(), |e| e.row))
@@ -745,11 +745,7 @@ fn pane_has_dialog(lines: &[String]) -> bool {
 /// Whether a Codex prompt or approval owns the keyboard in either visible pane.
 /// Test this independently of a draft or an unrecognised screen layout.
 pub fn codex_dialog_visible(screen: &crate::VtScreen) -> bool {
-    let lines = screen.visible_lines();
-    if let Some((left, right, _)) = split_side_panes(&lines) {
-        return pane_has_dialog(&left) || pane_has_dialog(&right);
-    }
-    pane_has_dialog(&lines)
+    crate::client_dialog_lines(crate::ProviderKind::Codex, &screen.visible_lines()).is_some()
 }
 
 fn is_picker_footer(line: &str) -> bool {
@@ -828,59 +824,66 @@ fn labelled(row: &str, label: &str) -> bool {
 /// the account is out of quota. The picker alone also blocks the next turn.
 fn limit_advice(lines: &[String]) -> Option<Reading> {
     let bottom = lines.iter().rposition(|line| !is_blank(line))?;
-    let footer = is_picker_footer(lines[bottom].trim());
+    let footer = (bottom.saturating_sub(3)..=bottom)
+        .rev()
+        .find(|&at| crate::rows::eq_norm_hint_rows(&lines[at..=bottom], "enter select · esc back"));
     // A short terminal can end at the final choice. If there is room for
     // the key row, wait for it rather than acting on a partial repaint.
-    if !footer && (bottom + 1 != lines.len() || !ends_with_ci(lines[bottom].trim_end(), "again)")) {
-        return None;
-    }
-    let end = if footer { bottom } else { bottom + 1 };
-    let heading = (end.saturating_sub(16)..end)
-        .rev()
-        .find(|i| eq_norm_words(&lines[*i], ADVICE_HEADING))?;
-    let body = &lines[heading + 1..end];
-    let first_at = body.iter().position(|line| parse_choice(line).is_some())?;
-    let (question, choices) = body.split_at(first_at);
-    let [a, b, c, rest @ ..] = choices else {
-        return None;
-    };
-    let first = parse_choice(a)?;
-    let second = parse_choice(b)?;
-    let third = parse_choice(c)?;
-    if [first.number, second.number, third.number] != [Some(1), Some(2), Some(3)]
-        || [first.selected, second.selected, third.selected]
-            .into_iter()
-            .filter(|s| *s)
-            .count()
-            != 1
-        || !labelled(second.label, "Keep current model")
+    if footer.is_none()
+        && (bottom + 1 != lines.len() || !ends_with_ci(lines[bottom].trim_end(), "again)"))
     {
         return None;
     }
-    // Narrow panes wrap the question and longest label. Both must still
-    // match the client's wording and the model offered in the first row.
-    let offer = strip_prefix_norm(first.label, "Switch to ")?;
+    let end = footer.unwrap_or(bottom + 1);
+    // Narrow panes wrap any of the three choices, the heading or the keys.
+    // Require one contiguous panel, the same offered model and one pointer.
+    let (heading, body_at) = (end.saturating_sub(24)..end).rev().find_map(|at| {
+        (at + 1..=end.min(at + 3))
+            .find(|&after| {
+                eq_norm_words_iter(
+                    lines[at..after]
+                        .iter()
+                        .flat_map(|line| line.split_whitespace()),
+                    ADVICE_HEADING,
+                )
+            })
+            .map(|after| (at, after))
+    })?;
+    let body = &lines[body_at..end];
+    let first_at = body.iter().position(|line| parse_choice(line).is_some())?;
+    let (question, choices) = body.split_at(first_at);
+    let mut selected = 0;
+    let mut count = 0;
+    let mut labels = [String::new(), String::new(), String::new()];
+    for row in choices {
+        if let Some(choice) = parse_choice(row) {
+            let label = labels.get_mut(count)?;
+            count += 1;
+            if choice.number != u32::try_from(count).ok() {
+                return None;
+            }
+            selected += usize::from(choice.selected);
+            label.push_str(choice.label);
+        } else if !is_blank(row) {
+            if !row.starts_with(INDENT) || menu_option(row).is_some_and(|c| c.digit.is_some()) {
+                return None;
+            }
+            let label = labels.get_mut(count.checked_sub(1)?)?;
+            label.push(' ');
+            label.push_str(row.trim());
+        }
+    }
+    let offer = strip_prefix_norm(&labels[0], "Switch to ")?;
     let model = offer.split_whitespace().next()?;
-    if !labelled(offer, model)
+    if selected != 1
+        || !labelled(offer, model)
+        || !labelled(&labels[1], "Keep current model")
+        || !labelled(&labels[2], "Keep current model (never show again)")
         || !eq_norm_words(
             &question.join(" "),
             &format!("Switch to {model} for lower credit usage?"),
         )
-        || rest
-            .iter()
-            .any(|row| !is_blank(row) && !row.starts_with(INDENT))
     {
-        return None;
-    }
-    let label = std::iter::once(third.label)
-        .chain(
-            rest.iter()
-                .map(|row| row.trim())
-                .filter(|row| !row.is_empty()),
-        )
-        .collect::<Vec<_>>()
-        .join(" ");
-    if !labelled(&label, "Keep current model (never show again)") {
         return None;
     }
     Some(if limit_notice_above(lines, heading) {
@@ -918,7 +921,7 @@ fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
 /// (side thread) panes when a contiguous bottom-anchored `│` column divides at least the
 /// bottom viewport (`>= 4` rows ending at `last`), including under `--no-alt-screen` where
 /// earlier shell output sits above the inline TUI viewport.
-fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<String>, usize)> {
+pub(crate) fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<String>, usize)> {
     const MIN_SPLIT_ROWS: usize = 4;
     let last = lines.iter().rposition(|l| !is_blank(l))?;
     if last + 1 < MIN_SPLIT_ROWS || lines[last].starts_with('│') {
@@ -1754,6 +1757,58 @@ mod tests {
                 format!("{l}{}│{r}", " ".repeat(pad)).trim_end().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    // spec[verify session.rotation.at-limit]
+    fn a_persons_answer_panel_blocks_the_keyboard_even_when_wrapped_or_on_the_side() {
+        let question = [
+            "  Question 1/2 (2 unanswered)",
+            "  Choose one option.",
+            "  › 1. Yes, proceed  Do it.",
+            "    2. No            Stop.",
+            "  tab to add notes | enter to",
+            "  submit answer | esc to interrupt",
+        ];
+        assert!(pane_has_dialog(&screen(&question)));
+        let left = ["›", "", "  GPT-6 high · ~"];
+        assert_ne!(
+            read(&join_side_by_side(&left, &question, 32)),
+            Reading::Idle
+        );
+    }
+
+    #[test]
+    // spec[verify session.rotation.at-limit]
+    fn wrapped_choices_still_require_the_same_model_and_all_three_labels() {
+        let picker = [
+            "  Approaching rate",
+            "  limits",
+            "  Switch to gpt-6-luna",
+            "  for lower credit usage?",
+            "",
+            "› 1. Switch to",
+            "     gpt-6-luna",
+            "  2. Keep current",
+            "     model",
+            "  3. Keep current model",
+            "     (never show again)",
+            "",
+            "  enter select ·",
+            "  esc back",
+        ];
+        assert_eq!(read(&screen(&picker)), Reading::RateLimitWarning);
+        for changed in [
+            picker
+                .join("\n")
+                .replace("     gpt-6-luna", "     gpt-6-other"),
+            picker.join("\n").replace("     model", "     subscription"),
+            picker.join("\n").replace("     model", "  4. model"),
+            picker.join("\n").replace("  esc back", "  esc exit"),
+            picker.join("\n").replace("  2. Keep", "› 2. Keep"),
+        ] {
+            assert_eq!(read(&lines(&changed)), Reading::Unknown, "{changed}");
+        }
     }
 
     #[test]

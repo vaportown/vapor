@@ -3,6 +3,7 @@
 
 use super::observations::*;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default, Serialize)]
 pub struct Fraction {
@@ -318,6 +319,29 @@ pub enum FuelGap {
     MissionWorkUntagged,
 }
 
+// spec[impl health.sample.evidence]
+/// One row per recovery attempt, including retries. A closed question
+/// means the panel disappeared. It does not imply an answer or approval.
+#[derive(Debug, Default, Serialize)]
+pub struct RecoverySummary {
+    pub attempts: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub detected_by: BTreeMap<LimitSignal, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub saved: BTreeMap<SavedContext, u64>,
+    pub retried: u64,
+    pub recovered_after_retry: u64,
+    pub outcomes: BTreeMap<RecoveryOutcome, u64>,
+    pub problem: Fraction,
+    pub confirmed_ms: Distribution,
+}
+
+impl RecoverySummary {
+    pub fn count(&self, outcome: RecoveryOutcome) -> u64 {
+        self.outcomes.get(&outcome).copied().unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Window {
     pub build: String,
@@ -325,6 +349,7 @@ pub struct Window {
     pub oldest_at_secs: Option<u64>,
     pub newest_at_secs: Option<u64>,
     pub switches: Switches,
+    pub recovery: BTreeMap<RecoveryKind, RecoverySummary>,
     pub account_changes: Accounts,
     pub approvals: Approvals,
     pub dispatches: Dispatches,
@@ -335,6 +360,7 @@ pub struct Window {
 
 #[derive(Default)]
 struct Series {
+    recovery: BTreeMap<RecoveryKind, Vec<u64>>,
     verified: Vec<u64>,
     account_failed: Vec<u64>,
     check: Vec<u64>,
@@ -658,6 +684,33 @@ impl Window {
                     series.first_output_upper.push(bounds.upper);
                 }
             }
+            Sample::Recovery(row) => {
+                let record = self.recovery.entry(row.kind).or_default();
+                record.attempts += 1;
+                match row.evidence {
+                    Some(RecoveryEvidence::Limit(signal)) => {
+                        *record.detected_by.entry(signal).or_default() += 1
+                    }
+                    Some(RecoveryEvidence::Handoff(context)) => {
+                        *record.saved.entry(context).or_default() += 1
+                    }
+                    None => {}
+                }
+                record.retried += u64::from(row.retried);
+                *record.outcomes.entry(row.outcome).or_default() += 1;
+                if let Some(problem) = row.outcome.problem() {
+                    record.problem.denominator += 1;
+                    record.problem.numerator += u64::from(problem);
+                    if !problem {
+                        record.recovered_after_retry += u64::from(row.retried);
+                        series
+                            .recovery
+                            .entry(row.kind)
+                            .or_default()
+                            .push(row.elapsed_ms);
+                    }
+                }
+            }
             Sample::Work {
                 tool_ms,
                 model_ms,
@@ -696,7 +749,12 @@ impl Window {
         }
     }
 
-    fn finish(&mut self, series: Series, scope: Scope<'_>) {
+    fn finish(&mut self, mut series: Series, scope: Scope<'_>) {
+        for (kind, record) in &mut self.recovery {
+            record.problem = Fraction::of(record.problem.numerator, record.problem.denominator);
+            record.confirmed_ms =
+                Distribution::summarize(series.recovery.remove(kind).unwrap_or_default());
+        }
         let acc = &mut self.account_changes;
         let failure = acc.failed + acc.wrong_account;
         acc.failure = Fraction::of(failure, acc.verified + failure);

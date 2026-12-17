@@ -21,6 +21,10 @@ use std::fmt;
 /// screen text), so it only stops a caller that would flood a client's editor.
 pub const MAX_TYPED_BYTES: usize = 32 * 1024;
 
+/// A replacement can still be using canonical terminal input. Keep automated
+/// handoffs and follow-ups within one line, including paste markers and Enter.
+pub const MAX_CANONICAL_TEXT_BYTES: usize = 1024 - b"\x1b[200~\x1b[201~\r".len();
+
 /// Why a prompt was not typed. Nothing of a refused prompt is typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypedTextRefused {

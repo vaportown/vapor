@@ -16,11 +16,16 @@ const FOLLOW_FOR: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub(super) struct Health {
+    writes: crate::blocking::HealthWrites,
     local: OnceLock<Development>,
     pending: Mutex<BTreeMap<String, Flight>>,
 }
 
 impl DaemonState {
+    pub(crate) fn health_writes(&self) -> &crate::blocking::HealthWrites {
+        &self.inner.runtime.health.writes
+    }
+
     pub(crate) fn local_health(&self, local: Option<Development>) {
         if let Some(local) = local {
             let _ = self.inner.runtime.health.local.set(local);
@@ -283,7 +288,7 @@ impl Dispatch<'_> {
 impl Drop for Dispatch<'_> {
     fn drop(&mut self) {
         if let Some(save) = self.finish(DispatchOutcome::Unconfirmed) {
-            crate::blocking::on_drop(save);
+            self.health.writes.submit(save);
         }
     }
 }

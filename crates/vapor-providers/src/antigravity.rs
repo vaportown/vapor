@@ -11,9 +11,7 @@
 mod opus;
 pub use opus::OpusAllowance;
 
-use crate::stage::{
-    HandoffAction, HandoffSource, generate_handoff_id, handoff_json_path, write_handoff_json,
-};
+use crate::stage::{HandoffAction, HandoffSource, generate_handoff_id, handoff_json_path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1064,10 +1062,9 @@ impl AntigravityAdapter {
             continuation_prompt,
         };
 
-        write_handoff_json(handoff_dir, &bundle)
-            .map_err(|err| format!("failed to write Antigravity handoff JSON: {err}"))?;
-
-        Ok(bundle)
+        action
+            .save(handoff_dir, bundle)
+            .map_err(|err| format!("failed to write Antigravity handoff JSON: {err}"))
     }
 }
 
@@ -1095,7 +1092,14 @@ fn build_continuation_prompt(
     cwd: &str,
     redacted_tail: &str,
 ) -> String {
-    let tail_excerpt = truncate_tail(redacted_tail, MAX_CONTINUATION_TAIL_CHARS);
+    // The limit notice, error ID and editor borders alone can use most of
+    // a canonical input line. Keep them in the file. Spend the typed preview
+    // on the visible work above the notice. This never decides a switch.
+    let preview = redacted_tail
+        .rsplit_once("\n⚠ Individual quota reached")
+        .filter(|(work, footer)| !work.trim().is_empty() && footer.contains("\nError ID: "))
+        .map_or(redacted_tail, |(work, _)| work.trim_end());
+    let tail_excerpt = truncate_tail(preview, MAX_CONTINUATION_TAIL_CHARS);
     let mut prompt = action.prompt(cwd, handoff_path, &[]);
     if !tail_excerpt.trim().is_empty() {
         // The previous session's screen holds text from anywhere it showed (pages, files,
@@ -1103,8 +1107,7 @@ fn build_continuation_prompt(
         // private transcript paths already redacted. Without a random marker it stays
         // in the handoff bundle only.
         if let Some(quoted) = typed_input::quote_screen_copy(tail_excerpt, &mut os_random) {
-            prompt.push_str("\n\n");
-            prompt.push_str(&quoted);
+            action.append_screen_copy(&mut prompt, handoff_path, &quoted);
         }
     }
     prompt
@@ -1793,6 +1796,29 @@ mod tests {
         assert_eq!(data.chars().count(), MAX_CONTINUATION_TAIL_CHARS);
         assert!(data.chars().all(|ch| ch == 'x'));
         assert!(typed_line(&prompt, false).is_ok());
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn the_typed_preview_keeps_progress_ahead_of_a_large_quota_footer() {
+        let progress = "  Edited parser.rs\nTests passing ✓";
+        let screen = format!(
+            "{progress}\n⚠ Individual quota reached. Resets in\n3h.\nError ID: abc\n{}",
+            "─".repeat(300)
+        );
+        let long_folder = format!("/tmp/{}", "界".repeat(150));
+        let path = Path::new("/tmp/handoffs/abc.json");
+        for action in [HandoffAction::Resume, HandoffAction::Recap] {
+            let prompt = build_continuation_prompt(action, path, &long_folder, &screen);
+            let typed = typed_input::typed_line(&prompt, true).unwrap();
+            assert!(typed.len() + b"\x1b[200~\x1b[201~\r".len() <= 1024);
+            assert_eq!(quoted(&prompt).1, progress);
+            assert!(typed.contains(path.to_str().unwrap()));
+            assert_eq!(
+                crate::stage::is_recap_prompt(&typed),
+                action == HandoffAction::Recap
+            );
+        }
     }
 
     #[test]
