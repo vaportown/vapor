@@ -26,7 +26,9 @@
         {"action":"Save the design and press s.","expect":"The preview shows the layout and reuse terms. The item stays private.","image":"apps-share.svg"},
         {"action":"Save a new file and open it on the second device.","expect":"The recipient reviews the app before adding it.","image":"apps-review.svg"},
         {"action":"Add the app on the second device.","expect":"The app opens empty with the same name and an option to add an item.","image":"apps-received.svg"},
-        {"action":"On the first device, focus the pinned reading tab and press Enter.","expect":"The correct local installation opens with its own private item.","image":"apps-pinned.svg"}
+        {"action":"On the first device, focus the pinned reading tab and press Enter.","expect":"The correct local installation opens with its own private item.","image":"apps-pinned.svg"},
+        {"action":"Add the field notes for survey 19. At 30 columns and five rows, press d.","expect":"The removal question starts with the item title and offers a way to scroll.","image":"apps-remove.svg"},
+        {"action":"Press Enter, then End. Read the question, press Esc, and reopen the item.","expect":"Enter leaves the question open. End reveals the survey number and the rest of the question. The item is still available after Esc.","image":"apps-remove-end.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
@@ -587,7 +589,8 @@
         {"action":"Click File B and go back after a new file arrives above it.","expect":"The highlight stays on File B. Pressing Enter reopens it.","image":"scroll-files-return.svg"},
         {"action":"Scroll past the last of 25 links.","expect":"The final link stays selected and End of list appears.","image":"scroll-links-end.svg"},
         {"action":"Repeat with 100 session notes.","expect":"The last note stays in view. Refresh can discover new notes.","image":"scroll-notes-end.svg"},
-        {"action":"Scroll to the last workspace page and switch to lifecycle plugins with Tab.","expect":"Each list keeps its position. Enter on a plugin cannot open a workspace page.","image":"scroll-plugins.svg"}
+        {"action":"Scroll to the last workspace page and switch to lifecycle plugins with Tab.","expect":"Each list keeps its position. Enter on a plugin cannot open a workspace page.","image":"scroll-plugins.svg"},
+        {"action":"Refresh Plugins after the pages disappear and three lifecycle plugins remain. Press Up.","expect":"The second plugin is selected immediately. The footer offers scrolling and refresh. The shortcut for switching to pages is hidden.","image":"scroll-plugins-only.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs","crates/vapor/src/terminal_reads.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/tests/documents/reader_pages.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor/src/command/conversation.rs"]

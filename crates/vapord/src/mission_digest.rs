@@ -154,13 +154,14 @@ struct Selected {
 }
 
 impl Selected {
-    fn record(&self) -> DigestSource {
+    fn record(&self, local_status: Option<&'static str>) -> DigestSource {
         DigestSource {
             session_id: self.session_id.clone(),
             exchange_id: self.exchange_id.clone(),
             source_revision: self.source_revision.clone(),
             previous_exchange_id: self.previous_exchange_id.clone(),
             member_exchange_ids: self.member_exchange_ids.clone(),
+            local_status,
             started_at_secs: self.started_at_secs,
             turn: u64::from(self.turn),
             project: None,
@@ -244,7 +245,7 @@ async fn source(
     if ready.source_revision != grant.source_revision {
         // Metadata alone invalidates summaries that included the old source. Sending
         // replacement prose to a provider needs a new revision-bound grant.
-        let record = ready.record();
+        let record = ready.record(None);
         let host = host.to_owned();
         history_op(history, move |db| db.prepare_digest(&host, &record)).await?;
         return Err("source");
@@ -529,7 +530,7 @@ impl Job<'_> {
         {
             return Err("withdrawn");
         }
-        let record = meta.record();
+        let record = meta.record(None);
         let host = self.host.clone();
         let key = record.clone();
         let prep = history_op(&self.history, move |db| db.prepare_digest(&host, &key)).await?;
@@ -765,7 +766,7 @@ impl Job<'_> {
             return Err("withdrawn");
         }
         let meta = source(&self.path, &self.history, &self.host, &self.grant, true).await?;
-        let record = meta.record();
+        let record = meta.record(None);
         let host = self.host.clone();
         let key = record.clone();
         let prep = history_op(&self.history, move |db| db.prepare_digest(&host, &key)).await?;
@@ -811,7 +812,7 @@ impl Job<'_> {
 
     /// Status-only receipts never enter model selection or expense recovery.
     /// Verify the original revision and every predecessor before publishing.
-    async fn terminal(&self, metadata: Value, label: &str) -> Result<(), &'static str> {
+    async fn terminal(&self, metadata: Value, label: &'static str) -> Result<(), &'static str> {
         let Authority::Automatic(approval) = &self.authority else {
             return Err("withdrawn");
         };
@@ -825,7 +826,7 @@ impl Job<'_> {
         {
             return Err("withdrawn");
         }
-        let record = meta.record();
+        let record = meta.record(Some(label));
         let host = self.host.clone();
         let key = record.clone();
         match history_op(&self.history, move |db| db.prepare_digest(&host, &key)).await? {
@@ -1179,4 +1180,49 @@ async fn admission_rechecks_login_after_reading_the_turn() {
         assert_eq!(admit(true).await.err(), Some(expected));
         assert_eq!(admit(false).await.err(), Some("unqualified"));
     }
+}
+
+#[tokio::test]
+async fn local_status_members_fit_the_metadata_pipe_without_widening_selection() {
+    use crate::prompt_history::summary_policy::METADATA_BYTES;
+    use vapor_proto::chapters::INTERRUPTED_TURN;
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("status.json");
+    let read = || {
+        let mut cmd = tokio::process::Command::new("/bin/cat");
+        cmd.arg(&file);
+        revisions::pipe(cmd, None, METADATA_BYTES)
+    };
+    // A noninitial turn has a full predecessor ID. Use the longest terminal
+    // status and full-width IDs even when the turn contains 2,048 members.
+    for count in [2048, 2049] {
+        let ids = (0..count)
+            .map(|i| format!("e_{i:024x}"))
+            .collect::<Vec<_>>();
+        let report = json!({"action":"terminal","status":"Interrupted",
+            "session_id":format!("codex:{:024x}",1),"exchange_id":ids[0],
+            "source_revision":"f".repeat(64),"turn":8192,
+            "previous_exchange_id":format!("e_{:024x}",9000),
+            "started_at_secs":253402300799u64, "member_exchange_ids":ids});
+        let bytes = format!("{report}\n");
+        std::fs::write(&file, &bytes).unwrap();
+        let reply = read().await.unwrap();
+        assert_eq!(reply, bytes.as_bytes());
+        let meta: Value = serde_json::from_slice(&reply).unwrap();
+        let Some(automatic::Outcome::Local(label)) = automatic::outcome(&meta) else {
+            panic!("expected a local status")
+        };
+        assert_eq!(label, INTERRUPTED_TURN);
+        let selected: Selected = serde_json::from_value(meta).unwrap();
+        let db = SearchIndex::open_in_memory().unwrap();
+        assert!(db.prepare_digest("host", &selected.record(None)).is_err());
+        let prepared = db.prepare_digest("host", &selected.record(Some(label)));
+        if count == 2048 {
+            assert!(matches!(prepared, Ok(DigestState::PendingPredecessor)));
+        } else {
+            assert!(prepared.is_err());
+        }
+    }
+    std::fs::write(&file, vec![b'x'; METADATA_BYTES as usize + 1]).unwrap();
+    assert!(read().await.is_none());
 }

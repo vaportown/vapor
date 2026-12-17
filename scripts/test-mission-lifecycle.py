@@ -48,7 +48,7 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
-def replay(directory, spare=False, digest=False, automatic=False):
+def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
@@ -200,7 +200,8 @@ else:
                     return request(sock, "GET", "/v1/missions/sample/passes")["passes"]
                 if digest or automatic:
                     runpy.run_path(str(Path(__file__).with_name("test-turn-system-mission.py")))["replay"](
-                        directory, home, env, sock, host, profile, seed_calibration, eventually, http["UnixHTTP"], automatic=automatic)
+                        directory, home, env, sock, host, profile, seed_calibration, eventually, http["UnixHTTP"],
+                        automatic=automatic, grouped_prompts=grouped_prompts)
                     return
                 if spare:
                     replay_spare(directory, home, env, sock, host, brief, profile)
@@ -445,7 +446,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
     parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "all"), default="all")
+    parser.add_argument("--grouped-prompts", type=int, choices=(33, 2048),
+                        help="Exercise many prompts in one Codex turn with --case automatic. Requires Trail with grouped status support.")
     options = parser.parse_args()
+    if options.grouped_prompts and options.case != "automatic":
+        parser.error("--grouped-prompts requires --case automatic")
     if options.case in ("lifecycle", "all"):
         replay(options.directory)
     if options.case in ("spare", "all"):
@@ -453,4 +458,4 @@ if __name__ == "__main__":
     if options.case in ("digest", "all"):
         replay(options.directory, digest=True)
     if options.case in ("automatic", "all"):
-        replay(options.directory, automatic=True)
+        replay(options.directory, automatic=True, grouped_prompts=options.grouped_prompts)

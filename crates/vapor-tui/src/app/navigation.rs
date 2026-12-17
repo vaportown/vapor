@@ -81,6 +81,11 @@ impl TuiState {
         self.navigate_workspace(key, true)
     }
 
+    // spec[impl ui.focus.navigation]
+    pub(crate) fn lifecycle_active(&self) -> bool {
+        !self.plugins.is_empty() && (self.lifecycle_focused || self.workspace_pages.is_empty())
+    }
+
     pub(super) fn navigate_workspace(&mut self, key: Key, scroll_list: bool) -> Option<TuiAction> {
         let select = |pane, value, count: usize| {
             if scroll_list {
@@ -185,23 +190,23 @@ impl TuiState {
                 self.mission_selection = next;
             }
             Tab::Plugins if self.workspace_page.is_some() => self.scroll_page(key),
-            Tab::Plugins
-                if !self.plugins.is_empty()
-                    && (self.lifecycle_focused || self.workspace_pages.is_empty()) =>
-            {
-                self.lifecycle_selection = select(
-                    Pane::Lifecycle,
-                    self.lifecycle_selection,
-                    self.plugins.len(),
-                )?;
-                self.lifecycle_focused = true;
-            }
             Tab::Plugins => {
-                self.page_selection = select(
-                    Pane::Catalog,
-                    self.page_selection,
-                    self.workspace_pages.len(),
-                )?;
+                let (pane, row, count) = if self.lifecycle_active() {
+                    (
+                        Pane::Lifecycle,
+                        self.lifecycle_selection,
+                        self.plugins.len(),
+                    )
+                } else {
+                    (
+                        Pane::Catalog,
+                        self.page_selection,
+                        self.workspace_pages.len(),
+                    )
+                };
+                // A refresh can shrink either list. Start from the painted row.
+                let current = row.min(count.checked_sub(1)?);
+                self.seek(pane, select(pane, current, count)?);
             }
         }
         None
