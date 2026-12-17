@@ -67,22 +67,31 @@ impl Reply {
         if attachments.len() > 32 || attachments.iter().any(|a| !a.valid()) {
             return None;
         }
-        let line = self
+        let answer = self
             .segments
             .iter()
             .rev()
             .filter_map(|segment| segment.final_reply.as_ref())
             .find(|reply| !reply.trim().is_empty())
-            .cloned()
-            .or_else(|| match attachments.as_slice() {
-                [] => None,
-                [one] => Some(one.label.clone()),
-                [first, ..] => Some(format!(
-                    "{} attachments · {}",
-                    attachments.len(),
-                    first.label
-                )),
-            })?;
+            .map_or("", String::as_str);
+        let line = if crate::trail::prefer_attachment_caption(sid, answer, !attachments.is_empty())
+        {
+            // A generated image can precede the only descriptive caption.
+            let label = &attachments
+                .iter()
+                .find(|a| !a.kind.eq_ignore_ascii_case(&a.label))
+                .or_else(|| attachments.first())?
+                .label;
+            if attachments.len() == 1 {
+                label.clone()
+            } else {
+                format!("{} attachments · {label}", attachments.len())
+            }
+        } else if !answer.is_empty() {
+            answer.to_owned()
+        } else {
+            return None;
+        };
         Some((self.source_revision, line))
     }
 }
@@ -160,6 +169,19 @@ mod tests {
         let image = json!({"id":"c".repeat(64),"kind":"image","label":"Garden at dusk"});
         media["segments"] = json!([{"prompt":"Draw a garden.","attachments":[image]}]);
         assert_eq!(select(media.clone()).unwrap().1, "Garden at dusk");
+        media["segments"][0]["final_reply"] = json!("Unable to render here.");
+        assert_eq!(select(media.clone()).unwrap().1, "Garden at dusk");
+        let mut missing = media.clone();
+        missing["segments"][0]["attachments"] = json!([]);
+        assert_eq!(select(missing).unwrap().1, "Unable to render here.");
+        let prose = "Unable to render here. Use the print edition.";
+        media["segments"][0]["final_reply"] = json!(prose);
+        assert_eq!(select(media.clone()).unwrap().1, prose);
+        assert!(!crate::trail::prefer_attachment_caption(
+            "claude:22635b11502532f4bbc60355",
+            "Unable to render here.",
+            true
+        ));
         media["segments"][0]["attachments"][0]["id"] = json!("invalid");
         assert_eq!(select(media), None);
         for (key, replacement) in [
