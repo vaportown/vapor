@@ -165,13 +165,7 @@ impl DaemonState {
         {
             return;
         }
-        let live = self.list_tasks().into_iter().any(|task| {
-            task.session_id
-                .as_ref()
-                .is_some_and(|s| s.0 == wrapper_session)
-                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-        });
-        if !live {
+        if self.live_wrapper_task(wrapper_session).is_none() {
             return;
         }
         let stored = self
@@ -212,6 +206,12 @@ impl DaemonState {
         stored
     }
 
+    fn live_wrapper_task(&self, wrapper: &str) -> Option<vapor_proto::TaskRecord> {
+        self.newest_wrapper_task(wrapper, |task| {
+            !matches!(task.state, TaskState::Exited | TaskState::Failed)
+        })
+    }
+
     /// Resolves a live (non-exited, non-failed) session by either its record id or wrapper session id.
     pub(crate) fn resolve_live_session(&self, id_or_wrapper: &str) -> Option<(String, String)> {
         if let Some(task) = self.get_task(id_or_wrapper)
@@ -220,16 +220,8 @@ impl DaemonState {
         {
             return Some((task.id, wrapper.0));
         }
-        self.list_tasks().into_iter().find_map(|task| {
-            let wrapper = task.session_id?;
-            if wrapper.0 == id_or_wrapper
-                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-            {
-                Some((task.id, wrapper.0))
-            } else {
-                None
-            }
-        })
+        let task = self.live_wrapper_task(id_or_wrapper)?;
+        Some((task.id, task.session_id?.0))
     }
 
     /// Queues a message with messaging v2 delivery etiquette and correlation metadata.
@@ -446,13 +438,7 @@ impl DaemonState {
     pub(crate) fn reset_session_inbox(&self, wrapper_session: &str) -> io::Result<usize> {
         self.note_inbox_reader(wrapper_session);
         let record_id = self
-            .list_tasks()
-            .into_iter()
-            .find(|task| {
-                task.session_id
-                    .as_ref()
-                    .is_some_and(|session| session.0 == wrapper_session)
-            })
+            .newest_wrapper_task(wrapper_session, |_| true)
             .map(|task| task.id);
         self.vapor_store()?
             .inbox_reset(wrapper_session, record_id.as_deref(), Self::now_secs())

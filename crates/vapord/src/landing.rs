@@ -2014,9 +2014,7 @@ impl DaemonState {
         let named = req.task_id.as_deref().and_then(|id| self.get_task(id));
         let task = named.or_else(|| {
             let wrapper = req.session_id.as_ref()?;
-            self.list_tasks()
-                .into_iter()
-                .find(|task| task.session_id.as_ref() == Some(wrapper))
+            self.newest_wrapper_task(&wrapper.0, |_| true)
         })?;
         let wrapper = task.session_id.map(|s| s.0);
         Some((task.id, wrapper))
@@ -2325,11 +2323,7 @@ impl DaemonState {
                         }
                         Some(task)
                     }
-                    None => self.list_tasks().into_iter().find(|task| {
-                        task.session_id
-                            .as_ref()
-                            .is_some_and(|s| s.0 == *writer_session)
-                    }),
+                    None => self.newest_wrapper_task(writer_session, |_| true),
                 };
                 let bound = verified_task.map(|task| (task.id, Some(writer_session.clone())));
                 (bound, true)

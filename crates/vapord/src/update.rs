@@ -56,14 +56,10 @@ pub fn pending() -> Option<String> {
 /// Sessions the daemon knows are running: live session records, or held leases when
 /// there are more of those.
 pub async fn live_sessions(state: &DaemonState) -> u32 {
-    let tasks = state
-        .list_tasks()
-        .into_iter()
-        .filter(|t| {
-            use vapor_proto::TaskState::*;
-            matches!(t.state, Launching | Working | Waiting | Idle)
-        })
-        .count();
+    let tasks = state.count_tasks(|t| {
+        use vapor_proto::TaskState::*;
+        matches!(t.state, Launching | Working | Waiting | Idle)
+    });
     let leases = state.snapshot().await.leases.len();
     u32::try_from(tasks.max(leases)).unwrap_or(u32::MAX)
 }

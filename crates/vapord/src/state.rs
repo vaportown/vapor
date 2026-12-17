@@ -1676,12 +1676,7 @@ impl DaemonState {
 
     /// Records the window title a session's client set and renames its task to follow it.
     fn observe_terminal_title(&self, session_id: &vapor_proto::SessionId, title: &str) {
-        let Some(task) = self.inner.tasks.read().ok().and_then(|store| {
-            store
-                .list()
-                .into_iter()
-                .find(|task| task.session_id.as_ref() == Some(session_id))
-        }) else {
+        let Some(task) = self.newest_wrapper_task(&session_id.0, |_| true) else {
             return;
         };
         let title = title.trim();
@@ -3271,6 +3266,29 @@ impl DaemonState {
             .tasks
             .read()
             .map(|store| store.list())
+            .unwrap_or_default()
+    }
+
+    /// Single-record consumers need the same tie breaks as the complete
+    /// list without copying every retained prompt while holding the lock.
+    pub(crate) fn newest_wrapper_task(
+        &self,
+        wrapper: &str,
+        include: impl Fn(&TaskRecord) -> bool,
+    ) -> Option<TaskRecord> {
+        self.inner
+            .tasks
+            .read()
+            .ok()?
+            .newest_for_wrapper(wrapper, include)
+            .cloned()
+    }
+
+    pub(crate) fn count_tasks(&self, include: impl Fn(&TaskRecord) -> bool) -> usize {
+        self.inner
+            .tasks
+            .read()
+            .map(|store| store.records().filter(|row| include(row)).count())
             .unwrap_or_default()
     }
 
@@ -6073,6 +6091,20 @@ impl DaemonState {
         }
     }
 
+    /// The live processes on this host in the same order as the full task list.
+    pub(crate) fn watched_tasks(&self) -> io::Result<Vec<TaskRecord>> {
+        let tasks = self
+            .inner
+            .tasks
+            .read()
+            .map_err(|_| io::Error::other("task store lock poisoned"))?;
+        Ok(tasks.list_matching(|task| {
+            task.pid.is_some()
+                && !matches!(task.state, TaskState::Exited | TaskState::Failed)
+                && task.host_id.as_ref().is_none_or(|id| id == self.host_id())
+        }))
+    }
+
     /// Settles every unfinished task with a watched process for which `gone` holds. With
     /// `check_panes`, a task whose Rex pane is gone was closed there: it is kept as closed
     /// rather than failed or forgotten.
@@ -6082,15 +6114,10 @@ impl DaemonState {
         gone: impl Fn(&TaskRecord, u32) -> bool,
     ) -> io::Result<usize> {
         let now = Self::now_secs();
+        // Process checks can block. Keep them outside the task read lock.
         let dead: Vec<TaskRecord> = self
-            .inner
-            .tasks
-            .read()
-            .map_err(|_| io::Error::other("task store lock poisoned"))?
-            .list()
+            .watched_tasks()?
             .into_iter()
-            .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
-            .filter(|t| t.host_id.as_ref().is_none_or(|id| id == self.host_id()))
             .filter(|t| t.pid.is_some_and(|pid| gone(t, pid)))
             .collect();
         if dead.is_empty() {
