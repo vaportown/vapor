@@ -82,6 +82,24 @@ impl Reading {
         };
     }
 
+    pub(super) fn seek(&mut self, offset: usize) {
+        self.offset = offset.min(self.last);
+    }
+
+    pub(super) fn draw_scrollable(
+        &mut self,
+        state: &TuiState,
+        frame: &mut Frame,
+        pane: crate::scroll::Pane,
+        area: Rect,
+        body: &Document,
+    ) -> (usize, usize) {
+        self.draw(frame, area, body);
+        let count = self.starts.len();
+        state.document(frame, pane, area, self.offset, count);
+        (self.offset, count)
+    }
+
     pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect, body: &Document) {
         if area.is_empty() {
             return;
@@ -554,22 +572,19 @@ impl TuiState {
             area.height -= 1;
         }
         self.record(area, WidgetId::Original);
-        let mut page = reading.reading.borrow_mut();
-        page.draw(frame, area, body);
-        self.document(
+        reading.reading.borrow_mut().draw_scrollable(
+            self,
             frame,
             crate::scroll::Pane::Original,
             area,
-            page.offset,
-            page.starts.len(),
+            body,
         );
         true
     }
 
     pub(crate) fn seek_original(&self, offset: usize) {
         if let Some(reading) = self.current_original() {
-            let mut page = reading.reading.borrow_mut();
-            page.offset = offset.min(page.last);
+            reading.reading.borrow_mut().seek(offset);
         }
     }
 

@@ -204,9 +204,12 @@ impl TuiState {
         self.reply.focused || self.chat_focused()
     }
 
+    pub(super) fn can_reply(&self) -> bool {
+        self.reply_target().is_some()
+    }
+
     pub(crate) fn has_reply_tab(&self) -> bool {
-        self.sessions.viewport == vapor_proto::ViewportClass::Regular
-            && self.reply_target().is_some()
+        self.sessions.viewport == vapor_proto::ViewportClass::Regular && self.can_reply()
     }
 
     pub(crate) fn scroll_reply(&self, key: Key) {

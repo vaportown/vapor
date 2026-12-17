@@ -279,6 +279,11 @@ impl TuiState {
     /// Only reposition a reader or cursor. A drag never activates an item.
     pub(crate) fn seek(&mut self, pane: Pane, offset: usize) {
         match (self.workspace, pane) {
+            (_, Pane::Guide) => {
+                if let Some(guide) = &self.guide {
+                    guide.reading.borrow_mut().seek(offset);
+                }
+            }
             (_, Pane::Menu) => self.menu_selection = offset,
             (Tab::Sessions, Pane::Sessions) => self.session_at(offset),
             (Tab::Sessions, Pane::Detail) => self.detail_reader.seek(offset),
