@@ -68,7 +68,7 @@ For a longer review, use `vapor prs track <url>`. Add `--external` for an upstre
 - `vapor notification ls` lists what needs the person on this host. The local person’s app uses `vapor notification form list|show|answer` to review and answer an offered request. A wrapped session can ask the person and wait for their reply.
 - The person can share one offered form with a paired device. `vapor notification paired prepare --stdin` shows the recipient and form. Only the person can use `vapor notification paired approve --stdin` to grant access, `vapor notification paired grants --stdin` to find grant IDs on this host, or `vapor notification paired revoke --stdin` to withdraw access.
 
-Outside a Mission, `vapor ask --permission "Write fixture.txt?"` requires CLI 0.7.55 or later and host 0.7.54 or later. Check `vapor ask --help` for the flag. Name one action and its target. Each call expires in 300 seconds or sooner with `--wait 30`. Only **Allow once** exits 0. Require this call’s JSON receipt with the same title, host, session, and `resolution.action` of `allow_once`. Stop on missing output or any other result, including **Reject once** (exit 6). The command never acts, types, or changes settings.
+Outside a Mission, `vapor ask --permission "Write fixture.txt?"` requires CLI 0.7.56 or later and host 0.7.54 or later. Check `vapor ask --help` for the flag. Name one action and its target. Each call expires in 300 seconds or sooner with `--wait 30`. Only **Allow once** exits 0. Require this call’s JSON receipt with the same title, host, session, and `resolution.action` of `allow_once`. Stop on missing output or any other result, including **Reject once** (exit 6). The command never acts, types, or changes settings.
 
 ## Session summaries
 
