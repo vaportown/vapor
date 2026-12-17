@@ -39,6 +39,7 @@ pub(crate) struct Reply {
     offer: Option<Availability>,
     pending: Option<Arc<InputRequest>>,
     submitted: Option<(InputKey, Phase)>,
+    steering: bool,
     focused: bool,
     editor: ComposerEdit,
     width: Cell<u16>,
@@ -85,7 +86,8 @@ impl Reply {
         }
         match self.offer.as_ref() {
             Some(a) if a.idle => "Enter reply · Esc keep",
-            Some(_) => "Enter queue · Esc keep",
+            Some(a) if a.steer_turn.is_some() => "F7 steer · Enter queue",
+            Some(_) => "Enter queue · F7 check",
             None => "Unavailable · Enter retry",
         }
     }
@@ -286,12 +288,20 @@ impl TuiState {
             reply.notice = None;
             return None;
         }
-        if key != Key::Enter || !mods.is_empty() || reply.pending.is_some() {
+        // spec[impl session.live.steer]
+        let steering = key == Key::F(7);
+        if (!steering && key != Key::Enter) || !mods.is_empty() || reply.pending.is_some() {
             return None;
         }
         let Some(offer) = &reply.offer else {
             return reply.start(InputRequest::Read(subject));
         };
+        if steering && offer.steer_turn.is_none() {
+            // A check can reveal a later turn. Only another explicit press
+            // can send the preserved draft to the newly displayed turn.
+            reply.offer = None;
+            return reply.start(InputRequest::Read(subject));
+        }
         if offer.target.subject != subject {
             return None;
         }
@@ -309,10 +319,18 @@ impl TuiState {
             subject,
         };
         reply.submitted = Some((key.clone(), Phase::OutcomeUnknown));
+        reply.steering = steering;
         reply.start(InputRequest::Send(SendInput {
             request_id: key.request_id,
             prompt_revision: offer.prompt_revision,
-            timing: if offer.idle {
+            steer_turn: if steering {
+                offer.steer_turn.clone()
+            } else {
+                None
+            },
+            timing: if steering {
+                Timing::Steer
+            } else if offer.idle {
                 Timing::Reply
             } else {
                 Timing::Queue
@@ -350,6 +368,10 @@ impl TuiState {
                 if *asked == offer.target.subject
                     && request_id(&offer.target.generation)
                     && request_id(&offer.target.instance)
+                    && offer
+                        .steer_turn
+                        .as_deref()
+                        .is_none_or(|id| !offer.idle && request_id(id))
                     && reply.focused =>
             {
                 reply.offer = Some(offer)
@@ -360,6 +382,9 @@ impl TuiState {
                     .as_ref()
                     .is_some_and(|(k, _)| k.request_id == receipt.request_id) =>
             {
+                if reply.steering && !matches!(receipt.phase, Phase::Submitted | Phase::Refused) {
+                    return;
+                }
                 match receipt.phase {
                     Phase::Submitted => {
                         let source = reply.source.take();

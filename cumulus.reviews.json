@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the synthetic host launch test saved a single reading for a duplicated address after an explicit upgrade. A replies-only grant skipped initial messages. Removing a reading and replaying the launch receipt did not restore it. A note with six links offered private choices without saving. Only the local person can read note links. Existing edit paths still check the submitting session and the current revision.",
-    "fingerprint": "26bf73023b8ddf6c90dea78d6fc34049101d1945556cb0363d30c503fac2ae5d"
+    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion did not restore it. Older grants skip new prompts. Six private note addresses required a local choice. Accepted session replies and steers still use the same consent checks. The combined host metadata test passed with both feature names.",
+    "fingerprint": "13300b5eb9220562063f8dfa87a564d8510063780e7b805990b51c4c50718ad9"
   },
   "messaging.fallback": {
     "assessment": "supported",

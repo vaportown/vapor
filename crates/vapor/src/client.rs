@@ -84,6 +84,7 @@ pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 /// Environment variable supplying a Vapor Cloud Bearer token.
 pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
 
+mod input;
 mod report;
 pub(crate) mod session_access;
 mod session_approval;
@@ -2609,55 +2610,6 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid inbox JSON from vapord: {e}"))
-    }
-
-    /// A person's reply is claimed once by the enrolled wrapper. Never ask
-    /// for it with a session, cloud or person token, even after a restart.
-    pub(crate) async fn receive_input(
-        &self,
-        presence: &vapor_proto::session_input::ReceiveInput,
-    ) -> Option<vapor_proto::InboxMessage> {
-        use vapor_proto::{selection_effects::request_id, session_input};
-        if !self
-            .endpoint
-            .as_ref()
-            .is_some_and(|ep| ep.is_local() && !ep.is_tls())
-        {
-            return None;
-        }
-        let generation = self.reports.wrapper_generation();
-        let token = self.reports.input_token(&presence.session_id).await?;
-        let body = serde_json::to_vec(presence).ok()?;
-        let (status, bytes) = self
-            .v2_send(
-                "POST",
-                "/v2/session-input/receive",
-                Some(&body),
-                Some(&token),
-                IO_TIMEOUT,
-            )
-            .await
-            .ok()?;
-        if status != 200
-            || !presence.idle
-            || bytes.len() > 4096
-            || self.reports.wrapper_generation() != generation
-        {
-            return None;
-        }
-        let answer = serde_json::from_slice::<session_input::ClaimedInput>(&bytes).ok()?;
-        if !request_id(&answer.request_id)
-            || answer.instance != presence.instance
-            || answer.binding != presence.binding
-        {
-            return None;
-        }
-        let mut message = vapor_proto::InboxMessage::simple(
-            format!("{}{}", session_input::INBOX_REF, answer.request_id),
-            answer.text,
-        );
-        message.selection_binding = Some(answer.binding);
-        Some(message)
     }
 
     /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)

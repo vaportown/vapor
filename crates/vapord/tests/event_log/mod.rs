@@ -271,19 +271,55 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let (status, body) = get(addr, "/v2/meta").await;
     assert_eq!(status, 200, "{body}");
     let meta: Meta = serde_json::from_str(&body).unwrap();
-    assert!(meta.has_feature("local-dispatch-provider-receipts-v1"));
-    let reminders = std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1");
-    assert!(meta.has_feature(vapor_proto::dispatch::WRITING_FEATURE));
-    assert_eq!(meta.features.len(), 37 + usize::from(reminders));
-    assert!(meta.has_feature(vapor_providers::rex_recovery::FEATURE));
-    assert_eq!(
-        meta.has_feature(vapor_proto::session_approval::CHECKPOINT_FEATURE),
-        reminders
-    );
-    assert!(meta.has_feature(vapor_proto::selection_effects::FUEL_FEATURE));
-    assert!(meta.has_feature(vapor_proto::session_approval::FEATURE));
-    assert!(meta.has_feature(vapor_proto::session_approval::ENROLL_FEATURE));
-    assert!(meta.has_feature(vapor_proto::session_input::FEATURE));
+    // Compare the names directly. A missing, duplicate or unexpected
+    // capability should identify itself rather than only changing a count.
+    let mut expected = vec![
+        "local-dispatch-provider-receipts-v1",
+        vapor_providers::rex_recovery::FEATURE,
+        vapor_proto::selection_effects::FUEL_FEATURE,
+        vapor_proto::session_approval::FEATURE,
+        vapor_proto::session_approval::ENROLL_FEATURE,
+        vapor_proto::session_input::FEATURE,
+        vapor_proto::session_input::STEER_FEATURE,
+        vapor_proto::forum_claim::FEATURE,
+        vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
+        vapor_proto::selection_effects::FEATURE,
+        vapor_notify::LOCAL_ANSWER_FEATURE,
+        vapor_proto::session_views::READ_FEATURE,
+        vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
+        vapor_proto::fuel_views::READ_FEATURE,
+        "local-field-fuel-marks-v1",
+        vapor_proto::chapters::COMPLETION_FEATURE,
+        "local-forum-quotes-v1",
+        "local-forum-quotes-origin-session-v1",
+        vapor_proto::chapters::FEATURE,
+        vapor_proto::chapters::SUMMARIES_FEATURE,
+        vapor_proto::chapters::BOUND_SUMMARIES_FEATURE,
+        vapor_proto::chapters::REPLY_EXCERPT_FEATURE,
+        vapor_proto::chapters::ORIGINAL_FEATURE,
+        "history-auto-summaries-v1",
+        vapor_proto::panel::FEATURE,
+        "notes-v1",
+        "notes-library-v1",
+        "links-v1",
+        vapor_proto::dispatch::WRITING_FEATURE,
+        vapor_proto::dispatch::MODEL_SELECTION_FEATURE,
+        vapor_proto::search::HISTORY_HYBRID_FEATURE,
+        "confirmed-session-archive",
+        "events",
+        "triggers",
+        "reports",
+        "notifications",
+        "account-discovery",
+        "update",
+    ];
+    if std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1") {
+        expected.push(vapor_proto::session_approval::CHECKPOINT_FEATURE);
+    }
+    let mut actual: Vec<_> = meta.features.iter().map(|f| f.name.as_str()).collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
     assert!(meta.features.iter().any(|feature| {
         feature.name == vapor_proto::session_approval::FEATURE
             && feature
@@ -291,35 +327,6 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
                 .iter()
                 .any(|level| level == "launch-choice-v1")
     }));
-    assert!(meta.has_feature(vapor_proto::forum_claim::FEATURE));
-    assert!(meta.has_feature(vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE));
-    assert!(meta.has_feature(vapor_proto::selection_effects::FEATURE));
-    assert!(meta.has_feature(vapor_notify::LOCAL_ANSWER_FEATURE));
-    assert!(meta.has_feature(vapor_proto::session_views::READ_FEATURE));
-    assert!(meta.has_feature(vapor_proto::session_views::SUBSCRIPTIONS_FEATURE));
-    assert!(meta.has_feature(vapor_proto::fuel_views::READ_FEATURE));
-    assert!(meta.has_feature("local-field-fuel-marks-v1"));
-    assert!(meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE));
-    assert!(meta.has_feature("local-forum-quotes-v1"));
-    assert!(meta.has_feature("local-forum-quotes-origin-session-v1"));
-    assert!(meta.has_feature(vapor_proto::chapters::FEATURE));
-    assert!(meta.has_feature(vapor_proto::chapters::SUMMARIES_FEATURE));
-    assert!(meta.has_feature(vapor_proto::chapters::BOUND_SUMMARIES_FEATURE));
-    assert!(meta.has_feature(vapor_proto::chapters::REPLY_EXCERPT_FEATURE));
-    assert!(meta.has_feature(vapor_proto::chapters::ORIGINAL_FEATURE));
-    assert!(meta.has_feature("history-auto-summaries-v1"));
-    assert!(meta.has_feature(vapor_proto::panel::FEATURE));
-    assert!(meta.has_feature("notes-v1"));
-    assert!(meta.has_feature("notes-library-v1"));
-    assert!(meta.has_feature("links-v1"));
-    assert!(meta.has_feature(vapor_proto::dispatch::MODEL_SELECTION_FEATURE));
-    assert!(meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE));
-    assert!(meta.has_feature("confirmed-session-archive"));
-    assert!(meta.has_feature("events") && meta.has_feature("triggers"));
-    assert!(meta.has_feature("reports") && meta.has_feature("notifications"));
-    assert!(!meta.has_feature("rename"));
-    assert!(meta.has_feature("account-discovery"));
-    assert!(meta.has_feature("update"));
     // The update handshake: the release, its protocol range, nothing pending, and no
     // session running.
     assert_eq!(meta.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));

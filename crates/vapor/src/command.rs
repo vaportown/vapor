@@ -2916,6 +2916,7 @@ async fn run_provider(
                         return Ok(None);
                     };
                     let claim = vapor_proto::session_input::ReceiveInput {
+                        steer_turn: None,
                         poll,
                         prompt_revision: seen.revision,
                         session_id: session.clone(),
@@ -2923,7 +2924,14 @@ async fn run_provider(
                         binding,
                         idle: seen.idle && state == vapor_proto::SessionDeliveryState::IdlePrompt,
                     };
-                    if let Some(m) = client.receive_input(&claim).await {
+                    let current = || {
+                        receiver.current_reset_epoch() == claim_epoch
+                            && receiver.steering_current(&seen)
+                    };
+                    if let Some(m) = client
+                        .receive_input(claim, seen.steering.as_ref(), current)
+                        .await
+                    {
                         if receiver.current_reset_epoch() == claim_epoch
                             && receiver.accept_claim(&seen, &m.id)
                         {
