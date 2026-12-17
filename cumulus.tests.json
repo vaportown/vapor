@@ -191,7 +191,7 @@
     },
     "rotation.replay-request": {
       "path": "crates/vapor-providers/src/codex/turn_status.rs",
-      "before": "request.is_some() && request == old.request",
+      "before": "request.is_some_and(|key| self.closed.repeats(old, key))",
       "after": "request.is_some()",
       "expect": ["health.recovery", "rotation.handoff"],
       "expectBroken": []
@@ -278,6 +278,27 @@
       "before": "if history.completions.disputed\n",
       "after": "if false\n",
       "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-last-tool": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "wider.records = checked.to_owned();",
+      "after": "wider.records.clear();",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "rotation.replay-without-start": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "window.reject_answer();",
+      "after": "window.first_answer = None;",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.remember-earlier-requests": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.older_requests.remember(&request_key(oldest, request));",
+      "after": "let _ = request;",
+      "expect": ["health.recovery", "rotation.handoff"],
       "expectBroken": []
     },
     "health.recovery-title-before-enter": {

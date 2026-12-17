@@ -38,7 +38,7 @@ use vapor_proto::{
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{
-    CompletedTurn, codex_completed_turn, read_completed_turn, read_turn_tail,
+    CompletedTurn, codex_completed_turn, read_completed_turn, read_limit_tail, read_turn_tail,
 };
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
 use vapor_providers::interrupted::{
@@ -4282,7 +4282,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let window = active_conversation
                     .as_deref()
                     .filter(|_| active.provider != ProviderKind::Antigravity)
-                    .and_then(|path| read_turn_tail(active.provider, path).ok());
+                    .and_then(|path| read_limit_tail(active.provider, path).ok());
                 let turn = window.as_ref().and_then(|w| w.for_automation());
                 let unknown_start = active.provider != ProviderKind::Antigravity
                     && active_conversation.is_some()

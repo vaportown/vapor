@@ -2630,7 +2630,11 @@ printf x >> attempts"#,
         let captured = host_out.as_string();
 
         assert_eq!(outcome.exit_code, 0, "captured output:\n{captured}");
-        assert_eq!(outcome.active_account_id, AccountId("claude:b".to_string()));
+        assert_eq!(
+            outcome.active_account_id,
+            AccountId("claude:b".to_string()),
+            "client did not switch. Captured terminal output:\n{captured}"
+        );
         let sent = captured
             .lines()
             .find(|line| line.contains("SENT_HANDOFF"))
@@ -5994,6 +5998,11 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request() {
+        check_rollout_limit(RolloutLimit::LargeTool);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::Person);
     }
@@ -6011,6 +6020,7 @@ printf x >> attempts"#,
         Command,
         ResumedWhileWaiting,
         MessageOnly,
+        LargeTool,
         Person,
     }
 
@@ -6164,7 +6174,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 root_rollout.display(),
                 refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
-            RolloutLimit::Reopens => format!(
+            RolloutLimit::Reopens | RolloutLimit::LargeTool => format!(
                 "{publish}\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
@@ -6179,6 +6189,15 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
         };
+        let last_row = if case == RolloutLimit::LargeTool {
+            // Screen-only refusal just after a complete result larger than
+            // either tail. Preserve the activity time and the open request.
+            r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#.to_string()
+        } else {
+            format!(
+                "printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
+            )
+        };
         write_executable_script(
             &child_client,
             &format!(
@@ -6188,7 +6207,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3\n\
+                 {last_row}\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
@@ -7510,6 +7529,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_refusal_yields_to_a_command_in_the_reopened_log,
         real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer,
         real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code,
+        real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request,
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,

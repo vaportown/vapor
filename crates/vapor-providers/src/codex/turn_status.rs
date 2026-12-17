@@ -393,8 +393,8 @@ impl OlderIds {
     const WORDS: usize = 1 << 17;
 
     fn bits(key: &Fingerprint) -> impl Iterator<Item = (usize, u64)> {
-        key.chunks_exact(4).map(|b| {
-            let i = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        key.as_chunks::<4>().0.iter().map(|b| {
+            let i = u32::from_le_bytes(*b) as usize;
             (i / 64 % Self::WORDS, 1u64 << (i % 64))
         })
     }
@@ -413,20 +413,46 @@ impl OlderIds {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Replay {
+    Recent(ClosedTurn),
+    Older(Fingerprint),
+}
+
+// A repeated request belongs to that particular turn. A different
+// instruction during a replay must remain visible in the recap.
+fn request_key(id: Fingerprint, request: Fingerprint) -> Fingerprint {
+    use sha2::{Digest, Sha256};
+    Sha256::new()
+        .chain_update(id)
+        .chain_update(request)
+        .finalize()
+        .into()
+}
+
 #[derive(Default)]
 struct ClosedTurns {
     by_id: HashMap<Fingerprint, ClosedTurn>,
     order: std::collections::VecDeque<Fingerprint>,
     older: OlderIds,
+    older_requests: OlderIds,
 }
 
 impl ClosedTurns {
-    fn get(&self, id: &str) -> Option<ClosedTurn> {
+    fn get(&self, id: &str) -> Option<Replay> {
         let key = fingerprint(id);
         self.by_id
             .get(&key)
             .copied()
-            .or_else(|| self.older.contains(&key).then(ClosedTurn::default))
+            .map(Replay::Recent)
+            .or_else(|| self.older.contains(&key).then_some(Replay::Older(key)))
+    }
+
+    fn repeats(&self, old: Replay, request: Fingerprint) -> bool {
+        match old {
+            Replay::Recent(turn) => turn.request == Some(request),
+            Replay::Older(id) => self.older_requests.contains(&request_key(id, request)),
+        }
     }
 
     fn insert(&mut self, id: &str, turn: ClosedTurn) -> bool {
@@ -444,7 +470,9 @@ impl ClosedTurns {
             && let Some(oldest) = self.order.pop_front()
         {
             self.older.remember(&oldest);
-            self.by_id.remove(&oldest);
+            if let Some(request) = self.by_id.remove(&oldest).and_then(|turn| turn.request) {
+                self.older_requests.remember(&request_key(oldest, request));
+            }
         }
         true
     }
@@ -457,7 +485,7 @@ impl ClosedTurns {
 pub(super) struct Completions {
     closed: ClosedTurns,
     current: ClosedTurn,
-    replay: Option<ClosedTurn>,
+    replay: Option<Replay>,
     id: Option<String>,
     answer: Option<String>,
     pending_answer: Option<String>,
@@ -476,7 +504,11 @@ impl Completions {
         let event = row["type"] == "event_msg";
         if event && matches!(kind, Some("task_complete" | "turn_complete")) {
             self.replay = None;
-            return self.complete(item);
+            let accepted = self.complete(item);
+            if !accepted {
+                self.pending_answer = None;
+            }
+            return accepted;
         }
         let start = event && matches!(kind, Some("task_started" | "turn_started"));
         if start {
@@ -502,7 +534,7 @@ impl Completions {
                 self.disputed = true;
                 if (event && kind == Some("agent_message"))
                     || (row["type"] == "response_item" && item["role"] == "assistant")
-                    || (request.is_some() && request == old.request)
+                    || request.is_some_and(|key| self.closed.repeats(old, key))
                 {
                     return false;
                 }
@@ -606,7 +638,7 @@ pub(super) fn new_request(row: &Value) -> bool {
     request_text(row).is_some()
 }
 
-pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<String>) {
+pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<String>, bool) {
     if !tail.contains("\"turn_id\"")
         && !tail.contains("request_user_input")
         && !tail.contains("RequestUserInput")
@@ -616,12 +648,13 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
         && !tail.contains("SubAgentActivity")
         && !tail.contains("CollabAgentToolCall")
     {
-        return (TurnStatus::default(), Vec::new(), None);
+        return (TurnStatus::default(), Vec::new(), None, false);
     }
     let mut calls = HashSet::new();
     let mut running = HashSet::new();
     let mut forms = Forms::default();
     let mut completions = Completions::default();
+    let mut replayed = false;
     let mut open_turn: Option<String> = None;
     let mut completed = false;
     for line in tail.lines() {
@@ -630,6 +663,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
         };
         let item = &row["payload"];
         if !completions.observe(&row, open_turn.as_deref()) {
+            replayed |= completions.disputed;
             continue;
         }
         // Older logs omit turn starts. A real request after completion
@@ -706,5 +740,6 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
         },
         forms.take_replies(),
         forms.resumed_request,
+        replayed,
     )
 }

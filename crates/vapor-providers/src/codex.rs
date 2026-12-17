@@ -151,6 +151,16 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
     turns.public.finish().0
 }
 
+/// A short, complete log can contain the same disputed end as a clipped
+/// one. Use the identical filter before walking backwards for its request.
+pub(crate) fn review_replay(records: &str) -> Option<String> {
+    let mut turns = CodexHistory::new(0);
+    turns.review = Some(ReviewWindow::default());
+    read_records(&mut turns, records.as_bytes()).ok()?;
+    let window = turns.review?;
+    (!turns.completions.disputed && !window.incomplete).then_some(window.records)
+}
+
 /// Read one record at a time. A long session can occupy hundreds of MiB,
 /// including single tool outputs larger than the public handoff.
 fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
@@ -168,6 +178,7 @@ fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
 struct ReviewWindow {
     records: String,
     boundary: usize,
+    first_answer: Option<usize>,
     incomplete: bool,
 }
 
@@ -175,7 +186,22 @@ impl ReviewWindow {
     fn invalidate(&mut self) {
         self.records.clear();
         self.boundary = 0;
+        self.first_answer = None;
         self.incomplete = true;
+    }
+
+    /// A replay can arrive without a start. Its end invalidates
+    /// preceding fallback answers, including the other representation
+    /// of the same message. Keep intervening activity and questions.
+    fn reject_answer(&mut self) {
+        if let Some(offset) = self.first_answer.take() {
+            let suffix = self.records.split_off(offset);
+            for line in suffix.split_inclusive('\n') {
+                if serde_json::from_str(line).is_ok_and(|row| final_message(&row).is_none()) {
+                    self.records.push_str(line);
+                }
+            }
+        }
     }
 
     fn append(&mut self, line: &str, independent: bool) {
@@ -188,6 +214,9 @@ impl ReviewWindow {
         }
         if self.records.len() + line.len() > RECORD_LIMIT && self.boundary > 0 {
             self.records.drain(..self.boundary);
+            self.first_answer = self
+                .first_answer
+                .and_then(|offset| offset.checked_sub(self.boundary));
             self.boundary = 0;
         }
         if self.records.len() + line.len() > RECORD_LIMIT {
@@ -460,6 +489,9 @@ impl CodexHistory {
                 window.append(line, false);
             }
             if end {
+                if let Some(window) = &mut self.review {
+                    window.reject_answer();
+                }
                 self.provisional = None;
                 self.unlabelled = None;
             }
@@ -482,6 +514,14 @@ impl CodexHistory {
                 && matches!(kind, Some("task_started" | "turn_started"));
             let independent =
                 (start && !self.forms.carrying_question()) || (self.completed && request);
+            if start || request || end {
+                window.first_answer = None;
+            } else if !window.incomplete
+                && window.first_answer.is_none()
+                && final_message(record).is_some()
+            {
+                window.first_answer = Some(window.records.len());
+            }
             window.append(line, independent);
         }
         let repeated_end = end && same_turn(self.turn_id.as_deref(), item);

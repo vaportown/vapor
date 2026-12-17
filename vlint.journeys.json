@@ -409,7 +409,7 @@
         {"action":"Press Down as the picker draws. Redraw it.","expect":"You keep the picker and the client."},
         {"action":"Show Claude's limit menu. Redraw the new welcome screen.","expect":"Vapor waits for an empty editor and sends one handoff."},
         {"action":"Redraw Codex after paste. Restore the draft, then try a blank editor.","expect":"Only a matching draft gets Enter. A blank editor keeps the file available."},
-        {"action":"Reopen the Codex log during a refusal or replacement. Try without an error code.","expect":"The new client gets the last answer and request from the main log. Vapor reports one refusal."},
+        {"action":"Reopen the Codex log during a refusal or replacement. Try without an error code and after a final tool result over 2 MiB.","expect":"The new client gets the last answer and request from the main log. Vapor reports one refusal."},
         {"action":"Start a turn, run a command or type as the log reopens under the refusal or picker.","expect":"The original client keeps your input. The replacement gets nothing."},
         {"action":"Finish the turn under the picker.","expect":"The next client recaps the latest answer without repeating work."},
         {"action":"Redraw a refusal in pieces after reset. Hit a limit on another turn.","expect":"Vapor redeems one reset per refused turn."},

@@ -209,7 +209,25 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     if codex_turn_failure(rollout_tail).is_some() {
         return None;
     }
-    let body = rollout_tail.strip_suffix('\n')?;
+    if !rollout_tail.ends_with('\n')
+        || !(rollout_tail.contains("task_complete") || rollout_tail.contains("turn_complete"))
+    {
+        return None;
+    }
+    let (status, answers, resumed_request, replayed) = crate::codex::turn_context(rollout_tail);
+    if status.disputed_completion {
+        return None;
+    }
+    // A later genuine end can resolve a dispute. Earlier rejected
+    // markers and fallback answers must no longer split this exchange.
+    let filtered;
+    let records = if replayed {
+        filtered = crate::codex::review_replay(rollout_tail)?;
+        &filtered
+    } else {
+        rollout_tail
+    };
+    let body = records.strip_suffix('\n')?;
     let mut events: Vec<(&str, Value)> = Vec::new();
     let mut found_end = false;
     for line in body.rsplit('\n') {
@@ -411,10 +429,6 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         (None, None) => String::new(),
     };
     let id = turn_id("codex", &key, complete_line);
-    let (status, answers, resumed_request) = crate::codex::turn_context(rollout_tail);
-    if status.disputed_completion {
-        return None;
-    }
     if user_prompt.is_none()
         && let Some(request) = resumed_request
     {
@@ -645,6 +659,17 @@ impl TurnTail {
 /// of a changing conversation.
 // spec[impl session.rotation.at-limit]
 pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<TurnTail> {
+    read_window(provider, path, false)
+}
+
+/// A visible refusal needs the last activity timestamp even if a single
+/// tool result fills the entire tail. Only this path may read beyond
+/// the bounded windows synchronously. Routine terminal polls stay bounded.
+pub fn read_limit_tail(provider: ProviderKind, path: &Path) -> std::io::Result<TurnTail> {
+    read_window(provider, path, true)
+}
+
+fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
     let read = |size| -> std::io::Result<TurnTail> {
         let original = if provider == ProviderKind::Codex {
@@ -667,7 +692,9 @@ pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<Tu
         Ok(TurnTail {
             records,
             start_known,
-            clipped_codex: original.filter(|_| !from_start),
+            // Keep the same validation when the second read happened
+            // to reach the start. A delayed end can still be replayed.
+            clipped_codex: original.filter(|_| !from_start || size == EXPANDED_TAIL_BYTES),
             local: std::sync::OnceLock::new(),
         })
     };
@@ -675,8 +702,18 @@ pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<Tu
     if tail.start_known {
         return Ok(tail);
     }
-    let wider = read(EXPANDED_TAIL_BYTES)?;
+    let mut wider = read(EXPANDED_TAIL_BYTES)?;
     if !wider.start_known && wider.records.is_empty() {
+        // A complete, very large tool result and a partial row both
+        // leave the raw tail empty. Only the checked reader can tell
+        // them apart and preserve the activity timestamp for a limit.
+        if at_limit
+            && provider == ProviderKind::Codex
+            && let Some(checked) = wider.for_automation().filter(|s| !s.is_empty())
+        {
+            wider.records = checked.to_owned();
+            return Ok(wider);
+        }
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "waiting for a complete conversation record",
@@ -1807,6 +1844,89 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn a_rejected_end_retracts_its_answer_from_the_review_too() {
+        let path =
+            std::env::temp_dir().join(format!("vapor-stale-{}.jsonl", rand::random::<u64>()));
+        fs::File::create_new(&path).unwrap();
+        let user = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let end = |id: &str, text: Option<&str>| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":text}});
+        let answer = |text: &str| json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":text}});
+        for size in [0, DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES] {
+            let prefix = lines(&[
+                user("Check."),
+                end("a", Some("Passed.")),
+                user("Again."),
+                end("b", Some("Failed.")),
+                json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"c"}}),
+                user("Hold the release."),
+                json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(size)}}),
+            ]);
+            let stale = prefix
+                + &lines(&[
+                    json!({"type":"event_msg","payload":{"type":"agent_message","message":"Passed."}}),
+                    answer("Passed."),
+                    json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":"Passed."}}),
+                    end("a", Some("Passed.")),
+                ]);
+            for fresh in [
+                vec![end("c", None)],
+                vec![answer("On hold."), end("c", None)],
+                vec![end("c", Some("On hold."))],
+            ] {
+                fs::write(&path, stale.clone() + &lines(&fresh)).unwrap();
+                let turn = read_completed_turn(ProviderKind::Codex, &path);
+                if fresh == [end("c", None)] {
+                    assert!(turn.is_none(), "{turn:?}");
+                } else {
+                    let response = turn.unwrap();
+                    assert_eq!(response.user_prompt.as_deref(), Some("Hold the release."));
+                    assert_eq!(response.assistant_response, "On hold.");
+                }
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_large_last_tool_result_can_finish_writing_before_a_visible_limit() {
+        let path =
+            std::env::temp_dir().join(format!("vapor-long-last-{}.jsonl", rand::random::<u64>()));
+        fs::File::create_new(&path).unwrap();
+        let log = lines(&[
+            json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"a"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Check both builds."}}),
+            json!({"type":"response_item","timestamp":"2026-12-12T03:15:00Z","payload":{"type":"function_call_output","call_id":"build","output":"x".repeat(EXPANDED_TAIL_BYTES)}}),
+        ]);
+        fs::write(&path, log.trim_end()).unwrap();
+        assert!(read_turn_tail(ProviderKind::Codex, &path).is_err());
+        assert!(read_limit_tail(ProviderKind::Codex, &path).is_err());
+        fs::write(&path, log).unwrap();
+        // The terminal polls this reader on each check. Only an actual
+        // refusal can justify a foreground scan of the complete history.
+        assert!(read_turn_tail(ProviderKind::Codex, &path).is_err());
+        let window = read_limit_tail(ProviderKind::Codex, &path).unwrap();
+        let evidence = window.records();
+        assert!(evidence.contains("function_call_output"));
+        assert!(crate::interrupted::codex_limit_still_current(
+            evidence,
+            u64::MAX,
+            None
+        ));
+        assert!(!crate::interrupted::codex_limit_still_current(
+            evidence, 1, None
+        ));
+        assert!(
+            window
+                .for_automation()
+                .unwrap()
+                .contains("Check both builds.")
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn a_long_rollout_cannot_make_an_evicted_completion_new_again() {
         use std::io::Write;
         let path =
@@ -1820,9 +1940,23 @@ mod tests {
         for i in 0..32_768 {
             writeln!(file, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"{i}\"}}}}").unwrap();
         }
+        let hold = json!({"type":"event_msg","payload":{"type":"user_message","message":"Hold the release."}});
+        writeln!(file, "{hold}\n{}", finish("latest")).unwrap();
         writeln!(file, "{}\n{user}\n{}", start("old"), finish("old")).unwrap();
         file.flush().unwrap();
         assert!(read_completed_turn(ProviderKind::Codex, &path).is_none());
+        let public = || crate::codex::extract_public_turns(&fs::read_to_string(&path).unwrap(), 20);
+        assert_eq!(
+            public().iter().rfind(|t| t.role == "user").unwrap().text,
+            "Hold the release."
+        );
+        let different = json!({"type":"event_msg","payload":{"type":"user_message","message":"Cancel the builds."}});
+        writeln!(file, "{}\n{different}\n{}", start("old"), finish("old")).unwrap();
+        file.flush().unwrap();
+        assert_eq!(
+            public().iter().rfind(|t| t.role == "user").unwrap().text,
+            "Cancel the builds."
+        );
         writeln!(file, "{}\n{user}\n{}", start("fresh"), finish("fresh")).unwrap();
         file.flush().unwrap();
         drop(file);
