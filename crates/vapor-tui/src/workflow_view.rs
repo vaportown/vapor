@@ -237,9 +237,13 @@ impl WorkflowPanel {
 
 pub fn run(mut panel: WorkflowPanel) -> io::Result<()> {
     let _guard = TerminalGuard::enter()?;
+    let no_color = crate::graphics::no_color();
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     loop {
-        terminal.draw(|frame| panel.draw(frame))?;
+        terminal.draw(|frame| {
+            panel.draw(frame);
+            crate::ui::finish_frame(frame, no_color);
+        })?;
         match event::read()? {
             Event::Key(event) if crate::scroll::navigable_event(event) && panel.key(event.code) => {
                 return Ok(());

@@ -393,6 +393,7 @@ pub fn run(
     mut navigate: impl FnMut(SessionsNavigation) -> bool,
 ) -> io::Result<i32> {
     let _guard = TerminalGuard::enter()?;
+    let no_color = crate::graphics::no_color();
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut state = SessionsPanel {
         message: "Loading sessions…",
@@ -405,7 +406,10 @@ pub fn run(
             redraw = true;
         }
         if redraw {
-            terminal.draw(|frame| state.draw(frame, layout))?;
+            terminal.draw(|frame| {
+                state.draw(frame, layout);
+                crate::ui::finish_frame(frame, no_color);
+            })?;
             redraw = false;
         }
         if !event::poll(Duration::from_millis(70))? {

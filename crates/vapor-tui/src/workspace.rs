@@ -677,7 +677,7 @@ pub(crate) fn voice_row(state: &TuiState, width: u16) -> Option<Line<'static>> {
         )),
         VoicePhase::Arming => ink(pick(s("Starting…  F2 cancel"), s("Starting…"), s("…"))),
         VoicePhase::Listening => {
-            let (dot, style) = if v.no_color {
+            let (dot, style) = if state.no_color {
                 ("*", Style::default().fg(INK))
             } else {
                 ("●", Style::default().fg(ALERT))

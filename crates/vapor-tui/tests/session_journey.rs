@@ -964,15 +964,9 @@ fn approved_transform_requires_a_keypress_and_keeps_the_draft_editable() {
     assert_eq!(state.draft, "> one\n> two!");
 }
 
-#[test]
-fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
+fn chart_state(mode: GraphicsMode) -> TuiState {
     use vapor_proto::{DrawCmd, UiSlotId, ViewNode};
-    let mut state = TuiState::new(
-        Default::default(),
-        GraphicsMode::KittyGraphics,
-        "Rex",
-        "Local",
-    );
+    let mut state = TuiState::new(Default::default(), mode, "Rex", "Local");
     state.update_tasks(vec![task("a", "Weather chart", "working")]);
     state.set_terminal_width(72);
     state.handle_key(KeyCode::Char('1'));
@@ -1023,6 +1017,57 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
         },
     );
     state.set_session_slots(None, &["a".into()], [("a".into(), slot)].into());
+    state
+}
+
+// spec[verify summary.media.render]
+#[test]
+fn monochrome_canvas_keeps_the_chart_and_typed_blocks_distinct() {
+    let mut state = chart_state(GraphicsMode::UnicodeTruecolor);
+    state.no_color = true;
+    let chart = checkpoint(&state, 72, "mono-chart.svg");
+    assert!(chart.contains("Weather chart") && chart.contains("120×48"));
+    // Sample the middle of each bar. Both half-cell edges and four distinct
+    // heights should survive the conversion to monochrome.
+    let heights = [5, 13, 22, 31].map(|x| {
+        chart
+            .lines()
+            .filter(|row| row.chars().nth(x) == Some('▓'))
+            .count()
+    });
+    assert_eq!(heights, [2, 3, 4, 5], "{chart}");
+    assert!(chart.contains('▀') && chart.contains('▄'), "{chart}");
+    assert!(ui::render_kitty_overlay(&state, ratatui::layout::Rect::new(0, 0, 72, 22)).is_none());
+    state.handle_key(KeyCode::Esc);
+    state.set_terminal_width(30);
+    state.handle_key(KeyCode::Char('/'));
+    let text = "A▀▄█░┃界";
+    for key in text.chars() {
+        state.handle_key(KeyCode::Char(key));
+    }
+    let search = support::sized_surface(30, 12, "mono-search.svg", |f| ui::draw_frame(f, &state));
+    assert!(
+        search.contains(text) && search.contains("Search sessions"),
+        "{search}"
+    );
+    let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+    terminal.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    let cursor = terminal.get_cursor_position().unwrap();
+    assert_eq!(
+        cursor.x,
+        3 + unicode_width::UnicodeWidthStr::width(text) as u16
+    );
+    assert_eq!(
+        terminal.backend().buffer()[(cursor.x - 2, cursor.y)].symbol(),
+        "界"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert_eq!(state.selected_task().unwrap().id, "a");
+}
+
+#[test]
+fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
+    let mut state = chart_state(GraphicsMode::KittyGraphics);
     assert!(checkpoint(&state, 72, "lens-chart.svg").contains('▀'));
     let screen = ratatui::layout::Rect::new(0, 0, 72, 22);
     assert!(

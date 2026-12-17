@@ -1,6 +1,19 @@
 {
   "version": 1,
   "journeys": {
+    "terminal-monochrome": {
+      "title": "Navigate the terminal without color",
+      "start": "Set NO_COLOR=1 in a Kitty terminal and open Pool with two synthetic harnesses.",
+      "steps": [
+        {"action":"Read the selected harness and the ready count.","expect":"Reverse video marks the row. Four solid cells show that one of two harnesses is ready.","image":"mono-pool.svg"},
+        {"action":"Resize to 30 columns and 12 rows. Press ?.","expect":"The keyboard guide shows a scroll thumb, page keys, and Esc back.","image":"mono-guide.svg"},
+        {"action":"Press End, then Esc and g.","expect":"The thumb reaches the end. The guide shows how to start in Unicode mode. Back in Pool, g enables Kitty images.","image":"mono-guide-end.svg"},
+        {"action":"On a fresh start with NO_COLOR=1, open Weather chart.","expect":"The session title and four rising bars appear without a Kitty image.","image":"mono-chart.svg"},
+        {"action":"Press Esc and narrow the terminal. Press / and enter a mix of block characters and a wide letter.","expect":"Search shows each typed character and the caret. Esc returns to the selected session.","image":"mono-search.svg"}
+      ],
+      "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/graphics.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/canvas.rs","crates/vapor-tui/tests/tui_render.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
     "first-run": {
       "title": "Start Vapor and import local sign-ins",
       "start": "A new host has no service. The terminal receives synthetic service and provider results.",

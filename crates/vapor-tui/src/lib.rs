@@ -315,7 +315,7 @@ where
     } else {
         keep_awake::Status::WorkerUnavailable
     });
-    state.voice.no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    state.no_color = graphics::no_color();
     let term = std::env::var("TERM").unwrap_or_default();
     let raw_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     state.voice.terminal_app = voice::terminal_app(&raw_program).map(str::to_owned);
@@ -330,9 +330,8 @@ where
     state.workspace = vapor_app_core::WorkspaceTab::Sessions;
     on_tick_or_action(None, &mut state);
     let mut last_refresh = Instant::now();
-    let animate = (std::env::var_os("NO_COLOR").is_none()
-        && std::env::var_os("VAPOR_REDUCE_MOTION").is_none())
-    .then(Instant::now);
+    let animate =
+        (!state.no_color && std::env::var_os("VAPOR_REDUCE_MOTION").is_none()).then(Instant::now);
     let mut previous_link = None;
     let mut key_releases = false;
 
@@ -528,8 +527,8 @@ fn handle_event(
     }
 }
 
-fn render_synchronized_frame(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+fn render_synchronized_frame<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
     state: &mut TuiState,
     previous: &mut graphics::Overlay,
     previous_link: &mut Option<(u16, u16)>,
@@ -567,9 +566,16 @@ fn render_synchronized_frame(
     }
     *previous_link = position;
     if let Some((x, y, uri)) = link {
+        // This write replaces the cells Ratatui just drew. Keep the link
+        // distinct on terminals that use the default ink for OSC 8.
+        let (start, end) = if state.no_color {
+            ("\x1b[4m", "\x1b[24m")
+        } else {
+            ("", "")
+        };
         write!(
             terminal.backend_mut(),
-            "\x1b7\x1b[{};{}H{}\x1b8",
+            "\x1b7\x1b[{};{}H{start}{}{end}\x1b8",
             y + 1,
             x + 1,
             graphics::encode_osc8_link(uri, ui::page_link_label())

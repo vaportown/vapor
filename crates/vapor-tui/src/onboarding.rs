@@ -343,6 +343,7 @@ pub(super) fn run(
     request: Request,
 ) -> io::Result<bool> {
     let mut panel = Panel::new(Step::Waiting(Action::Check));
+    let no_color = crate::graphics::no_color();
     let mut pending = Some(request(Action::Check));
     let mut redraw = true;
     while signals.received().is_none() {
@@ -364,7 +365,10 @@ pub(super) fn run(
             _ => {}
         }
         if redraw {
-            terminal.draw(|f| panel.draw(f))?;
+            terminal.draw(|frame| {
+                panel.draw(frame);
+                crate::ui::finish_frame(frame, no_color);
+            })?;
             redraw = false;
         }
         if !event::poll(Duration::from_millis(60))? {

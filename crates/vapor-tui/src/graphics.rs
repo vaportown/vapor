@@ -40,7 +40,13 @@ impl GraphicsMode {
 
 /// Detects whether Kitty Graphics Protocol should be enabled using process environment variables.
 pub fn detect_graphics_mode(override_graphics: Option<bool>) -> GraphicsMode {
-    detect_graphics_mode_from(override_graphics, |key| std::env::var(key).ok())
+    detect_graphics_mode_from(override_graphics, |key| {
+        std::env::var_os(key).map(|value| value.to_string_lossy().into_owned())
+    })
+}
+
+pub(crate) fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
 }
 
 /// Detects [`GraphicsMode`] using a custom environment lookup function (useful for testing).
@@ -56,6 +62,11 @@ where
         };
     }
 
+    // NO_COLOR includes literal "0" and whitespace. Only explicit graphics
+    // requests take precedence over it.
+    if get_env("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+        return GraphicsMode::UnicodeTruecolor;
+    }
     let is_non_empty = |key: &str| get_env(key).is_some_and(|v| !v.trim().is_empty());
 
     // TERM describes the receiver. Environment variables from an outer
