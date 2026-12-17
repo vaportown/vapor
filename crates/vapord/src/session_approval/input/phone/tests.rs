@@ -201,7 +201,9 @@ fn audience() -> PairedSessionAudience {
     }
 }
 
-async fn fixture() -> (Host, Locator, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+async fn fixture(
+    actions: &[Timing],
+) -> (Host, Locator, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -249,7 +251,7 @@ async fn fixture() -> (Host, Locator, Arc<AtomicBool>, tokio::task::JoinHandle<(
         .unwrap()
         .unwrap();
     let prep=host.post("session-views/prepare",json!({"host_id":"mac1","grant_id":view.grant_id,"task_id":host.subject.task_id,"mode":"live","name":"Reviewed example"})).await;
-    let details = json!({"subject":host.subject,"device_id":"phone-token","view_id":view.grant_id,"row_id":prep["row"]["id"],"actions":["queue"]});
+    let details = json!({"subject":host.subject,"device_id":"phone-token","view_id":view.grant_id,"row_id":prep["row"]["id"],"actions":actions});
     assert!(
         db.paired_input_row(&host.subject, "phone-token", None, &|_| Ok(true))
             .unwrap()
@@ -308,7 +310,7 @@ async fn pending_turns_refuse_changed_authority_without_blocking_a_local_reply()
         return;
     }
     for case in ["revoke", "expire", "forget", "replacement", "pair"] {
-        let (mut host, loc, live, server) = fixture().await;
+        let (mut host, loc, live, server) = fixture(&[Timing::Queue]).await;
         let Operation::Send(mut disallowed) = queue("d") else {
             unreachable!()
         };
@@ -384,7 +386,7 @@ async fn a_late_phone_send_waits_for_its_own_delivery_check() {
     if vapor_os::peer::process_birth(std::process::id()).is_none() {
         return;
     }
-    let (mut host, loc, _, server) = fixture().await;
+    let (mut host, loc, _, server) = fixture(&[Timing::Queue]).await;
     let first = host.remote(&loc, queue("e")).await.unwrap();
     assert_eq!(first["phase"], "queued");
     let state = host.state.clone();
@@ -424,6 +426,55 @@ async fn a_late_phone_send_waits_for_its_own_delivery_check() {
         "submitted"
     );
     assert_eq!(host.frame(true, 9).await, Value::Null);
+    server.abort();
+    let _ = timeout(Duration::from_secs(3), server).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_phone_cannot_answer_a_permission_that_appears_before_delivery() {
+    if vapor_os::peer::process_birth(std::process::id()).is_none() {
+        return;
+    }
+    let (mut host, loc, _, server) = fixture(&[Timing::Steer, Timing::Reply]).await;
+    let permission = vapor_proto::TaskAttention {
+        kind: vapor_proto::AttentionKind::Permission,
+        message: "Allow this action?".into(),
+        since_secs: DaemonState::now_secs(),
+    };
+    for (id, timing, revision, initial) in [
+        ("a", Timing::Steer, 7, "outcome_unknown"),
+        ("b", Timing::Reply, 8, "queued"),
+    ] {
+        let idle = timing == Timing::Reply;
+        if idle {
+            assert_eq!(host.frame(true, revision).await, Value::Null);
+        }
+        let send = Submission {
+            request_id: id.repeat(32),
+            timing,
+            prompt_revision: revision,
+            text: "Use the other file.".into(),
+            steer_turn: (!idle).then(|| "7".repeat(32)),
+        };
+        let receipt = host.remote(&loc, Operation::Send(send)).await.unwrap();
+        assert_eq!(receipt["phase"], initial);
+        // The wrapper can still report the old prompt as the permission appears.
+        host.task.attention = Some(permission.clone());
+        assert_eq!(host.frame(idle, revision).await, Value::Null);
+        assert!(host.remote(&loc, Operation::Read).await.is_err());
+        let receipt = host
+            .remote(&loc, Operation::Receipt(id.repeat(32), false))
+            .await
+            .unwrap();
+        assert_eq!(receipt["phase"], "refused");
+        host.task.attention = None;
+    }
+    assert_eq!(host.frame(true, 9).await, Value::Null);
+    let offered = host.post("session-input/read", json!(host.subject)).await;
+    assert_eq!(offered["idle"], true);
+    host.post("session-input/send",json!({"target":offered["target"],"request_id":"c".repeat(32),"timing":"reply","prompt_revision":9,"text":"Local reply."})).await;
+    let reply = host.frame(true, 9).await;
+    host.confirm(reply, "c", "Local reply.", false).await;
     server.abort();
     let _ = timeout(Duration::from_secs(3), server).await.unwrap();
 }
