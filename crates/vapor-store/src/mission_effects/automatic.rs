@@ -35,6 +35,7 @@ pub enum Progress {
     CaughtUp,
     Pending,
     Capacity,
+    Deferred,
     Done,
 }
 #[derive(Clone)]
@@ -178,6 +179,16 @@ impl VaporStore {
         })
     }
     pub fn next_summary(&self, host: &str, now: u64) -> Result<Option<Work>, String> {
+        self.next_summary_except(host, now, "")
+    }
+    /// A new event may replace a task's lease while its helper is still running.
+    /// Keep that new sequence queued until the current attempt has settled.
+    pub fn next_summary_except(
+        &self,
+        host: &str,
+        now: u64,
+        active: &str,
+    ) -> Result<Option<Work>, String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !installed(&inner.conn)? {
             return Ok(None);
@@ -215,7 +226,7 @@ impl VaporStore {
             if p.used_microfuel.saturating_add(p.per_turn_microfuel) > p.daily_microfuel {
                 return Ok(None);
             }
-            let rows = db.query_cached("SELECT task,seq,attempts FROM automatic_summary_queue WHERE host=?1 AND due<=?2 ORDER BY due,seq LIMIT 1", &[host.into(), now.into()])?;
+            let rows = db.query_cached("SELECT task,seq,attempts FROM automatic_summary_queue WHERE host=?1 AND due<=?2 AND task<>?3 ORDER BY due,seq LIMIT 1", &[host.into(), now.into(), active.into()])?;
             let Some(row) = rows.first() else {
                 return Ok(None);
             };
@@ -240,6 +251,7 @@ impl VaporStore {
     pub fn finish_summary(&self, w: &Work, progress: Progress, now: u64) -> Result<(), String> {
         let retry = match progress {
             Progress::Next => Some((now, 0)),
+            Progress::Deferred => Some((now, w.attempts)),
             Progress::CaughtUp => Some((now.saturating_add(2), 0)),
             Progress::Capacity => Some((now.saturating_add(60), w.attempts)),
             Progress::Pending if w.attempts < 5 => {
@@ -432,6 +444,76 @@ fn late_turn_keeps_the_entire_retry_window_after_catchup_and_capacity_waits() {
         .unwrap();
     wait(now + 3600);
     assert_eq!(db.auto_summary_status(host, now).unwrap().used_microfuel, 0);
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn a_busy_session_keeps_new_events_and_deferred_work_rechecks_the_shared_allowance() {
+    let fixture = crate::mission_shadow::tests::Fixture::new();
+    let db = VaporStore::open(&fixture.path(), "fixture").unwrap();
+    let host = "fixture";
+    db.set_auto_summary(host, "all", 2, 1, 10).unwrap();
+    let event = |record: &str| {
+        db.inner
+            .lock()
+            .unwrap()
+            .conn
+            .execute_cached(
+                "INSERT INTO events(source,type,class,time,received,host,subject,trust,data)
+             VALUES('test','session.updated','state',11,11,'fixture',?1,'internal','{}')",
+                &[format!("session/{record}").into()],
+            )
+            .unwrap();
+    };
+    event("active");
+    let active = db.next_summary(host, 11).unwrap().unwrap();
+    event("active");
+    event("next");
+    let other = db
+        .next_summary_except(host, 12, &active.record)
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.record, "next");
+    assert!(
+        db.next_summary_except(host, 12, &active.record)
+            .unwrap()
+            .is_none()
+    );
+    db.finish_summary(&active, Progress::Done, 13).unwrap();
+    db.finish_summary(&other, Progress::Deferred, 13).unwrap();
+    let newer = db.next_summary(host, 13).unwrap().unwrap();
+    assert_eq!(newer.record, active.record);
+    assert!(newer.seq > active.seq);
+    // Waiting for a different turn's helper consumes no missing-source retry.
+    for _ in 0..8 {
+        let deferred = db
+            .next_summary_except(host, 13, &active.record)
+            .unwrap()
+            .unwrap();
+        assert_eq!((deferred.seq, deferred.attempts), (other.seq, 0));
+        db.finish_summary(&deferred, Progress::Deferred, 13)
+            .unwrap();
+    }
+    // A measured charge and a separate unsettled reservation both count.
+    db.inner.lock().unwrap().conn.exec_batch(
+        "INSERT INTO mission_digest_calls(identity,host,mission,effect,model,begun,reserved,amount)
+         VALUES('a','fixture','automatic-summaries','a','model',13,1000000,450000),
+               ('b','fixture','automatic-summaries','b','model',13,1000000,NULL);",
+    ).unwrap();
+    assert!(db.next_summary(host, 14).unwrap().is_none());
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .exec_batch("UPDATE mission_digest_calls SET amount=550000 WHERE identity='b';")
+        .unwrap();
+    let retry = db.next_summary(host, 15).unwrap().unwrap();
+    assert_eq!(retry.seq, other.seq);
+    assert_eq!(retry.policy.used_microfuel, 1_000_000);
+    db.set_auto_summary(host, "off", 0, 0, 16).unwrap();
+    db.finish_summary(&retry, Progress::Deferred, 16).unwrap();
+    db.set_auto_summary(host, "all", 2, 1, 17).unwrap();
+    assert!(db.next_summary(host, 200).unwrap().is_none());
 }
 
 // spec[verify summary.turn.automatic]
