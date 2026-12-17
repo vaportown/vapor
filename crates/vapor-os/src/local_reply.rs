@@ -244,6 +244,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_next_launch_reclaims_only_dead_disconnected_socket_names() {
+        crate::isolated_ownership_test(reclaim_disconnected);
+    }
+
+    fn reclaim_disconnected() {
         use std::os::unix::net::UnixListener;
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -255,7 +259,10 @@ mod tests {
         let alive = name(current, "c");
         let other = name(dead, "d");
         let unrelated = root.path().join("unrelated");
-        drop(UnixListener::bind(&abandoned).unwrap());
+        let listener = UnixListener::bind(&abandoned).unwrap();
+        // Another process can hold the socket open between fork and exec.
+        let inherited = listener.try_clone().unwrap();
+        drop(listener);
         drop(UnixListener::bind(&alive).unwrap());
         drop(UnixListener::bind(&unrelated).unwrap());
         let _listener = UnixListener::bind(&connected).unwrap();
@@ -263,7 +270,10 @@ mod tests {
             .unwrap()
             .persist(&other)
             .unwrap();
-        let _next = Listener::bind(&name(current, "e")).unwrap();
+        let _first = Listener::bind(&name(current, "e")).unwrap();
+        assert!(abandoned.exists());
+        drop(inherited);
+        let _next = Listener::bind(&name(current, "f")).unwrap();
         assert!(!abandoned.exists());
         assert!(connected.exists() && alive.exists() && unrelated.exists() && other.exists());
     }

@@ -35,6 +35,7 @@ pub(crate) enum WidgetId {
     Chat,
     Original,
     ChapterTurn(usize),
+    RetryOriginal(std::sync::Arc<vapor_proto::chapters::TurnQuery>),
     Attachment(KeyCode, String),
     Panel(crate::app::panel::Control),
     DetailPage(KeyCode),
@@ -415,6 +416,7 @@ impl TuiState {
             {
                 self.handle_key(*key)
             }
+            (WidgetId::RetryOriginal(query), _) if left => self.retry_original(query),
             (WidgetId::Attachment(key, id), _) if left => self.attachment_click(*key, id),
             (WidgetId::Chat, _) if left => {
                 self.begin_chat();

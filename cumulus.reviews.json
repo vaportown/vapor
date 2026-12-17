@@ -133,9 +133,9 @@
   },
   "files.session": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "At 856eb0d5 the isolated wrapper imported Markdown, listed its single record, read its metadata, paged past the last ID and compared the bytes. A second session could read neither metadata nor bytes. Tests covered filtered launch values, a missed grant, host restart, a blank value and the wrong session. Repeated the check with a real project and rendered WAV from the packed Music CLI.",
-    "fingerprint": "6966f5752d5c84340efbb11c553e1ec04fee6b3383553a4b4ae6b0ac1c078c0c"
+    "date": "2026-12-17",
+    "evidence": "The wrapper import, session boundaries and host restart checks from 856eb0d5 still apply. Only the reply socket test changed. It now runs in an isolated process. All three local reply tests passed. A duplicate descriptor kept the socket in place until closed. The next launch reclaimed it and left other sockets and files intact.",
+    "fingerprint": "821ff9b217b94b5e930090bc935795aeaa09b80483772004b79965d703813008"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed dee38f4f against 9a593e89 and the four guide passages. The session_input test covers duplicate settlements, an interrupted reply, and revocation. I traced each path through the host. Only submitted receipts consume the matching candidate. A correction must retain its original consent epoch at both claim and capture. The store tests for competing edits, PDF page and heading search, and lexical fallback are unchanged.",
-    "fingerprint": "11b1c1e49744c256922c821de711f0821960ca757b5641f23ca0e3863a6897bc"
+    "evidence": "Reviewed the confirmed-input path and its synthetic session tests. Waiting for a fresh prompt leaves queued follow-ups out of Links. Only a submitted receipt with consent at both enqueue and settlement can capture its own URLs. Checking status, cancelling and a duplicate settlement cannot repeat the capture. Link edits, PDF search and fallback search are unchanged.",
+    "fingerprint": "379dab43c66615722cb744d5c6bb4a1bf231bdec75b05871956377714eb4d4b1"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -385,9 +385,9 @@
   },
   "mission.replay": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Vapor 0.7.42 adds the limit replay beside the Mission instructions. The mission-lifecycle command matches docs/mission-delivery.md and vlint.journeys.json. I ran it against the debug CLI, daemon, and pinned Trail 0.6.7. The isolated provider completed the restart, answer, grant, and capacity cases.",
-    "fingerprint": "b0a9733eafb82d914d3d796823b45f06c5128cedbdddf9a74a3fec9b60059f42"
+    "date": "2026-12-17",
+    "evidence": "Ran the complete Mission lifecycle script against an isolated packaged daemon, CLI and pinned Trail 0.6.12. It passed the restart, Forum answer, grant, capacity and digest checks. Running the automatic case separately matched the session list, two chapters, original turn and diagram responses used by the terminal replay.",
+    "fingerprint": "b69beb6ba0542b209d0b0eacf9641e7ad4fd09a9b597a52eaff9b18d9cfe5294"
   },
   "mission.result": {
     "assessment": "supported",

@@ -457,7 +457,7 @@ def check_input(home, frame, subject, instance, person, draw, received):
     return both
 
 
-def exercise(binaries, home, parent_namespace, read_trail):
+def exercise(binaries, home, parent_namespace, read_trail, steering=None):
     if parent_namespace is not None:
         helpers["check_namespace"](parent_namespace)
     project, shim, profile = [home / name for name in ("project", "bin", "profile")]
@@ -558,6 +558,8 @@ def exercise(binaries, home, parent_namespace, read_trail):
     with process(host, project, env) as daemon:
         wait_for(ready, "private daemon did not start")
         check_launch_offer()
+        if steering:
+            return steering(binaries / "vapor", home, env, account, frame, request, running, person)
         check_delivery(binaries / "vapor", home, env, account, frame, request, running,
                        enforce=parent_namespace is not None)
         assert request("/v1/accounts", account)[0] // 100 == 2
