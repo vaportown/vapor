@@ -8,7 +8,8 @@ mod reader;
 mod wire;
 
 use super::{
-    AppsPage, Command, Form, Key, LocalApp, Mods, Operation, Purpose, form::Input, navigate,
+    AppsPage, Command, Form, Key, ListOffset, LocalApp, Mods, Operation, Purpose, form::Input,
+    navigate,
 };
 use std::{
     cell::Cell,
@@ -81,7 +82,8 @@ pub(super) struct Spaces {
     scroll: usize,
     last: Cell<usize>,
     info_area: Cell<ratatui::layout::Rect>,
-    visible: Cell<usize>,
+    offset: ListOffset,
+    list_size: Cell<(usize, usize)>,
     editor: Option<Editor>,
     review: Option<Review>,
     fetched: Option<Instant>,
@@ -99,6 +101,7 @@ impl Spaces {
         self.editor = None;
         self.review = None;
         self.cursor = 0;
+        self.offset.set(0);
         self.scroll = 0;
         self.last.set(0);
     }
@@ -249,17 +252,23 @@ impl Spaces {
     }
 
     pub(super) fn wheel_info(&mut self, event: crossterm::event::MouseEvent, key: Key) -> bool {
-        if self.editing()
-            || self.last.get() == 0
-            || !self
+        if self.editing() {
+            return false;
+        }
+        if self.last.get() > 0
+            && self
                 .info_area
                 .get()
                 .contains((event.column, event.row).into())
         {
-            return false;
+            self.scroll_info(key);
+            return true;
         }
-        self.scroll_info(key);
-        true
+        if self.review.is_none() {
+            let (count, visible) = self.list_size.get();
+            self.offset.step(key, count, visible);
+        }
+        false
     }
 
     fn scroll_info(&mut self, key: Key) {
@@ -320,7 +329,13 @@ impl Spaces {
                 if rows.is_empty() {
                     self.scroll_info(key);
                 } else {
-                    navigate(&mut self.cursor, rows.len(), key, self.visible.get());
+                    navigate(
+                        &mut self.cursor,
+                        &self.offset,
+                        rows.len(),
+                        key,
+                        self.list_size.get().1,
+                    );
                 }
             }
         }

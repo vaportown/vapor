@@ -4,6 +4,7 @@
 //! A terminal view of the rows a dedicated Sessions reader may display.
 use crate::{
     TerminalGuard,
+    scroll::ListOffset,
     ui::{color, shortcut_rows},
 };
 use crossterm::event::{
@@ -39,6 +40,7 @@ pub struct SessionsPanel {
     focus: Option<String>,
     saved: Option<(String, String)>,
     table: TableState,
+    first: ListOffset,
     total: u16,
     offset: u16,
     message: &'static str,
@@ -52,6 +54,7 @@ impl SessionsPanel {
     fn clear(&mut self, message: &'static str) {
         self.rows.clear();
         self.table.select(None);
+        self.first.set(0);
         self.total = 0;
         self.offset = 0;
         self.ready = false;
@@ -143,6 +146,14 @@ impl SessionsPanel {
             return false;
         }
         if let Some(key) = crate::scroll::wheel(event) {
+            let visible = usize::from(self.viewport.height);
+            if visible > 0 && self.rows.len() > visible {
+                // Before the first selection, wheel from the top painted row.
+                if self.table.selected().is_none() {
+                    self.select(self.table.offset());
+                }
+                self.first.step(key, self.rows.len(), visible);
+            }
             self.key(key, navigate);
             return true;
         }
@@ -254,12 +265,14 @@ impl SessionsPanel {
                 );
             }
             KeyCode::PageUp | KeyCode::PageDown if self.ready && !self.viewport.is_empty() => {
+                let visible = usize::from(self.viewport.height);
                 if let Some(next) = crate::scroll::position(
                     key,
                     self.table.selected().unwrap_or(self.table.offset()),
                     self.rows.len().saturating_sub(1),
-                    self.viewport.height.into(),
+                    visible,
                 ) {
+                    self.first.step(key, self.rows.len(), visible);
                     self.select(next);
                 }
             }
@@ -360,13 +373,18 @@ impl SessionsPanel {
                     .fg(color(surface::PAPER)),
             )
             .highlight_symbol("› ");
-        frame.render_stateful_widget(table, body, &mut self.table);
         self.viewport = Rect::new(
             body.x,
             body.y.saturating_add(1),
             body.width,
             body.height.saturating_sub(1),
         );
+        *self.table.offset_mut() = self.first.reveal(
+            self.table.selected().unwrap_or(0),
+            self.rows.len(),
+            self.viewport.height.into(),
+        );
+        frame.render_stateful_widget(table, body, &mut self.table);
         frame.render_widget(Paragraph::new(self.message), message);
     }
 }
@@ -437,6 +455,61 @@ mod tests {
         };
         state.update(&serde_json::to_string(&value).unwrap());
     }
+
+    #[test]
+    fn wheel_and_page_move_the_first_painted_row_and_keep_clicks_aligned() {
+        let mut view = SessionsPanel::default();
+        let rows = (0..40)
+            .map(|i| {
+                let name = format!("Task {i:02}");
+                row(&name, &name, "v1")
+            })
+            .collect();
+        update(&mut view, rows);
+        let layout = SessionsTable::shipped();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(54, 12)).unwrap();
+        let mut paint = |view: &mut SessionsPanel, first: usize| {
+            terminal.draw(|f| view.draw(f, &layout)).unwrap();
+            let line: String = (0..view.viewport.width)
+                .map(|x| terminal.backend().buffer()[(x, view.viewport.y)].symbol())
+                .collect();
+            assert!(line.contains(&format!("Task {first:02}")), "{line}");
+        };
+        paint(&mut view, 0);
+        let mouse = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 2,
+            row: view.viewport.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        view.mouse(mouse, |_| unreachable!());
+        paint(&mut view, 1);
+        view.key(KeyCode::Down, |_| unreachable!());
+        paint(&mut view, 1);
+        assert_eq!(view.table.selected(), Some(2));
+        view.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                ..mouse
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(view.table.selected(), Some(1));
+        view.key(KeyCode::Home, |_| unreachable!());
+        paint(&mut view, 0);
+        let step = usize::from(view.viewport.height - 1);
+        view.key(KeyCode::PageDown, |_| unreachable!());
+        paint(&mut view, step);
+        view.key(KeyCode::PageUp, |_| unreachable!());
+        paint(&mut view, 0);
+        view.key(KeyCode::End, |_| unreachable!());
+        paint(&mut view, 40 - (step + 1));
+        terminal.backend_mut().resize(54, 22);
+        terminal.draw(|f| view.draw(f, &layout)).unwrap();
+        assert_eq!(view.table.selected(), Some(39));
+        assert_eq!(view.table.offset() + usize::from(view.viewport.height), 40);
+    }
+
     #[test]
     fn reopen_after_reorder_uses_the_record_and_its_source_revision() {
         let a = row("a", "Alpha", "v1");

@@ -10,6 +10,7 @@ use crate::{
     TuiState,
     forum_panel::clean,
     pointer::WidgetId,
+    scroll::ListOffset,
     ui::{color, shortcut_rows_with_targets},
     wrapped::Wrapped,
 };
@@ -242,15 +243,23 @@ impl AppsPage {
                     );
                 }
             }
-            Screen::Library => rows_at(frame, state, body, self.library.len(), self.app, 1, |i| {
-                let app = &self.library[i];
-                let count = app.items.len();
-                let unit = if count == 1 { "item" } else { "items" };
-                vec![Line::from(format!(
-                    "{} · {count} {unit}",
-                    clean(&app.view.name, false)
-                ))]
-            }),
+            Screen::Library => rows_at(
+                frame,
+                state,
+                body,
+                self.library.len(),
+                (self.app, &self.library_offset),
+                1,
+                |i| {
+                    let app = &self.library[i];
+                    let count = app.items.len();
+                    let unit = if count == 1 { "item" } else { "items" };
+                    vec![Line::from(format!(
+                        "{} · {count} {unit}",
+                        clean(&app.view.name, false)
+                    ))]
+                },
+            ),
             Screen::Items => {
                 let app = self.current();
                 if app.items.is_empty() {
@@ -268,7 +277,7 @@ impl AppsPage {
                     state,
                     body,
                     app.items.len(),
-                    self.item,
+                    (self.item, &self.item_offset),
                     height,
                     |i| item_lines(&app.items[i], &app.view),
                 );
@@ -282,13 +291,21 @@ impl AppsPage {
             Screen::History(selected) => {
                 self.visible.set(usize::from(body.height / 2));
                 let history = &self.current().history;
-                rows_at(frame, state, body, history.len(), *selected, 2, |i| {
-                    let app = &history[i];
-                    vec![
-                        Line::from(clean(&app.name, false)),
-                        Line::from(description(app)),
-                    ]
-                });
+                rows_at(
+                    frame,
+                    state,
+                    body,
+                    history.len(),
+                    (*selected, &self.history_offset),
+                    2,
+                    |i| {
+                        let app = &history[i];
+                        vec![
+                            Line::from(clean(&app.name, false)),
+                            Line::from(description(app)),
+                        ]
+                    },
+                );
             }
             Screen::RemoveApp => {
                 let name = clean(&self.current().view.name, false);
@@ -318,12 +335,12 @@ pub(super) fn rows_at(
     state: &TuiState,
     area: Rect,
     count: usize,
-    selected: usize,
+    (selected, offset): (usize, &ListOffset),
     height: u16,
     mut content: impl FnMut(usize) -> Vec<Line<'static>>,
 ) {
     let visible = usize::from(area.height / height.max(1)).max(1);
-    let first = (selected + 1).saturating_sub(visible);
+    let first = offset.reveal(selected, count, visible);
     for index in first..count.min(first + visible) {
         let y = area.y + (index - first) as u16 * height;
         let region = Rect::new(area.x, y, area.width, height).intersection(area);
@@ -424,7 +441,8 @@ impl Form {
             state,
             fields,
             self.fields.len(),
-            self.focus,
+            // A form follows the focused field. Its caret uses this same top-aligned window.
+            (self.focus, &ListOffset::default()),
             1,
             |index| {
                 let (name, field) = &self.fields[index];

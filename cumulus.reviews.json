@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Against Vapor 402da9db, vlint 0.10.0 native-apps passed from an empty library through a signed design review and an empty second installation. Inspected command.rs, local_apps, the preview and release signing in vapor-store and the no-clobber file writer. The round-trip tests kept the private item and local name across an update. The suggestion contained only the selected layout change.",
-    "fingerprint": "a0932fd0bb3dceda1170d3dd995c117f85fd64a83af3c664ce800baaaad4cdfa"
+    "date": "2026-12-17",
+    "evidence": "Replayed native-apps with vlint 0.10.0 against the 0.7.47 workspace. The preview and the second installation kept the private title out of the signed file. The tests verified signature rejection, copying selected properties only, retaining items and favorites, and wheel and page movement in the library, cards and history. The new viewport controls choose a row without accepting a design or writing a file.",
+    "fingerprint": "1b3b6f5e30ac70ba39ba4793eab1d2e6fc9a25a48c2f30382bfcdfbd1793c3b2"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -434,8 +434,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed the reader on ffc0889c with the latest compact panel changes. Only a painted Links choice can confirm a link. Notes still requires the original host, subject and opaque note ID, with a metadata-only list. All 127 session journeys passed, including the compact editor, same-note retry, 1 MiB escaped transcript, recovery after session removal and scroll without changing the insertion point. The host suite on ffc0889c checked wrong-subject and agent refusal, per-host metadata, removal and the privacy of the shared tab.",
-    "fingerprint": "94389bd621f37d7dd92895e8de091bdfc76acdea7cd61773f7b4a8ef7639ed1f"
+    "evidence": "Reviewed the panel reader and host checks on the 0.7.47 workspace. Wheel and page actions now use the painted rows. Open and save still require the original subject and note ID. The workspace tests covered metadata-only pagination across hosts, a long meeting saved twice then opened and removed, a wrong subject, agent access denial, and a 1 MiB escaped transcript. A scrolled draft kept its original text and caret.",
+    "fingerprint": "48dc68c52f448132f20853fa46b7f43cd2b2ccdc0f51bdcbe0e736931ae26180"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -577,9 +577,9 @@
   },
   "spaces.terminal": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Against Vapor 402da9db, inspected the local Apps and Spaces shortcuts, address checks, actions, wire transport and reader. The local_apps::tests::spaces cases passed for explicit joining and owner decisions, reading an address without installing an app, the signed design without items and a post with only the reviewed fields. A lost reply reuses the reviewed bytes. A changed audience requires another review.",
-    "fingerprint": "c213e32c6cc8de486594cf2dbf24f578dbd72f2af71f6b7e8c8e5f7a193a612c"
+    "date": "2026-12-17",
+    "evidence": "Reviewed the list and address reader alongside the Spaces actions and wire types. The viewport changes do not submit a post, grant membership or install a design. The workspace tests verified explicit invitation and owner confirmation, address-only reads, a separate review for posts and signed offers, retry behavior and the first visible Space after a wheel event.",
+    "fingerprint": "3524d9a11996103a37cba3675b82e65a645bab3467350a6ecb0e854633a5723a"
   },
   "sync.live-relay": {
     "assessment": "supported",

@@ -328,20 +328,24 @@ impl Spaces {
         if !info.is_empty() {
             text.draw(frame, info, self.scroll.min(self.last.get()));
         }
+        if rows.is_empty() {
+            return;
+        }
         let cards = self.panel == Panel::Feed
             && self
                 .view(library)
                 .is_some_and(|a| a.layout == AppLayout::Cards)
             && list.height > 2;
-        self.visible
-            .set(usize::from(list.height) / if cards { 2 } else { 1 });
+        let height = if cards { 2 } else { 1 };
+        self.list_size
+            .set((rows.len(), usize::from(list.height / height)));
         rows_at(
             frame,
             state,
             list,
             rows.len(),
-            self.cursor,
-            if cards { 2 } else { 1 },
+            (self.cursor, &self.offset),
+            height,
             |i| {
                 if cards && matches!(rows[i].action, Action::Read(_)) {
                     clean(&rows[i].label, true)

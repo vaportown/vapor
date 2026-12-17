@@ -33,6 +33,7 @@ struct Results {
     query: Query,
     matches: Option<ForumMatches>,
     selected: usize,
+    list: super::PanelList,
     waiting: bool,
     failed: bool,
     opened: Option<ThreadView>,
@@ -59,6 +60,7 @@ impl Shared {
             failed: false,
             opened: None,
             selected: 0,
+            list: super::PanelList::default(),
             jump: Cell::new(false),
         });
         self.next = Some(Request::Search(query));
@@ -84,7 +86,7 @@ impl Shared {
         });
     }
 
-    pub(super) fn find_key(&mut self, key: Key) -> bool {
+    pub(super) fn find_key(&mut self, key: Key, wheel: bool) -> bool {
         if !self.forum.loaded
             || matches!(self.pending.as_deref(), Some(Request::Set(_)))
             || matches!(self.next, Some(Request::Set(_)))
@@ -134,14 +136,10 @@ impl Shared {
             return true;
         }
         if r.waiting {
-            return matches!(key, Key::Down | Key::Up | Key::Enter | Key::Char('m' | 'r'));
+            return crate::scroll::page_key(key)
+                || matches!(key, Key::Down | Key::Up | Key::Enter | Key::Char('m' | 'r'));
         }
-        let last = r
-            .matches
-            .as_ref()
-            .map_or(0, |m| m.hits.len().saturating_sub(1));
-        let pos = r.opened.as_ref().map_or(r.selected, |v| v.offset.get());
-        let to = match key {
+        match key {
             Key::Enter if r.opened.is_none() => {
                 let index = r.selected;
                 self.open_result(index);
@@ -156,18 +154,21 @@ impl Shared {
                 self.search(query);
                 return true;
             }
-            _ => {
-                let Some(to) = crate::scroll::position(key, pos, usize::MAX, self.visible.get())
-                else {
-                    return false;
-                };
-                to
-            }
-        };
+            _ => {}
+        }
         if let Some(view) = &r.opened {
+            let Some(to) =
+                crate::scroll::position(key, view.offset.get(), usize::MAX, self.visible.get())
+            else {
+                return false;
+            };
             view.offset.set(to);
         } else {
-            r.selected = to.min(last);
+            let count = r.matches.as_ref().map_or(0, |m| m.hits.len());
+            let Some(to) = r.list.navigate(key, wheel, r.selected, count) else {
+                return false;
+            };
+            r.selected = to;
             r.failed = false;
         }
         true
@@ -410,7 +411,7 @@ impl Finder {
         let slots = usize::from(area.height - 1);
         let stride = if slots >= 4 { 2 } else { 1 };
         let count = slots / stride;
-        let start = (r.selected + 1).saturating_sub(count);
+        let start = r.list.reveal(r.selected, m.hits.len(), count);
         for (y, (i, hit)) in m
             .hits
             .iter()

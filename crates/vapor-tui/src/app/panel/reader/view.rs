@@ -432,7 +432,7 @@ impl Reader {
                 .get(self.selected)
                 .is_some_and(|r| !r.info.is_empty());
         let count = usize::from(body.height) - usize::from(show_excerpt);
-        let start = (self.selected + 1).saturating_sub(count);
+        let start = self.list.reveal(self.selected, self.rows.len(), count);
         for (i, row) in self.rows.iter().enumerate().skip(start).take(count) {
             let rect = line(body.y);
             state.panel_item(

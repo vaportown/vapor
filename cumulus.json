@@ -1860,7 +1860,7 @@
       "sources": [
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let personal = crate::client::require_person_context(\"Apps\").is_ok()", "end": "local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "&& key == KeyCode::Char('6')"},
-        {"path": "crates/vapor-tui/src/local_apps.rs", "range": {"start": "fn review(", "end": "fn navigate(index: &mut usize, count: usize, key: Key, visible: usize) {"}},
+        {"path": "crates/vapor-tui/src/local_apps.rs", "range": {"start": "fn review(", "end": "fn navigate(index: &mut usize, offset: &ListOffset, count: usize, key: Key, visible: usize) {"}},
         {"path": "crates/vapor-tui/src/local_apps/form.rs", "range": {"start": "for field in item_fields(&app.view) {", "end": "Ok(Command::SaveItem {"}},
         {"path": "crates/vapor-tui/src/local_apps/worker.rs", "range": {"start": "fn perform(self, page: &mut AppsPage) -> Result<(), String> {", "end": "pub(crate) fn poll_apps(&mut self) {"}},
         {"path": "crates/vapor-tui/src/local_apps/view.rs", "range": {"start": "fn header(&self) -> (&str, Vec<Action>) {", "end": "\"Tab Source\""}},

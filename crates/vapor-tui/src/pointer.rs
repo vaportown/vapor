@@ -135,19 +135,15 @@ impl TuiState {
             if first == view.first {
                 return true;
             }
-            // List widgets reveal the selected row at the bottom. Readers
-            // store a top offset instead.
-            let target = if first > 0
-                && matches!(
-                    view.pane,
-                    Pane::Sessions
-                        | Pane::Missions
-                        | Pane::Catalog
-                        | Pane::Lifecycle
-                        | Pane::Pool(_)
-                        | Pane::Menu
-                ) {
-                first.saturating_add(view.visible.saturating_sub(1))
+            // Keep the list and its selected row together. Readers store
+            // the top offset directly.
+            let target = if let Some(list) = self.lists.for_pane(view.pane) {
+                list.set(first);
+                if first > 0 {
+                    first.saturating_add(view.visible.saturating_sub(1))
+                } else {
+                    0
+                }
             } else {
                 first
             };
@@ -181,6 +177,7 @@ impl TuiState {
             return None;
         }
         if self.editor == InputMode::ContextMenu {
+            self.step_list(Pane::Menu, key);
             self.menu_selection = scroll::position(
                 key,
                 self.menu_selection,
@@ -211,9 +208,7 @@ impl TuiState {
                 if !self.replying()
                     && matches!(target, Some(WidgetId::Session(..) | WidgetId::Sessions))
                 {
-                    if !self.move_grid(key) {
-                        self.session_page(key);
-                    }
+                    self.session_page(key);
                 } else if self.viewport(Pane::Original).is_some() {
                     return self.original_key(key);
                 } else if self.viewport(Pane::Detail).is_some() {
