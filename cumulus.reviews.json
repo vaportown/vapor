@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "A cleared editor stayed unconfirmed. A question took priority then restored the warning, and a late matching response confirmed delivery without a second paste. Private replays with three clients saw two limits, two recaps and one follow-up after an outage. A tool, unanswered form or unknown event before the second limit withheld review. Tests checked missing request times, error rates, saved context and a regression with 21 matches per build. The exact interrupted_recap line protects the review transfer. Removing it broke the claim in the edit test.",
-    "fingerprint": "2199ec325d0549d51519207b2a3e1d91971a9942f769845c9f050623d38bc6b9"
+    "evidence": "Replayed six and eight concurrent clients, a 94 second receipt, correction of the original attempt, capture off and migration. The 0.7.35 and 0.7.49 readers opened the new stores. Checked 20 missed 94 second receipts on 0.7.49. Traced exit, cancellation and rewrite counts separately across three layouts, including a changed request between attempts. The health record contains the decision and timing without the request, answer or digest. Checked the recorded review and delivery counts after old messages on both sides of a valid completion.",
+    "fingerprint": "3b82130987bf2a9351823bc25fcf0a4729aa212638a29151c6ffa2f1eb786374"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "At 0483dffa in CI 50002577129, Linux x86-64 musl measured 22,729,792 runtime bytes and 30,671,232 bytes with the plugin host. The repository sync tool changed only that combined ceiling to 29.5 MiB. At integrated 60036338, both release_limits tests passed with this update. Both archive modes invoke runtime-sizes.py. For each of four targets, a synthetic hard-linked runtime and separate plugin host passed at all three limits and failed a byte over each.",
-    "fingerprint": "8c6f663cabc2340a7c89f3a460a445578ef180a77096636ba648aed71b4514e8"
+    "evidence": "Checked four targets against the guide and the separate 6.25 MiB Trail limit. Linux ARM64 musl measured 18383192 runtime bytes in run 50001210317. Linux x86-64 measured 21507640 GNU and 22807616 musl runtime bytes in run 50008107584. The corresponding image limits are 17.75, 20.75 and 22 MiB. The 29.5 MiB x86-64 musl installation limit matches main. Four exact fits passed and twelve independent one-byte excesses failed.",
+    "fingerprint": "90978cf37fb74efc9bd20a4d954c002e560173a938f877bfc98dae7a1545e3a3"
   },
   "release.shares": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.48 recovery patch swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
-    "fingerprint": "abc8b3801e969dc43a45977cdd3c09c35db37b012141e00623df0130ddb0f3df"
+    "evidence": "Verified native and asynchronous forms, 24 choices, conflicting answers and delayed messages. Replayed 32768 later completions. A cancelled turn remains closed. Explicit resubmission under a new ID can proceed, even with identical text. An old tagged request cannot replace the current one. Checked the staged Codex copy and public-only Claude Code and Antigravity transfers. Fourteen completed-answer cases sent one review and one follow-up for the right request, including after a cancelled form and across a large result.",
+    "fingerprint": "69904cd533045601882eb24021cbcaf0b14e6d791e048b14fe42b8376fb09b0f"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -548,14 +548,14 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.48 recovery patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
-    "fingerprint": "a21cc48e7ac90bf82ae254e10346470952ad0293bd22a7dcd5bf2dba8b73c95b"
+    "evidence": "Verified 19 delayed or conflicting errors and cancellations. A genuine append delivered once. Twelve edits during admission and twelve around failed launches sent no prompt. The original prefix survives the retry. A different file or request cannot inherit the refusal. Confirmed the cache detects a replacement with the same length and mtime. Checked both sides of a clipped log with a large ordinary tool result. A conflicting or cancelled refusal is inert. A current refusal after a closed turn echo can still switch. Replayed twelve transcript-only errors with old records before the refusal and twelve after. Verified that current or anonymous cancellations and genuine work still withdraw the switch.",
+    "fingerprint": "9f0120dfbf5f9f35b316805746cb5fc921fa56b4663095baa767b5554082bd4a"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "For 0.7.48 I compared the three spawn directories and replayed a repeated lease, a reset and a new harness. A harness added between the failed lease and the wait notice used to be missed. Capturing the pool before selection made that case and an arrival after the notice switch once, keeping the pane. An unchanged pool and a failed lookup preserved the last sample. A 23-second test socket outage left the original running. After restoration and new capacity the session sent one recap and one follow-up.",
-    "fingerprint": "cf2377989a884f6b2956ebb23961d540637552d7e98e84bd4c6c7c7bb099ed07"
+    "evidence": "Each of eight simultaneous sessions in one pool transferred its own request and previous answer once. Four resumed and four recapped. Hard refusals and pickers each recovered from one failed launch instead of announcing a 30-minute wait. A second crash kept the regular wait. Work, typed input, choices, drafts and refusals stopped a quick retry, even after a redraw. Checked working directories for all three providers and capacity arriving before and after the wait notice. Twelve edits around a failed replacement on three limit screens sent no prompt and displayed a request to check the original.",
+    "fingerprint": "5a1a71e36c7c05e210be4f3e5c3f27066cefa347e67fb79cbd1021894c79bb89"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -566,8 +566,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The 0.7.48 screen and log parsers agreed with the guide on Antigravity. A wrapped refusal at an empty prompt switched. A draft, a quote or a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup message, an immediate refusal and split menus. Down and a numeric menu choice left the client in place. After Escape the same digit submitted at the editor could start a fresh switch without a spinner.",
-    "fingerprint": "2a7005de5f42ecccc0b51dc3a714ce57decce5965a15d879d423931ebde29d34"
+    "evidence": "Traced the refusal and warning state through redraws, user input, resumed work, and a move from the advisory to a hard limit. Screen and log replays covered a fresh native failure after a delayed user message and a cancellation behind a large tool result. Replacing a cached file with the same length and mtime exposed the new error. The verified path, inode, change time and modification time now fence the cache.",
+    "fingerprint": "8f35e943295e942e50e41732b56cd0802386f5a615fcffb55b16312f12ab2b14"
   },
   "routing.threshold": {
     "assessment": "supported",

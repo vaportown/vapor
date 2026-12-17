@@ -4,12 +4,12 @@
 //! OpenAI Codex CLI provider adapter (`codex` CLI + `CODEX_HOME` isolation).
 
 mod turn_status;
-pub(crate) use turn_status::question_reply_body;
+pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
 
 use crate::stage::{
-    HandoffAction, HandoffHistory, HandoffSource, capture_watermark, generate_handoff_id,
-    handoff_json_path, stage_file_atomic,
+    HandoffAction, HandoffHistory, HandoffSource, TranscriptRevision as Revision,
+    capture_watermark, generate_handoff_id, handoff_json_path, stage_file_atomic,
 };
 use serde_json::Value;
 use std::fs;
@@ -147,38 +147,277 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
 
         turns.record(&val);
     }
+    turns.flush_replies();
     turns.public.finish().0
+}
+
+/// A short, complete log can contain the same disputed end as a clipped
+/// one. Use the identical filter before walking backwards for its request.
+pub(crate) fn decision_records(records: &str, replayed: bool) -> Option<std::borrow::Cow<'_, str>> {
+    if !replayed {
+        return Some(std::borrow::Cow::Borrowed(records));
+    }
+    let mut turns = CodexHistory::new(0);
+    turns.review = Some(ReviewWindow::default());
+    read_records(&mut turns, records.as_bytes()).ok()?;
+    let window = turns.review?;
+    (!turns.completions.disputed && !window.incomplete)
+        .then_some(std::borrow::Cow::Owned(window.records))
 }
 
 /// Read one record at a time. A long session can occupy hundreds of MiB,
 /// including single tool outputs larger than the public handoff.
 fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
-    use std::io::{BufRead, BufReader, Read};
-    const RECORD_LIMIT: u64 = 2 * 1024 * 1024;
     let mut turns = CodexHistory::new(MAX_RECENT_TURNS);
-    let mut reader = BufReader::new(fs::File::open(path)?);
+    read_records(&mut turns, fs::File::open(path)?)?;
+    turns.flush_replies();
+    Ok(turns)
+}
+
+// Keep a bounded sequence of whole records for decision readers. It
+// may start only at the beginning of the file or at a real, independent
+// exchange identified by the streaming reader. A replayed start or a
+// carried form cannot move this boundary.
+#[derive(Default)]
+struct ReviewWindow {
+    records: String,
+    boundary: usize,
+    first_answer: Option<usize>,
+    incomplete: bool,
+}
+
+impl ReviewWindow {
+    fn invalidate(&mut self) {
+        self.records.clear();
+        self.boundary = 0;
+        self.first_answer = None;
+        self.incomplete = true;
+    }
+
+    /// A replay can arrive without a start. Its end invalidates
+    /// preceding fallback answers, including the other representation
+    /// of the same message. Keep intervening activity and questions.
+    fn reject_answer(&mut self) {
+        if let Some(offset) = self.first_answer.take() {
+            let suffix = self.records.split_off(offset);
+            for line in suffix.split_inclusive('\n') {
+                if serde_json::from_str(line).is_ok_and(|row| final_message(&row).is_none()) {
+                    self.records.push_str(line);
+                }
+            }
+        }
+    }
+
+    fn append(&mut self, line: &str, independent: bool) {
+        if independent {
+            self.boundary = self.records.len();
+            self.incomplete = false;
+        }
+        if self.incomplete {
+            return;
+        }
+        if self.records.len() + line.len() > RECORD_LIMIT && self.boundary > 0 {
+            self.records.drain(..self.boundary);
+            self.first_answer = self
+                .first_answer
+                .and_then(|offset| offset.checked_sub(self.boundary));
+            self.boundary = 0;
+        }
+        if self.records.len() + line.len() > RECORD_LIMIT {
+            self.invalidate();
+            return;
+        }
+        self.records.push_str(line);
+    }
+}
+
+const RECORD_LIMIT: usize = 2 * 1024 * 1024;
+
+fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    // An ordinary tool result can be much bigger than the decision
+    // window. Read one bounded row at a time and keep the activity and
+    // timestamp, never its bulk output. Question results stay intact.
+    let limit = if turns.review.is_some() {
+        8 * RECORD_LIMIT
+    } else {
+        RECORD_LIMIT
+    };
+    let mut reader = BufReader::new(input);
     let mut line = Vec::new();
     loop {
         line.clear();
         if reader
             .by_ref()
-            .take(RECORD_LIMIT + 1)
+            .take(limit as u64 + 1)
             .read_until(b'\n', &mut line)?
             == 0
         {
             break;
         }
-        if line.len() as u64 > RECORD_LIMIT {
+        if line.len() > limit {
             if !line.ends_with(b"\n") {
                 reader.skip_until(b'\n')?;
             }
+            if let Some(window) = &mut turns.review {
+                window.invalidate();
+            }
             continue;
         }
-        if let Ok(record) = serde_json::from_slice(&line) {
-            turns.record(&record);
+        let Ok(mut row) = serde_json::from_slice::<Value>(&line) else {
+            if !line.iter().all(u8::is_ascii_whitespace)
+                && let Some(window) = &mut turns.review
+            {
+                window.invalidate();
+            }
+            continue;
+        };
+        let ordinary_output = turns.review.is_some()
+            && row["type"] == "response_item"
+            && row["payload"]["type"] == "function_call_output"
+            && !turns.forms.expects_output(&row["payload"]);
+        if ordinary_output {
+            row["payload"]["output"] = Value::Null;
+            line.clear();
+            serde_json::to_writer(&mut line, &row)?;
+            line.push(b'\n');
         }
+        if line.len() > RECORD_LIMIT {
+            if let Some(window) = &mut turns.review {
+                window.invalidate();
+            }
+            continue;
+        }
+        let text = std::str::from_utf8(&line)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        turns.record_line(&row, text);
     }
-    Ok(turns)
+    Ok(())
+}
+
+/// Session-local validation of a clipped Codex read. A repeated ID or a
+/// pending form can precede the first visible record. Advance the same
+/// reader used for the public handoff only over complete, appended rows.
+/// No public transcript or side file is built for this check.
+#[derive(Default)]
+pub struct RolloutCheck {
+    checked: Option<Box<CheckedRollout>>,
+}
+
+struct CheckedRollout {
+    revision: Revision,
+    history: CodexHistory,
+    digest: [u8; 32],
+}
+
+impl RolloutCheck {
+    /// A rejected error or cancellation can precede the bounded window.
+    /// Keep that fact even when there is no complete turn to automate.
+    pub(crate) fn rejects_refusal(&self, revision: &Revision) -> bool {
+        self.checked.as_ref().is_some_and(|checked| {
+            checked.revision == *revision && checked.history.completions.rejects_refusal()
+        })
+    }
+
+    pub(crate) fn current(&self, revision: &Revision) -> std::task::Poll<Option<&str>> {
+        use std::task::Poll;
+        let Some(checked) = self
+            .checked
+            .as_ref()
+            .filter(|old| old.revision == *revision)
+        else {
+            return Poll::Pending;
+        };
+        let history = &checked.history;
+        let Some(window) = &history.review else {
+            return Poll::Ready(None);
+        };
+        if history.completions.disputed
+            || window.incomplete
+            || (history.forms.pending() && !turn_status(&window.records).has_pending_question)
+        {
+            return Poll::Ready(None);
+        }
+        Poll::Ready(Some(&window.records))
+    }
+
+    /// Reuse parsed history only if the entire previous prefix is
+    /// unchanged. A log can be rewritten and regrow between polls.
+    /// Check the bytes off the input loop, parse only the appended rows.
+    pub fn refresh(&mut self, path: &Path) -> std::io::Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek};
+        let previous = self.checked.take();
+        let revision = Revision::read(path)?;
+        let mark = &revision.watermark;
+        let mut file = fs::File::open(path)?;
+        let mut digest = Sha256::new();
+        let (mut history, start) = match previous {
+            Some(old)
+                if old.revision.watermark.inode == mark.inode
+                    && old.revision.path == revision.path
+                    && old.revision.watermark.byte_len < mark.byte_len
+                    && std::io::copy(
+                        &mut (&mut file).take(old.revision.watermark.byte_len),
+                        &mut digest,
+                    )? == old.revision.watermark.byte_len
+                    && digest.clone().finalize()[..] == old.digest =>
+            {
+                (old.history, old.revision.watermark.byte_len)
+            }
+            _ => {
+                file.rewind()?;
+                digest.reset();
+                let mut history = CodexHistory::new(0);
+                history.review = Some(ReviewWindow::default());
+                (history, 0)
+            }
+        };
+        let mut input = CheckedInput {
+            bytes: file.take(mark.byte_len - start),
+            digest,
+            complete: mark.byte_len == 0,
+        };
+        read_records(&mut history, &mut input)?;
+        if !input.complete || input.bytes.limit() != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete Codex record",
+            ));
+        }
+        if Revision::read(path)? != revision {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Codex is still writing",
+            ));
+        }
+        self.checked = Some(Box::new(CheckedRollout {
+            revision,
+            history,
+            digest: input.digest.finalize().into(),
+        }));
+        Ok(())
+    }
+}
+
+// Include skipped records and raw line boundaries in the digest without
+// allocating a second copy or reading the log twice on the first check.
+struct CheckedInput {
+    bytes: std::io::Take<fs::File>,
+    digest: sha2::Sha256,
+    complete: bool,
+}
+
+impl std::io::Read for CheckedInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let count = self.bytes.read(buf)?;
+        if count > 0 {
+            self.digest.update(&buf[..count]);
+            self.complete = buf[count - 1] == b'\n';
+        }
+        Ok(count)
+    }
 }
 
 /// Keep the current request separate from earlier public history. A
@@ -191,6 +430,10 @@ struct CodexHistory {
     turn_id: Option<String>,
     interrupted: bool,
     unlabelled: Option<PublicTurn>,
+    provisional: Option<PublicTurn>,
+    review: Option<ReviewWindow>,
+    forms: turn_status::Forms,
+    completions: turn_status::Completions,
 }
 
 impl CodexHistory {
@@ -203,17 +446,101 @@ impl CodexHistory {
             turn_id: None,
             interrupted: false,
             unlabelled: None,
+            provisional: None,
+            review: None,
+            forms: turn_status::Forms::default(),
+            completions: turn_status::Completions::default(),
         }
     }
 
+    fn finish_message(&mut self) {
+        if let Some(turn) = self.provisional.take() {
+            self.public.push(turn, true);
+        }
+    }
+
+    fn flush_replies(&mut self) {
+        self.finish_message();
+        self.public.add_replies(self.forms.take_replies());
+    }
+
     fn record(&mut self, record: &Value) {
+        self.record_line(record, "");
+    }
+
+    fn record_line(&mut self, record: &Value, line: &str) {
         let item = record.get("payload").unwrap_or(record);
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
-        if matches!(kind, Some("task_started" | "turn_started")) || (end && self.completed) {
+        let disposition = self.completions.observe(record, self.turn_id.as_deref());
+        if disposition == turn_status::Disposition::Ignore {
+            // Disputed rows do not belong to the active turn. An
+            // immediate repeated start still fences an idle receipt.
+            if !self.completions.disputed
+                && matches!(kind, Some("task_started" | "turn_started"))
+                && let Some(window) = &mut self.review
+            {
+                window.append(line, false);
+            }
+            if end {
+                if let Some(window) = &mut self.review {
+                    window.reject_answer();
+                }
+                self.provisional = None;
+                self.unlabelled = None;
+            }
+            return;
+        }
+        if disposition == turn_status::Disposition::NewRequestAfterAbort {
+            // An accepted new request after cancellation is a new exchange,
+            // even on clients that skip the start marker. Keep public turns,
+            // but never let an old form or fallback answer cross the boundary.
+            self.forms = Default::default();
+            self.turn_id = item["turn_id"].as_str().map(str::to_owned);
+            self.completed = false;
+            self.interrupted = false;
+            self.unlabelled = None;
+            self.provisional = None;
+            self.last_user_was_item = None;
+            if let Some(window) = &mut self.review {
+                *window = ReviewWindow::default();
+            }
+        }
+        // Some clients replay a final message without its start. Only
+        // the end identifies which request it belonged to. A following
+        // request or EOF can also close a message with no end marker.
+        let request = turn_status::new_request(record);
+        if end || matches!(kind, Some("task_started" | "turn_started")) || request {
+            self.finish_message();
+        }
+        if self.completed && request {
+            self.turn_id = None;
+        }
+        self.public
+            .add_replies(self.forms.observe(record, self.turn_id.as_deref()));
+        if let Some(window) = &mut self.review {
+            let start = record["type"] == "event_msg"
+                && matches!(kind, Some("task_started" | "turn_started"));
+            let independent =
+                (start && !self.forms.carrying_question()) || (self.completed && request);
+            if start || request || end {
+                window.first_answer = None;
+            } else if !window.incomplete
+                && window.first_answer.is_none()
+                && final_message(record).is_some()
+            {
+                window.first_answer = Some(window.records.len());
+            }
+            window.append(line, independent);
+        }
+        let repeated_end = end && same_turn(self.turn_id.as_deref(), item);
+        if matches!(kind, Some("task_started" | "turn_started"))
+            || (end && self.completed && !repeated_end)
+        {
             self.active_prompt = None;
             self.last_user_was_item = None;
             self.completed = false;
+            self.turn_id = None;
         }
         // Older logs put the final text on an unlabelled agent event.
         // Keep it as progress until this same turn has a clean completion.
@@ -233,10 +560,10 @@ impl CodexHistory {
             self.completed = true;
             let mismatch = self
                 .turn_id
-                .take()
                 .as_deref()
                 .zip(item["turn_id"].as_str())
                 .is_some_and(|(start, end)| start != end);
+            self.turn_id = item["turn_id"].as_str().map(str::to_owned);
             if std::mem::take(&mut self.interrupted) || mismatch || !item["error"].is_null() {
                 self.unlabelled = None;
                 return;
@@ -259,6 +586,16 @@ impl CodexHistory {
             self.unlabelled = Some(turn.clone());
         }
         if turn.role == "user" {
+            if vapor_core::followup::is_question_reply(&turn.text) {
+                // Forms already kept the matched items. A replayed envelope
+                // must not duplicate them or become the new task.
+                self.last_user_was_item = None;
+                if self.completed || self.active_prompt.is_none() {
+                    self.active_prompt.clone_from(&self.forms.resumed_request);
+                }
+                self.completed = false;
+                return;
+            }
             let response_item = record["type"] == "response_item";
             // Some clients record both representations of one request.
             if self.last_user_was_item == Some(!response_item) && self.public.last_is(&turn) {
@@ -266,20 +603,86 @@ impl CodexHistory {
                 return;
             }
             self.last_user_was_item = Some(response_item);
-            if question_reply_body(&turn.text).is_none() {
-                self.active_prompt = Some(turn.text.clone());
-            } else if self.completed {
-                self.active_prompt = None;
-            }
+            self.active_prompt = Some(turn.text.clone());
             self.completed = false;
         } else {
             self.last_user_was_item = None;
         }
-        self.public.push(turn, complete);
+        if complete && !end && turn.role == "assistant" {
+            self.provisional = Some(turn);
+        } else {
+            self.public.push(turn, complete);
+        }
     }
 }
 
+/// Some clients replay a task start as a turn start. A repeated marker
+/// for the same open turn cannot discard its request or pending form.
+pub(crate) fn repeated_start(open: Option<&str>, item: &Value) -> bool {
+    matches!(item["type"].as_str(), Some("task_started" | "turn_started")) && same_turn(open, item)
+}
+
+pub(crate) fn same_turn(open: Option<&str>, item: &Value) -> bool {
+    open.is_some_and(|id| !id.trim().is_empty() && item["turn_id"].as_str() == Some(id))
+}
+
+/// Check a user message before joining its text. A preceding public
+/// block cannot turn a private or ambiguous reply into a new task.
+pub(crate) fn withheld_input(row: &Value) -> bool {
+    let item = row.get("payload").unwrap_or(row);
+    let event = item["type"] == "user_message";
+    if !event && item["role"] != "user" {
+        return false;
+    }
+    if !crate::questions::available(row) || !crate::questions::available(item) {
+        return true;
+    }
+    let mixed = |text: &str| {
+        text.contains("<send_user_message_question_reply>")
+            && !vapor_core::followup::is_question_reply(text)
+    };
+    let content = if event {
+        &item["message"]
+    } else {
+        &item["content"]
+    };
+    if let Some(text) = content.as_str() {
+        return mixed(text);
+    }
+    let Some(parts) = content.as_array() else {
+        return false;
+    };
+    let mut reply = false;
+    let mut other = false;
+    for part in parts {
+        if !crate::questions::available(part) {
+            return true;
+        }
+        if let Some(text) = part["text"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| public_text(s, true))
+        {
+            if mixed(text) {
+                return true;
+            }
+            if vapor_core::followup::is_question_reply(text) {
+                if reply {
+                    return true;
+                }
+                reply = true;
+            } else {
+                other = true;
+            }
+        }
+    }
+    reply && other
+}
+
 fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
+    if withheld_input(val) {
+        return None;
+    }
     let target = val.get("payload").unwrap_or(val);
     let item_type = target.get("type").and_then(Value::as_str);
 
@@ -329,10 +732,29 @@ fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
 /// Exclude the client's own context, which also uses the user role.
 pub(crate) fn response_request(row: &Value) -> Option<String> {
     let item = &row["payload"];
-    if row["type"] != "response_item" || item["type"] != "message" || item["role"] != "user" {
+    if row["type"] != "response_item"
+        || item["type"] != "message"
+        || item["role"] != "user"
+        || withheld_input(row)
+    {
         return None;
     }
     extract_text_content(&item["content"], true)
+}
+
+pub(crate) fn final_message(row: &Value) -> Option<String> {
+    let item = &row["payload"];
+    if row["type"] == "event_msg"
+        && item["type"] == "agent_message"
+        && (item["phase"].is_null() || item["phase"] == "final_answer")
+    {
+        return item["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    response_answer(row)
 }
 
 pub(crate) fn response_answer(row: &Value) -> Option<String> {
@@ -347,21 +769,23 @@ pub(crate) fn response_answer(row: &Value) -> Option<String> {
     extract_text_content(&item["content"], false)
 }
 
+fn public_text(s: &str, user: bool) -> bool {
+    !s.is_empty()
+        && !(user
+            && [
+                "<environment_context>",
+                "# AGENTS.md instructions for ",
+                "<permissions instructions>",
+                "<subagent_notification>",
+                "<turn_aborted>",
+                "<system-reminder>",
+            ]
+            .iter()
+            .any(|prefix| s.starts_with(prefix)))
+}
+
 fn extract_text_content(content: &Value, user: bool) -> Option<String> {
-    let public = |s: &str| {
-        !s.is_empty()
-            && !(user
-                && [
-                    "<environment_context>",
-                    "# AGENTS.md instructions for ",
-                    "<permissions instructions>",
-                    "<subagent_notification>",
-                    "<turn_aborted>",
-                    "<system-reminder>",
-                ]
-                .iter()
-                .any(|prefix| s.starts_with(prefix)))
-    };
+    let public = |s: &str| public_text(s, user);
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
         return public(trimmed).then(|| trimmed.to_string());
@@ -487,6 +911,12 @@ pub fn build_session_handoff(
 
         history = read_public_turns(src_rollout)
             .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
+
+        // A clipped tail cannot overrule an unresolved form or a
+        // replay recognized only while streaming the full history.
+        if history.completions.disputed || history.forms.pending() {
+            source.action = HandoffAction::Recap;
+        }
 
         // claim[rotation.handoff]
         // Only Codex gets a staged copy. The watermark can retain the original path.
@@ -728,6 +1158,93 @@ mod tests {
         );
     }
 
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn rollout_checks_follow_only_complete_appends_and_restart_on_a_rewrite() {
+        use std::io::Write;
+        let dir = unique_temp_dir("validate");
+        let path = dir.join("history.jsonl");
+        let append = |s: &str| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(s.as_bytes())
+                .unwrap();
+        };
+        let mut check = RolloutCheck::default();
+        let current = |state: &RolloutCheck| match state.current(&Revision::read(&path).unwrap()) {
+            std::task::Poll::Ready(rows) => Some(rows.is_some()),
+            std::task::Poll::Pending => None,
+        };
+        let start = |id: &str| {
+            format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_started\",\"turn_id\":\"{id}\"}}}}\n"
+            )
+        };
+        let end = |id: &str| {
+            format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"{id}\",\"last_agent_message\":\"Done.\"}}}}\n"
+            )
+        };
+        let user = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Test.\"}}\n";
+        let again = |id: &str| start(id) + user + &end(id);
+        let filler = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"output\":\"{}\"}}}}\n",
+            "x".repeat(8192)
+        );
+        let prefix = |id: &str| filler.clone() + &again(id) + &filler + &again("last");
+        fs::write(&path, prefix("one")).unwrap();
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+        let replay = again("one");
+        append(&replay[..30]);
+        assert_eq!(current(&check), None);
+        assert!(check.refresh(&path).is_err());
+        assert_eq!(current(&check), None);
+        append(&replay[30..]);
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+        append(&again("next"));
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+
+        // Truncate and regrow the same inode between reads. Even both
+        // ends of the previous prefix match. Only the middle changed.
+        fs::write(
+            &path,
+            prefix("two") + &again("one") + &again("next") + &again("two"),
+        )
+        .unwrap();
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+        fs::write(&path, again("one")).unwrap();
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+        append(&again("one"));
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, again("one") + &again("two")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000))
+            .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(current(&check), None);
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+        // A same-length in-place edit changes the verdict again.
+        fs::write(&path, again("two") + &again("two")).unwrap();
+        assert_eq!(current(&check), None);
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn an_oversized_rollout_record_cannot_supply_a_turn_or_hide_the_next_line() {
         use std::io::Write as _;
@@ -891,24 +1408,80 @@ mod tests {
                 );
                 assert_eq!(history.active_prompt.as_deref(), Some("Check both builds."));
                 assert_eq!(history.public.last_request(), history.active_prompt);
+                for i in 0..23 {
+                    history.record(&json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("Progress {i}.")}}));
+                }
+                assert_eq!(history.public.last_request(), history.active_prompt);
+                history.flush_replies();
                 let (turns, index) = history.public.finish();
                 assert_eq!(turns[index.unwrap()].text, "First build complete.");
                 assert_eq!(turns.iter().filter(|t| t.text == answer_row).count(), 1);
+
                 let mut history = CodexHistory::new(20);
                 for row in &rows {
                     history.record(row);
                 }
-                for i in 0..23 {
-                    history.record(&json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("Progress {i}.")}}));
-                }
-                assert_eq!(
-                    history.public.last_request().as_deref(),
-                    Some("Check both builds.")
-                );
                 history.record(&message("Hold the release."));
                 assert_eq!(history.active_prompt.as_deref(), Some("Hold the release."));
             }
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn recovery_keeps_a_form_across_repeated_starts_but_not_a_new_request() {
+        use serde_json::json;
+        let mut history = CodexHistory::new(20);
+        let mut log = String::new();
+        let append = |log: &mut String, history: &mut CodexHistory, rows: Vec<Value>| {
+            for row in rows {
+                history.record(&row);
+                log.push_str(&row.to_string());
+                log.push('\n');
+            }
+            crate::completed_turn::codex_completed_turn(log).unwrap()
+        };
+        let user = |request: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":request}});
+        let complete = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Done."}});
+        let first = append(
+            &mut log,
+            &mut history,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+                user("Check the builds."),
+                json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":"Which target?"}]}}}),
+                json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"a"}}),
+                complete("a"),
+            ],
+        );
+        assert_eq!(first.user_prompt.as_deref(), Some("Check the builds."));
+        assert_eq!(history.active_prompt, first.user_prompt);
+        assert!(first.has_pending_question);
+        // Older completions lack an ID. Two open markers still carry
+        // their own matching ID and refer to this same request.
+        let without_id = log.replace(&complete("a").to_string(),&json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Done."}}).to_string());
+        let legacy = crate::completed_turn::codex_completed_turn(&without_id).unwrap();
+        assert_eq!(legacy.user_prompt, first.user_prompt);
+        assert!(legacy.has_pending_question);
+        let replay = append(
+            &mut log,
+            &mut history,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"a"}}),
+                complete("a"),
+            ],
+        );
+        assert_eq!(replay.user_prompt, first.user_prompt);
+        assert_eq!(history.active_prompt, first.user_prompt);
+        assert!(replay.has_pending_question);
+        let next = append(
+            &mut log,
+            &mut history,
+            vec![user("Check the logs instead."), complete("b")],
+        );
+        assert_eq!(next.user_prompt.as_deref(), Some("Check the logs instead."));
+        assert_eq!(history.active_prompt, next.user_prompt);
+        assert!(!next.has_pending_question);
     }
 
     // spec[verify session.rotation.at-limit]

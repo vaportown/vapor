@@ -519,6 +519,31 @@ pub(crate) fn codex_turn_activity(row: &Value) -> bool {
 /// when its bare `error` event is the last word so far. `rollout_tail` may begin mid-file;
 /// a last line that is still being written means nothing is reported.
 pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
+    let raw = scan_codex_failure(rollout_tail, false);
+    if raw.is_none()
+        && !(rollout_tail.contains("\"turn_id\"") && codex_failure_candidate(rollout_tail))
+    {
+        return None;
+    }
+    let (status, _, _, replayed) = crate::codex::turn_context(rollout_tail);
+    if status.disputed_completion || status.aborted {
+        return None;
+    }
+    if !replayed {
+        return raw;
+    }
+    let records = crate::codex::decision_records(rollout_tail, true)?;
+    scan_codex_failure(&records, false)
+}
+
+/// A tagged request or abort *might* be an old echo. Scan past it
+/// only to decide whether a clipped log needs validation. This hint
+/// never supplies a failure or authorizes a switch.
+pub(crate) fn codex_failure_candidate(tail: &str) -> bool {
+    scan_codex_failure(tail, true).is_some()
+}
+
+fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<TurnFailure> {
     let mut latest: Option<TurnFailure> = None;
     // An older Codex records the error first and then completes the turn without one.
     let mut bare_completion = false;
@@ -531,6 +556,18 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
             break;
         };
         if codex_turn_activity(&row) {
+            let item = &row["payload"];
+            if look_past_echoes
+                && item["turn_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+                && (matches!(
+                    item["type"].as_str(),
+                    Some("turn_aborted" | "task_aborted" | "user_message")
+                ) || (item["type"] == "message" && item["role"] == "user"))
+            {
+                continue;
+            }
             latest.as_ref()?;
             bare_completion = false;
             continue;
@@ -599,15 +636,62 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
     latest
 }
 
+/// Some older clients end a refused turn with just the error message.
+/// This can corroborate a native usage notice on a failed client's final
+/// screen. Never use a message alone for transcript-only detection.
+pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
+    let (status, _, _, replayed) = crate::codex::turn_context(tail);
+    if status.aborted || status.disputed_completion || !tail.ends_with('\n') {
+        return false;
+    }
+    let Some(tail) = crate::codex::decision_records(tail, replayed) else {
+        return false;
+    };
+    let Some(line) = tail
+        .strip_suffix('\n')
+        .and_then(|text| text.lines().next_back())
+    else {
+        return false;
+    };
+    let Ok(row) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let event = &row["payload"];
+    let error = &event["error"];
+    row["type"] == "event_msg"
+        && record_ms(&row["timestamp"]).is_some_and(|at| at > started_ms)
+        && matches!(
+            event["type"].as_str(),
+            Some("turn_complete" | "task_complete")
+        )
+        && event["last_agent_message"].is_null()
+        && error.as_object().is_some_and(|fields| fields.len() == 1)
+        && matches!(
+            error["message"].as_str(),
+            Some(
+                "You've hit your usage limit."
+                    | "You’ve hit your usage limit."
+                    | "You hit your usage limit."
+            )
+        )
+}
+
 /// May an independently recognized Codex limit still describe the current turn?
 /// A writer that reopens can reveal more recent work under a stale screen.
 /// A picker can recap a verified completion written after it appeared.
 /// Check record order as well as time. The next turn can start in the
 /// same millisecond as that completion. This check never infers a limit from text.
 pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>) -> bool {
-    if !tail.is_empty() && !tail.ends_with('\n') {
+    let (status, _, _, replayed) = crate::codex::turn_context(tail);
+    if (!tail.is_empty() && !tail.ends_with('\n')) || status.aborted {
         return false;
     }
+    // Keep the original evidence for a disputed answer. It may be
+    // recapped, but it cannot authorize resuming a request.
+    let Some(tail) = crate::codex::decision_records(tail, replayed && !status.disputed_completion)
+    else {
+        return false;
+    };
     let mut undated_request = false;
     for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
@@ -615,6 +699,9 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
         };
         let item = &row["payload"];
         match (row["type"].as_str(), item["type"].as_str()) {
+            // A disputed answer can still be recapped at a visible limit.
+            // A disputed error cannot authorize moving this request.
+            (Some("event_msg"), Some("error")) if status.disputed_completion => return false,
             // A newer, unrelated error cannot undo a new turn. Only a
             // structured usage error can confirm the block on that turn.
             (Some("event_msg"), Some("error")) if codex_usage_limit(item) => {
@@ -622,6 +709,9 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
             }
             (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
                 if !item["error"].is_null() {
+                    if status.disputed_completion {
+                        return false;
+                    }
                     if codex_usage_limit(&item["error"]) {
                         return !undated_request;
                     }
@@ -696,7 +786,13 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
     let mut latest = u64::MAX;
     let mut ended = false;
     let mut commentary = false;
-    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+    let mut through = tail.len();
+    for line in tail.split_inclusive('\n').rev() {
+        let prefix = &tail[..through];
+        through -= line.len();
+        if line.trim().is_empty() {
+            continue;
+        }
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             return false;
         };
@@ -734,7 +830,14 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
                 commentary = true;
             }
             (Some("event_msg"), Some("user_message")) => {
-                return commentary && item["message"] == prompt;
+                return commentary
+                    && item["message"] == prompt
+                    && handoff_progress(
+                        vapor_proto::ProviderKind::Codex,
+                        prefix,
+                        prompt,
+                        started_ms,
+                    ) == HandoffProgress::PromptOnly;
             }
             (Some("response_item"), Some("message")) if item["role"] == "user" => {
                 return commentary
@@ -742,7 +845,13 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
                         parts.len() == 1
                             && parts[0]["type"] == "input_text"
                             && parts[0]["text"] == prompt
-                    });
+                    })
+                    && handoff_progress(
+                        vapor_proto::ProviderKind::Codex,
+                        prefix,
+                        prompt,
+                        started_ms,
+                    ) == HandoffProgress::PromptOnly;
             }
             _ => return false,
         }
@@ -772,91 +881,95 @@ pub fn handoff_progress(
     if !tail.ends_with('\n') {
         return Unknown;
     }
-    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+    // Both representations of one request may arrive on opposite sides
+    // of real work. Only its first copy can establish prompt-only delivery.
+    let mut submitted = false;
+    let mut last = Unknown;
+    for line in tail.lines().filter(|s| !s.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
-            return Unknown;
+            last = Unknown;
+            continue;
         };
         let at = match provider {
             ProviderKind::Antigravity => record_ms(&row["created_at"]),
             _ => record_ms(&row["timestamp"]),
         };
         if at.is_some_and(|at| at < started_ms) {
-            return Unknown;
+            last = Unknown;
+            continue;
         }
-        // An inherited conversation can contain earlier replies and tools.
         let progress = if at.is_some() { Advanced } else { Unknown };
         let request = |text: &str| if text == prompt { PromptOnly } else { progress };
-        match provider {
-            ProviderKind::Codex => {
-                let item = &row["payload"];
-                if row["type"] == "response_item" {
-                    return match item["type"].as_str() {
-                        Some("message") if item["role"] == "developer" => continue,
-                        Some("message") if item["role"] == "assistant" => progress,
-                        Some("message") => crate::codex::response_request(&row)
-                            .as_deref()
-                            .map_or(Unknown, request),
-                        _ if codex_response_work(item) => progress,
-                        _ => Unknown,
-                    };
+        let item = &row["payload"];
+        let observed = match provider {
+            ProviderKind::Codex if row["type"] == "response_item" => match item["type"].as_str() {
+                Some("message") if item["role"] == "developer" => continue,
+                Some("message") if item["role"] == "assistant" => progress,
+                Some("message") => crate::codex::response_request(&row)
+                    .as_deref()
+                    .map_or(Unknown, request),
+                _ if codex_response_work(item) => progress,
+                _ => Unknown,
+            },
+            ProviderKind::Codex if row["type"] != "event_msg" => continue,
+            ProviderKind::Codex => match item["type"].as_str() {
+                Some("user_message") => item["message"].as_str().map_or(Unknown, request),
+                // Codex can echo the user message before writing the
+                // client's context. Require the original request too.
+                Some("item_completed") if item["item"]["type"] == "UserMessage" => {
+                    let content = &item["item"]["content"];
+                    if content.as_array().is_some_and(|parts| {
+                        parts.len() == 1 && parts[0]["type"] == "text" && parts[0]["text"] == prompt
+                    }) {
+                        continue;
+                    }
+                    Unknown
                 }
-                if row["type"] != "event_msg" {
+                Some("agent_message" | "exec_command_begin" | "exec_command_end") => progress,
+                _ if codex_work_item(item) => progress,
+                Some("task_complete" | "turn_complete")
+                    if item["last_agent_message"]
+                        .as_str()
+                        .is_none_or(str::is_empty) =>
+                {
                     continue;
                 }
-                match item["type"].as_str() {
-                    Some("user_message") => {
-                        return item["message"].as_str().map_or(Unknown, request);
-                    }
-                    // Codex can echo the user message before writing the
-                    // client's context. Require the original request too.
-                    Some("item_completed") if item["item"]["type"] == "UserMessage" => {
-                        let content = &item["item"]["content"];
-                        if !content.as_array().is_some_and(|parts| {
-                            parts.len() == 1
-                                && parts[0]["type"] == "text"
-                                && parts[0]["text"] == prompt
-                        }) {
-                            return Unknown;
-                        }
-                    }
-                    Some("agent_message" | "exec_command_begin" | "exec_command_end") => {
-                        return progress;
-                    }
-                    _ if codex_work_item(item) => return progress,
-                    Some("task_complete" | "turn_complete")
-                        if item["last_agent_message"]
-                            .as_str()
-                            .is_none_or(str::is_empty) => {}
-                    Some("error" | "token_count" | "stream_error") => {}
-                    _ => return Unknown,
-                }
-            }
+                Some("error" | "token_count" | "stream_error") => continue,
+                _ => Unknown,
+            },
             ProviderKind::Claude => match row["type"].as_str() {
-                Some("user") => {
+                Some("user")
                     if row["message"]["content"].as_array().is_some_and(|content| {
                         content.iter().any(|part| part["type"] == "tool_result")
-                    }) {
-                        return progress;
-                    }
-                    return crate::claude::extract_public_turns(line, 1)
-                        .first()
-                        .filter(|t| t.role == "user")
-                        .map_or(Unknown, |t| request(&t.text));
+                    }) =>
+                {
+                    progress
                 }
-                Some("assistant") if claude_usage_limit(&row) => {}
-                Some("assistant") => return progress,
-                Some("attachment" | "queue-operation") => return Unknown,
-                _ => {}
+                Some("user") => crate::claude::extract_public_turns(line, 1)
+                    .first()
+                    .filter(|t| t.role == "user")
+                    .map_or(Unknown, |t| request(&t.text)),
+                Some("assistant") if claude_usage_limit(&row) => continue,
+                Some("assistant") => progress,
+                Some("attachment" | "queue-operation") => Unknown,
+                _ => continue,
             },
             ProviderKind::Antigravity => match agy_handoff_step(&row) {
                 Some(AgyStep::Ignore) => continue,
-                Some(AgyStep::Request(text)) => return request(text),
-                Some(AgyStep::Tool | AgyStep::Answer) => return Advanced,
-                None => return Unknown,
+                Some(AgyStep::Request(text)) => request(text),
+                Some(AgyStep::Tool | AgyStep::Answer) => Advanced,
+                None => Unknown,
             },
+        };
+        match observed {
+            PromptOnly if submitted => continue,
+            PromptOnly => submitted = true,
+            Advanced if submitted => return Advanced,
+            _ => {}
         }
+        last = observed;
     }
-    Unknown
+    last
 }
 
 enum AgyStep<'a> {

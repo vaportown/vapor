@@ -357,6 +357,7 @@ fn recovery_text(text: &mut String, report: &Report) {
                 RecoveryOutcome::Cleared => "cleared",
                 RecoveryOutcome::Withdrawn => "withdrawn",
                 RecoveryOutcome::Withheld => "withheld",
+                RecoveryOutcome::AnswersTooLong => "held for long answers",
                 RecoveryOutcome::Limited => "limited again",
                 RecoveryOutcome::Capped => "at cap",
                 RecoveryOutcome::Unconfirmed => "unconfirmed",
@@ -394,6 +395,9 @@ fn recovery_text(text: &mut String, report: &Report) {
                 let _ = write!(text, "{sep}{name} {count}");
             }
             text.push('\n');
+        }
+        if row.confirmed_late > 0 {
+            let _ = writeln!(text, "    Late confirmations  {}", row.confirmed_late);
         }
         if row.retried > 0 {
             let _ = writeln!(
@@ -773,6 +777,27 @@ impl Snapshot {
             switches.unconfirmed,
             switches.exhausted
         );
+        if switches.startup_retries > 0 {
+            let _ = writeln!(
+                text,
+                "  Continued after a startup retry  {} of {}",
+                switches.continued_after_startup_retry, switches.startup_retries
+            );
+        }
+        if switches.original_exits > 0 {
+            let _ = writeln!(
+                text,
+                "  Continued after the original client exited  {} of {}",
+                switches.continued_after_original_exit, switches.original_exits
+            );
+        }
+        if switches.stopped_on_rewrite > 0 {
+            let _ = writeln!(
+                text,
+                "  Stopped after a transcript rewrite  {}",
+                switches.stopped_on_rewrite
+            );
+        }
         if switches.withdrawn > 0 {
             let unit = if switches.withdrawn == 1 {
                 "switch"
@@ -1088,6 +1113,11 @@ mod tests {
         let window = &mut report.development.current;
         window.observations = 18;
         window.switches.withdrawn = 2;
+        window.switches.startup_retries = 3;
+        window.switches.continued_after_startup_retry = 1;
+        window.switches.original_exits = 2;
+        window.switches.continued_after_original_exit = 1;
+        window.switches.stopped_on_rewrite = 1;
         let changes = &mut window.account_changes;
         changes.verified = 6;
         changes.failed = 1;
@@ -1112,6 +1142,12 @@ mod tests {
         };
         let text = report.text();
         assert!(text.contains("2 withdrawn switches"), "{text}");
+        assert!(
+            text.contains("Continued after a startup retry  1 of 3")
+                && text.contains("Continued after the original client exited  1 of 2")
+                && text.contains("Stopped after a transcript rewrite  1"),
+            "{text}"
+        );
         assert!(text.contains("40.0% (4 of 10)"));
         assert!(text.contains("1 failed") && text.contains("3 wrong sign-ins"));
         assert!(text.contains("4 refused") && text.contains("2 unconfirmed"));
@@ -1133,6 +1169,7 @@ mod tests {
         let text = report.text();
         assert!(!text.contains("Sign-in failure rate"));
         assert!(!text.contains("withdrawn switch"));
+        assert!(!text.contains("startup retry"));
         report.development.current.account_changes.unconfirmed = 1;
         let text = report.text();
         assert!(text.contains("Sign-in failure rate  unavailable"));
@@ -1180,9 +1217,10 @@ mod tests {
             .recovery
             .entry(RecoveryKind::RecapReview)
             .or_default();
-        row.attempts = 5;
+        row.attempts = 6;
         row.outcomes.extend([
             (RecoveryOutcome::Done, 1),
+            (RecoveryOutcome::AnswersTooLong, 1),
             (RecoveryOutcome::NeedsPerson, 1),
             (RecoveryOutcome::Submitted, 1),
             (RecoveryOutcome::Unconfirmed, 1),
@@ -1190,6 +1228,7 @@ mod tests {
         ]);
         row.retried = 2;
         row.recovered_after_retry = 1;
+        row.confirmed_late = 1;
         row.problem = Fraction {
             numerator: 1,
             denominator: 4,
@@ -1201,9 +1240,11 @@ mod tests {
         question.outcomes.insert(RecoveryOutcome::Cleared, 1);
         let output = report.text();
         assert!(output.contains("Review after recap  1 submitted, awaiting confirmation, 1 started, 1 finished, 1 need you, 1 unconfirmed"));
+        assert!(output.contains("1 held for long answers"));
         assert!(output.contains("First detected by  picker 1, transcript 2"));
         assert!(output.contains("Saved in handoff  request and answer 1, neither 1"));
         assert!(output.contains("Confirmed after retry  1 of 2"));
+        assert!(output.contains("Late confirmations  1"));
         assert!(output.contains("Time to confirmation  250 ms median"));
         assert!(output.contains("Problems including unconfirmed attempts  25.0% (1 of 4)"));
         assert!(output.contains("Client questions  1 cleared"));

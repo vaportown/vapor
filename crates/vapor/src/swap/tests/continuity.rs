@@ -5,6 +5,66 @@
 
 use super::*;
 
+// spec[verify session.rotation.none-left]
+#[test]
+fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
+    use vapor_vt::samples::{CLAUDE_FOLDER_QUESTION, CLAUDE_LIMIT_MENU, CLAUDE_WORKING};
+    const IDLE: &str = "\x1b]7501;state=idle:app=claude-code\x07";
+    const START: &str = "\x1b[2J\x1b[HStarting";
+    for (previous, last, retry) in [
+        ("", START, true),
+        ("", "", true),
+        ("\x1b[2J\x1b[H", "Starting…\r\n", true),
+        ("\x1b[1mRunning", "\x1b[0m startup...\r\n", true),
+        ("", "\x1b[?2026hWorking", false),
+        ("", "\x1b]7501;state=working", false),
+        (CLAUDE_WORKING, START, false),
+        (CLAUDE_FOLDER_QUESTION, START, false),
+        (CLAUDE_LIMIT_MENU, START, false),
+        (MODEL_CHANGE, START, false),
+        ("Hold the release", "\rStarting         ", false),
+        ("Approved?", "\x1b[2KStarting", false),
+        ("Keep this draft", "\x1bcStarting", false),
+        ("Working", "\r\n".repeat(24).as_str(), false),
+        ("\x1b]7501;state=working:app=claude-code\x07", IDLE, false),
+        (
+            "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07",
+            IDLE,
+            false,
+        ),
+    ] {
+        let bytes = format!("{previous}{last}");
+        // The kernel can coalesce both frames or split a clear or a status
+        // report. Neither the terminal nor a native idle report undoes work.
+        for split in [
+            0,
+            previous.len(),
+            previous.len().saturating_sub(1),
+            previous.len() + 1,
+        ] {
+            let (mut pty, reader, written, _) = idle_handoff_client();
+            pty.screen = VtScreen::new(24, 100, SCREEN_SCROLLBACK);
+            let (a, b) = bytes.as_bytes().split_at(split.min(bytes.len()));
+            for part in [a, b].into_iter().filter(|part| !part.is_empty()) {
+                reader.send(PtyEvent::Output(part.to_vec())).unwrap();
+            }
+            reader.send(PtyEvent::Eof).unwrap();
+            let result = wait_for_replacement_admission(
+                &mut pty,
+                Duration::from_secs(1),
+                &SessionApproval::new(false),
+                FolderAnswerer::finished(Instant::now()),
+            );
+            assert_eq!(
+                matches!(result, AdmissionResult::Exited),
+                retry,
+                "{previous:?} + {last:?}, split {split}"
+            );
+            assert!(written.0.lock().unwrap().is_empty());
+        }
+    }
+}
+
 // spec[verify session.rotation.at-limit]
 #[test]
 fn only_a_flushed_submission_advances_the_limit_menu_boundary() {
@@ -450,6 +510,36 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
 
 // spec[verify session.rotation.at-limit]
 #[test]
+fn a_same_length_replacement_with_the_same_timestamp_invalidates_failure_cache() {
+    let dir = unique_temp_dir("refusal-cache");
+    let log = dir.join("rollout.jsonl");
+    let update = dir.join("new.jsonl");
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, "/tmp/example");
+    let output = Instant::now();
+    reader.started_at = UNIX_EPOCH;
+    reader.child_pid = Some(42);
+    reader.probed_output = Some(output);
+    reader.tree_path = Some(log.clone());
+    let original = r#"{"type":"event_msg","timestamp":"2026-12-12T01:00:12.000Z","payload":{"type":"task_complete","error":{"codex_error_info":"usage_limit_exceeded"}}}"#;
+    let other = original.replace("usage_limit_exceeded", "other_error_reported");
+    assert_eq!(original.len(), other.len());
+    for (row, limited) in [(&other[..], false), (original, true), (&other[..], false)] {
+        fs::write(&update, format!("{row}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&update)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        fs::rename(&update, &log).unwrap();
+        assert_eq!(reader.read_fresh_usage_limit(output).is_some(), limited);
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
 fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     let (mut pty, _tx, _, _) = idle_handoff_client();
     pty.provider = ProviderKind::Codex;
@@ -462,11 +552,161 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     reader.probed_output = Some(output);
     reader.probe = Some(ConversationProbe { output, result });
     reader.probe_finished = Some(output);
-    reader.last = Some(("previous.jsonl".into(), 3, UNIX_EPOCH, None));
+    let dir = unique_temp_dir("previous-conversation");
+    let previous = dir.join("previous.jsonl");
+    fs::write(&previous, "{}\n").unwrap();
+    reader.last = Some((stage::TranscriptRevision::read(&previous).unwrap(), None));
     reader.set_native_id(Some("first"));
     assert!(reader.probe.is_some());
     reader.set_native_id(Some("second"));
     assert!(reader.tree_path.is_none() && reader.last_verified_codex.is_none());
     assert!(reader.probe.is_none() && reader.probe_finished.is_none());
     assert!(reader.probed_output.is_none() && reader.last.is_none());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_title_at_the_writer_lock_does_not_strand_the_handoff() {
+    for typed in [false, true] {
+        for case in ["title", "burst", "editor", "dialog", "mode", "person"] {
+            let (mut pty, reader, written, pace) = idle_handoff_client();
+            let target = Arc::clone(&pty.writer);
+            let injected = Cell::new(0);
+            let line = "Resume the guide check";
+            let outcome = pty
+                .deliver_prompt(
+                    line,
+                    &mut Vec::new(),
+                    &pace,
+                    false,
+                    &mut health::RecoveryWatch::default(),
+                    || {
+                        if case == "person" && injected.get() > 0 {
+                            return true;
+                        }
+                        if written.text().is_empty() != typed
+                            && target.try_lock().is_err()
+                            && injected.get() < if case == "burst" { 3 } else { 1 }
+                        {
+                            injected.set(injected.get() + 1);
+                            let send = |bytes: &[u8]| {
+                                reader.send(PtyEvent::Output(bytes.to_vec())).unwrap()
+                            };
+                            // A title arrives after the last drain but before
+                            // the writer commits to a paste or an Enter.
+                            send(b"\x1b]0;waiting ");
+                            send(b"1\x07");
+                            match case {
+                                "editor" => send(b"\x1b[4;3Hnew text"),
+                                "dialog" => {
+                                    send(vapor_vt::samples::CLAUDE_FOLDER_QUESTION.as_bytes());
+                                    send(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+                                }
+                                "mode" => send(b"\x1b[?2004h"),
+                                _ => {}
+                            }
+                        }
+                        false
+                    },
+                )
+                .unwrap();
+            assert!(injected.get() > 0, "{typed} {case}");
+            let sent = matches!(case, "title" | "burst");
+            let text = written.text();
+            assert_eq!(
+                text.matches(line).count(),
+                usize::from(typed || sent),
+                "{case} {outcome:?}"
+            );
+            assert_eq!(
+                text.matches('\r').count(),
+                usize::from(sent),
+                "{case} {outcome:?}"
+            );
+            assert_eq!(
+                pty.enters_written.get(),
+                u64::from(sent),
+                "{case} {outcome:?}"
+            );
+        }
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_rollout_check_rejects_an_old_worker_after_changing_files_or_appending() {
+    use std::io::Write as _;
+    let dir = unique_temp_dir("rollout-validation");
+    let a = dir.join("first.jsonl");
+    let b = dir.join("second.jsonl");
+    let old = r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"old","last_agent_message":"Earlier."}}"#;
+    let history = |id: &str| {
+        format!(
+            "{old}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(DEFAULT_TAIL_BYTES)}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"latest","last_agent_message":"Earlier."}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Check it."}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Earlier."}}),
+        )
+    };
+    std::fs::write(&a, history("new")).unwrap();
+    std::fs::write(&b, history("old")).unwrap();
+    let (wake, receiver) = mpsc::channel();
+    let done = || {
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(PtyEvent::Wake)
+        ))
+    };
+    let mut validation = RolloutValidation::default();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    // The reader of B must reject an in-flight result from A,
+    // including a reply with the same text and timestamp.
+    assert!(matches!(
+        validation.completed(&b, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    assert!(matches!(
+        validation.completed(&b, &wake),
+        CompletedTurnRead::NotCompleted
+    ));
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Found(_)
+    ));
+    // No second scan for an unchanged file. Discard the previous
+    // decision as soon as another write starts, even mid-record.
+    let mut file = std::fs::OpenOptions::new().append(true).open(&a).unwrap();
+    writeln!(
+        file,
+        "{}",
+        serde_json::json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"old"}})
+    )
+    .unwrap();
+    file.write_all(old.as_bytes()).unwrap();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::NotCompleted
+    ));
+    file.write_all(b"\n").unwrap();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::NotCompleted
+    ));
 }

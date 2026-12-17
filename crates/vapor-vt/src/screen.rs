@@ -288,19 +288,69 @@ impl VtScreen {
     ///
     /// Never panics on any byte sequence and is invariant to chunk boundaries.
     pub fn feed(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.feed_byte(byte);
+        let mut rest = bytes;
+        // Each step consumes at least one byte. Keep that upper bound
+        // explicit so Kani need not explore impossible extra iterations
+        // when the number of printable bytes is symbolic.
+        for _ in 0..bytes.len() {
+            if rest.is_empty() {
+                break;
+            }
+            let event = self.feed_next(&mut rest);
+            self.enqueue(event);
         }
+        debug_assert!(rest.is_empty());
     }
 
     /// Feeds a single byte into the VT parser.
     pub fn feed_byte(&mut self, byte: u8) {
-        if let Some(TerminalStatusEvent::Frame(frame)) = self.feed_byte_with_status(byte) {
+        let event = self.feed_byte_with_status(byte);
+        self.enqueue(event);
+    }
+
+    fn enqueue(&mut self, event: Option<TerminalStatusEvent>) {
+        if let Some(TerminalStatusEvent::Frame(frame)) = event {
             if self.status_frames.len() == MAX_PENDING_STATUS_FRAMES {
                 self.status_frames.pop_front();
             }
             self.status_frames.push_back(frame);
         }
+    }
+
+    /// Consume one byte or a run of printable ASCII on the current line.
+    /// Never read through a control byte. Callers can observe the screen
+    /// immediately before a clear or after each status report.
+    pub fn feed_next(&mut self, bytes: &mut &[u8]) -> Option<TerminalStatusEvent> {
+        let (&first, rest) = bytes.split_first()?;
+        if self.state == ParserState::Ground
+            && self.utf8_len == 0
+            && !self.wrap_pending
+            && (0x20..=0x7e).contains(&first)
+        {
+            let row = &mut self.grid[self.cursor_row][self.cursor_col..];
+            let mut written = 0;
+            let mut changes = 0;
+            for (cell, &byte) in row.iter_mut().zip(*bytes) {
+                if !(0x20..=0x7e).contains(&byte) {
+                    break;
+                }
+                let ch = char::from(byte);
+                changes += u64::from(*cell != ch);
+                *cell = ch;
+                written += 1;
+            }
+            self.screen_epoch = self.screen_epoch.saturating_add(changes);
+            if written == row.len() {
+                self.cursor_col = self.cols - 1;
+                self.wrap_pending = true;
+            } else {
+                self.cursor_col += written;
+            }
+            *bytes = &bytes[written..];
+            return None;
+        }
+        *bytes = rest;
+        self.feed_byte_with_status(first)
     }
 
     /// Feeds a byte and returns its status event immediately instead of queueing it for polling.
@@ -899,6 +949,22 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_printable_run_stops_at_wrap_and_before_the_next_status_or_clear() {
+        let mut screen = VtScreen::new(2, 6, 1);
+        let mut bytes = &b"123456\rabc\x1b[2J"[..];
+        assert_eq!(screen.feed_next(&mut bytes), None);
+        assert_eq!(bytes, b"\rabc\x1b[2J");
+        assert!(screen.wrap_pending);
+        assert_eq!(screen.feed_next(&mut bytes), None);
+        assert_eq!(bytes, b"abc\x1b[2J");
+        screen.screen_epoch = u64::MAX - 1;
+        assert_eq!(screen.feed_next(&mut bytes), None);
+        assert_eq!(screen.screen_epoch(), u64::MAX);
+        assert_eq!(screen.visible_lines()[0], "abc456");
+        assert_eq!(bytes, b"\x1b[2J");
+    }
 
     #[test]
     fn basic_ascii_and_controls() {

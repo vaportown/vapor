@@ -177,7 +177,127 @@ fn switch(outcome: SwitchOutcome, ms: u64) -> Sample {
         preparation_ms: None,
         admission_ms: Some(13),
         attempts: 1,
+        details: SwitchDetails::default(),
     }
+}
+
+// spec[verify health.development.revisions]
+// spec[verify health.measurement.content]
+#[test]
+fn switch_details_survive_upgrade_and_late_confirmation_without_changing_v1() {
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let writer = health.writer().unwrap().unwrap();
+    let old = switch(SwitchOutcome::Continued, 20);
+    writer.append(context(), &old, None, "v", 100).unwrap();
+    writer
+        .db
+        .exec_batch("ALTER TABLE samples DROP COLUMN switch_details;")
+        .unwrap();
+    drop(writer);
+
+    let writer = health.writer().unwrap().unwrap();
+    for (time, id, outcome, change) in [
+        (
+            101,
+            "exit",
+            SwitchOutcome::Unconfirmed,
+            OriginalChange::FailedAtLimit,
+        ),
+        (
+            102,
+            "exit",
+            SwitchOutcome::Continued,
+            OriginalChange::FailedAtLimit,
+        ),
+        (
+            103,
+            "edit",
+            SwitchOutcome::Withdrawn,
+            OriginalChange::Rewritten,
+        ),
+    ] {
+        let mut sample = switch(outcome, 20);
+        let Sample::Switch { details, .. } = &mut sample else {
+            unreachable!()
+        };
+        details.startup_retry = id == "exit";
+        details.original = Some(change);
+        assert!(
+            writer
+                .append(context(), &sample, Some(id), "v", time)
+                .unwrap()
+        );
+    }
+    let rows = writer
+        .db
+        .query("SELECT data,switch_details FROM samples ORDER BY seq", &[])
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].get_string(0), rows[1].get_string(0));
+    assert!(rows[0].get_opt_string(1).is_none());
+    assert_eq!(
+        rows[1].get_string(1),
+        r#"{"startup_retry":true,"original":"failed_at_limit"}"#
+    );
+    assert_eq!(
+        rows[2].get_string(1),
+        r#"{"startup_retry":false,"original":"rewritten"}"#
+    );
+    assert!(
+        serde_json::from_str::<SwitchDetails>(r#"{"startup_retry":true,"original":"user text"}"#)
+            .is_err()
+    );
+    let totals = health.read(context(), "v", 110).unwrap().current.switches;
+    assert_eq!(
+        (totals.continued, totals.unconfirmed, totals.withdrawn),
+        (2, 0, 1)
+    );
+    assert_eq!(totals.stopped_on_rewrite, 1);
+    assert_eq!(
+        (totals.original_exits, totals.continued_after_original_exit),
+        (1, 1)
+    );
+    assert_eq!(
+        (totals.startup_retries, totals.continued_after_startup_retry),
+        (1, 1)
+    );
+}
+
+#[test]
+fn startup_retries_preserve_the_first_miss_and_accept_old_switch_records() {
+    let fixture = Fixture::new();
+    let health = fixture.health();
+    health.configure(true).unwrap();
+    let writer = health.writer().unwrap().unwrap();
+    for (time, outcome, retry) in [
+        (100, SwitchOutcome::Failed, false),
+        (101, SwitchOutcome::Continued, true),
+        (102, SwitchOutcome::Failed, true),
+        (103, SwitchOutcome::Continued, false),
+    ] {
+        let mut sample = switch(outcome, 20);
+        if let Sample::Switch { details, .. } = &mut sample {
+            details.startup_retry = retry;
+        }
+        assert_eq!(
+            serde_json::to_string(&sample).unwrap(),
+            serde_json::to_string(&switch(outcome, 20)).unwrap(),
+            "a retry must remain readable by the strict v1 decoder"
+        );
+        assert!(writer.append(context(), &sample, None, "v", time).unwrap());
+    }
+    let totals = health.read(context(), "v", 110).unwrap().current.switches;
+    assert_eq!((totals.failed, totals.continued), (2, 2));
+    assert_eq!(
+        (totals.startup_retries, totals.continued_after_startup_retry),
+        (2, 1)
+    );
+    assert_eq!(
+        (totals.failure.numerator, totals.failure.denominator),
+        (2, 4)
+    );
 }
 
 #[test]
@@ -625,12 +745,20 @@ fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
     let host = fixture.health();
     host.configure(true).unwrap();
     let writer = host.writer().unwrap().unwrap();
+    let old = r#"{"kind":"recap","outcome":"started","retried":false,"elapsed_ms":125}"#;
+    let previous: Recovery = serde_json::from_str(old).unwrap();
+    assert!(!previous.confirmed_late);
+    assert_eq!(
+        serde_json::to_value(previous).unwrap(),
+        serde_json::from_str::<serde_json::Value>(old).unwrap()
+    );
     let recovery = |outcome, retried| {
         Sample::Recovery(Recovery {
             kind: RecoveryKind::RecapReview,
             evidence: None,
             outcome,
             retried,
+            confirmed_late: false,
             elapsed_ms: 125,
         })
     };
@@ -656,7 +784,14 @@ fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
             assert!(!append(Started, true));
         }
     }
-    for outcome in [Withdrawn, Capped, Limited, Withheld, Submitted] {
+    for outcome in [
+        Withdrawn,
+        Capped,
+        Limited,
+        Withheld,
+        AnswersTooLong,
+        Submitted,
+    ] {
         writer
             .append(context(), &recovery(outcome, false), None, "new", 202)
             .unwrap();
@@ -669,7 +804,7 @@ fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
             record.retried,
             record.recovered_after_retry
         ),
-        (26, 21, 0)
+        (27, 21, 0)
     );
     assert_eq!(
         (record.problem.numerator, record.problem.denominator),
@@ -819,6 +954,7 @@ fn switches_and_recovery_share_unused_capacity_and_retain_their_newest_samples()
         evidence: None,
         outcome: RecoveryOutcome::Started,
         retried: false,
+        confirmed_late: false,
         elapsed_ms: 10,
     };
     writer

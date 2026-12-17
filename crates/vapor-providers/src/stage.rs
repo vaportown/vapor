@@ -16,10 +16,109 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// A local check on the exact transcript read for a decision. A client
+/// can rewrite a request without changing the inode or file size. Keep
+/// change times local so the handoff format stays portable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptRevision {
+    pub watermark: vapor_proto::TranscriptWatermark,
+    pub(crate) path: PathBuf,
+    modified: SystemTime,
+    changed: Option<(i64, i64)>,
+}
+
+impl TranscriptRevision {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let (watermark, meta) = watermark_and_metadata(path)?;
+        Ok(Self {
+            watermark,
+            path: path.to_owned(),
+            modified: meta.modified()?,
+            changed: vapor_os::private_file::file_change_time(&meta),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn unchanged(&self) -> bool {
+        Self::read(&self.path).is_ok_and(|current| current == *self)
+    }
+}
+
+/// Evidence for one switch only. A length change cannot distinguish a
+/// normal append from a request edited in place. Seal the original bytes
+/// once per refusal, including the time spent waiting for a retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchCheckpoint {
+    original: TranscriptRevision,
+    prefix: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptChange {
+    Unchanged,
+    Appended,
+    Rewritten,
+}
+
+impl TranscriptRevision {
+    pub fn for_switch(&self) -> SwitchCheckpoint {
+        SwitchCheckpoint {
+            original: self.clone(),
+            prefix: self.digest_prefix(self.watermark.byte_len),
+        }
+    }
+
+    fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
+        use std::io::Read;
+        let file = vapor_os::private_file::open_regular(&self.path).ok()?;
+        let mut digest = Sha256::new();
+        let read = io::copy(&mut file.take(len), &mut digest).ok()?;
+        (read == len && self.unchanged()).then(|| digest.finalize().into())
+    }
+}
+
+impl SwitchCheckpoint {
+    /// Verify both sides of a possible append. A concurrent change during
+    /// either read, replacement, truncation or an unavailable prefix cannot
+    /// carry the previous refusal into another walk.
+    pub fn change(&self) -> TranscriptChange {
+        let Ok(current) = TranscriptRevision::read(&self.original.path) else {
+            return TranscriptChange::Rewritten;
+        };
+        self.compare(&current)
+    }
+
+    pub fn compare(&self, current: &TranscriptRevision) -> TranscriptChange {
+        if *current == self.original {
+            return TranscriptChange::Unchanged;
+        }
+        let before = &self.original.watermark;
+        if current.path == self.original.path
+            && current.watermark.inode == before.inode
+            && current.watermark.byte_len > before.byte_len
+            && self.prefix.is_some()
+            && current.digest_prefix(before.byte_len) == self.prefix
+        {
+            return TranscriptChange::Appended;
+        }
+        TranscriptChange::Rewritten
+    }
+}
+
 /// Captures an inode + byte-length watermark for a regular file.
 ///
 /// Refuses symlinks so callers never track or stage a symlinked transcript.
 pub fn capture_watermark(path: &Path) -> io::Result<TranscriptWatermark> {
+    Ok(watermark_and_metadata(path)?.0)
+}
+
+/// Take the identity, length and timestamps from the same stat.
+pub(crate) fn watermark_and_metadata(
+    path: &Path,
+) -> io::Result<(TranscriptWatermark, fs::Metadata)> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -42,11 +141,14 @@ pub fn capture_watermark(path: &Path) -> io::Result<TranscriptWatermark> {
     #[cfg(not(unix))]
     let inode = 0;
 
-    Ok(TranscriptWatermark {
-        path: path.to_string_lossy().into_owned(),
-        inode,
-        byte_len: meta.len(),
-    })
+    Ok((
+        TranscriptWatermark {
+            path: path.to_string_lossy().into_owned(),
+            inode,
+            byte_len: meta.len(),
+        },
+        meta,
+    ))
 }
 
 /// Returns `Ok(true)` iff the file still exists as a regular file with the same
@@ -112,7 +214,7 @@ pub fn stage_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
 
     let (tmp_path, mut tmp_file) = create_private_temp_file(parent, ".vapor-stage")?;
     let copy_result = (|| -> io::Result<()> {
-        let mut reader = File::open(src)?;
+        let mut reader = vapor_os::private_file::open_regular(src)?;
         io::copy(&mut reader, &mut tmp_file)?;
         tmp_file.sync_all()?;
         Ok(())
@@ -217,10 +319,50 @@ impl HandoffHistory {
         if self.turns.len() > self.limit {
             let request = self.request_index();
             let answer = self.answer_index();
-            let oldest = (0..self.turns.len())
-                .find(|i| self.limit < 2 || (Some(*i) != request && Some(*i) != answer))
-                .unwrap_or(0);
-            self.turns.remove(oldest);
+            // Drop progress before an answer to the current request.
+            // Keep the request and final answer when even the form cannot fit.
+            let oldest = self
+                .turns
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.limit < 2 || (Some(*i) != request && Some(*i) != answer))
+                .min_by_key(|(i, (turn, _))| {
+                    self.limit >= 2 && request.is_some_and(|r| *i > r) && turn.role == "user"
+                })
+                .map_or(0, |(i, _)| i);
+            // Only the request, final answer and current choices remain.
+            // Group adjacent reply envelopes in order before losing a
+            // choice. Bound the extra space to one review of UTF-8 text.
+            if request.is_some_and(|r| oldest > r)
+                && let Some([(first, _), (next, _)]) = self.turns.get(oldest..oldest + 2)
+                && first.role == "user"
+                && next.role == "user"
+                && first.text.len() + next.text.len() < vapor_core::followup::MAX_CONTEXT_CHARS * 4
+            {
+                let (next, _) = self.turns.remove(oldest + 1);
+                let text = &mut self.turns[oldest].0.text;
+                text.push('\n');
+                text.push_str(&next.text);
+            } else {
+                self.turns.remove(oldest);
+            }
+        }
+    }
+
+    /// Restore checked replies next to the request. The reply log can
+    /// contain more entries than fit in history, so apply the same
+    /// retention rules as we do when reading messages in order.
+    pub fn add_replies(&mut self, replies: Vec<PublicTurn>) {
+        if replies.is_empty() {
+            return;
+        }
+        let at = self.request_index().map_or(0, |i| i + 1);
+        let rest = self.turns.split_off(at);
+        for reply in replies {
+            self.push(reply, false);
+        }
+        for (turn, final_answer) in rest {
+            self.push(turn, final_answer);
         }
     }
 
@@ -245,7 +387,7 @@ impl HandoffHistory {
 
     fn request_index(&self) -> Option<usize> {
         self.turns.iter().rposition(|(turn, _)| {
-            turn.role == "user" && crate::codex::question_reply_body(&turn.text).is_none()
+            turn.role == "user" && !vapor_core::followup::is_question_reply(&turn.text)
         })
     }
 

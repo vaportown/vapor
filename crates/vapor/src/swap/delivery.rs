@@ -5,10 +5,13 @@
 //! or a silent loss. This check has no write access to the replacement.
 
 use super::{
-    CompletedTurnRead, FailureReader, LivePty, Pace, PendingHandoff, PromptDelivery,
-    RecoveryOutcome, ScreenView, SessionActivity, at_work, health::RecoveryWatch, is_limit_state,
-    offers_paid_usage, typed_input, unix_ms,
+    CompletedTurnRead, FailureReader, LivePty, Pace, PendingHandoff, PromptDelivery, ProviderKind,
+    PtyEvent, RecoveryOutcome, ScreenView, SessionActivity, at_work, codex, codex_completed_turn,
+    health::{RecoveryWatch, Switch, SwitchReceipt},
+    is_limit_state, offers_paid_usage, read_turn_tail, typed_input, unix_ms,
 };
+use std::path::Path;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Changes to the notice owned by this check. No other hold can be cleared.
@@ -22,7 +25,8 @@ pub(super) struct DeliveryCheck {
     watch: RecoveryWatch,
     next: Instant,
     notify: Instant,
-    expires: Instant,
+    expires: Option<Instant>,
+    receipt: Option<SwitchReceipt>,
     warned: bool,
 }
 
@@ -32,6 +36,7 @@ impl DeliveryCheck {
     /// second queued prompt would make attribution ambiguous.
     pub(super) fn after(
         mut watch: RecoveryWatch,
+        timing: &mut Switch<'_>,
         delivery: PromptDelivery,
         active: &LivePty,
         pace: Pace,
@@ -39,6 +44,7 @@ impl DeliveryCheck {
     ) -> Option<Box<Self>> {
         use RecoveryOutcome::*;
         let now = Instant::now();
+        timing.delivery(delivery);
         let outcome = match delivery {
             PromptDelivery::Limited { .. } | PromptDelivery::PaidAfterEnter => Limited,
             PromptDelivery::PersonTook { .. } => Withdrawn,
@@ -49,6 +55,9 @@ impl DeliveryCheck {
             PromptDelivery::Sent { .. } | PromptDelivery::Unconfirmed => {
                 let view = ScreenView::read(active);
                 if let Some(outcome) = screen_outcome(active, &view) {
+                    if single {
+                        timing.observed(outcome);
+                    }
                     outcome
                 } else if single {
                     watch.note(Submitted, now);
@@ -57,7 +66,8 @@ impl DeliveryCheck {
                         watch,
                         next: now,
                         notify,
-                        expires: notify + pace.idle_recheck * 4,
+                        expires: Some(notify + pace.idle_recheck * 4),
+                        receipt: timing.await_receipt(),
                         warned: false,
                     }));
                 } else {
@@ -125,7 +135,13 @@ impl LivePty {
 impl PendingHandoff {
     pub(super) fn finish_check(&mut self, outcome: RecoveryOutcome) {
         if let Some(mut check) = self.check.take() {
-            check.watch.note(outcome, Instant::now());
+            let now = Instant::now();
+            if outcome == RecoveryOutcome::Started
+                && let Some(receipt) = check.receipt
+            {
+                receipt.confirm(now);
+            }
+            check.watch.note(outcome, now);
         }
     }
 
@@ -143,18 +159,33 @@ impl PendingHandoff {
             return Notice::Unchanged;
         };
         let warned = check.warned;
-        let mut outcome = screen_outcome(active, view);
+        if check.expires.is_some_and(|expires| now >= expires) {
+            check.watch.overdue(now);
+            check.expires = None;
+        }
+        // After the ordinary window a spinner alone may belong to a later
+        // turn. Keep checking the exact receipt at idle cadence, without
+        // resubmitting anything or delaying a new limit or person input.
+        let overdue = check.expires.is_none();
+        let mut outcome = screen_outcome(active, view)
+            .filter(|seen| !overdue || *seen != RecoveryOutcome::Started);
         // The client can repaint a stale copy of the draft even after
         // logging the answer. An exact receipt is sufficient to close this
         // observation. The independent editor checks still govern all input.
         if outcome.is_none() && now >= check.next && active.output_current() {
-            let delay = if warned {
+            let delay = if overdue {
+                pace.idle_recheck
+            } else if warned {
                 pace.output_quiet * 5
             } else {
                 pace.output_quiet
             };
             check.next = now + delay.max(Duration::from_millis(50));
-            if let CompletedTurnRead::Found(turn) = reader.read_completed_turn(active.last_change)
+            let read = reader.read_completed_turn(active.last_change);
+            if matches!(read, CompletedTurnRead::Pending) {
+                check.next = now + pace.output_quiet;
+            }
+            if let CompletedTurnRead::Found(turn) = read
                 && turn.at_ms >= unix_ms(active.started_at)
                 && !turn.assistant_response.trim().is_empty()
                 && turn.user_prompt.as_deref()
@@ -175,9 +206,67 @@ impl PendingHandoff {
             check.warned = true;
             return Notice::Show;
         }
-        if now >= check.expires {
-            self.finish_check(RecoveryOutcome::Unconfirmed);
-        }
         Notice::Unchanged
+    }
+}
+
+/// Only one scan at a time. Keep reads of a long rollout off the PTY
+/// input loop. Recheck the active file and its current revision on wake,
+/// even if the client has not drawn another frame.
+#[derive(Default)]
+pub(super) struct RolloutValidation {
+    checked: codex::RolloutCheck,
+    pending: Option<mpsc::Receiver<std::io::Result<codex::RolloutCheck>>>,
+}
+
+impl RolloutValidation {
+    pub(super) fn completed(
+        &mut self,
+        path: &Path,
+        wake: &mpsc::Sender<PtyEvent>,
+    ) -> CompletedTurnRead {
+        use std::task::Poll;
+        let Ok(window) = read_turn_tail(ProviderKind::Codex, path) else {
+            return CompletedTurnRead::NotCompleted;
+        };
+        if !window.records().ends_with('\n') {
+            return CompletedTurnRead::NotCompleted;
+        }
+        if let Some(scan) = &self.pending {
+            match scan.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,
+                Ok(Ok(checked)) => self.checked = checked,
+                _ => {
+                    self.pending = None;
+                    return CompletedTurnRead::NotCompleted;
+                }
+            }
+            self.pending = None;
+        }
+        match window.checked(&self.checked) {
+            Poll::Ready(tail) => match tail.and_then(codex_completed_turn) {
+                Some(turn) => CompletedTurnRead::Found(turn),
+                None => CompletedTurnRead::NotCompleted,
+            },
+            Poll::Pending => {
+                let (tx, rx) = mpsc::sync_channel(1);
+                let path = path.to_owned();
+                let wake = wake.clone();
+                let mut checked = std::mem::take(&mut self.checked);
+                let scan = std::thread::Builder::new()
+                    .name("vapor-turn-history".into())
+                    .spawn(move || {
+                        let result = checked.refresh(&path).map(|()| checked);
+                        if tx.send(result).is_ok() {
+                            let _ = wake.send(PtyEvent::Wake);
+                        }
+                    });
+                if scan.is_err() {
+                    return CompletedTurnRead::NotCompleted;
+                }
+                self.pending = Some(rx);
+                CompletedTurnRead::Pending
+            }
+        }
     }
 }

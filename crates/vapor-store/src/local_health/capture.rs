@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS samples (
     review_details TEXT,
     codex_review INTEGER,
     recovery TEXT,
+    switch_details TEXT,
     UNIQUE (build, operation)
 );
 CREATE INDEX IF NOT EXISTS expiry ON samples(at_secs);
@@ -100,6 +101,7 @@ fn ensure_schema(db: &SqliteConn) -> Result<(), String> {
         "review_details",
         "codex_review",
         "recovery",
+        "switch_details",
     ] {
         if db
             .query(
@@ -258,7 +260,7 @@ impl Development {
                 AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='recovery_class')
                 AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='bound_samples')
                 AND (SELECT COUNT(*) FROM pragma_table_info('samples')
-                     WHERE name IN ('review_timing','review_end','turn_clock','review_display','review_details','codex_review','recovery'))=7
+                     WHERE name IN ('review_timing','review_end','turn_clock','review_display','review_details','codex_review','recovery','switch_details'))=8
              FROM development WHERE id=1 AND enabled=1",
             &[],
         )?;
@@ -343,7 +345,7 @@ impl Development {
                  SELECT s.seq, s.at_secs, s.build, s.data, s.session, s.mission, s.harness, s.submitted,
                         COALESCE(s.model,t.model) AS model, COALESCE(s.client,t.client) AS client,
                         t.data AS timing, s.review_timing, s.review_end, s.turn_clock, s.review_display,
-                        s.review_details, s.codex_review, s.recovery
+                        s.review_details, s.codex_review, s.recovery, s.switch_details
                  FROM samples s LEFT JOIN launches l
                    ON s.stage=2 AND s.operation=l.origin AND s.build=l.build
                  LEFT JOIN samples t ON t.seq=l.native_seq AND t.session=s.session AND t.harness=s.harness
@@ -352,7 +354,7 @@ impl Development {
              )
              SELECT at_secs, build, data, ordinal, harness, model, client,
                     COALESCE((SELECT ordinal FROM build_order WHERE build=?10),9223372036854775807), timing, COALESCE(submitted,0), review_timing, review_end, turn_clock, review_display,
-                    review_details, COALESCE(codex_review,0), recovery
+                    review_details, COALESCE(codex_review,0), recovery, switch_details
              FROM measured JOIN build_order USING(build)
              WHERE at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR ?3=session)
              AND (?4 IS NULL OR ?4=mission) AND (?5 IS NULL OR ?5=harness)
@@ -412,6 +414,12 @@ impl Development {
                     .and_then(|data| serde_json::from_str(&data).ok())
                     .unwrap_or_default();
                 *timing = Some(measured);
+            }
+            if let Sample::Switch { details, .. } = &mut sample {
+                *details = row
+                    .get_opt_string(17)
+                    .and_then(|data| serde_json::from_str(&data).ok())
+                    .unwrap_or_default();
             }
             if let Sample::ClientTurn { codex_review, .. } = &mut sample {
                 *codex_review = row.get_u64(15) == 1;
@@ -625,6 +633,12 @@ impl Writer {
             ),
             _ => (SqlVal::Null, SqlVal::Null, SqlVal::Null, SqlVal::Null),
         };
+        let switch_details = match sample {
+            Sample::Switch { details, .. } if *details != super::SwitchDetails::default() => {
+                optional_json(Some(details))?
+            }
+            _ => SqlVal::Null,
+        };
         let activity = match sample {
             Sample::ClientTurn {
                 codex_review: true, ..
@@ -636,17 +650,18 @@ impl Writer {
             // A session reuses this writer. Prepare both statements once to
             // spend less time holding the write lock during a burst.
             let written = db.execute_cached(
-                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end,turn_clock,review_display,review_details,codex_review,recovery)
-                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14,?15,?16,?17,?18,?19
+                "INSERT INTO samples(at_secs,build,session,mission,harness,model,client,operation,stage,data,origin,review_timing,review_end,turn_clock,review_display,review_details,codex_review,recovery,switch_details)
+                 SELECT ?1,?2,?3,COALESCE(?4,(SELECT mission FROM membership WHERE session=?3 AND joined<=?1)),?5,?6,?7,?8,?9,?10,?12,?13,?14,?15,?16,?17,?18,?19,?20
                  FROM development WHERE enabled=1 AND generation=?11
                  ON CONFLICT(build,operation) DO UPDATE SET at_secs=excluded.at_secs, stage=excluded.stage, data=excluded.data, review_timing=excluded.review_timing,
                  review_end=excluded.review_end, turn_clock=excluded.turn_clock, review_display=excluded.review_display,
                  review_details=excluded.review_details, codex_review=excluded.codex_review, recovery=excluded.recovery,
+                 switch_details=excluded.switch_details,
                  session=COALESCE(samples.session,excluded.session), mission=COALESCE(samples.mission,excluded.mission),
                  harness=COALESCE(samples.harness,excluded.harness), model=COALESCE(samples.model,excluded.model),
                  client=COALESCE(samples.client,excluded.client)
                  WHERE samples.stage < excluded.stage",
-                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing,end,clock,display,details,activity,recovery])?;
+                &[time.into(), version.into(), session,mission,harness,model,client,key,stage.into(),data.into(),self.generation.clone().into(),self.digest("dispatch",origin),timing,end,clock,display,details,activity,recovery,switch_details])?;
             Ok(written != 0)
         })
     }

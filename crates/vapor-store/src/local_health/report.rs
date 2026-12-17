@@ -93,6 +93,11 @@ pub struct Switches {
     pub preparation_ms: Distribution,
     pub admission_ms: Distribution,
     pub attempts: Distribution,
+    pub startup_retries: u64,
+    pub continued_after_startup_retry: u64,
+    pub original_exits: u64,
+    pub continued_after_original_exit: u64,
+    pub stopped_on_rewrite: u64,
 }
 
 /// The last stage observed for a withdrawal. A missing measurement
@@ -331,6 +336,7 @@ pub struct RecoverySummary {
     pub saved: BTreeMap<SavedContext, u64>,
     pub retried: u64,
     pub recovered_after_retry: u64,
+    pub confirmed_late: u64,
     pub outcomes: BTreeMap<RecoveryOutcome, u64>,
     pub problem: Fraction,
     pub confirmed_ms: Distribution,
@@ -500,8 +506,24 @@ impl Window {
                 preparation_ms,
                 admission_ms,
                 attempts,
+                details,
             } => {
                 let switches = &mut self.switches;
+                match details.original {
+                    Some(OriginalChange::FailedAtLimit) => {
+                        switches.original_exits += 1;
+                        switches.continued_after_original_exit +=
+                            u64::from(outcome == SwitchOutcome::Continued);
+                    }
+                    Some(OriginalChange::Rewritten) => switches.stopped_on_rewrite += 1,
+                    None => {}
+                }
+                if details.startup_retry {
+                    switches.startup_retries += 1;
+                    if outcome == SwitchOutcome::Continued {
+                        switches.continued_after_startup_retry += 1;
+                    }
+                }
                 match outcome {
                     SwitchOutcome::Continued => {
                         switches.continued += 1;
@@ -702,6 +724,7 @@ impl Window {
                     record.problem.denominator += 1;
                     record.problem.numerator += u64::from(problem);
                     if !problem {
+                        record.confirmed_late += u64::from(row.confirmed_late);
                         record.recovered_after_retry += u64::from(row.retried);
                         series
                             .recovery
