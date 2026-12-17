@@ -3912,6 +3912,8 @@ where
         || raw_req.starts_with(b"GET /v2/meta ")
         || raw_req.starts_with(b"POST /v2/session-approval/")
         || raw_req.starts_with(b"POST /v2/session-input/")
+        || raw_req.starts_with(b"POST /v2/paired-session-input/")
+        || raw_req.starts_with(b"POST /v2/session-views/")
         || raw_req.starts_with(b"POST /v2/selection-effects/")
         || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
         || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
@@ -4973,6 +4975,8 @@ exit 1
             ("GET", "/v2/meta"),
             ("POST", "/v2/session-approval/sync"),
             ("POST", "/v2/session-input/receive"),
+            ("POST", "/v2/paired-session-input/approve"),
+            ("POST", "/v2/session-views/create-paired"),
             ("POST", "/v2/session-approval/launch-choice"),
             ("POST", "/v2/selection-effects/confirm"),
             ("POST", "/v2/field/fuel-marks/prepare"),

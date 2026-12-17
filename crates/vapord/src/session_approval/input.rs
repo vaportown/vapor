@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Exchange a person's next turn only with the enrolled process. Keep this path
-//! outside the relay and outside the general message and terminal interfaces.
+//! separate from generic RPC, message and terminal interfaces.
+
+pub(crate) mod phone;
+use crate::relay::paired::input::Verified;
 
 use super::*;
 use axum::http::Uri;
@@ -50,12 +53,14 @@ impl Sessions {
 // A correction lives only in its current wrapper's handoff. One poll
 // consumes it, including a poll that reports a dialog or a different turn.
 struct Steering {
+    remote: bool,
     send: SendInput,
     epoch: Option<u64>,
     started: Instant,
 }
 
 pub(super) struct Offer {
+    phone: Option<Box<phone::Grant>>,
     steer_turn: Option<String>,
     steering: Option<Steering>,
     // Only IDs accepted under an active consent epoch. Abandoned offers
@@ -82,7 +87,13 @@ pub(super) struct Offer {
 }
 
 pub(super) fn routes() -> Router<DaemonState> {
-    Router::new()
+    let mut router = Router::new();
+    if cfg!(feature = "paired-session-input") {
+        for op in ["selection", "prepare", "approve", "revoke"] {
+            router = router.route(&format!("/paired-session-input/{op}"), post(handle));
+        }
+    }
+    router
         .route("/session-input/read", post(handle))
         .route("/session-input/send", post(handle))
         .route("/session-input/status", post(handle))
@@ -106,8 +117,9 @@ fn decode<T: serde::de::DeserializeOwned>(b: &Bytes) -> Result<T, Error> {
 
 enum Action {
     Read(Subject),
-    Send(SendInput),
-    Receive(ReceiveInput),
+    Send(SendInput, Option<String>),
+    Phone(Box<phone::Command>),
+    Receive(ReceiveInput, Option<Box<phone::Delivery>>),
     Settle(SettleInput),
 }
 async fn handle(
@@ -132,6 +144,17 @@ async fn handle(
             return Err(Error::FORBIDDEN);
         }
     }
+    if cfg!(feature = "paired-session-input") && uri.path().contains("/paired-session-input/") {
+        return phone::manage(state, op, body).await;
+    }
+    let proof = if cfg!(feature = "paired-session-input")
+        && op == "receive"
+        && let Writer::Wrapper { session } = &writer
+    {
+        phone::delivery_check(&state, session, &body).await
+    } else {
+        None
+    };
     let op = op.to_owned();
     crate::blocking::run(move || {
         let db = state
@@ -179,7 +202,10 @@ async fn handle(
                 {
                     return Err(Error::BAD_REQUEST);
                 }
-                (send.target.subject.session_id.clone(), Action::Send(send))
+                (
+                    send.target.subject.session_id.clone(),
+                    Action::Send(send, None),
+                )
             }
             "receive" | "settle" => {
                 let Writer::Wrapper { session } = &writer else {
@@ -190,7 +216,7 @@ async fn handle(
                     if p.session_id != *session {
                         return Err(Error::FORBIDDEN);
                     }
-                    Action::Receive(p)
+                    Action::Receive(p, proof)
                 } else {
                     Action::Settle(decode(&body)?)
                 };
@@ -211,130 +237,7 @@ async fn handle(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Error::FORBIDDEN)?;
-        // Lock order matches approval synchronization. Never wait for the ledger
-        // while holding the task or wrapper lock.
-        let ledger = state.ledger().blocking_read();
-        let now = DaemonState::now_secs();
-        let mut leases = ledger
-            .leases()
-            .filter(|l| l.session_id.0 == wrapper && l.expires_at_secs > now);
-        let lease = leases.next().ok_or(Error::CONFLICT)?;
-        if leases.next().is_some()
-            || (&lease.host_id != state.host_id()
-                && lease.host_id.0 != "local"
-                && lease.host_id.0 != crate::state::local_hostname())
-        {
-            return Err(Error::CONFLICT);
-        }
-        let result = state
-            .with_approval_task(&id, |task| {
-                let (subject, pid) = binding(&state, task)?;
-                if subject.session_id != wrapper
-                    || caller.is_some_and(|p| p != pid)
-                    || task.account_id.as_ref() != Some(&lease.account_id)
-                    || task.provider != lease.provider
-                {
-                    return Err(Error::CONFLICT);
-                }
-                let birth = vapor_os::peer::process_birth(pid).ok_or(Error::NOT_FOUND)?;
-                let mut sessions = state
-                    .approval_controls()
-                    .0
-                    .lock()
-                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
-                let live = sessions
-                    .get_mut(&wrapper)
-                    .filter(|l| {
-                        l.subject == subject
-                            && l.pid == pid
-                            && l.process_birth.as_ref() == Some(&birth)
-                            && l.seen.elapsed() < FRESH
-                    })
-                    .ok_or(Error::NOT_FOUND)?;
-                if let Action::Receive(p) = &action {
-                    // Reject late polls before a stale child can change the registered
-                    // recipient or spend a new turn.
-                    if p.poll == 0
-                        || p.steer_turn.as_deref().is_some_and(|token| {
-                            p.idle
-                                || p.binding.provider != vapor_proto::ProviderKind::Codex
-                                || !request_id(token)
-                        })
-                        || live.input.as_ref().is_some_and(|old| p.poll <= old.poll)
-                        || p.instance != live.instance
-                        || p.binding.pid != pid
-                        || p.binding.child_pid == 0
-                        || p.binding.payer != lease.account_id.0
-                        || p.binding.provider != lease.provider
-                    {
-                        return Err(Error::CONFLICT);
-                    }
-                    let receiver = SelectionPresence {
-                        session_id: subject.task_id.clone(),
-                        binding: p.binding.clone(),
-                    };
-                    let child_birth = vapor_os::peer::process_birth(p.binding.child_pid)
-                        .ok_or(Error::NOT_FOUND)?;
-                    let generation = state
-                        .tokens()
-                        .register_selection_recipient(&wrapper, bearer, &receiver)
-                        .ok_or(Error::FORBIDDEN)?;
-                    if live.input.as_ref().is_none_or(|old| {
-                        old.lease != lease.token
-                            || old.wrapper_generation != generation
-                            || old.child_birth != child_birth
-                            || old.receiver != receiver
-                    }) {
-                        let mut nonce = crate::local_auth::generate()
-                            .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
-                        nonce.truncate(32);
-                        let target = Target {
-                            subject: subject.clone(),
-                            instance: live.instance.clone(),
-                            generation: nonce,
-                        };
-                        db.register_input_target(&target, now).map_err(storage)?;
-                        live.input = Some(Offer {
-                            steer_turn: None,
-                            steering: None,
-                            link_epochs: Vec::new(),
-                            candidate: None,
-                            choices: None,
-                            target,
-                            lease: lease.token,
-                            wrapper_generation: generation,
-                            receiver,
-                            child_birth,
-                            idle: false,
-                            last: Instant::now(),
-                            waiting: false,
-                            reply: None,
-                            claimed_prompt: None,
-                            poll: 0,
-                            prompt_revision: p.prompt_revision,
-                        });
-                    }
-                }
-                let input = live.input.as_mut().ok_or(Error::NOT_FOUND)?;
-                if input.lease != lease.token
-                    || !state.tokens().selection_recipient_current(
-                        &wrapper,
-                        &input.wrapper_generation,
-                        &input.receiver,
-                    )
-                    || vapor_os::peer::process_birth(input.receiver.binding.child_pid).as_ref()
-                        != Some(&input.child_birth)
-                {
-                    return Err(Error::CONFLICT);
-                }
-                let enqueue = matches!(action, Action::Send(_));
-                let response = input.exchange(&state, &db, task, action, now)?;
-                if enqueue && (input.waiting || input.steering.is_some()) {
-                    live.wake.send_replace(());
-                }
-                Ok(response)
-            })
-            .ok_or(Error::NOT_FOUND)??;
+        let result = dispatch(&state, &db, &id, wrapper, action, caller, bearer)?;
         if guard.authenticated_writer(&headers).ok() != Some(writer)
             || state.event_log().is_closing()
         {
@@ -346,6 +249,146 @@ async fn handle(
     .unwrap_or(Err(Error::SERVICE_UNAVAILABLE))
 }
 
+fn dispatch(
+    state: &DaemonState,
+    db: &VaporStore,
+    id: &str,
+    wrapper: String,
+    action: Action,
+    caller: Option<u32>,
+    bearer: &str,
+) -> Result<Response, Error> {
+    if state.event_log().is_closing() {
+        return Err(Error::SERVICE_UNAVAILABLE);
+    }
+    // Lock order matches approval synchronization. Never wait for the ledger
+    // while holding the task or wrapper lock.
+    let ledger = state.ledger().blocking_read();
+    let now = DaemonState::now_secs();
+    let mut leases = ledger
+        .leases()
+        .filter(|l| l.session_id.0 == wrapper && l.expires_at_secs > now);
+    let lease = leases.next().ok_or(Error::CONFLICT)?;
+    if leases.next().is_some()
+        || (&lease.host_id != state.host_id()
+            && lease.host_id.0 != "local"
+            && lease.host_id.0 != crate::state::local_hostname())
+    {
+        return Err(Error::CONFLICT);
+    }
+    state
+        .with_approval_task(id, |task| {
+            let (subject, pid) = binding(state, task)?;
+            if subject.session_id != wrapper
+                || caller.is_some_and(|p| p != pid)
+                || task.account_id.as_ref() != Some(&lease.account_id)
+                || task.provider != lease.provider
+            {
+                return Err(Error::CONFLICT);
+            }
+            let birth = vapor_os::peer::process_birth(pid).ok_or(Error::NOT_FOUND)?;
+            let mut sessions = state
+                .approval_controls()
+                .0
+                .lock()
+                .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+            let live = sessions
+                .get_mut(&wrapper)
+                .filter(|l| {
+                    l.subject == subject
+                        && l.pid == pid
+                        && l.process_birth.as_ref() == Some(&birth)
+                        && l.seen.elapsed() < FRESH
+                })
+                .ok_or(Error::NOT_FOUND)?;
+            if let Action::Receive(p, _) = &action {
+                // Reject late polls before a stale child can change the registered
+                // recipient or spend a new turn.
+                if p.poll == 0
+                    || p.steer_turn.as_deref().is_some_and(|token| {
+                        p.idle
+                            || p.binding.provider != vapor_proto::ProviderKind::Codex
+                            || !request_id(token)
+                    })
+                    || live.input.as_ref().is_some_and(|old| p.poll <= old.poll)
+                    || p.instance != live.instance
+                    || p.binding.pid != pid
+                    || p.binding.child_pid == 0
+                    || p.binding.payer != lease.account_id.0
+                    || p.binding.provider != lease.provider
+                {
+                    return Err(Error::CONFLICT);
+                }
+                let receiver = SelectionPresence {
+                    session_id: subject.task_id.clone(),
+                    binding: p.binding.clone(),
+                };
+                let child_birth =
+                    vapor_os::peer::process_birth(p.binding.child_pid).ok_or(Error::NOT_FOUND)?;
+                let generation = state
+                    .tokens()
+                    .register_selection_recipient(&wrapper, bearer, &receiver)
+                    .ok_or(Error::FORBIDDEN)?;
+                if live.input.as_ref().is_none_or(|old| {
+                    old.lease != lease.token
+                        || old.wrapper_generation != generation
+                        || old.child_birth != child_birth
+                        || old.receiver != receiver
+                }) {
+                    let mut nonce =
+                        crate::local_auth::generate().map_err(|_| Error::SERVICE_UNAVAILABLE)?;
+                    nonce.truncate(32);
+                    let target = Target {
+                        subject: subject.clone(),
+                        instance: live.instance.clone(),
+                        generation: nonce,
+                    };
+                    db.register_input_target(&target, now).map_err(storage)?;
+                    live.input = Some(Offer {
+                        phone: None,
+                        steer_turn: None,
+                        steering: None,
+                        link_epochs: Vec::new(),
+                        candidate: None,
+                        choices: None,
+                        target,
+                        lease: lease.token,
+                        wrapper_generation: generation,
+                        receiver,
+                        child_birth,
+                        idle: false,
+                        last: Instant::now(),
+                        waiting: false,
+                        reply: None,
+                        claimed_prompt: None,
+                        poll: 0,
+                        prompt_revision: p.prompt_revision,
+                    });
+                }
+            }
+            let input = live.input.as_mut().ok_or(Error::NOT_FOUND)?;
+            if input.lease != lease.token
+                || !state.tokens().selection_recipient_current(
+                    &wrapper,
+                    &input.wrapper_generation,
+                    &input.receiver,
+                )
+                || vapor_os::peer::process_birth(input.receiver.binding.child_pid).as_ref()
+                    != Some(&input.child_birth)
+            {
+                return Err(Error::CONFLICT);
+            }
+            let enqueue = matches!(action, Action::Send(_, _))
+                || matches!(&action,Action::Phone(cmd) if cmd.sending());
+            let response = input.exchange(state, db, task, action, now)?;
+            if enqueue && (input.waiting || input.steering.is_some()) {
+                live.wake.send_replace(());
+            }
+            Ok(response)
+        })
+        .ok_or(Error::NOT_FOUND)?
+}
+
 impl Offer {
     fn exchange(
         &mut self,
@@ -355,6 +398,9 @@ impl Offer {
         action: Action,
         now: u64,
     ) -> Result<Response, Error> {
+        if self.phone.as_ref().is_some_and(|grant| !grant.live(now)) {
+            self.withdraw(db, now)?;
+        }
         let available =
             task.attention.is_none() && matches!(task.state, TaskState::Working | TaskState::Idle);
         let fresh = self.last.elapsed() < Duration::from_secs(10);
@@ -365,7 +411,7 @@ impl Offer {
         }
         if !prompt
             || !fresh
-            || matches!(&action, Action::Receive(p) if !p.idle || self.prompt_revision != p.prompt_revision)
+            || matches!(&action, Action::Receive(p,_) if !p.idle || self.prompt_revision != p.prompt_revision)
         {
             self.idle = false;
         }
@@ -377,6 +423,7 @@ impl Offer {
             self.reply = None;
         }
         match action {
+            Action::Phone(cmd) => self.phone_command(state, db, task, *cmd, now),
             Action::Read(subject) => {
                 if !available || !fresh || subject != self.target.subject {
                     return Err(Error::NOT_FOUND);
@@ -389,7 +436,7 @@ impl Offer {
                 }))
             }
             // spec[impl session.live.steer]
-            Action::Send(send) if send.timing == Timing::Steer => {
+            Action::Send(send, remote) if send.timing == Timing::Steer => {
                 if send.target.subject != self.target.subject {
                     return Err(Error::CONFLICT);
                 }
@@ -404,12 +451,19 @@ impl Offer {
                     .flatten();
                 let (receipt, fresh) = state
                     .with_forum_quote_check(|check| {
-                        Ok(db.reserve_steer(&send, current && check(&send.text)?, now))
+                        let allowed = current && check(&send.text)?;
+                        Ok(if let Some(grant) = &remote {
+                            db.reserve_paired_input(&send, grant, now, allowed)
+                                .map(|(r, new)| (r, new.is_some()))
+                        } else {
+                            db.reserve_steer(&send, allowed, now)
+                        })
                     })
                     .map_err(|_| Error::SERVICE_UNAVAILABLE)?
                     .map_err(storage)?;
                 if fresh {
                     self.steering = Some(Steering {
+                        remote: remote.is_some(),
                         send,
                         epoch,
                         started: Instant::now(),
@@ -418,7 +472,7 @@ impl Offer {
                 }
                 Ok(answer(receipt))
             }
-            Action::Send(send) => {
+            Action::Send(send, remote) => {
                 if !available
                     || !fresh
                     || send.target != self.target
@@ -436,12 +490,22 @@ impl Offer {
                         if !check(&send.text)? {
                             return Ok(Err(Refusal::Unavailable));
                         }
-                        Ok(db.queue_input_with_predecessors(&send, now))
+                        Ok(if let Some(grant) = &remote {
+                            db.reserve_paired_input(&send, grant, now, false)
+                        } else {
+                            db.queue_input_with_predecessors(&send, now)
+                        })
                     })
                     .map_err(|_| Error::SERVICE_UNAVAILABLE)?
                     .map_err(storage)?;
                 if receipt.phase == Phase::Queued {
                     if let Some(previous) = previous {
+                        if let Some(phone) = self.phone.as_mut() {
+                            phone.keep(&previous);
+                            if remote.is_some() {
+                                phone.remember(&send);
+                            }
+                        }
                         self.link_epochs.retain(|(id, _)| previous.contains(id));
                         if let Some(epoch) = epoch {
                             self.link_epochs.push((send.request_id.clone(), epoch));
@@ -454,7 +518,7 @@ impl Offer {
                 }
                 Ok(answer(receipt))
             }
-            Action::Receive(p) => {
+            Action::Receive(p, proof) => {
                 // The serial wrapper finishes any previous turn in hand before it
                 // polls again. A lost settlement leaves that receipt uncertain.
                 self.last = Instant::now();
@@ -468,13 +532,24 @@ impl Offer {
                         .as_ref()
                         .is_none_or(|(revision, _)| p.prompt_revision > *revision);
                 self.steer_turn = p.steer_turn.filter(|_| working);
+                let Some(phone_ready) = self.checked_delivery(state, db, proof.as_deref(), now)
+                else {
+                    // A newly queued phone request must first have its own
+                    // delivery check. Never use an earlier issuer response.
+                    if self.steering.is_some() {
+                        self.steer_turn = None;
+                    }
+                    return Ok(answer(None::<ClaimedInput>));
+                };
                 let (claim, epoch) = if let Some(Steering {
+                    remote,
                     send,
                     epoch,
                     started,
                 }) = self.steering.take()
                 {
-                    let permitted = fresh
+                    let permitted = (!remote || phone_ready)
+                        && fresh
                         && started.elapsed() < Duration::from_secs(8)
                         && self.steer_turn.is_some()
                         && self.steer_turn == send.steer_turn
@@ -508,10 +583,24 @@ impl Offer {
                     }
                     let claim = state
                         .with_forum_quote_check(|check| {
-                            Ok(db.claim_input(&self.target, &p.binding, now, check))
+                            Ok(db.claim_input_with_paired(
+                                &self.target,
+                                &p.binding,
+                                now,
+                                check,
+                                &|id| {
+                                    if !phone_ready {
+                                        return None;
+                                    }
+                                    self.phone.as_ref()?.queued(id)
+                                },
+                            ))
                         })
                         .map_err(|_| Error::SERVICE_UNAVAILABLE)?
                         .map_err(storage)?;
+                    if let Some(phone) = self.phone.as_mut() {
+                        phone.claimed(claim.as_ref());
+                    }
                     self.reply = None;
                     if let Some(turn) = &claim {
                         self.claimed_prompt = Some((p.prompt_revision, turn.request_id.clone()));
@@ -526,6 +615,30 @@ impl Offer {
                     });
                     (claim, epoch)
                 };
+                // A read grant can be removed while the queue transaction is
+                // waiting for the store. Check the fresh snapshot after commit
+                // and before returning any text to the wrapper.
+                if let Some(turn) = &claim
+                    && !self.private_claim_valid(state, db, proof.as_deref(), turn)
+                {
+                    db.settle_input(
+                        &self.target,
+                        &SettleInput {
+                            request_id: turn.request_id.clone(),
+                            observation:
+                                vapor_proto::selection_effects::WrapperObservation::Untyped,
+                        },
+                    )
+                    .map_err(storage)?;
+                    if self
+                        .claimed_prompt
+                        .as_ref()
+                        .is_some_and(|(_, id)| id == &turn.request_id)
+                    {
+                        self.claimed_prompt = None;
+                    }
+                    return Ok(answer(None::<ClaimedInput>));
+                }
                 if let Some(turn) = &claim {
                     use vapor_library::capture::{self, Source};
                     self.candidate = epoch

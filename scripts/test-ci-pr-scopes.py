@@ -201,6 +201,10 @@ class IntegrationScopes(unittest.TestCase):
         self.add("crates/vapord/src/files/paired_preview.rs", "pairing change")
         self.assertIn("paired_preview", self.scopes(*self.integrate()))
 
+    def test_paired_session_host_selects_the_opt_in_check(self):
+        self.add("crates/vapord/src/session_approval/input/phone.rs", "input change")
+        self.assertIn("paired_preview", self.scopes(*self.integrate()))
+
     def test_other_daemon_work_skips_paired_preview(self):
         self.add("crates/vapord/src/command.rs", "help change")
         self.assertNotIn("paired_preview", self.scopes(*self.integrate()))

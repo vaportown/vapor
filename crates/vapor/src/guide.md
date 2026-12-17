@@ -32,6 +32,8 @@ Vapor types prompts only at an empty prompt, and never while the person is typin
 
 From outside a session, a person can reply to an idle local client or queue the next turn with `vapor sessions input send --stdin`. Pass the target and `prompt_revision` from `vapor sessions input read --stdin`. A reply belongs to that idle prompt. Save the request ID to check it with `vapor sessions input status --stdin` or withdraw an unclaimed turn with `vapor sessions input cancel --stdin`. A submitted receipt records the wrapper’s input. It does not confirm an answer from the model. If the receipt is missing or uncertain, inspect the conversation before sending again. See `vapor sessions input --help` for the fields.
 
+On a host with paired input enabled, only the person outside a session can review a live row with `vapor sessions input view` and grant a phone five minutes to send selected kinds of input with `vapor sessions input paired`. Ending input leaves the shared row readable. The person can remove one row with `view forget` or end the entire read grant with `view revoke`.
+
 The person can turn Vapor Approve off for one local session. Vapor pauses its permission answers, launch answers, transient retries, and automatic follow-ups. The client keeps its own approval settings. Turning Vapor Approve on keeps the limits the person chose at launch. The person can inspect the setting with `vapor sessions approve read --stdin` and change it with `vapor sessions approve set --stdin`. Both commands take a JSON request from the person outside a session. See `vapor sessions approve --help` for the fields.
 
 ## Pull requests
