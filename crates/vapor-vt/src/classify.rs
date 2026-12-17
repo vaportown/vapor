@@ -250,6 +250,26 @@ pub fn shows_draft_lines(provider: ProviderKind, lines: &[String]) -> bool {
     }
 }
 
+/// Inclusive row bounds of the active composer and its footer, when recognized on `lines`.
+#[must_use]
+pub fn composer_rows(
+    provider: ProviderKind,
+    lines: &[String],
+) -> Option<std::ops::RangeInclusive<usize>> {
+    match provider {
+        ProviderKind::ClaudeCode => {
+            claude_screen::composer(lines)?;
+            let (top, _, last) = claude_screen::composer_bounds(lines)?;
+            Some(top..=last)
+        }
+        ProviderKind::Codex => codex_screen::composer_rows(lines),
+        ProviderKind::Antigravity => {
+            let rows = antigravity_screen::composer_rows(lines)?;
+            Some(rows.start_row..=rows.end_row)
+        }
+    }
+}
+
 /// How much of the prompt is visible in the focused editor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PromptEcho {

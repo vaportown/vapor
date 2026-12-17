@@ -394,11 +394,11 @@ impl InputProgress {
         let chunk = bytes.as_ref();
         let mut from_person = false;
         if !chunk.is_empty() {
-            self.read.fetch_add(1, Ordering::SeqCst);
             from_person = !is_terminal_report(chunk);
             if from_person {
                 self.selections_read.fetch_add(1, Ordering::SeqCst);
             }
+            self.read.fetch_add(1, Ordering::SeqCst);
         }
         HostInput {
             bytes: bytes.into(),
@@ -776,12 +776,21 @@ impl InputRouter {
         }
     }
 
-    fn input_generation(&self) -> u64 {
-        self.input.flushed.load(Ordering::SeqCst)
+    /// Whether `observed` matches the latest person input without any un-forwarded read pending.
+    fn input_current(&self, observed: u64) -> bool {
+        self.input.selections_read.load(Ordering::SeqCst) == observed && self.no_inflight_input()
     }
 
-    fn input_current(&self, observed: u64) -> bool {
-        self.input.read.load(Ordering::SeqCst) == observed
+    fn person_current(&self, observed: u64) -> bool {
+        self.input.selections_read.load(Ordering::SeqCst) == observed
+    }
+
+    fn no_inflight_input(&self) -> bool {
+        self.input.read.load(Ordering::SeqCst) == self.input.flushed.load(Ordering::SeqCst)
+    }
+
+    fn input_generation(&self) -> u64 {
+        self.input.selections_flushed.load(Ordering::SeqCst)
     }
 
     fn selection(&self) -> MenuSelection<'_> {
@@ -1147,6 +1156,13 @@ struct LivePty {
     screen_digest: u64,
     /// The screen epoch at which `screen_digest` was last computed.
     digest_epoch: u64,
+    /// When the interactive composer/footer or screen dialogs last changed, ignoring
+    /// upper-screen animations (such as Codex's empty-state dotted logo).
+    composer_last_change: Instant,
+    composer_digest: u64,
+    composer_digest_epoch: u64,
+    composer_report_epoch: u64,
+    composer_change_count: u64,
     /// Whether this client has started reporting native status.
     native_status: bool,
     /// Status frames can arrive without changing a terminal cell.
@@ -1466,6 +1482,11 @@ impl LivePty {
             approval_progress: None,
             screen_digest: 0,
             digest_epoch: 0,
+            composer_last_change: Instant::now(),
+            composer_digest: 0,
+            composer_digest_epoch: 0,
+            composer_report_epoch: 0,
+            composer_change_count: 0,
             native_status: false,
             report_epoch: 0,
             progress_seq: 0,
@@ -1809,7 +1830,54 @@ impl LivePty {
                 self.last_change = self.last_output;
             }
         }
+        if self.screen.frame_complete()
+            && self.screen.drawn_since_resize()
+            && (epoch != self.composer_digest_epoch
+                || self.report_epoch != self.composer_report_epoch)
+        {
+            self.composer_digest_epoch = epoch;
+            self.composer_report_epoch = self.report_epoch;
+            let digest = self.compute_composer_digest();
+            if digest != self.composer_digest {
+                self.composer_digest = digest;
+                self.composer_last_change = self.last_output;
+                self.composer_change_count = self.composer_change_count.wrapping_add(1);
+            }
+        }
         reported
+    }
+
+    fn compute_composer_digest(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let view = ScreenView::read(self);
+        let paid = offers_paid_usage(&self.screen);
+        let vt_provider = to_vt_provider(self.provider);
+        (
+            view.classification,
+            view.dialog,
+            view.folder_question.is_some(),
+            view.model_change,
+            view.approval.is_some(),
+            view.account_copy.is_some(),
+            paid,
+        )
+            .hash(&mut hasher);
+        let lines = self.screen.visible_lines();
+        if (is_admitted_state(view.classification) || shows_draft(vt_provider, &self.screen))
+            && let Some(range) = vapor_vt::composer_rows(vt_provider, &lines)
+        {
+            let start = *range.start();
+            lines[range].hash(&mut hasher);
+            let cursor = self.screen.cursor();
+            if cursor.0 >= start {
+                cursor.hash(&mut hasher);
+            }
+        } else {
+            self.screen.grid().hash(&mut hasher);
+            self.screen.cursor().hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
@@ -2226,6 +2294,7 @@ impl LivePty {
     ///
     /// The typing rules are applied before anything else happens: a prompt they refuse is
     /// answered [`PromptDelivery::Refused`] with nothing written to the client.
+    #[cfg(test)]
     fn deliver_prompt<W: Write>(
         &mut self,
         line: &str,
@@ -2235,6 +2304,28 @@ impl LivePty {
         watch: &mut health::RecoveryWatch,
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
+        self.deliver_prompt_guarded(
+            line,
+            host_out,
+            pace,
+            answer_query,
+            watch,
+            person_typed,
+            || true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_prompt_guarded<W: Write>(
+        &mut self,
+        line: &str,
+        host_out: &mut W,
+        pace: &Pace,
+        answer_query: bool,
+        watch: &mut health::RecoveryWatch,
+        person_typed: impl Fn() -> bool,
+        input_idle: impl Fn() -> bool,
+    ) -> Result<PromptDelivery, String> {
         let collapsed = match typed_input::typed_line(line, self.modes.bracketed_paste) {
             Ok(checked) => checked,
             Err(refused) => return Ok(PromptDelivery::Refused(refused)),
@@ -2243,8 +2334,8 @@ impl LivePty {
         let provider = to_vt_provider(self.provider);
         // A client can open a dialog just after its first empty prompt. Let it settle, so
         // the text goes to the editor and not to a menu drawn a moment later. Codex can
-        // draw the welcome screen in between two complete editor frames. Wait through
-        // an unknown frame within the same deadline, without typing into it.
+        // draw the welcome screen or animate its empty-state logo above the composer. Wait
+        // for the composer region to settle without typing into an unknown frame.
         let settle_from = Instant::now();
         let ready = |pty: &LivePty| {
             if pty.delivery_refusal(false, false).is_some() {
@@ -2253,13 +2344,14 @@ impl LivePty {
             if !pty.screen.frame_complete()
                 || !pty.screen.drawn_since_resize()
                 || !pty.output_current()
+                || !input_idle()
             {
                 return false;
             }
             let state = classify(provider, &pty.screen);
             let now = Instant::now();
             now.duration_since(settle_from) >= step * PROMPT_SETTLE_STEPS
-                && now.duration_since(pty.last_change) >= step * PROMPT_SETTLE_STEPS
+                && now.duration_since(pty.composer_last_change) >= step * PROMPT_SETTLE_STEPS
                 && (is_admitted_state(state) || person_typed())
         };
         let draw_window = step * PROMPT_DRAWN_STEPS;
@@ -2276,19 +2368,36 @@ impl LivePty {
         if person_typed() {
             return Ok(PromptDelivery::PersonTook { typed: false });
         }
-        let caught_up = self.drain_while(host_out, answer_query, |pty| {
+        let mut caught_up = self.drain_while(host_out, answer_query, |pty| {
             pty.delivery_refusal(false, false).is_none()
         })?;
         if let Some(refusal) = self.delivery_refusal(false, false) {
             return Ok(refusal);
+        }
+        // A welcome redraw arriving right after `ready` can transiently render an Unknown
+        // loading screen without any refusal. Re-settle once within the draw window before
+        // giving up.
+        if settled && caught_up && !is_admitted_state(classify(provider, &self.screen)) {
+            settled = self.pump(host_out, answer_query, draw_window, |pty| {
+                person_typed() || ready(pty)
+            })?;
+            if person_typed() {
+                return Ok(PromptDelivery::PersonTook { typed: false });
+            }
+            caught_up = self.drain_while(host_out, answer_query, |pty| {
+                pty.delivery_refusal(false, false).is_none()
+            })?;
+            if let Some(refusal) = self.delivery_refusal(false, false) {
+                return Ok(refusal);
+            }
         }
         if !settled || !caught_up {
             return Ok(PromptDelivery::Withheld { typed: false });
         }
         let typed_at = Instant::now();
         // Title and focus traffic can continue indefinitely on a settled
-        // editor. A redraw, changed status or different input mode invalidates
-        // the no-echo exception even if the editor appears empty again.
+        // editor. A composer redraw, changed status or different input mode
+        // invalidates the no-echo exception even if the editor appears empty again.
         let status_before = self.report_epoch;
         let paste_before = self.modes.bracketed_paste;
         if !is_admitted_state(classify(provider, &self.screen)) {
@@ -2299,30 +2408,38 @@ impl LivePty {
             Ok(bytes) => bytes,
             Err(refused) => return Ok(PromptDelivery::Refused(refused)),
         };
-        let empty_epoch = self.screen.screen_epoch();
+        let composer_before = self.composer_digest;
+        let composer_changes_before = self.composer_change_count;
         let unchanged = |pty: &LivePty| {
-            pty.screen.screen_epoch() == empty_epoch
+            pty.composer_digest == composer_before
+                && pty.composer_change_count == composer_changes_before
                 && pty.report_epoch == status_before
                 && pty.modes.bracketed_paste == paste_before
         };
-        if !self.write_handoff_part(&typed, host_out, answer_query, step * 3, |_| {
-            !person_typed()
-        })? {
+        if !self.write_handoff_part(
+            &typed,
+            host_out,
+            answer_query,
+            step * 3,
+            |_| !person_typed(),
+            &input_idle,
+        )? {
             if person_typed() {
                 return Ok(PromptDelivery::PersonTook { typed: false });
             }
             return Ok(PromptDelivery::Withheld { typed: false });
         }
 
-        // Wait for the text to be drawn: some output since typing, then a quiet moment.
-        let drawn = self.pump(host_out, answer_query, step * PROMPT_DRAWN_STEPS, |pty| {
+        // Wait for the text to be drawn: some output since typing, then a quiet composer moment.
+        let draft_ready = |pty: &LivePty| {
             if pty.delivery_refusal(true, false).is_some() {
                 return true;
             }
             let now = Instant::now();
-            let quiet = now.duration_since(pty.last_change) >= step;
+            let quiet = now.duration_since(pty.composer_last_change) >= step;
             if !quiet
                 || !pty.output_current()
+                || !input_idle()
                 || !pty.screen.frame_complete()
                 || !pty.screen.drawn_since_resize()
                 || now.duration_since(typed_at) < step
@@ -2332,13 +2449,22 @@ impl LivePty {
             if unchanged(pty) {
                 return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
             }
-            // Codex can paint its logo and an empty editor after taking
-            // the paste. Neither is an echo. Wait for the draft within this
-            // deadline, without pasting twice or submitting a blank editor.
-            pty.provider != ProviderKind::Codex
-                || person_typed()
-                || shows_draft(provider, &pty.screen)
-        })?;
+            // Codex and Claude can paint a welcome/banner redraw or empty editor after
+            // taking the paste. Wait for the echoed draft within this deadline without
+            // pasting twice or submitting an empty editor.
+            person_typed() || shows_draft(provider, &pty.screen)
+        };
+        let mut drawn = self.pump(
+            host_out,
+            answer_query,
+            step * PROMPT_DRAWN_STEPS,
+            draft_ready,
+        )?;
+        if !drawn && !self.eof_seen && !person_typed() && self.shows_prompt(&collapsed) {
+            drawn = self.pump(host_out, answer_query, step * 3, |pty| {
+                person_typed() || draft_ready(pty)
+            })?;
+        }
 
         let mut status_at_enter = self.report_epoch;
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
@@ -2370,9 +2496,14 @@ impl LivePty {
             if !unchanged_editor && !self.shows_prompt(&collapsed) {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }
-            if !self.write_handoff_part(b"\r", host_out, answer_query, step * 3, |pty| {
-                (attempt == 1 || pty.may_retry_first_echo()) && !person_typed()
-            })? {
+            if !self.write_handoff_part(
+                b"\r",
+                host_out,
+                answer_query,
+                step * 3,
+                |pty| (attempt == 1 || pty.may_retry_first_echo()) && !person_typed(),
+                &input_idle,
+            )? {
                 if person_typed() {
                     return Ok(PromptDelivery::PersonTook { typed: true });
                 }
@@ -6265,10 +6396,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false)),
                         };
 
-                    // Serialize the last input check and the target change. A key
-                    // racing this transition stays on A and cancels the walk, or
-                    // reaches B before automated prompt delivery. Never send it to
-                    // a child being reaped while the old lease is released.
+                    // Serialize the last input check and the target change. If a non-person
+                    // terminal report is mid-forward, give the forwarder a moment to
+                    // flush before reading under the target lock.
+                    for _ in 0..5 {
+                        if !router.person_current(evidence.input_at_detection)
+                            || router.no_inflight_input()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                     let mut destination = router
                         .target
                         .lock()
@@ -6440,13 +6578,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 });
                             watch.handoff(kind, Instant::now(), request, answer);
                         }
-                        let delivery = active.deliver_prompt(
+                        let delivery = active.deliver_prompt_guarded(
                             &prompt.text,
                             host_out,
                             &self.config.pace,
                             self.config.answer_status_query,
                             &mut watch,
-                            || !router.input_current(evidence.input_at_detection),
+                            || !router.person_current(evidence.input_at_detection),
+                            || router.no_inflight_input(),
                         )?;
                         let check = DeliveryCheck::after(
                             watch,
@@ -11064,6 +11203,11 @@ mod tests {
             approval_progress: None,
             screen_digest: 0,
             digest_epoch: 0,
+            composer_last_change: now,
+            composer_digest: 0,
+            composer_digest_epoch: 0,
+            composer_report_epoch: 0,
+            composer_change_count: 0,
             native_status: false,
             report_epoch: 0,
             progress_seq: 0,

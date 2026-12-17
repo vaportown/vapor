@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared delivery.rs and the Health manual on the branch integrating 066d32a4. The new predicate reads only the open delivery check. The terminal replays kept a cleared editor unconfirmed and accepted a late receipt without a second paste. The health tests held an unanswered panel apart from work, attributed retries to the original review, and compared 21 matching attempts per build. The fixture reports 27 attempts, 21 retries, a 21/21 problem rate, and a previous p95 of 125 ms.",
-    "fingerprint": "2727b9d42aa9862114074a394391dcc5be18eaaffd330bf3ee03b436920a3837"
+    "evidence": "Compared docs/health.md against limit_input.rs, swap.rs, and health.rs on this branch over 96c9ed61b. write_handoff_part compares composer_digest and composer_change_count while waiting on non-person input_idle, preserving unconfirmed, retry, and withheld-input accounting. cargo test -p vapor-store --lib local_health passed 57 tests, cargo test -p vapor --lib health passed 46 tests, and all 167 e2e_pty_rotation PTY tests passed (18 timed plus 149 long-run).",
+    "fingerprint": "697da4bb4b6b82464db31154c196d7bc224b7ab47f5d7393d4a3c03aa654fd21"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -374,8 +374,8 @@
   "mission.idle": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the Mission manual to the observer, current prompt and delivery state after integrating 066d32a4. The regression reproduced the missing alert after a confirmed switch. The corrected check permits a saved bundle and blocks a pending receipt. Supplied-clock tests cover both thresholds, stale idle status, redraw, reset, permission, capacity wait, and resumption. The long terminal test switched an Antigravity Mission to Codex, waited for a question and draft, and exited at the empty prompt. All four terminal parser proofs passed.",
-    "fingerprint": "ab04e28a799439887e21c6ba3273e327d82ccad0dd718828d6757a71834af6e1"
+    "evidence": "Compared docs/missions.md against autopilot.rs, swap.rs, and codex_screen.rs on this branch over 96c9ed61b. Wrapped Codex footer parsing and composer_rows keep empty-prompt and draft boundaries intact across idle checks and checkpoint exits. cargo test -p vapor --lib autopilot passed 72 tests, continuity:: passed 23 tests, all 167 e2e_pty_rotation PTY tests passed including the Mission handoff exit, and cargo kani -p vapor-vt verified all 4 harnesses (0 of 4286 checks failed).",
+    "fingerprint": "01855f9061d1599b47d0e3eab6930efd39a4d5d35700b9dcde998a589673b234"
   },
   "mission.keep": {
     "assessment": "supported",
@@ -566,8 +566,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed the real PTY warning with a live terminal title and the changed editor handoff. Title updates trigger at most three fresh checks per replacement. Each pass rechecks the transcript, input and both terminals. A conflicting complete frame rejects the handoff even if an idle editor follows it.",
-    "fingerprint": "a7f0942a37f41ebef143fda300c16db42bec0fe17f69d4999acb92b0010dcfb7"
+    "evidence": "Compared README.md against swap.rs, limit_input.rs, and continuity.rs on this branch over 96c9ed61b. InputRouter separates person input from terminal reports and waits up to 10 ms for in-flight non-person bytes without cancelling swaps, while prompt delivery settles on composer_digest to ignore upper-screen animations. cargo test -p vapor-core passed 352 tests, cargo test -p vapor --lib continuity:: passed 23 tests, and all 167 e2e_pty_rotation PTY tests passed.",
+    "fingerprint": "5e6b56ea716b4aae4fde22619614670d14361a8108d47696f1ceb769ab3284cd"
   },
   "rotation.pane": {
     "assessment": "supported",

@@ -765,3 +765,266 @@ fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
         activity: SessionActivity::NeedsYou, attention: Some(note), ..
     }) if note.kind == AttentionKind::Error));
 }
+
+#[test]
+fn terminal_reports_and_focus_events_do_not_abort_handoff_as_person_takeover() {
+    let (mut pty, tx, _written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Claude;
+    pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let observed = router.input_generation();
+
+    // Terminal focus events and query replies arrive between limit detection and prompt delivery.
+    for report in [
+        b"\x1b[I".as_slice(),
+        b"\x1b[O".as_slice(),
+        b"\x1b[24;1R".as_slice(),
+        b"\x1b[?62;22c".as_slice(),
+        b"\x1bP>|xterm(390)\x1b\\".as_slice(),
+        b"\x1b_Gi=31;OK\x1b\\".as_slice(),
+        b"\x1b[?2026;2$y".as_slice(),
+    ] {
+        router.forward(report);
+    }
+    assert!(
+        router.input_current(observed),
+        "terminal reports must not mark person takeover"
+    );
+
+    struct EchoAndWork(ScriptedReader);
+    impl Write for EchoAndWork {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"\r" {
+                self.0
+                    .send(PtyEvent::Output(
+                        vapor_vt::samples::CLAUDE_WORKING.as_bytes().to_vec(),
+                    ))
+                    .unwrap();
+            } else {
+                let text = std::str::from_utf8(bytes).unwrap_or("");
+                let clean = text
+                    .trim_start_matches("\x1b[200~")
+                    .trim_end_matches("\x1b[201~");
+                let frame = vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", &format!("❯ {clean}"));
+                self.0.send(PtyEvent::Output(frame.into_bytes())).unwrap();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pty.writer = Arc::new(Mutex::new(Box::new(EchoAndWork(tx))));
+    let delivery = pty
+        .deliver_prompt(
+            "Resume the guide check",
+            &mut Vec::new(),
+            &pace,
+            false,
+            &mut health::RecoveryWatch::default(),
+            || !router.input_current(observed),
+        )
+        .unwrap();
+    assert_eq!(delivery, PromptDelivery::Sent { enters: 1 });
+}
+
+#[test]
+fn upper_screen_logo_animation_does_not_withhold_handoff_delivery() {
+    let (mut pty, tx, _written, mut pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.screen = VtScreen::new(30, 90, SCREEN_SCROLLBACK);
+    pace.enter_delay = Duration::from_millis(50);
+
+    let idle_frame = |logo: &str| {
+        format!(
+            "\x1b[2J\x1b[H>_ OpenAI Codex (v0.178.0)\r\n\r\n  {logo}\r\n\r\n\r\n\
+             › Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/src/vapor\r\n  ← for agents · ? for shortcuts"
+        )
+    };
+    pty.draw(idle_frame("⣀⣤⣶⣿").as_bytes());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let pasted = Arc::new(AtomicBool::new(false));
+    let stop_anim = Arc::clone(&stop);
+    let pasted_anim = Arc::clone(&pasted);
+    let tx_anim = tx.clone();
+    let animator = std::thread::spawn(move || {
+        let mut tick = 0u64;
+        while !stop_anim.load(Ordering::Relaxed) {
+            tick += 1;
+            let logo = if tick.is_multiple_of(2) {
+                "⣀⣤⣶⣿"
+            } else {
+                "⣿⠿⠋⠉"
+            };
+            let chunk = if pasted_anim.load(Ordering::Acquire) {
+                format!("\x1b[?2026h\x1b[3;3H{logo}\x1b[?25h\x1b[?2026l")
+            } else {
+                format!("\x1b[?2026h\x1b[3;3H{logo}\x1b[6;3H\x1b[?25h\x1b[?2026l")
+            };
+            if tx_anim.send(PtyEvent::Output(chunk.into_bytes())).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    });
+
+    struct AnimatedCodexWriter {
+        tx: ScriptedReader,
+        pasted: Arc<AtomicBool>,
+    }
+    impl Write for AnimatedCodexWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"\r" {
+                self.tx
+                    .send(PtyEvent::Output(
+                        vapor_vt::samples::CODEX_WORKING.as_bytes().to_vec(),
+                    ))
+                    .unwrap();
+            } else {
+                self.pasted.store(true, Ordering::Release);
+                let frame = "\x1b[?2026h\x1b[6;1H› Resume the guide check\x1b[K\r\n\r\n  GPT-6.3-Astra persistent · ~/src/vapor\x1b[K\r\n  ← for agents · ? for shortcuts\x1b[K\x1b[?2026l";
+                self.tx
+                    .send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                    .unwrap();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pty.writer = Arc::new(Mutex::new(Box::new(AnimatedCodexWriter {
+        tx,
+        pasted: Arc::clone(&pasted),
+    })));
+    let delivery = pty
+        .deliver_prompt(
+            "Resume the guide check",
+            &mut Vec::new(),
+            &pace,
+            false,
+            &mut health::RecoveryWatch::default(),
+            || false,
+        )
+        .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    animator.join().unwrap();
+    assert_eq!(delivery, PromptDelivery::Sent { enters: 1 });
+}
+
+#[test]
+fn claude_startup_banner_redraw_after_paste_waits_for_draft_instead_of_editor_changed() {
+    let (mut pty, tx, _written, mut pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Claude;
+    pty.screen = VtScreen::new(24, 90, SCREEN_SCROLLBACK);
+    pace.enter_delay = Duration::from_millis(30);
+    pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+
+    struct ClaudeBannerEcho {
+        tx: ScriptedReader,
+    }
+    impl Write for ClaudeBannerEcho {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"\r" {
+                self.tx
+                    .send(PtyEvent::Output(
+                        vapor_vt::samples::CLAUDE_WORKING.as_bytes().to_vec(),
+                    ))
+                    .unwrap();
+            } else {
+                // Startup banner notice lands immediately after paste while composer briefly
+                // stays empty, then the draft echoes 80ms later (> enter_delay=30ms).
+                let banner = "\x1b[2J\x1b[H~/.claude/CLAUDE.md and rules no longer load with CLAUDE_CONFIG_DIR\r\n\r\n────────────────────────────────────────\r\n❯ \r\n────────────────────────────────────────\r\n  ? for shortcuts";
+                self.tx
+                    .send(PtyEvent::Output(banner.as_bytes().to_vec()))
+                    .unwrap();
+                let tx2 = self.tx.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    let echoed = banner.replace("❯ ", "❯ Resume the guide check");
+                    let _ = tx2.send(PtyEvent::Output(echoed.into_bytes()));
+                });
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pty.writer = Arc::new(Mutex::new(Box::new(ClaudeBannerEcho { tx })));
+    let delivery = pty
+        .deliver_prompt(
+            "Resume the guide check",
+            &mut Vec::new(),
+            &pace,
+            false,
+            &mut health::RecoveryWatch::default(),
+            || false,
+        )
+        .unwrap();
+    assert_eq!(delivery, PromptDelivery::Sent { enters: 1 });
+}
+
+#[test]
+fn transient_welcome_redraw_before_typing_resettles_instead_of_failing_editor_changed() {
+    let (mut pty, tx, _written, mut pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pace.enter_delay = Duration::from_millis(20);
+    pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+
+    struct EchoCodex(ScriptedReader);
+    impl Write for EchoCodex {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"\r" {
+                self.0
+                    .send(PtyEvent::Output(
+                        vapor_vt::samples::CODEX_WORKING.as_bytes().to_vec(),
+                    ))
+                    .unwrap();
+            } else {
+                let frame = vapor_vt::samples::CODEX_IDLE
+                    .replace("Ask Codex to do anything", "Resume the guide check");
+                self.0.send(PtyEvent::Output(frame.into_bytes())).unwrap();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    pty.writer = Arc::new(Mutex::new(Box::new(EchoCodex(tx.clone()))));
+
+    let injected = Cell::new(false);
+    let delivery = pty
+        .deliver_prompt(
+            "Resume the guide check",
+            &mut Vec::new(),
+            &pace,
+            false,
+            &mut health::RecoveryWatch::default(),
+            || {
+                // Inject a transient loading screen right before drain_while + typing check,
+                // then restore CODEX_IDLE 40ms later.
+                if !injected.replace(true) {
+                    tx.send(PtyEvent::Output(
+                        b"\x1b[2J\x1b[H>_ OpenAI Codex (v0.178.0) loading...".to_vec(),
+                    ))
+                    .unwrap();
+                    let tx2 = tx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(40));
+                        let _ = tx2.send(PtyEvent::Output(
+                            vapor_vt::samples::CODEX_IDLE.as_bytes().to_vec(),
+                        ));
+                    });
+                }
+                false
+            },
+        )
+        .unwrap();
+    assert_eq!(delivery, PromptDelivery::Sent { enters: 1 });
+}

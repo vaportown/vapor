@@ -180,7 +180,7 @@ pub(crate) enum Reading {
 }
 
 /// Rows searched upward from the screen's last row for the editor.
-const EDITOR_REACH: usize = 31;
+const EDITOR_REACH: usize = 48;
 /// Rows the status block above the editor can take: its marker, its details, a tip and the
 /// messages queued behind the turn.
 const ACTIVITY_REACH: usize = 12;
@@ -306,32 +306,56 @@ fn status_footer(text: &str, after_model: bool) -> bool {
         })
 }
 
-/// Codex can wrap the session title or Main's badge onto a second row
-/// between the model and shortcuts. Require the editor rule and both status rows.
+/// Codex can wrap the session title, cwd, or Main's badge onto a second row
+/// between the model and shortcuts. Require a rule/blank separator above the model row.
 // spec[impl session.rotation.at-limit]
 fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {
     let Some(model) = model_at else { return false };
-    if index != model + 1
-        || model == 0
-        || !is_decorative(&below[model - 1])
-        || !below.get(index + 1).is_some_and(|line| {
-            let row = strip_box_frame(line);
-            shortcut_footer(row, false) || warning_footer(row)
-        })
-    {
+    if index != model + 1 || model == 0 {
         return false;
     }
     let Some(title) = below[index].strip_prefix(INDENT) else {
         return false;
     };
+    let trimmed_start = title.trim_start();
+    let trimmed = title.trim_end();
+    let has_next_footer = below.get(index + 1).is_some_and(|line| {
+        let row = strip_box_frame(line);
+        shortcut_footer(row, false) || warning_footer(row)
+    });
     // A badge with extra text is not a truncated title, even if it ends in an ellipsis.
-    if title.trim_start().starts_with("[default]") {
-        return title.trim_end() == "[default]" && below[model].trim_end().ends_with(" · Main");
+    if trimmed_start.starts_with("[default]") {
+        return is_decorative(&below[model - 1])
+            && has_next_footer
+            && trimmed == "[default]"
+            && below[model].trim_end().ends_with(" · Main");
     }
-    title.trim_end().ends_with('…')
-        && !title.trim_start().starts_with(PROMPTS)
-        && menu_option(title.trim()).is_none()
-        && !is_dialog_hint(title)
+    if !(is_decorative(&below[model - 1]) || is_blank(&below[model - 1]))
+        || trimmed_start.starts_with(PROMPTS)
+        || menu_option(trimmed).is_some()
+        || is_dialog_hint(title)
+    {
+        return false;
+    }
+    if is_decorative(&below[model - 1]) && has_next_footer && trimmed.ends_with('…') {
+        return true;
+    }
+    let model_row = strip_box_frame(&below[model]);
+    let has_trailing_or_none = below.get(index + 1).is_none() || has_next_footer;
+    if has_trailing_or_none
+        && model_row.contains(" · ")
+        && (trimmed.ends_with(" · Main") || trimmed.ends_with(" · Main [default]"))
+    {
+        return true;
+    }
+    let mut model_clauses = crate::rows::hint_clauses(model_row);
+    let second_clause = model_clauses.nth(1).map(str::trim_start);
+    let is_wrapped_path = second_clause
+        .is_some_and(|c| c.starts_with(['/', '~']) && c.ends_with('/'))
+        && !trimmed.is_empty()
+        && !trimmed.chars().any(char::is_whitespace)
+        && (trimmed.contains('/') || !trimmed.starts_with('['));
+    has_trailing_or_none && is_wrapped_path
 }
 
 /// The editor at the bottom of a Codex screen.
@@ -414,6 +438,16 @@ fn editor(lines: &[String]) -> Option<Editor> {
         empty: !drafted && empty_prompt(&lines[row]),
         model_footer: model,
     })
+}
+
+/// Inclusive row bounds of an active single-pane Codex composer and its footer.
+pub(crate) fn composer_rows(lines: &[String]) -> Option<std::ops::RangeInclusive<usize>> {
+    if split_side_panes(lines).is_some() || folder_question(lines).is_some() {
+        return None;
+    }
+    let last = lines.iter().rposition(|l| !is_blank(l))?;
+    let ed = editor(lines)?;
+    Some(ed.row..=last)
 }
 
 /// The editor holds a draft and no turn is in progress.
@@ -2198,5 +2232,108 @@ mod tests {
             Reading::Unknown,
             "a limit must not close the other pane's approval"
         );
+    }
+
+    #[test]
+    // spec[verify session.rotation.at-limit]
+    fn wrapped_cwd_and_title_main_badge_codex_footers_are_recognized() {
+        use crate::{CodexState, ProviderKind, VtScreen, classify_codex, prompt_echo};
+
+        let draw = |text: &str, rows, width| {
+            let mut vt = VtScreen::new(rows, width, 16);
+            vt.feed(text.as_bytes());
+            vt
+        };
+
+        // 1. Real Codex v0.178.0 24x80 wrapped cwd with dark-gray blank composer separator and no shortcut row.
+        let wrapped_cwd_idle = [
+            "  To get started, describe a task or try one of these commands:",
+            "",
+            "› Ask Codex to do anything",
+            "",
+            "  gpt-5.4 default · /private/var/folders/k3/s4y7dlcj4mz2j1kbg428r5bw0000gn/T/",
+            "  tmpw93_ys5e/work",
+        ]
+        .join("\r\n");
+        let idle_screen = draw(&wrapped_cwd_idle, 24, 80);
+        assert_eq!(classify_codex(&idle_screen), CodexState::EmptyInputBox);
+
+        let prompt = "You are continuing an active coding session in `/tmp/work` after Vapor switched this session to another harness.";
+        let wrapped_cwd_draft = [
+            "  To get started, describe a task or try one of these commands:",
+            "",
+            "› You are continuing an active coding session in `/tmp/work` after Vapor",
+            "  switched this session to another harness.",
+            "",
+            "  gpt-5.4 default · /private/var/folders/k3/s4y7dlcj4mz2j1kbg428r5bw0000gn/T/",
+            "  tmpw93_ys5e/work",
+        ]
+        .join("\r\n");
+        let draft_screen = draw(&wrapped_cwd_draft, 24, 80);
+        assert!(shows_draft(&draft_screen.visible_lines()));
+        assert_eq!(
+            prompt_echo(ProviderKind::Codex, &draft_screen, prompt),
+            Some(crate::PromptEcho::Complete)
+        );
+
+        // 2. Real Codex v0.178.0 40x100 shaded composer without dashed rules and with shortcut row omitted after paste.
+        let shaded_no_shortcut = [
+            "  To get started, describe a task or try one of these commands:",
+            "",
+            "› You are continuing an active coding session in `/tmp/work` after Vapor",
+            "  switched this session to another harness.",
+            "",
+            "  gpt-5.4 default · /private/var/folders/k3/s4y7dlcj4mz2j1kbg428r5bw0000gn/T/work",
+        ]
+        .join("\r\n");
+        let shaded_screen = draw(&shaded_no_shortcut, 40, 100);
+        assert!(shows_draft(&shaded_screen.visible_lines()));
+        assert_eq!(
+            prompt_echo(ProviderKind::Codex, &shaded_screen, prompt),
+            Some(crate::PromptEcho::Complete)
+        );
+
+        // 3. Real Codex v0.178.0 wrapped session title + `· Main [default]` footer.
+        let rule = "─".repeat(66);
+        let wrapped_title_main = [
+            "• Finished checks.",
+            "",
+            &rule,
+            "› Ask Codex to do anything",
+            &rule,
+            "  GPT-6.3-Astra persistent · ~/src/vapor · Continue the",
+            "  interrupted request · Main [default]",
+            "  ← for agents           ∞ Persistent · ⚠ 8 warnings · f2 to view",
+        ]
+        .join("\r\n");
+        let title_idle = draw(&wrapped_title_main, 24, 80);
+        assert_eq!(classify_codex(&title_idle), CodexState::EmptyInputBox);
+
+        let title_draft = draw(
+            &wrapped_title_main.replace(
+                "› Ask Codex to do anything",
+                "› You are continuing an active coding session in `/tmp/work` after Vapor\r\n  switched this session to another harness.",
+            ),
+            24,
+            80,
+        );
+        assert!(shows_draft(&title_draft.visible_lines()));
+        assert_eq!(
+            prompt_echo(ProviderKind::Codex, &title_draft, prompt),
+            Some(crate::PromptEcho::Complete)
+        );
+
+        // Negative guards: arbitrary wrapped prose or tampered shortcut row must stay Unknown.
+        for bad in [
+            wrapped_title_main.replace("· Main [default]", "· Side [default]"),
+            wrapped_title_main.replace("for agents", "to confirm"),
+            wrapped_cwd_idle.replace("tmpw93_ys5e/work", "unrelated prose words here"),
+        ] {
+            assert_eq!(
+                classify_codex(&draw(&bad, 24, 80)),
+                CodexState::Unknown,
+                "{bad}"
+            );
+        }
     }
 }

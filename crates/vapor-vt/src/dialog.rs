@@ -10,7 +10,7 @@ use crate::rows::{
 };
 use crate::{ProviderKind, codex_screen};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ClientDialog {
     /// An answer panel with the client's heading, choices and submit keys.
     Question,

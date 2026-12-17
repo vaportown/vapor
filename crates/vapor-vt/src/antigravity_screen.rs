@@ -400,6 +400,8 @@ pub(crate) struct ComposerRows<'a> {
     pub state: Composer,
     pub input: &'a [String],
     pub width: usize,
+    pub start_row: usize,
+    pub end_row: usize,
     before: &'a [String],
     tray: &'a [String],
 }
@@ -419,10 +421,10 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
     let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
     let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
     let shown_footer = shortcuts || working || model_footer(footer);
-    let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
+    let [body @ .., end_rule] = &rows[..rows.len() - usize::from(shown_footer)] else {
         return None;
     };
-    if !rule(end.trim()) {
+    if !rule(end_rule.trim()) {
         return None;
     }
     let top = body.iter().rposition(|row| rule(row.trim()))?;
@@ -431,7 +433,9 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
     let with_rows = |state| ComposerRows {
         state,
         input,
-        width: end.trim_end().chars().count(),
+        width: end_rule.trim_end().chars().count(),
+        start_row: top,
+        end_row: end - 1,
         before: &lines[..top],
         tray: &lines[top.saturating_sub(2)..top],
     };

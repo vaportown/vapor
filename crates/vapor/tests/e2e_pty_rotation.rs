@@ -6154,6 +6154,234 @@ printf x >> attempts"#,
         assert_eq!(receipt.to_provider, ProviderKind::Codex);
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_animated_logo_and_wrapped_footer_submits_handoff() {
+        let dir = unique_temp_dir("codex-animated-logo");
+        let store = LocalPoolStore::in_memory();
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let mut a = make_claude_account("codex:a", "Codex A", &cfg_a);
+        a.provider = ProviderKind::Codex;
+        let mut b = make_claude_account("codex:b", "Codex B", &cfg_b);
+        b.provider = ProviderKind::Codex;
+        store.upsert_account(a).unwrap();
+        store.upsert_account(b).unwrap();
+
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        let script_a = dir.join("mock_codex_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
+        );
+
+        let received = dir.join("received.txt");
+        let script_b = dir.join("mock_codex_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+                 stty raw -echo min 0 time 20\n\
+                 perl -e '\n\
+                   use IO::Handle; STDOUT->autoflush(1);\n\
+                   my $rin = \"\"; vec($rin, fileno(STDIN), 1) = 1;\n\
+                   my $rows = \"\\033[?2004h\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)\\r\\n\\r\\n  ⣀⣤⣶⣿\\r\\n\";\n\
+                   $rows .= \"\\r\\n\" x 12;\n\
+                   $rows .= \"› Ask Codex to do anything\\r\\n\\r\\n\";\n\
+                   $rows .= \"  gpt-5.4 default · /private/var/folders/k3/s4y7dlcj4mz2j1kbg428r5bw0000gn/T/\\r\\n\";\n\
+                   $rows .= \"  tmp_codex_work_dir/repo\\r\\n\";\n\
+                   $rows .= \"  ← for agents · ? for shortcuts\\033[16;3H\";\n\
+                   print $rows;\n\
+                   my $buf = \"\"; my $handoff = \"\"; my $got_enter = 0; my $tick = 0;\n\
+                   my $cursor_seq = \"\\033[16;3H\";\n\
+                   my $deadline = time() + 10;\n\
+                   while (time() < $deadline) {{\n\
+                     my $rout = $rin;\n\
+                     my $ready = select($rout, undef, undef, 0.010);\n\
+                     if ($ready == 0) {{\n\
+                       $tick++;\n\
+                       my $logo = ($tick % 2 == 0) ? \"⣀⣤⣶⣿\" : \"⣿⠿⠋⠉\";\n\
+                       print \"\\033[?2026h\\033[3;3H$logo$cursor_seq\\033[?25h\\033[?2026l\";\n\
+                       next;\n\
+                     }}\n\
+                     my $chunk = \"\";\n\
+                     my $n = sysread(STDIN, $chunk, 65536);\n\
+                     if (defined($n) && $n > 0) {{\n\
+                       $buf .= $chunk;\n\
+                       if ($handoff eq \"\" && $buf =~ /\\x1b\\[200~(.*?)\\x1b\\[201~(.*)$/s) {{\n\
+                         $handoff = $1; my $rest = $2;\n\
+                         my @w = ($handoff =~ /.{{1,72}}/gs);\n\
+                         my $wrapped = join(\"\\r\\n  \", @w);\n\
+                         my $erow = 16 + scalar(@w) - 1;\n\
+                         my $ecol = length($w[-1]) + 3;\n\
+                         $cursor_seq = \"\\033[$erow;$ecol\" . \"H\";\n\
+                         print \"\\033[?2026h\\033[16;1H\\033[J› $wrapped\\r\\n\\r\\n\";\n\
+                         print \"  gpt-5.4 default · /private/var/folders/k3/s4y7dlcj4mz2j1kbg428r5bw0000gn/T/\\r\\n\";\n\
+                         print \"  tmp_codex_work_dir/repo$cursor_seq\\033[?25h\\033[?2026l\";\n\
+                         $buf = $rest;\n\
+                       }}\n\
+                       if ($handoff ne \"\" && $buf =~ /\\r/) {{ $got_enter = 1; last; }}\n\
+                     }}\n\
+                   }}\n\
+                   if ($got_enter) {{\n\
+                     open(my $fh, \">\", \"{received}\") or die $!;\n\
+                     print $fh $handoff;\n\
+                     close($fh);\n\
+                     print \"\\033[2J\\033[HCODEX_ANIMATED_SUBMITTED\\r\\n\\033]7501;state=working:app=codex\\007\";\n\
+                     exit 0;\n\
+                   }}\n\
+                   exit 5;\n\
+                 '\n",
+                received = received.display(),
+            ),
+        );
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-codex-animated-1".to_string());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        config.primer = false;
+
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "codex:a" {
+                    script_a.to_string_lossy().into_owned()
+                } else {
+                    script_b.to_string_lossy().into_owned()
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
+        assert!(
+            captured.contains("CODEX_ANIMATED_SUBMITTED"),
+            "captured:\n{captured}"
+        );
+        assert!(
+            !captured.contains("the screen is still redrawing")
+                && !captured.contains("the editor changed"),
+            "captured:\n{captured}"
+        );
+        let got = fs::read_to_string(&received).unwrap_or_default();
+        assert!(got.starts_with("You are continuing "), "got: {got:?}");
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_terminal_focus_and_query_replies_do_not_cancel_handoff_delivery() {
+        let dir = unique_temp_dir("terminal-report-takeover");
+        let store = LocalPoolStore::in_memory();
+        let cfg_a = dir.join("cfg-a");
+        let cfg_b = dir.join("cfg-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let mut a = make_claude_account("codex:a", "Codex A", &cfg_a);
+        a.provider = ProviderKind::Codex;
+        store.upsert_account(a).unwrap();
+        store
+            .upsert_account(make_claude_account("claude:b", "Claude B", &cfg_b))
+            .unwrap();
+
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        let idle_b = frame_file(&dir, "idle_b", samples::CLAUDE_IDLE);
+        let script_a = dir.join("mock_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
+        );
+
+        let script_b = dir.join("mock_b.sh");
+        write_executable_script(
+            &script_b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 20\n\
+                 cat '{idle_b}'\n\
+                 printf '\\033[?2004h\\033[?1004h\\033[6n\\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\\033\\\\'\n\
+                 perl -e '\n\
+                   use IO::Handle; STDOUT->autoflush(1);\n\
+                   my $rin = \"\"; vec($rin, fileno(STDIN), 1) = 1;\n\
+                   my $buf = \"\"; my $handoff = \"\"; my $got_enter = 0; my $reports = 0;\n\
+                   my $deadline = time() + 10;\n\
+                   while (time() < $deadline) {{\n\
+                     my $rout = $rin;\n\
+                     next unless select($rout, undef, undef, 0.010) > 0;\n\
+                     my $chunk = \"\";\n\
+                     my $n = sysread(STDIN, $chunk, 65536);\n\
+                     if (defined($n) && $n > 0) {{\n\
+                       $buf .= $chunk;\n\
+                       while ($buf =~ s/(?:\\x1b\\[[IO]|\\x1b\\[\\d+;\\d+R|\\x1b_G[^\\x1b]*\\x1b\\\\|\\x1b\\[\\??[0-9;\\$]+y)//s) {{\n\
+                         $reports++;\n\
+                       }}\n\
+                       if ($handoff eq \"\" && $buf =~ /\\x1b\\[200~(.*?)\\x1b\\[201~(.*)$/s) {{\n\
+                         $handoff = $1; $buf = $2;\n\
+                         my @w = ($handoff =~ /.{{1,76}}/gs);\n\
+                         my $wrapped = join(\"\\r\\n  \", @w);\n\
+                         print \"\\033[?2026h\\033[4;1H\\033[J❯ $wrapped\\r\\n────────────────────────────────────────\\r\\n  ? for shortcuts\\033[?2026l\";\n\
+                       }}\n\
+                       if ($handoff ne \"\" && $buf =~ /\\r/) {{ $got_enter = 1; last; }}\n\
+                     }}\n\
+                   }}\n\
+                   if ($got_enter && $handoff =~ /^You are continuing / && $reports >= 4) {{\n\
+                     print \"\\033[2J\\033[HCLAUDE_FOCUS_SUBMITTED REPORTS=$reports\\r\\n\";\n\
+                     exit 0;\n\
+                   }}\n\
+                   exit 4;\n\
+                 '\n"
+            ),
+        );
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-terminal-report-1".to_string());
+        config.pace = fast_pace();
+        config.handoff_dir = dir.join("handoffs");
+        config.primer = false;
+
+        let host_out = SharedBuf::default();
+        let screen = host_out.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let host_in = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            while !screen.as_string().contains("Continued on Claude B") {
+                assert!(std::time::Instant::now() < deadline, "swap banner missing");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Send host focus events and terminal query replies after swap banner appears.
+            let _ = tx.send(b"\x1b[O".to_vec());
+            let _ = tx.send(b"\x1b[I\x1b[24;1R".to_vec());
+            let _ = tx.send(b"\x1b_Gi=31;OK\x1b\\".to_vec());
+            let _ = tx.send(b"\x1b[?2026;2$y".to_vec());
+            tx
+        });
+
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                spec.program = if account.id.0 == "codex:a" {
+                    script_a.to_string_lossy().into_owned()
+                } else {
+                    script_b.to_string_lossy().into_owned()
+                };
+                spec
+            })
+            .run_with_writer(host_out.clone(), Some(rx))
+            .expect("session should run");
+        let _tx = host_in.join().unwrap();
+        let captured = host_out.as_string();
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("claude:b".to_string()));
+        assert!(
+            captured.contains("CLAUDE_FOCUS_SUBMITTED"),
+            "captured:\n{captured}"
+        );
+        assert!(
+            !captured.contains("you took over"),
+            "terminal reports must not trigger PersonTook:\n{captured}"
+        );
+    }
+
     /// Even when a Codex release draws a screen layout `vapor-vt` does not recognize and the
     /// harness has no `config_dir`, the structured `usage_limit_exceeded` record in the
     /// child's open root rollout still rotates the session and stages its turns into the
@@ -8116,6 +8344,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
         real_pty_rotation_reports_a_codex_refusal_after_enter,
         real_pty_resizes_the_attached_replacement_for_a_full_redraw,
+        real_pty_codex_animated_logo_and_wrapped_footer_submits_handoff,
+        real_pty_terminal_focus_and_query_replies_do_not_cancel_handoff_delivery,
         // The four slowest left in the timed run, 0.6 to 0.8 s each of settle windows and
         // pacing waits, moved when the timed run neared its budget again.
         real_pty_continues_a_turn_that_failed_transiently_and_only_once,

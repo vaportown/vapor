@@ -58,8 +58,9 @@ impl ScreenView {
 impl LivePty {
     /// The reader can finish another chunk after the final drain but
     /// before the writer lock. Only that refusal proves no bytes went
-    /// out. Consume the chunk and recheck the same editor, including
-    /// split window titles. Never repeat a write or follow a new frame.
+    /// out. Consume the chunk and recheck the composer state, including
+    /// split window titles or upper-screen logo animations. Never repeat a
+    /// write or follow a new composer/dialog frame.
     pub(super) fn write_handoff_part<W: Write>(
         &mut self,
         bytes: &[u8],
@@ -67,12 +68,13 @@ impl LivePty {
         answer_query: bool,
         grace: Duration,
         allowed: impl Fn(&Self) -> bool,
+        input_idle: impl Fn() -> bool,
     ) -> Result<bool, String> {
         let state = |pty: &Self| {
             (
-                pty.screen.screen_epoch(),
+                pty.composer_digest,
+                pty.composer_change_count,
                 pty.report_epoch,
-                pty.screen.cursor(),
                 pty.modes.alt_screen,
                 pty.modes.bracketed_paste,
             )
@@ -80,15 +82,29 @@ impl LivePty {
         let before = state(self);
         let deadline = Instant::now() + grace.max(POLL_INTERVAL * 2);
         for _ in 0..8 {
+            if !input_idle() {
+                if !allowed(self) || Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             let mut unread = false;
             let sent = self
-                .send_keys_or_defer(bytes, || allowed(self), || unread = true)
+                .send_keys_or_defer(bytes, || allowed(self) && input_idle(), || unread = true)
                 .map_err(|e| format!("failed to write handoff to PTY: {e}"))?;
             if sent {
                 if bytes == b"\r" {
                     self.enters_written.set(self.enters_written.get() + 1);
                 }
                 return Ok(true);
+            }
+            if !input_idle() {
+                if !allowed(self) || Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
             }
             if !unread || Instant::now() >= deadline {
                 return Ok(false);
