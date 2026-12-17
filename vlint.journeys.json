@@ -376,7 +376,7 @@
       "start": "A temporary pool launches synthetic clients in local terminal processes. Each client has its own profile.",
       "steps": [
         {"action":"Show the Codex picker after the first of two builds.","expect":"The new client recaps the result. Vapor reviews the request and asks once for the second build."},
-        {"action":"Answer two questions separately. Let progress scroll both replies off screen.","expect":"The handoff and review keep both answers with the request. The second build runs once."},
+        {"action":"Answer the first question. On the next turn, replay that reply and answer the second question. Scroll both replies off screen.","expect":"The handoff and review keep each choice once with the original request. The second build runs once."},
         {"action":"Submit both choices on one Codex form. Repeat the turn start after a large tool result.","expect":"The next client and reviewer get the matching choices. Unrelated tool data stays out."},
         {"action":"Cover a delivery warning with a question. Close it.","expect":"The warning returns until delivery is confirmed. Vapor sends nothing."},
         {"action":"Redraw the picker in pieces. Leave a log record open.","expect":"Vapor switches once when the menu and record settle."},

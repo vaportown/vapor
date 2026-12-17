@@ -412,6 +412,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     };
     let id = turn_id("codex", &key, complete_line);
     let (status, answers, resumed_request) = crate::codex::turn_context(rollout_tail);
+    if status.disputed_completion {
+        return None;
+    }
     if user_prompt.is_none()
         && let Some(request) = resumed_request
     {
@@ -1154,6 +1157,37 @@ mod tests {
             "<send_user_message_question_reply>{}</send_user_message_question_reply>",
             json!([{"questionItemId":json!(["request_user_input_async","ask",0]).to_string(),"question":"Which target?","answer":"Desktop"}])
         );
+        let mut two = ask.clone();
+        two["payload"]["arguments"]["questions"] =
+            json!([{"title":"Which target?"},{"title":"Which tests?"}]);
+        let second = user(&format!(
+            "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+            json!([{"questionItemId":json!(["request_user_input_async","ask",1]).to_string(),"question":"Which tests?","answer":"Smoke"}])
+        ));
+        for records in [[user(&reply), second.clone()], [second, user(&reply)]] {
+            let mut log = lines(&[
+                start("a"),
+                user("Check both builds."),
+                two.clone(),
+                user(&reply),
+                finish("a"),
+                start("b"),
+            ]);
+            log.push_str(&lines(&records));
+            log.push_str(&lines(&[finish("b")]));
+            let turn = codex_completed_turn(&log).unwrap();
+            assert!(!turn.has_pending_question);
+            assert_eq!(turn.user_prompt.as_deref(), Some("Check both builds."));
+            for turns in [
+                turn.recent_turns,
+                crate::codex::extract_public_turns(&log, 20),
+            ] {
+                let text = turns.into_iter().map(|t| t.text).collect::<String>();
+                for choice in ["Desktop", "Smoke"] {
+                    assert_eq!(text.matches(choice).count(), 1);
+                }
+            }
+        }
         for msg in [
             user(&reply),
             json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":reply}]}}),
@@ -1370,6 +1404,21 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn a_disputed_completion_holds_automatic_resume_and_keeps_the_proven_answer() {
+        let end = |message: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"abc","last_agent_message":message}});
+        let mut log = lines(&[end("First result."), end("Contradictory result.")]);
+        let turns = crate::codex::extract_public_turns(&log, 20);
+        assert_eq!(turns.last().unwrap().text, "First result.");
+        assert!(crate::codex::turn_status(&log).waiting());
+        log.push_str(&lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"def"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"New request."}}),
+        ]));
+        assert!(!crate::codex::turn_status(&log).waiting());
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn a_completion_replay_does_not_refresh_the_turn_or_lose_its_answer() {
         let start = json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}});
         let request = json!({"type":"event_msg","payload":{"type":"user_message","message":"Check both builds."}});
@@ -1379,7 +1428,27 @@ mod tests {
         let answer = Some("Build passed.");
         let rows = [start.clone(), request, finish("a", earlier, answer)];
         let original = codex_completed_turn(&lines(&rows)).unwrap();
-        for extra in [vec![], vec![start]] {
+        for activity in [
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Hold the release."}}),
+            json!({"type":"event_msg","payload":{"type":"item_started","item":{"type":"CommandExecution"}}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":"Check the next build."}}),
+        ] {
+            let mut log = lines(&rows);
+            log.push_str(&lines(&[activity.clone(), finish("a", later, answer)]));
+            assert!(codex_completed_turn(&log).is_none(), "{activity}");
+            assert!(crate::codex::turn_status(&log).waiting());
+            let history = crate::codex::extract_public_turns(&log, 20);
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|turn| turn.text == "Build passed.")
+                    .count(),
+                1
+            );
+        }
+        let tokens = json!({"type":"event_msg","payload":{"type":"token_count"}});
+        for extra in [vec![], vec![start], vec![tokens]] {
             let mut log = lines(&rows);
             log.push_str(&lines(&extra));
             for text in [answer, None] {
@@ -1391,6 +1460,9 @@ mod tests {
                 lines(&[finish("a", later, Some("A different result."))])
             );
             assert!(codex_completed_turn(&conflict).is_none());
+            assert!(crate::codex::turn_status(&conflict).waiting());
+            let turns = crate::codex::extract_public_turns(&conflict, 20);
+            assert_eq!(turns.last().unwrap().text, "Build passed.");
         }
         // Legacy logs may omit starts. An unrelated later completion
         // with its own ID still supplies the newest public answer.
@@ -1422,9 +1494,21 @@ mod tests {
             start("b"),
         ];
         let mut log = lines(&rows);
-        log.push_str(&lines(&[reply, end("b")]));
+        log.push_str(&lines(&[reply.clone(), end("b")]));
         let turn = codex_completed_turn(&log).unwrap();
         assert!(turn.has_pending_question && turn.user_prompt.is_none());
+        let mut later = rows[2].clone();
+        later["payload"]["call_id"] = json!("new");
+        let new_reply = user(
+            &reply["payload"]["message"]
+                .as_str()
+                .unwrap()
+                .replace("ask", "new"),
+        );
+        let mut log = lines(&rows);
+        log.push_str(&lines(&[later, new_reply, end("b")]));
+        let unrelated = codex_completed_turn(&log).unwrap();
+        assert!(unrelated.has_pending_question && unrelated.user_prompt.is_none());
         let mut log = lines(&rows);
         log.push_str(&lines(&[user("Do something else."), end("b")]));
         let turn = codex_completed_turn(&log).unwrap();

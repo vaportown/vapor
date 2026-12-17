@@ -19,6 +19,7 @@ struct AsyncForm {
 struct Question {
     title: String,
     answer: Option<String>,
+    open_at_completion: bool,
 }
 
 impl AsyncForm {
@@ -34,6 +35,7 @@ impl AsyncForm {
                 (!title.trim().is_empty() && crate::questions::available(item)).then(|| Question {
                     title: title.to_owned(),
                     answer: None,
+                    open_at_completion: false,
                 })
             })
             .collect::<Option<_>>()?;
@@ -141,7 +143,7 @@ impl Forms {
             return;
         };
         let mut matched = false;
-        let mut fresh = false;
+        let mut answered_previous = false;
         for reply in replies {
             let Ok((name, id, index)) = serde_json::from_str::<(String, String, usize)>(&reply.id)
             else {
@@ -172,22 +174,24 @@ impl Forms {
                     continue;
                 }
             }
-            fresh = true;
+            answered_previous |= item.open_at_completion && !reply.answer.trim().is_empty();
             let public = serde_json::json!({"questionItemId":reply.id,"question":item.title,"answer":reply.answer});
             if let Some(turn) = crate::questions::public_reply(vec![public]) {
                 self.replies.push(id, turn);
             }
             item.answer = Some(reply.answer);
         }
-        if !matched || ((self.completed || self.carry) && !fresh) {
-            // A missing declaration or an echo of an earlier submission
-            // cannot attach the original task to an unrelated completion.
-            self.unknown = true;
-        } else if self.completed || self.carry {
-            self.resumed_request.clone_from(&self.request);
-            self.unknown |= self.request.is_none();
+        self.unknown |= !matched;
+        if self.completed || self.carry {
+            // An echo may arrive immediately before the real answer.
+            // Wait for a new choice for an item open at the boundary.
+            // A new form on this turn cannot restore the old request.
             self.completed = false;
-            self.carry = false;
+            self.carry = !answered_previous;
+            if answered_previous {
+                self.resumed_request.clone_from(&self.request);
+                self.unknown |= self.request.is_none();
+            }
         }
     }
 
@@ -204,7 +208,8 @@ impl Forms {
     }
 
     fn pending(&self) -> bool {
-        self.unknown
+        self.carry
+            || self.unknown
             || self.ambiguous
             || self.replies.blocked()
             || self.calls.values().any(Call::pending)
@@ -297,6 +302,16 @@ impl Forms {
                 }
             }
             (Some("event_msg"), Some("turn_complete" | "task_complete")) => {
+                if !self.completed && !self.carry {
+                    for call in self.calls.values_mut() {
+                        if let Call::Async(form) = call {
+                            for item in &mut form.questions {
+                                item.open_at_completion =
+                                    item.answer.as_ref().is_none_or(|a| a.trim().is_empty());
+                            }
+                        }
+                    }
+                }
                 self.completed = true;
             }
             (Some("response_item"), Some("function_call"))
@@ -335,17 +350,75 @@ impl Forms {
     }
 }
 
+/// A completion can be replayed under a later timestamp. A new request
+/// or any work between copies invalidates the replay, even in older logs
+/// without a start marker. Keep the same rule for history and automation.
+#[derive(Default)]
+pub(super) struct Completions {
+    id: Option<String>,
+    answer: Option<String>,
+    failed: bool,
+    intervening: bool,
+    pub(super) disputed: bool,
+}
+
+impl Completions {
+    pub(super) fn observe(&mut self, row: &Value) {
+        let item = &row["payload"];
+        let kind = item["type"].as_str();
+        let event = row["type"] == "event_msg";
+        if event && matches!(kind, Some("task_complete" | "turn_complete")) {
+            let failed = !item["error"].is_null();
+            let text = item["last_agent_message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if super::same_turn(self.id.as_deref(), item) {
+                self.disputed |= self.intervening
+                    || failed != self.failed
+                    || self
+                        .answer
+                        .as_deref()
+                        .zip(text)
+                        .is_some_and(|(old, new)| old != new);
+                if self.answer.is_none() && !self.disputed {
+                    self.answer = text.map(str::to_owned);
+                }
+            } else {
+                *self = Self {
+                    id: item["turn_id"].as_str().map(str::to_owned),
+                    answer: text.map(str::to_owned),
+                    failed,
+                    ..Self::default()
+                };
+            }
+        } else if self.id.is_some()
+            && !(event && super::repeated_start(self.id.as_deref(), item))
+            && (crate::interrupted::codex_turn_activity(row) || (event && kind == Some("error")))
+        {
+            self.intervening = true;
+            if self.disputed
+                && ((event && matches!(kind, Some("task_started" | "turn_started")))
+                    || new_request(row))
+            {
+                self.disputed = false;
+            }
+        }
+    }
+}
+
 /// Only client records can show a question or background task in progress.
 #[derive(Default)]
 pub struct TurnStatus {
     pub has_pending_question: bool,
     pub has_active_background: bool,
+    pub disputed_completion: bool,
 }
 
 impl TurnStatus {
     #[must_use]
     pub fn waiting(&self) -> bool {
-        self.has_pending_question || self.has_active_background
+        self.has_pending_question || self.has_active_background || self.disputed_completion
     }
 }
 
@@ -376,7 +449,8 @@ pub(super) fn new_request(row: &Value) -> bool {
 }
 
 pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<String>) {
-    if !tail.contains("request_user_input")
+    if !tail.contains("\"turn_id\"")
+        && !tail.contains("request_user_input")
         && !tail.contains("RequestUserInput")
         && !tail.contains("send_user_message_question_reply")
         && !tail.contains("is_secret")
@@ -389,6 +463,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
     let mut calls = HashSet::new();
     let mut running = HashSet::new();
     let mut forms = Forms::default();
+    let mut completions = Completions::default();
     let mut open_turn: Option<String> = None;
     let mut completed = false;
     for line in tail.lines() {
@@ -396,6 +471,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
             continue;
         };
         let item = &row["payload"];
+        completions.observe(&row);
         if row["type"] == "event_msg" && super::repeated_start(open_turn.as_deref(), item) {
             continue;
         }
@@ -469,6 +545,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
         TurnStatus {
             has_pending_question: forms.pending(),
             has_active_background: !running.is_empty(),
+            disputed_completion: completions.disputed,
         },
         forms.take_replies(),
         forms.resumed_request,

@@ -6652,6 +6652,9 @@ exit 0
         } else if answered_form {
             r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask-a","arguments":{"questions":[{"title":"Which target?"},{"title":"Which test group?"}]}}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<send_user_message_question_reply>\n[{\"question\":\"Which target?\",\"answer\":\"Desktop\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",0]\"}]\n</send_user_message_question_reply>"}]}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"question","last_agent_message":"Waiting for the second choice."}}
+{"type":"event_msg","payload":{"type":"turn_started","turn_id":"source"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>\n[{\"question\":\"Which target?\",\"answer\":\"Desktop\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",0]\"}]\n</send_user_message_question_reply>"}}
 {"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>\n[{\"question\":\"Which test group?\",\"answer\":\"Smoke\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",1]\"}]\n</send_user_message_question_reply>"}}"#
         } else {
             ""
@@ -7130,8 +7133,9 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
             let task: serde_json::Value = serde_json::from_str(data).unwrap();
             assert_eq!(task["user_prompt"], "Check both builds.");
-            assert!(task["recent_turns"].to_string().contains("Desktop"));
-            assert!(task["recent_turns"].to_string().contains("Smoke"));
+            for choice in ["Desktop", "Smoke"] {
+                assert_eq!(task["recent_turns"].to_string().matches(choice).count(), 1);
+            }
             assert!(!prompts[0].contains("PRIVATE_MARKER"));
         }
         assert!(

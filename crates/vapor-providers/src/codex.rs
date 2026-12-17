@@ -194,6 +194,7 @@ struct CodexHistory {
     interrupted: bool,
     unlabelled: Option<PublicTurn>,
     forms: turn_status::Forms,
+    completions: turn_status::Completions,
 }
 
 impl CodexHistory {
@@ -207,6 +208,7 @@ impl CodexHistory {
             interrupted: false,
             unlabelled: None,
             forms: turn_status::Forms::default(),
+            completions: turn_status::Completions::default(),
         }
     }
 
@@ -216,6 +218,16 @@ impl CodexHistory {
 
     fn record(&mut self, record: &Value) {
         let item = record.get("payload").unwrap_or(record);
+        self.completions.observe(record);
+        if self.completions.disputed
+            && matches!(
+                item["type"].as_str(),
+                Some("task_complete" | "turn_complete")
+            )
+        {
+            self.unlabelled = None;
+            return;
+        }
         if repeated_start(self.turn_id.as_deref(), item) {
             return;
         }
