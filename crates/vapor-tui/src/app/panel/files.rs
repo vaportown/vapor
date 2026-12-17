@@ -276,7 +276,7 @@ impl Files {
                 frame,
                 body,
                 Control::RetryFile,
-                "File unavailable · r refresh",
+                state.panel_hint("File unavailable · r refresh", "File unavailable · Refresh"),
                 false,
             );
             return;
@@ -292,6 +292,7 @@ impl Files {
                 frame.render_widget(
                     Line::styled(
                         match (self.next.is_some(), self.cursors.is_empty()) {
+                            _ if !state.panel_shortcuts() => "More pages",
                             (true, false) => "PgUp previous · PgDn more",
                             (true, true) => "PgDn more · Home first",
                             _ => "PgUp previous · Home first",
@@ -341,7 +342,7 @@ impl Files {
                 frame,
                 Rect::new(body.x, y, body.width.min(12), 1),
                 Control::SaveFile,
-                "s Save copy",
+                state.panel_hint("s Save copy", "Save copy"),
                 false,
             );
             if self.can_open && body.width >= 24 {
@@ -349,7 +350,7 @@ impl Files {
                     frame,
                     Rect::new(body.x + 12, y, 11, 1),
                     Control::OpenFile,
-                    "o Open copy",
+                    state.panel_hint("o Open copy", "Open copy"),
                     false,
                 );
             }

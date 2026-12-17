@@ -60,17 +60,7 @@ const MAX_KEY: usize = 200;
 /// The longest outcome a wrapper reports, in bytes.
 const MAX_OUTCOME: usize = 64;
 
-/// What queueing a message did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Queued {
-    /// The message waits for the session's wrapper.
-    Queued,
-    /// A message was already stored under the key. Nothing was added.
-    AlreadyQueued,
-    /// The record is unknown, its session ended, or no wrapper runs it. Nothing
-    /// was stored.
-    NoSession,
-}
+pub use vapor_store::landings::Queued;
 
 fn valid_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY && !key.chars().any(char::is_control)
@@ -118,6 +108,16 @@ impl DaemonState {
         key: &str,
         text: &str,
     ) -> io::Result<Queued> {
+        self.queue_notice(record_id, key, text, None)
+    }
+
+    pub(crate) fn queue_notice(
+        &self,
+        record_id: &str,
+        key: &str,
+        text: &str,
+        landing: Option<&str>,
+    ) -> io::Result<Queued> {
         let text = validate_exact_inline_line(text, MessageDeliveryMode::MainTurn)?;
         if !valid_key(key) || text.is_empty() {
             return Err(io::Error::new(
@@ -141,15 +141,9 @@ impl DaemonState {
             text: &text,
             source: key.split('/').next().unwrap_or(key),
         };
-        let added = self
-            .vapor_store()?
-            .inbox_put(&put, Self::now_secs())
-            .map_err(io::Error::other)?;
-        Ok(if added {
-            Queued::Queued
-        } else {
-            Queued::AlreadyQueued
-        })
+        self.vapor_store()?
+            .inbox_put_checked(&put, None, landing, Self::now_secs())
+            .map_err(io::Error::other)
     }
 
     /// Remembers that wrapper session `wrapper_session` types its messages: it
@@ -255,6 +249,9 @@ impl DaemonState {
             .inbox_put_with_meta(&put, Some(&meta), now)
             .map_err(io::Error::other)?;
         if added {
+            if InboxMessage::is_live(key, meta.delivery_mode) {
+                self.approval_controls().wake_inbox(&record_id, &wrapper);
+            }
             Ok(Queued::Queued)
         } else {
             Ok(Queued::AlreadyQueued)
@@ -906,6 +903,32 @@ mod tests {
             assert_eq!(row.claimed_at, None);
         }
         assert_eq!(rows[2].state, "claimed");
+    }
+
+    #[tokio::test]
+    async fn a_side_question_keeps_its_original_deadline_when_falling_back_to_main() {
+        let (state, record) = adopted("wrapper-1").await;
+        legacy_side_messages(&state, &record, &[("msg/fits", 24)]);
+        let row = state
+            .vapor_store()
+            .unwrap()
+            .inbox(&record)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let (status, body) = call(
+            &crate::http::router(state),
+            get("/v1/sessions/wrapper-1/inbox?readiness=idle_prompt&supports_btw=false"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let message: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            message["expires_at_secs"],
+            row.created + vapor_store::landings::INBOX_CLAIM_SECS
+        );
+        let parsed: InboxMessage = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.delivery_mode, MessageDeliveryMode::MainTurn);
     }
 
     #[tokio::test]

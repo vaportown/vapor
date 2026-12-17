@@ -241,7 +241,7 @@ impl Review {
             let hint = if self.confirm.is_some() {
                 "Resize · Esc Cancel"
             } else {
-                "Resize · Esc List"
+                state.panel_hint("Resize · Esc List", "Resize")
             };
             frame.render_widget(
                 Line::styled(hint, Style::new().fg(color(surface::ACCENT))),
@@ -296,26 +296,26 @@ impl Review {
             button(Key::Esc, "Esc Cancel");
         } else {
             if self.original {
-                button(Key::Char('o'), "o Proposal ");
+                button(Key::Char('o'), state.panel_hint("o Proposal ", "Proposal "));
             } else {
                 if !self.stale() {
                     button(
                         Key::Char('k'),
                         if edit && self.saved.is_none() {
-                            "k Compare "
+                            state.panel_hint("k Compare ", "Compare ")
                         } else if edit {
-                            "k Apply "
+                            state.panel_hint("k Apply ", "Apply ")
                         } else {
-                            "k Keep "
+                            state.panel_hint("k Keep ", "Keep ")
                         },
                     );
                 }
                 if self.saved.is_some() {
-                    button(Key::Char('o'), "o Saved ");
+                    button(Key::Char('o'), state.panel_hint("o Saved ", "Saved "));
                 }
-                button(Key::Char('d'), "d Reject ");
+                button(Key::Char('d'), state.panel_hint("d Reject ", "Reject "));
             }
-            button(Key::Esc, "Esc List");
+            button(Key::Esc, state.panel_hint("Esc List", "List"));
         }
         area.y += 1;
         area.height -= 2;

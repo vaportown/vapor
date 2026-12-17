@@ -4,9 +4,10 @@
 //! Deliver a single handoff while the replacement redraws its editor.
 
 use super::{
-    LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus, PromptDelivery, ProviderKind,
-    PtyEvent, RecoveryOutcome, SessionActivity, at_work, classify, health, is_admitted_state,
-    osc_status_for_screen, shows_draft, to_vt_provider, typed_input,
+    CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus, PromptDelivery,
+    ProviderKind, PtyEvent, RecoveryOutcome, ScreenClassification, SessionActivity, at_work,
+    classify, health, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider,
+    typed_input,
 };
 use std::cell::Cell;
 use std::io::Write;
@@ -138,40 +139,8 @@ impl LivePty {
             return Ok(PromptDelivery::Withheld { typed: false });
         }
 
-        // Wait for the text to be drawn: some output since typing, then a quiet moment.
-        let drawn = self.pump_while(
-            host_out,
-            answer_query,
-            step * PROMPT_DRAWN_STEPS,
-            |pty| {
-                if pty.delivery_refusal(true, false).is_some() {
-                    return true;
-                }
-                let now = Instant::now();
-                let quiet = now.duration_since(pty.last_change) >= step;
-                if !quiet
-                    || !pty.output_current()
-                    || !pty.screen.frame_complete()
-                    || !pty.screen.drawn_since_resize()
-                    || now.duration_since(typed_at) < step
-                {
-                    return false;
-                }
-                if unchanged(pty) {
-                    return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
-                }
-                // Codex can paint its logo and an empty editor after taking
-                // the paste. Neither is an echo. Wait for the draft within this
-                // deadline, without pasting twice or submitting a blank editor.
-                pty.provider != ProviderKind::Codex
-                    || person_typed()
-                    || shows_draft(provider, &pty.screen)
-            },
-            |pty| before_key(pty, true),
-        )?;
-
-        // Keep the longest matching prefix across the wait and the final
-        // drain. A clipped first echo is valid, but never after a longer one.
+        // Retain the longest matching prefix across reads, including complete
+        // redraws inside a single read. A partial match permits waiting only.
         let matched = Cell::new(0);
         let saw_our_draft = Cell::new(false);
         let echo_current = |pty: &Self, require_echo: bool| {
@@ -192,6 +161,51 @@ impl LivePty {
             }
             !require_echo || draft.echo.is_some()
         };
+        let drawing = |pty: &Self| {
+            before_key(pty, true)
+                && (pty.provider != ProviderKind::Codex
+                    || !pty.screen.frame_complete()
+                    || echo_current(pty, false)
+                    // A partial echo can repaint through a bare prompt mark
+                    // without the footer. A recognized empty editor, changed
+                    // draft or loss of a confirmed echo ends the wait.
+                    || (!saw_our_draft.get()
+                        && !shows_draft(provider, &pty.screen)
+                        && matches!(
+                            classify(provider, &pty.screen),
+                            ScreenClassification::Codex(CodexState::Unknown)
+                        )))
+        };
+        // Wait for the text to be drawn: some output since typing, then a quiet moment.
+        let drawn = self.pump_while(
+            host_out,
+            answer_query,
+            step * PROMPT_DRAWN_STEPS,
+            |pty| {
+                if person_typed() || !drawing(pty) {
+                    return true;
+                }
+                let now = Instant::now();
+                let quiet = now.duration_since(pty.last_change) >= step;
+                if !quiet
+                    || !pty.output_current()
+                    || !pty.screen.frame_complete()
+                    || !pty.screen.drawn_since_resize()
+                    || now.duration_since(typed_at) < step
+                {
+                    return false;
+                }
+                if unchanged(pty) {
+                    return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
+                }
+                // Codex can paint its logo and an empty editor after taking
+                // the paste. Neither is an echo. Wait for the draft within this
+                // deadline, without pasting twice or submitting a blank editor.
+                pty.provider != ProviderKind::Codex || echo_current(pty, true)
+            },
+            drawing,
+        )?;
+
         let mut status_at_enter = self.report_epoch;
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
             if person_typed() {
@@ -200,8 +214,12 @@ impl LivePty {
             let caught_up = self.drain_while(host_out, answer_query, |pty| {
                 // A retry requires the original echo to stay visible through
                 // every completed frame, including output queued after the wait.
-                before_key(pty, true)
-                    && (attempt == 1 || !pty.screen.frame_complete() || echo_current(pty, true))
+                if attempt == 1 {
+                    drawing(pty)
+                } else {
+                    before_key(pty, true)
+                        && (!pty.screen.frame_complete() || echo_current(pty, true))
+                }
             })?;
             if let Some(refusal) = self.delivery_refusal(true, attempt > 1) {
                 return Ok(refusal);

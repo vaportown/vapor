@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "With ten reply delays from 0.1 to 127 seconds, each handoff recorded one start and sent one follow-up. Four overdue answers updated the same attempt. Concurrent synthetic sessions reported 140 switches, including seven second refusals. Observer tests covered a busy database at startup, the 15 ms retry limit and opt-out. Terminal tests kept a purchase question in a long reply and saved a larger answer without reviewing it. Parser tests checked complete requests across the 512 KiB and 2 MiB windows and required matching Antigravity steps. Verified that second, tenth, hundredth and millisecond timestamps use the upper bound only to withhold replay. Compared outcomes with the local report and documentation. The initial three cases for an appended service quota and two long goals failed before the fixes and passed afterward. A newer user request in the full log now vetoes review. Verified 8 of 8 brief Codex writers with one review and one follow-up versus 0 of 4 before. Both logs had to remain stable and end in complete records. A further four trials with rapid redraws each produced one follow-up. In six steering trials the first build continued through three approval holds. The fix kept every instruction or withheld review. Four trials reached needs_person, one exceeded the character limit and only the unrestricted control continued. All six saved the request and answer. The receipt tests reject extra instructions even when the last line matches. The weekly meter hid all three test refusals before the change. Both layouts and a message-only error switched once after it. A bare meter, an old notice and a queued question did not. Verified the question counter, shortcut and idle editor against working, historical and malformed controls. Tested two and three column gutters. After merging the Mission idle checks, a saved bundle still permits an idle alert once delivery is confirmed. The slow writer can update the existing observation without another submission. Reproduced the low allowance meter with the word only, and checked both question indents above it. The 45 terminal cases include a full answer before the preview, a newer private request, silent catch-up, the Opus retry and Codex approvals. Replayed transitions to idle hidden within one read before admission, paste and Enter. The 36 focused checks kept title changes and genuinely delayed first echoes working. Regression tests included a clear followed by the same draft and a question erased immediately before the next synchronized update. All 36 checks passed across input and terminal activity. Reproduced the stopped wait on an incomplete echo and verified that a short prefix alone never allows a second Enter. The short-prefix API preserves the original threshold for every other reader. Verified a working screen following a clear in the same terminal read. A clear vetoes a retry but the final state can still acknowledge the original submission. After merging the phone input changes, checked the delivery module against the same PTY prompts. The standalone module is tracked as a source of recovery behavior. Both versions of Cumulus ran all 1864 edits.",
-    "fingerprint": "b3cdce1577a5f8175923a7f41d4309bee7dea7a90bd627061ce4b2b56a3dacc4"
+    "evidence": "In tree 0525e1fa on 7f76facb, the continuity and local_health tests covered a cleared editor, a delayed log, an unanswered panel, and a review retry. A matching receipt updates the original switch once. Recovery counts distinguish retries and late confirmations. The comparison matches attempts within each kind of work. A missing final answer allows a resume without a recap. At 67 and 128 columns, a terminal reply during startup and a split echo each led to one handoff. An edit, shrinking echo, or question blocked Enter. The follow-up tests preserved the ordered requests or withheld review. Antigravity tests compared the preview with the full log.",
+    "fingerprint": "67b44ac73bfdc46432841ce4f71c01c2cfa96b0a7526b4782f9902343250107a"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -302,14 +302,20 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links.",
-    "fingerprint": "1f8038902fd2dc8081a3fda485e1b81ea0e9fe06ecb305800a396c1e81b6087a"
+    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links. The terminal shows the a shortcut for Auto-save only while Links has focus. Cancelled and rejected pastes kept the draft during replay. The isolated host saved only accepted personal links while capture was enabled.",
+    "fingerprint": "aca282b666fbc47f51b3e4d724f592feda791e7303973a116954277737cc3cc1"
   },
   "messaging.fallback": {
     "assessment": "supported",
-    "date": "2026-12-13",
-    "evidence": "Read can_deliver, the wrapper capability, and the inbox fallback to main_turn. The messaging tests passed for side questions, free prompts, and human activity. Compared both command help texts with the agent guide.",
-    "fingerprint": "a306652c7f4555c77a5620d605cb53852bdd24d1782a1bf9438d5a2c05612a1f"
+    "date": "2026-12-17",
+    "evidence": "At e00460de, the isolated host and wrapper delivered one side question 26 ms after the editor became free. During redraws, a side question and an urgent message reached the editor in 309 and 335 ms from the send command. An occupied editor received no input. Host, client, and autopilot tests covered partial echoes, expiry, and older hosts. A fallback to the main prompt retains the original deadline. Compared both modes with the guide and CLI help.",
+    "fingerprint": "d57a2a6e655dedb0932d8677739bbe053cbbf7d8f7a2ba2e67b59fa2fff595fd"
+  },
+  "messaging.reset": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "In tree 0525e1fa on 7f76facb, client, inbox, and landing tests passed. A 404 or 405 pauses claims. A successful reset admits fresh messages. The wrapper rejects a claim spanning the reset. The store mutes earlier recipients while preserving watches. A reset between publication and enqueue selects another recipient or drops the notice. At e00460de, the reset and inbox tests passed with pending host notifications. Waking the poller cannot grant a previous conversation access to the editor.",
+    "fingerprint": "3c50a280ad9c2840ad5fbc3a5e3b7d18294e92be6e9376c52ea52141b8105655"
   },
   "mission.admission": {
     "assessment": "supported",
@@ -584,8 +590,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified that a newly written failure can wake the idle reader at two seconds in the short test and a second write cannot shorten the three-second wait. The reader checked the same failure again at five seconds before typing. The workspace and terminal tests cover opt-out, a changed draft, cancelled turns and an unresolved question. Compared interruption policy, flags, triggers and guide for the 15-second initial wait, 30-minute cap and 12 attempts in six hours.",
-    "fingerprint": "e05f3ff84edd408e88be3fcdd09adc9a0b0589171da63f844fdbeee889a6eb2b"
+    "evidence": "In tree 0525e1fa on 7f76facb, the interrupted policy, autopilot, and client flag tests passed. The wait grows from 15 seconds to 30 minutes. The thirteenth failure in six hours and a usage limit leave the prompt alone. An edit before Enter prevents submission. The guide and trigger settings match the flag and environment opt-outs.",
+    "fingerprint": "c534bb465d6f75772424800edec42ba0e1f6c699467111eb4de8caa0b5358aa0"
   },
   "spaces.terminal": {
     "assessment": "supported",

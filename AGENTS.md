@@ -150,6 +150,8 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 3. Mark the reviewed pull request ready and run `vapor land <number>` from its Vapor session. Vapor watches the required checks and queues the squash merge. Fix a reported failure and push to the same branch so Vapor follows the new commit. Keep the pull request in draft while an updated commit needs review. If Vapor cannot watch the pull request, use `gh pr checks <number> --watch` and queue the squash merge with `gh pr merge <number> --auto --squash --match-head-commit <reviewed-sha>` after review.
 4. Confirm the merge before reporting the change as landed. If a review, required check, or external prerequisite blocks the merge, report the pull request link and the blocker.
 
+If GitHub rate limits GraphQL and neither watcher can read the checks, run `python3 scripts/watch-landing-checks.py --pr <number> --head <full-sha> --run <ci-run-id>`. Use the run ID from this pull request's CI workflow URL. This read-only REST fallback waits up to one hour for the exact commit's reported checks and statuses. Confirm review, required checks, and merge eligibility on the forge before landing.
+
 ---
 
 ## Review documentation with Cumulus
@@ -204,7 +206,9 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session terminal-pointer steer-mission` to check the compact view, grid reflow, pointer selection, and Mission reader. The runner executes a shared command once and checks each requested goal against its own steps.
 
-Use the headless `read-forum` replay to cycle saved citations with F7, open one with l or a click, and press b to return to the same passage. Check Back after a lost read and page two of a saved PDF at 30 columns.
+Open the `find-session` replay for queued, cancelled, refused and submitted links. Run `cargo test -p vapor-tui --lib a_terminal_paste` for real terminal events and `python3 scripts/test-session-approval.py target/debug` for delivery and saved records. The latter uses a disposable home, Unix socket and synthetic PTY. It never changes the installed host.
+
+Use the headless `read-forum` and `steer-mission` replays to cycle saved citations with F7, open one with l or a click, and press b to return to the same passage. Check Back after a lost read, page two of a saved PDF at 30 columns and a replaced Mission result while the PDF is loading.
 
 Use the headless `find-session` replay to check F7 steering, a lost receipt, and a refused correction at 32 columns. After queuing a follow-up, press Down to add another. Use Up and Down on receipts, Enter to check one, Ctrl+X to cancel it, and F6 to return to the saved draft. The arrows move the caret while editing.
 

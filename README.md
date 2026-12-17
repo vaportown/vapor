@@ -683,7 +683,7 @@ Use `vapor prs track <url>` when you care about the result after the session end
 
 ### How does `vapor msg --mode btw` avoid interrupting a running agent?
 
-If the recipient supports side conversations, Vapor sends the question with `/btw`. Otherwise the message waits for a free prompt and arrives as a regular turn. Even urgent messages wait while the person types or reviews an approval. [See the delivery rules](docs/session-messaging-and-pr-shepherd.md).
+If the recipient supports side conversations, Vapor sends the question with `/btw`. Otherwise the message waits for a free prompt and arrives as a regular turn. Side questions and urgent messages expire after two minutes. Use `--mode main` for work that can wait longer. Every mode waits while the person types or reviews an approval. [See the delivery rules](docs/session-messaging-and-pr-shepherd.md).
 
 ### How does Vapor pool Claude Code, Codex, and Antigravity subscriptions?
 

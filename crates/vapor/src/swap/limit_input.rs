@@ -6,6 +6,53 @@
 
 use super::*;
 
+/// A narrow subset of terminal reports cannot edit a prompt. Never
+/// discount a split report, a mouse event, an arbitrary OSC string,
+/// or even one extra byte in a read containing a valid reply.
+pub(super) fn handoff_replies_only(mut bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    while !bytes.is_empty() {
+        match bytes {
+            [0x1b, b'[', b'I' | b'O', rest @ ..] => bytes = rest,
+            [
+                0x1b,
+                b']',
+                b'1',
+                b'0'..=b'2',
+                b';',
+                b'r',
+                b'g',
+                b'b',
+                b':',
+                rgb @ ..,
+            ] => {
+                let mut rest = rgb;
+                for component in 0..3 {
+                    if component != 0 {
+                        let Some(next) = rest.strip_prefix(b"/") else {
+                            return false;
+                        };
+                        rest = next;
+                    }
+                    let digits = rest.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                    if !(1..=4).contains(&digits) {
+                        return false;
+                    }
+                    rest = &rest[digits..];
+                }
+                bytes = match rest {
+                    [7, next @ ..] | [0x1b, b'\\', next @ ..] => next,
+                    _ => return false,
+                };
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 #[derive(Default)]
 pub(super) struct LimitTurns {
     /// Keys already read when the current frame was about to be shown.

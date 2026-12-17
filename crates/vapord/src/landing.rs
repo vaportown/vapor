@@ -1778,8 +1778,25 @@ pub(crate) fn plan_inbox(
     let mut texts: HashMap<usize, String> = HashMap::new();
     let mut merges: HashMap<usize, (String, u64)> = HashMap::new();
     let mut pairs: HashMap<usize, usize> = HashMap::new();
-    for (id, rows) in &lines {
+    for (id, rows) in &mut lines {
         let row = landing(id)?;
+        // A previous host may have queued a line after a reset. Exclude
+        // muted recipients before judging, pairing or batching its lines.
+        if let Some(landing) = &row {
+            rows.retain(|&at| {
+                let muted = landing
+                    .sessions
+                    .iter()
+                    .any(|s| s.muted && s.session == waiting[at].session);
+                if muted {
+                    fates[at] = Some(LineFate::Stale);
+                }
+                !muted
+            });
+        }
+        if rows.is_empty() {
+            continue;
+        }
         let state = row
             .as_ref()
             .map(|row| serde_json::from_str::<LandingState>(&row.state_json));
@@ -3028,7 +3045,7 @@ impl DaemonState {
             .filter(|session| !session.muted)
             .partition(|session| self.session_reads(&session.session) == Some(true));
         for session in readers.into_iter().chain(others) {
-            match self.queue_session_message(&session.session, key, text) {
+            match self.queue_notice(&session.session, key, text, Some(&row.id)) {
                 Ok(Queued::Queued | Queued::AlreadyQueued) => return Ok(true),
                 Ok(Queued::NoSession) => {}
                 Err(err) => return Err(err.to_string()),
@@ -4092,6 +4109,34 @@ mod tests {
         );
     }
 
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn an_older_hosts_queued_merge_for_a_muted_reader_cannot_join_a_fresh_batch() {
+        let db = two_merges();
+        let mut old = db.landing("l-a").unwrap().unwrap();
+        old.sessions.push(vapor_store::landings::LandingSession {
+            session: "r".to_owned(),
+            wrapper_session: Some("w".to_owned()),
+            registered: 90,
+            muted: true,
+        });
+        let plan = plan_inbox(&db.inbox("r").unwrap(), &mut |id| {
+            if id == "l-a" {
+                Ok(Some(old.clone()))
+            } else {
+                db.landing(id)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            plan.drop,
+            [("landing/l-a/merged".into(), INBOX_STALE.into())]
+        );
+        let claim = plan.claim.unwrap();
+        assert_eq!(claim.text, "Pull request o/b#2 merged.");
+        assert!(claim.carries.is_empty());
+    }
+
     #[test]
     fn a_failure_line_is_written_again_for_a_merge_or_a_timeout() {
         let fits = |line: &str| "Vapor: ".len() + line.chars().count() <= 500;
@@ -4485,6 +4530,58 @@ mod tests {
             let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             (status, parsed)
         }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_reset_between_publication_and_enqueue_skips_the_old_recipient() {
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (first, _) = h.adopt_session("first").await;
+        let (last, _) = h.adopt_session("last").await;
+        let register = |record: &str, wrapper: &str, at| {
+            db.landing_register(
+                &NewLanding {
+                    id: "l-reset",
+                    host: &h.state.host_id().0,
+                    repo: "vaportown/vapor",
+                    pr: 84,
+                    url: "https://github.com/vaportown/vapor/pull/84",
+                    merge: false,
+                    merge_method: "squash",
+                    upgrade_merge: false,
+                    preserve_merge: false,
+                    phase: "watching",
+                    state_json: "{}",
+                    session: Some((record, Some(wrapper))),
+                },
+                at,
+            )
+            .unwrap()
+            .0
+        };
+        register(&first, "first", 10);
+        let published = register(&last, "last", 20);
+        let notify = |row: &LandingRow, key| {
+            h.state
+                .message_landing(row, key, "A check failed.")
+                .unwrap()
+        };
+        assert_eq!(
+            h.state.landing_message_target(&published),
+            Some(last.as_str())
+        );
+        db.inbox_reset("last", Some(&last), 30).unwrap();
+        assert!(notify(&published, "landing/l-reset/failed/one"));
+        assert!(db.inbox(&last).unwrap().is_empty());
+        assert_eq!(db.inbox(&first).unwrap().len(), 1);
+        db.inbox_reset("first", Some(&first), 40).unwrap();
+        let key = "landing/l-reset/failed/two";
+        assert!(!notify(&published, key));
+        let fresh = register(&last, "last", 50);
+        assert!(notify(&fresh, key));
+        assert!(notify(&fresh, key));
+        assert_eq!(db.inbox(&last).unwrap().len(), 1);
     }
 
     #[tokio::test]

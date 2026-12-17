@@ -48,6 +48,17 @@ pub(crate) struct HookPolicy {
 }
 
 impl Sessions {
+    /// End the recipient's long poll. The hint carries no text or authority.
+    /// A lost hint is covered by the wrapper's regular inbox poll.
+    pub(crate) fn wake_inbox(&self, task: &str, wrapper: &str) {
+        if let Ok(sessions) = self.0.lock()
+            && let Some(live) = sessions.get(wrapper)
+            && live.subject.task_id == task
+        {
+            live.wake.send_replace(());
+        }
+    }
+
     /// A hook can precede first enrollment. A stale or restricted enrollment
     /// must never be mistaken for an unregistered launch.
     pub(crate) fn hook_policy(
@@ -476,7 +487,32 @@ mod tests {
         ));
         assert!(!synchronize(&state, owner, &req, true).unwrap().0.applied);
         req.sequence += 1;
-        assert!(synchronize(&state, owner, &req, true).unwrap().0.applied);
+        let (status, wake) = synchronize(&state, owner, &req, true).unwrap();
+        assert!(status.applied);
+        let mut wake = wake.unwrap();
+        let question = vapor_store::shepherd::InboxMessageMeta {
+            delivery_mode: vapor_proto::MessageDeliveryMode::BtwSideChat,
+            ..Default::default()
+        };
+        assert!(
+            state
+                .queue_session_message_with_meta(&task.id, "msg/q", "Status?", question.clone())
+                .is_ok()
+        );
+        assert!(
+            wake.has_changed().unwrap(),
+            "a new side question must wake the recipient"
+        );
+        wake.borrow_and_update();
+        assert!(
+            state
+                .queue_session_message_with_meta(&task.id, "msg/q", "Status?", question)
+                .is_ok()
+        );
+        assert!(
+            !wake.has_changed().unwrap(),
+            "a duplicate cannot wake it again"
+        );
         let db = state.vapor_store().unwrap();
         assert_eq!(
             db.change_session_approval(&subject, 1, false).unwrap(),

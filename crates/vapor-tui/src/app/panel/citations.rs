@@ -26,12 +26,25 @@ impl PartialEq for Citation {
 impl Eq for Citation {}
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct Citations {
+pub(crate) struct Citations {
     chips: Vec<Citation>,
     selected: Cell<usize>,
 }
 
 impl Citations {
+    pub(crate) fn result(original: Option<&str>) -> Self {
+        let Some(body) = original.filter(|body| body.contains("://")) else {
+            return Self::default();
+        };
+        Self {
+            chips: vapor_library::references::readings(body)
+                .into_iter()
+                .map(|chip| Citation(Arc::new(chip)))
+                .collect(),
+            selected: Cell::new(0),
+        }
+    }
+
     pub(super) fn new(posts: &[ThreadPostNode], partial_first: bool, partial_last: bool) -> Self {
         let mut result = Self::default();
         let mut remaining = 256 * 1024;
@@ -77,47 +90,131 @@ impl TuiState {
         let Some(links) = self.forum_citations() else {
             return;
         };
-        let index = links.selected.get();
-        let Some(chip) = links.chips.get(index) else {
+        if let Some(chip) = self.activate(links, key, clicked, Control::Citation) {
+            self.show_saved_reading(chip.0.target.clone());
+        }
+    }
+
+    fn result_links(&self) -> Option<std::cell::Ref<'_, Citations>> {
+        let mission = self.missions.get(self.mission_selection)?;
+        if self.workspace != super::WorkspaceTab::Missions || !self.mission_detail {
+            return None;
+        }
+        self.mission_reading.links(mission)
+    }
+
+    pub(super) fn result_link_current(&self) -> bool {
+        self.panel.result_link.as_ref().is_none_or(|link| {
+            self.result_links()
+                .is_some_and(|links| links.chips.contains(link))
+        })
+    }
+
+    /// The host can withdraw a Mission result without advancing its revision.
+    /// Detach the pending request before another input or reply can use it.
+    pub(in crate::app) fn recheck_result_link(&mut self) {
+        if !self.result_link_current() {
+            self.panel.restore_turn();
+            if self.workspace == super::WorkspaceTab::Missions && self.mission_detail {
+                self.page_scroll.set(0);
+            }
+            self.frame.borrow_mut().clear();
+        }
+    }
+
+    pub(in crate::app) fn follow_result_link(&mut self, key: Key, clicked: Option<&Citation>) {
+        if self.replying() || !self.can_open_reading_chip() {
             return;
-        };
+        }
+        let selected = self
+            .result_links()
+            .and_then(|links| self.activate(&links, key, clicked, Control::ResultCitation));
+        if let Some(chip) = selected {
+            self.show_saved_reading(chip.0.target.clone());
+            self.panel.result_link = Some(chip);
+        }
+    }
+
+    fn activate(
+        &self,
+        links: &Citations,
+        key: Key,
+        clicked: Option<&Citation>,
+        control: fn(Key, Citation) -> Control,
+    ) -> Option<Citation> {
+        let index = links.selected.get();
+        let chip = links.chips.get(index)?;
         if clicked.is_some_and(|old| old != chip)
             || !self
                 .frame
                 .borrow()
-                .contains(&WidgetId::Panel(Control::Citation(key, chip.clone())))
+                .contains(&WidgetId::Panel(control(key, chip.clone())))
         {
-            return;
+            return None;
         }
         if key == Key::F(7) {
             links.selected.set((index + 1) % links.chips.len());
+            None
         } else {
-            let target = chip.0.target.clone();
-            self.show_saved_reading(target);
+            Some(chip.clone())
         }
     }
 
-    pub(super) fn draw_citations(&self, frame: &mut Frame, mut area: Rect) -> Rect {
-        if area.height < 2 || area.width < 10 {
-            return area;
-        }
+    pub(super) fn draw_citations(&self, frame: &mut Frame, area: Rect) -> Rect {
         let Some(links) = self.forum_citations() else {
             return area;
         };
+        // A pinned Forum page can share the screen with the selected turn
+        // or Mission. Only one of these owns the keyboard shortcuts.
+        self.draw_links(
+            frame,
+            area,
+            links,
+            Control::Citation,
+            self.panel_shortcuts(),
+        )
+    }
+
+    pub(crate) fn draw_result_links(&self, frame: &mut Frame, area: Rect) -> Rect {
+        if self.replying() || !self.can_open_reading_chip() {
+            return area;
+        }
+        let Some(links) = self.result_links() else {
+            return area;
+        };
+        self.draw_links(frame, area, &links, Control::ResultCitation, true)
+    }
+
+    fn draw_links(
+        &self,
+        frame: &mut Frame,
+        mut area: Rect,
+        links: &Citations,
+        control: fn(Key, Citation) -> Control,
+        shortcuts: bool,
+    ) -> Rect {
+        if area.height < 2 || area.width < 10 {
+            return area;
+        }
         let Some(chip) = links.chips.get(links.selected.get()) else {
             return area;
         };
-        let next = if links.chips.len() > 1 {
-            if area.width >= 21 { "F7 next" } else { "F7" }
-        } else {
+        let next = if links.chips.len() <= 1 {
             ""
+        } else if !shortcuts {
+            "Next"
+        } else if area.width >= 21 {
+            "F7 next"
+        } else {
+            "F7"
         };
         let width = area.width - next.len() as u16;
-        let label = format!("l {}", clean(&chip.0.label, false));
+        let prefix = if shortcuts { "l" } else { "↗" };
+        let label = format!("{prefix} {}", clean(&chip.0.label, false));
         self.panel_item(
             frame,
             Rect::new(area.x, area.y, width, 1),
-            Control::Citation(Key::Char('l'), chip.clone()),
+            control(Key::Char('l'), chip.clone()),
             &label,
             false,
         );
@@ -125,7 +222,7 @@ impl TuiState {
             self.panel_item(
                 frame,
                 Rect::new(area.x + width, area.y, area.width - width, 1),
-                Control::Citation(Key::F(7), chip.clone()),
+                control(Key::F(7), chip.clone()),
                 next,
                 false,
             );

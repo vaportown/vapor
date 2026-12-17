@@ -346,7 +346,12 @@ impl Reader {
             }
             let mut back = line(body.bottom() - 1);
             back.width = back.width.min(11);
-            button(frame, back, Key::Esc, "‹ Esc list");
+            button(
+                frame,
+                back,
+                Key::Esc,
+                state.panel_hint("‹ Esc list", "‹ List"),
+            );
             if p.pages > 1 && body.width >= 22 {
                 let mut prev = back;
                 prev.x += 11;
@@ -362,7 +367,7 @@ impl Reader {
                     Line::styled(format!("p{}/{}", p.page + 1, p.pages), muted),
                     page,
                 );
-            } else if body.width > 22 {
+            } else if body.width > 22 && state.panel_shortcuts() {
                 let mut hint = back;
                 hint.x += 11;
                 hint.width = body.width - 11;
@@ -374,15 +379,30 @@ impl Reader {
             return;
         }
         if let Some(notice) = self.notice {
-            frame.render_widget(Line::styled(notice, muted), body);
+            let status = match notice.split_once(" · ") {
+                Some((status, keys))
+                    if keys.starts_with("Esc ")
+                        || keys.starts_with("r ")
+                        || keys.starts_with("Enter ") =>
+                {
+                    status
+                }
+                _ => notice,
+            };
+            frame.render_widget(Line::styled(state.panel_hint(notice, status), muted), body);
             if matches!(self.retry, Some(super::Action::Saving(None))) && body.height > 1 {
                 let mut check = line(body.y + 1);
                 check.width = check.width.min(8);
-                button(frame, check, Key::Char('r'), "r check");
+                button(
+                    frame,
+                    check,
+                    Key::Char('r'),
+                    state.panel_hint("r check", "Check"),
+                );
                 let mut back = line(body.y + 1);
                 back.x += check.width;
                 back.width -= check.width;
-                button(frame, back, Key::Esc, "Esc list");
+                button(frame, back, Key::Esc, state.panel_hint("Esc list", "List"));
             }
             return;
         }
@@ -391,14 +411,14 @@ impl Reader {
                 frame,
                 line(body.y),
                 Key::Esc,
-                "‹ Esc list · Enter review link",
+                state.panel_hint("‹ Esc list · Enter review link", "‹ List"),
             );
         } else if self.all_notes() {
             let mut heading = line(body.y);
             let label = if body.width >= 32 {
-                "‹ Esc session"
+                state.panel_hint("‹ Esc session", "‹ Session")
             } else {
-                "‹ Esc"
+                state.panel_hint("‹ Esc", "‹ Back")
             };
             heading.width = heading.width.saturating_sub(label.width() as u16);
             if let Some(owner) = &state.panel.owner {
@@ -412,9 +432,9 @@ impl Reader {
         } else if app == App::Notes {
             let mut add = line(body.y);
             let label = if body.width >= 36 {
-                "n Add transcript"
+                state.panel_hint("n Add transcript", "Add transcript")
             } else {
-                "n Meeting"
+                state.panel_hint("n Meeting", "Meeting")
             };
             add.width = add.width.min(label.width() as u16 + 1);
             button(frame, add, Key::Char('n'), label);
@@ -423,7 +443,12 @@ impl Reader {
             library.width -= add.width;
             let mut write = library;
             write.width = write.width.min(8);
-            button(frame, write, Key::Char('w'), "w Note");
+            button(
+                frame,
+                write,
+                Key::Char('w'),
+                state.panel_hint("w Note", "Note"),
+            );
             library.x += write.width;
             library.width -= write.width;
             button(
@@ -431,9 +456,9 @@ impl Reader {
                 library,
                 Key::Char('a'),
                 if body.width >= 29 {
-                    "a All notes"
+                    state.panel_hint("a All notes", "All notes")
                 } else {
-                    "a All"
+                    state.panel_hint("a All", "All")
                 },
             );
         } else {
@@ -445,23 +470,23 @@ impl Reader {
                 Some(true) => "kept",
                 Some(false) => "new",
             };
-            for (key, label) in [
-                ('/', "/ Find".to_string()),
-                ('f', format!("f {fmt}")),
-                ('k', format!("k {kept}")),
-                ('c', "c Choose".into()),
+            for (key, action) in [
+                ('/', "Find"),
+                ('f', fmt),
+                ('k', kept),
+                ('c', "Choose"),
                 (
                     'm',
                     if self.filter.meaning {
-                        "m Text"
+                        "Text"
                     } else {
-                        "m Meaning"
-                    }
-                    .into(),
+                        "Meaning"
+                    },
                 ),
-                ('a', "a Auto-save".into()),
+                ('a', "Auto-save"),
             ] {
-                let width = (label.len() + 1) as u16;
+                // Reserve the shortcut cells in both states to avoid reflow on focus.
+                let width = (action.len() + 3) as u16;
                 if remaining < width && body.height >= 3 {
                     body.y += 1;
                     body.height -= 1;
@@ -469,7 +494,12 @@ impl Reader {
                     remaining = body.width;
                 }
                 rect.width = remaining.min(width);
-                button(frame, rect, Key::Char(key), &label);
+                button(
+                    frame,
+                    rect,
+                    Key::Char(key),
+                    state.panel_hint(&format!("{key} {action}"), action),
+                );
                 rect.x += rect.width;
                 remaining -= rect.width;
             }
@@ -505,7 +535,7 @@ impl Reader {
             let message = if self.choices {
                 "No links awaiting a choice"
             } else if self.filter.offset > 0 {
-                "No more results · PgUp back"
+                state.panel_hint("No more results · PgUp back", "No more results")
             } else if self.all_notes() {
                 "No notes on this host"
             } else if app == App::Notes {
@@ -524,11 +554,11 @@ impl Reader {
             let hint = if self.busy {
                 "Loading more…"
             } else if !self.more(app) && start + count >= rows.len() {
-                "End of list · PgUp back"
+                state.panel_hint("End of list · PgUp back", "End of list")
             } else if start == 0 && self.filter.offset == 0 {
-                "PgDn scroll"
+                state.panel_hint("PgDn scroll", "More results")
             } else {
-                "PgUp · PgDn scroll"
+                state.panel_hint("PgUp · PgDn scroll", "More results")
             };
             frame.render_widget(Line::styled(hint, muted), line(body.bottom()));
         }

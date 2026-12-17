@@ -4022,26 +4022,44 @@ printf x >> attempts"#,
     /// daemon does when a report is lost. Returns what the client printed and every
     /// outcome the session reported.
     fn run_inbox(dir: &Path, script: &str) -> (String, Vec<(String, &'static str)>) {
+        run_inbox_message(
+            dir,
+            script,
+            ProviderKind::Claude,
+            200,
+            Duration::from_millis(60),
+            InboxMessage::simple(
+                INBOX_E2E_ID,
+                "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
+            ),
+        )
+    }
+
+    fn run_inbox_message(
+        dir: &Path,
+        script: &str,
+        provider: ProviderKind,
+        cols: u16,
+        idle_settle: Duration,
+        message: InboxMessage,
+    ) -> (String, Vec<(String, &'static str)>) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
-        let path = dir.join("mock_claude.sh");
+        let path = dir.join("mock_inbox.sh");
         write_executable_script(&path, script);
 
         let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
-            .unwrap();
-        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        let mut account =
+            make_claude_account(&format!("{}:a", provider.as_str()), "Account A", &cfg);
+        account.provider = provider;
+        store.upsert_account(account).unwrap();
+        let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-inbox".to_string());
-        config.cols = 200;
+        config.cols = cols;
         config.pace = fast_pace();
-        config.pace.idle_settle = Duration::from_millis(60);
+        config.pace.idle_settle = idle_settle;
         config.approvals.mode = ApprovalMode::Auto;
 
-        let message = InboxMessage::simple(
-            INBOX_E2E_ID,
-            "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
-        );
         let (tx, rx) = mpsc::channel();
         tx.send(message.clone()).unwrap();
         tx.send(message.clone()).unwrap();
@@ -4076,6 +4094,59 @@ printf x >> attempts"#,
         );
         let settled = settled.lock().unwrap().clone();
         (captured, settled)
+    }
+
+    // spec[verify session.commands.durable+2]
+    fn real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait() {
+        let dir = unique_temp_dir("inbox-working");
+        let mut message = InboxMessage::simple(
+            "msg/status/1",
+            "[from build] Which checks passed before the current release?",
+        );
+        message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        let expected = format!("/btw Vapor: {}", message.text);
+        let rule = "─".repeat(65);
+        let frame = |name, draft: &str| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H• Working (2m 31s • esc to interrupt)\r\n{rule}\r\n› {draft}\r\n\
+                 {rule}\r\n  GPT-6.3-Astra persistent · ~ · Test inbox · Main\r\n  [default]\r\n  ← for agents       ∞ Persistent (2m 31s) · ⚠ 3 · f2"
+                ),
+            )
+        };
+        let empty = frame("working", "Ask Codex to do anything");
+        let (first, last) = expected.split_at(61);
+        let draft = frame("draft", &format!("{first}\r\n  {last}"));
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{empty}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{expected}' ] || exit 2\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             cat '{empty}'\n\
+             stty raw -echo min 0 time 12\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n"
+        );
+        // The mock exits well before this idle interval could elapse.
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            ProviderKind::Codex,
+            67,
+            Duration::from_secs(60),
+            message,
+        );
+        let id = "msg/status/1".to_owned();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
     }
 
     /// A message the daemon holds for the session is typed and submitted once the prompt
@@ -6107,6 +6178,16 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_welcome_waits_for_a_wrapped_handoff_after_a_short_first_echo() {
+        check_cross_provider_rotation(false, CodexStartup::GrowingEcho);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_welcome_forwards_focus_and_colour_replies_during_the_handoff() {
+        check_cross_provider_rotation(false, CodexStartup::Reports);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_welcome_without_the_draft_gets_no_enter() {
         check_cross_provider_rotation(false, CodexStartup::Erased);
     }
@@ -6122,9 +6203,13 @@ printf x >> attempts"#,
         BeforePaste,
         SlowEditor,
         AfterPaste,
+        GrowingEcho,
+        Reports,
         Erased,
         PasteCount,
     }
+
+    const COLOUR_REPLY: &[u8] = b"\x1b]11;rgb:0000/0000/0000\x07";
 
     /// Start the welcome redraw after admission, before the prompt settle
     /// timer starts. A fixed delay can accidentally exercise AfterPaste on
@@ -6132,11 +6217,25 @@ printf x >> attempts"#,
     struct RedrawOnSwap {
         screen: SharedBuf,
         start: Option<PathBuf>,
+        focus: Option<mpsc::Sender<Vec<u8>>>,
+        colour: Option<mpsc::Sender<Vec<u8>>>,
     }
 
     impl Write for RedrawOnSwap {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let n = self.screen.write(bytes)?;
+            if self.focus.is_some()
+                && self.screen.as_string().contains("Continued on Codex B")
+                && let Some(tx) = self.focus.take()
+            {
+                tx.send(b"\x1b[I".to_vec()).unwrap();
+            }
+            if self.colour.is_some()
+                && self.screen.as_string().contains("› You are continuing")
+                && let Some(tx) = self.colour.take()
+            {
+                tx.send(COLOUR_REPLY.to_vec()).unwrap();
+            }
             if self.start.is_some()
                 && self.screen.as_string().contains("Continued on Codex B")
                 && let Some(start) = self.start.take()
@@ -6215,6 +6314,33 @@ printf x >> attempts"#,
                 CodexStartup::AfterPaste => {
                     format!("{READ_HANDOFF}\n{welcome}\nsleep 0.10\n{echo}\n{READ_ENTER}")
                 }
+                CodexStartup::GrowingEcho | CodexStartup::Reports => {
+                    let wrapped =
+                        format!("sed 's/Ask Codex to do anything/You are continuing/' '{painted}'");
+                    let whole = "printf '\\033[2J\\033[H  Local  ^x b cycle\\r\\n────────────────────\\r\\n› '\n\
+                         printf '%s' \"$handoff\" | perl -pe 's/(.{63})/$1\\r\\n  /g'\n\
+                         printf '\\r\\n────────────────────\\r\\n  GPT-6.3-Astra persistent · ~\\r\\n'\n\
+                         printf '  ← for agents   ∞ Persistent · ⚠ 3 warnings · f2 to view'";
+                    if startup == CodexStartup::GrowingEcho {
+                        format!(
+                            "{READ_HANDOFF}\n{wrapped}\n\
+                             stty raw -echo min 0 time 2\n\
+                             dd bs=1 count=1 of=early 2>/dev/null\n\
+                             test ! -s early || exit 9\n\
+                             stty raw -echo min 0 time 20\n{whole}\n{READ_ENTER}"
+                        )
+                    } else {
+                        // Synchronize on the two replies themselves. A person did
+                        // not type, but the client must receive both byte strings.
+                        format!(
+                            "[ \"$(dd bs=1 count=3 2>/dev/null)\" = \"$(printf '\\033[I')\" ] || exit 7\n\
+                             {READ_HANDOFF}\n{whole}\n\
+                             [ \"$(dd bs=1 count={} 2>/dev/null)\" = \"$(printf '\\033]11;rgb:0000/0000/0000\\007')\" ] || exit 8\n\
+                             {READ_ENTER}",
+                            COLOUR_REPLY.len()
+                        )
+                    }
+                }
                 CodexStartup::Erased | CodexStartup::PasteCount => {
                     let draft = if startup == CodexStartup::PasteCount {
                         format!("handoff=\"[Pasted Content ${{#handoff}} chars]\"\n{echo}")
@@ -6252,6 +6378,10 @@ printf x >> attempts"#,
         if startup != CodexStartup::Ready {
             config.pace.enter_delay = ANSWER_STEP;
         }
+        if matches!(startup, CodexStartup::GrowingEcho | CodexStartup::Reports) {
+            config.cols = 67;
+            config.rows = 45;
+        }
         config.handoff_dir = dir.join("handoffs");
         config.model = Some("opus".to_string());
         config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
@@ -6262,8 +6392,11 @@ printf x >> attempts"#,
         );
         let host_out = SharedBuf::default();
         let (report, registrations) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let terminal = RedrawOnSwap {
             screen: host_out.clone(),
+            focus: (startup == CodexStartup::Reports).then(|| tx.clone()),
+            colour: (startup == CodexStartup::Reports).then_some(tx),
             start: matches!(
                 startup,
                 CodexStartup::BeforePaste | CodexStartup::SlowEditor
@@ -6282,7 +6415,7 @@ printf x >> attempts"#,
                 };
                 spec
             })
-            .run_with_writer(terminal, None)
+            .run_with_writer(terminal, (startup == CodexStartup::Reports).then_some(rx))
             .expect("session should run");
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
@@ -8368,6 +8501,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_a_provider_pin_applies_only_to_the_first_launch,
         real_pty_waits_for_the_codex_editor_to_return_after_the_welcome_redraw,
         real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft,
+        real_pty_codex_welcome_waits_for_a_wrapped_handoff_after_a_short_first_echo,
+        real_pty_codex_welcome_forwards_focus_and_colour_replies_during_the_handoff,
         real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
         real_pty_codex_paste_count_matching_the_handoff_gets_no_enter,
@@ -8386,6 +8521,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
+        real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,

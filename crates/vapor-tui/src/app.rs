@@ -1566,6 +1566,7 @@ impl TuiState {
 
     /// A refreshed Mission may withdraw or replace the brief that opened this overlay.
     pub fn recheck_mission_workflows(&mut self) {
+        self.recheck_result_link();
         if !self.mission_detail {
             self.mission_reading.clear();
             if self.workspace == WorkspaceTab::Missions {
@@ -1847,6 +1848,10 @@ impl TuiState {
             && modifiers.is_empty()
         {
             match key {
+                KeyCode::Char('l') | KeyCode::F(7) if self.mission_detail => {
+                    self.follow_result_link(key, None);
+                    return None;
+                }
                 KeyCode::Char('i') if self.mission_detail => {
                     self.begin_chat();
                     return None;

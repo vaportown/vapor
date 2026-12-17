@@ -303,6 +303,7 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         "notes-library-v1",
         "links-v1",
         "files-preview-person-v1",
+        "paired-session-decisions-v1",
         vapor_proto::dispatch::WRITING_FEATURE,
         vapor_proto::dispatch::MODEL_SELECTION_FEATURE,
         vapor_proto::search::HISTORY_HYBRID_FEATURE,

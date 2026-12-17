@@ -1879,14 +1879,8 @@ impl Inbox {
                         message.delivery_mode,
                     );
                     self.waiting.push_back(InboxMessage {
-                        id: message.id,
                         text: formatted,
-                        selection_binding: message.selection_binding,
-                        from_session: message.from_session,
-                        correlation_id: message.correlation_id,
-                        delivery_mode: message.delivery_mode,
-                        expects_reply: message.expects_reply,
-                        reply_to_id: message.reply_to_id,
+                        ..message
                     });
                 }
             }
@@ -1920,6 +1914,24 @@ impl Inbox {
     #[must_use]
     pub fn typing(&self) -> bool {
         self.typing.is_some()
+    }
+
+    fn earliest_enter_secs(&self, now_ms: u64) -> u64 {
+        let delay = u64::try_from(self.pace.enter_delay.as_millis()).unwrap_or(u64::MAX);
+        now_ms.saturating_add(delay) / 1000
+    }
+
+    /// A suspended process or a blocked writer can outlive the observation
+    /// that authorized a paste or Enter. Check again under the writer lock.
+    pub(crate) fn write_current(&self, now_ms: u64) -> bool {
+        let Some(typing) = &self.typing else {
+            return false;
+        };
+        match self.unconfirmed {
+            Some(InboxWrite::Text) => !typing.message.expired(self.earliest_enter_secs(now_ms)),
+            Some(InboxWrite::Enter) => !typing.message.expired(now_ms / 1000),
+            None => false,
+        }
     }
 
     /// Whether the message currently in the composer may be submitted while the
@@ -2089,8 +2101,10 @@ impl Inbox {
             );
             let person_typed_since = last_typed_ms
                 .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typing.typed_ms);
-            let may_enter =
-                !person_typed_since && clear_to_submit && (!working || allows_while_working);
+            let may_enter = !person_typed_since
+                && clear_to_submit
+                && (!working || allows_while_working)
+                && !typing.message.expired(now_ms / 1000);
             let outcome = match typing.step {
                 InboxStep::Enter if !may_enter => InboxSettle::LEFT_IN_EDITOR,
                 InboxStep::Enter if now < typing.enter_due => return InboxAction::Nothing,
@@ -2156,6 +2170,15 @@ impl Inbox {
                 None => InboxAction::Nothing,
             };
         }
+        // Check even when the screen is blocked. Never spend a later prompt
+        // on a side question held across a long pause or a refused write.
+        // spec[impl session.commands.durable+2]
+        let enter_at = self.earliest_enter_secs(now_ms);
+        if let Some(message) = self.waiting.pop_front_if(|m| m.expired(enter_at)) {
+            self.settle(message.id, InboxSettle::EXPIRED);
+            let (id, outcome) = self.settled.pop_front().expect("expired outcome");
+            return InboxAction::Settled { id, outcome };
+        }
         // A claim takes one idle opportunity. If local input, another turn or a
         // question got there first, the host must not submit it at a later prompt.
         let recently_typed =
@@ -2183,7 +2206,16 @@ impl Inbox {
             return InboxAction::Nothing;
         }
         let idle_since = *self.idle_since.get_or_insert(now);
-        if self.waiting.is_empty() || now.duration_since(idle_since) < self.pace.idle_settle {
+        // A working client can redraw faster than an idle prompt settles.
+        // Take the first safe frame for a live message. The writer rechecks
+        // input and unread output, and Enter requires the complete echo.
+        let live = self
+            .waiting
+            .front()
+            .is_some_and(|m| InboxMessage::is_live(&m.id, m.delivery_mode));
+        if self.waiting.is_empty()
+            || (!live && now.duration_since(idle_since) < self.pace.idle_settle)
+        {
             return InboxAction::Nothing;
         }
         if recently_typed {
@@ -5225,6 +5257,97 @@ mod tests {
     }
 
     #[test]
+    fn an_inbox_paste_leaves_time_for_enter_and_rechecks_after_a_suspension() {
+        let start = Instant::now();
+        let mut msg = message("msg/live", "Status?");
+        msg.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
+        msg.expires_at_secs = Some(INBOX_AT_MS / 1000 + 1);
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(msg);
+        let early = quiet(start, Duration::ZERO);
+        assert!(matches!(blind(&mut inbox, early), InboxAction::Type(_)));
+        assert!(inbox.write_current(early.now_ms));
+        let late = quiet(start, Duration::from_millis(999));
+        assert!(!inbox.write_current(late.now_ms));
+        inbox.withheld();
+        assert_eq!(
+            blind(&mut inbox, late),
+            settled("msg/live", InboxSettle::EXPIRED)
+        );
+    }
+
+    #[test]
+    fn live_messages_take_the_first_safe_frame_between_redraws() {
+        use vapor_proto::MessageDeliveryMode::{BtwSideChat, UrgentInterrupt};
+        for mode in [BtwSideChat, UrgentInterrupt] {
+            let start = Instant::now();
+            let mut inbox = Inbox::new(Pace::default());
+            let mut msg = message("msg/live", "Status?");
+            msg.delivery_mode = mode;
+            inbox.offer(msg);
+            let mut frame = turn(start, Duration::ZERO);
+            assert_eq!(blind(&mut inbox, frame), InboxAction::Nothing);
+            frame.clear_to_submit = true;
+            assert_eq!(blind(&mut inbox, frame), InboxAction::Nothing);
+            frame.at_empty_prompt = true;
+            frame.last_typed_ms = Some(frame.now_ms);
+            assert_eq!(blind(&mut inbox, frame), InboxAction::Nothing);
+            frame.last_typed_ms = None;
+            assert!(matches!(blind(&mut inbox, frame), InboxAction::Type(_)));
+            inbox.withheld();
+            assert!(matches!(blind(&mut inbox, frame), InboxAction::Type(_)));
+            assert_eq!(blind(&mut inbox, frame), InboxAction::Nothing);
+        }
+    }
+
+    #[test]
+    fn an_expired_claim_cannot_type_enter_or_retry_in_a_later_frame() {
+        let start = Instant::now();
+        for pasted in 0..=2 {
+            let mut inbox = Inbox::new(Pace::default());
+            let msg: InboxMessage = serde_json::from_value(serde_json::json!({
+                "id": "msg/live", "text": "Status?", "delivery_mode": "urgent_interrupt",
+                "expires_at_secs": INBOX_AT_MS / 1000 + 2,
+            }))
+            .unwrap();
+            inbox.offer(msg.clone());
+            let mut after = Duration::ZERO;
+            if pasted > 0 {
+                assert!(matches!(
+                    blind(&mut inbox, quiet(start, after)),
+                    InboxAction::Type(_)
+                ));
+                after += ENTER_DELAY;
+            }
+            if pasted == 2 {
+                assert_eq!(
+                    inbox.tick(drafted(start, after), &TermModes::default(), &mut |_| true),
+                    enter()
+                );
+            }
+            inbox.offer(msg);
+            after += Duration::from_secs(10_000);
+            let frame = if pasted == 0 {
+                quiet(start, after)
+            } else {
+                drafted(start, after)
+            };
+            assert_eq!(
+                inbox.tick(frame, &TermModes::default(), &mut |_| true),
+                settled(
+                    "msg/live",
+                    if pasted == 0 {
+                        "expired"
+                    } else {
+                        InboxSettle::LEFT_IN_EDITOR
+                    }
+                )
+            );
+            assert!(!inbox.holding());
+        }
+    }
+
+    #[test]
     fn working_delivery_needs_an_empty_composer_to_confirm_the_message() {
         use vapor_proto::MessageDeliveryMode::{BtwSideChat, UrgentInterrupt};
         for mode in [BtwSideChat, UrgentInterrupt] {
@@ -5285,8 +5408,7 @@ mod tests {
         msg.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
         inbox.offer(msg);
 
-        // Even while the agent is actively working, an empty prompt with no human input
-        // lets /btw side-chat type after idle_settle.
+        // A free working editor can take a side question on its first frame.
         let working_empty = |after: Duration| Observed {
             now: start + after,
             now_ms: INBOX_AT_MS + u64::try_from(after.as_millis()).unwrap(),
@@ -5295,19 +5417,15 @@ mod tests {
             last_typed_ms: None,
             clear_to_submit: true,
         };
-        assert_eq!(
-            blind(&mut inbox, working_empty(Duration::ZERO)),
-            InboxAction::Nothing
-        );
         let expected = "/btw Vapor: Quick status check?";
         assert_eq!(
-            blind(&mut inbox, working_empty(IDLE_SETTLE)),
+            blind(&mut inbox, working_empty(Duration::ZERO)),
             InboxAction::Type(expected.as_bytes().to_vec())
         );
 
         let working_draft = Observed {
             at_empty_prompt: false,
-            ..working_empty(IDLE_SETTLE + ENTER_DELAY)
+            ..working_empty(ENTER_DELAY)
         };
         assert_eq!(
             inbox.tick(working_draft, &TermModes::default(), &mut |text| {
@@ -5319,7 +5437,7 @@ mod tests {
         // After answer_grace, when the draft is gone, /btw settles SENT.
         assert_eq!(
             inbox.tick(
-                working_empty(IDLE_SETTLE + ENTER_DELAY + ANSWER_GRACE),
+                working_empty(ENTER_DELAY + ANSWER_GRACE),
                 &TermModes::default(),
                 &mut |_| false
             ),

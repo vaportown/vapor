@@ -109,6 +109,7 @@ pub(super) async fn features(state: &DaemonState, cfg: &RelayConfig) -> Vec<&'st
             PAIRED_SUBSCRIPTIONS_FEATURE,
             PAIRED_FUEL_READ_FEATURE,
             notifications::FEATURE,
+            vapor_store::notifications::paired::wire::DECISIONS_FEATURE,
         ];
         if cfg!(feature = "paired-session-input") {
             features.push(vapor_proto::session_input::paired::FEATURE);

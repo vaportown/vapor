@@ -433,7 +433,7 @@
         },
         {
           "path": "crates/vapor-tui/src/app/panel/reader/view.rs",
-          "line": "('a', \"a Auto-save\".into()),"
+          "line": "('a', \"Auto-save\"),"
         }
       ],
       "targets": [
@@ -2626,10 +2626,35 @@
       ],
       "review": "Run cargo test -p vapor --lib readme_claude_launch and the ranking and lease properties. Check both routing strategies at 89 and 90 percent. Compare the default reserve with 10 fuel and verify the tier and selected harness at 79 and 80 percent weekly use."
     },
+    "messaging.reset": {
+      "maxAgeDays": 365,
+      "statement": "After a conversation reset, the wrapper waits for the host to retire queued messages before accepting session messages or pull request notices. Earlier watches continue.",
+      "sources": [
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn conversation_resets(&self, provider: ProviderKind) -> u64 {", "end": "fn set_at_limit(&self, at_limit: bool) {"}},
+        {"path": "crates/vapor/src/client.rs", "line": "404 | 405 => Ok(InboxReset::Unsupported),"},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "let claim_epoch = receiver.current_reset_epoch();", "end": "let finish_claim = async |m: vapor_proto::InboxMessage| {"}},
+        {"path": "crates/vapor/src/swap/inbox_recipient.rs", "range": {"start": "pub(crate) fn complete_reset(&self, epoch: u64, outcome: InboxReset) {", "end": "pub(crate) fn accept_claim(&self, seen: &InboxRecipient, id: &str) -> bool {"}},
+        {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn inbox_reset(", "end": "pub fn inbox_reader_put(&self, wrapper_session: &str, now: u64) -> Result<(), String> {"}},
+        {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "pub fn inbox_put_checked(", "end": "pub fn inbox_claim("}}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "If the wrapper reports that messages are paused", "context": "line"}
+      ],
+      "review": "Test reset rejection on an older host, a successful reset with fresh traffic, a claim crossing a reset, and a reset between publication and enqueue. Confirm earlier watches keep running."
+    },
     "messaging.fallback": {
       "maxAgeDays": 365,
-      "statement": "Side questions use /btw when supported and otherwise wait for a main prompt. Human activity blocks every mode.",
+      "statement": "Side questions use /btw when supported and otherwise wait for a main prompt. A free editor can accept a side question or urgent message during work. Both modes expire after two minutes. Human activity blocks every mode.",
       "sources": [
+        {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub const LIVE_SECS: u64 = 120;", "end": "pub fn simple(id: impl Into<String>, text: impl Into<String>) -> Self {"}},
+        {"path": "crates/vapor-store/src/landings.rs", "range": {"start": "let mut expired = Vec::new();", "end": "decided.drop.extend(expired);"}},
+        {"path": "crates/vapord/src/inbox.rs", "line": "self.approval_controls().wake_inbox(&record_id, &wrapper);"},
+        {"path": "crates/vapor/src/client/session_approval.rs", "line": "inbox.host_hint();"},
+        {"path": "crates/vapor/src/swap/inbox_recipient.rs", "range": {"start": "pub(crate) fn host_hint(&self) {", "end": "pub(crate) fn steering_current(&self, seen: &InboxRecipient) -> bool {"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "if (changed || opened) && poll_ready && inbox_child != 0 {"},
+        {"path": "crates/vapor/src/client.rs", "line": "m.expires_at_secs = Some(m.expires_at_secs.unwrap_or(end).min(end));"},
+        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "let allows_while_working = matches!(", "end": "let bytes = match modes.typed_text(&message.text) {"}},
+        {"path": "crates/vapor/src/msg_cli.rs", "line": "Side questions and urgent messages expire after two minutes. Use --mode main for work"},
         {"path": "crates/vapor-core/src/messaging.rs", "range": {"start": "pub const fn can_deliver(", "end": "pub fn format_courteous_message("}},
         {"path": "crates/vapor-proto/src/lib.rs", "range": {"start": "pub const fn supports_btw(self) -> bool {", "end": "pub const fn concurrency_mode(self) -> ProviderConcurrency {"}}
       ],
@@ -2641,7 +2666,7 @@
         {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Otherwise it waits for a free main prompt.", "context": "line"},
         {"path": "docs/session-messaging-and-pr-shepherd.md", "quote": "Every mode waits while the person", "context": "line"}
       ],
-      "review": "Compare each delivery mode in the messaging tests with the recipient capability and readiness passed to the inbox. Verify the guide and CLI help."
+      "review": "Compare each delivery mode with the recipient capability and readiness. Test the first free frame during redraws, blocked editors, expired messages, main-prompt fallback, and older hosts. Verify the guide and CLI help."
     },
     "sync.reviewed-uploads": {
       "maxAgeDays": 120,

@@ -41,7 +41,7 @@ impl VaporClient {
         session: String,
         task_id: Option<String>,
         limits: Limits,
-        wake: Arc<tokio::sync::Notify>,
+        inbox: Arc<crate::swap::InboxWatch>,
         wants_hook: bool,
         initial: Option<std::sync::mpsc::SyncSender<Policy>>,
     ) -> (SessionApproval, Option<tokio::task::JoinHandle<()>>) {
@@ -95,7 +95,7 @@ impl VaporClient {
         let offer = wants_hook.then(|| gate.hook_offers());
         let task = super::spawn_session_task(
             &runtime,
-            watch(self.clone(), endpoint, gate.clone(), sub, wake, initial),
+            watch(self.clone(), endpoint, gate.clone(), sub, inbox, initial),
         );
         wait_for_hook_offer(offer).await;
         (gate, Some(task))
@@ -113,7 +113,7 @@ async fn watch(
     endpoint: DaemonEndpoint,
     gate: SessionApproval,
     mut sub: Subscription,
-    wake: Arc<tokio::sync::Notify>,
+    inbox: Arc<crate::swap::InboxWatch>,
     mut initial: Option<std::sync::mpsc::SyncSender<Policy>>,
 ) {
     let mut earlier_host = false;
@@ -196,7 +196,7 @@ async fn watch(
                     if let Some(ready) = initial.take() {
                         let _ = ready.try_send(gate.current());
                     }
-                    wake.notify_one();
+                    inbox.host_hint();
                 }
             }
             None => {

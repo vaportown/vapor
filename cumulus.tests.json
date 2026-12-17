@@ -1,6 +1,52 @@
 {
   "version": 1,
   "cases": {
+    "messaging.ready-again": {
+      "path": "crates/vapor/src/swap/inbox_recipient.rs",
+      "before": "pub(crate) fn host_hint(&self) {",
+      "after": "pub(crate) fn ignore_hint(&self) {",
+      "expect": ["messaging.fallback"],
+      "expectBroken": ["messaging.fallback"]
+    },
+    "messaging.ready-control": {
+      "path": "crates/vapor/src/swap/inbox_recipient.rs",
+      "before": "Remember the hint until the poller can check the inbox.",
+      "after": "Keep the hint until the inbox poll.",
+      "expect": []
+    },
+    "messaging.expiration": {
+      "path": "crates/vapor-proto/src/lib.rs",
+      "before": "pub const LIVE_SECS: u64 = 120;",
+      "after": "pub const LIVE_SECS: u64 = 600;",
+      "expect": ["messaging.fallback"],
+      "expectBroken": ["messaging.fallback"]
+    },
+    "messaging.expiration-control": {
+      "path": "crates/vapor-proto/src/lib.rs",
+      "before": "One delivery window, including time spent waiting for a free editor.",
+      "after": "One delivery window.",
+      "expect": []
+    },
+    "messaging.expiration-guide": {
+      "kind": "document",
+      "path": "docs/session-messaging-and-pr-shepherd.md",
+      "before": "The two minutes start when the host queues the message",
+      "after": "The two minutes start when the wrapper types the message",
+      "expect": ["messaging.fallback"]
+    },
+    "messaging.reset-unsupported": {
+      "path": "crates/vapor/src/client.rs",
+      "before": "404 | 405 => Ok(InboxReset::Unsupported),",
+      "after": "404 | 405 => Ok(InboxReset::Cleared),",
+      "expect": ["messaging.reset"],
+      "expectBroken": ["messaging.reset"]
+    },
+    "messaging.reset-control": {
+      "path": "crates/vapor/src/client.rs",
+      "before": "fn reset_session_inbox_distinguishes_an_older_host_from_a_cleared_queue()",
+      "after": "fn reset_session_inbox_outcomes()",
+      "expect": []
+    },
     "mission.idle-threshold": {
       "path": "crates/vapor/src/autopilot.rs",
       "before": "since(started) >= Duration::from_secs(2 * 3600)",
@@ -1543,8 +1589,8 @@
     },
     "links.saved-shortcut": {
       "path": "crates/vapor-tui/src/app/panel/reader/view.rs",
-      "before": "('a', \"a Auto-save\".into())",
-      "after": "('b', \"b Auto-save\".into())",
+      "before": "('a', \"Auto-save\")",
+      "after": "('b', \"Auto-save\")",
       "expect": ["links.saved"],
       "expectBroken": ["links.saved"]
     },

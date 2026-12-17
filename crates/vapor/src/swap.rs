@@ -371,6 +371,9 @@ pub type SizeSource = Arc<dyn Fn() -> Option<TermSize> + Send + Sync>;
 struct InputProgress {
     read: AtomicU64,
     flushed: AtomicU64,
+    /// Complete focus and colour replies, counted only after the read
+    /// invalidates every earlier observation.
+    handoff_replies: AtomicU64,
     /// Replies from the terminal cannot change the person's menu selection.
     selections_read: AtomicU64,
     selections_flushed: AtomicU64,
@@ -393,6 +396,8 @@ impl InputProgress {
             from_person = !is_terminal_report(chunk);
             if from_person {
                 self.selections_read.fetch_add(1, Ordering::SeqCst);
+            } else if limit_input::handoff_replies_only(chunk) {
+                self.handoff_replies.fetch_add(1, Ordering::SeqCst);
             }
         }
         HostInput {
@@ -777,6 +782,13 @@ impl InputRouter {
 
     fn input_current(&self, observed: u64) -> bool {
         self.input.read.load(Ordering::SeqCst) == observed
+    }
+
+    /// After retargeting, a terminal reply does not take over the new
+    /// editor. Read the total last so an unclassified read always vetoes.
+    fn handoff_current(&self, observed: u64, replies_before: u64) -> bool {
+        let replies = self.input.handoff_replies.load(Ordering::SeqCst);
+        self.input_current(observed.wrapping_add(replies.wrapping_sub(replies_before)))
     }
 
     fn selection(&self) -> MenuSelection<'_> {
@@ -2257,8 +2269,17 @@ impl LivePty {
         // read is still a change since admission.
         let progress = self.progress_seq;
         Ok(self.drain_while(&mut io::sink(), true, |pty| {
-            pty.progress_seq == progress && (!pty.screen.frame_complete() || ready(pty))
-        })? && self.screen.frame_complete())
+            // Codex can split a full erase and its repaint across reads.
+            // Only an entirely blank intermediate grid may bridge the two.
+            let erased = || {
+                pty.provider == ProviderKind::Codex
+                    && pty.screen.drawn_since_resize()
+                    && pty.native_activity() == SessionActivity::Idle
+                    && pty.screen.grid().iter().flatten().all(|c| *c == ' ')
+            };
+            pty.progress_seq == progress && (!pty.screen.frame_complete() || ready(pty) || erased())
+        })? && self.screen.frame_complete()
+            && ready(self))
     }
 
     /// Draws the client's screen, as the session has read it (characters only, without
@@ -3384,6 +3405,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut pending_handoff: Option<PendingHandoff> = None;
         let mut last_work_input = router.input_generation();
         let mut seen_conversation_resets = router.conversation_resets(active.provider);
+        let mut warned_reset = None;
         let mut seen_conversation_enters = router.enters();
         let mut check_conversation_at: Option<Instant> = None;
         let mut check_conversation_retry_at: Option<Instant> = None;
@@ -5111,6 +5133,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             // A message accepted for this wrapper always takes priority over a checkpoint reminder.
             if let Some(link) = inbox_link {
+                if let Some(epoch) = link
+                    .inbox_recipient
+                    .as_ref()
+                    .and_then(|w| w.unsupported_reset())
+                    && warned_reset != Some(epoch)
+                {
+                    warned_reset = Some(epoch);
+                    let _ = host_out.write_all(
+                        b"\r\n[vapor] This host cannot separate conversations. Session messages and PR notices are paused here. Run `vapor land --list` to check pull requests.\r\n",
+                    ).and_then(|()| host_out.flush());
+                }
                 link.receive(&mut inbox);
             }
             let mut reminder_owns_frame = false;
@@ -5290,7 +5323,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 match inbox.tick(inbox_seen, &active.modes, &mut inbox_draft_shown) {
                     InboxAction::Type(bytes) => {
-                        match active.send_turn(&bytes, &router, input_at_detection) {
+                        match active.send_turn_while(&bytes, &router, input_at_detection, || {
+                            inbox.write_current(unix_ms(SystemTime::now()))
+                        }) {
                             Ok(true) => {}
                             Ok(false) => inbox.withheld(),
                             Err(_) => inbox.write_failed(),
@@ -5581,12 +5616,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     inbox.holding(),
                     link.readiness.is_some(),
                 );
-                if let Some(readiness) = &link.readiness {
-                    let encoded = delivery_state.to_u8();
-                    if readiness.load(Ordering::Relaxed) != encoded {
-                        readiness.store(encoded, Ordering::Relaxed);
+                let previous = link.readiness.as_ref().map(|readiness| {
+                    let previous = readiness.load(Ordering::Relaxed);
+                    if previous != delivery_state.to_u8() {
+                        readiness.store(delivery_state.to_u8(), Ordering::Relaxed);
                     }
-                }
+                    SessionDeliveryState::from_u8(previous)
+                });
                 // A busy wrapper can advertise queueing. Only an idle one can claim a reply.
                 let poll_ready = poll_ready
                     || (link.inbox_recipient.is_some() && !inbox.holding() && !followup.typing());
@@ -5633,7 +5669,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         idle,
                         can_steer,
                     );
-                    if changed && poll_ready && inbox_child != 0 {
+                    let opened =
+                        previous.is_some_and(|old| slot.retry_on_open(old, delivery_state));
+                    if (changed || opened) && poll_ready && inbox_child != 0 {
                         slot.wake.notify_one();
                     }
                 }
@@ -5796,6 +5834,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
         let mut replacement_rechecks = 0;
+        // Any read before the target changes cancels the switch, even
+        // a terminal reply. Only the subsequent handoff uses this count.
+        let replies_before = router.input.handoff_replies.load(Ordering::SeqCst);
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         let reads_at_refusal = active.absorbed_reads;
         let progress = active.native_progress;
@@ -6315,7 +6356,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             &self.config.pace,
                             self.config.answer_status_query,
                             &mut watch,
-                            || !router.input_current(evidence.input_at_detection),
+                            || !router.handoff_current(evidence.input_at_detection, replies_before),
                         )?;
                         let check = DeliveryCheck::after(
                             watch,
@@ -9357,6 +9398,8 @@ mod tests {
     use super::*;
 
     mod continuity;
+    mod inbox;
+    mod replies;
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
@@ -9556,67 +9599,6 @@ mod tests {
         state.token = Some(LeaseToken(2));
         assert!(state.conversation_for(LeaseToken(1), 23).is_none());
         assert!(state.conversation_for(LeaseToken(2), 23).is_none());
-    }
-
-    #[test]
-    fn inbox_reset_clears_recipient_claim_and_retires_pre_reset_stamped_messages() {
-        let watch = Arc::new(InboxWatch::default());
-        {
-            let mut rec = watch.recipient.lock().unwrap();
-            rec.observe(42, ProviderKind::Codex, "codex:a", true);
-        }
-        let seen = watch.snapshot();
-        assert!(watch.accept_claim(&seen, "person/req-1"));
-
-        let (tx, rx) = mpsc::channel();
-        let settled = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&settled);
-        let link = InboxLink {
-            inbox_recipient: Some(Arc::clone(&watch)),
-            messages: InboxReceiver::Stamped(rx),
-            settle: Box::new(move |id, outcome| sink.lock().unwrap().push((id, outcome))),
-            idle: Arc::new(AtomicBool::new(true)),
-            readiness: None,
-            supports_btw: None,
-        };
-
-        // Queue three pre-reset messages stamped at epoch 0: person input, selection, and landing.
-        let epoch0 = watch.current_reset_epoch();
-        tx.send((epoch0, InboxMessage::simple("person/req-1", "hi")))
-            .unwrap();
-        tx.send((epoch0, InboxMessage::simple("selection/req-2", "choose")))
-            .unwrap();
-        tx.send((epoch0, InboxMessage::simple("landing/l-1/merged", "merged")))
-            .unwrap();
-
-        // Request reset AND complete the daemon DELETE before `receive` runs.
-        link.request_reset();
-        let epoch1 = watch.pending_reset().unwrap();
-        watch.complete_reset(epoch1);
-        assert_eq!(watch.pending_reset(), None);
-        // Recipient claim must be cleared and revision bumped so new person input is accepted.
-        let after = watch.snapshot();
-        assert_ne!(after.revision, seen.revision);
-        assert!(watch.accept_claim(&after, "person/req-new"));
-
-        // Drain pre-reset messages: person/selection settle as `refused` (Untyped), landing as `stale`.
-        let mut inbox = Inbox::new(Pace::default());
-        link.receive(&mut inbox);
-        assert!(!inbox.holding());
-        assert_eq!(
-            *settled.lock().unwrap(),
-            vec![
-                ("person/req-1".to_owned(), crate::autopilot::INBOX_REFUSED),
-                (
-                    "selection/req-2".to_owned(),
-                    crate::autopilot::INBOX_REFUSED
-                ),
-                (
-                    "landing/l-1/merged".to_owned(),
-                    crate::autopilot::INBOX_STALE
-                ),
-            ]
-        );
     }
 
     #[test]
@@ -11070,204 +11052,6 @@ mod tests {
         (pty, tx, written, pace)
     }
 
-    const MODEL_CHANGE: &str = "\x1b[2J\x1b[H\r\n  GPT-5.4 is no longer available\r\n\r\n  Codex now uses GPT-6 Sol in place of GPT-5.4. Switch to GPT-6 Sol to continue.\r\n  enter/esc continue · ⌃c quit";
-
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question() {
-        for (enabled, allowed) in [(true, "/other"), (false, "/tmp/vapor-fixture/project")] {
-            let (mut pty, reader, written, pace) = idle_handoff_client();
-            reader
-                .send(PtyEvent::Output(
-                    vapor_vt::samples::CLAUDE_FOLDER_QUESTION
-                        .as_bytes()
-                        .to_vec(),
-                ))
-                .unwrap();
-            // A wake marks the next loop iteration without changing the screen.
-            // Leave it unread when the displayed question cannot be answered.
-            reader.send(PtyEvent::Wake).unwrap();
-            drop(reader);
-            let result = wait_for_replacement_admission(
-                &mut pty,
-                Duration::from_secs(1),
-                &SessionApproval::new(true),
-                FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
-            );
-            assert!(matches!(result, AdmissionResult::TimedOut));
-            assert!(written.0.lock().unwrap().is_empty());
-            assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
-        }
-    }
-
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
-        let (mut pty, reader, written, pace) = idle_handoff_client();
-        for frame in [
-            vapor_vt::samples::CLAUDE_FOLDER_QUESTION,
-            vapor_vt::samples::CLAUDE_IDLE,
-        ] {
-            reader
-                .send(PtyEvent::Output(frame.as_bytes().to_vec()))
-                .unwrap();
-        }
-        drop(reader);
-        let result = wait_for_replacement_admission(
-            &mut pty,
-            Duration::from_secs(1),
-            &SessionApproval::new(true),
-            FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
-        );
-        assert!(matches!(result, AdmissionResult::Admitted));
-        assert!(written.0.lock().unwrap().is_empty());
-    }
-
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
-        use vapor_vt::samples::{CODEX_IDLE, CODEX_RATE_WARNING};
-        for redraw in [false, true] {
-            let (mut pty, reader, written, _) = idle_handoff_client();
-            pty.provider = ProviderKind::Codex;
-            reader
-                .send(PtyEvent::Output(CODEX_RATE_WARNING.as_bytes().to_vec()))
-                .unwrap();
-            if redraw {
-                reader
-                    .send(PtyEvent::Output(CODEX_IDLE.as_bytes().to_vec()))
-                    .unwrap();
-            }
-            drop(reader);
-            let admission = wait_for_replacement_admission(
-                &mut pty,
-                Duration::from_secs(1),
-                &SessionApproval::new(true),
-                FolderAnswerer::finished(Instant::now()),
-            );
-            assert!(written.text().is_empty());
-            assert!(matches!(
-                (redraw, admission),
-                (true, AdmissionResult::Admitted) | (false, AdmissionResult::ModelChange)
-            ));
-        }
-    }
-
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn codex_model_change_on_the_hidden_replacement_cannot_be_answered() {
-        let (mut pty, reader, written, _) = idle_handoff_client();
-        pty.provider = ProviderKind::Codex;
-        reader
-            .send(PtyEvent::Output(MODEL_CHANGE.as_bytes().to_vec()))
-            .unwrap();
-        drop(reader);
-        let admission = wait_for_replacement_admission(
-            &mut pty,
-            Duration::from_secs(1),
-            &SessionApproval::new(true),
-            FolderAnswerer::finished(Instant::now()),
-        );
-        assert!(written.text().is_empty());
-        assert!(
-            matches!(admission, AdmissionResult::ModelChange),
-            "identify the model prompt before waiting for more output"
-        );
-    }
-
-    // spec[verify notification.needs-you.withdrawn]
-    // spec[verify session.commands.durable+2]
-    #[test]
-    fn codex_model_change_waits_for_the_person_and_clears_at_the_editor() {
-        let (mut pty, _reader, written, pace) = idle_handoff_client();
-        pty.provider = ProviderKind::Codex;
-
-        pty.draw(MODEL_CHANGE.as_bytes());
-        let start = Instant::now();
-        let view = ScreenView::read(&pty);
-        assert!(matches!(
-            pty.approval_frame(&view, start),
-            ApprovalFrame::OtherDialog
-        ));
-        let mut tracker = StatusTracker::new(SessionId("fixture".into()), start, pace);
-        let mut last = None;
-        let mut out = Vec::new();
-        let mut poll = |pty: &mut LivePty, seconds| {
-            let view = ScreenView::read(pty);
-            assert!(view.approval.is_none() && view.folder_question.is_none());
-            assert!(is_limit_state(view.classification).is_none());
-            if let Some(base) = pty.supervision_status(&view) {
-                tracker.set_base(base);
-            }
-            pty.sync_permission(
-                &mut tracker,
-                pty.pending_question(&view, false),
-                None,
-                &mut out,
-                &mut last,
-            )
-            .unwrap();
-            tracker.poll(start + Duration::from_secs(seconds), seconds, false)
-        };
-        assert!(!pty.ready_for_swap().unwrap());
-        assert!(poll(&mut pty, 0).is_none());
-        let Some(PoolEvent::SessionStatus {
-            activity: SessionActivity::NeedsYou,
-            attention: Some(why),
-            ..
-        }) = poll(&mut pty, 1)
-        else {
-            panic!("Codex is waiting for a model decision");
-        };
-        assert!(why.message.contains("model") && why.message.contains("terminal"));
-        assert!(poll(&mut pty, 2).is_none());
-        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
-        assert!(matches!(
-            poll(&mut pty, 3),
-            Some(PoolEvent::SessionStatus {
-                activity: SessionActivity::Idle,
-                attention: None,
-                ..
-            })
-        ));
-        assert!(pty.ready_for_swap().unwrap());
-        assert!(written.text().is_empty());
-    }
-
-    #[test]
-    fn a_completed_read_before_enqueue_withholds_a_paste_or_enter() {
-        // spec[verify session.rotation.at-limit]
-        for typed in [false, true] {
-            let (mut pty, reader, written, pace) = idle_handoff_client();
-            let target = Arc::clone(&pty.writer);
-            let injected = std::cell::Cell::new(false);
-            let outcome = pty
-                .deliver_prompt(
-                    "Resume the guide check",
-                    &mut Vec::new(),
-                    &pace,
-                    false,
-                    &mut health::RecoveryWatch::default(),
-                    || {
-                        // The writer has the lock and the reader just returned a
-                        // new frame. It has not sent that frame to the channel.
-                        if written.text().is_empty() != typed
-                            && target.try_lock().is_err()
-                            && !injected.replace(true)
-                        {
-                            reader.reads.fetch_add(1, Ordering::Release);
-                        }
-                        false
-                    },
-                )
-                .unwrap();
-            assert!(injected.get());
-            assert_eq!(pty.enters_written.get(), 0, "{outcome:?}");
-            assert_eq!(written.text().is_empty(), !typed);
-            assert_eq!(outcome, PromptDelivery::Withheld { typed });
-        }
-    }
-
     fn reviewing_second_choice(pty: &mut LivePty, start: Instant) -> Approver {
         use crate::approvals::ApprovalMode;
         let menu = vapor_vt::samples::CLAUDE_COMMAND_APPROVAL
@@ -11605,18 +11389,6 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_read_before_enqueue_withholds_an_inbox_turn() {
-        let (pty, reader, written, _) = idle_handoff_client();
-        let router = InputRouter::new(Arc::clone(&pty.writer));
-        reader.reads.fetch_add(1, Ordering::Release);
-        assert!(
-            !pty.send_turn(b"Check the guide\r", &router, router.input_generation())
-                .unwrap()
-        );
-        assert!(written.text().is_empty());
-    }
-
-    #[test]
     fn a_completed_read_before_enqueue_withholds_a_limit_menu_enter() {
         // spec[verify session.rotation.at-limit]
         let (mut pty, reader, written, _) = idle_handoff_client();
@@ -11710,45 +11482,6 @@ mod tests {
                 assert_eq!(router.enters(), 0);
             }
         }
-    }
-
-    #[test]
-    fn input_router_detects_new_and_clear_conversation_reset_commands() {
-        let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
-        let router = InputRouter::new(sink);
-
-        // Plain `/new` and padded `/new`, plus Backspace correction and standalone Esc before `/new`.
-        router.forward(b"/new\r");
-        assert_eq!(router.conversation_resets(ProviderKind::Codex), 1);
-        assert_eq!(router.conversation_resets(ProviderKind::Antigravity), 1);
-        assert_eq!(router.conversation_resets(ProviderKind::Claude), 0);
-
-        router.forward(b"  /nex\x7fw  \r");
-        assert_eq!(router.conversation_resets(ProviderKind::Codex), 2);
-
-        // Pressing Esc to interrupt a turn and then typing `/new` still counts.
-        router.forward(b"\x1b");
-        router.forward(b"/new\r");
-        assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
-
-        // Claude uses `/clear`.
-        router.forward(b"/clear\r");
-        assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
-        assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
-
-        // Longer prompts, cancelled drafts, editing controls, bracketed paste, and limit pickers do not trigger resets.
-        router.forward(b"/new feature\r");
-        router.forward(b"/new\x03\r");
-        router.forward(b"/new\x15hello\r");
-        router.forward(b"/new\x17\r");
-        router.forward(b"/new\x1b\x7f\r");
-        router.forward(b"\x1b[200~/new\x1b[201~\r");
-        router.set_at_limit(true);
-        router.forward(b"/new\r");
-        router.forward(b"/clear\r");
-        router.set_at_limit(false);
-        assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
-        assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
     }
 
     fn sample_step(
@@ -13984,64 +13717,6 @@ mod tests {
                 assert!(output.0.lock().unwrap().is_empty());
             }
         }
-    }
-
-    #[test]
-    fn native_work_or_a_question_before_the_handoff_gets_no_keys() {
-        for report in [
-            b"\x1b]7501;state=working\x07".as_slice(),
-            b"\x1b]7501;state=blocked:kind=question\x07".as_slice(),
-        ] {
-            let (mut pty, _tx, written, pace) = idle_handoff_client();
-            pty.draw(report);
-            let outcome = pty
-                .deliver_prompt(
-                    "Resume the guide check",
-                    &mut Vec::new(),
-                    &pace,
-                    false,
-                    &mut health::RecoveryWatch::default(),
-                    || false,
-                )
-                .unwrap();
-            assert!(written.text().is_empty(), "{outcome:?}");
-            assert_eq!(outcome, PromptDelivery::EditorChanged { typed: false });
-        }
-    }
-
-    #[test]
-    fn a_queued_paid_menu_cancels_the_handoff_before_the_first_enter() {
-        // The reader thread already delivered the frame. Force the scheduler
-        // interleaving between the settling predicate and the first key write.
-        let (mut pty, tx, written, pace) = idle_handoff_client();
-        let mut host = Vec::new();
-        let outcome = pty
-            .deliver_prompt(
-                "Resume the guide check",
-                &mut host,
-                &pace,
-                false,
-                &mut health::RecoveryWatch::default(),
-                || {
-                    if !written.text().is_empty() {
-                        tx.send(PtyEvent::Wake).unwrap();
-                        tx.send(PtyEvent::Output(
-                            vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes().to_vec(),
-                        ))
-                        .unwrap();
-                    }
-                    false
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            pty.enters_written.get(),
-            0,
-            "Enter reached a menu the reader had already delivered"
-        );
-        assert_eq!(outcome, PromptDelivery::Withheld { typed: true });
-        assert!(offers_paid_usage(&pty.screen));
-        assert_eq!(host, vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
     }
 
     #[test]
@@ -17176,331 +16851,6 @@ esac
         let lease = runner.acquire(req, None).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:room".into()));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    // spec[verify session.commands.durable+2]
-    #[test]
-    fn person_reply_cannot_cross_a_busy_frame_in_the_pty_channel() {
-        let watch = Arc::new(InboxWatch::default());
-        let (tx, messages) = mpsc::channel();
-        let (settle, outcomes) = mpsc::channel();
-        let link = InboxLink {
-            inbox_recipient: Some(watch.clone()),
-            messages: InboxReceiver::Plain(messages),
-            settle: Box::new(move |id, outcome| settle.send((id, outcome)).unwrap()),
-            idle: Arc::new(AtomicBool::new(false)),
-            readiness: None,
-            supports_btw: None,
-        };
-        let observe = |idle| {
-            watch
-                .recipient
-                .lock()
-                .unwrap()
-                .observe(41, ProviderKind::Claude, "same", idle);
-        };
-        let mut inbox = Inbox::new(Pace::default());
-        observe(true);
-        let offer = |id: &str| {
-            let previous = watch.snapshot();
-            let mut item = InboxMessage::simple(id, "Check the fixtures.");
-            item.selection_binding = previous.binding.clone();
-            assert!(watch.accept_claim(&previous, id));
-            tx.send(item).unwrap();
-        };
-
-        // The poll completed after this frame's drain and before its busy observation.
-        link.receive(&mut inbox);
-        let stale = "person/0123456789abcdef0123456789abcdef";
-        offer(stale);
-        observe(false);
-        observe(true);
-        link.receive(&mut inbox);
-        assert!(
-            !inbox.holding(),
-            "the interrupted claim could reach another prompt"
-        );
-        assert_eq!(
-            outcomes.try_recv().unwrap(),
-            (stale.to_owned(), crate::autopilot::INBOX_REFUSED)
-        );
-
-        // Do not carry a reply past another message that took the same prompt.
-        let raced = "person/2123456789abcdef0123456789abcdef";
-        tx.send(InboxMessage::simple("agent/1", "Review.")).unwrap();
-        offer(raced);
-        link.receive(&mut inbox);
-        assert_eq!(
-            outcomes.try_recv().unwrap(),
-            (raced.to_owned(), crate::autopilot::INBOX_REFUSED)
-        );
-        assert_eq!(
-            inbox.session_ended(),
-            vec![("agent/1".to_owned(), crate::autopilot::INBOX_SESSION_ENDED)]
-        );
-
-        // A new claim for the same child and payer can use the fresh prompt.
-        offer("person/1123456789abcdef0123456789abcdef");
-        observe(true);
-        link.receive(&mut inbox);
-        assert!(inbox.holding());
-        assert!(outcomes.try_recv().is_err());
-    }
-
-    #[test]
-    fn person_reply_requires_an_uninterrupted_idle_child_and_payer() {
-        let mut recipient = InboxRecipient::default();
-        let provider = ProviderKind::Claude;
-        recipient.observe(42, provider, "first", true);
-        let offered = recipient.clone();
-        recipient.observe(42, provider, "first", true);
-        assert!(offered == recipient);
-        recipient.observe(42, provider, "first", false);
-        assert!(!recipient.idle);
-        recipient.observe(42, provider, "first", true);
-        assert!(
-            offered != recipient,
-            "a late claim cannot outlive a busy frame"
-        );
-        recipient.observe(42, provider, "second", false);
-        assert_eq!(recipient.binding.as_ref().unwrap().payer, "second");
-        assert!(!recipient.idle);
-        recipient.observe(43, provider, "second", true);
-        assert_eq!(recipient.binding.as_ref().unwrap().child_pid, 43);
-        recipient.observe(0, provider, "second", true);
-        assert!(recipient.binding.is_none() && !recipient.idle);
-    }
-
-    #[test]
-    fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
-        let start = Instant::now();
-        let pace = Pace::default();
-        let mut inbox = Inbox::new(pace);
-        let mut btw = InboxMessage::simple("msg/btw-live", "Status on PR #295?");
-        btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
-        inbox.offer(btw);
-
-        // Simulate swap.rs when tracker.is_working() == true (so tracker.is_idle() == false),
-        // which makes base `seen.at_empty_prompt` and `seen.clear_to_submit` false, while the
-        // composer itself is physically empty and no dialog is open.
-        let make_working = |after: Duration| {
-            let base_seen = Observed {
-                now: start + after,
-                now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
-                at_empty_prompt: false,
-                working: true,
-                last_typed_ms: None,
-                clear_to_submit: false,
-            };
-            compute_inbox_readiness(base_seen, false, true, true, true, false, true, false, true)
-        };
-
-        let (seen0, state0, poll0) = make_working(Duration::ZERO);
-        assert_eq!(state0, SessionDeliveryState::ActivelyWorking);
-        assert!(poll0, "wrapper must poll /inbox for /btw while working");
-        assert_eq!(
-            inbox.tick(seen0, &TermModes::default(), &mut |_| false),
-            InboxAction::Nothing
-        );
-
-        let (seen1, _, _) = make_working(pace.idle_settle);
-        assert_eq!(
-            inbox.tick(seen1, &TermModes::default(), &mut |_| false),
-            InboxAction::Type(b"/btw Vapor: Status on PR #295?".to_vec())
-        );
-
-        // When an approval dialog is open (no_dialogs_or_block = false), readiness drops to
-        // HumanActive and polling stops.
-        let base_blocked = Observed {
-            now: start + Duration::from_secs(5),
-            now_ms: 15_000,
-            at_empty_prompt: false,
-            working: true,
-            last_typed_ms: None,
-            clear_to_submit: false,
-        };
-        let (_, blocked_state, blocked_poll) = compute_inbox_readiness(
-            base_blocked,
-            false,
-            true,
-            true,
-            false,
-            false,
-            true,
-            false,
-            true,
-        );
-        assert_eq!(blocked_state, SessionDeliveryState::HumanActive);
-        assert!(!blocked_poll);
-    }
-
-    #[test]
-    fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
-        check_working_side_question(80, "Quick status check on #478?");
-        let limit = vapor_core::messaging::max_inbox_text_chars(
-            vapor_proto::MessageDeliveryMode::BtwSideChat,
-        );
-        let body = format!(
-            "{}?",
-            &"Which checks passed on this build ".repeat(16)[..limit - 1]
-        );
-        for cols in [40, 64, 120] {
-            check_working_side_question(cols, &body);
-        }
-    }
-
-    fn check_working_side_question(cols: usize, body: &str) {
-        let start = Instant::now();
-        let pace = Pace::default();
-        let mut inbox = Inbox::new(pace);
-        let mut btw = InboxMessage::simple("msg/btw-agy", body);
-        btw.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
-        inbox.offer(btw);
-
-        let rule = "─".repeat(cols - 1);
-        let working_footer = "esc to cancel · auto · Gemini 4";
-        let screen_for = |text: &str| {
-            let wrapped = text
-                .as_bytes()
-                .chunks(cols - 4)
-                .map(|part| std::str::from_utf8(part).unwrap())
-                .collect::<Vec<_>>()
-                .join("\r\n  ");
-            let composer = format!("> {wrapped}");
-            let mut rows = vec!["● Ran 2 commands", &rule, &composer, &rule];
-            rows.push(working_footer);
-            let mut screen = VtScreen::new(24, cols, 16);
-            screen.feed(rows.join("\r\n").as_bytes());
-            screen
-        };
-
-        // 1. Working with empty composer -> ActivelyWorking, types /btw.
-        let empty_screen = screen_for("");
-        assert!(vapor_vt::has_empty_working_composer(
-            vapor_vt::ProviderKind::Antigravity,
-            &empty_screen
-        ));
-        let make_seen = |after: Duration, empty_working: bool, holding: bool| {
-            let base = Observed {
-                now: start + after,
-                now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
-                at_empty_prompt: false,
-                working: true,
-                last_typed_ms: None,
-                clear_to_submit: false,
-            };
-            compute_inbox_readiness(
-                base,
-                false,
-                empty_working,
-                true,
-                true,
-                false,
-                true,
-                holding,
-                true,
-            )
-        };
-
-        let (seen0, _, _) = make_seen(Duration::ZERO, true, inbox.holding());
-        assert_eq!(
-            inbox.tick(seen0, &TermModes::default(), &mut |_| false),
-            InboxAction::Nothing
-        );
-        let (seen1, _, _) = make_seen(pace.idle_settle, true, inbox.holding());
-        let expected = format!("/btw Vapor: {body}");
-        assert_eq!(
-            inbox.tick(seen1, &TermModes::default(), &mut |_| false),
-            InboxAction::Type(expected.as_bytes().to_vec())
-        );
-        assert!(inbox.typing_allows_working());
-
-        // 2. Client draws the /btw draft while still working -> prompt_echo_while_working
-        // confirms it and Inbox presses Enter (previously stuck in LEFT_IN_EDITOR).
-        let draft_screen = screen_for(&expected);
-        assert!(!vapor_vt::has_empty_working_composer(
-            vapor_vt::ProviderKind::Antigravity,
-            &draft_screen
-        ));
-        let (seen2, _, _) = make_seen(pace.idle_settle + pace.enter_delay, false, inbox.holding());
-        let draft_shown = |screen: &VtScreen, text: &str| {
-            matches!(
-                vapor_vt::prompt_echo_while_working(
-                    vapor_vt::ProviderKind::Antigravity,
-                    screen,
-                    text,
-                ),
-                Some(vapor_vt::PromptEcho::Complete)
-            )
-        };
-        // Withhold Enter until even the last character has been drawn.
-        let partial = screen_for(expected.strip_suffix('?').unwrap());
-        assert_eq!(
-            inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
-                &partial, s
-            )),
-            InboxAction::Nothing
-        );
-        assert_eq!(
-            inbox.tick(seen2, &TermModes::default(), &mut |s| draft_shown(
-                &draft_screen,
-                s
-            )),
-            InboxAction::Type(b"\r".to_vec())
-        );
-
-        // 3. After Enter, client clears composer while still working -> settles SENT.
-        let (seen3, _, _) = make_seen(
-            pace.idle_settle + pace.enter_delay + pace.answer_grace,
-            true,
-            inbox.holding(),
-        );
-        let mut cleared = |text: &str| {
-            matches!(
-                vapor_vt::prompt_echo_while_working(
-                    vapor_vt::ProviderKind::Antigravity,
-                    &empty_screen,
-                    text,
-                ),
-                Some(vapor_vt::PromptEcho::Complete)
-            )
-        };
-        assert_eq!(
-            inbox.tick(seen3, &TermModes::default(), &mut cleared),
-            InboxAction::Settled {
-                id: "msg/btw-agy".to_string(),
-                outcome: vapor_proto::InboxSettle::SENT,
-            }
-        );
-
-        // MainTurn must never slip into a working composer even if seen.working lags false.
-        let mut main_inbox = Inbox::new(pace);
-        main_inbox.offer(InboxMessage::simple("msg/main-wait", "Wait for idle."));
-        let lagging_base = Observed {
-            now: start + pace.idle_settle,
-            now_ms: 20_000,
-            at_empty_prompt: false,
-            working: false,
-            last_typed_ms: None,
-            clear_to_submit: false,
-        };
-        let (lagging_seen, lagging_state, _) = compute_inbox_readiness(
-            lagging_base,
-            false,
-            true,
-            true,
-            true,
-            true,
-            false,
-            false,
-            true,
-        );
-        assert_eq!(lagging_state, SessionDeliveryState::ActivelyWorking);
-        assert!(lagging_seen.working);
-        assert_eq!(
-            main_inbox.tick(lagging_seen, &TermModes::default(), &mut |_| false),
-            InboxAction::Nothing
-        );
     }
 
     #[test]

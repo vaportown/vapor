@@ -182,20 +182,34 @@ impl AppsPage {
         Ok(())
     }
 
-    pub(crate) fn tab_lines(&self, rows: usize, offset: &Cell<usize>) -> Vec<String> {
+    pub(crate) fn tab_lines(
+        &self,
+        rows: usize,
+        offset: &Cell<usize>,
+        shortcuts: bool,
+    ) -> Vec<String> {
         if self.waiting() {
             return vec!["Loading app…".into()];
         }
         if !matches!(self.screen, Screen::Items) {
-            return vec!["App unavailable · Enter for library".into()];
+            return vec![
+                if shortcuts {
+                    "App unavailable · Enter for library"
+                } else {
+                    "App unavailable · Open library"
+                }
+                .into(),
+            ];
         }
         let app = self.current();
         let count = rows.saturating_sub(1);
         offset.set(offset.get().min(app.items.len().saturating_sub(count)));
-        let mut lines = vec![format!(
-            "{} · Enter open",
-            crate::forum_panel::clean(&app.view.name, false)
-        )];
+        let name = crate::forum_panel::clean(&app.view.name, false);
+        let mut lines = vec![if shortcuts {
+            format!("{name} · Enter open")
+        } else {
+            name
+        }];
         lines.extend(
             app.items
                 .iter()
