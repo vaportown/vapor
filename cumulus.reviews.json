@@ -500,8 +500,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "CI 50076695530 measured 21,768,824 GNU runtime bytes and 23,082,048 musl runtime bytes on Linux x86-64 with input controls. Checked the new table against all four targets. For each target the exact caps passed, and one extra byte above each runtime, installed and Trail limit was individually refused.",
-    "fingerprint": "878218c1b577251da70302b21959046edb6232eeae8c3fd4894acb361743cc36"
+    "evidence": "Run 50082072997 measured 18,645,336 runtime bytes and 25,557,936 installed bytes on Linux ARM64 musl. Confirmed installed caps match #613 for all targets, matched the guide, accepted each exact runtime, installed and Trail ceiling, and separately rejected one byte over each cap for all four targets.",
+    "fingerprint": "d29c738f2565f42ed7350956b008fdfa9588a66791580ae7d6085cc9e50c367f"
   },
   "release.shares": {
     "assessment": "supported",
