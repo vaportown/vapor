@@ -453,11 +453,18 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
 
 #[test]
 fn only_a_delayed_first_echo_can_retry_enter() {
-    struct LateEcho(ScriptedReader, Vec<u8>);
+    struct LateEcho {
+        output: ScriptedReader,
+        frame: Vec<u8>,
+        entered: Arc<std::sync::atomic::AtomicBool>,
+    }
     impl Write for LateEcho {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes == b"\r" {
-                self.0.send(PtyEvent::Output(self.1.clone())).unwrap();
+                self.entered.store(true, Ordering::Release);
+                self.output
+                    .send(PtyEvent::Output(self.frame.clone()))
+                    .unwrap();
             }
             Ok(bytes.len())
         }
@@ -467,21 +474,38 @@ fn only_a_delayed_first_echo_can_retry_enter() {
     }
     let menu = vapor_vt::samples::CLAUDE_LIMIT_MENU;
     let draft = vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", "❯ Resume the guide check");
-    for (prefix, expected) in [
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let working = vapor_vt::samples::CLAUDE_WORKING;
+    let cases = [
         (String::new(), 2),
         (format!("\x1b[?2026h{menu}\x1b[?2026l"), 1),
         (menu.to_owned(), 1),
+        (format!("{draft}{}", vapor_vt::samples::CLAUDE_IDLE), 1),
+        (
+            format!(
+                "\x1b[?2026h{draft}\x1b[?2026l\x1b[?2026h{}\x1b[?2026l",
+                vapor_vt::samples::CLAUDE_IDLE
+            ),
+            1,
+        ),
         (
             "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
             1,
         ),
-    ] {
+    ];
+    for (prefix, before_retry, expected) in cases.into_iter().map(|(p, n)| (p, None, n)).chain([
+        (String::new(), Some(working), 1),
+        (String::new(), Some(idle), 1),
+        (String::new(), Some(menu), 1),
+    ]) {
         let (mut pty, tx, _, pace) = idle_handoff_client();
         assert!(pty.may_retry_first_echo());
-        pty.writer = Arc::new(Mutex::new(Box::new(LateEcho(
-            tx,
-            format!("{prefix}{draft}").into_bytes(),
-        ))));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        pty.writer = Arc::new(Mutex::new(Box::new(LateEcho {
+            output: tx.clone(),
+            frame: format!("{prefix}{draft}").into_bytes(),
+            entered: Arc::clone(&entered),
+        })));
         let outcome = pty
             .deliver_prompt(
                 "Resume the guide check",
@@ -489,7 +513,16 @@ fn only_a_delayed_first_echo_can_retry_enter() {
                 &pace,
                 false,
                 &mut health::RecoveryWatch::default(),
-                || false,
+                || {
+                    if let Some(frame) = before_retry
+                        && entered.swap(false, Ordering::AcqRel)
+                    {
+                        for text in [frame, draft.as_str()] {
+                            tx.send(PtyEvent::Output(text.as_bytes().to_vec())).unwrap();
+                        }
+                    }
+                    false
+                },
             )
             .unwrap();
         assert_eq!(pty.enters_written.get(), expected, "{outcome:?}");
@@ -1124,6 +1157,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         child_pid: None,
         config_dir: Some(dir.to_path_buf()),
         agy_brain: None,
+        agy_pending_full: RefCell::default(),
         native_id: None,
         wake_tx,
         cwd: cwd_str.clone(),
@@ -1231,6 +1265,7 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         child_pid: Some(42),
         config_dir: None,
         agy_brain: None,
+        agy_pending_full: RefCell::default(),
         native_id: None,
         wake_tx,
         cwd: "/Users/dev/src/vapor".into(),
@@ -1314,6 +1349,8 @@ fn a_conflict_cannot_hide_behind_idle_before_a_paste_or_enter() {
         "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
         format!("\x1b[?2026h{menu}\x1b[?2026l{idle}"),
         format!("{menu}{idle}"),
+        format!("{menu}\x1b[?2026h{idle}\x1b[?2026l"),
+        format!("{menu}{}", idle.replace("\x1b[2J\x1b[H", "\x1b[H\x1b[J")),
     ] {
         for after_paste in [false, true] {
             let (mut pty, tx, written, pace) = idle_handoff_client();
@@ -1360,6 +1397,29 @@ fn a_conflict_cannot_hide_behind_idle_in_one_read_after_admission() {
         ("menu", format!("\x1b[?2026h{menu}\x1b[?2026l{idle}"), false),
         ("clear", format!("{menu}{idle}"), false),
         (
+            "clear",
+            format!("{menu}\x1b[?2026h{idle}\x1b[?2026l"),
+            false,
+        ),
+        (
+            "clear",
+            format!("{menu}\x1b[?25;2026h{idle}\x1b[?2026l"),
+            false,
+        ),
+        (
+            "clear",
+            format!("{menu}{}", idle.replace("\x1b[2J\x1b[H", "\x1b[H\x1b[J")),
+            false,
+        ),
+        (
+            "clear",
+            format!(
+                "{menu}{}",
+                idle.replace("\x1b[2J\x1b[H", "\x1b[1;1f\x1b[0J")
+            ),
+            false,
+        ),
+        (
             "draft",
             format!("\x1b[?2026h{draft}\x1b[?2026l{idle}"),
             false,
@@ -1373,7 +1433,7 @@ fn a_conflict_cannot_hide_behind_idle_in_one_read_after_admission() {
     ] {
         let mut splits = vec![0, 1, data.len() / 2, data.len() - 1];
         if kind == "clear" {
-            splits.extend(menu.len()..=menu.len() + 4);
+            splits.extend(menu.len()..=menu.len() + 12);
         }
         for split in splits {
             let (mut client, tx, output, _) = idle_handoff_client();

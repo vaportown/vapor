@@ -1774,9 +1774,7 @@ impl LivePty {
             if byte == 0x1b
                 && remaining.len() != chunk.len()
                 && self.screen.frame_complete()
-                && [b"\x1b[2J".as_slice(), b"\x1b[3J", b"\x1bc"]
-                    .iter()
-                    .any(|clear| remaining.starts_with(clear) || clear.starts_with(remaining))
+                && limit_input::may_replace_frame(remaining)
             {
                 observe(self);
             }
@@ -2423,12 +2421,17 @@ impl LivePty {
                 return Ok(PromptDelivery::PersonTook { typed: true });
             }
             let caught_up = self.drain_while(host_out, answer_query, |pty| {
-                pty.progress_seq == progress && pty.delivery_refusal(true, attempt > 1).is_none()
+                // A retry requires the original echo to stay visible through
+                // every completed frame, including output queued after the wait.
+                before_key(pty, true)
+                    && (attempt == 1
+                        || !pty.screen.frame_complete()
+                        || pty.shows_prompt(&collapsed))
             })?;
             if let Some(refusal) = self.delivery_refusal(true, attempt > 1) {
                 return Ok(refusal);
             }
-            if attempt > 1 && self.report_epoch != status_at_enter {
+            if attempt > 1 && (!caught_up || self.report_epoch != status_at_enter) {
                 return Ok(PromptDelivery::Unconfirmed);
             }
             status_at_enter = self.report_epoch;
@@ -2460,7 +2463,14 @@ impl LivePty {
                 });
             }
             let before_enter = self.screen.screen_epoch();
-            let mut saw_our_draft = self.shows_prompt(&collapsed);
+            let saw_our_draft = Cell::new(self.shows_prompt(&collapsed));
+            let echo_current = |pty: &Self| {
+                let same = pty.shows_prompt(&collapsed);
+                if same {
+                    saw_our_draft.set(true);
+                }
+                same || (!saw_our_draft.get() && !shows_draft(provider, &pty.screen))
+            };
             let mut accepted = false;
             let response = self.pump_while(
                 host_out,
@@ -2482,15 +2492,15 @@ impl LivePty {
                     // old editor is visible. It had to be idle before that Enter.
                     accepted = pty.native_activity() == SessionActivity::Working
                         || osc_status_for_screen(state) == Some(ProgramStatus::Working)
-                        || (saw_our_draft && is_admitted_state(state));
-                    saw_our_draft |= pty.shows_prompt(&collapsed);
-                    accepted
+                        || (saw_our_draft.get() && is_admitted_state(state));
+                    accepted || !echo_current(pty)
                 },
                 |pty| {
                     // A delayed draft cannot authorize another Enter if an earlier
                     // frame in this read already showed work or a question.
                     pty.delivery_refusal(true, true).is_none()
                         && !at_work(classify(provider, &pty.screen))
+                        && echo_current(pty)
                 },
             )?;
             if let Some(refusal) = self.delivery_refusal(true, true) {
@@ -4089,6 +4099,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 )
             {
                 limit = LimitLatch::default();
+                failures.agy_pending_full.take();
                 writer_recheck = None;
                 park = None;
                 suppressed_limit_epoch = None;
@@ -4247,6 +4258,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     ProviderKind::Codex => failures.active_path(),
                     ProviderKind::Antigravity => match failures.antigravity_conversation() {
                         Ok(path) if path.is_some() || !agy_limit.writer_seen => path,
+                        Err(AntigravityWriterError::WaitingForPreview) => {
+                            if misses == 3 {
+                                emit_osc_force(
+                                    &mut host_out,
+                                    ProgramStatus::Blocked,
+                                    "Waiting for the Antigravity preview before switching",
+                                    &mut last_osc_status,
+                                )?;
+                            }
+                            writer_recheck = Some(WriterRecheck::incomplete(
+                                misses,
+                                self.config.pace.output_quiet,
+                                selection.generation,
+                                view.classification,
+                            ));
+                            continue;
+                        }
                         _ => {
                             writer_recheck = WriterRecheck::after_miss(
                                 misses,
@@ -6410,7 +6438,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                         current.is_some() && evidence.source.path.is_none();
                                     current.as_deref() != evidence.source.path
                                 }
-                                Err(_) => true,
+                                Err(AntigravityWriterError::WaitingForPreview) => {
+                                    agy_writer_appeared = evidence.source.path.is_none();
+                                    true
+                                }
+                                Err(AntigravityWriterError::Unverified) => true,
                             }
                         }
                         ProviderKind::Codex => false,
@@ -8109,7 +8141,10 @@ fn safe_no_symlink_file(root: &Path, components: &[&str]) -> Option<PathBuf> {
 }
 
 #[derive(Debug)]
-struct UnverifiedWriter;
+enum AntigravityWriterError {
+    Unverified,
+    WaitingForPreview,
+}
 
 /// Reads the latest failed or completed turn from the conversation the active client is writing.
 struct FailureReader {
@@ -8117,6 +8152,7 @@ struct FailureReader {
     child_pid: Option<u32>,
     config_dir: Option<PathBuf>,
     agy_brain: Option<PathBuf>,
+    agy_pending_full: RefCell<Option<stage::TranscriptRevision>>,
     native_id: Option<String>,
     wake_tx: mpsc::Sender<PtyEvent>,
     cwd: String,
@@ -8143,6 +8179,7 @@ impl FailureReader {
             child_pid: pty.child.process_id(),
             config_dir,
             agy_brain,
+            agy_pending_full: RefCell::default(),
             native_id: pty.native_id.clone(),
             wake_tx: pty.wake_tx.clone(),
             cwd: cwd.to_string(),
@@ -8168,6 +8205,7 @@ impl FailureReader {
             self.waiting_for_writer = None;
             self.tree_path = None;
             self.last_verified_codex = None;
+            self.agy_pending_full.take();
             self.validation = RolloutValidation::default();
             self.last = None;
         }
@@ -8343,7 +8381,7 @@ impl FailureReader {
     /// The active writer can move before the native ID changes. Only a
     /// complete scan without a writer permits falling back to the named log
     /// or to a screen-only switch.
-    fn antigravity_conversation(&self) -> Result<Option<PathBuf>, UnverifiedWriter> {
+    fn antigravity_conversation(&self) -> Result<Option<PathBuf>, AntigravityWriterError> {
         let Some(pid) = self.child_pid else {
             return Ok(self.named_antigravity_path());
         };
@@ -8352,12 +8390,26 @@ impl FailureReader {
             WriterScan::Incomplete => tree_writer_scan(pid, deadline),
             scan => scan,
         };
-        self.antigravity_writer(scan.into_files().ok_or(UnverifiedWriter)?)
+        self.antigravity_writer(
+            scan.into_files()
+                .ok_or(AntigravityWriterError::Unverified)?,
+        )
     }
 
-    fn antigravity_writer(&self, files: Vec<PathBuf>) -> Result<Option<PathBuf>, UnverifiedWriter> {
+    fn antigravity_writer(
+        &self,
+        files: Vec<PathBuf>,
+    ) -> Result<Option<PathBuf>, AntigravityWriterError> {
+        // A verified full writer can close before the public preview is
+        // created. Pin its identity for this refusal. Never substitute a
+        // stale native ID, a different writer or a screen-only decision.
+        let mut prior = self.agy_pending_full.borrow_mut();
         let mut active = None;
-        for file in files {
+        let mut full = None;
+        for file in files
+            .into_iter()
+            .chain(prior.as_ref().map(|r| r.path().to_owned()))
+        {
             if !file.ends_with(".system_generated/logs/transcript.jsonl")
                 && !file.ends_with(".system_generated/logs/transcript_full.jsonl")
             {
@@ -8367,22 +8419,47 @@ impl FailureReader {
                 .agy_brain
                 .as_ref()
                 .and_then(|root| root.canonicalize().ok())
-                .ok_or(UnverifiedWriter)?;
+                .ok_or(AntigravityWriterError::Unverified)?;
             // A client can keep only the full log open. Resolve both
             // descriptors to one public log, never to the previous native
             // ID while the new preview is missing or unverified.
-            let writer = file.canonicalize().map_err(|_| UnverifiedWriter)?;
+            let writer = file
+                .canonicalize()
+                .map_err(|_| AntigravityWriterError::Unverified)?;
             let path = writer.with_file_name("transcript.jsonl");
             if !file.symlink_metadata().is_ok_and(|m| m.is_file())
-                || !path.symlink_metadata().is_ok_and(|m| m.is_file())
                 || crate::trail::antigravity_transcript_id(&brain, &path).is_none()
                 || active.as_ref().is_some_and(|held| held != &path)
             {
-                return Err(UnverifiedWriter);
+                return Err(AntigravityWriterError::Unverified);
+            }
+            if writer != path {
+                let revision = stage::TranscriptRevision::read(&writer)
+                    .map_err(|_| AntigravityWriterError::Unverified)?;
+                if prior.as_ref().is_some_and(|held| {
+                    held.path() != revision.path()
+                        || held.watermark.inode != revision.watermark.inode
+                        || held.watermark.byte_len > revision.watermark.byte_len
+                }) {
+                    return Err(AntigravityWriterError::Unverified);
+                }
+                full = Some(revision);
             }
             active = Some(path);
         }
-        Ok(active.or_else(|| self.named_antigravity_path()))
+        let Some(path) = active else {
+            return Ok(self.named_antigravity_path());
+        };
+        if full.is_some() {
+            *prior = full;
+        }
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(Some(path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && prior.is_some() => {
+                Err(AntigravityWriterError::WaitingForPreview)
+            }
+            _ => Err(AntigravityWriterError::Unverified),
+        }
     }
 
     fn named_antigravity_path(&self) -> Option<PathBuf> {
@@ -11158,6 +11235,15 @@ mod tests {
                 .unwrap(),
             observed
         );
+        assert_eq!(reader.antigravity_writer(Vec::new()).unwrap(), observed);
+        // A different file at the old path cannot stand in for the closed writer.
+        let full = live.with_file_name("transcript_full.jsonl");
+        fs::rename(&full, live.with_file_name("closed.jsonl")).unwrap();
+        fs::write(&full, "{}\n").unwrap();
+        assert!(reader.antigravity_writer(Vec::new()).is_err());
+        // A different conversation releases the old refusal and its writer.
+        reader.set_native_id(None);
+        reader.set_native_id(Some(current));
         assert_eq!(
             reader.antigravity_writer(Vec::new()).unwrap(),
             Some(path.clone())

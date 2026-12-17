@@ -55,6 +55,27 @@ impl ScreenView {
     }
 }
 
+/// Called at an escape outside a synchronized update. The previous
+/// screen must be checked before an erase, reset or new synchronized
+/// update. A partial escape can still be any of these on the next read.
+pub(super) fn may_replace_frame(bytes: &[u8]) -> bool {
+    let Some(csi) = bytes.strip_prefix(b"\x1b[") else {
+        return bytes.len() == 1 || bytes.starts_with(b"\x1bc");
+    };
+    let Some(end) = csi.iter().take(64).position(|b| (0x40..=0x7e).contains(b)) else {
+        return true;
+    };
+    csi[end] == b'J'
+        || (csi[end] == b'h'
+            && csi.starts_with(b"?")
+            && csi[1..end].split(|&b| b == b';').any(|value| {
+                std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    == Some(2026)
+            }))
+}
+
 impl LivePty {
     /// The reader can finish another chunk after the final drain but
     /// before the writer lock. Only that refusal proves no bytes went

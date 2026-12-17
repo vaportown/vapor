@@ -1225,6 +1225,14 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         antigravity_quota_to_codex(AgyTurn::FullWriter, b"");
     }
 
+    fn real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing() {
+        antigravity_quota_to_codex(AgyTurn::LatePreview, b"");
+    }
+
+    fn real_pty_antigravity_quota_remembers_the_full_writer_until_the_preview_arrives() {
+        antigravity_quota_to_codex(AgyTurn::ClosedFull, b"");
+    }
+
     fn real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log() {
         antigravity_quota_to_codex(AgyTurn::FullRequestFirst, b"");
     }
@@ -1302,6 +1310,8 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         QuotaAfterShortAnswer,
         FullAnswerFirst,
         FullWriter,
+        LatePreview,
+        ClosedFull,
         FullRequestFirst,
         PreviewCatchesUp,
         InputAtNotice,
@@ -1354,14 +1364,16 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
             "IFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
         };
         let late = matches!(turn, AgyTurn::LateProgress | AgyTurn::LateHistory);
+        let late_preview = matches!(turn, AgyTurn::LatePreview | AgyTurn::ClosedFull);
+        let full_writer = late_preview || matches!(turn, AgyTurn::FullWriter);
         let writer = if late
+            || full_writer
             || matches!(
                 turn,
                 AgyTurn::Completed
                     | AgyTurn::ShortAnswer
                     | AgyTurn::QuotaAfterShortAnswer
                     | AgyTurn::FullAnswerFirst
-                    | AgyTurn::FullWriter
                     | AgyTurn::FullRequestFirst
                     | AgyTurn::PreviewCatchesUp
                     | AgyTurn::WrongProfile
@@ -1375,7 +1387,7 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
             let logs =
                 profile.join("brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
             fs::create_dir_all(&logs).unwrap();
-            let stream = if matches!(turn, AgyTurn::FullWriter) {
+            let stream = if full_writer {
                 "transcript_full.jsonl"
             } else {
                 "transcript.jsonl"
@@ -1398,20 +1410,21 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         };
         let log = if late || writer.is_empty() {
             String::new()
-        } else if matches!(
-            turn,
-            AgyTurn::FullAnswerFirst
-                | AgyTurn::FullWriter
-                | AgyTurn::FullRequestFirst
-                | AgyTurn::PreviewCatchesUp
-        ) {
+        } else if full_writer
+            || matches!(
+                turn,
+                AgyTurn::FullAnswerFirst | AgyTurn::FullRequestFirst | AgyTurn::PreviewCatchesUp
+            )
+        {
             let logs = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
-            let preview = if matches!(turn, AgyTurn::FullWriter) {
+            let preview = if late_preview {
+                ""
+            } else if full_writer {
                 r#"printf '%s\n' "$request" > "${full%/*}/transcript.jsonl""#
             } else {
                 r#"printf '%s\n' "$request" >&3"#
             };
-            let suffix = if matches!(turn, AgyTurn::FullAnswerFirst | AgyTurn::FullWriter) {
+            let suffix = if full_writer || matches!(turn, AgyTurn::FullAnswerFirst) {
                 "printf '%s\\n' \"$answer\" >> \"$full\""
             } else {
                 "printf '%s\\n' \"$answer\" >&3\nprintf '%s\\n' \"$answer\" \"$next\" >> \"$full\""
@@ -1436,7 +1449,24 @@ printf '%s\n' "$request" > "$full"
         };
         // The first replacement asks the original to record progress and
         // repaint the same refusal before announcing its empty editor.
-        let (prepare, redraw, interrupt) = if matches!(turn, AgyTurn::PreviewCatchesUp) {
+        let (prepare, redraw, interrupt) = if late_preview {
+            let close = if matches!(turn, AgyTurn::ClosedFull) {
+                "exec 3>&-"
+            } else {
+                ""
+            };
+            (
+                "",
+                format!(
+                    r#"sleep 0.4
+{close}
+sleep 1.1
+printf '%s\n' "$request" > "${{full%/*}}/transcript.jsonl"
+: > preview-ready"#
+                ),
+                "test -f preview-ready || exit 12",
+            )
+        } else if matches!(turn, AgyTurn::PreviewCatchesUp) {
             (
                 "",
                 "sleep 0.35\n: > preview-ready\nprintf '%s\\n' \"$next\" >&3".to_string(),
@@ -8399,6 +8429,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
         real_pty_antigravity_quota_sees_a_full_answer_before_the_preview,
         real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open,
+        real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing,
+        real_pty_antigravity_quota_remembers_the_full_writer_until_the_preview_arrives,
         real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log,
         real_pty_antigravity_quota_rechecks_an_updated_preview_without_a_redraw,
         real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,
