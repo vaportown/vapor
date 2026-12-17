@@ -133,9 +133,9 @@
   },
   "files.session": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "At 856eb0d5 the isolated wrapper imported Markdown, listed its single record, read its metadata, paged past the last ID and compared the bytes. A second session could read neither metadata nor bytes. Tests covered filtered launch values, a missed grant, host restart, a blank value and the wrong session. Repeated the check with a real project and rendered WAV from the packed Music CLI.",
-    "fingerprint": "6966f5752d5c84340efbb11c553e1ec04fee6b3383553a4b4ae6b0ac1c078c0c"
+    "date": "2026-12-17",
+    "evidence": "The wrapper import, session boundaries and host restart checks from 856eb0d5 still apply. Only the reply socket test changed. It now runs in an isolated process. All three local reply tests passed. A duplicate descriptor kept the socket in place until closed. The next launch reclaimed it and left other sockets and files intact.",
+    "fingerprint": "821ff9b217b94b5e930090bc935795aeaa09b80483772004b79965d703813008"
   },
   "forum.claim": {
     "assessment": "supported",
