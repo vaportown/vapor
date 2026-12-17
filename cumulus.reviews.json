@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed automatic and manual summaries with Trail 0.6.12 and a disposable Claude fixture. Three calls produced three turns and two chapters. Expanding either chapter and repeating activity kept the call count at three. The helper received 32 diagram labels in order with no diagram source. Image-only and 40 KiB replays kept all 32 labels and the final question within 2,048 bytes. Pre-consent work stayed excluded. Repeated saves preserved pending sessions. While a call waited, a local warning appeared. Deferred work resumed once. Withdrawal settled usage without publication or another call. Interrupted and oversized turns allowed the next summary.",
-    "fingerprint": "af28a6b729f46a922407b4542e1eb5f4266f18792b2f55cf244d47980ca26dcc"
+    "evidence": "With the released Trail 0.6.12 and synthetic inputs, three calls produced three turn summaries and two chapters. Repeated activity and expansion added no calls. The helper received 32 diagram labels in order without source. Local statuses advanced during a blocked call. A queued turn resumed once. Withdrawal settled late usage without publication. With the Trail source from PR 73, single Codex turns of 33 and 2,048 prompts each showed a local limit status. Only the next turn reached the fake provider. Editing the last prompt hid that result. Withdrawing member 2,048 removed the later turn in the index test.",
+    "fingerprint": "a7f8c4f7d60c70fbd14c3847a260e1531a927c22763b5f2e992d113001699856"
   },
   "history.import": {
     "assessment": "supported",
