@@ -1379,11 +1379,12 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             headline,
         )));
     }
+    let prompt = state.session_prompt(t);
     let sections = state
         .session_summary(t)
-        .and_then(|row| session_sections(state, row, &t.prompt));
+        .and_then(|row| session_sections(state, row, prompt));
     if sections.is_none() || state.slot(Some(t), S::SESSION_DETAIL_BODY_CARDS).is_some() {
-        let fallback = if sections.is_none() { &t.prompt } else { "" };
+        let fallback = if sections.is_none() { prompt } else { "" };
         let content = projected(state, Some(t), S::SESSION_DETAIL_BODY_CARDS, fallback);
         if !content.is_empty() {
             body.push_line("");

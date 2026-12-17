@@ -137,6 +137,7 @@ impl TuiState {
     pub fn enable_session_input(&mut self, allowed: bool) {
         self.allow_session_input = allowed;
         if !allowed {
+            self.prune_chats();
             self.reply = Reply::default();
             self.other_replies.clear();
         }
