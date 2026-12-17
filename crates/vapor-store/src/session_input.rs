@@ -96,6 +96,33 @@ impl VaporStore {
         send: &SendInput,
         now: u64,
     ) -> Result<(Receipt, Option<Vec<String>>)> {
+        if send.timing == Timing::Steer || send.steer_turn.is_some() {
+            return Err(Refusal::Unavailable);
+        }
+        self.record_input(send, now, false)
+    }
+
+    /// Reserve exactly one delivery attempt. Only the digest and receipt
+    /// persist. A correction can never be claimed by a later idle prompt.
+    pub fn reserve_steer(
+        &self,
+        send: &SendInput,
+        allowed: bool,
+        now: u64,
+    ) -> Result<(Receipt, bool)> {
+        if send.timing != Timing::Steer || !send.steer_turn.as_deref().is_some_and(request_id) {
+            return Err(Refusal::Unavailable);
+        }
+        self.record_input(send, now, allowed)
+            .map(|(receipt, fresh)| (receipt, fresh.is_some()))
+    }
+
+    fn record_input(
+        &self,
+        send: &SendInput,
+        now: u64,
+        allow_steer: bool,
+    ) -> Result<(Receipt, Option<Vec<String>>)> {
         let subject = &send.target.subject;
         let host = subject.host_id.as_str();
         let id = send.request_id.as_str();
@@ -121,6 +148,16 @@ impl VaporStore {
                     return Err(Refusal::Conflict);
                 }
                 phase_of(&row.get_string(1))?
+            } else if send.timing == Timing::Steer {
+                let phase = if allow_steer { "unknown" } else { "refused" };
+                tx.execute_cached(
+                    "INSERT INTO _vapor_session_input(host,request,subject,target,digest,expires,phase)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    &[host.into(), id.into(), encoded(subject)?.as_str().into(), encoded(&send.target)?.as_str().into(),
+                      digest.as_str().into(), now.into(), phase.into()],
+                )?;
+                previous = allow_steer.then(Vec::new);
+                phase_of(phase)?
             } else {
                 let key = encoded(subject)?;
                 let target = encoded(&send.target)?;
@@ -128,6 +165,7 @@ impl VaporStore {
                 let ttl = match send.timing {
                     Timing::Queue => 3600,
                     Timing::Reply => 15,
+                    Timing::Steer => return Err(Refusal::Unavailable),
                 };
                 let waiting = tx.query_cached(
                     "SELECT request FROM _vapor_session_input WHERE subject=?1 AND phase='queued' LIMIT ?2",
@@ -220,6 +258,7 @@ impl VaporStore {
                     request_id: id,
                     instance: target.instance.clone(),
                     binding: binding.clone(),
+                    steer_turn: None,
                     text,
                 }));
             }
@@ -281,6 +320,7 @@ mod tests {
             request_id: "a".repeat(32),
             prompt_revision: 1,
             timing: Timing::Queue,
+            steer_turn: None,
             text: "Keep  both examples".into(),
         }
     }
@@ -292,6 +332,42 @@ mod tests {
             provider: ProviderKind::Codex,
             payer: "codex:test".into(),
         }
+    }
+
+    // spec[verify session.live.steer]
+    #[test]
+    fn steering_never_enters_the_queue_and_cannot_replay() {
+        let db = VaporStore::open_in_memory("host").unwrap();
+        let mut send = input();
+        send.timing = Timing::Steer;
+        send.steer_turn = Some("5".repeat(32));
+        assert!(db.queue_input(&send, 10).is_err());
+        let (receipt, first) = db.reserve_steer(&send, true, 10).unwrap();
+        assert!(first);
+        assert_eq!(receipt.phase, Phase::OutcomeUnknown);
+        assert_eq!(db.reserve_steer(&send, true, 11).unwrap(), (receipt, false));
+        assert!(
+            db.claim_input(&send.target, &receiver(), 12, &|_| Ok(true))
+                .unwrap()
+                .is_none()
+        );
+        let done = SettleInput {
+            request_id: send.request_id.clone(),
+            observation: WrapperObservation::Submitted,
+        };
+        let accepted = db.settle_input(&send.target, &done).unwrap();
+        assert_eq!(accepted.phase, Phase::Submitted);
+        assert_eq!(
+            db.reserve_steer(&send, false, 13).unwrap(),
+            (accepted, false)
+        );
+        send.steer_turn = Some("6".repeat(32));
+        assert!(db.reserve_steer(&send, true, 14).is_err());
+        send.request_id = "b".repeat(32);
+        let (receipt, first) = db.reserve_steer(&send, false, 15).unwrap();
+        assert!(!first);
+        assert_eq!(receipt.phase, Phase::Refused);
+        assert_eq!(db.reserve_steer(&send, true, 16).unwrap(), (receipt, false));
     }
 
     #[test]

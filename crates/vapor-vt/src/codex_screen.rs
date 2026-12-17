@@ -507,6 +507,45 @@ pub(crate) fn has_empty_working_composer(lines: &[String]) -> bool {
     empty_working_pane(lines)
 }
 
+/// Codex can display Session ID alone or next to the model. Only read the
+/// complete footer directly under a ruled, empty working editor. A UUID
+/// printed in a message, pasted into the editor or clipped is insufficient.
+/// This extra layout never authorizes typing or pressing Enter.
+#[must_use]
+pub fn codex_working_session(lines: &[String]) -> Option<&str> {
+    let row = lines.iter().rposition(|l| l.starts_with(PROMPTS))?;
+    let [rule, status, rest @ ..] = &lines[row + 1..] else {
+        return None;
+    };
+    let status = status.strip_prefix(INDENT)?.trim_end();
+    let id = if model_footer(status) {
+        split_once_hint_sep(status)?.1.trim_start()
+    } else {
+        status
+    };
+    if id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        || !rule.starts_with("────────")
+        || !is_decorative(rule)
+        || row == 0
+        || !is_decorative(&lines[row - 1])
+        || !rest.iter().all(|line| {
+            is_blank(line) || shortcut_footer(line.trim(), false) || warning_footer(line.trim())
+        })
+        || split_side_panes(lines).is_some()
+        || !empty_working_pane(&lines[..=row])
+    {
+        return None;
+    }
+    Some(id)
+}
+
 /// The editor holds a draft and no turn is in progress, across single-pane and side-pane layouts.
 pub(crate) fn shows_draft(lines: &[String]) -> bool {
     if let Some((left, right, _)) = split_side_panes(lines) {
@@ -1345,6 +1384,29 @@ mod tests {
 
     fn above(rows: &str, editor: &str) -> Reading {
         read(&lines(&format!("{rows}\n\n{editor}")))
+    }
+
+    // spec[verify session.live.steer]
+    #[test]
+    fn session_id_is_bound_to_a_clear_working_footer() {
+        let id = "01a28404-f545-7761-bf65-e9c6d446bbd1";
+        let editor = RULED.replace("GPT-6.2-Astra high · ~/work", id);
+        let live = format!("• Working (2s • esc to interrupt)\n{editor}");
+        assert_eq!(codex_working_session(&lines(&live)), Some(id));
+        let with_model = live.replace(id, &format!("gpt-5.4 default · {id}"));
+        assert_eq!(codex_working_session(&lines(&with_model)), Some(id));
+        for blocked in [
+            with_model.replace("default", "unknown"),
+            format!("{id}\n{RULED}"),
+            editor,
+            live.replace("Ask Codex to do anything", id),
+            live.replace(id, &id[..35]),
+            format!("{live}\n  2. Allow"),
+            format!("{live}\n  {id}"),
+            live.replace("› Ask Codex to do anything", "› 1. Allow"),
+        ] {
+            assert_eq!(codex_working_session(&lines(&blocked)), None, "{blocked}");
+        }
     }
 
     #[test]
