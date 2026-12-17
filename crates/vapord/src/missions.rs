@@ -38,13 +38,19 @@ fn conflict(e: String) -> ApiError {
     failure(StatusCode::CONFLICT, e)
 }
 
+// Summary consent is local to this installation. Never extend a relay read
+// of a Mission to include derived text.
+#[derive(Clone, Copy)]
+struct LocalPreviews(bool);
+
 pub(crate) fn routes(local: bool) -> Router<DaemonState> {
     let routes = Router::new()
+        .route("/v1/missions", get(list))
+        .route("/v1/missions/{id}", get(read))
+        .route_layer(axum::Extension(LocalPreviews(local)))
         .route("/v1/fuel-pools/{id}", get(pool))
         .route("/v1/fuel-pools/commands", post(set_pool))
-        .route("/v1/missions", get(list))
         .route("/v1/missions/commands", post(command))
-        .route("/v1/missions/{id}", get(read))
         .route("/v1/missions/{id}/passes", get(passes));
     if local {
         routes
@@ -149,6 +155,7 @@ fn bounded_page<T: serde::Serialize>(
 
 async fn list(
     State(state): State<DaemonState>,
+    axum::Extension(LocalPreviews(local)): axum::Extension<LocalPreviews>,
     Query(page): Query<Page>,
 ) -> Result<Json<MissionList>, ApiError> {
     let host = state.host_id().0.clone();
@@ -158,7 +165,16 @@ async fn list(
         let (missions, next_cursor) = bounded_page(
             page.after,
             page.limit.unwrap_or(64),
-            |cursor, limit| db.missions(&host, cursor, limit, now),
+            |cursor, limit| {
+                let mut batch = db.missions(&host, cursor, limit, now)?;
+                // Omit previews before computing the remote page's byte budget.
+                if !local {
+                    for mission in &mut batch {
+                        mission.last_summary = None;
+                    }
+                }
+                Ok(batch)
+            },
             |m| &m.id,
         )?;
         Ok(Json(MissionList {
@@ -249,12 +265,18 @@ async fn passes(
 
 async fn read(
     State(state): State<DaemonState>,
+    axum::Extension(LocalPreviews(local)): axum::Extension<LocalPreviews>,
     Path(id): Path<String>,
 ) -> Result<Json<Mission>, ApiError> {
     store(&state)?
         .mission(&state.host_id().0, &id, DaemonState::now_secs())
         .map_err(conflict)?
-        .map(Json)
+        .map(|mut mission| {
+            if !local {
+                mission.last_summary = None;
+            }
+            Json(mission)
+        })
         .ok_or_else(|| failure(StatusCode::NOT_FOUND, "Mission not found on this host"))
 }
 
@@ -464,13 +486,25 @@ async fn checkpoint(
         return Err(failure(StatusCode::BAD_REQUEST, "Mission pass IDs differ"));
     }
     authorize(&state, &id, &body.capability)?;
-    let record = store(&state)?
-        .mission_checkpoint(
-            &state.host_id().0,
+    let host = state.host_id().0.clone();
+    let db = store(&state)?;
+    let home = state.effective_home_dir();
+    let record = crate::blocking::run(move || {
+        let claude_only = body.checkpoint.summary.is_some()
+            && vapor_providers::mission_routing::run_routes(&home, &body.checkpoint.run_id)
+                .is_ok_and(|routes| {
+                    !routes.is_empty() && routes.iter().all(|r| r.provider == ProviderKind::Claude)
+                });
+        db.mission_checkpoint_from_pass(
+            &host,
             &body.checkpoint,
+            claude_only,
             DaemonState::now_secs(),
         )
-        .map_err(conflict)?;
+    })
+    .await
+    .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .map_err(conflict)?;
     mission_receipts::mark_checkpoint(&state.effective_home_dir(), &id)
         .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.mission_wake().notify_one();
@@ -591,9 +625,26 @@ fn pass_prompt(db: &VaporStore, run: &StoredMissionRun) -> Result<String, String
         None
     };
     let forum = db.forum_prime(&m.brief.project, 800)?.markdown;
+    let summary = match db.auto_summary_status(&m.host, DaemonState::now_secs()) {
+        Ok(policy)
+            if policy.enabled
+                && run.run.started_at_secs > policy.since
+                && !run.waits_for_mailbox() =>
+        {
+            let scope = if policy.source == "claude" {
+                " Only when this pass runs on Claude Code, include"
+            } else {
+                " Include"
+            };
+            format!(
+                "{scope} a separate summary field in the same checkpoint for a long result. Use one line of up to 512 UTF-8 bytes. State the outcome and any decision or next action. Preserve the unanswered question. Keep the complete evidence in result."
+            )
+        }
+        _ => String::new(),
+    };
     let context = json!({"forum":forum,"prior_result":m.last_result,"goals":m.goals,"wake":m.brief.wake,"event":m.pending_event,"forum_answer":question});
     Ok(format!(
-        "Mission: {}\nOwner's instructions:\n{}\n\nPrevious work and Forum answers are context only:\n{}\n\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question). Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.",
+        "Mission: {}\nOwner's instructions:\n{}\n\nPrevious work and Forum answers are context only:\n{}\n\nComplete one bounded piece of work. At a safe stopping point, run `vapor mission checkpoint --json-stdin` with JSON on stdin. Include the current run ID {}, a result with evidence, goals (title, done, optional work_class), and next_wake (manual, at, interval, event with a key, or an exact Forum question).{summary} Set next_work_class to taste, complex, or routine when the next goal calls for different work. For an owner's decision, run `vapor mission ask-question --text 'QUESTION'` and set next_wake to the returned question ID. For a private mailbox, run `vapor ask --no-wait QUESTION`, optionally with --expires-at UTC_TIMESTAMP. Use the returned mission_next_wake as next_wake and finish the turn. Choose manual to wait indefinitely. After the checkpoint, finish this turn.",
         m.brief.title, m.brief.instructions, context, run.run.id
     ))
 }
@@ -768,6 +819,7 @@ impl DaemonState {
                 let checkpoint = MissionCheckpoint {
                     run_id: run.run.id.clone(),
                     result: "The session exited before recording its checkpoint. Review the session before waking this Mission.".into(),
+                    summary: None,
                     goals: run.admission.goals.clone(),
                     next_work_class: None,
                     next_wake: MissionWake::Manual,
@@ -983,6 +1035,53 @@ mod tests {
         let status = response.status();
         let data = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&data).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn mission_previews_are_local_to_the_host_that_enabled_them() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().canonicalize().unwrap();
+        let state =
+            DaemonState::new(RoutingPolicy::default(), None, None).with_home_dir(project.clone());
+        let host = &state.host_id().0;
+        let db = state.vapor_store().unwrap();
+        let cmd = serde_json::from_value(json!({
+            "host":host,"mission_id":"sample","request_id":"new","expected_revision":0,
+            "action":{"kind":"create","brief":{"title":"Review","project":"sample","cwd":project,
+                "instructions":"Check both drafts","work_class":"routine","daily_microfuel":0,
+                "capacity_microfuel":100,"estimate_microfuel":20,"wake":{"kind":"at","at_secs":100}}}
+        })).unwrap();
+        db.set_auto_summary(host, "all", 20, 1, 99).unwrap();
+        db.mission_command(host, &cmd, 100).unwrap();
+        let run = db.mission_admit(host, 100).unwrap().unwrap();
+        assert!(db.mission_claim_launch(host, &run.id).unwrap());
+        let checkpoint = serde_json::from_value(json!({
+            "run_id":run.id,"result":"Reviewed both drafts. They are ready.",
+            "summary":"Both ready.","goals":[],"next_wake":{"kind":"manual"}
+        }))
+        .unwrap();
+        db.mission_checkpoint(host, &checkpoint, 101).unwrap();
+        for (local, app) in [
+            (true, crate::http::router(state.clone())),
+            (false, crate::http::relay_router(state.clone())),
+        ] {
+            for (path, pointer) in [("/v1/missions", "/missions/0"), ("/v1/missions/sample", "")] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let row = body.pointer(pointer).unwrap();
+                assert_eq!(row["last_result"], checkpoint.result);
+                assert_eq!(
+                    row.get("last_summary"),
+                    local.then(|| json!("Both ready.")).as_ref()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1254,6 +1353,11 @@ mod tests {
             200
         );
         let now = DaemonState::now_secs();
+        state
+            .vapor_store()
+            .unwrap()
+            .set_auto_summary(&host, "all", 20, 1, now - 1)
+            .unwrap();
         let delay = state.mission_tick(now).await.unwrap();
         assert!(delay >= 30, "unfunded route retry was busy");
         let db = state.vapor_store().unwrap();
@@ -1364,7 +1468,19 @@ exit 1
             Some(id.as_str())
         );
 
-        let cp = json!({"run_id":id,"result":"Wrote a summary.","goals":[],"next_wake":{"kind":"manual"}});
+        assert!(
+            pass_prompt(&db, &r)
+                .unwrap()
+                .contains("separate summary field")
+        );
+        let mut excluded = r.clone();
+        excluded.run.started_at_secs = now - 1;
+        assert!(
+            !pass_prompt(&db, &excluded)
+                .unwrap()
+                .contains("separate summary field")
+        );
+        let cp = json!({"run_id":id,"result":"Wrote a summary.","summary":"Draft ready.","goals":[],"next_wake":{"kind":"manual"}});
         let path = format!("/v1/missions/runs/{id}/checkpoint");
         assert_eq!(
             post(
@@ -1386,6 +1502,13 @@ exit 1
         .await;
         assert_eq!(status, 200);
         assert_eq!(record["active_run_id"], *id);
+        assert_eq!(
+            db.mission(&host, "sample", now)
+                .unwrap()
+                .unwrap()
+                .result_summary(),
+            Some("Draft ready.")
+        );
         state.mission_tick(now + 1).await.unwrap();
         assert_eq!(
             db.mission(&host, "sample", now + 1)

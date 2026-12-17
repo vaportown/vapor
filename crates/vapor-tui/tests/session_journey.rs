@@ -4014,6 +4014,7 @@ fn launch_grid_reflows_from_menu_to_cells_without_changing_the_target() {
     assert_eq!(state.selected_task().unwrap().id, "b");
 }
 
+// spec[verify summary.mission.replies]
 #[test]
 fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
     let mut state = TuiState::new(
@@ -4046,7 +4047,13 @@ fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
         assert!(preview.contains(text), "{text} missing from {preview}");
     }
     assert!(!preview.contains("Detail."));
-    click_label(&mut state, &preview, "Show result");
+    state.missions[0].last_summary = Some("Sources verified. Which source should we keep?".into());
+    let concise = checkpoint(&state, 62, "result-summary.svg");
+    assert!(
+        concise.contains("Sources verified.") && concise.contains("Which source should we keep?")
+    );
+    assert!(concise.contains("✦") && !concise.contains("Excerpt") && !concise.contains("Detail."));
+    click_label(&mut state, &concise, "Show result");
     let opened = checkpoint(&state, 62, "result-open.svg");
     assert!(
         opened.contains("Detail.") && opened.contains("Collapse"),
@@ -4060,7 +4067,13 @@ fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
     );
     state.handle_key(KeyCode::Char('x'));
     assert_eq!(state.page_scroll.get(), 0);
-    assert_eq!(checkpoint(&state, 62, "result-return.svg"), preview);
+    assert_eq!(checkpoint(&state, 62, "result-return.svg"), concise);
+    state.handle_key(KeyCode::Char('x'));
+    state.handle_key(KeyCode::End);
+    state.missions[0].last_summary = None;
+    assert_eq!(checkpoint(&state, 30, "result-reading.svg"), end);
+    state.handle_key(KeyCode::Char('x'));
+    assert_eq!(checkpoint(&state, 62, "result-withdrawn.svg"), preview);
     state.handle_key(KeyCode::Char('x'));
     state.missions[0].last_result = Some(format!("Review paused.\n{}", "Private. ".repeat(240)));
     let revised = checkpoint(&state, 62, "result-replaced.svg");

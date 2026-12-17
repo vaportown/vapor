@@ -93,6 +93,9 @@ pub struct Mission {
     pub balance_microfuel: i64,
     pub goals: Vec<MissionGoal>,
     pub last_result: Option<String>,
+    /// Read projection only. Never copy derived text into the scheduling ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_summary: Option<String>,
     pub active_run_id: Option<String>,
     pub pending_wake: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,7 +104,25 @@ pub struct Mission {
     pub pending_event: Option<MissionEvent>,
 }
 
+pub fn usable_summary<'a>(text: &'a str, result: &str) -> Option<&'a str> {
+    let text = text.trim();
+    (!text.is_empty()
+        && text.len() <= 512
+        && text.len() < result.trim().len()
+        && !text.starts_with("Excerpt · ")
+        && !text.starts_with("Summary unavailable.")
+        && text != "The first turn has no generated summary."
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+    .then_some(text)
+}
+
 impl Mission {
+    pub fn result_summary(&self) -> Option<&str> {
+        usable_summary(self.last_summary.as_deref()?, self.last_result.as_deref()?)
+    }
+
     pub fn pass_work_class(&self) -> WorkClass {
         self.next_work_class.unwrap_or(self.brief.work_class)
     }
@@ -156,6 +177,9 @@ pub struct MissionCommand {
 pub struct MissionCheckpoint {
     pub run_id: String,
     pub result: String,
+    /// The agent can supply a short account in the same pass as the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub goals: Vec<MissionGoal>,
     pub next_wake: MissionWake,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +235,26 @@ pub struct SpareCapacity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_summaries_are_shorter_single_lines_of_generated_text() {
+        let result = "A".repeat(2048);
+        for invalid in [
+            "  ",
+            "a\nb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "Excerpt · ok",
+            "Summary unavailable. Turn failed.",
+            "The first turn has no generated summary.",
+            &"é".repeat(257),
+        ] {
+            assert_eq!(usable_summary(invalid, &result), None);
+        }
+        assert_eq!(usable_summary("No change", "No change"), None);
+        assert_eq!(usable_summary("  Complete.  ", &result), Some("Complete."));
+        assert!(usable_summary(&"é".repeat(256), &result).is_some());
+    }
 
     const NO_ARGUMENTS: [&str; 5] = ["wake", "pause", "resume", "end", "disable_spare_capacity"];
 

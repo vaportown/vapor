@@ -350,6 +350,7 @@ pub(crate) struct MissionPage {
     id: String,
     instructions: String,
     result: Option<String>,
+    summary: Option<String>,
     source: bool,
     workflow_hint: bool,
     pub(crate) brief: Document,
@@ -404,6 +405,7 @@ impl MissionReading {
             page.host == mission.host
                 && page.id == mission.id
                 && page.result == mission.last_result
+                && page.summary == mission.last_summary
                 && page.excerpt.is_some()
         });
         if matches {
@@ -478,6 +480,7 @@ impl MissionReading {
             } else if page.source == self.source.get()
                 && page.instructions == mission.brief.instructions
                 && page.result == mission.last_result
+                && page.summary == mission.last_summary
             {
                 return Arc::clone(page);
             }
@@ -495,12 +498,20 @@ impl MissionReading {
             }
         };
         let latest = mission.last_result.as_deref().map(read);
-        let excerpt = latest.as_ref().and_then(mission_excerpt);
+        // spec[impl summary.mission.replies]
+        // A preview can change while someone is reading the same original.
+        let excerpt = latest.as_ref().and_then(|doc| {
+            mission
+                .result_summary()
+                .map(source_text)
+                .or_else(|| mission_excerpt(doc))
+        });
         let page = Arc::new(MissionPage {
             host: mission.host.clone(),
             id: mission.id.clone(),
             instructions: mission.brief.instructions.clone(),
             result: mission.last_result.clone(),
+            summary: mission.last_summary.clone(),
             source,
             workflow_hint: !mission_links(mission).is_empty(),
             brief: read(&mission.brief.instructions),

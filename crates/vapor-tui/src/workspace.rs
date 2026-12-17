@@ -1490,7 +1490,12 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         let result_start = content.rows;
         if let Some(result) = &page.latest {
             if let Some(excerpt) = page.excerpt.as_ref().filter(|_| !reading.expanded.get()) {
-                content.append(wrap(heading("Latest result · Excerpt", MUTED)));
+                let label = if m.result_summary().is_some() {
+                    "✦ Latest result"
+                } else {
+                    "Latest result · Excerpt"
+                };
+                content.append(wrap(heading(label, MUTED)));
                 content.append(wrap(excerpt.lines().map(Line::raw).collect::<Vec<_>>()));
             } else {
                 content.append(wrap(heading("Latest result", MUTED)));
