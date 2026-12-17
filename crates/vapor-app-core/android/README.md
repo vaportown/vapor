@@ -17,6 +17,8 @@ Tap **Add item** to enter a title. To give a friend the design, tap **Share**, r
 
 In long lists, drag the scroll thumb to move quickly. When you return from an item or refresh a space, Apps keeps the same row in view if it still exists.
 
+In a shared post, Apps keeps your place as other posts arrive or you change a favorite. If someone edits the post, Apps shows the revision from the top.
+
 ## Share a space
 
 1. Tap **Shared spaces**, choose **Sign in**, approve the code at vapor.town, and return to Apps.

@@ -25,6 +25,7 @@ import town.vapor.apps.FixtureSpaces
 import town.vapor.apps.appFilename
 import town.vapor.apps.command
 import town.vapor.apps.compact
+import town.vapor.apps.restoreAfterLayout
 import org.json.JSONObject
 import town.vapor.apps.rows
 import uniffi.vapor_app_core.SurfaceException
@@ -130,6 +131,8 @@ private fun View.texts(): List<TextView> = when (this) {
 
 private fun Activity.allText() = window.decorView.texts()
 
+private fun Activity.reader() = findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ScrollView
+
 private fun Activity.press(label: String) {
     val button = allText().filterIsInstance<Button>().single { it.text.toString() == label }
     check(button.performClick())
@@ -137,6 +140,12 @@ private fun Activity.press(label: String) {
 
 private fun Activity.enter(hint: String, value: String) {
     allText().filterIsInstance<EditText>().single { it.hint.toString() == hint }.setText(value)
+}
+
+private fun Instrumentation.main(action: () -> Unit) {
+    var result: Result<Unit>? = null
+    runOnMainSync { result = runCatching(action) }
+    checkNotNull(result).getOrThrow()
 }
 
 // Render real rows in the offline activity. A changed snapshot can insert a new
@@ -162,11 +171,6 @@ internal fun Instrumentation.verifyScrolling(activity: NativeAppsActivity) {
         }
     }
     fun list() = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ListView
-    fun main(action: () -> Unit) {
-        var result: Result<Unit>? = null
-        runOnMainSync { result = runCatching(action) }
-        checkNotNull(result).getOrThrow()
-    }
     fun frame(action: () -> Unit) {
         val drawn = CountDownLatch(1)
         main {
@@ -184,6 +188,29 @@ internal fun Instrumentation.verifyScrolling(activity: NativeAppsActivity) {
         check(drawn.await(10, TimeUnit.SECONDS)) { "The Android list did not draw" }
     }
 
+    // Back can replace a refreshed reader before its first layout. Only the
+    // mounted reader may restore, and its next layout must respect user input.
+    var stale = 0
+    var restored = 0
+    frame {
+        activity.screen("Leaving", activity::home)
+        val leaving = activity.reader()
+        check(leaving.isAttachedToWindow && !leaving.isLaidOut)
+        leaving.restoreAfterLayout { stale++; 80 }
+        activity.screen("Reading", activity::home)
+        check(!leaving.isAttachedToWindow)
+        activity.text("Page notes\n".repeat(100))
+        activity.reader().restoreAfterLayout { restored++; 680 }
+    }
+    frame {
+        check(activity.reader().scrollY == 680)
+        activity.reader().scrollTo(0, 270)
+        activity.text("End of notes")
+    }
+    main {
+        check(stale == 0) { "Detached reader ran $stale restores" }
+        check(restored == 1 && activity.reader().scrollY == 270)
+    }
     frame { show(false) }
     frame {
         check(displayed.size in 1..100 && 999 !in displayed)
@@ -247,13 +274,14 @@ internal fun Instrumentation.verifyScrolling(activity: NativeAppsActivity) {
     main { activity.press("Back") }
 }
 
-private fun Activity.await(label: String) {
+private fun Activity.await(label: String, replacing: View? = null) {
     val ready = CountDownLatch(1)
     runOnUiThread {
         val observer = window.decorView.viewTreeObserver
         val listener = object : ViewTreeObserver.OnGlobalLayoutListener {
             override fun onGlobalLayout() {
-                if (allText().filterIsInstance<Button>().any { it.text.toString() == label }) {
+                if (replacing?.isAttachedToWindow != true &&
+                    allText().filterIsInstance<Button>().any { it.isLaidOut && it.text.toString() == label }) {
                     observer.removeOnGlobalLayoutListener(this)
                     ready.countDown()
                 }
@@ -263,6 +291,61 @@ private fun Activity.await(label: String) {
         listener.onGlobalLayout()
     }
     check(ready.await(15, TimeUnit.SECONDS)) { "Missing screen control $label" }
+}
+
+// spec[verify shared-space.reader] spec[verify shared-space.access]
+// Returning to the foreground runs the same read as the periodic refresh.
+internal fun Instrumentation.verifyPostRefresh(activity: Activity) = with(activity) {
+    val fake = FixtureSpaces
+    val note = "Page notes\n".repeat(100)
+    fun detail(change: (JSONObject) -> Unit = {}) {
+        fake.changeDetail = { space ->
+            space.getJSONArray("items").getJSONObject(0).put("note", note)
+            change(space)
+        }
+    }
+    fun refresh(label: String = "Favorite", change: (JSONObject) -> Unit) {
+        lateinit var old: ScrollView
+        main {
+            old = reader()
+            old.scrollTo(0, 680)
+            check(old.scrollY == 680)
+            callActivityOnPause(activity)
+            detail(change)
+            callActivityOnResume(activity)
+        }
+        await(label, replacing = old)
+    }
+    try {
+        await("Next read · Alex")
+        detail()
+        main { press("Next read · Alex") }
+        await("Favorite")
+        refresh { space ->
+            val posts = space.getJSONArray("items")
+            posts.put(JSONObject(posts.getJSONObject(0).toString()).put("id", fake.missing).put("title", "Another book"))
+        }
+        main { check(reader().scrollY == 680) { "The open post moved to ${reader().scrollY}" } }
+        for ((button, next) in listOf("Favorite" to "Remove favorite", "Remove favorite" to "Favorite")) {
+            main { press(button) }
+            await(next)
+            main { check(reader().scrollY == 680) { "$button moved the open post to ${reader().scrollY}" } }
+        }
+        refresh { it.getJSONArray("items").getJSONObject(0).put("note", "Revised\n$note") }
+        main { check(reader().scrollY == 0 && allText().any { it.text.startsWith("Revised") }) }
+        refresh { space ->
+            space.put("generation", fake.missing)
+            space.getJSONArray("items").getJSONObject(0).put("note", "Revised\n$note")
+        }
+        main { check(reader().scrollY == 0) }
+        refresh("Open spaces") { it.getJSONArray("members").remove(0) }
+        main { check(allText().none { it.text.contains("Page notes") }) }
+    } finally {
+        fake.changeDetail = null
+    }
+    main { press("Open spaces") }
+    await("Book club")
+    main { press("Book club") }
 }
 
 // spec[verify shared-space.copy.empty]
@@ -330,6 +413,7 @@ private fun Instrumentation.verifySpaces(activity: Activity) = with(activity) {
         press("Post")
     }
     arrive("Retry") { press("Retry") }
+    verifyPostRefresh(activity)
     arrive("Next read · Alex") { press("Next read · Alex") }
     val address = "vapor://spaces/${fake.room}/items/${fake.item}"
     arrive("Favorite") {
