@@ -289,8 +289,10 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
             sections[0],
         );
     } else {
-        let mut cursor =
-            ListState::default().with_selected(Some(state.page_selection.min(entries.len() - 1)));
+        let mut cursor = state
+            .lists
+            .catalog
+            .cursor(state.page_selection, entries.len(), catalog);
         frame.render_stateful_widget(
             List::new(entries)
                 .block(block("Workspace pages"))
@@ -331,10 +333,13 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
                 if p.enabled { "Enabled" } else { "Disabled" }
             ))
         });
-        let mut cursor = ListState::default()
-            .with_selected(Some(state.lifecycle_selection.min(state.plugins.len() - 1)));
         let border = block("Lifecycle plugins");
         let body = border.inner(sections[1]);
+        let mut cursor =
+            state
+                .lists
+                .lifecycle
+                .cursor(state.lifecycle_selection, state.plugins.len(), body);
         frame.render_stateful_widget(
             List::new(hooks)
                 .block(border)
@@ -454,7 +459,11 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                         })
                     })
                     .collect();
-                let mut cursor = ListState::default().with_selected(Some(state.menu_selection));
+                let body = block(title).inner(rect);
+                let mut cursor = state
+                    .lists
+                    .menu
+                    .cursor(state.menu_selection, items.len(), body);
                 frame.render_stateful_widget(
                     List::new(rows)
                         .block(block(title))
@@ -463,7 +472,6 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                     rect,
                     &mut cursor,
                 );
-                let body = block(title).inner(rect);
                 state.document(frame, Pane::Menu, body, cursor.offset(), items.len());
                 for (i, index) in (cursor.offset()..items.len())
                     .take(usize::from(body.height))
@@ -1026,6 +1034,7 @@ struct SessionLayout<'a> {
     detail: Option<Rect>,
     columns: usize,
     first: usize,
+    last: usize,
     count: usize,
     lines: Vec<(Rect, SessionLine<'a>)>,
 }
@@ -1060,6 +1069,7 @@ impl<'a> SessionLayout<'a> {
             }),
             columns: 1,
             first: 0,
+            last: 0,
             count: 0,
             lines: Vec::new(),
         };
@@ -1077,11 +1087,11 @@ impl<'a> SessionLayout<'a> {
         };
         layout.columns = usize::from(cols).min(largest.max(1));
         let mut y = 0usize;
-        let mut offset = 0usize;
         let mut positions = Vec::new();
-        let mut starts = Vec::new();
+        let mut bands = Vec::new();
+        let mut selected = usize::MAX;
+        let mut needed = 0;
         for section in &state.sessions.sections {
-            starts.push(y);
             positions.push((
                 y,
                 inner.x,
@@ -1089,8 +1099,11 @@ impl<'a> SessionLayout<'a> {
                 SessionLine::Section(&section.title),
             ));
             y += 1;
-            for band in section.rows.chunks(layout.columns) {
-                starts.push(y);
+            for (index, band) in section.rows.chunks(layout.columns).enumerate() {
+                // A section heading belongs to its first row. It cannot be
+                // the only thing to disappear on a wheel gesture.
+                let start = if index == 0 { y - 1 } else { y };
+                bands.push((layout.count + index * layout.columns, start));
                 let mut height = 0;
                 for (i, row) in band.iter().enumerate() {
                     let edge = |index: usize| {
@@ -1118,20 +1131,39 @@ impl<'a> SessionLayout<'a> {
                     height = height.max(count);
                 }
                 if band.iter().any(|r| r.selected) {
-                    let first = (y + height)
+                    selected = bands.len() - 1;
+                    needed = (y + height)
                         .saturating_sub(usize::from(inner.height))
                         .min(y);
-                    offset = starts[starts.partition_point(|start| *start < first)];
                 }
                 y += height;
             }
             layout.count += section.rows.len();
         }
+        // Showing the last title need not show its activity or summary.
+        // Find the first complete band that fits the entire tail, using the
+        // same line geometry for the thumb, movement and subsequent draws.
+        let offset = if bands.is_empty() {
+            0
+        } else {
+            let bottom = y.saturating_sub(usize::from(inner.height));
+            let last = bands
+                .partition_point(|&(_, top)| top < bottom)
+                .min(bands.len() - 1);
+            let first = bands
+                .partition_point(|&(_, top)| top < needed)
+                .min(selected);
+            let wanted = state.lists.sessions.get();
+            let anchor = bands
+                .partition_point(|&(index, _)| index <= wanted)
+                .saturating_sub(1);
+            let current = anchor.clamp(first, last.min(selected));
+            layout.first = bands[current].0;
+            layout.last = bands[last].0;
+            bands[current].1.max(needed)
+        };
         for (y, x, width, line) in positions {
             if y < offset || y - offset >= usize::from(inner.height) {
-                if y < offset && matches!(line, SessionLine::Title(_)) {
-                    layout.first += 1;
-                }
                 continue;
             }
             let row = inner.y + (y - offset) as u16;
@@ -1237,13 +1269,16 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             .iter()
             .filter(|(_, line)| matches!(line, SessionLine::Title(_)))
             .count();
+        if visible != 0 {
+            state.lists.sessions.set(layout.first);
+        }
         state.track(
             frame,
             Pane::Sessions,
             inner,
-            layout.first,
+            layout.first..layout.first + visible,
             layout.count,
-            visible,
+            layout.last,
         );
         for (cell, line) in layout.lines {
             frame.render_widget(line.render(state, cell.width), cell);
@@ -1607,7 +1642,11 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             _ => Modifier::empty(),
         }))
     });
-    let mut selection = ListState::default().with_selected(Some(state.mission_selection));
+    let mut selection =
+        state
+            .lists
+            .missions
+            .cursor(state.mission_selection, state.missions.len(), body);
     frame.render_stateful_widget(
         List::new(rows)
             .block(border)

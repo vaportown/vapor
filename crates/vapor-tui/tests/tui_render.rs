@@ -628,7 +628,8 @@ fn pool_pages_clamp_each_pane_and_the_wheel_in_the_header_picks_the_right_table(
     pool.accounts = (0..42)
         .map(|i| {
             let mut row = pool.accounts[0].clone();
-            row.id = AccountId(format!("demo-{i}"));
+            row.id = AccountId(format!("demo-{i:02}"));
+            row.label = format!("Row {i:02}");
             row
         })
         .collect();
@@ -636,8 +637,42 @@ fn pool_pages_clamp_each_pane_and_the_wheel_in_the_header_picks_the_right_table(
     let mut state = TuiState::new(pool, GraphicsMode::UnicodeTruecolor, "Desk", "Local");
     let mut terminal = Terminal::new(TestBackend::new(160, 22)).unwrap();
     terminal.draw(|f| draw_frame(f, &state)).unwrap();
+    let rows = |term: &Terminal<TestBackend>| {
+        term.backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    let first = rows(&terminal);
+    assert!(first.contains("Row 00"));
     state.handle_key(KeyCode::PageDown);
     assert!(state.selected_account > 1 && state.selected_account < 20);
+    terminal.draw(|f| draw_frame(f, &state)).unwrap();
+    let page = rows(&terminal);
+    assert!(!page.contains("Row 00"));
+    assert!(page.contains(&format!("Row {:02}", state.selected_account)));
+    state.handle_key(KeyCode::PageUp);
+    terminal.draw(|f| draw_frame(f, &state)).unwrap();
+    assert_eq!(rows(&terminal), first);
+    let down = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 7,
+        row: 6,
+        modifiers: KeyModifiers::NONE,
+    };
+    state.handle_mouse(down);
+    terminal.draw(|f| draw_frame(f, &state)).unwrap();
+    assert!(!rows(&terminal).contains("Row 00"));
+    // Clicking the top row selects the row that actually scrolled into place.
+    state.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: 7,
+        row: 5,
+        ..down
+    });
+    assert_eq!(state.selected_account, 1);
     state.handle_key(KeyCode::End);
     assert_eq!(state.selected_account, 41);
     state.handle_mouse(MouseEvent {

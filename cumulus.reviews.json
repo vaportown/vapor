@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Against Vapor 402da9db, vlint 0.10.0 native-apps passed from an empty library through a signed design review and an empty second installation. Inspected command.rs, local_apps, the preview and release signing in vapor-store and the no-clobber file writer. The round-trip tests kept the private item and local name across an update. The suggestion contained only the selected layout change.",
-    "fingerprint": "a0932fd0bb3dceda1170d3dd995c117f85fd64a83af3c664ce800baaaad4cdfa"
+    "date": "2026-12-17",
+    "evidence": "Replayed native-apps with vlint 0.10.0 against the 0.7.47 workspace. The preview and the second installation kept the private title out of the signed file. The tests verified signature rejection, copying selected properties only, retaining items and favorites, and wheel and page movement in the library, cards and history. The new viewport controls choose a row without accepting a design or writing a file.",
+    "fingerprint": "1b3b6f5e30ac70ba39ba4793eab1d2e6fc9a25a48c2f30382bfcdfbd1793c3b2"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -170,7 +170,7 @@
   "health.approval-retention": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
+    "evidence": "In the 0.7.48 recovery patch, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
     "fingerprint": "2626d28ae6ce617b34c18bb55343ececd96f52411987cf2775ef669da2ccf107"
   },
   "health.approval-route": {
@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "A cleared editor stayed unconfirmed. A question took priority then restored the warning, and a late matching response confirmed delivery without a second paste. Private 0.7.47 replays with three clients saw two limits, two recaps and one follow-up after an outage. A tool, unanswered form or unknown event before the second limit withheld review. Tests checked missing request times, error rates, saved context and a regression with 21 matches per build.",
-    "fingerprint": "743025e3e005c6665af6a13e3298f8aad5620f562b1d831831f6df415cb775de"
+    "evidence": "A cleared editor stayed unconfirmed. A question took priority then restored the warning, and a late matching response confirmed delivery without a second paste. Private replays with three clients saw two limits, two recaps and one follow-up after an outage. A tool, unanswered form or unknown event before the second limit withheld review. Tests checked missing request times, error rates, saved context and a regression with 21 matches per build. The exact interrupted_recap line protects the review transfer. Removing it broke the claim in the edit test.",
+    "fingerprint": "2199ec325d0549d51519207b2a3e1d91971a9942f769845c9f050623d38bc6b9"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -326,7 +326,7 @@
   "mission.checkpoint": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
+    "evidence": "In the 0.7.48 recovery patch, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
     "fingerprint": "3303732d2580ecb03e81370391fa9c992ef7a9bd5872de6f90442149a6ad94de"
   },
   "mission.commands": {
@@ -440,8 +440,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed the reader on ffc0889c with the latest compact panel changes. Only a painted Links choice can confirm a link. Notes still requires the original host, subject and opaque note ID, with a metadata-only list. All 127 session journeys passed, including the compact editor, same-note retry, 1 MiB escaped transcript, recovery after session removal and scroll without changing the insertion point. The host suite on ffc0889c checked wrong-subject and agent refusal, per-host metadata, removal and the privacy of the shared tab.",
-    "fingerprint": "94389bd621f37d7dd92895e8de091bdfc76acdea7cd61773f7b4a8ef7639ed1f"
+    "evidence": "Reviewed the panel reader and host checks on the 0.7.47 workspace. Wheel and page actions now use the painted rows. Open and save still require the original subject and note ID. The workspace tests covered metadata-only pagination across hosts, a long meeting saved twice then opened and removed, a wrong subject, agent access denial, and a 1 MiB escaped transcript. A scrolled draft kept its original text and caret.",
+    "fingerprint": "48dc68c52f448132f20853fa46b7f43cd2b2ccdc0f51bdcbe0e736931ae26180"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -536,7 +536,7 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
+    "evidence": "In the 0.7.48 recovery patch swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
     "fingerprint": "abc8b3801e969dc43a45977cdd3c09c35db37b012141e00623df0130ddb0f3df"
   },
   "rotation.opus": {
@@ -548,13 +548,13 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
+    "evidence": "In the 0.7.48 recovery patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
     "fingerprint": "a21cc48e7ac90bf82ae254e10346470952ad0293bd22a7dcd5bf2dba8b73c95b"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "For 0.7.47 I compared the three spawn directories and replayed a repeated lease, a reset and a new harness. A harness added between the failed lease and the wait notice used to be missed. Capturing the pool before selection made that case and an arrival after the notice switch once, keeping the pane. An unchanged pool and a failed lookup preserved the last sample. A 23-second test socket outage left the original running. After restoration and new capacity the session sent one recap and one follow-up.",
+    "evidence": "For 0.7.48 I compared the three spawn directories and replayed a repeated lease, a reset and a new harness. A harness added between the failed lease and the wait notice used to be missed. Capturing the pool before selection made that case and an arrival after the notice switch once, keeping the pane. An unchanged pool and a failed lookup preserved the last sample. A 23-second test socket outage left the original running. After restoration and new capacity the session sent one recap and one follow-up.",
     "fingerprint": "cf2377989a884f6b2956ebb23961d540637552d7e98e84bd4c6c7c7bb099ed07"
   },
   "rotation.reset": {
@@ -566,26 +566,26 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The 0.7.47 screen and log parsers agreed with the guide on Antigravity. A wrapped refusal at an empty prompt switched. A draft, a quote or a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup message, an immediate refusal and split menus. Down and a numeric menu choice left the client in place. After Escape the same digit submitted at the editor could start a fresh switch without a spinner.",
+    "evidence": "The 0.7.48 screen and log parsers agreed with the guide on Antigravity. A wrapped refusal at an empty prompt switched. A draft, a quote or a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup message, an immediate refusal and split menus. Down and a numeric menu choice left the client in place. After Escape the same digit submitted at the editor could start a fresh switch without a spinner.",
     "fingerprint": "2a7005de5f42ecccc0b51dc3a714ce57decce5965a15d879d423931ebde29d34"
   },
   "routing.threshold": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "I traced the 0.7.47 lease request to default and Mission routing. The readme_claude_launch test and ranking and lease properties passed. At 89% A won and at 90% B won on both strategies. With a 10-fuel reserve B took Frontier at 79% weekly use and A took it at 80%. With the default reserve the latter case chose B on Standard.",
+    "evidence": "I traced the 0.7.48 lease request to default and Mission routing. The readme_claude_launch test and ranking and lease properties passed. At 89% A won and at 90% B won on both strategies. With a 10-fuel reserve B took Frontier at 79% weekly use and A took it at 80%. With the default reserve the latter case chose B on Standard.",
     "fingerprint": "0806d51605603739b38ebd939216079400ad3ea433c0f6218beeefeb9856883b"
   },
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
+    "evidence": "In the 0.7.48 recovery patch interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
     "fingerprint": "04f02156aa15630e669f9afe7ffd066acf2b06b2b4fca734744ddf695580a13d"
   },
   "spaces.terminal": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Against Vapor 402da9db, inspected the local Apps and Spaces shortcuts, address checks, actions, wire transport and reader. The local_apps::tests::spaces cases passed for explicit joining and owner decisions, reading an address without installing an app, the signed design without items and a post with only the reviewed fields. A lost reply reuses the reviewed bytes. A changed audience requires another review.",
-    "fingerprint": "c213e32c6cc8de486594cf2dbf24f578dbd72f2af71f6b7e8c8e5f7a193a612c"
+    "date": "2026-12-17",
+    "evidence": "Reviewed the list and address reader alongside the Spaces actions and wire types. The viewport changes do not submit a post, grant membership or install a design. The workspace tests verified explicit invitation and owner confirmation, address-only reads, a separate review for posts and signed offers, retry behavior and the first visible Space after a wheel event.",
+    "fingerprint": "3524d9a11996103a37cba3675b82e65a645bab3467350a6ecb0e854633a5723a"
   },
   "sync.live-relay": {
     "assessment": "supported",

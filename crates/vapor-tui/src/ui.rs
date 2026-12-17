@@ -717,14 +717,20 @@ fn pool_table(
     if state.active_pane == pane {
         style = style.add_modifier(Modifier::BOLD);
     }
-    let mut cursor = TableState::default().with_selected(selected.min(count - 1));
-    frame.render_stateful_widget(table.row_highlight_style(style), area, &mut cursor);
     let body = Rect::new(
         area.x,
         area.y.saturating_add(1),
         area.width,
         area.height.saturating_sub(1),
     );
+    let offset = state
+        .lists
+        .pool(pane)
+        .reveal(selected, count, usize::from(body.height));
+    let mut cursor = TableState::default()
+        .with_offset(offset)
+        .with_selected(selected.min(count - 1));
+    frame.render_stateful_widget(table.row_highlight_style(style), area, &mut cursor);
     state.document(
         frame,
         crate::scroll::Pane::Pool(pane),

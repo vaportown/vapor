@@ -243,6 +243,166 @@ fn short_detail_never_retargets_the_hidden_session_list() {
     assert_ne!(s.selected_task().unwrap().id, selected);
 }
 
+// spec[verify ui.action.gesture]
+#[test]
+fn session_wheel_moves_the_first_band_immediately_and_page_down_overlaps() {
+    for width in [30, 118] {
+        let mut s = state('1');
+        s.set_terminal_width(width);
+        s.update_tasks(
+            (0..48)
+                .map(|i| task(&format!("{i:02}"), &format!("Route {i:02}"), "working"))
+                .collect(),
+        );
+        let first = screen(&s, width, 22);
+        let y = first
+            .lines()
+            .position(|row| row.contains("Route 00"))
+            .unwrap() as u16;
+        let visible = first.matches("Route ").count();
+        assert!(visible > 2);
+        let wheel = mouse(Mouse::ScrollDown, 5, y);
+        s.handle_mouse(wheel);
+        let second = checkpoint(
+            &s,
+            width,
+            if width == 30 {
+                "scroll-first-wheel.svg"
+            } else {
+                "scroll-grid-wheel.svg"
+            },
+        );
+        assert!(!second.contains("Route 00"), "{second}");
+        assert!(
+            second.contains(if width == 30 { "Route 01" } else { "Route 02" }),
+            "{second}"
+        );
+        s.handle_mouse(mouse(Mouse::ScrollUp, 5, y));
+        assert!(screen(&s, width, 22).contains("Route 00"));
+        if width == 30 {
+            s.handle_key(Key::PageDown);
+            let page = checkpoint(&s, width, "scroll-first-page.svg");
+            assert!(!page.contains("Route 00"), "{page}");
+            assert!(
+                page.contains(&format!("Route {:02}", visible - 1)),
+                "{page}"
+            );
+            s.handle_key(Key::PageUp);
+            assert!(screen(&s, width, 22).contains("Route 00"));
+        }
+    }
+}
+
+// spec[verify ui.action.gesture] spec[verify session.grid.activity]
+#[test]
+fn dragging_a_grid_with_short_final_sections_keeps_a_visible_target() {
+    let mut s = state('1');
+    s.set_terminal_width(118);
+    s.update_tasks(
+        (0..16)
+            .map(|i| {
+                let category = match i {
+                    14 => "idle",
+                    15 => "exited",
+                    _ => "working",
+                };
+                task(&format!("{i:02}"), &format!("Route {i:02}"), category)
+            })
+            .collect(),
+    );
+    let start = screen(&s, 118, 22);
+    assert!(start.contains("Route 00") && !start.contains("Route 15"));
+    let event = |kind, row| mouse(kind, 69, row);
+    s.handle_mouse(event(Mouse::Down(MouseButton::Left), 4));
+    s.handle_mouse(event(Mouse::Drag(MouseButton::Left), 5));
+    let middle = screen(&s, 118, 22);
+    assert!(!middle.contains("Route 00"), "{middle}");
+    assert!(middle.contains(&s.selected_task().unwrap().title));
+    assert_eq!(screen(&s, 118, 22), middle);
+    s.handle_mouse(event(Mouse::Drag(MouseButton::Left), 20));
+    s.handle_mouse(event(Mouse::Up(MouseButton::Left), 20));
+    let end = screen(&s, 118, 22);
+    assert!(end.contains("Route 15"));
+    assert_eq!(s.selected_task().unwrap().title, "Route 15");
+    assert_eq!(screen(&s, 118, 22), end);
+}
+
+// spec[verify ui.action.gesture] spec[verify session.grid.activity]
+#[test]
+fn wheel_reveals_the_last_activity_even_when_its_title_already_fits() {
+    for (width, count) in [(30, 7), (118, 16)] {
+        for height in [21, 22] {
+            let mut s = state('1');
+            s.set_terminal_width(width);
+            s.update_tasks(
+                (0..count)
+                    .map(|i| task(&format!("{i:02}"), &format!("Route {i:02}"), "working"))
+                    .collect(),
+            );
+            let first = screen(&s, width, height);
+            let y = first
+                .lines()
+                .position(|row| row.contains("Route 00"))
+                .unwrap() as u16;
+            s.handle_mouse(mouse(Mouse::ScrollDown, 5, y));
+            let end = screen(&s, width, height);
+            assert!(!end.contains("Route 00"), "{end}");
+            let last = format!("Route {:02}", count - 1);
+            let bottom = end
+                .lines()
+                .skip_while(|line| !line.contains(&last))
+                .nth(1)
+                .unwrap();
+            assert!(bottom.contains("Working"), "{end}");
+            assert_eq!(
+                screen(&s, width, height),
+                end,
+                "another paint moved the list"
+            );
+            s.handle_mouse(mouse(Mouse::ScrollUp, 5, y));
+            assert_eq!(screen(&s, width, height), first);
+        }
+    }
+}
+
+// spec[verify ui.action.gesture] spec[verify session.grid.activity]
+#[test]
+fn grid_wheel_crosses_short_sections_in_both_directions() {
+    let mut s = state('1');
+    s.set_terminal_width(118);
+    s.update_tasks(
+        (0..42)
+            .map(|i| {
+                let category = match i {
+                    0..=2 => "working",
+                    3 => "idle",
+                    _ => "exited",
+                };
+                task(&format!("{i:02}"), &format!("Route {i:02}"), category)
+            })
+            .collect(),
+    );
+    let first = screen(&s, 118, 22);
+    let y = first.lines().position(|r| r.contains("Route 00")).unwrap() as u16;
+    let wheel = |direction| mouse(direction, 5, y);
+    for route in ["02", "03", "04", "06"] {
+        s.handle_mouse(wheel(Mouse::ScrollDown));
+        let page = screen(&s, 118, 22);
+        let first = page.lines().find(|r| r.contains("Route ")).unwrap();
+        assert!(first.contains(&format!("Route {route}")), "{page}");
+    }
+    for _ in 0..3 {
+        s.handle_mouse(wheel(Mouse::ScrollUp));
+    }
+    let page = screen(&s, 118, 22);
+    assert!(
+        page.contains("Route 02") && !page.contains("Route 00"),
+        "{page}"
+    );
+    s.handle_mouse(wheel(Mouse::ScrollUp));
+    assert_eq!(screen(&s, 118, 22), first);
+}
+
 // spec[verify ui.terminal.reflow]
 #[test]
 fn session_pages_follow_the_grid_and_detail_arrows_do_not_switch_conversations() {
@@ -328,6 +488,11 @@ fn a_mission_wheel_stays_on_the_painted_list_and_opens_only_the_clicked_revision
     let wheel = mouse(Mouse::ScrollDown, 6, 9);
     s.handle_mouse(wheel);
     assert_eq!(s.mission_selection, 1);
+    let second = screen(&s, 30, 22);
+    assert!(
+        !second.contains("Mission 01") && second.contains("Mission 02"),
+        "{second}"
+    );
     s.handle_key(Key::PageDown);
     assert!(s.mission_selection > 2 && s.mission_selection < 20);
     s.handle_key(Key::End);

@@ -80,7 +80,7 @@
         {"path": "crates/vapor-providers/src/judge.rs", "line": "attempt();"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {", "end": "/// What a replacement recorded after a handoff. A log header or a"}},
         {"path": "crates/vapor/src/followup.rs", "range": {"start": "pub(crate) fn interrupted_recap(&self, tail: &str) -> Option<CompletedTurn> {", "end": ".then(|| source.clone())"}},
-        {"path": "crates/vapor/src/swap.rs", "contains": "codex_tail.and_then(|tail| followup.interrupted_recap(tail))"},
+        {"path": "crates/vapor/src/swap.rs", "line": "codex_tail.and_then(|tail| followup.interrupted_recap(tail))"},
         {"path": "crates/vapor/src/swap.rs", "line": "limit_check.note(RecoveryOutcome::Verified, Instant::now());"},
         {"path": "crates/vapor/src/swap.rs", "line": "question_watch.note(RecoveryOutcome::Cleared, now);"},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let request = bundle", "end": "watch.handoff(kind, Instant::now(), request, answer);"}},
@@ -1910,7 +1910,7 @@
       "sources": [
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let personal = crate::client::require_person_context(\"Apps\").is_ok()", "end": "local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "&& key == KeyCode::Char('6')"},
-        {"path": "crates/vapor-tui/src/local_apps.rs", "range": {"start": "fn review(", "end": "fn navigate(index: &mut usize, count: usize, key: Key, visible: usize) {"}},
+        {"path": "crates/vapor-tui/src/local_apps.rs", "range": {"start": "fn review(", "end": "fn navigate(index: &mut usize, offset: &ListOffset, count: usize, key: Key, visible: usize) {"}},
         {"path": "crates/vapor-tui/src/local_apps/form.rs", "range": {"start": "for field in item_fields(&app.view) {", "end": "Ok(Command::SaveItem {"}},
         {"path": "crates/vapor-tui/src/local_apps/worker.rs", "range": {"start": "fn perform(self, page: &mut AppsPage) -> Result<(), String> {", "end": "pub(crate) fn poll_apps(&mut self) {"}},
         {"path": "crates/vapor-tui/src/local_apps/view.rs", "range": {"start": "fn header(&self) -> (&str, Vec<Action>) {", "end": "\"Tab Source\""}},

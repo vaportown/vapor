@@ -57,6 +57,7 @@ pub(super) struct Files {
     next: Option<String>,
     cursors: Vec<String>,
     selected: usize,
+    list: super::PanelList,
     current: Option<String>,
     title: String,
     text: Option<Arc<Document>>,
@@ -92,12 +93,14 @@ impl Shared {
                 current: Some(id.clone()),
                 cursors: std::mem::take(&mut self.files.cursors),
                 selected: self.files.selected,
+                list: std::mem::take(&mut self.files.list),
                 ..Default::default()
             };
         } else if matches!(req, Request::List { .. }) {
             self.files = Files {
                 cursors: std::mem::take(&mut self.files.cursors),
                 selected: self.files.selected,
+                list: std::mem::take(&mut self.files.list),
                 ..Default::default()
             };
         } else {
@@ -106,7 +109,7 @@ impl Shared {
         self.next = Some(super::Request::Files(req));
     }
 
-    pub(super) fn file_key(&mut self, key: Key) -> bool {
+    pub(super) fn file_key(&mut self, key: Key, wheel: bool) -> bool {
         if self.files.failed && key == Key::Char('r') {
             self.show(self.selected);
             return true;
@@ -187,7 +190,9 @@ impl Shared {
                 }
                 _ => {
                     let Some(to) =
-                        crate::scroll::position(key, files.selected, last, self.visible.get())
+                        files
+                            .list
+                            .navigate(key, wheel, files.selected, files.rows.len())
                     else {
                         return false;
                     };
@@ -289,7 +294,7 @@ impl Files {
                 );
             }
             let count = usize::from(body.height);
-            let start = (self.selected + 1).saturating_sub(count);
+            let start = self.list.reveal(self.selected, self.rows.len(), count);
             for (i, (id, name)) in self.rows.iter().enumerate().skip(start).take(count) {
                 let row = Rect::new(body.x, body.y + (i - start) as u16, body.width, 1);
                 state.panel_item(

@@ -22,6 +22,7 @@ use vapor_app_core::local_apps::{
 };
 use vapor_proto::portable_app::{AppDefinition, AppField, AppLayout};
 
+use crate::scroll::ListOffset;
 use form::{Form, Purpose};
 pub(crate) use worker::Worker;
 use worker::{Operation, Pending};
@@ -61,6 +62,9 @@ pub(crate) struct AppsPage {
     library: Vec<LocalApp>,
     app: usize,
     item: usize,
+    library_offset: ListOffset,
+    item_offset: ListOffset,
+    history_offset: ListOffset,
     visible: Cell<usize>,
     screen: Screen,
     preview: Option<Preview>,
@@ -113,6 +117,9 @@ impl AppsPage {
             library: vec![],
             app: 0,
             item: 0,
+            library_offset: ListOffset::default(),
+            item_offset: ListOffset::default(),
+            history_offset: ListOffset::default(),
             visible: Cell::default(),
             screen: Screen::Library,
             preview: None,
@@ -436,7 +443,21 @@ impl AppsPage {
     }
 
     pub(crate) fn wheel_info(&mut self, event: crossterm::event::MouseEvent, key: Key) -> bool {
-        matches!(self.screen, Screen::Spaces) && self.spaces.wheel_info(event, key)
+        let visible = self.visible.get();
+        match self.screen {
+            Screen::Library => self.library_offset.step(key, self.library.len(), visible),
+            Screen::Items => self
+                .item_offset
+                .step(key, self.current().items.len(), visible),
+            Screen::History(_) => {
+                self.history_offset
+                    .step(key, self.current().history.len(), visible)
+            }
+            Screen::Spaces => return self.spaces.wheel_info(event, key),
+            _ => {}
+        }
+        // The normal key path still advances the selection and clears stale hit targets.
+        false
     }
 
     pub(crate) fn key(&mut self, key: Key, mods: Mods, worker: &mut Worker) -> bool {
@@ -482,7 +503,13 @@ impl AppsPage {
                     self.screen = Screen::Items;
                 }
                 Key::Char('d') if count != 0 => self.screen = Screen::RemoveApp,
-                _ => navigate(&mut self.app, count, key, self.visible.get()),
+                _ => navigate(
+                    &mut self.app,
+                    &self.library_offset,
+                    count,
+                    key,
+                    self.visible.get(),
+                ),
             },
             Screen::Form(form) if key == Key::Enter && mods.is_empty() => {
                 return Ok(Some(match form.purpose {
@@ -514,7 +541,13 @@ impl AppsPage {
                         return Ok(Some(Operation::ReviewShare(Some(changed(app)))));
                     }
                     Key::Char('h') if !app.history.is_empty() => self.screen = Screen::History(0),
-                    _ => navigate(&mut self.item, app.items.len(), key, self.visible.get()),
+                    _ => navigate(
+                        &mut self.item,
+                        &self.item_offset,
+                        app.items.len(),
+                        key,
+                        self.visible.get(),
+                    ),
                 }
             }
             Screen::History(index) => {
@@ -526,7 +559,13 @@ impl AppsPage {
                     };
                     return Ok(Some(Operation::Run(command)));
                 } else {
-                    navigate(index, app.history.len(), key, self.visible.get());
+                    navigate(
+                        index,
+                        &self.history_offset,
+                        app.history.len(),
+                        key,
+                        self.visible.get(),
+                    );
                 }
             }
             Screen::RemoveApp if key == Key::Char('y') => {
@@ -547,7 +586,10 @@ impl AppsPage {
     }
 }
 
-fn navigate(index: &mut usize, count: usize, key: Key, visible: usize) {
+fn navigate(index: &mut usize, offset: &ListOffset, count: usize, key: Key, visible: usize) {
+    if crate::scroll::page_key(key) {
+        offset.step(key, count, visible);
+    }
     if let Some(to) = crate::scroll::position(key, *index, count.saturating_sub(1), visible) {
         *index = to;
     }
