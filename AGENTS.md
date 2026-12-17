@@ -204,6 +204,8 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session terminal-pointer steer-mission` to check the compact view, grid reflow, pointer selection, and Mission reader. The runner executes a shared command once and checks each requested goal against its own steps.
 
+Use the headless `read-forum` replay to cycle saved citations with F7, open one with l or a click, and press b to return to the same passage. Check Back after a lost read and page two of a saved PDF at 30 columns.
+
 Use the headless `find-session` replay to check F7 steering, a lost receipt, and a refused correction at 32 columns. After queuing a follow-up, press Down to add another. Use Up and Down on receipts, Enter to check one, Ctrl+X to cancel it, and F6 to return to the saved draft. The arrows move the caret while editing.
 
 Build `vapor` and `vapord` on macOS or Linux and run `vlint walk nearby-file-source`. A private wrapper imports a document and image. The host serves each exact selection and rejects another session or digest. Linux package CI exercises `vapor files preview --stdin` inside an isolated network namespace. The native clients separately verify the encrypted nearby connection.

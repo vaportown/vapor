@@ -4,6 +4,7 @@
 //! Per-conversation tabs. The host owns the order and titles. Selecting,
 //! resizing or folding a tab is personal and must never overwrite host edits.
 
+mod citations;
 pub mod files;
 pub mod find;
 pub mod music;
@@ -73,6 +74,7 @@ pub(crate) enum Control {
     Thread(String),
     Result(String),
     ForumBody,
+    Citation(Key, citations::Citation),
     FindKey(Key),
     Docs,
     Custom,
@@ -432,8 +434,11 @@ impl TuiState {
     }
 
     pub(super) fn can_open_reading_chip(&self) -> bool {
+        !self.panel.focused && self.can_suspend_panel()
+    }
+
+    fn can_suspend_panel(&self) -> bool {
         self.panel_ready_for_reference()
-            && !self.panel.focused
             && self.panel.picker.is_none()
             && matches!(self.panel.pending.as_deref(), None | Some(Request::Read(_)))
             && self.panel.next.is_none()
@@ -683,6 +688,10 @@ impl TuiState {
         if !self.owns_panel() {
             return None;
         }
+        if let Control::Citation(key, chip) = &control {
+            self.follow_citation(*key, Some(chip));
+            return None;
+        }
         let panel = &mut self.panel;
         if panel.return_to_turn.is_some() {
             match control {
@@ -838,6 +847,12 @@ impl TuiState {
         }
         let panel = &mut self.panel;
         if !panel.focused || panel.collapsed {
+            return None;
+        }
+        if matches!(key, Key::Char('l') | Key::F(7))
+            && panel.active().is_some_and(|tab| tab.app == App::Forum)
+        {
+            self.follow_citation(key, None);
             return None;
         }
         if let Some(Request::Forum { thread, .. }) = panel.forum_request() {
@@ -1148,6 +1163,7 @@ impl TuiState {
             } else if let Some(tab) = panel.active() {
                 if tab.app == App::Forum {
                     self.record(body, WidgetId::Panel(Control::ForumBody));
+                    let body = self.draw_citations(frame, body);
                     let Some(body) = panel.forum.find.draw(
                         self,
                         frame,

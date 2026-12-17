@@ -7073,7 +7073,7 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
             "original",
             "Guide",
             "intro",
-            "- Heading\n- Trailhead\n- Trail markers\n- Bridge\n- Waterfall\n- Summit\n- Return\n- Camp".into(),
+            "- Heading\n- Trailhead\n- Trail markers\n- Bridge\n- Waterfall\n- Summit\n- Return\n- Camp\n- [Trip](vapor://library/11111111111111111111111111111111) [Guide](vapor://library/22222222222222222222222222222222)".into(),
             false,
         )),
     );
@@ -7085,6 +7085,30 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
         before.contains("Trail markers") && !before.contains("Trailhead"),
         "{before}"
     );
+    // spec[verify library.reader.open]
+    assert!(
+        before.contains("l Links · Trip") && before.contains("F7 next"),
+        "{before}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::F(7));
+    click_label(&mut state, &before, "l Links");
+    assert!(state.panel_request(now, true).is_none());
+    let chosen = checkpoint(&state, 54, "forum-citation-next.svg");
+    assert!(chosen.contains("l Links · Guide"), "{chosen}");
+    state.handle_key(KeyCode::Char('l'));
+    reading_reply(&mut state, now, "/v1/links/read", |query| {
+        assert_eq!(query["id"], "22222222222222222222222222222222");
+        None
+    });
+    let failed = checkpoint(&state, 54, "forum-citation-lost.svg");
+    assert!(
+        failed.contains("Unavailable") && failed.contains("b Back"),
+        "{failed}"
+    );
+    state.handle_key(KeyCode::Char('b'));
+    assert_eq!(checkpoint(&state, 54, "forum-citation-return.svg"), chosen);
+    state.handle_key(KeyCode::F(7));
     click_label(&mut state, &before, "Search");
     state.paste_reading("quiet cove");
     let edit = checkpoint(&state, 54, "forum-panel-search.svg");
@@ -7170,7 +7194,7 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     let retry = state.panel_request(now, true).unwrap();
     assert_eq!(retry, request);
     let body = format!(
-        "{}**Quiet cove** by the lighthouse.\n{}",
+        "{}**Quiet cove** by the lighthouse.\n{}\n[Harbor](vapor://library/33333333333333333333333333333333#page-2)",
         "Walk along the beach.\n\n".repeat(150),
         "Follow the path.\n".repeat(10)
     );
@@ -7194,12 +7218,41 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
         detail.contains("Quiet cove by the lighthouse.") && detail.contains("Reply to session"),
         "{detail}"
     );
+    assert!(detail.contains("l Links · p2 · Harbor"), "{detail}");
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &detail, "l Links");
+    reading_reply(&mut state, now, "/v1/links/read", |query| {
+        assert_eq!(query["id"], "33333333333333333333333333333333");
+        Some(serde_json::json!({
+            "id":query["id"],"url":"https://example.org/harbor.pdf","title":"Harbor",
+            "format":"pdf","summary":"","markdown":"Cover\u{c}Cove map","kept":true,"revision":1
+        }))
+    });
+    let map = checkpoint(&state, 54, "forum-citation-pdf.svg");
+    assert!(map.contains("Cove map") && !map.contains("Cover"), "{map}");
+    state.set_terminal_width(30);
+    let compact = checkpoint(&state, 30, "forum-citation-compact.svg");
+    assert!(
+        compact.contains("Cove map") && compact.contains("b Back") && compact.contains("p2/2"),
+        "{compact}"
+    );
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Esc);
+    reading_reply(&mut state, now, "/v1/links/list", |_| {
+        Some(serde_json::json!({"hits":[]}))
+    });
+    let all = checkpoint(&state, 54, "forum-citation-list.svg");
+    click_label(&mut state, &all, "Back");
+    assert_eq!(checkpoint(&state, 54, "forum-citation-match.svg"), detail);
     state.handle_key(KeyCode::End);
     let bottom = support::sized_surface(54, 22, "forum-panel-match-end.svg", |f| {
         ui::draw_frame(f, &state)
     });
     assert!(
-        bottom.contains("Follow the path") && bottom.contains("PgDn more"),
+        bottom.contains("Follow the path")
+            && bottom.contains("PgDn more")
+            && bottom.contains("Harbor (Links · p2)")
+            && !bottom.contains("vapor://library/"),
         "{bottom}"
     );
     state.handle_key(KeyCode::PageDown);

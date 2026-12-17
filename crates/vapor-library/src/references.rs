@@ -73,7 +73,29 @@ fn add(chips: &mut Vec<Chip>, text: &str, title: &str) {
 
 // spec[impl library.reader.chip]
 pub fn readings(markdown: &str) -> Vec<Chip> {
+    parse(markdown, false)
+}
+
+/// Only explicit saved references have a target in Forum. Ordinary URLs
+/// in a web bibliography must not exhaust the saved citation limit.
+pub fn citations(markdown: &str) -> Vec<Chip> {
+    parse(markdown, true)
+}
+
+/// A local saved destination can be shown by app and page in rendered prose.
+/// Keep the exact address in source and all external destinations visible.
+pub fn citation_label(address: &str) -> Option<String> {
+    address.strip_prefix("vapor://library/")?;
+    destination(address).map(|(_, label)| label)
+}
+
+fn parse(markdown: &str, saved_only: bool) -> Vec<Chip> {
     let mut chips = Vec::new();
+    let push = |chips: &mut Vec<Chip>, address: &str, title: &str| {
+        if !saved_only || address.starts_with("vapor://library/") {
+            add(chips, address, title);
+        }
+    };
     if markdown.len() > 1024 * 1024 {
         return chips;
     }
@@ -96,7 +118,7 @@ pub fn readings(markdown: &str) -> Vec<Chip> {
             }
             Event::End(TagEnd::Link) => {
                 if let Some(url) = link.take() {
-                    add(&mut chips, &url, &title);
+                    push(&mut chips, &url, &title);
                 }
             }
             Event::Text(text) if link.is_some() => {
@@ -109,7 +131,7 @@ pub fn readings(markdown: &str) -> Vec<Chip> {
                     let address = word
                         .trim_start_matches(['(', '"', '\''])
                         .trim_end_matches([',', '.', ')', ';', '!', '"', '\'']);
-                    add(&mut chips, address, "");
+                    push(&mut chips, address, "");
                     if chips.len() == 16 {
                         break;
                     }
@@ -124,6 +146,22 @@ pub fn readings(markdown: &str) -> Vec<Chip> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forum_citations_keep_only_valid_saved_readings() {
+        let id = "vapor://library/0123456789abcdef0123456789abcdef";
+        let mut body = String::new();
+        for i in 0..20 {
+            body.push_str(&format!("https://example.org/{i} "));
+        }
+        body.push_str(&format!("\n\n`{id}` ![skip]({id}) [Map]({id}#page-2)"));
+        let chips = citations(&body);
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].label, "Links · p2 · Map");
+        assert_eq!(citation_label(id).as_deref(), Some("Links"));
+        assert_eq!(citation_label(&format!("{id}#page-1025")), None);
+        assert_eq!(citation_label("https://example.org"), None);
+    }
 
     // spec[verify library.reader.chip]
     #[test]

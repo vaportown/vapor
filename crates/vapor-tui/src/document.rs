@@ -48,11 +48,31 @@ impl Document {
     // spec[impl markdown.rich.shared]
     // spec[impl markdown.text.control]
     pub(crate) fn read(source: &str) -> Self {
-        let blocks = markdown_document(source);
+        Self::render_document(source, &markdown_document(source))
+    }
+
+    pub(crate) fn forum(source: &str) -> Self {
+        let mut blocks = markdown_document(source);
+        for run in blocks.iter_mut().flat_map(|block| &mut block.runs) {
+            if run.destination
+                && !run.code
+                && let Some(url) = run
+                    .text
+                    .strip_prefix(" (")
+                    .and_then(|s| s.strip_suffix(')'))
+                && let Some(label) = vapor_library::references::citation_label(url)
+            {
+                run.text = format!(" ({label})");
+            }
+        }
+        Self::render_document(source, &blocks)
+    }
+
+    fn render_document(source: &str, blocks: &[MarkdownBlock]) -> Self {
         let allowance = source.len().saturating_mul(8).min(64 * 1024);
-        let (mut doc, width) = Self::render(source, &blocks, allowance, false);
+        let (mut doc, width) = Self::render(source, blocks, allowance, false);
         if width > 0 {
-            let (narrow, _) = Self::render(source, &blocks, allowance, true);
+            let (narrow, _) = Self::render(source, blocks, allowance, true);
             doc.narrow = Some((width, Box::new(narrow)));
         }
         doc
@@ -545,6 +565,19 @@ mod tests {
         );
         state.handle_key(KeyCode::Enter);
         state
+    }
+
+    #[test]
+    fn forum_shortens_only_local_destinations_without_changing_the_source() {
+        let saved = "vapor://library/0123456789abcdef0123456789abcdef#page-2";
+        let source =
+            format!("[Map]({saved}) [More](https://example.org) [Other](vapor://library/missing)");
+        let doc = Document::forum(&source);
+        assert!(doc.text().contains("Map (Links · p2)"));
+        assert!(doc.text().contains("https://example.org"));
+        assert!(doc.text().contains("vapor://library/missing"));
+        assert_eq!(source_text(&source), source);
+        assert!(Document::read(&source).text().contains(saved));
     }
 
     #[test]

@@ -22,6 +22,10 @@ impl TuiState {
         if !self.can_open_reading_chip() {
             return;
         }
+        self.show_saved_reading(target);
+    }
+
+    pub(in crate::app::panel) fn show_saved_reading(&mut self, target: Target) {
         let Some(owner) = self.panel.owner.clone() else {
             return;
         };
