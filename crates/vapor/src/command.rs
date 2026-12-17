@@ -11,9 +11,10 @@ use crate::daemon::{
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::plugin_scaffold::{self, Scaffold};
-use crate::rex::{RexEnv, open_url_via_rex, rex_status_summary};
+use crate::rex::{RexEnv, rex_status_summary};
 use crate::surface_session::FeedStatus;
 use crate::swap::{PtySessionRunner, RunnerConfig};
+use crate::terminal_reads::RexLink;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1722,15 +1723,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 .start(action, state, &client, &handle);
                         }
                         Some(TuiAction::ProbeNow) => reads.borrow_mut().probe(state, &client, &handle, status.get()),
-                        Some(TuiAction::OpenResetUrl(url)) => match open_url_via_rex(&url) {
-                            Ok(()) => {
-                                state.status_message =
-                                    Some(format!("Opened reset URL via Rex: {url}"));
-                            }
-                            Err(err) => {
-                                state.status_message = Some(format!("Open URL failed: {err}"));
-                            }
-                        },
+                        Some(TuiAction::OpenResetUrl(url)) => {
+                            reads.borrow_mut().open_link(state, &handle, RexLink::Reset(url));
+                        }
                         Some(TuiAction::ReadChapters) => {
                             summary_panel.borrow_mut().read_chapters(state, &handle);
                         }
@@ -1775,9 +1770,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                         Some(TuiAction::OpenPanelDocs) => {
                             let url="https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel";
-                            if open_url_via_rex(url).is_err(){
-                                state.status_message=Some(url.into());
-                            }
+                            reads.borrow_mut().open_link(state, &handle, RexLink::AppDocs(url));
                         }
                         Some(TuiAction::MissionChat(question)) => {
                             inputs.borrow_mut().chat(question,&client,&handle);

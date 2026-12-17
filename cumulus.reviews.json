@@ -7,9 +7,9 @@
   },
   "cli.doctor": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 3dfbaa23, doctor --json counted one ready, one held, and one signed-out harness against a loopback daemon. A stopped daemon gave no counts and exit 0. The membership report appeared with shadow and on and disappeared with off. All 14 mission_shadow tests passed.",
-    "fingerprint": "22f7e96ac70c051efd569d03e0e9620ff09f3b5a50cec5ecf422941b47a28dab"
+    "date": "2026-12-17",
+    "evidence": "Exercised vapor doctor --json with a disposable database, four harnesses and a loopback daemon. Browser offline left the daemon and harness totals readable. Mission diagnostics counted one unlinked session and one older pass with shadow or on, and omitted the count with off. Stopping the daemon reported an error. The store digest and directory stayed unchanged. The Mission storage tests also cover damaged rows, restarts and tombstones.",
+    "fingerprint": "45ead4f4e2e319c811548078360fe866c239111e3da13e414ba58acfeae5e5cb"
   },
   "development.checks": {
     "assessment": "supported",
@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In tree 0525e1fa on 7f76facb, the continuity and local_health tests covered a cleared editor, a delayed log, an unanswered panel, and a review retry. A matching receipt updates the original switch once. Recovery counts distinguish retries and late confirmations. The comparison matches attempts within each kind of work. A missing final answer allows a resume without a recap. At 67 and 128 columns, a terminal reply during startup and a split echo each led to one handoff. An edit, shrinking echo, or question blocked Enter. The follow-up tests preserved the ordered requests or withheld review. Antigravity tests compared the preview with the full log.",
-    "fingerprint": "67b44ac73bfdc46432841ce4f71c01c2cfa96b0a7526b4782f9902343250107a"
+    "evidence": "At 17dde6b7, the continuity and local_health tests covered a cleared editor, a delayed log, an unanswered panel, and a review retry. A matching receipt updates the original switch once. Recovery counts distinguish retries and late confirmations. The comparison matches attempts within each kind of work. A missing final answer allows a resume without a recap. At 67 and 128 columns, a terminal reply during startup and a split echo each led to one handoff. An edit, shrinking echo, or question blocked Enter. The follow-up tests preserved the ordered requests or withheld review. Antigravity tests compared the preview with the full log. Compared both release references with Cargo.toml after integrating 6becb526. The log discovery and Health changes target 0.7.56.",
+    "fingerprint": "0dcba2cb6346c25ff3af076848f66cfdf7d5cea414321555ce31a06d9512a7a4"
   },
   "health.screen-labels": {
     "assessment": "supported",

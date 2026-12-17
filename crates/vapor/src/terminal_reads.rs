@@ -7,7 +7,9 @@
 use crate::{VaporClient, surface_session::FeedStatus};
 use std::collections::BTreeMap;
 use tokio::{runtime::Handle, sync::oneshot};
-use vapor_proto::{PluginInfo, PoolSnapshot, TaskRecord, ViewNode, WorkspacePage};
+use vapor_proto::{
+    AccountId, HostId, PluginInfo, PoolSnapshot, TaskRecord, ViewNode, WorkspacePage,
+};
 use vapor_tui::{
     TuiState,
     app::{PROBING_POOL, SessionIcon, SessionSlotRead, workspace_read::Destination},
@@ -64,8 +66,53 @@ enum Panel {
 
 type Slots = BTreeMap<String, BTreeMap<String, ViewNode>>;
 
+#[derive(PartialEq)]
+pub(crate) enum RexLink {
+    Reset(String),
+    AppDocs(&'static str),
+}
+
+impl RexLink {
+    fn url(&self) -> &str {
+        match self {
+            Self::Reset(url) => url,
+            Self::AppDocs(url) => url,
+        }
+    }
+
+    fn account(&self, state: &TuiState) -> Option<(AccountId, Option<HostId>)> {
+        match self {
+            Self::Reset(_) => state.selected_account_record().map(|row| {
+                (
+                    row.id.clone(),
+                    row.host_id.as_ref().or(row.pinned_host.as_ref()).cloned(),
+                )
+            }),
+            Self::AppDocs(_) => None,
+        }
+    }
+
+    fn message(&self, result: Result<()>) -> Option<String> {
+        match (self, result) {
+            (Self::Reset(url), Ok(())) => Some(format!("Opened reset URL via Rex: {url}")),
+            (Self::Reset(_), Err(err)) => Some(format!("Open URL failed: {err}")),
+            (Self::AppDocs(_), Ok(())) => None,
+            // spec[impl app.panel.discovery]
+            (Self::AppDocs(url), Err(_)) => Some((*url).into()),
+        }
+    }
+}
+
+struct Opening {
+    link: RexLink,
+    account: Option<(AccountId, Option<HostId>)>,
+    notice: Option<String>,
+    reply: Read<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct TerminalReads {
+    opening: Option<Opening>,
     tasks: Read<Vec<TaskRecord>>,
     snapshot: Read<PoolSnapshot>,
     probe: Read<PoolSnapshot>,
@@ -79,6 +126,52 @@ pub(crate) struct TerminalReads {
 }
 
 impl TerminalReads {
+    pub(crate) fn open_link(&mut self, state: &mut TuiState, handle: &Handle, link: RexLink) {
+        // Never queue a second open. The first one may already have reached Rex.
+        let account = link.account(state);
+        if let Some(pending) = &self.opening {
+            if pending.link != link || pending.account != account {
+                state.status_message = link.message(Err("Rex is opening another link.".into()));
+            }
+            return;
+        }
+        if matches!(link, RexLink::AppDocs(_)) {
+            state.status_message = Some("Opening app documentation.".into());
+        }
+        let url = link.url().to_owned();
+        let mut reply = Read::default();
+        reply.start(state, handle, async move {
+            crate::rex::open_terminal_link(&url).await
+        });
+        self.opening = Some(Opening {
+            link,
+            account,
+            notice: state.status_message.clone(),
+            reply,
+        });
+    }
+
+    fn collect_link(&mut self, state: &mut TuiState) {
+        let Some(pending) = &mut self.opening else {
+            return;
+        };
+        let Some(result) = pending.reply.take() else {
+            return;
+        };
+        if state.status_message == pending.notice {
+            let current = match pending.link {
+                RexLink::Reset(_) => pending.account == pending.link.account(state),
+                RexLink::AppDocs(_) => state.choosing_app(),
+            };
+            state.status_message = if current {
+                pending.link.message(result)
+            } else {
+                None
+            };
+        }
+        self.opening = None;
+    }
+
     /// Reads started before a launch cannot describe the newly selected row
     /// or its pool lease, even if a reply is already in the mailbox.
     pub(crate) fn after_launch(&mut self) {
@@ -285,6 +378,11 @@ impl TerminalReads {
         status: FeedStatus,
     ) -> bool {
         if status == FeedStatus::Denied {
+            if let Some(pending) = &self.opening
+                && state.status_message == pending.notice
+            {
+                state.status_message = None;
+            }
             *self = Self::default();
             return false;
         }
@@ -322,6 +420,7 @@ impl TerminalReads {
             self.remaining.clear();
             self.last_icon = None;
         }
+        self.collect_link(state);
         self.collect_panel(state, client);
         let probing = state.status_message.as_deref() == Some(PROBING_POOL);
         match self.probe.take() {
@@ -366,6 +465,52 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         assert!(tx.send(answer).is_ok());
         Read(Some(rx))
+    }
+
+    // spec[verify app.panel.discovery]
+    #[test]
+    fn links_keep_the_requested_url_and_offer_docs_when_rex_fails() {
+        let docs = RexLink::AppDocs("https://example.invalid/docs");
+        assert_eq!(
+            docs.message(Err("offline".into())).as_deref(),
+            Some(docs.url())
+        );
+        assert_eq!(docs.message(Ok(())), None);
+        let reset = RexLink::Reset("https://example.invalid/reset".into());
+        assert!(reset.message(Ok(())).unwrap().contains(reset.url()));
+        assert!(
+            reset
+                .message(Err("offline".into()))
+                .unwrap()
+                .contains("offline")
+        );
+    }
+
+    #[test]
+    fn finished_links_cannot_replace_newer_notices_or_follow_a_removed_target() {
+        let mut state = state();
+        let mut reads = TerminalReads::default();
+        for (link, account, newer) in [
+            (RexLink::AppDocs("docs"), None, None),
+            (
+                RexLink::Reset("old".into()),
+                Some((AccountId("gone".into()), None)),
+                None,
+            ),
+            (RexLink::Reset("old".into()), None, Some("Draft saved")),
+        ] {
+            let notice = Some("Opening".to_owned());
+            state.status_message = newer.map(str::to_owned).or_else(|| notice.clone());
+            reads.opening = Some(Opening {
+                link,
+                account,
+                notice,
+                reply: completed(Err("offline".into())),
+            });
+            reads.collect_link(&mut state);
+            assert!(reads.opening.is_none());
+            assert_eq!(state.status_message.as_deref(), newer);
+        }
     }
 
     #[tokio::test]
@@ -573,7 +718,14 @@ mod tests {
         let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
         let handle = Handle::current();
         let mut state = state();
+        state.status_message = Some("Opening".into());
         let mut reads = TerminalReads {
+            opening: Some(Opening {
+                link: RexLink::AppDocs("docs"),
+                account: None,
+                notice: state.status_message.clone(),
+                reply: completed(Err("offline".into())),
+            }),
             tasks: completed(Err("stale".into())),
             probe: completed(Ok(PoolSnapshot::default())),
             ..Default::default()

@@ -13,6 +13,7 @@ import pty
 import re
 import select
 import shutil
+import socket
 import statistics
 import struct
 import subprocess
@@ -58,11 +59,21 @@ def quit_terminal(master, terminal):
 
 
 def exercise_pending_read(root):
-    """A reply must not be necessary to leave Forum, type, or close the terminal."""
+    """Keep typing and quitting available while both Rex and Forum are waiting."""
     # Exercise the older transport without an installed session helper.
     binary = shutil.copy2(BINARIES / 'vapor', root)
     requested = threading.Event()
     release = threading.Event()
+    monitor, child = socket.socketpair()
+    monitor.settimeout(3)
+    rex = root / 'rex'
+    rex.write_text(f"""#!{sys.executable}
+import os, select, sys
+assert sys.argv[1:] == ['open', 'https://example.invalid/reset']
+os.write({child.fileno()}, b'T' if any(map(os.isatty, range(3))) else b'O')
+select.select([{child.fileno()}], [], [], 12)
+""")
+    rex.chmod(0o700)
 
     class Fixture(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -74,7 +85,11 @@ def exercise_pending_read(root):
                              provider='codex', cwd='/sample', rex_session='demo', state='working',
                              headline='Reading', created_at_secs=1, updated_at_secs=1)]
             elif self.path == '/v1/snapshot':
-                body = dict(generated_at_secs=1, accounts=[], leases=[], metadata={})
+                pool = dict(id='demo', label='EXAMPLEACCOUNT', provider='codex', readiness='ready',
+                            active_sessions=0, active_frontier_sessions=0, supports_images=False,
+                            usage=dict(observed_at_secs=1, groups=[], earned_reset_available=True))
+                body = dict(generated_at_secs=1, accounts=[pool], leases=[],
+                            metadata={'reset_url:demo': 'https://example.invalid/reset'})
             elif self.path.startswith('/v1/forum?'):
                 requested.set()
                 release.wait(timeout=12)
@@ -92,16 +107,20 @@ def exercise_pending_read(root):
         worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 35, 135, 0, 0))
-        env = dict(HOME=str(root), PATH=os.defpath, TERM='xterm-256color',
+        env = dict(HOME=str(root), PATH=str(root), TERM='xterm-256color', REX_SESSION='fixture',
                    VAPOR_DAEMON_URL=f'http://127.0.0.1:{server.server_port}')
         terminal = subprocess.Popen([binary, 'tui', '--no-graphics'], cwd=root, env=env,
-                                    stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal)
+                                    stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal,
+                                    pass_fds=(child.fileno(),))
+        child.close()
         os.close(slave)
         # The socket already listens. Fork before starting any Python worker.
         worker.start()
         try:
             read_until(master, b'PENDINGTITLE')
-            os.write(master, b'3')
+            os.write(master, b'2')
+            read_until(master, b'EXAMPLEACCOUNT')
+            os.write(master, b'rr3')
             deadline = time.monotonic() + 5
             while not requested.wait(timeout=.01):
                 assert time.monotonic() < deadline, 'Forum read never started'
@@ -109,8 +128,11 @@ def exercise_pending_read(root):
                     os.read(master, 65536)
             os.write(master, b'nDRAFTMARKER')
             read_until(master, b'DRAFTMARKER', timeout=3)
+            assert monitor.recv(1) == b'O', 'Rex inherited the terminal'
             quit_terminal(master, terminal)
+            assert monitor.recv(1) == b'', 'Rex replayed the request or outlived the terminal'
         finally:
+            monitor.close()
             release.set()
             os.close(master)
             if terminal.poll() is None:
