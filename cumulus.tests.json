@@ -2210,13 +2210,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.75 | 24.5 |",
+      "before": "| Linux ARM64 (musl) | 18 | 24.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 17.75",
+      "before": "\"imageMiB\": 18.0",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -5298,7 +5298,7 @@
     },
     "release.daemon-share": {
       "path": "budgets.json",
-      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.0",
+      "before": "\"vapord_bin_mb\": {\n      \"max\": 12.25",
       "after": "\"vapord_bin_mb\": {\n      \"max\": 10.25",
       "expect": [
         "release.shares"
@@ -8716,7 +8716,7 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 20.75",
+      "before": "\"imageMiB\": 21.0",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8730,7 +8730,7 @@
     },
     "release.musl-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 22.0",
+      "before": "\"imageMiB\": 22.25",
       "after": "\"imageMiB\": 19.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8765,14 +8765,14 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.75 | 24.5 |",
+      "before": "| Linux ARM64 (musl) | 18 | 24.5 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.75",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.0",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
@@ -8793,7 +8793,7 @@
     },
     "release.rewrite-share": {
       "path": "docs/mission-delivery.md",
-      "before": "12 MiB for the daemon share",
+      "before": "12.25 MiB for the daemon share",
       "after": "4 MiB for the daemon share",
       "expect": ["release.shares"],
       "kind": "document"
@@ -11996,8 +11996,8 @@
       "path": "crates/vapor/src/approvals.rs",
       "before": "let phase = if self.route != ReviewRoute::Terminal || cause.is_some() {",
       "after": "let phase = if self.route != ReviewRoute::Terminal || cause.is_none() {",
-      "expect": ["mission.private"],
-      "expectBroken": ["mission.private"]
+      "expect": ["health.native-approval", "mission.private"],
+      "expectBroken": ["health.native-approval", "mission.private"]
     },
     "routing.runner-pin": {
       "path": "crates/vapor/src/swap.rs",

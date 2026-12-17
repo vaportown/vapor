@@ -4,6 +4,7 @@
 //! Per-conversation tabs. The host owns the order and titles. Selecting,
 //! resizing or folding a tab is personal and must never overwrite host edits.
 
+mod citations;
 pub mod files;
 pub mod find;
 pub mod music;
@@ -64,6 +65,7 @@ pub enum Answer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Control {
     Add,
+    ReturnToTurn,
     Toggle,
     Taller,
     Shorter,
@@ -72,6 +74,7 @@ pub(crate) enum Control {
     Thread(String),
     Result(String),
     ForumBody,
+    Citation(Key, citations::Citation),
     FindKey(Key),
     Docs,
     Custom,
@@ -95,6 +98,8 @@ struct Owner {
 pub(crate) struct Shared {
     owner: Option<Owner>,
     panel: Option<Panel>,
+    // One temporary reader. Its tabs never participate in edits to the host panel.
+    return_to_turn: Option<Box<Shared>>,
     pending: Option<Arc<Request>>,
     next: Option<Request>,
     refresh: Option<Instant>,
@@ -315,7 +320,16 @@ impl Shared {
         }
     }
 
+    pub(super) fn restore_turn(&mut self) {
+        if let Some(previous) = self.return_to_turn.take() {
+            *self = *previous;
+        }
+    }
+
     fn edit(&mut self, change: impl FnOnce(&mut Panel, usize)) {
+        if self.return_to_turn.is_some() {
+            return;
+        }
         let Some(mut next) = self.panel.clone() else {
             return;
         };
@@ -419,12 +433,28 @@ impl TuiState {
         })
     }
 
-    pub(super) fn can_pin_reference(&self) -> bool {
+    pub(super) fn can_open_reading_chip(&self) -> bool {
+        !self.panel.focused && self.can_suspend_panel()
+    }
+
+    fn can_suspend_panel(&self) -> bool {
+        self.panel_ready_for_reference()
+            && self.panel.picker.is_none()
+            && matches!(self.panel.pending.as_deref(), None | Some(Request::Read(_)))
+            && self.panel.next.is_none()
+    }
+
+    fn panel_ready_for_reference(&self) -> bool {
         self.owns_panel()
+            && self.panel.return_to_turn.is_none()
             && self.panel.panel.is_some()
             && !self.panel.reader.editing()
             && !self.panel.forum.find.editing()
             && !self.panel.changing_tabs()
+    }
+
+    pub(super) fn can_pin_reference(&self) -> bool {
+        self.panel_ready_for_reference()
     }
 
     // spec[impl files.preview.panel]
@@ -495,6 +525,13 @@ impl TuiState {
             next
         } else if let Some(refresh) = panel.take_link_refresh() {
             refresh
+        } else if panel.return_to_turn.is_some() {
+            if panel.refresh.is_some_and(|at| now < at) {
+                return None;
+            }
+            panel.refresh = Some(now + Duration::from_secs(5));
+            panel.refresh_reading();
+            panel.next.take()?
         } else if !panel.reader.editing()
             && !panel.forum.find.editing()
             && panel.refresh.is_none_or(|at| now >= at)
@@ -651,7 +688,25 @@ impl TuiState {
         if !self.owns_panel() {
             return None;
         }
+        if let Control::Citation(key, chip) = &control {
+            self.follow_citation(*key, Some(chip));
+            return None;
+        }
         let panel = &mut self.panel;
+        if panel.return_to_turn.is_some() {
+            match control {
+                Control::ReturnToTurn => {
+                    panel.restore_turn();
+                    return None;
+                }
+                Control::ReadKey(_)
+                | Control::ReadRow(_)
+                | Control::Taller
+                | Control::Shorter
+                | Control::Toggle => {}
+                _ => return None,
+            }
+        }
         // A click from the previous frame can arrive after Space. Only
         // controls still present in the folded header may reopen the panel.
         if panel.collapsed
@@ -671,6 +726,7 @@ impl TuiState {
             panel.review_key(Key::Esc);
         }
         match control {
+            Control::ReturnToTurn => return None,
             Control::FindKey(key) if panel.active().is_some_and(|t| t.app == App::Forum) => {
                 if panel.forum.find.editing() {
                     panel.find_edit(key, crossterm::event::KeyModifiers::empty());
@@ -776,6 +832,10 @@ impl TuiState {
         if !self.owns_panel() {
             return None;
         }
+        if self.panel.return_to_turn.is_some() && matches!(key, Key::Char('b' | 'v')) {
+            self.panel.restore_turn();
+            return None;
+        }
         if key == Key::Char('+') {
             return self.panel_control(Control::Add);
         }
@@ -787,6 +847,12 @@ impl TuiState {
         }
         let panel = &mut self.panel;
         if !panel.focused || panel.collapsed {
+            return None;
+        }
+        if matches!(key, Key::Char('l') | Key::F(7))
+            && panel.active().is_some_and(|tab| tab.app == App::Forum)
+        {
+            self.follow_citation(key, None);
             return None;
         }
         if let Some(Request::Forum { thread, .. }) = panel.forum_request() {
@@ -829,7 +895,9 @@ impl TuiState {
         }
         match key {
             Key::Esc if panel.forum.thread.is_some() => panel.load_forum(None),
+            Key::Esc if panel.return_to_turn.is_some() => panel.restore_turn(),
             Key::Esc => panel.focused = false,
+            Key::Left | Key::Right | Key::Char('p') if panel.return_to_turn.is_some() => {}
             Key::Char('r') => {
                 panel.refresh = None;
                 if panel.active().is_some_and(|t| {
@@ -987,7 +1055,18 @@ impl TuiState {
             .min(area.height);
         let viewport = Rect::new(area.x, area.y, area.width, height);
         let add = Rect::new(area.right() - 7, area.y, 7, 1);
-        self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
+        if panel.return_to_turn.is_some() {
+            let back = if panel.reader.editing() {
+                " ‹ Back"
+            } else {
+                " b Back"
+            };
+            if !panel.reader.editing() || self.reader_control_allowed(&Control::ReturnToTurn) {
+                self.panel_item(frame, add, Control::ReturnToTurn, back, false);
+            }
+        } else {
+            self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
+        }
         let mut x = area.x;
         let muted = Style::new().fg(color(surface::MUTED));
         let room = add.x - area.x;
@@ -1039,7 +1118,7 @@ impl TuiState {
                     false,
                 );
             }
-            if area.width >= 24 {
+            if area.width >= 24 && panel.return_to_turn.is_none() {
                 frame.render_widget(
                     Line::styled(if panel.focused { "Esc back" } else { "v Tabs" }, muted),
                     Rect::new(area.x + 16, y, area.width - 16, 1),
@@ -1084,6 +1163,7 @@ impl TuiState {
             } else if let Some(tab) = panel.active() {
                 if tab.app == App::Forum {
                     self.record(body, WidgetId::Panel(Control::ForumBody));
+                    let body = self.draw_citations(frame, body);
                     let Some(body) = panel.forum.find.draw(
                         self,
                         frame,

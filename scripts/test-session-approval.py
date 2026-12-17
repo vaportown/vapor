@@ -11,7 +11,9 @@ exercises the installed CLI spelling inside an explicitly isolated loopback-only
 
 import argparse
 import ast
+import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -113,6 +115,8 @@ while True:
             assert refused(dict(filtered, VAPOR_SESSION_ID="different"))
             assert refused(dict(filtered, VAPOR_SESSION_CREDENTIAL=""))
             assert refused(dict(filtered, VAPOR_SESSION_LINK_CREDENTIAL="invalid"))
+            png = home / "point.png"
+            (home / "image-id").write_text(cli("files", "add", png).decode().strip())
             (home / "file-id").write_text(stored)
         except (AssertionError, subprocess.SubprocessError, OSError):
             (home / "files-failed").write_text("fixture assertion at " + str(sys.exc_info()[2].tb_lineno))
@@ -457,7 +461,7 @@ def check_input(home, frame, subject, instance, person, draw, received):
     return both
 
 
-def exercise(binaries, home, parent_namespace, read_trail, steering=None):
+def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired_input_only=False):
     if parent_namespace is not None:
         helpers["check_namespace"](parent_namespace)
     project, shim, profile = [home / name for name in ("project", "bin", "profile")]
@@ -495,15 +499,24 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None):
         host += ["--socket", endpoint]
     token_path = home / ".local/share/vapor/local-token"
 
-    def request(path, body=None, owner=False):
+    def request(path, body=None, owner=False, *, raw=False):
         conn = UnixHost(endpoint) if parent_namespace is None else http.client.HTTPConnection("127.0.0.1", 7845, timeout=3)
         headers = {"Content-Type": "application/json"}
         if owner:
             headers["Authorization"] = "Bearer " + token_path.read_text().strip()
         with contextlib.closing(conn):
-            conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+            try:
+                conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+            except BrokenPipeError:
+                # The auth middleware can reject the headers before http.client
+                # sends the body. Read that same response and require 401/403
+                # below. Never retry or accept a dropped connection as refusal.
+                if owner or path != "/v2/paired-session-input/selection":
+                    raise
             response = conn.getresponse()
             data = response.read(1024 * 1024)
+            if raw:
+                return response.status, data
             return response.status, json.loads(data) if data.startswith((b"{", b"[")) else None
 
     def ready():
@@ -540,7 +553,28 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None):
     def check_launch_offer():
         code, meta = request("/v2/meta")
         assert code == 200
+        assert any(f["name"] == "files-preview-person-v1" for f in meta["features"])
         assert any(f["name"] == "local-session-input-v1" for f in meta["features"])
+        # The namespace journey can also run on standalone developer binaries.
+        installed = (binaries / "vapor").samefile(binaries / "vapord")
+        if paired_input_only or (parent_namespace is not None and installed):
+            assert any(f["name"] == "paired-session-input-v1" for f in meta["features"])
+            # A packaged host can offer review. A device ID and invented row
+            # cannot confer access without a signed-in recipient and approval.
+            base = "/v2/paired-session-input/"
+            subject = dict(host_id=meta["host"], task_id="unshared", session_id="fixture", created_at_secs=1)
+            selection = dict(subject=subject, device_id="test-phone")
+            empty = dict(actions=[], views=[])
+            assert request(base + "selection", selection)[0] in (401, 403)
+            assert request(base + "selection", selection, True) == (200, empty)
+            prepare = dict(selection, view_id="g-" + "1" * 32, row_id="r-" + "2" * 32, actions=["reply"])
+            assert request(base + "prepare", prepare, True)[0] == 403
+            assert request(base + "selection", {"subject": subject}, True) == (200, empty)
+            if parent_namespace is not None:
+                cmd = [binaries / "vapor", "sessions", "input", "paired", "selection", "--stdin"]
+                result = subprocess.check_output(cmd, input=json.dumps(selection).encode(),
+                                                 cwd=project, env=env, timeout=5)
+                assert json.loads(result) == empty
         assert any(f["name"] == "local-report-enrollment-v1" for f in meta["features"])
         approval, = (f for f in meta["features"] if f["name"] == "local-session-vapor-approve-v1")
         levels = approval.get("levels")
@@ -558,6 +592,8 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None):
     with process(host, project, env) as daemon:
         wait_for(ready, "private daemon did not start")
         check_launch_offer()
+        if paired_input_only:
+            return
         if steering:
             return steering(binaries / "vapor", home, env, account, frame, request, running, person)
         check_delivery(binaries / "vapor", home, env, account, frame, request, running,
@@ -584,9 +620,37 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None):
             assert code == 200
             (home / "enrolled-id").write_text(task["id"])
             (home / "post").write_text(post["id"])
+            pixel = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4zyAIAAMSARFS3YtOAAAAAElFTkSuQmCC")
+            (home / "point.png").write_bytes(pixel)
             (home / "check-files").touch()
             wait_for(lambda: any(home.glob("files-*")), "first client did not check its files")
             assert (home / "files-ok").exists(), (home / "files-failed").read_text()
+            # spec[verify files.preview.host-reference]
+            data = (home / "result.md").read_bytes()
+            selection = dict(host=subject["host_id"], task=subject["task_id"], session=subject["session_id"],
+                             provider="claude", created_at_secs=subject["created_at_secs"],
+                             file=(home / "file-id").read_text().strip(), sha256=hashlib.sha256(data).hexdigest(),
+                             mime="text/markdown", bytes=len(data))
+
+            def preview(body):
+                if parent_namespace is None:
+                    status, output = request("/v2/files/preview", body, owner=True, raw=True)
+                    return output if status == 200 else None
+                result = subprocess.run([binaries / "vapor", "files", "preview", "--stdin"],
+                                        input=json.dumps(body).encode(), cwd=project, env=env,
+                                        capture_output=True, timeout=5)
+                if result.returncode == 0:
+                    return result.stdout
+                assert not result.stdout
+                return None
+
+            assert preview(selection) == b""
+            assert preview(dict(selection, index=0)) == data
+            image = dict(selection, file=(home / "image-id").read_text(), bytes=len(pixel), mime="image/png",
+                         sha256=hashlib.sha256(pixel).hexdigest())
+            assert preview(dict(image, index=0)) == pixel
+            assert preview(dict(selection, index=0, session="other")) is None
+            assert preview(dict(selection, index=0, sha256="0" * 64)) is None
             # Even the fixture person credential cannot impersonate the wrapper's PTY observation.
             forged = dict(session_id=subject["session_id"], instance=first["instance"], ordinal=1,
                           kind="folder_trust", phase="client_advanced")
@@ -695,6 +759,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="extracted binaries or a verified release archive")
     parser.add_argument("--person-cli", type=int, metavar="PARENT_NETNS_INODE")
+    parser.add_argument("--paired-input-only", action="store_true", help="check packaged grant controls offline")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="vsa-", dir="/tmp") as temporary:
         home = Path(temporary).resolve()
@@ -707,5 +772,9 @@ if __name__ == "__main__":
                 archive.extractall(extracted, filter="data")
             (package,) = extracted.iterdir()
         # A release must include the helper. Debug-only builds can exercise the wrapper alone.
-        exercise(package, home, args.person_cli, archive_input or any(package.glob("vapor-trail-*")))
+        exercise(package, home, args.person_cli, archive_input or any(package.glob("vapor-trail-*")),
+                 paired_input_only=args.paired_input_only)
+    if args.paired_input_only:
+        print("Verified packaged input controls, denied unauthenticated selection and offline grant issuance.")
+        sys.exit(0)
     print("Session approval, personal replies, PTY, Files, Forum, private host restart and exact wrapper acknowledgment passed.")

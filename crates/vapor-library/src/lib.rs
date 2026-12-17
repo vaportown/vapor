@@ -8,6 +8,7 @@ pub mod capture;
 pub mod chunks;
 pub mod extract;
 mod providers;
+pub mod references;
 use url::{Host, Url};
 
 const MAX_ADDRESS_BYTES: usize = 2048;

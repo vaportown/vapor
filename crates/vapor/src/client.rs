@@ -3962,6 +3962,8 @@ where
         || raw_req.starts_with(b"GET /v2/meta ")
         || raw_req.starts_with(b"POST /v2/session-approval/")
         || raw_req.starts_with(b"POST /v2/session-input/")
+        || raw_req.starts_with(b"POST /v2/paired-session-input/")
+        || raw_req.starts_with(b"POST /v2/session-views/")
         || raw_req.starts_with(b"POST /v2/selection-effects/")
         || raw_req.starts_with(b"POST /v2/field/fuel-marks/")
         || raw_req.starts_with(b"GET /v2/notifications?mailbox_for=mac&")
@@ -4374,6 +4376,50 @@ exit 1
                 .unwrap();
             drop(stream);
             assert_eq!(call.await.unwrap().unwrap(), serde_json::json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_management_does_not_replay_a_post_after_losing_its_reply() {
+        for path in [
+            "/v2/paired-session-input/approve",
+            "/v2/session-views/admit",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None)
+                    .unwrap();
+            let body = br#"{"receipt":"fixture"}"#;
+            let serve = async {
+                let mut stream = accept_tcp_bounded(&listener).await;
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                assert!(headers.starts_with(format!("POST {path} HTTP/1.1").as_bytes()));
+                let mut bytes = vec![0; body.len()];
+                stream.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, body);
+                // Close after receiving the entire request, without a reply.
+            };
+            let call = client.actor_response(
+                "POST",
+                path,
+                Some(body),
+                None,
+                None,
+                Box::new(|| Ok("fixture-person".into())),
+            );
+            let (_, result) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, call) })
+                    .await
+                    .unwrap();
+            assert!(result.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -5023,6 +5069,8 @@ exit 1
             ("GET", "/v2/meta"),
             ("POST", "/v2/session-approval/sync"),
             ("POST", "/v2/session-input/receive"),
+            ("POST", "/v2/paired-session-input/approve"),
+            ("POST", "/v2/session-views/create-paired"),
             ("POST", "/v2/session-approval/launch-choice"),
             ("POST", "/v2/selection-effects/confirm"),
             ("POST", "/v2/field/fuel-marks/prepare"),

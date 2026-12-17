@@ -17,6 +17,7 @@ use vapor_proto::{ForumPageCursor as Cursor, ViewNode, surface, valid_forum_post
 pub(super) struct ThreadPages {
     pub id: String,
     view: ThreadView,
+    pub(super) citations: super::citations::Citations,
     path: Vec<Option<Cursor>>,
     next: Option<Cursor>,
     painted: Cell<Option<(usize, usize)>>,
@@ -79,18 +80,16 @@ impl ThreadPages {
         {
             return false;
         }
-        let view = ThreadView::new(
-            &title,
-            &posts,
-            start.is_some_and(|c| c.offset > 0),
-            next.as_ref().is_some_and(|c| c.offset > 0),
-        );
+        let first = start.is_some_and(|c| c.offset > 0);
+        let last = next.as_ref().is_some_and(|c| c.offset > 0);
+        let view = ThreadView::new(&title, &posts, first, last);
         if back {
             view.offset.set(usize::MAX);
         }
         *slot = Some(Self {
             id: thread_id,
             view,
+            citations: super::citations::Citations::new(&posts, first, last),
             path,
             next,
             painted: Cell::new(None),

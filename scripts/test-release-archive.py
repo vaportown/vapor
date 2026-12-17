@@ -114,6 +114,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
             (["python3", "scripts/test-daemon-restart-guard.py", str(extracted / "vapor")], 120),
             (["python3", "scripts/test-install.py", "scripts/install.sh", str(extracted / "vapord"), str(extracted / "vapor")], 120),
             (["python3", "scripts/test-prompt-history-package.py", str(extracted)], 50),
+            (["python3", "scripts/test-session-approval.py", str(extracted), "--paired-input-only"], 35),
             (["python3", "scripts/test-chapter-reader.py", str(extracted)], 90),
             (["python3", "scripts/test-trail.py", str(extracted)], 50),
             (["python3", "scripts/test-mission-lifecycle.py", str(extracted)], 180),

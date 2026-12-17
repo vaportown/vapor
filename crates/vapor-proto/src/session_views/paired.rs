@@ -31,6 +31,10 @@ impl PairedSessionAudience {
         self.audience == PAIRED_AUDIENCE && self.current_pair()
     }
 
+    pub fn valid_for_input(&self) -> bool {
+        self.audience == crate::session_input::paired::AUDIENCE && self.current_pair()
+    }
+
     pub fn valid_for_fuel(&self) -> bool {
         self.audience == crate::fuel_views::PAIRED_FUEL_AUDIENCE && self.current_pair()
     }

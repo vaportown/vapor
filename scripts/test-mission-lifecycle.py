@@ -117,6 +117,8 @@ elif "--max-budget-usd" in args:
         result["chapter_title"]=""
     if material["turn"]==2:
         result.update(turn_summary="The second sample passed.",chapter_title="Sample rerun",chapter_summary="The sample passed both checks.")
+        if (home/"missing-title").exists():
+            result.update(finalized_chapter={"title":"Unexpected close","summary":"This chapter must not replace history."})
     if material["turn"]==3:
         result.update(starts_chapter=True,turn_summary="Drafted the news.",chapter_title="Release announcement",
             chapter_summary="The announcement is ready for editing.",

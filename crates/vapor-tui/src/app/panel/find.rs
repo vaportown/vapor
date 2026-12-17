@@ -208,6 +208,17 @@ impl Shared {
 }
 
 impl Finder {
+    pub(super) fn visible_thread<'a>(
+        &'a self,
+        base: Option<&'a ThreadPages>,
+    ) -> Option<&'a ThreadPages> {
+        match &self.results {
+            None => base,
+            Some(r) if !r.waiting => r.opened.as_ref(),
+            Some(_) => None,
+        }
+    }
+
     pub(super) fn row(&self, id: &str) -> Option<usize> {
         self.results
             .as_ref()?

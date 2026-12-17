@@ -885,6 +885,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         return;
     }
     if state.panel_focused() {
+        if let Some(actions) = state.temporary_reader_shortcuts() {
+            frame.render_widget(shortcuts(area.width, actions), area);
+            return;
+        }
         frame.render_widget(
             shortcuts(
                 area.width,

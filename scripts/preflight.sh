@@ -36,6 +36,9 @@ bash "$ROOT_DIR/scripts/verify-repo.sh"
 if command -v cumulus >/dev/null && [[ -n "${PLATFORM_LEDGER_BASE:-}" ]]; then
   echo "==> Checking spec names and citations in the final tree..."
   (cd "$ROOT_DIR" && cumulus spec check --summary --diff-base "$PLATFORM_LEDGER_BASE")
+  # A split paragraph can leave a claim behind even when its original
+  # selector still resolves. Run the same coverage check as the CI scope job.
+  (cd "$ROOT_DIR" && cumulus coverage --since "$PLATFORM_LEDGER_BASE" --fail-on-loss --fail-on-exclusion --candidates)
   # Source-only changes can invalidate an edit fixture or reopen a review.
   echo "==> Replaying source and documentation edits..."
   (cd "$ROOT_DIR" && cumulus test)

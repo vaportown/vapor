@@ -256,7 +256,7 @@ impl TuiState {
 
     pub(crate) fn open_chapters(&mut self) -> Option<TuiAction> {
         let selected = self.chapter_source()?.clone();
-        self.original = None;
+        self.close_original();
         self.editor = vapor_app_core::InputMode::Normal;
         self.chapters = Some(Box::new(Reader {
             selected,
@@ -277,7 +277,7 @@ impl TuiState {
 
     pub(super) fn close_chapters(&mut self) {
         if self.chapters.take().is_some() {
-            self.original = None;
+            self.close_original();
             self.detail_reader.clear();
             self.frame.borrow_mut().clear();
         }

@@ -8,23 +8,37 @@ import subprocess
 import time
 
 
+def exchange(connection, socket, token, method, path, payload=None, expected_status=None):
+    # A busy host explicitly asks a wrapper to resend the same report ID.
+    # Never replay other writes, ambiguous disconnects or expected refusals.
+    report = (method == "POST" and path == "/v2/events/reports" and expected_status is None
+              and isinstance(payload, dict) and isinstance(payload.get("id"), str) and payload["id"])
+    body = json.dumps(payload) if payload is not None else None
+    for attempt in range(4):
+        client = connection(socket)
+        try:
+            client.request(method, path, body=body,
+                           headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+            reply = client.getresponse()
+            if expected_status is not None:
+                assert reply.status == expected_status, (method, path, reply.status)
+                reply.read()
+                return None
+            if report and reply.status == 503 and attempt < 3:
+                reply.read()
+            else:
+                assert 200 <= reply.status < 300, (method, path, reply.status)
+                return json.loads(reply.read())
+        finally:
+            client.close()
+        time.sleep(.05 * 2 ** attempt)
+
+
 def replay(binaries, home, env, socket, host, profile, seed, eventually, connection, automatic=False, grouped_prompts=None):
     token=(home/"local-token").read_text().strip()
 
     def api(method,path,payload=None,expected_status=None):
-        client=connection(socket)
-        try:
-            client.request(method,path,body=json.dumps(payload) if payload is not None else None,
-                           headers={"Content-Type":"application/json","Authorization":"Bearer "+token})
-            reply=client.getresponse()
-            if expected_status is not None:
-                assert reply.status==expected_status,(method,path,reply.status)
-                reply.read()
-                return None
-            assert 200<=reply.status<300,(method,path,reply.status)
-            return json.loads(reply.read())
-        finally:
-            client.close()
+        return exchange(connection, socket, token, method, path, payload, expected_status)
 
     trail_bin,=binaries.glob("vapor-trail-*")
     def trail(args,data=None):
@@ -462,7 +476,8 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert calls.read_text().splitlines() == ["1", "2", "3"]
 
     # An unusable model result must not orphan every subsequent turn.
-    # The excerpt keeps its original exchange ID and consumes no second call.
+    # The second turn contradicts its own chapter decision. Keep only its
+    # checked summary, with neither proposed chapter and no extra call.
     (home / "missing-title").touch()
     recovery = bind("recovery", fixture("44", 2))
     report("recovery", "malformed")
@@ -470,7 +485,11 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         value = api("GET", recovery)
         return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
     eventually(recovered, "The invalid first turn stranded the second", 45)
-    rows = api("GET", recovery + "&expand=1")["chapters"][0]["turns"]
+    preserved = api("GET", recovery + "&expand=1")["chapters"]
+    assert len(preserved) == 1 and preserved[0]["title"] == "Summary unavailable", preserved
+    assert preserved[0]["summary"] == "The first turn has no generated summary."
+    rows = preserved[0]["turns"]
+    assert [t["turn"] for t in rows] == [1, 2] and rows[1]["summary"] == "The second sample passed.", rows
     assert len(rows) == 2 and rows[0]["summary"].startswith("Excerpt · Checked the sample."), rows
     assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2"]
     (home / "missing-title").unlink()
