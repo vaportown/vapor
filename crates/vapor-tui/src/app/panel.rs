@@ -973,10 +973,16 @@ impl TuiState {
             panel.expanded_height()
         };
         // On a short screen give an active tab the rows it needs to
-        // scroll. Returning focus to the detail restores its four rows.
+        // scroll. With the session focused keep both borders, one line
+        // of activity and a line each for the chapter and latest turn.
+        let detail = if !panel.focused && self.workspace == WorkspaceTab::Sessions {
+            crate::session_detail::SUMMARY_ROWS
+        } else {
+            4
+        };
         let floor = if panel.focused { 6 } else { 1 };
         let height = desired
-            .min(area.height.saturating_sub(4).max(floor))
+            .min(area.height.saturating_sub(detail).max(floor))
             .min(area.height);
         let viewport = Rect::new(area.x, area.y, area.width, height);
         let add = Rect::new(area.right() - 7, area.y, 7, 1);

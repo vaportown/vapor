@@ -9,7 +9,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Modifier, Style},
-    text::{Line, Text},
+    text::{Line, Span, Text},
 };
 use std::cell::Cell;
 use vapor_app_core::InputMode;
@@ -22,6 +22,9 @@ pub(crate) fn generated(text: &str) -> bool {
         && !text.starts_with("Summary unavailable.")
         && text != "The first turn has no generated summary."
 }
+
+/// Both borders, the current activity, the chapter and the latest turn.
+pub(crate) const SUMMARY_ROWS: u16 = 5;
 
 pub(crate) struct Sections {
     pub pending: bool,
@@ -111,10 +114,10 @@ impl<'a> Part<'a> {
     }
 }
 
-// Preserve a line of each text in the initial view. Omit labels on the shortest
-// terminals and leave the complete text in the same order for scrolling.
+// Preserve a line of each text in the initial view. On short terminals keep
+// the summary marker inline if it fits without wrapping the text.
 fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> [Part<'static>; 2] {
-    let [mut first, mut second] = lines.map(|(label, line)| {
+    let [mut first, mut second] = lines.map(|(label, mut line)| {
         let label = if line.spans.first().is_some_and(|s| !generated(&s.content)) {
             label.strip_prefix("✦ ").unwrap_or(label)
         } else {
@@ -126,6 +129,11 @@ fn pair(lines: [(&'static str, Line<'static>); 2], width: u16, space: usize) -> 
         }
         if space == 0 || space >= 4 {
             text.push_line(Line::styled(label, Style::new().fg(color(surface::MUTED))));
+        } else if label.starts_with("✦ ") && line.width() + 2 <= usize::from(width) {
+            line.spans.insert(
+                0,
+                Span::styled("✦ ", Style::new().fg(color(surface::MUTED))),
+            );
         }
         text.push_line(line);
         Part::new(Wrapped::new(text, width))
