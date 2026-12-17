@@ -78,10 +78,14 @@
         {"action":"Send the question and lose the response.","expect":"The terminal directs the person to Sessions and blocks repeated Enter.","image":"mission-chat-unknown.svg"},
         {"action":"Leave the first draft and type a question on another host with the same Mission ID.","expect":"Only the second question appears in the prompt.","image":"mission-chat-other.svg"},
         {"action":"Return to the first Mission and reopen its prompt.","expect":"The first question returns. Enter cannot resend it while delivery is unknown.","image":"mission-chat-resume.svg"},
-        {"action":"Ask a new question and receive a dedicated conversation.","expect":"The new session opens with a reply action. The ended Mission stays ended.","image":"mission-chat-opened.svg"}
+        {"action":"Ask a new question and receive a dedicated conversation.","expect":"The new session opens with a reply action. The ended Mission stays ended.","image":"mission-chat-opened.svg"},
+        {"action":"Return to a paused Mission after asking about Friday fuel.","expect":"Continue chat and New chat offer separate choices below the Mission.","image":"mission-chat-continue.svg"},
+        {"action":"Click Continue chat, draft a follow-up, press Escape and return to Missions. Narrow the terminal and press c.","expect":"The same session and unsent draft return. The Mission stays paused.","image":"mission-chat-same.svg"},
+        {"action":"Return to the Mission after the discussion ends and press c.","expect":"Only a fresh question is offered. Nothing starts or sends.","image":"mission-chat-closed.svg"},
+        {"action":"Return with an active discussion at 30 columns.","expect":"Continue chat and New chat are both reachable before starting a separate question.","image":"mission-chat-choice.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app/mission_chat.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
+      "sources":["crates/vapor-tui/src/app/mission_chat.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
     },
     "trail-budget": {
       "title": "Check a fuel budget against a verified provider login meter",

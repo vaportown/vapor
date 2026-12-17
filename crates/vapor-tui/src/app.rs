@@ -627,6 +627,7 @@ impl TuiState {
 
     pub(crate) fn tasks_changed(&mut self) {
         self.prune_replies();
+        self.prune_chats();
         self.frame.borrow_mut().invalidate_rex();
         let menu = self.current_menu();
         self.slots
@@ -1839,6 +1840,7 @@ impl TuiState {
                     self.begin_chat();
                     return None;
                 }
+                KeyCode::Char('c') if self.mission_detail => return self.continue_chat(),
                 KeyCode::Char('x') if self.mission_detail => {
                     let mission = self.missions.get(self.mission_selection)?;
                     if self.mission_reading.toggle_result(mission) {
