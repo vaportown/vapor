@@ -313,6 +313,78 @@ fn find_session_then_recover_from_empty_search() {
     state.handle_key(KeyCode::Esc);
 }
 
+// spec[verify ui.terminal.responsive] spec[verify session.grid.activity]
+#[test]
+fn session_preview_marks_only_clipped_text_and_keeps_the_full_reader() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use ratatui::{
+        layout::Rect,
+        style::{Color, Modifier},
+    };
+    let mut work = host_session("studio");
+    work.headline = "Reading files".into();
+    bind_summary(&mut work);
+    let mut state = compact_sessions(vec![task("a", "Check quantities", "working"), work]);
+    state.graphics_mode = GraphicsMode::KittyGraphics;
+    let read = state.summary_query("studio", &["shared".into()]).unwrap();
+    let rows = serde_json::from_value(serde_json::json!({
+        "host_id":"studio", "sessions":[{
+            "task_id":"shared","session_id":"wrapper","source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "chapter":{"first_turn":1,"last_turn":1,"title":"Review checkout across devices","summary":"Compare two browsers."},
+            "latest_turn":{"turn":1,"exchange_id":"a","summary":"Testing one cart in two tabs."},
+            "pending_from":2,
+            "pending_turn":{"turn":2,"exchange_id":"b","request":"Compare totals.","response":"Checking whether both tabs agree."}
+        }]
+    })).unwrap();
+    assert!(state.apply_session_summaries(&read, Some(rows)));
+    state.set_terminal_width(104);
+    let grid = support::sized_surface(104, 24, "preview-grid.svg", |f| ui::draw_frame(f, &state));
+    for label in [
+        ">_ Review checkout across dev…",
+        "✦ Testing one cart in two ta…",
+        "Checking whether both tabs…",
+        "Reading files      terminal",
+    ] {
+        assert!(grid.contains(label), "Missing {label} in {grid}");
+    }
+    let marks = ui::render_kitty_overlay(&state, Rect::new(0, 0, 104, 24)).unwrap();
+    assert_eq!(marks.matches("c=2,r=1,").count(), 2);
+    assert!(marks.contains("\x1b[6;2H") && marks.contains("\x1b[6;32H"));
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.selected_task().unwrap().id, "shared");
+    state.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 60,
+        row: 7,
+        modifiers: KeyModifiers::NONE,
+    });
+    let mut view = Terminal::new(TestBackend::new(104, 24)).unwrap();
+    view.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    let buffer = view.backend().buffer();
+    let [r, g, b] = vapor_proto::surface::SELECTION.rgb;
+    for y in [5, 7, 8] {
+        let cell = &buffer[(60, y)];
+        assert_eq!(cell.symbol(), "…");
+        assert_eq!(cell.bg, Color::Rgb(r, g, b));
+        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+    }
+    assert!(buffer[(60, 5)].modifier.contains(Modifier::BOLD));
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Enter);
+    let detail = checkpoint(&state, 54, "preview-detail.svg");
+    for text in [
+        "Review checkout across devices",
+        "Testing one cart in two tabs.",
+        "Checking whether both tabs agree.",
+    ] {
+        assert!(detail.contains(text), "Missing {text} in {detail}");
+    }
+    state.handle_key(KeyCode::Esc);
+    assert_eq!(state.selected_task().unwrap().id, "shared");
+    assert!(session_frame(&state).contains("Testing one cart in two tabs."));
+}
+
 // spec[verify session.summary.generated+2] spec[verify summary.pending.original]
 // spec[verify session.grid.activity] spec[verify session.live.freshness]
 // spec[verify session.timeline.live-history]
@@ -3653,6 +3725,9 @@ fn side_panel_reads_only_bound_local_replies_and_withdraws_them() {
     }
     assert!(!pane.contains("Counted two turns."));
     state.set_terminal_width(30);
+    let narrow = checkpoint(&state, 30, "preview-reply.svg");
+    assert!(narrow.contains("Reply · Both screen size…"), "{narrow}");
+    assert!(narrow.contains("Reading files    terminal"), "{narrow}");
     state.handle_key(KeyCode::Enter);
     let detail = checkpoint(&state, 30, "side-detail.svg");
     assert!(
