@@ -36,6 +36,7 @@ impl std::fmt::Debug for Query {
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
     List(App, Filter),
+    RefreshLinks(Filter),
     Library(usize),
     Open(App, String, usize),
     Choices,
@@ -84,7 +85,7 @@ impl Query {
             Action::List(App::Notes, f) => {
                 ("/v1/notes/list", json!({"subject":s,"offset":f.offset}))
             }
-            Action::List(App::Links, f) => (
+            Action::List(App::Links, f) | Action::RefreshLinks(f) => (
                 if f.q.is_empty() {
                     "/v1/links/list"
                 } else {
@@ -223,7 +224,7 @@ impl Query {
                     notes.iter().map(|n| self.note(n)).collect::<Option<_>>()?,
                 ));
             }
-            Action::List(App::Links, _) => {
+            Action::List(App::Links, _) | Action::RefreshLinks(_) => {
                 let rows = v["hits"]
                     .as_array()?
                     .iter()
@@ -427,6 +428,7 @@ pub(super) struct Reader {
     // Order actually used by the last Links page, even if a request for
     // meaning fell back to text. Opening a detail must not change it.
     semantic: bool,
+    refresh_links: bool,
     filter: Filter,
     rows: Vec<Row>,
     tail: Tail,
@@ -487,6 +489,15 @@ fn fresh_id() -> Option<String> {
 }
 
 impl Reader {
+    fn ordered_links(&self) -> Filter {
+        // A search by meaning can fall back to text. Preserve the order
+        // that produced this page, even if the model is available again.
+        Filter {
+            meaning: self.semantic,
+            ..self.filter.clone()
+        }
+    }
+
     fn more(&self, app: App) -> bool {
         !self.choices
             && matches!(self.tail, Tail::Unknown)
@@ -532,6 +543,7 @@ impl Shared {
         }
         self.pending = None;
         self.error = None;
+        self.reader.refresh_links = false;
         self.reader.busy = true;
         self.reader.retry = None;
         self.reader.notice = None;
@@ -551,10 +563,11 @@ impl Shared {
         if app == App::Notes && self.reader.all_notes() {
             self.fetch(Action::Library(self.reader.filter.offset));
         } else {
-            let mut filter = self.reader.filter.clone();
-            if app == App::Links && filter.offset > 0 {
-                filter.meaning = self.reader.semantic;
-            }
+            let filter = if app == App::Links && self.reader.filter.offset > 0 {
+                self.reader.ordered_links()
+            } else {
+                self.reader.filter.clone()
+            };
             self.fetch(Action::List(app, filter))
         }
     }
@@ -595,7 +608,60 @@ impl Shared {
         ));
     }
 
+    fn links_visible(&self) -> bool {
+        !self.collapsed
+            && self.picker.is_none()
+            && !self.changing_tabs()
+            && self.active().is_some_and(|tab| tab.app == App::Links)
+            && !self.reader.choices
+            && self.reader.page.is_none()
+            && self.reader.notice.is_none()
+            && !self.reader.editing()
+    }
+
+    // Coalesce behind any list or tab read already in flight. A new user
+    // action or tab switch supersedes this refresh without cancelling a write.
+    pub(super) fn take_link_refresh(&mut self) -> Option<super::Request> {
+        if !std::mem::take(&mut self.reader.refresh_links)
+            || self.reader.busy
+            || !self.links_visible()
+        {
+            return None;
+        }
+        Some(self.reader.query(
+            &self.owner.as_ref()?.subject,
+            Action::RefreshLinks(self.reader.ordered_links()),
+        ))
+    }
+
     pub(super) fn receive_reading(&mut self, q: &Query, answer: Option<Answer>) {
+        if let Action::RefreshLinks(filter) = &q.action {
+            // Keep the list interactive. Resolve the current selection by
+            // identity at completion, even if the person moved in the meantime.
+            let Some(Answer(Data::Rows(rows), semantic)) = answer else {
+                return;
+            };
+            if !self.links_visible() || self.reader.busy || self.reader.ordered_links() != *filter {
+                return;
+            }
+            let r = &mut self.reader;
+            r.list.visible.set(0);
+            r.tail = Tail::Unknown;
+            let current = r.rows.get(r.selected);
+            let index = current.and_then(|item| rows.iter().position(|row| row.id == item.id));
+            if semantic != r.semantic || (current.is_some() && index.is_none()) {
+                // A deleted item or a page boundary can leave a different
+                // article under Enter. Require an explicit reload instead.
+                r.rows.clear();
+                r.selected = 0;
+                r.retry = Some(Action::List(App::Links, filter.clone()));
+                r.notice = Some("Links changed · r refresh");
+                return;
+            }
+            r.selected = index.unwrap_or_default();
+            r.rows = rows;
+            return;
+        }
         let r = &mut self.reader;
         r.busy = false;
         let tail = std::mem::take(&mut r.tail);
@@ -1032,6 +1098,21 @@ impl Shared {
 }
 
 impl TuiState {
+    // spec[ref library.capture.prompt-links+2]
+    pub(in crate::app) fn refresh_links_after_reply(&mut self, source: &super::SessionSource) {
+        if self.owns_panel()
+            && self
+                .panel
+                .owner
+                .as_ref()
+                .and_then(|owner| owner.session.as_ref())
+                == Some(source)
+            && self.panel.links_visible()
+        {
+            self.panel.reader.refresh_links = true;
+        }
+    }
+
     pub(crate) fn viewing_note_library(&self) -> bool {
         self.panel.reader.all_notes() && !self.panel.collapsed && self.panel.picker.is_none()
     }

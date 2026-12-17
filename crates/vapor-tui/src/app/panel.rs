@@ -488,18 +488,19 @@ impl TuiState {
                 self.apps_worker.collect_page(page, false);
             }
         }
-        let owner = panel.owner.as_ref()?;
-        if panel.pending.is_some() {
+        if panel.owner.is_none() || panel.pending.is_some() {
             return None;
         }
         let request = if let Some(next) = panel.next.take() {
             next
+        } else if let Some(refresh) = panel.take_link_refresh() {
+            refresh
         } else if !panel.reader.editing()
             && !panel.forum.find.editing()
             && panel.refresh.is_none_or(|at| now >= at)
         {
             panel.refresh = Some(now + Duration::from_secs(5));
-            Request::Read(owner.subject.clone())
+            Request::Read(panel.owner.as_ref()?.subject.clone())
         } else {
             return None;
         };

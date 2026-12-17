@@ -359,9 +359,13 @@ impl TuiState {
             {
                 match receipt.phase {
                     Phase::Submitted => {
+                        let source = reply.source.take();
                         *reply = Reply::default();
                         if current {
                             self.status_message = Some("Reply submitted.".into());
+                            if let Some(source) = source {
+                                self.refresh_links_after_reply(&source);
+                            }
                         }
                     }
                     Phase::Queued | Phase::OutcomeUnknown => {

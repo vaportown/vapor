@@ -133,10 +133,23 @@ async fn handle(
                 {
                     return Err(Error::BAD_REQUEST);
                 }
-                return db
+                let receipt = db
                     .input_status(&key, DaemonState::now_secs(), op == "cancel")
-                    .map(answer)
-                    .map_err(storage);
+                    .map_err(storage)?;
+                if receipt.phase == Phase::Submitted {
+                    // Settle holds this lock across the receipt commit and the
+                    // optional Links write. After input_status has released the
+                    // database, wait for that write attempt before returning a
+                    // receipt that can trigger an immediate reading-list fetch.
+                    drop(
+                        state
+                            .approval_controls()
+                            .0
+                            .lock()
+                            .map_err(|_| Error::SERVICE_UNAVAILABLE)?,
+                    );
+                }
+                return Ok(answer(receipt));
             }
             "read" => {
                 let s: Subject = decode(&body)?;
@@ -667,6 +680,11 @@ mod tests {
         let done = json!({"request_id":id,"observation":"submitted"});
         assert_eq!(call("settle", &first, &done).await.0, StatusCode::NOT_FOUND);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
+        assert_eq!(call("status", person, &key).await.1["phase"], "submitted");
+        let tab = json!({"subject":{"host_id":scope.host,"kind":"session","id":scope.id}});
+        let (code, list) = call("/v1/links/list", person, &tab).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(list["hits"].as_array().unwrap().len(), 2);
         assert_eq!(call("cancel", person, &key).await.1["phase"], "submitted");
         assert_eq!(links(), 2);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
