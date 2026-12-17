@@ -1541,6 +1541,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.record(inner, WidgetId::PageBody);
         let reading = &state.mission_reading;
         let (page, rows) = reading.layout(m, inner.width);
+        let inner = state.draw_result_links(frame, inner);
         let wrap = |lines| crate::wrapped::Wrapped::new(Text::from(lines), inner.width);
         let heading = |title, color| {
             vec![

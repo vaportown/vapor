@@ -237,3 +237,158 @@ fn a_withdrawn_turn_closes_its_reader_before_a_late_article_arrives() {
     let reply = checkpoint(&state, 54, "chip-withdraw-draft.svg");
     assert!(reply.contains("Check the index later"), "{reply}");
 }
+
+// spec[verify library.reader.open] spec[verify library.reader.chip]
+#[test]
+fn a_mission_citation_reads_the_latest_result_and_retires_a_late_read() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Desk",
+        "Local",
+    );
+    state.handle_key(KeyCode::Char('5'));
+    let body = format!(
+        "[Guide]({URL}) and [Map](vapor://library/{ITEM}#page-2).\n\n{}\n\nEnd of report.",
+        "Evidence. ".repeat(260)
+    );
+    state.missions.push(serde_json::from_value(json!({
+        "id":"review", "host":"studio", "revision":7,"status":"active",
+        "brief":{"title":"Review sources","instructions":"Check dates.","project":"Guides",
+            "cwd":"/demo/guides","work_class":"taste","daily_microfuel":20000000,"capacity_microfuel":60000000,
+            "estimate_microfuel":10000000,"wake":{"kind":"manual"}},
+        "balance_microfuel":30000000,"goals":[], "last_result":body, "pending_wake":false,
+        "last_summary":"Verified the guide and map."
+    })).unwrap());
+    state.handle_key(KeyCode::Enter);
+    let now = Instant::now();
+    let read = state.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*read else {
+        panic!()
+    };
+    let subject = subject.clone();
+    assert_eq!(
+        json!(subject),
+        json!({"host_id":"studio","kind":"mission","id":"review"})
+    );
+    state.finish_panel(
+        &read,
+        Some(Answer::Panel(Panel {
+            subject: subject.clone(),
+            revision: 1,
+            tabs: vec![],
+            focus: None,
+        })),
+    );
+    let panel_read = |state: &mut TuiState, path: &str| {
+        let pending = state.panel_request(now, true).unwrap();
+        let Request::Reader(query) = &*pending else {
+            panic!("unexpected panel write")
+        };
+        let (request, bytes) = query.post().unwrap();
+        assert_eq!(request, path);
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["subject"], json!(subject));
+        if path == SEARCH {
+            assert_eq!(body["filter"]["q"], URL);
+            assert_eq!(body["semantic"], false);
+        } else {
+            assert_eq!(body["id"], ITEM);
+        }
+        pending
+    };
+    let answer = |request: &Request, data: serde_json::Value| {
+        let Request::Reader(query) = request else {
+            panic!()
+        };
+        Answer::Reader(query.answer(&serde_json::to_vec(&data).unwrap()).unwrap())
+    };
+    let summary = checkpoint(&state, 62, "mission-chip-summary.svg");
+    assert!(
+        summary.contains("Verified the guide")
+            && summary.contains("l example.org · Guide")
+            && !summary.contains("Evidence."),
+        "{summary}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('l'));
+    let search = panel_read(&mut state, SEARCH);
+    state.finish_panel(
+        &search,
+        Some(answer(&search, json!({"hits":[{"item":article()}]}))),
+    );
+    let previous = panel_read(&mut state, READ);
+    // A corrected result can keep the URL, title, summary and revision.
+    let mut corrected = state.missions[0].clone();
+    corrected
+        .last_result
+        .as_mut()
+        .unwrap()
+        .insert_str(0, "Correction. ");
+    state.replace_mission_page(vec![corrected], vec![], false);
+    state.finish_panel(&previous, Some(answer(&previous, article())));
+    click_label(&mut state, &summary, "l example.org");
+    assert!(state.panel_request(now, true).is_none());
+    assert_eq!(
+        checkpoint(&state, 62, "mission-chip-corrected.svg"),
+        summary
+    );
+    state.handle_key(KeyCode::Char('l'));
+    let search = panel_read(&mut state, SEARCH);
+    state.finish_panel(
+        &search,
+        Some(answer(&search, json!({"hits":[{"item":article()}]}))),
+    );
+    let guide = panel_read(&mut state, READ);
+    state.finish_panel(&guide, Some(answer(&guide, article())));
+    let ready = checkpoint(&state, 62, "mission-chip-guide.svg");
+    assert!(
+        ready.contains("Saved article text") && ready.contains("b Back"),
+        "{ready}"
+    );
+    state.handle_key(KeyCode::Char('b'));
+    assert_eq!(
+        checkpoint(&state, 62, "mission-chip-summary-return.svg"),
+        summary
+    );
+    state.handle_key(KeyCode::Char('x'));
+    state.handle_key(KeyCode::End);
+    state.handle_key(KeyCode::F(7));
+    state.set_terminal_width(30);
+    let at_end = checkpoint(&state, 30, "mission-chip-end.svg");
+    assert!(
+        at_end.contains("l Links · p2 · Map") && at_end.contains("End of report."),
+        "{at_end}"
+    );
+    click_label(&mut state, &at_end, "l Links");
+    let map = panel_read(&mut state, READ);
+    let pdf = json!({"id":ITEM,"url":"https://example.org/map.pdf","title":"Map","format":"pdf","summary":"","markdown":"Cover\u{c}Port route","kept":true,"revision":2});
+    state.finish_panel(&map, Some(answer(&map, pdf.clone())));
+    let opened = checkpoint(&state, 30, "mission-chip-pdf.svg");
+    assert!(
+        opened.contains("Port route") && !opened.contains("Cover"),
+        "{opened}"
+    );
+    click_label(&mut state, &opened, "Back");
+    assert_eq!(checkpoint(&state, 30, "mission-chip-return.svg"), at_end);
+    state.handle_key(KeyCode::Char('l'));
+    let late = panel_read(&mut state, READ);
+    let mut changed = state.missions[0].clone();
+    changed.last_result =
+        Some("The latest result replaces the map with a message with no address.".into());
+    changed.last_summary = Some("See https://example.org/private".into());
+    state.replace_mission_page(vec![changed], vec![], false);
+    state.finish_panel(&late, Some(answer(&late, pdf)));
+    click_label(&mut state, &at_end, "l Links");
+    assert!(state.panel_request(now, true).is_none());
+    let closed = checkpoint(&state, 54, "mission-chip-withdrawn.svg");
+    assert!(
+        closed.contains("Review sources")
+            && closed.contains("See https://example.org/private")
+            && !closed.contains("Port route")
+            && !closed.contains("b Back")
+            && !closed.contains("l Links")
+            && !closed.contains("l example.org"),
+        "{closed}"
+    );
+}

@@ -5,6 +5,7 @@
 //! resizing or folding a tab is personal and must never overwrite host edits.
 
 mod citations;
+pub(crate) use citations::Citations;
 pub mod files;
 pub mod find;
 pub mod music;
@@ -75,6 +76,7 @@ pub(crate) enum Control {
     Result(String),
     ForumBody,
     Citation(Key, citations::Citation),
+    ResultCitation(Key, citations::Citation),
     FindKey(Key),
     Docs,
     Custom,
@@ -100,6 +102,7 @@ pub(crate) struct Shared {
     panel: Option<Panel>,
     // One temporary reader. Its tabs never participate in edits to the host panel.
     return_to_turn: Option<Box<Shared>>,
+    result_link: Option<citations::Citation>,
     pending: Option<Arc<Request>>,
     next: Option<Request>,
     refresh: Option<Instant>,
@@ -489,10 +492,13 @@ impl TuiState {
     }
 
     pub(super) fn owns_panel(&self) -> bool {
-        self.panel.owner.is_some() && self.panel.owner == self.panel_owner()
+        self.panel.owner.is_some()
+            && self.panel.owner == self.panel_owner()
+            && self.result_link_current()
     }
 
     pub fn panel_request(&mut self, now: Instant, allowed: bool) -> Option<Arc<Request>> {
+        self.recheck_result_link();
         let owner = allowed.then(|| self.panel_owner()).flatten();
         let panel = &mut self.panel;
         if panel.owner != owner {
@@ -686,6 +692,10 @@ impl TuiState {
 
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
         if !self.owns_panel() {
+            return None;
+        }
+        if let Control::ResultCitation(key, chip) = &control {
+            self.follow_result_link(*key, Some(chip));
             return None;
         }
         if let Control::Citation(key, chip) = &control {

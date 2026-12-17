@@ -96,6 +96,14 @@
         {"action":"Reopen the original and go to the end at 30 columns. Turn off summaries.","expect":"The original stays open at the same line.","image":"result-reading.svg"},
         {"action":"Collapse the result and restore the window width.","expect":"The literal excerpt returns and the generated text disappears.","image":"result-withdrawn.svg"},
         {"action":"Expand again and receive a different result.","expect":"The new result opens folded without the old text.","image":"result-replaced.svg"},
+        {"action":"Read a Mission result with links in its original report.","expect":"The folded summary offers a compact source and title without a link request.","image":"mission-chip-summary.svg"},
+        {"action":"Open the guide and receive a corrected report with the same URL before the article loads.","expect":"The old article and its previous click stay closed until a fresh selection.","image":"mission-chip-corrected.svg"},
+        {"action":"Press l to open the guide.","expect":"The saved article matching the exact URL opens in a temporary tab for this Mission.","image":"mission-chip-guide.svg"},
+        {"action":"Press b.","expect":"The same folded summary returns with the guide selected.","image":"mission-chip-summary-return.svg"},
+        {"action":"Expand the original, press End, cycle with F7 and resize to 30 columns.","expect":"The second citation and last line remain visible.","image":"mission-chip-end.svg"},
+        {"action":"Click the map citation.","expect":"The PDF opens on its cited second page.","image":"mission-chip-pdf.svg"},
+        {"action":"Click Back.","expect":"The original stays expanded at the same line with the map selected.","image":"mission-chip-return.svg"},
+        {"action":"Reopen the map and replace the result before its reply.","expect":"The late PDF and old click no longer open. A URL in the summary adds no chip.","image":"mission-chip-withdrawn.svg"},
         {"action":"Open a paused Mission with no available fuel.","expect":"The bottom prompt invites a question or schedule or fuel edit.","image":"mission-chat.svg"},
         {"action":"Click the prompt and draft a schedule question.","expect":"The question remains below the Mission. Opening chat requires Enter.","image":"mission-chat-draft.svg"},
         {"action":"Receive a newer revision before pressing Enter.","expect":"The draft remains visible and no request leaves the terminal.","image":"mission-chat-stale.svg"},
@@ -110,7 +118,7 @@
         {"action":"Return with an active discussion at 30 columns.","expect":"Continue chat and New chat are both reachable before starting a separate question.","image":"mission-chat-choice.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app/mission_chat.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
+      "sources":["crates/vapor-tui/src/app/panel/citations.rs","crates/vapor-tui/tests/documents/reading_chips.rs","crates/vapor-tui/src/app/mission_chat.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs"]
     },
     "trail-budget": {
       "title": "Check a fuel budget against a verified provider login meter",
