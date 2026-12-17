@@ -969,6 +969,28 @@ impl VaporStore {
         get_task_locked(&guard.conn, id)
     }
 
+    /// Fingerprint the precise stored inputs used for this task, including
+    /// independent facet updates that need not change the task timestamp.
+    pub fn get_task_with_revision(
+        &self,
+        id: &str,
+    ) -> Result<Option<(TaskRecord, [u8; 32])>, String> {
+        let row = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            task_row(&guard.conn, id)?
+        };
+        let Some(row) = row else { return Ok(None) };
+        let record = decode_task(&row)?;
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        for field in [id, row.text(0), row.text(1)] {
+            hash.update(&field.len().to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        let mut digest = [0; 32];
+        digest.copy_from_slice(hash.finish().as_ref());
+        Ok(Some((record, digest)))
+    }
+
     /// The facet `namespace` of session record `id`, removed or not: a removed
     /// record keeps its facets for as long as its row exists.
     pub fn task_facet_any(&self, id: &str, namespace: &str) -> Result<Option<Value>, String> {
@@ -2121,13 +2143,18 @@ impl VaporStore {
 // =============================================================================
 
 fn get_task_locked(conn: &SqliteConn, id: &str) -> Result<Option<TaskRecord>, String> {
+    task_row(conn, id)?.as_ref().map(decode_task).transpose()
+}
+
+fn task_row(conn: &SqliteConn, id: &str) -> Result<Option<sqlite_ffi::SqlRow>, String> {
     let rows = conn.query(
         "SELECT record_json, facets_json FROM core_tasks WHERE id = ?1 AND deleted = 0",
         &[SqlVal::from(id)],
     )?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
+    Ok(rows.into_iter().next())
+}
+
+fn decode_task(row: &sqlite_ffi::SqlRow) -> Result<TaskRecord, String> {
     let mut rec: TaskRecord = row
         .json(0)
         .map_err(|e| format!("corrupt TaskRecord: {e}"))?;
@@ -2136,7 +2163,7 @@ fn get_task_locked(conn: &SqliteConn, id: &str) -> Result<Option<TaskRecord>, St
     {
         rec.facets = facets;
     }
-    Ok(Some(rec))
+    Ok(rec)
 }
 
 fn upsert_task_locked(

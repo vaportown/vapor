@@ -21,7 +21,12 @@ pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/ui/pages", get(workspace_pages))
         .route("/v1/ui/pages/{id}", get(workspace_page))
-        .route("/v1/ui/session-slots", post(session_slots))
+        .route(
+            "/v1/ui/session-slots",
+            post(session_slots).layer(axum::Extension(
+                crate::plugin_host::SessionSlotCache::default(),
+            )),
+        )
         .route("/v1/facets/{kind}/{id}", get(get_facet).patch(patch_facet))
         .route("/v1/ui/session-visuals", post(session_visuals))
         .route("/v1/history/tasks", get(task_history))
@@ -408,6 +413,7 @@ struct SlotBatch {
 
 async fn session_slots(
     State(state): State<DaemonState>,
+    axum::Extension(cache): axum::Extension<crate::plugin_host::SessionSlotCache>,
     Query(scope): Query<Scope>,
     Json(mut batch): Json<SlotBatch>,
 ) -> Result<Json<serde_json::Value>, Error> {
@@ -427,16 +433,7 @@ async fn session_slots(
     batch.slots.sort();
     batch.slots.dedup();
     stored(state, &scope, move |db| {
-        let mut rows = Vec::new();
-        for id in batch.ids {
-            if let Some(task) = db.get_task(&id)? {
-                rows.push((id, serde_json::to_value(task).map_err(|e| e.to_string())?));
-            }
-        }
-        if batch.slots.iter().any(|s| s.starts_with("composer.")) {
-            rows.push((String::new(), serde_json::json!({"new_draft":true})));
-        }
-        crate::plugin_host::session_slots(&db, batch.slots, rows)
+        cache.render(&db, batch.slots, batch.ids)
     })
     .await
     .map(Json)
