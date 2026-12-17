@@ -4,7 +4,7 @@
 //! Relates local native accounts discovered during import and prevents duplicate seats.
 use crate::native_codex_display::{NativeCodexDisplay, ProfileStamp};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use vapor_core::PoolLedger;
@@ -21,6 +21,7 @@ pub struct LocalAccountInventory {
     enrollment_revisions: Option<BTreeMap<AccountId, u64>>,
     native_displays: Vec<NativeCodexDisplay>,
     claude_baseline: Vec<AccountRecord>,
+    home_host: Option<HostId>,
 }
 
 struct Candidate {
@@ -85,25 +86,34 @@ fn include_enrolled_local_codex(
     host_id: Option<&HostId>,
     hostname: &str,
 ) {
+    let mut matched_existing: BTreeSet<AccountId> = BTreeSet::new();
+    for candidate in accounts
+        .iter()
+        .filter(|r| r.provider == ProviderKind::Codex)
+    {
+        if let Some(matched) = existing
+            .iter()
+            .find(|row| row.id == candidate.id)
+            .or_else(|| {
+                let dir = candidate.config_dir.as_deref()?;
+                existing.iter().find(|row| {
+                    row.config_dir
+                        .as_deref()
+                        .is_some_and(|d| clean_path(d) == clean_path(dir))
+                })
+            })
+        {
+            matched_existing.insert(matched.id.clone());
+        }
+    }
     let mut seen_ids: BTreeSet<AccountId> = accounts.iter().map(|r| r.id.clone()).collect();
-    let mut seen_codex_clean: BTreeSet<String> = accounts
-        .iter()
-        .filter(|r| r.provider == ProviderKind::Codex)
-        .filter_map(|r| r.config_dir.as_deref())
-        .map(|d| clean_path(d).to_owned())
-        .collect();
-    let mut seen_codex_canon: BTreeSet<PathBuf> = accounts
-        .iter()
-        .filter(|r| r.provider == ProviderKind::Codex)
-        .filter_map(|r| r.config_dir.as_deref())
-        .filter_map(|d| Path::new(d).canonicalize().ok())
-        .collect();
 
     for row in existing {
         if row.provider != ProviderKind::Codex
             || is_retired_managed_codex(row)
             || row.readiness == AccountReadiness::SignedOut
             || !crate::host_identity::local_enrollment(row, host_id, hostname)
+            || matched_existing.contains(&row.id)
             || seen_ids.contains(&row.id)
         {
             continue;
@@ -111,19 +121,10 @@ fn include_enrolled_local_codex(
         let Some(raw_dir) = row.config_dir.as_deref() else {
             continue;
         };
-        let cleaned = clean_path(raw_dir);
-        if cleaned.is_empty() || seen_codex_clean.contains(cleaned) {
-            continue;
-        }
-        let canon = Path::new(raw_dir).canonicalize().ok();
-        if canon.as_ref().is_some_and(|p| seen_codex_canon.contains(p)) {
+        if clean_path(raw_dir).is_empty() {
             continue;
         }
         seen_ids.insert(row.id.clone());
-        seen_codex_clean.insert(cleaned.to_owned());
-        if let Some(p) = canon {
-            seen_codex_canon.insert(p);
-        }
         accounts.push(AccountRecord {
             facets: Default::default(),
             id: row.id.clone(),
@@ -163,7 +164,8 @@ fn probe_codex_logins(
     });
 
     let mut stamps: Vec<Option<ProfileStamp>> = vec![None; accounts.len()];
-    let mut tasks: Vec<(usize, &Path, bool)> = Vec::new();
+    let mut unique_paths: Vec<(&Path, bool, Vec<usize>)> = Vec::new();
+    let mut by_clean: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, record) in accounts.iter().enumerate() {
         if record.provider != ProviderKind::Codex {
             continue;
@@ -182,16 +184,24 @@ fn probe_codex_logins(
                         && row.config_dir.as_deref().map(clean_path) == Some(clean_path(raw_dir))
                         && needs_verified_seat(&provider_readiness(row))
                 }) && !retired_active);
-            tasks.push((idx, path, compare));
+            let cleaned = clean_path(raw_dir).to_owned();
+            if let Some(&slot) = by_clean.get(&cleaned) {
+                unique_paths[slot].1 |= compare;
+                unique_paths[slot].2.push(idx);
+            } else {
+                let slot = unique_paths.len();
+                by_clean.insert(cleaned, slot);
+                unique_paths.push((path, compare, vec![idx]));
+            }
         }
     }
 
     let mut logins: Vec<Option<crate::codex_rpc::OnboardingLogin>> =
         (0..accounts.len()).map(|_| None).collect();
-    if !tasks.is_empty() {
+    if !unique_paths.is_empty() {
         let deadline = Instant::now() + Duration::from_secs(12);
         let next = AtomicUsize::new(0);
-        let workers = tasks.len().min(4);
+        let workers = unique_paths.len().min(4);
         let worker_results: Vec<Vec<(usize, Option<crate::codex_rpc::OnboardingLogin>)>> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers)
@@ -200,7 +210,7 @@ fn probe_codex_logins(
                             let mut local = Vec::new();
                             loop {
                                 let pos = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(idx, path, compare)) = tasks.get(pos) else {
+                                let Some((path, compare, _)) = unique_paths.get(pos) else {
                                     break;
                                 };
                                 let remaining = deadline
@@ -209,11 +219,11 @@ fn probe_codex_logins(
                                 let login = (!remaining.is_zero())
                                     .then(|| {
                                         crate::codex_rpc::onboarding_login(
-                                            bin, path, compare, remaining,
+                                            bin, path, *compare, remaining,
                                         )
                                     })
                                     .flatten();
-                                local.push((idx, login));
+                                local.push((pos, login));
                             }
                             local
                         })
@@ -225,8 +235,10 @@ fn probe_codex_logins(
                     .collect()
             });
         for chunk in worker_results {
-            for (idx, login) in chunk {
-                logins[idx] = login;
+            for (pos, login) in chunk {
+                for &idx in &unique_paths[pos].2 {
+                    logins[idx] = login.clone();
+                }
             }
         }
     }
@@ -250,7 +262,10 @@ fn discover_local_inventory_for_host(
     existing: &[AccountRecord],
     host_id: Option<&HostId>,
 ) -> LocalAccountInventory {
-    let mut out = LocalAccountInventory::default();
+    let mut out = LocalAccountInventory {
+        home_host: host_id.cloned(),
+        ..Default::default()
+    };
     let hostname = crate::host_identity::local_hostname();
     let mut accounts = crate::import::discover_local_accounts(home);
     include_enrolled_local_codex(&mut accounts, existing, host_id, &hostname);
@@ -468,8 +483,10 @@ impl LocalAccountInventory {
     }
 
     pub fn apply(self, ledger: &mut PoolLedger, now_secs: u64) -> AppliedImport {
-        self.reconcile(ledger, Reconcile::Import, now_secs, |row| {
-            row.host_id.is_none() && row.pinned_host.is_none()
+        let host = self.home_host.clone();
+        let hostname = crate::host_identity::local_hostname();
+        self.reconcile(ledger, Reconcile::Import, now_secs, move |row| {
+            crate::host_identity::local_enrollment(row, host.as_ref(), &hostname)
         })
     }
 
@@ -710,8 +727,18 @@ impl LocalAccountInventory {
                             && uncertain
                                 .iter()
                                 .all(|(peer, hint)| peer == &id || hint.as_ref() != login.as_ref());
+                        let same_dir_in_uncertain = uncertain.keys().any(|peer_id| {
+                            peer_id != &id
+                                && ledger.get_account(peer_id).is_some_and(|peer| {
+                                    same_config_dir(
+                                        peer.config_dir.as_deref(),
+                                        record.config_dir.as_deref(),
+                                    )
+                                })
+                        });
                         let fallback_expired = rechecking
                             && !retired_lease_active
+                            && !same_dir_in_uncertain
                             && record.readiness == AccountReadiness::Ready
                             && no_email_collision
                             && recheck_since.is_some_and(|since| {
@@ -724,7 +751,8 @@ impl LocalAccountInventory {
                         if reason.is_none() && needs_identity && !recovered {
                             reason = Some("unavailable".into());
                         }
-                        let refresh_native = prior.config_dir == record.config_dir
+                        let refresh_native = prior.config_dir.as_deref().map(clean_path)
+                            == record.config_dir.as_deref().map(clean_path)
                             && (recovered
                                 || readiness == AccountReadiness::Ready
                                 || matches!(&readiness, AccountReadiness::Limited { reason, .. } if reason == "Local login unavailable"));
@@ -796,6 +824,19 @@ fn clean_path(raw: &str) -> &str {
     } else {
         trimmed
     }
+}
+
+fn same_config_dir(a: Option<&str>, b: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (a.map(clean_path), b.map(clean_path)) else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    matches!(
+        (Path::new(a).canonicalize(), Path::new(b).canonicalize()),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
 }
 
 fn existing(ledger: &PoolLedger, record: &AccountRecord) -> Option<AccountId> {

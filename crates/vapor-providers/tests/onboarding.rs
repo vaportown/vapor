@@ -633,10 +633,17 @@ fn early_recovery_clears_when_enrolled_codex_peer_lives_outside_profile_dir() {
 
     const CHILD: &str = "VAPOR_FIXTURE_CODEX_EXTERNAL_PEER";
     let Some(home) = env::var_os(CHILD).map(PathBuf::from) else {
-        let home = env::temp_dir().join(format!(
+        struct TempGuard(PathBuf);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let guard = TempGuard(env::temp_dir().join(format!(
             "vapor-codex-external-{:032x}",
             rand::random::<u128>()
-        ));
+        )));
+        let home = &guard.0;
         let upgraded_dir = home.join(".config/vapor/profiles/codex/codex-a");
         let peer_dir = home.join(".config/vapor/profiles/codex/codex-b");
         let external_dir = home.join(".local/state/custom/codex-ext/home");
@@ -678,12 +685,12 @@ done
             ])
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home)
-            .env(CHILD, &home)
+            .env("HOME", home)
+            .env(CHILD, home)
             .env("VAPOR_CODEX_BIN", bin)
             .status()
             .unwrap();
-        fs::remove_dir_all(home).unwrap();
+        drop(guard);
         assert!(result.success());
         return;
     };
@@ -782,10 +789,99 @@ done
         17,
         |_| true,
     );
-    assert_ne!(
-        ledger.get_account(&upgraded.id).unwrap().readiness,
-        AccountReadiness::Ready
+    assert!(vapor_providers::onboarding::duplicate_readiness(
+        &ledger.get_account(&upgraded.id).unwrap().readiness
+    ));
+    assert!(
+        !ledger
+            .get_account(&upgraded.id)
+            .unwrap()
+            .facets
+            .contains_key("vapor.recheck_seat_since"),
+        "recheck facet must be cleaned up when transitioning to Duplicate provider seat"
     );
+
+    // Host-pinned external enrollments discovered with host-id on disk must also apply cleanly.
+    fs::create_dir_all(home.join(".config/vapor")).unwrap();
+    fs::write(home.join(".config/vapor/host-id"), "host-1\n").unwrap();
+    let mut host_pinned_ledger = PoolLedger::new();
+    let mut host_ext = external.clone();
+    host_ext.host_id = Some(vapor_proto::HostId("host-1".into()));
+    host_ext.readiness = AccountReadiness::Ready;
+    host_pinned_ledger.upsert_account(host_ext.clone());
+    let applied = EnrollmentScan::new(&host_pinned_ledger)
+        .discover(&home)
+        .apply(&mut host_pinned_ledger, 18);
+    assert!(
+        !applied
+            .response
+            .inventory
+            .iter()
+            .any(|row| row.reason.as_deref() == Some("conflict")),
+        "local host-pinned enrollment must not be treated as a host conflict during apply"
+    );
+
+    // A symlinked or duplicate-path Held enrollment pointing at the same CODEX_HOME must
+    // block immediately as a duplicate seat rather than falling into uncertain.
+    let symlink_dir = home.join(".local/state/custom/codex-link");
+    std::os::unix::fs::symlink(&upgraded_dir, &symlink_dir).unwrap();
+    let mut sym_ledger = PoolLedger::new();
+    let mut sym_held = make("codex:sym-held", &symlink_dir);
+    sym_held.readiness = AccountReadiness::Held {
+        reason: "pause".into(),
+    };
+    let mut dup_same_path = make("codex:dup-same", &upgraded_dir);
+    dup_same_path.readiness = AccountReadiness::Held {
+        reason: "pause".into(),
+    };
+    sym_ledger.upsert_account(upgraded.clone());
+    sym_ledger.upsert_account(sym_held);
+    sym_ledger
+        .note_account_limit(&upgraded.id, 7_200, 18)
+        .unwrap();
+    sym_ledger
+        .confirm_account_quota_reset(&upgraded.id)
+        .unwrap();
+    assert!(defer_early_recovery(
+        &mut sym_ledger,
+        &upgraded.id,
+        Some(7_200),
+        19
+    ));
+    EnrollmentScan::new(&sym_ledger).discover(&home).reconcile(
+        &mut sym_ledger,
+        Reconcile::Enrolled,
+        400,
+        |_| true,
+    );
+    assert!(vapor_providers::onboarding::duplicate_readiness(
+        &sym_ledger.get_account(&upgraded.id).unwrap().readiness
+    ));
+
+    let mut dup_ledger = PoolLedger::new();
+    dup_ledger.upsert_account(upgraded.clone());
+    dup_ledger.upsert_account(dup_same_path);
+    dup_ledger
+        .note_account_limit(&upgraded.id, 7_200, 18)
+        .unwrap();
+    dup_ledger
+        .confirm_account_quota_reset(&upgraded.id)
+        .unwrap();
+    assert!(defer_early_recovery(
+        &mut dup_ledger,
+        &upgraded.id,
+        Some(7_200),
+        19
+    ));
+    EnrollmentScan::new(&dup_ledger).discover(&home).reconcile(
+        &mut dup_ledger,
+        Reconcile::Enrolled,
+        400,
+        |_| true,
+    );
+    assert!(vapor_providers::onboarding::duplicate_readiness(
+        &dup_ledger.get_account(&upgraded.id).unwrap().readiness
+    ));
 }
 
 // spec[verify harness.identity.not-fungible]
@@ -876,10 +972,11 @@ fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocke
         );
         inv
     };
-    scan_missing_held().reconcile(&mut bounded, Reconcile::Enrolled, 11, |_| true);
+    scan_missing_held().reconcile(&mut bounded, Reconcile::Enrolled, 309, |_| true);
     assert_ne!(
         bounded.get_account(&primary.id).unwrap().readiness,
-        AccountReadiness::Ready
+        AccountReadiness::Ready,
+        "must remain deferred before RECHECK_SEAT_FALLBACK_SECS elapses"
     );
 
     // Matching email on an unkeyed peer still blocks even past the fallback window.
@@ -903,9 +1000,92 @@ fn recheck_seat_recovers_after_bounded_fallback_and_ignores_unavailable_unblocke
         AccountReadiness::Ready
     );
 
+    // Even past the fallback window, a held peer sharing the same physical config_dir
+    // in uncertain must never be bypassed.
+    let mut same_dir = bounded.clone();
+    let mut inv_dir = LocalAccountInventory::default();
+    inv_dir.add_native_with_login(
+        primary.clone(),
+        Some("a".repeat(64)),
+        false,
+        Some("primary@example.test".into()),
+    );
+    same_dir.remove_account(&held_peer.id, false).unwrap();
+    let mut held_same_dir = profile("held-same-dir");
+    held_same_dir.config_dir = Some(format!("{}/", primary.config_dir.as_deref().unwrap()));
+    held_same_dir.readiness = AccountReadiness::Held {
+        reason: "pause".into(),
+    };
+    same_dir.upsert_account(held_same_dir);
+    inv_dir.reconcile(&mut same_dir, Reconcile::Enrolled, 310, |_| true);
+    assert_ne!(
+        same_dir.get_account(&primary.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+
+    // A Local login unavailable peer that ALSO has a Hold or active limit still blocks
+    // before the fallback window elapses.
+    let mut held_unavail = PoolLedger::new();
+    held_unavail.upsert_account(primary.clone());
+    let mut held_dead = unavailable_peer.clone();
+    held_dead.readiness = AccountReadiness::Held {
+        reason: "pause".into(),
+    };
+    held_unavail.upsert_account(held_dead.clone());
+    held_unavail
+        .note_account_limit(&primary.id, 7_200, 5)
+        .unwrap();
+    held_unavail
+        .confirm_account_quota_reset(&primary.id)
+        .unwrap();
+    assert!(defer_early_recovery(
+        &mut held_unavail,
+        &primary.id,
+        Some(7_200),
+        10
+    ));
+    let mut inv_held_dead = LocalAccountInventory::default();
+    inv_held_dead.add_native_with_login(
+        primary.clone(),
+        Some("a".repeat(64)),
+        false,
+        Some("primary@example.test".into()),
+    );
+    inv_held_dead.add_native_with_login(held_dead, None, false, None);
+    inv_held_dead.reconcile(&mut held_unavail, Reconcile::Enrolled, 11, |_| true);
+    assert_ne!(
+        held_unavail.get_account(&primary.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+
     // Past the bounded fallback window, a verified login without any colliding peer recovers.
     scan_missing_held().reconcile(&mut bounded, Reconcile::Enrolled, 310, |_| true);
     let recovered = bounded.get_account(&primary.id).unwrap();
     assert_eq!(recovered.readiness, AccountReadiness::Ready);
     assert!(!recovered.facets.contains_key("vapor.recheck_seat_since"));
+
+    // Trailing-slash config_dir differences and stale recheck facets on non-rechecking
+    // Ready rows clean up cleanly.
+    let mut trailing = PoolLedger::new();
+    let mut slashed = primary.clone();
+    slashed.config_dir = Some(format!("{}/", primary.config_dir.as_deref().unwrap()));
+    slashed
+        .facets
+        .insert("vapor.recheck_seat_since".into(), serde_json::json!(10));
+    trailing.upsert_account(slashed);
+    let mut inv_clean = LocalAccountInventory::default();
+    inv_clean.add_native_with_login(
+        primary.clone(),
+        Some("a".repeat(64)),
+        false,
+        Some("primary@example.test".into()),
+    );
+    inv_clean.reconcile(&mut trailing, Reconcile::Enrolled, 20, |_| true);
+    assert!(
+        !trailing
+            .get_account(&primary.id)
+            .unwrap()
+            .facets
+            .contains_key("vapor.recheck_seat_since")
+    );
 }

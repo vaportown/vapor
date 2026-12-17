@@ -43,7 +43,14 @@ while IFS= read -r line; do
     *'"method":"account/read","params":{"refreshToken":false}}')
         out=$(cat "$CODEX_HOME/account.json" 2>/dev/null) || exit 1 ;;
     *'"method":"account/rateLimits/read"'*)
-        out=$(cat "$CODEX_HOME/limits.json" 2>/dev/null) || exit 1 ;;
+        if [ -f "$CODEX_HOME/claimed" ] && [ -f "$CODEX_HOME/limits-after.json" ]; then
+            out=$(cat "$CODEX_HOME/limits-after.json")
+        else
+            out=$(cat "$CODEX_HOME/limits.json" 2>/dev/null) || exit 1
+        fi ;;
+    *'"method":"account/rateLimitResetCredit/consume"'*)
+        : > "$CODEX_HOME/claimed"
+        out='{"outcome":"reset"}' ;;
     *) exit 1 ;;
     esac
     echo "{\"id\":$id,\"result\":$out}"
@@ -290,7 +297,9 @@ done
             10_000,
             now + 420_000,
         ));
-        stuck_seed.note_account_limit(&AccountId("codex:ext".into()), now + 420_000, now - 60);
+        stuck_seed
+            .note_account_limit(&AccountId("codex:ext".into()), now + 420_000, now - 60)
+            .unwrap();
 
         let stuck_path = home.join(".config/vapor/pool-stuck.json");
         let snap_stuck: PoolSnapshot = stuck_seed.snapshot(now);
@@ -298,12 +307,25 @@ done
 
         let state2 = DaemonState::load_for_host(
             RoutingPolicy::default(),
-            Some(stuck_path),
+            Some(stuck_path.clone()),
             None,
             HostId("local".into()),
         )
         .unwrap()
         .with_home_dir(home.clone());
+        {
+            let ledger = state2.ledger().read().await;
+            let pre_5 = ledger
+                .get_account(&AccountId("codex:codex-5".into()))
+                .unwrap();
+            assert_eq!(
+                provider_readiness(pre_5).as_ref(),
+                &AccountReadiness::Limited {
+                    resets_at_secs: None,
+                    reason: "Checking local login".into(),
+                }
+            );
+        }
         let after = state2.probe_local_usage_with_home(&home).await.unwrap();
         let row_5_2 = after
             .accounts
@@ -311,15 +333,31 @@ done
             .find(|a| a.id.0 == "codex:codex-5-2")
             .unwrap();
         assert_eq!(row_5_2.readiness, AccountReadiness::Ready);
-        let row_5 = after
+        let persisted: PoolSnapshot =
+            serde_json::from_slice(&fs::read(&stuck_path).unwrap()).unwrap();
+        let persisted_5 = persisted
             .accounts
             .iter()
             .find(|a| a.id.0 == "codex:codex-5")
             .unwrap();
         assert_eq!(
-            provider_readiness(row_5).as_ref(),
+            provider_readiness(persisted_5).as_ref(),
             &AccountReadiness::Ready,
-            "recheck trapped beneath temporary_readiness must also recover"
+            "recheck trapped beneath temporary_readiness must recover in persisted pool.json"
+        );
+        assert!(
+            !persisted_5.facets.contains_key("vapor.recheck_seat_since"),
+            "recheck facet must be cleaned from persisted record"
+        );
+        assert!(
+            matches!(
+                persisted_5.readiness,
+                AccountReadiness::Limited {
+                    resets_at_secs: Some(_),
+                    ..
+                }
+            ),
+            "underlying quota limit on codex-5 must remain in effect"
         );
 
         // Case 3: A transient peer failure on pass 1 defers into "Checking local login", and
@@ -414,6 +452,129 @@ done
             row_pass2.readiness,
             AccountReadiness::Ready,
             "second probe pass must retry seat comparison and recover Ready"
+        );
+
+        // Case 4: claim_reset -> finish_codex_reset reconciles via effective_home_dir against
+        // external peers and returns the harness to Ready.
+        let limits_before = serde_json::json!({
+            "accountId": "seat-5-2",
+            "ordinaryUsageAllowed": false,
+            "rateLimitReachedType": "rate_limit_reached",
+            "rateLimits": {
+                "planType": "promax",
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 10080,
+                    "resetsAt": now + 500_000
+                }
+            },
+            "rateLimitResetCredits": {
+                "credits": [{
+                    "creditId": "credit-1",
+                    "status": "available",
+                    "resetType": "codexRateLimits",
+                    "expiresAt": now + 86_400
+                }]
+            }
+        });
+        let limits_after = serde_json::json!({
+            "accountId": "seat-5-2",
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "planType": "promax",
+                "primary": {
+                    "usedPercent": 0,
+                    "windowDurationMins": 10080,
+                    "resetsAt": now + 604_800
+                }
+            }
+        });
+        fs::write(
+            codex_5_2_dir.join("limits.json"),
+            serde_json::to_string(&limits_before).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            codex_5_2_dir.join("limits-after.json"),
+            serde_json::to_string(&limits_after).unwrap(),
+        )
+        .unwrap();
+        let mut reset_seed = PoolLedger::new();
+        reset_seed.upsert_account(make_row(
+            "codex:default",
+            &default_dir,
+            AccountReadiness::Ready,
+            9_700,
+            now + 450_000,
+        ));
+        reset_seed.upsert_account(make_row(
+            "codex:codex-5",
+            &codex_5_dir,
+            AccountReadiness::Ready,
+            10_000,
+            now + 400_000,
+        ));
+        reset_seed
+            .note_account_limit(&AccountId("codex:codex-5".into()), now + 400_000, now - 60)
+            .unwrap();
+        reset_seed.upsert_account(make_row(
+            "codex:codex-5-2",
+            &codex_5_2_dir,
+            AccountReadiness::Ready,
+            10_000,
+            now + 500_000,
+        ));
+        reset_seed
+            .note_account_limit(
+                &AccountId("codex:codex-5-2".into()),
+                now + 500_000,
+                now - 60,
+            )
+            .unwrap();
+        reset_seed.upsert_account(make_row(
+            "codex:ext",
+            &ext_dir,
+            AccountReadiness::Ready,
+            10_000,
+            now + 420_000,
+        ));
+        reset_seed
+            .note_account_limit(&AccountId("codex:ext".into()), now + 420_000, now - 60)
+            .unwrap();
+
+        let reset_path = home.join(".config/vapor/pool-reset.json");
+        fs::write(
+            &reset_path,
+            serde_json::to_vec(&reset_seed.snapshot(now)).unwrap(),
+        )
+        .unwrap();
+        let state4 = DaemonState::load_for_host(
+            RoutingPolicy::default(),
+            Some(reset_path),
+            None,
+            HostId("local".into()),
+        )
+        .unwrap()
+        .with_home_dir(home.clone());
+        let claim = state4
+            .claim_reset(
+                &AccountId("codex:codex-5-2".into()),
+                vapor_providers::codex_rpc::ClaimRequester::Person,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claim.status, vapor_proto::ClaimResetStatus::Restored);
+        let after_claim = state4
+            .ledger()
+            .read()
+            .await
+            .get_account(&AccountId("codex:codex-5-2".into()))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            after_claim.readiness,
+            AccountReadiness::Ready,
+            "claim_reset must reconcile via effective_home_dir and return Ready"
         );
     });
 }
