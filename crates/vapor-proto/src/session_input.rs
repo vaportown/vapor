@@ -10,6 +10,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 pub const FEATURE: &str = "local-session-input-v1";
+pub const STEER_FEATURE: &str = "local-session-steering-v1";
 pub const INBOX_REF: &str = "person/";
 
 pub fn valid_text(text: &str) -> bool {
@@ -31,6 +32,9 @@ pub struct ReceiveInput {
     pub instance: String,
     pub binding: SelectionBinding,
     pub idle: bool,
+    /// Only for an explicit correction to this exact working turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn: Option<String>,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -40,6 +44,9 @@ pub struct ClaimedInput {
     pub instance: String,
     pub binding: SelectionBinding,
     pub text: String,
+    /// Only for an explicit correction to this exact working turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn: Option<String>,
 }
 
 pub type SettleInput = SettleSelection;
@@ -58,6 +65,9 @@ pub struct Availability {
     pub prompt_revision: u64,
     pub target: Target,
     pub idle: bool,
+    /// Only for an explicit correction to this exact working turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -65,6 +75,7 @@ pub struct Availability {
 pub enum Timing {
     Reply,
     Queue,
+    Steer,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -75,6 +86,9 @@ pub struct SendInput {
     pub request_id: String,
     pub timing: Timing,
     pub text: String,
+    /// Only for an explicit correction to this exact working turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer_turn: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

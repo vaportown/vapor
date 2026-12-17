@@ -4398,6 +4398,7 @@ fn session_reply_keeps_live_context_and_yields_to_grid_navigation() {
         panic!()
     };
     let offer = Availability {
+        steer_turn: None,
         prompt_revision: 1,
         target: Target {
             subject: subject.clone(),
@@ -4507,6 +4508,7 @@ fn launch_session_reply_is_bound_across_resize_recovery_and_replacement() {
         panic!()
     };
     let offer = Availability {
+        steer_turn: None,
         prompt_revision: 12,
         target: Target {
             subject: subject.clone(),
@@ -6024,6 +6026,7 @@ fn queued_link(state: &mut TuiState) -> std::sync::Arc<vapor_tui::app::reply::In
     state.finish_session_input(
         &read,
         Some(InputResponse::Offer(Availability {
+            steer_turn: None,
             prompt_revision: 12,
             target: Target {
                 subject: subject.clone(),
