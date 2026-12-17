@@ -150,6 +150,7 @@ pub(crate) struct Viewport {
     pub visible: usize,
     pub first: usize,
     pub last: usize,
+    pub count: usize,
     thumb: Option<Rect>,
 }
 
@@ -229,7 +230,15 @@ impl TuiState {
         first: usize,
         count: usize,
     ) {
-        self.track(frame, pane, area, first, count, usize::from(area.height));
+        let visible = usize::from(area.height);
+        self.track(
+            frame,
+            pane,
+            area,
+            first..first.saturating_add(visible),
+            count,
+            count.saturating_sub(visible),
+        );
     }
 
     /// Draw on an existing border only. Small Pool tables use every cell
@@ -239,15 +248,15 @@ impl TuiState {
         frame: &mut Frame,
         pane: Pane,
         area: Rect,
-        first: usize,
+        rows: std::ops::Range<usize>,
         count: usize,
-        visible: usize,
+        last: usize,
     ) {
         if area.is_empty() {
             return;
         }
-        let last = count.saturating_sub(visible);
-        let first = first.min(last);
+        let visible = rows.len();
+        let first = rows.start.min(last);
         let mut thumb = None;
         let x = area.right();
         if last > 0
@@ -287,6 +296,7 @@ impl TuiState {
             area,
             first,
             last,
+            count,
             visible,
             thumb,
         });

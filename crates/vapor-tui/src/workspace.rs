@@ -1034,6 +1034,7 @@ struct SessionLayout<'a> {
     detail: Option<Rect>,
     columns: usize,
     first: usize,
+    last: usize,
     count: usize,
     lines: Vec<(Rect, SessionLine<'a>)>,
 }
@@ -1068,6 +1069,7 @@ impl<'a> SessionLayout<'a> {
             }),
             columns: 1,
             first: 0,
+            last: 0,
             count: 0,
             lines: Vec::new(),
         };
@@ -1085,14 +1087,11 @@ impl<'a> SessionLayout<'a> {
         };
         layout.columns = usize::from(cols).min(largest.max(1));
         let mut y = 0usize;
-        let mut offset = 0usize;
         let mut positions = Vec::new();
-        let mut starts = Vec::new();
-        let wanted = state.lists.sessions.get();
-        let mut anchor = 0;
-        let mut selected_y = usize::MAX;
+        let mut bands = Vec::new();
+        let mut selected = usize::MAX;
+        let mut needed = 0;
         for section in &state.sessions.sections {
-            starts.push(y);
             positions.push((
                 y,
                 inner.x,
@@ -1101,10 +1100,10 @@ impl<'a> SessionLayout<'a> {
             ));
             y += 1;
             for (index, band) in section.rows.chunks(layout.columns).enumerate() {
-                starts.push(y);
-                if wanted > 0 && layout.count + index * layout.columns <= wanted {
-                    anchor = y;
-                }
+                // A section heading belongs to its first row. It cannot be
+                // the only thing to disappear on a wheel gesture.
+                let start = if index == 0 { y - 1 } else { y };
+                bands.push((layout.count + index * layout.columns, start));
                 let mut height = 0;
                 for (i, row) in band.iter().enumerate() {
                     let edge = |index: usize| {
@@ -1132,29 +1131,39 @@ impl<'a> SessionLayout<'a> {
                     height = height.max(count);
                 }
                 if band.iter().any(|r| r.selected) {
-                    selected_y = y;
-                    let first = (y + height)
+                    selected = bands.len() - 1;
+                    needed = (y + height)
                         .saturating_sub(usize::from(inner.height))
                         .min(y);
-                    offset = starts[starts.partition_point(|start| *start < first)];
                 }
                 y += height;
             }
             layout.count += section.rows.len();
         }
-        // Preserve the first visible band across draws. Titles are counted
-        // in items, but headers and summaries take up real screen lines.
-        let top = anchor
-            .min(selected_y)
-            .min(y.saturating_sub(usize::from(inner.height)));
-        if let Some(&start) = starts.get(starts.partition_point(|&v| v <= top).saturating_sub(1)) {
-            offset = offset.max(start);
-        }
+        // Showing the last title need not show its activity or summary.
+        // Find the first complete band that fits the entire tail, using the
+        // same line geometry for the thumb, movement and subsequent draws.
+        let offset = if bands.is_empty() {
+            0
+        } else {
+            let bottom = y.saturating_sub(usize::from(inner.height));
+            let last = bands
+                .partition_point(|&(_, top)| top < bottom)
+                .min(bands.len() - 1);
+            let first = bands
+                .partition_point(|&(_, top)| top < needed)
+                .min(selected);
+            let wanted = state.lists.sessions.get();
+            let anchor = bands
+                .partition_point(|&(index, _)| index <= wanted)
+                .saturating_sub(1);
+            let current = anchor.clamp(first, last.min(selected));
+            layout.first = bands[current].0;
+            layout.last = bands[last].0;
+            bands[current].1.max(needed)
+        };
         for (y, x, width, line) in positions {
             if y < offset || y - offset >= usize::from(inner.height) {
-                if y < offset && matches!(line, SessionLine::Title(_)) {
-                    layout.first += 1;
-                }
                 continue;
             }
             let row = inner.y + (y - offset) as u16;
@@ -1267,9 +1276,9 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
             frame,
             Pane::Sessions,
             inner,
-            layout.first,
+            layout.first..layout.first + visible,
             layout.count,
-            visible,
+            layout.last,
         );
         for (cell, line) in layout.lines {
             frame.render_widget(line.render(state, cell.width), cell);

@@ -295,6 +295,44 @@ fn session_wheel_moves_the_first_band_immediately_and_page_down_overlaps() {
 
 // spec[verify ui.action.gesture] spec[verify session.grid.activity]
 #[test]
+fn wheel_reveals_the_last_activity_even_when_its_title_already_fits() {
+    for (width, count) in [(30, 7), (118, 16)] {
+        for height in [21, 22] {
+            let mut s = state('1');
+            s.set_terminal_width(width);
+            s.update_tasks(
+                (0..count)
+                    .map(|i| task(&format!("{i:02}"), &format!("Route {i:02}"), "working"))
+                    .collect(),
+            );
+            let first = screen(&s, width, height);
+            let y = first
+                .lines()
+                .position(|row| row.contains("Route 00"))
+                .unwrap() as u16;
+            s.handle_mouse(mouse(Mouse::ScrollDown, 5, y));
+            let end = screen(&s, width, height);
+            assert!(!end.contains("Route 00"), "{end}");
+            let last = format!("Route {:02}", count - 1);
+            let bottom = end
+                .lines()
+                .skip_while(|line| !line.contains(&last))
+                .nth(1)
+                .unwrap();
+            assert!(bottom.contains("Working"), "{end}");
+            assert_eq!(
+                screen(&s, width, height),
+                end,
+                "another paint moved the list"
+            );
+            s.handle_mouse(mouse(Mouse::ScrollUp, 5, y));
+            assert_eq!(screen(&s, width, height), first);
+        }
+    }
+}
+
+// spec[verify ui.action.gesture] spec[verify session.grid.activity]
+#[test]
 fn grid_wheel_crosses_short_sections_in_both_directions() {
     let mut s = state('1');
     s.set_terminal_width(118);

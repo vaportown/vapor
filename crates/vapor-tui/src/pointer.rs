@@ -139,7 +139,9 @@ impl TuiState {
             // the top offset directly.
             let target = if let Some(list) = self.lists.for_pane(view.pane) {
                 list.set(first);
-                if first > 0 {
+                if first == view.last {
+                    view.count.saturating_sub(1)
+                } else if first > 0 {
                     first.saturating_add(view.visible.saturating_sub(1))
                 } else {
                     0
