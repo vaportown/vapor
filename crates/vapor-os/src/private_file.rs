@@ -424,7 +424,10 @@ mod tests {
         let root = temp("read-regular");
         let log = root.0.join("log");
         let link = root.0.join("link");
-        std::fs::write(&log, b"original").unwrap();
+        open(&log, Create::New)
+            .unwrap()
+            .write_all(b"original")
+            .unwrap();
         std::os::unix::fs::symlink(&log, &link).unwrap();
         let mut text = String::new();
         super::open_regular(&log)
