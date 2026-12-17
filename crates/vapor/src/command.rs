@@ -171,6 +171,7 @@ enum Command {
     RexRestore(String),
     RoutedDispatch {
         request: vapor_proto::dispatch::RoutedDispatchRequest,
+        person_prompt: bool,
         prompt_stdin: bool,
         json: bool,
     },
@@ -962,6 +963,7 @@ where
     let mut choice = None;
     let mut ultra = false;
     let mut prompt_stdin = false;
+    let mut person_prompt = false;
     let mut request_id = None;
     let mut check_receipt = false;
     // A missing value must not turn a lookup into a start by consuming its flag.
@@ -1020,6 +1022,10 @@ where
                     check_receipt = true;
                     continue;
                 }
+                "--person-prompt" if !person_prompt => {
+                    person_prompt = true;
+                    continue;
+                }
                 "--prompt-stdin" => {
                     prompt_stdin = true;
                     continue;
@@ -1049,6 +1055,15 @@ where
         prompt_parts.push(arg);
     }
 
+    if person_prompt
+        && (check_receipt
+            || !prompt_stdin
+            || host_id.as_ref().is_none_or(|h| h.0.trim().is_empty()))
+    {
+        return Err(
+            "Use --person-prompt only with --host and --prompt-stdin on a new send.".into(),
+        );
+    }
     if check_receipt && request_id.is_none() {
         return Err("Use --request-id with --check-receipt.".into());
     }
@@ -1067,6 +1082,7 @@ where
             );
         }
         return Ok(Command::RoutedDispatch {
+            person_prompt,
             request: vapor_proto::dispatch::RoutedDispatchRequest {
                 project,
                 cwd,
@@ -1312,6 +1328,7 @@ USAGE:
       remains. Set it in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
   vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
   vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
+      --person-prompt marks a new prompt you wrote. Requires --host and --prompt-stdin.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor field feedback (enroll|coverage|export|offer|grade) --stdin   Manage optional local retrieval feedback
@@ -1324,10 +1341,10 @@ USAGE:
   vapor history prompts --query-stdin     Search private prompts on this host
   vapor history import --after SECONDS    Preview local prompt history imports
   vapor history embed --next-batch        Prepare local prompts for search by meaning
-  vapor notes save|read|list|library|forget --json-stdin  Manage private meeting transcripts
+  vapor notes save|read|list|library|forget --json-stdin  Manage private notes and transcripts
   vapor links save|read|list|search|choices|edit|keep|forget --json-stdin
   vapor links import-pdf --json-stdin               Extract local PDF pages with pdftotext
-  vapor links status|on|off                          Control automatic saving from sent prompts
+  vapor links status|on|off [--json-stdin]           Manage saving from replies or your writing
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
   vapor panel context                                  Read this session's panel, project and title
   vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
@@ -2361,6 +2378,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::RoutedDispatch {
             mut request,
+            person_prompt,
             prompt_stdin,
             json,
         } => {
@@ -2379,7 +2397,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 request.prompt =
                     String::from_utf8(bytes).map_err(|_| "The prompt must be UTF-8.")?;
             }
-            crate::client::dispatch_with_route(&request, json).await
+            crate::client::dispatch_with_route(&request, json, person_prompt).await
         }
         Command::Dispatch {
             project,
@@ -4904,6 +4922,8 @@ mod tests {
         }
     }
 
+    mod writing;
+
     #[test]
     fn a_provider_receipt_keeps_the_same_pin_on_start_and_check() {
         // spec[ref writing.send.once-per-request]
@@ -4937,6 +4957,7 @@ mod tests {
             for action in ["start", "check"] {
                 let Command::RoutedDispatch {
                     request,
+                    person_prompt: false,
                     prompt_stdin: true,
                     json: true,
                 } = parse_args(vec_s(&args)).unwrap()
@@ -4981,6 +5002,7 @@ mod tests {
         .unwrap();
         let Command::RoutedDispatch {
             request,
+            person_prompt: false,
             prompt_stdin,
             json,
         } = command

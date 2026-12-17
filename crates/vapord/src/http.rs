@@ -178,11 +178,16 @@ fn scoped_router(
         .route("/v1/routing", get(routing_status))
         .route(
             "/v1/dispatch",
-            post(dispatch_task).layer(axum::extract::DefaultBodyLimit::max(
-                // Each decoded ASCII byte can be written as a six-byte JSON
-                // escape. Allow space for the other DispatchRequest fields.
-                6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
-            )),
+            post(dispatch_http)
+                .layer::<_, std::convert::Infallible>(axum::Extension((
+                    rule,
+                    crate::events_v2::Guard::new(state.clone(), rule, auth_token.clone()),
+                )))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    // Each decoded ASCII byte can be written as a six-byte JSON
+                    // escape. Allow space for the other DispatchRequest fields.
+                    6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
+                )),
         )
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
@@ -944,10 +949,50 @@ async fn emit_event(
     StatusCode::NO_CONTENT
 }
 
+async fn dispatch_http(
+    state: State<DaemonState>,
+    axum::Extension((rule, guard)): axum::Extension<(HostRule, Arc<crate::events_v2::Guard>)>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<Peer>>>,
+    headers: axum::http::HeaderMap,
+    query: RawQuery,
+    req: Json<DispatchRequest>,
+) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
+    // Legacy dispatch is also used by automation. A marker alone is never authority.
+    let mut person = false;
+    if crate::writing_links::attributed(
+        &state.0,
+        req.host_id.as_ref(),
+        query.0.as_deref(),
+        &headers,
+    ) && crate::events_v2::check_page_headers(rule, &axum::http::Method::POST, &headers).is_ok()
+    {
+        person = match rule {
+            HostRule::Relay => true,
+            HostRule::Socket | HostRule::Loopback(_) => {
+                let caller = state.0.clone();
+                matches!(
+                    crate::blocking::run(move || local_person_refusal(
+                        &caller,
+                        &guard,
+                        &headers,
+                        peer.map(|p| p.0.0)
+                    )
+                    .is_none())
+                    .await,
+                    Ok(true)
+                )
+            }
+            HostRule::Remote => false,
+        }
+    }
+    dispatch_task(state, query, req, person).await
+}
+
 async fn dispatch_task(
     State(state): State<DaemonState>,
     RawQuery(query): RawQuery,
     Json(req): Json<DispatchRequest>,
+    person: bool,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
     if req.prompt.len() > vapor_core::dispatch::MAX_WRITING_BYTES {
         return Err((
@@ -962,7 +1007,9 @@ async fn dispatch_task(
     // seconds): after the session record was written and before its pane opened, or the
     // other way round.
     crate::spawn_background(async move {
+        let writing = crate::writing_links::prompt(&state, &req.prompt, person).await;
         let result = if let Some(panel) = query.as_deref().and_then(|q| q.strip_prefix("beside=")) {
+            let panel = panel.strip_suffix("&prompt_author=person").unwrap_or(panel);
             if !vapor_core::dispatch::panel::valid_block(panel) {
                 return Err(DispatchError::BadRequest("Invalid Rex pane ID.".into()));
             }
@@ -970,7 +1017,11 @@ async fn dispatch_task(
         } else {
             state.dispatch_task(req).await
         };
-        result.map(|response| state.presented_dispatch(response))
+        let response = result?;
+        if let Some(writing) = writing {
+            writing.confirm(&state, &response.task).await;
+        }
+        Ok(state.presented_dispatch(response))
     })
     .await
     .map_err(|err| {
@@ -1568,6 +1619,8 @@ mod tests {
         }
     }
 
+    mod writing;
+
     async fn observe_legacy_dispatch(
         block: Result<Option<&'static str>, &'static str>,
     ) -> (
@@ -2008,6 +2061,7 @@ mod tests {
             State(state.clone()),
             RawQuery(None),
             Json(request),
+            false,
         ));
         let listing_started = tokio::task::spawn_blocking(move || {
             listing_started.recv_timeout(Duration::from_secs(10))
@@ -2215,9 +2269,10 @@ mod tests {
             provider: Some(ProviderKind::Claude),
             host_id: None,
         };
-        let (status, why) = dispatch_task(State(state.clone()), RawQuery(None), Json(request))
-            .await
-            .expect_err("the dispatch fails");
+        let (status, why) =
+            dispatch_task(State(state.clone()), RawQuery(None), Json(request), false)
+                .await
+                .expect_err("the dispatch fails");
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(why.contains("nothing was opened"), "{why}");
         assert!(opened_task.try_recv().is_err());

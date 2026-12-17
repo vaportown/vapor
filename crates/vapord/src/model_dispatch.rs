@@ -59,6 +59,7 @@ async fn dispatch(
     writer: Option<Extension<crate::tokens::Writer>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     Json(input): Json<Input>,
 ) -> Result<Json<RoutedDispatchResponse>, (StatusCode, Json<Value>)> {
     let (mut req, capture) = match input {
@@ -133,6 +134,19 @@ async fn dispatch(
             "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
         ));
     }
+    let person = capture.is_none()
+        && rule != HostRule::Remote
+        && !matches!(
+            req.receipt.as_ref().map(|r| r.action),
+            Some(vapor_proto::dispatch::ReceiptAction::Check)
+        )
+        && crate::writing_links::attributed(
+            &state,
+            req.host_id.as_ref(),
+            query.as_deref(),
+            &headers,
+        );
+    let writing = crate::writing_links::prompt(&state, &req.prompt, person).await;
     let mut attached_file = None;
     if let Some(capture) = capture {
         if rule != HostRule::Relay {
@@ -170,10 +184,11 @@ async fn dispatch(
     }
     let receipt = req.receipt.clone();
     let result = crate::spawn_background(async move {
-        state
-            .dispatch_routed(req, attached_file)
-            .await
-            .map(|response| state.presented_dispatch(response))
+        let (response, fresh) = state.dispatch_routed(req, attached_file).await?;
+        if fresh && let Some(writing) = writing {
+            writing.confirm(&state, &response.task).await;
+        }
+        Ok(state.presented_dispatch(response))
     })
     .await
     .map_err(|_| {
