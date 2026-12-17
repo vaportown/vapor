@@ -214,7 +214,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     {
         return None;
     }
-    let (status, answers, resumed_request, replayed) = crate::codex::turn_context(rollout_tail);
+    let (status, answers, mut resumed_inputs, replayed) = crate::codex::turn_context(rollout_tail);
     if status.disputed_completion {
         return None;
     }
@@ -330,7 +330,12 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 if vapor_core::followup::is_question_reply(text) {
                     continue;
                 }
-                if in_current_turn {
+                // An answer submitted on a later turn resumes the entire
+                // request behind that form. Count physical input records
+                // before coalescing duplicates. A later correction still
+                // belongs after the instructions that opened the form.
+                if in_current_turn || resumed_inputs > 0 {
+                    resumed_inputs = resumed_inputs.saturating_sub(1);
                     // Steering a running turn does not supersede every earlier
                     // condition. Only fold adjacent copies of the same input
                     // (response_item and event_msg), never an A, B, A sequence.
@@ -417,7 +422,11 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
             }
             _ => {}
         }
-        if !in_current_turn && user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
+        if !in_current_turn
+            && resumed_inputs == 0
+            && user_prompt.is_some()
+            && prior_rev.len() >= MAX_PRIOR_TURNS
+        {
             break;
         }
     }
@@ -435,16 +444,10 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         (None, None) => String::new(),
     };
     let id = turn_id("codex", &key, complete_line);
-    if user_prompt.is_none()
-        && let Some(request) = resumed_request
-    {
-        if prior_rev
-            .last()
-            .is_some_and(|turn| turn.role == "user" && turn.text == request)
-        {
-            prior_rev.pop();
-        }
-        user_prompt = Some(request);
+    // The forward reader saw more of this exchange than the reverse
+    // scan could prove. Never review a suffix as a complete request.
+    if resumed_inputs != 0 {
+        return None;
     }
     earlier_requests.reverse();
     prior_rev.extend(answers);
@@ -462,8 +465,8 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
 }
 
 mod antigravity;
+pub use antigravity::{AntigravityLimitSnapshot, antigravity_completed_turn};
 pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
-pub use antigravity::{antigravity_completed_turn, antigravity_last_possible_answer_ms};
 
 /// A terminal refusal can remain visible after a long result pushes the
 /// request, open questions and earlier work beyond both read windows.
@@ -1087,6 +1090,77 @@ mod tests {
             let text = context.iter().map(|t| t.text.as_str()).collect::<String>();
             for i in 0..24 {
                 assert_eq!(text.matches(&format!("Build {i}.")).count(), 1);
+            }
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn an_async_answer_preserves_the_instructions_that_opened_the_form() {
+        let start =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}});
+        let finish = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Ready."}});
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"choose","arguments":{"questions":[{"title":"Which target?"}]}}});
+        let user =
+            |msg: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":msg}});
+        let input = |msg: &str| json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":msg}]}});
+        let reply = format!(
+            "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+            json!([{"questionItemId":json!(["request_user_input_async","choose",0]).to_string(),"question":"Which target?","answer":"Desktop"}])
+        );
+        for starts in [true, false] {
+            let mut records = vec![
+                start("old"),
+                user("Unrelated."),
+                finish("old"),
+                start("a"),
+                user("Do not publish."),
+                input("Do not publish."),
+                input("Check 1."),
+                user("Check 2."),
+                user("Check 1."),
+                user("Check both builds."),
+                ask.clone(),
+                finish("a"),
+            ];
+            if starts {
+                records.push(start("b"));
+            }
+            let mut fresh = records.clone();
+            fresh.extend([user("New task."), finish("b")]);
+            let independent = codex_completed_turn(&lines(&fresh)).unwrap();
+            assert_eq!(independent.user_prompt.as_deref(), Some("New task."));
+            assert!(independent.earlier_requests.is_empty());
+
+            records.extend([input(&reply), user(&reply)]);
+            for steer in [false, true] {
+                let mut exchange = records.clone();
+                let mut expected = vec!["Do not publish.", "Check 1.", "Check 2.", "Check 1."];
+                let latest = if steer {
+                    expected.push("Check both builds.");
+                    exchange.push(user("Report the results."));
+                    "Report the results."
+                } else {
+                    "Check both builds."
+                };
+                exchange.push(finish("b"));
+                let turn = codex_completed_turn(&lines(&exchange)).unwrap();
+                assert!(!turn.has_pending_question);
+                assert_eq!(turn.user_prompt.as_deref(), Some(latest));
+                assert_eq!(turn.earlier_requests, expected);
+                assert!(
+                    !turn
+                        .recent_turns
+                        .iter()
+                        .any(|t| expected.contains(&t.text.as_str()))
+                );
+                assert_eq!(
+                    turn.recent_turns
+                        .iter()
+                        .filter(|t| t.text.contains("Desktop"))
+                        .count(),
+                    1
+                );
             }
         }
     }

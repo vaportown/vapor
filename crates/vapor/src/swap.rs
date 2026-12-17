@@ -50,7 +50,7 @@ use vapor_proto::{
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{
-    CompletedTurn, antigravity_last_possible_answer_ms, codex_completed_turn, read_completed_turn,
+    AntigravityLimitSnapshot, CompletedTurn, codex_completed_turn, read_completed_turn,
     read_limit_tail, read_turn_tail,
 };
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
@@ -4245,13 +4245,36 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .as_ref()
                     .filter(|_| active.provider == ProviderKind::Codex)
                     .map(|w| turn.unwrap_or_else(|| w.records()));
-                // A shortened Antigravity answer can rule out a replay
-                // without supplying any private text to the reviewer.
-                let agy_answer = active.provider == ProviderKind::Antigravity
-                    && active_conversation
-                        .as_deref()
-                        .and_then(antigravity_last_possible_answer_ms)
-                        .is_some_and(|at| at >= unix_ms(active.started_at));
+                // Either Antigravity file may flush first. If a newer
+                // request is visible only in the private file, wait for
+                // the preview. A silent append needs no terminal redraw.
+                let agy_snapshot = match (active.provider, &source_revision) {
+                    (ProviderKind::Antigravity, Some(revision)) => {
+                        let Some(snapshot) = AntigravityLimitSnapshot::read(revision) else {
+                            if misses == 3 {
+                                emit_osc_force(
+                                    &mut host_out,
+                                    ProgramStatus::Blocked,
+                                    "Waiting for the Antigravity logs to agree before switching",
+                                    &mut last_osc_status,
+                                )?;
+                            }
+                            writer_recheck = Some(WriterRecheck::incomplete(
+                                misses,
+                                self.config.pace.output_quiet,
+                                selection.generation,
+                                view.classification,
+                            ));
+                            continue;
+                        };
+                        Some(snapshot)
+                    }
+                    _ => None,
+                };
+                let agy_answer = agy_snapshot
+                    .as_ref()
+                    .and_then(|s| s.answer_ms)
+                    .is_some_and(|at| at >= unix_ms(active.started_at));
                 let mut completed = match active.provider {
                     ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),
                     ProviderKind::Claude => {
@@ -4383,7 +4406,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             input: input_at_detection,
                             reader: &failures,
                             source: active_conversation.as_deref(),
-                            watermark: source_watermark.as_ref(),
+                            snapshot: agy_snapshot.as_ref(),
                         },
                     )?;
                     if !matches!(result, agy_opus::Outcome::Rotate) {
@@ -4523,6 +4546,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut handoff_receipts,
                     &router,
                     WalkEvidence {
+                        agy_snapshot: agy_snapshot.as_ref(),
                         forward: prior,
                         checkpoint: limit.checkpoint.as_ref(),
                         source: stage::HandoffSource {
@@ -6290,7 +6314,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
                     let change = evidence.checkpoint.map(stage::SwitchCheckpoint::change);
                     let rewritten = change == Some(stage::TranscriptChange::Rewritten);
+                    let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
                     let transcript_advanced = conversation_changed
+                        || agy_changed
                         || writer_appeared
                         || match change {
                             Some(change) => change != stage::TranscriptChange::Unchanged,
@@ -6351,7 +6377,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             timing.rewritten();
                             delivered = SwitchDelivery::Rewritten;
                         } else if (transcript_advanced && active.provider == ProviderKind::Codex)
-                            || (still_limited && agy_writer_appeared)
+                            || (still_limited && (agy_writer_appeared || agy_changed))
                         {
                             delivered = SwitchDelivery::RecheckLog;
                         }
@@ -7900,6 +7926,7 @@ struct PendingHandoff {
 }
 
 struct WalkEvidence<'a> {
+    agy_snapshot: Option<&'a AntigravityLimitSnapshot>,
     forward: Option<&'a HandoffBundle>,
     checkpoint: Option<&'a stage::SwitchCheckpoint>,
     source: stage::HandoffSource<'a>,
@@ -13504,6 +13531,7 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
+                        agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
                         source: stage::HandoffSource {
@@ -13721,6 +13749,7 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
+                        agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
                         source: stage::HandoffSource {
@@ -13922,6 +13951,7 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
+                        agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
                         source: stage::HandoffSource {

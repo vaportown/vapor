@@ -1217,6 +1217,18 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         antigravity_quota_to_codex(AgyTurn::QuotaAfterShortAnswer, b"");
     }
 
+    fn real_pty_antigravity_quota_sees_a_full_answer_before_the_preview() {
+        antigravity_quota_to_codex(AgyTurn::FullAnswerFirst, b"");
+    }
+
+    fn real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log() {
+        antigravity_quota_to_codex(AgyTurn::FullRequestFirst, b"");
+    }
+
+    fn real_pty_antigravity_quota_rechecks_an_updated_preview_without_a_redraw() {
+        antigravity_quota_to_codex(AgyTurn::PreviewCatchesUp, b"");
+    }
+
     fn real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it() {
         antigravity_quota_to_codex(AgyTurn::ShortAnswer, b"");
     }
@@ -1284,6 +1296,9 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         Completed,
         ShortAnswer,
         QuotaAfterShortAnswer,
+        FullAnswerFirst,
+        FullRequestFirst,
+        PreviewCatchesUp,
         InputAtNotice,
         WrongProfile,
         Progress,
@@ -1323,6 +1338,7 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         let pending = matches!(
             turn,
             AgyTurn::InputAtNotice
+                | AgyTurn::FullRequestFirst
                 | AgyTurn::WrongProfile
                 | AgyTurn::Progress
                 | AgyTurn::LateProgress
@@ -1339,6 +1355,9 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
                 AgyTurn::Completed
                     | AgyTurn::ShortAnswer
                     | AgyTurn::QuotaAfterShortAnswer
+                    | AgyTurn::FullAnswerFirst
+                    | AgyTurn::FullRequestFirst
+                    | AgyTurn::PreviewCatchesUp
                     | AgyTurn::WrongProfile
                     | AgyTurn::Progress
             ) {
@@ -1368,6 +1387,28 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         };
         let log = if late || writer.is_empty() {
             String::new()
+        } else if matches!(
+            turn,
+            AgyTurn::FullAnswerFirst | AgyTurn::FullRequestFirst | AgyTurn::PreviewCatchesUp
+        ) {
+            let logs = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
+            let suffix = if matches!(turn, AgyTurn::FullAnswerFirst) {
+                "printf '%s\\n' \"$answer\" >> \"$full\""
+            } else {
+                "printf '%s\\n' \"$answer\" >&3\nprintf '%s\\n' \"$answer\" \"$next\" >> \"$full\""
+            };
+            format!(
+                r#"{writer}
+full='{}/transcript_full.jsonl'
+stamp=$({STAMP})
+request=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"content":"private request","created_at":"%s"}}' "$stamp")
+answer=$(printf '{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":2,"content":"private answer","created_at":"%s"}}' "$stamp")
+next=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":3,"content":"private next request","created_at":"%s"}}' "$stamp")
+printf '%s\n' "$request" >&3
+printf '%s\n' "$request" > "$full"
+{suffix}"#,
+                logs.display()
+            )
         } else {
             format!(
                 "{writer}\n\
@@ -1376,7 +1417,13 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         };
         // The first replacement asks the original to record progress and
         // repaint the same refusal before announcing its empty editor.
-        let (prepare, redraw, interrupt) = if late || matches!(turn, AgyTurn::Progress) {
+        let (prepare, redraw, interrupt) = if matches!(turn, AgyTurn::PreviewCatchesUp) {
+            (
+                "",
+                "sleep 0.35\n: > preview-ready\nprintf '%s\\n' \"$next\" >&3".to_string(),
+                "test -f preview-ready || exit 12",
+            )
+        } else if late || matches!(turn, AgyTurn::Progress) {
             let open = if late { writer.as_str() } else { "" };
             let stamp = if matches!(turn, AgyTurn::LateHistory) {
                 "2000-01-01T00:00:00Z".to_string()
@@ -1493,7 +1540,10 @@ printf x >> attempts"#,
         assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
         assert_eq!(
             vapor_providers::stage::is_recap_prompt(&prompt),
-            !matches!(turn, AgyTurn::Interrupted | AgyTurn::LateHistory)
+            !matches!(
+                turn,
+                AgyTurn::Interrupted | AgyTurn::LateHistory | AgyTurn::PreviewCatchesUp
+            )
         );
         assert!(prompt.contains(&bundle.handoff_id));
         assert!(!prompt.contains("Edited parser.rs"));
@@ -5720,7 +5770,7 @@ printf x >> attempts"#,
     fn real_pty_codex_refusal_above_the_weekly_meter_switches_once() {
         let screen = samples::CODEX_USAGE_LIMIT.replace(
             "› Ask Codex",
-            "                                    ⚠ weekly limit: 0% left · /status\r\n› Ask Codex",
+            "                          ⚠ weekly limit: only 0% left · /status\r\n› Ask Codex",
         );
         immediate_limit(ProviderKind::Codex, samples::CODEX_IDLE, &screen, false);
     }
@@ -6570,7 +6620,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  dd bs=1 count=1 of=unexpected-input 2>/dev/null\n\
                  cat '{}'\nsleep 0.15\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0",
                 frame_file(&dir, "question", if case == RolloutLimit::QueuedQuestion {
-                    "\x1b[2J\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n                      ⚠ weekly limit: 8% left · /status\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~"
+                    "\x1b[2J\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n                      ⚠ weekly limit: only 5% left\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~"
                 } else {
                     "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\nPick one.\r\n  › 1. First\r\n    2. Second\r\n  tab to add notes | enter to\r\n  submit answer | esc to interrupt"
                 }),
@@ -8328,6 +8378,9 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
         real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it,
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
+        real_pty_antigravity_quota_sees_a_full_answer_before_the_preview,
+        real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log,
+        real_pty_antigravity_quota_rechecks_an_updated_preview_without_a_redraw,
         real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,
         real_pty_antigravity_quota_preserves_an_open_paste_before_the_first_character,
         real_pty_antigravity_quota_leaves_a_submitted_command_with_the_original,

@@ -102,40 +102,123 @@ fn agy_complete_text(step: &Value, full: Option<&str>) -> Option<String> {
     found
 }
 
-fn agy_final_step<'a>(
+fn latest_step<'a>(
     lines: impl Iterator<Item = &'a str>,
     at_limit: bool,
-) -> Option<(&'a str, Value)> {
+) -> serde_json::Result<Option<(&'a str, Value)>> {
     for line in lines.filter(|line| !line.trim().is_empty()) {
-        let step: Value = serde_json::from_str(line).ok()?;
-        // The service may append its own quota error to an already
-        // finished answer. Only the local replay check can look past it.
+        let step: Value = serde_json::from_str(line)?;
+        // Only the replay check can look past the service's own quota error.
         if agy_checkpoint(&step) || (at_limit && agy_quota(&step)) {
             continue;
         }
-        return (step["type"] == "PLANNER_RESPONSE"
-            && step["source"] == "MODEL"
-            && step["status"] == "DONE"
-            && step["error"].is_null()
-            && !agy_has_tool_calls(&step))
-        .then_some((line, step));
+        return Ok(Some((line, step)));
     }
-    None
+    Ok(None)
 }
 
-/// A whole-second answer in the launch second may belong to this client.
-/// Return its latest possible time only to prevent replay at a limit.
-/// Never forward private Antigravity log text to a handoff reviewer.
-// spec[impl session.rotation.at-limit]
-#[must_use]
-pub fn antigravity_last_possible_answer_ms(path: &Path) -> Option<u64> {
-    let window = read_turn_tail(ProviderKind::Antigravity, path).ok()?;
-    // Missing context must veto a review, never cause a replay.
-    let (_, step) = agy_final_step(window.records().lines().rev(), true)?;
-    if agy_step_text(&step).is_none() && !agy_content_truncated(&step) {
-        return None;
+fn finished(step: &Value) -> bool {
+    step["type"] == "PLANNER_RESPONSE"
+        && step["source"] == "MODEL"
+        && step["status"] == "DONE"
+        && step["error"].is_null()
+        && !agy_has_tool_calls(step)
+}
+
+fn limit_step(path: &Path) -> Result<Option<Value>, ()> {
+    let window = read_turn_tail(ProviderKind::Antigravity, path).map_err(|_| ())?;
+    let records = window.records();
+    if !records.is_empty() && !records.ends_with('\n') {
+        return Err(());
     }
-    record_latest_ms(&step["created_at"])
+    latest_step(records.lines().rev(), true)
+        .map(|step| step.map(|(_, value)| value))
+        .map_err(|_| ())
+}
+
+/// A complete answer in either file can prevent a replay. Other activity
+/// ahead of the preview may include instructions the handoff cannot see.
+/// Wait for the preview in that case. Never put private text in a handoff.
+fn latest_at_limit<'a>(
+    preview: Option<&'a Value>,
+    full: Option<&'a Value>,
+) -> Result<Option<&'a Value>, ()> {
+    let Some(full) = full else { return Ok(preview) };
+    if let Some(preview) = preview {
+        let index = |row: &Value| row["step_index"].as_u64();
+        if index(preview) == index(full) {
+            if ["type", "source", "status", "created_at", "error"]
+                .iter()
+                .any(|key| preview[*key] != full[*key])
+                || agy_has_tool_calls(preview) != agy_has_tool_calls(full)
+            {
+                return Err(());
+            }
+            return Ok(Some(preview));
+        }
+        let newer = index(preview).ok_or(())? > index(full).ok_or(())?;
+        if let (Some(a), Some(b)) = (
+            record_ms(&preview["created_at"]),
+            record_ms(&full["created_at"]),
+        ) && a != b
+            && (a > b) != newer
+        {
+            return Err(());
+        }
+        if newer {
+            return Ok(Some(preview));
+        }
+    }
+    if finished(full) {
+        return Ok(Some(full));
+    }
+    Err(())
+}
+
+/// Evidence tied to both files, including the absence of a sibling.
+/// A whole-second answer may belong to a client launched that second.
+/// Its latest possible timestamp may prevent replay but never start work.
+pub struct AntigravityLimitSnapshot {
+    primary: TranscriptRevision,
+    full: Option<TranscriptRevision>,
+    pub answer_ms: Option<u64>,
+}
+
+impl AntigravityLimitSnapshot {
+    // spec[impl session.rotation.at-limit]
+    #[must_use]
+    pub fn read(primary: &TranscriptRevision) -> Option<Self> {
+        let path = primary.path();
+        let sibling = path.with_file_name("transcript_full.jsonl");
+        let full = sibling_revision(&sibling)?;
+        let preview = limit_step(path).ok()?;
+        let other = full
+            .as_ref()
+            .map(|_| limit_step(&sibling))
+            .transpose()
+            .ok()?
+            .flatten();
+        let last = latest_at_limit(preview.as_ref(), other.as_ref()).ok()?;
+        let answer_ms = match last.filter(|step| finished(step)) {
+            Some(step) if agy_step_text(step).is_some() || agy_content_truncated(step) => {
+                Some(record_latest_ms(&step["created_at"])?)
+            }
+            _ => None,
+        };
+        let observed = Self {
+            primary: primary.clone(),
+            full,
+            answer_ms,
+        };
+        observed.unchanged().then_some(observed)
+    }
+
+    #[must_use]
+    pub fn unchanged(&self) -> bool {
+        self.primary.unchanged()
+            && sibling_revision(&self.primary.path().with_file_name("transcript_full.jsonl"))
+                .is_some_and(|current| current == self.full)
+    }
 }
 
 /// Extracts an Antigravity turn for automatic review. A shortened
@@ -151,7 +234,10 @@ pub fn antigravity_completed_turn(
         .lines()
         .rev()
         .filter(|line| !line.trim().is_empty());
-    let (final_line, final_step) = agy_final_step(&mut lines, false)?;
+    let (final_line, final_step) = latest_step(&mut lines, false).ok()??;
+    if !finished(&final_step) {
+        return None;
+    }
     let step_index = final_step["step_index"].as_u64();
     let assistant_response = agy_complete_text(&final_step, full_steps_text)?;
 

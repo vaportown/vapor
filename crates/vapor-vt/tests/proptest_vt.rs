@@ -135,7 +135,8 @@ proptest! {
         case in 0u8..=4,
     ) {
         let label = if detail { " · /status" } else { "" };
-        let meter = format!("⚠ weekly limit: {remaining}% left{label}");
+        let emphasis = if remaining <= 5 { "only " } else { "" };
+        let meter = format!("⚠ weekly limit: {emphasis}{remaining}% left{label}");
         let after = match case {
             1 => "  ? 1 question\r\n",
             2 => "• Done.\r\n",

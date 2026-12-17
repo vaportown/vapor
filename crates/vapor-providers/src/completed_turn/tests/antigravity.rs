@@ -5,6 +5,11 @@
 
 use super::*;
 
+fn antigravity_last_possible_answer_ms(path: &Path) -> Option<u64> {
+    let revision = crate::stage::TranscriptRevision::read(path).ok()?;
+    AntigravityLimitSnapshot::read(&revision)?.answer_ms
+}
+
 // spec[verify session.rotation.at-limit]
 #[test]
 fn an_antigravity_answer_in_the_launch_second_can_prevent_replay_only() {
@@ -28,6 +33,85 @@ fn an_antigravity_answer_in_the_launch_second_can_prevent_replay_only() {
         assert_eq!(turn.at_ms, base + first);
     }
     fs::remove_file(path).unwrap();
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_full_answer_ahead_of_the_preview_prevents_replay_without_authorizing_review() {
+    let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("transcript.jsonl");
+    let sibling = dir.join("transcript_full.jsonl");
+    let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":1,"created_at":"2026-12-13T01:00:01Z","content":"Check the first build."});
+    let answer = json!({"step_index":2,"created_at":"2026-12-13T01:00:02.123Z",
+        "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Private full answer."});
+    let quota =
+        json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"quota exceeded"});
+    let next = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":3,"created_at":"2026-12-13T01:00:04Z","content":"Check the other build."});
+    for refused in [false, true] {
+        let write = |file: &Path, mut rows: Vec<Value>| {
+            if refused {
+                rows.push(quota.clone());
+            }
+            fs::write(file, lines(&rows)).unwrap();
+        };
+        write(&path, vec![user.clone()]);
+        write(&sibling, vec![user.clone(), answer.clone()]);
+        assert_eq!(
+            antigravity_last_possible_answer_ms(&path),
+            record_ms(&answer["created_at"])
+        );
+        assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        write(&path, vec![user.clone(), answer.clone(), next.clone()]);
+        assert_eq!(antigravity_last_possible_answer_ms(&path), None);
+    }
+    fs::remove_file(sibling).unwrap();
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn both_antigravity_files_must_stay_current_through_admission() {
+    let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("transcript.jsonl");
+    let full = dir.join("transcript_full.jsonl");
+    let user = json!({"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT",
+        "status":"DONE","created_at":"2026-12-13T01:00:01Z","content":"Check the build."});
+    let answer = json!({"step_index":2,"type":"PLANNER_RESPONSE","source":"MODEL",
+        "status":"DONE","created_at":"2026-12-13T01:00:02Z","content":"Done."});
+    fs::write(&path, lines(std::slice::from_ref(&user))).unwrap();
+    let snapshot =
+        || AntigravityLimitSnapshot::read(&crate::stage::TranscriptRevision::read(&path).unwrap());
+    let before = snapshot().unwrap();
+    fs::write(&full, format!("{user}\n{{")).unwrap();
+    assert!(!before.unchanged());
+    assert!(snapshot().is_none());
+    fs::write(&full, lines(&[user.clone(), answer.clone()])).unwrap();
+    let first = snapshot().unwrap();
+    assert!(first.answer_ms.is_some());
+    let mut changed = answer.clone();
+    changed["content"] = json!("Stop.");
+    fs::write(&full, lines(&[user.clone(), changed])).unwrap();
+    assert!(!first.unchanged());
+    let second = snapshot().unwrap();
+    fs::write(&path, lines(&[user.clone(), answer.clone()])).unwrap();
+    assert!(!second.unchanged());
+    let mut next = user.clone();
+    next["step_index"] = json!(3);
+    next["created_at"] = json!("2026-12-13T01:00:03Z");
+    fs::write(&full, lines(&[user.clone(), answer.clone(), next.clone()])).unwrap();
+    assert!(snapshot().is_none());
+    fs::write(&path, lines(&[user, answer, next])).unwrap();
+    let last = snapshot().unwrap();
+    assert!(last.answer_ms.is_none());
+    fs::remove_file(full).unwrap();
+    assert!(!last.unchanged());
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 
 // spec[verify session.rotation.at-limit]

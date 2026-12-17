@@ -640,6 +640,8 @@ fn weekly_meter(line: &str) -> bool {
         return false;
     };
     let text = text.strip_suffix(" · /status").unwrap_or(text);
+    // Codex changes “5% left” to “only 5% left” near the limit.
+    let text = text.strip_prefix("only ").unwrap_or(text);
     let Some(percent) = text.strip_suffix("% left") else {
         return false;
     };
@@ -1651,6 +1653,8 @@ mod tests {
                 "                                    ⚠ weekly limit: 0% left · /status",
                 "                                          ⚠ weekly limit: 8% left",
                 "                  ⚠ weekly limit: 11% left · /status",
+                "                            ⚠ weekly limit: only 5% left",
+                "                            ⚠ weekly limit: only 0% left · /status",
             ] {
                 let shown = format!("{NOTICE}\n\n{meter}");
                 assert_eq!(above(&shown, editor), Reading::UsageLimit, "{shown}");
@@ -1678,6 +1682,8 @@ mod tests {
                 "   ⚠ weekly limit: 8% left · /reset",
                 "   ⚠ weekly limit: 8% left · /status now",
                 "   ⚠ weekly limit: 8% left to use",
+                "   ⚠ weekly limit: only 01% left",
+                "   ⚠ weekly limit: only 5% left today",
             ] {
                 let shown = format!("{NOTICE}\n\n{text}");
                 assert_ne!(above(&shown, editor), Reading::UsageLimit, "{shown}");
