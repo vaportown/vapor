@@ -143,7 +143,9 @@ async fn attachment(query: &AttachmentQuery, save: bool) -> Option<Preview> {
         if save {
             save_attachment(&report)
         } else {
-            preview_png(&request, &report)
+            // A valid attachment can exceed the decoder's limits or use
+            // another format. Retrying the same bytes cannot change that.
+            Some(preview_png(&request, &report).unwrap_or(Preview::Unsupported))
         }
     })
     .await

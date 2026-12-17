@@ -125,6 +125,7 @@ pub struct TuiState {
     reply: reply::Reply,
     other_replies: Vec<reply::Reply>,
     chat: mission_chat::Chat,
+    other_chats: Vec<mission_chat::Chat>,
     original: Option<original::Original>,
     panel: panel::Shared,
     pub(crate) chapters: Option<Box<chapters::Reader>>,
@@ -432,6 +433,7 @@ impl TuiState {
             reply: Default::default(),
             other_replies: Vec::new(),
             chat: Default::default(),
+            other_chats: Vec::new(),
             original: None,
             panel: Default::default(),
             forum_project: String::new(),
@@ -1634,7 +1636,9 @@ impl TuiState {
             return self.dispatch_draft();
         }
         if self.chapters.is_some() {
-            return if modifiers.is_empty() {
+            return if modifiers.is_empty()
+                || (key == KeyCode::BackTab && modifiers == KeyModifiers::SHIFT)
+            {
                 self.chapter_key(key)
             } else {
                 None

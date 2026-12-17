@@ -43,6 +43,10 @@ struct Position {
 pub(crate) struct Reader(Cell<Position>);
 
 impl Reader {
+    pub(crate) fn offset(&self) -> usize {
+        self.0.get().offset
+    }
+
     pub(crate) fn clear(&self) {
         self.0.set(Position::default());
     }
