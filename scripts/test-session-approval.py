@@ -394,10 +394,26 @@ def check_trail(vapor, home, env, page, session):
                                     input_written=1, client_advanced=1)
 
 
-def check_input(home, frame, subject, instance, person, draw, received):
+# spec[verify library.capture.prompt-links+2]
+def check_input(home, frame, subject, instance, person, draw, received, request):
     """Compare the child's bytes with the reviewed text, separately from host receipts."""
-    first, second = "Keep  both résumé files.", "Try the other example."
-    for name, text in (("first", first), ("second", second)):
+    # Only the disposable host opts in. The child already proposed one article.
+    # Compare the person's kept links, including while a PTY claim is unsettled.
+    panel = dict(host_id=subject["host_id"], kind="session", id=subject["task_id"])
+    policy = dict(host_id=panel["host_id"])
+    assert request("/v1/links/status", policy, True) == (200, dict(policy, enabled=False, revision=0))
+    assert request("/v1/links/on", dict(policy, revision=0), True) == (200, dict(policy, enabled=True, revision=1))
+
+    def kept(*names):
+        code, body = request("/v1/links/list", dict(subject=panel, filter={"kept": True}), True)
+        assert code == 200
+        assert sorted(hit["item"]["url"] for hit in body["hits"]) == sorted(
+            "https://example.org/" + name for name in names)
+
+    first = "Keep  both résumé files. https://example.org/direct"
+    second = "Read https://example.org/cove"
+    third = "Skip https://example.org/disabled"
+    for name, text in (("first", first), ("second", second), ("third", third)):
         (home / name).write_text(frame("CLAUDE_IDLE").replace("❯ ", "❯ " + text))
     (home / "working").write_text(frame("CLAUDE_WORKING"))
     (home / "approval").write_text(frame("CLAUDE_COMMAND_APPROVAL"))
@@ -423,9 +439,10 @@ def check_input(home, frame, subject, instance, person, draw, received):
     def settled(key, phase):
         return call("status", key) == (200, dict(request_id=key["request_id"], phase=phase))
 
-    def echo(before, text, name):
+    def echo(before, text, name, *prior):
         pasted = before + text.encode()
         wait_for(lambda: received() == pasted, "expected the reviewed line without Enter")
+        kept(*prior)
         draw(name)
         entered = pasted + b"\r"
         wait_for(lambda: received() == entered, "expected one Enter after the echo")
@@ -435,30 +452,40 @@ def check_input(home, frame, subject, instance, person, draw, received):
     initial = wait_for(lambda: available(True), "missing input at the idle editor")
     target = initial["target"]
     stale = dict(target, generation=("b" if target["generation"][0] == "a" else "a") + target["generation"][1:])
-    draft = dict(request_id="a" * 32, text=first, timing="reply",
+    draft = dict(request_id="a" * 32, text="Skip https://example.org/refused", timing="reply",
                  prompt_revision=initial["prompt_revision"])
     assert call("send", dict(draft, target=stale))[0] in (None, 409)
+    kept()
     sent = send(initial, 1, first, "reply")
     one = echo(prefix, first, "first")
     wait_for(lambda: settled(sent, "submitted"), "missing reply acknowledgment")
     busy = wait_for(lambda: available(False), "missing busy input offer")
     assert call("send", dict(draft, target=busy["target"]))[0] in (None, 409)
-    cancelled = send(busy, 2, first, "queue")
+    kept("direct")
+    cancelled = send(busy, 2, "Cancel https://example.org/cancelled", "queue")
     assert call("cancel", cancelled) == (200, dict(request_id=cancelled["request_id"], phase="cancelled"))
     queued = send(busy, 3, second, "queue")
     assert send(busy, 3, second, "queue") == queued
     draw("approval")
     wait_for(lambda: call("read", subject)[0] in (None, 404), "permission must suspend replies")
     assert received() == one and settled(queued, "queued")
+    kept("direct")
     draw("idle")
-    both = echo(one, second, "second")
+    both = echo(one, second, "second", "direct")
     wait_for(lambda: settled(queued, "submitted"), "missing queued reply acknowledgment")
     draw("idle")
     ready = wait_for(lambda: available(True), "missing input after the short turn")
     assert ready["target"] == target and ready["prompt_revision"] != initial["prompt_revision"]
     assert call("send", dict(draft, target=target))[0] in (None, 409)
     assert settled(cancelled, "cancelled") and received() == both
-    return both
+    kept("direct", "cove")
+    assert request("/v1/links/off", dict(policy, revision=1), True) == (200, dict(policy, enabled=False, revision=2))
+    disabled = send(ready, 4, third, "reply")
+    all_input = echo(both, third, "third", "direct", "cove")
+    wait_for(lambda: settled(disabled, "submitted"), "missing opt-out reply acknowledgment")
+    kept("direct", "cove")
+    draw("idle")
+    return all_input
 
 
 def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired_input_only=False):
@@ -696,7 +723,7 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
             trace, page = wait_for(launch_choice_trace, "no scoped, confirmed launch-choice receipt")
             if read_trail:
                 check_trail(binaries / "vapor", home, env, page, subject["session_id"])
-            delivered = check_input(home, frame, subject, first["instance"], person, draw, received)
+            delivered = check_input(home, frame, subject, first["instance"], person, draw, received, request)
             daemon.terminate()
             daemon.wait(timeout=5)
             draw("folder")

@@ -6160,7 +6160,70 @@ fn links(titles: &[&str]) -> serde_json::Value {
     json!({"mode":"lexical","hits":hits})
 }
 
-// spec[ref library.capture.prompt-links+2]
+// spec[verify library.capture.prompt-links+2]
+#[test]
+fn cancelling_or_refusing_a_pasted_link_preserves_the_draft_without_refreshing_links() {
+    use crossterm::event::KeyModifiers;
+    use vapor_proto::{
+        panel::App,
+        session_input::{Phase, Receipt},
+    };
+    use vapor_tui::app::reply::{InputRequest, InputResponse};
+    for cancelled in [true, false] {
+        let (mut state, now) = reading_panel(App::Links);
+        reading_reply(&mut state, now, "/v1/links/list", |_| {
+            Some(links(&["Beach"]))
+        });
+        let status = queued_link(&mut state);
+        let InputRequest::Status(key) = &*status else {
+            panic!()
+        };
+        let receipt = |phase| {
+            Some(InputResponse::Receipt(Receipt {
+                request_id: key.request_id.clone(),
+                phase,
+            }))
+        };
+        if cancelled {
+            state.finish_session_input(&status, receipt(Phase::Queued));
+            let queued = checkpoint(&state, 54, "links-cancel-queued.svg");
+            assert!(
+                queued.contains("Ctrl+X") && queued.contains("Beach"),
+                "{queued}"
+            );
+            let Some(TuiAction::SessionInput(cancel)) =
+                state.handle_modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL)
+            else {
+                panic!()
+            };
+            assert!(matches!(&*cancel,InputRequest::Cancel(k) if k==key));
+            state.finish_session_input(&cancel, receipt(Phase::Cancelled));
+        } else {
+            state.finish_session_input(&status, receipt(Phase::Refused));
+        }
+        confirm_link(&mut state, &status);
+        assert!(state.panel_request(now, true).is_none());
+        let (name, notice) = if cancelled {
+            ("links-cancelled.svg", "Cancelled")
+        } else {
+            ("links-refused.svg", "Not sent")
+        };
+        let kept = checkpoint(&state, 54, name);
+        assert!(
+            kept.contains(notice)
+                && kept.contains("https://example.org/cove")
+                && kept.contains("Beach")
+                && !kept.contains("Cove"),
+            "{kept}"
+        );
+        let Some(TuiAction::SessionInput(check)) = state.handle_key(KeyCode::Enter) else {
+            panic!()
+        };
+        assert!(matches!(&*check,InputRequest::Read(subject) if subject==&key.subject));
+    }
+}
+
+// spec[verify library.capture.prompt-links+2]
 #[test]
 fn submitted_reply_refreshes_only_the_matching_links_list_once() {
     use vapor_proto::panel::App;
