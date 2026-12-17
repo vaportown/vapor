@@ -25,6 +25,7 @@ import town.vapor.apps.FixtureSpaces
 import town.vapor.apps.appFilename
 import town.vapor.apps.command
 import town.vapor.apps.compact
+import town.vapor.apps.restoreAfterLayout
 import org.json.JSONObject
 import town.vapor.apps.rows
 import uniffi.vapor_app_core.SurfaceException
@@ -130,6 +131,8 @@ private fun View.texts(): List<TextView> = when (this) {
 
 private fun Activity.allText() = window.decorView.texts()
 
+private fun Activity.reader() = findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ScrollView
+
 private fun Activity.press(label: String) {
     val button = allText().filterIsInstance<Button>().single { it.text.toString() == label }
     check(button.performClick())
@@ -185,6 +188,29 @@ internal fun Instrumentation.verifyScrolling(activity: NativeAppsActivity) {
         check(drawn.await(10, TimeUnit.SECONDS)) { "The Android list did not draw" }
     }
 
+    // Back can replace a refreshed reader before its first layout. Only the
+    // mounted reader may restore, and its next layout must respect user input.
+    var stale = 0
+    var restored = 0
+    frame {
+        activity.screen("Leaving", activity::home)
+        val leaving = activity.reader()
+        check(leaving.isAttachedToWindow && !leaving.isLaidOut)
+        leaving.restoreAfterLayout { stale++; 80 }
+        activity.screen("Reading", activity::home)
+        check(!leaving.isAttachedToWindow)
+        activity.text("Page notes\n".repeat(100))
+        activity.reader().restoreAfterLayout { restored++; 680 }
+    }
+    frame {
+        check(activity.reader().scrollY == 680)
+        activity.reader().scrollTo(0, 270)
+        activity.text("End of notes")
+    }
+    main {
+        check(stale == 0) { "Detached reader ran $stale restores" }
+        check(restored == 1 && activity.reader().scrollY == 270)
+    }
     frame { show(false) }
     frame {
         check(displayed.size in 1..100 && 999 !in displayed)
@@ -278,7 +304,6 @@ internal fun Instrumentation.verifyPostRefresh(activity: Activity) = with(activi
             change(space)
         }
     }
-    fun reader() = findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ScrollView
     fun refresh(label: String = "Favorite", change: (JSONObject) -> Unit) {
         lateinit var old: ScrollView
         main {

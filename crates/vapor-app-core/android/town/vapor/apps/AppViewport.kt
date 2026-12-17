@@ -4,7 +4,6 @@ package town.vapor.apps
 
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewTreeObserver
 import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.LinearLayout
@@ -12,11 +11,15 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 
-// A new ScrollView clamps every offset to zero until it measures the content.
+// Wait for measured content. A listener on the window would keep a replaced
+// reader alive if Back detached it before its first layout.
 internal fun ScrollView.restoreAfterLayout(offset: () -> Int) {
-    viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
-        override fun onGlobalLayout() {
-            viewTreeObserver.removeOnGlobalLayoutListener(this)
+    addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+        override fun onLayoutChange(
+            view: View, left: Int, top: Int, right: Int, bottom: Int,
+            oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+        ) {
+            view.removeOnLayoutChangeListener(this)
             scrollTo(0, offset())
         }
     })
