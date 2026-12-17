@@ -6514,6 +6514,11 @@ printf x >> attempts"#,
         check_rollout_limit(RolloutLimit::QueuedQuestion);
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_a_blank_redraw_during_admission_keeps_the_original_question() {
+        check_rollout_limit(RolloutLimit::RedrawDuringAdmission);
+    }
+
     fn real_pty_original_progress_during_admission_cancels_the_rotation() {
         check_rollout_limit(RolloutLimit::Resumed);
     }
@@ -6675,6 +6680,7 @@ printf x >> attempts"#,
         UnknownScreen,
         Question,
         QueuedQuestion,
+        RedrawDuringAdmission,
         Resumed,
         Reopens,
         DuringAdmission,
@@ -6790,7 +6796,9 @@ printf x >> attempts"#,
         let closed_echo = matches!(case, RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix);
         let delayed_user =
             closed_echo || matches!(case, RolloutLimit::ForeignUser | RolloutLimit::ClippedUser);
-        let question = matches!(case, RolloutLimit::Question | RolloutLimit::QueuedQuestion);
+        let redraw = case == RolloutLimit::RedrawDuringAdmission;
+        let question =
+            redraw || matches!(case, RolloutLimit::Question | RolloutLimit::QueuedQuestion);
         let live = exiting
             || question
             || delayed_user
@@ -6871,16 +6879,26 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root = root_rollout.display()
             ),
-            RolloutLimit::Question | RolloutLimit::QueuedQuestion => format!(
+            RolloutLimit::Question | RolloutLimit::QueuedQuestion
+            | RolloutLimit::RedrawDuringAdmission => format!(
                 "stty raw -echo min 0 time 6\n{}\ncat '{}'\n\
                  dd bs=1 count=1 of=unexpected-input 2>/dev/null\n\
                  cat '{}'\nsleep 0.15\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0",
                 // The rollout can record the limit before the first screen
                 // reveals a queued question. Leave time for a writer scan.
-                if case == RolloutLimit::QueuedQuestion {
+                if redraw {
+                    // Admit B between the erase and the question. A only
+                    // finishes painting after the provisional lease retires.
+                    for file in ["open.fifo", "ready.fifo"] {
+                        drop(signal_fifo(&dir.join(file)));
+                    }
+                    "printf 'Unrecognized layout\\r\\n'\nIFS= read -r ack < open.fifo || exit 6\n\
+                     printf '\\033[2J\\033[H'\nprintf 'ready\\n' > ready.fifo\n\
+                     IFS= read -r ack < retired.fifo || exit 8"
+                } else if case == RolloutLimit::QueuedQuestion {
                     "printf '\\033]2;Starting\\007'\nIFS= read -r early && exit 7"
                 } else { ":" },
-                frame_file(&dir, "question", if case == RolloutLimit::QueuedQuestion {
+                frame_file(&dir, "question", if case != RolloutLimit::Question {
                     "\x1b[2J\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n                      ⚠ weekly limit: only 5% left\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~"
                 } else {
                     "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\nPick one.\r\n  › 1. First\r\n    2. Second\r\n  tab to add notes | enter to\r\n  submit answer | esc to interrupt"
@@ -7148,6 +7166,13 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             if stale { 3 } else { 0 },
             "captured:\n{captured}"
         );
+        if redraw {
+            assert_eq!(
+                outcome.swap_epoch,
+                SwapEpoch(0),
+                "stopped during erase:\n{captured}"
+            );
+        }
         if question {
             assert!(fs::read(dir.join("unexpected-input")).unwrap().is_empty());
             let log = events.lock().unwrap();
@@ -7163,7 +7188,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 }
             )));
         }
-        let attempted = !person && !resumed_early && !question && !stale;
+        let attempted = redraw || (!person && !resumed_early && !question && !stale);
         let starts = replacement_starts.load(Ordering::SeqCst);
         assert_eq!(starts > 0, attempted, "captured:\n{captured}");
         if appended || case == RolloutLimit::WarningCompleted {
@@ -8568,6 +8593,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw,
         real_pty_codex_question_holds_a_logged_limit_until_the_person_answers,
         real_pty_codex_question_in_the_idle_queue_holds_a_logged_limit,
+        real_pty_a_blank_redraw_during_admission_keeps_the_original_question,
         real_pty_codex_warning_recovers_a_reply_between_screen_updates,
         real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice,
         real_pty_codex_warning_reviews_a_recap_written_silently_after_idle,

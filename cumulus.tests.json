@@ -34,6 +34,13 @@
       "after": "The two minutes start when the wrapper types the message",
       "expect": ["messaging.fallback"]
     },
+    "messaging.reset-register": {
+      "path": "crates/vapor-store/src/landings.rs",
+      "before": "WHERE excluded.muted = 0",
+      "after": "WHERE 1",
+      "expect": ["land.forges", "messaging.reset"],
+      "expectBroken": []
+    },
     "messaging.reset-unsupported": {
       "path": "crates/vapor/src/client.rs",
       "before": "404 | 405 => Ok(InboxReset::Unsupported),",
@@ -46,6 +53,26 @@
       "before": "fn reset_session_inbox_distinguishes_an_older_host_from_a_cleared_queue()",
       "after": "fn reset_session_inbox_outcomes()",
       "expect": []
+    },
+    "notification.permission-refusal": {
+      "path": "crates/vapor/src/notification_cli/permission.rs",
+      "before": "Some(\"reject_once\") => Ok(6),",
+      "after": "Some(\"reject_once\") => Ok(0),",
+      "expect": ["notification.permission"],
+      "expectBroken": ["notification.permission"]
+    },
+    "notification.permission-control": {
+      "path": "crates/vapor/src/notification_cli/permission.rs",
+      "before": "fn one_action_one_scope_and_one_bounded_deadline()",
+      "after": "fn one_declaration()",
+      "expect": []
+    },
+    "notification.permission-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Only **Allow once** exits 0.",
+      "after": "Either answer exits 0.",
+      "expect": ["notification.permission"]
     },
     "mission.idle-threshold": {
       "path": "crates/vapor/src/autopilot.rs",
@@ -3155,10 +3182,10 @@
     },
     "mission.effort-adapter": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "&extra,\n        )?;",
-      "after": "&[],\n        )?;",
-      "expect": ["mission.effort"],
-      "expectBroken": []
+      "before": "&self.config.cwd, model, &extra)?;",
+      "after": "&self.config.cwd, model, &[])?;",
+      "expect": ["mission.effort", "rotation.pane"],
+      "expectBroken": ["rotation.pane"]
     },
     "mission.effort-adapter-test": {
       "path": "crates/vapor/src/swap.rs",
@@ -4493,8 +4520,8 @@
     },
     "rotation.pane-directory": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "let mut spec = adapter.build_spawn_spec(\n            account,\n            &self.config.cwd,",
-      "after": "let mut spec = adapter.build_spawn_spec(\n            account,\n            \"/\",",
+      "before": "let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;",
+      "after": "let mut spec = adapter.build_spawn_spec(account, \"/\", model, &extra)?;",
       "expect": ["mission.effort", "rotation.pane"],
       "expectBroken": ["rotation.pane"]
     },
@@ -4563,6 +4590,13 @@
       "before": "if status.signal().is_some() || !(1..=125).contains(&status.exit_code()) {",
       "after": "if false {",
       "expect": ["rotation.order", "rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.order-erase": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "&& active.transcript_limit_frame()",
+      "after": "&& true",
+      "expect": ["rotation.order"],
       "expectBroken": []
     },
     "rotation.order-rewrite": {
@@ -7823,8 +7857,8 @@
     "docs.replay-walk": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "vlint walk find-session",
-      "after": "vlint walk find-pane",
+      "before": ".tgz vlint walk find-session",
+      "after": ".tgz vlint walk find-pane",
       "expect": ["development.checks", "terminal.replay"]
     },
     "docs.mission-built": {
@@ -8880,7 +8914,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.25",
+      "before": "\"executablesMiB\": 27.5",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8894,7 +8928,7 @@
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 29.75",
+      "before": "\"executablesMiB\": 30.0",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8929,7 +8963,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.0",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.25",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

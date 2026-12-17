@@ -34,6 +34,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 use crate::mission_panel;
 mod conversation;
 
+pub(crate) async fn active_offer(
+    subject: &vapor_proto::session_approval::Subject,
+) -> Option<vapor_proto::session_input::Availability> {
+    use vapor_tui::app::reply::{InputRequest, InputResponse};
+    match conversation::input(&InputRequest::Read(subject.clone())).await? {
+        InputResponse::Offer(offer) => Some(offer),
+        InputResponse::Receipt(_) => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Trail(Vec<String>),
@@ -1743,6 +1753,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                     .map(|first| panel.local_host().unwrap_or(first))
                             });
                             let periodic = matches!(action, Some(TuiAction::LoadVisuals(_)));
+                            if periodic && personal && status.get() == FeedStatus::Active
+                                && let Some(local) = panel.local_host()
+                            {
+                                reads.borrow_mut().activity(state, local, &handle);
+                            }
                             reads.borrow_mut().visuals(state, &client, &handle, host, visible.ids_for(host), periodic);
                         }
                         Some(TuiAction::LoadIcons(shas)) => {

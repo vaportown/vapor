@@ -26,6 +26,7 @@ pub(crate) enum WidgetId {
     Tab(char),
     AppKey(KeyCode),
     MissionKey(KeyCode),
+    MissionJump(Box<crate::app::mission_jump::Jump>),
     AppRow(usize),
     Pages,
     Session(Option<vapor_proto::HostId>, String),
@@ -93,6 +94,13 @@ impl FrameCtx {
 
     pub(crate) fn contains(&self, target: &WidgetId) -> bool {
         self.regions.iter().any(|(_, id)| id == target)
+    }
+
+    pub(crate) fn mission_jump(&self) -> Option<&crate::app::mission_jump::Jump> {
+        self.regions.iter().find_map(|(_, id)| match id {
+            WidgetId::MissionJump(jump) => Some(jump.as_ref()),
+            _ => None,
+        })
     }
 
     // A pane or selection change can arrive after painting and before a click.
@@ -281,6 +289,17 @@ impl TuiState {
             return None;
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        if self.reading_full_forum() {
+            use crate::app::panel::Control;
+            if left && let Some(WidgetId::Panel(control)) = target {
+                return match control {
+                    Control::FullForum(key) => self.handle_key(key),
+                    Control::Citation(..) => self.panel_control(control),
+                    _ => None,
+                };
+            }
+            return scroll::wheel(event).and_then(|key| self.handle_key(key));
+        }
         if self.guide.is_some() {
             if left && target == Some(WidgetId::CloseKeys) {
                 return self.handle_key(KeyCode::Esc);
@@ -356,6 +375,10 @@ impl TuiState {
             && !matches!(&target, WidgetId::Panel(control) if self.reader_control_allowed(control))
         {
             return None;
+        }
+        // Check the panel's current focus before an outside click can release it.
+        if left && let WidgetId::MissionJump(jump) = &target {
+            return self.follow_mission_jump(jump);
         }
         if left && !matches!(target, WidgetId::Panel(_)) && self.panel_focused() {
             self.panel_key(KeyCode::Char('v'));

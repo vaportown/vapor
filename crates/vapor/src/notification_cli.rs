@@ -9,6 +9,7 @@
 //! prints the answer, and leaves the checking to the daemon.
 mod form;
 mod paired;
+mod permission;
 
 use crate::VaporClient;
 use crate::trigger_cli::{answer, request_id, terminal_safe, write_token};
@@ -39,6 +40,7 @@ const ASK_HELP: &str = "Ask the person a question and wait for the answer.
   vapor ask <question...> [--choice <option>]... [--many] [--body <text>]
             [--wait <seconds> | --no-wait] [--key <key>] [--expires-at <UTC timestamp>]
   vapor ask --forum <question...>
+  vapor ask --permission \"Write fixture.txt?\" [--wait <seconds>]
 
 With no --choice the person answers with text. Two or more --choice options make
 it a choice; --many lets the person pick several. The command waits until the
@@ -49,7 +51,13 @@ ran out first. --no-wait prints the record at once. --expires-at takes a UTC tim
 like 2030-03-15T12:00:00.000Z and persists after the asking session exits. While
 a question with the same --key is open, asking again finds it instead of opening a second one; once it is
 answered, the same key asks anew. Keys belong to the session that asks. --forum
-asks the Mission's Forum instead.";
+asks the Mission's Forum instead.
+
+Use --permission inside a session outside a Mission. Quote one action and its
+target. The person can allow or reject it once. The request expires after 300
+seconds or the --wait interval of 1 to 300 seconds. Only Allow once exits 0.
+Reject once exits 6. Stop on any other result. Vapor never performs the action,
+types an answer, or changes an approval setting.";
 
 const REPORT_HELP: &str = "Leave the person a report or a problem.
 
@@ -511,6 +519,14 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
 
 /// Runs `vapor ask ...` and returns the exit code.
 pub async fn run_ask(args: &[String]) -> Result<i32, String> {
+    // Reserve the flag even where the question parser could consume it as
+    // a choice, a body, or part of a successful help request.
+    if args
+        .iter()
+        .any(|arg| arg == "--permission" || arg.starts_with("--permission="))
+    {
+        return permission::run(&permission::Ask::parse(args)?).await;
+    }
     execute(ask(args)?).await
 }
 
@@ -531,6 +547,21 @@ mod tests {
         match plan {
             Plan::Write(path, body) => (path, body),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_cannot_fall_through_to_an_ordinary_question_or_help() {
+        for mixed in [
+            "--permission --help",
+            "--permission=ambiguous --help",
+            "--permission --forum Ready?",
+            "Ready? --body --permission",
+            "Ready? --permission --choice yes",
+            "--permission Write --no-wait",
+            "--permission Write --key reuse",
+        ] {
+            assert!(run_ask(&args(mixed)).await.is_err(), "{mixed}");
         }
     }
 

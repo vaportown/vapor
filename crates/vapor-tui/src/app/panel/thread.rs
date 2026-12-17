@@ -10,7 +10,10 @@ use crate::{
 };
 use crossterm::event::KeyCode as Key;
 use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
-use std::cell::Cell;
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 use vapor_proto::{ForumPageCursor as Cursor, ViewNode, surface, valid_forum_post_id};
 
 #[derive(Clone, Debug)]
@@ -21,7 +24,12 @@ pub(super) struct ThreadPages {
     path: Vec<Option<Cursor>>,
     next: Option<Cursor>,
     painted: Cell<Option<(usize, usize)>>,
+    frame_id: Arc<()>,
+    full: RefCell<Option<Box<Full>>>,
 }
+
+mod full;
+use full::Full;
 
 pub(super) enum Step {
     Moved,
@@ -93,6 +101,8 @@ impl ThreadPages {
             path,
             next,
             painted: Cell::new(None),
+            frame_id: Arc::new(()),
+            full: RefCell::new(None),
         });
         true
     }
@@ -155,18 +165,22 @@ impl ThreadPages {
         if let Some(query) = jump {
             self.view.seek_first_post(area.width, query);
         }
-        let lines = self
-            .view
-            .visible(area.width, area.height)
-            .into_iter()
-            .map(|(role, line)| match role {
-                Role::Title => line.style(Style::new().fg(color(surface::ACCENT))),
-                Role::Author => line.style(muted),
-                _ => line,
-            })
-            .collect::<Vec<_>>();
+        paint(&self.view, frame, area);
         self.painted
             .set(Some((self.view.offset.get(), area.height.into())));
-        frame.render_widget(Paragraph::new(lines), area);
     }
+}
+
+fn paint(view: &ThreadView, frame: &mut Frame, area: Rect) {
+    let muted = Style::new().fg(color(surface::MUTED));
+    let lines = view
+        .visible(area.width, area.height)
+        .into_iter()
+        .map(|(role, line)| match role {
+            Role::Title => line.style(Style::new().fg(color(surface::ACCENT))),
+            Role::Author => line.style(muted),
+            _ => line,
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), area);
 }

@@ -184,6 +184,9 @@ fn draw_surface(frame: &mut Frame, state: &TuiState) {
         Block::default().style(Style::default().bg(BG_SURFACE)),
         area,
     );
+    if state.draw_full_forum(frame) {
+        return;
+    }
 
     let root = workspace_areas(state, area);
     draw_header(frame, root[0], state);
@@ -211,6 +214,7 @@ pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
     let mut out = Overlay::for_viewport(area);
     if state.graphics_mode != GraphicsMode::KittyGraphics
         || state.guide.is_some()
+        || state.reading_full_forum()
         || state.editor != InputMode::Normal
         || state.reviewing_mission()
         || state.workflows.is_some()
@@ -267,7 +271,11 @@ fn pool_gauge(state: &TuiState, area: Rect, out: &mut Overlay) {
 // spec[impl ui.action.gesture]
 fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState) {
     use crate::pointer::WidgetId;
-    if state.editor != InputMode::Normal || state.sessions.total_matching == 0 || area.height < 3 {
+    if state.editor != InputMode::Normal
+        || state.sessions.total_matching == 0
+        || area.height < 3
+        || state.editing_tabs()
+    {
         return;
     }
     let row = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
@@ -885,7 +893,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         return;
     }
     if state.panel_focused() {
-        if let Some(actions) = state.temporary_reader_shortcuts() {
+        if let Some(actions) = state
+            .tab_shortcuts()
+            .or_else(|| state.temporary_reader_shortcuts())
+        {
             frame.render_widget(shortcuts(area.width, actions), area);
             return;
         }

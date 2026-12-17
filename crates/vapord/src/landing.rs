@@ -2169,6 +2169,8 @@ impl DaemonState {
         let (session, wrapper) = self
             .landing_session(&req)
             .ok_or(LandError::UnknownSession)?;
+        let db = self.landing_store()?;
+        let recipient = db.landing_recipient(&session, wrapper.as_deref());
         // A wrapper that says it types its lines is believed before it first asks
         // for one: it asks only while its session is idle, and this one is not.
         if let Some(wrapper) = wrapper.as_deref().filter(|_| req.types_lines) {
@@ -2206,11 +2208,12 @@ impl DaemonState {
         };
         // A cancel that waits to be carried out wins: nothing joins that landing,
         // and the pull request is landed again once it ended.
-        let db = self.landing_store()?;
-        let (row, created) = db
-            .landing_join(&new, now)
+        let LandingJoin::Joined(row, created) = db
+            .landing_join_after_lookup(&new, false, now, Some(recipient))
             .map_err(store_error)?
-            .ok_or(LandError::Cancelling)?;
+        else {
+            return Err(LandError::Cancelling);
+        };
         if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
             // The store decides the merge setting and strategy: a session that joined
             // to watch only or explicitly upgraded with `--merge` changed them, and the
@@ -2223,7 +2226,11 @@ impl DaemonState {
         // The answer is about the session that asked: it gets no line when its
         // own wrapper types none, although another session on the landing may.
         let mut landing = self.landing_record(&db, &row)?;
-        landing.cannot_message = !wrapper.as_deref().is_some_and(|w| self.reads_inbox(w));
+        landing.cannot_message = !wrapper.as_deref().is_some_and(|w| self.reads_inbox(w))
+            || !row
+                .sessions
+                .iter()
+                .any(|reader| reader.session == session && !reader.muted);
         Ok(LandResponse { landing, created })
     }
 
@@ -2379,6 +2386,9 @@ impl DaemonState {
         };
         let db = self.landing_store()?;
         let host = self.host_id().0.clone();
+        let recipient = bound
+            .as_ref()
+            .map(|(record, wrapper)| db.landing_recipient(record, wrapper.as_deref()));
         let pre_row = db
             .landing_for_pr(&host, &repo, req.pr)
             .map_err(store_error)?
@@ -2437,7 +2447,7 @@ impl DaemonState {
             session: session_pair,
         };
         let (mut row, created) = match db
-            .landing_join_checked(&new, forbid_foreign_session, now)
+            .landing_join_after_lookup(&new, forbid_foreign_session, now, recipient)
             .map_err(store_error)?
         {
             LandingJoin::Joined(joined, created) => (*joined, created),
@@ -4349,6 +4359,7 @@ mod tests {
     const JOB_URL: &str = "https://github.com/vaportown/vapor/actions/runs/7001/job/9001";
 
     struct WaitForgeState {
+        reset_during_read: Option<(VaporStore, String)>,
         pr: PrView,
         checks: Vec<Check>,
         required: Vec<String>,
@@ -4363,6 +4374,7 @@ mod tests {
     impl WaitFakeForge {
         fn new() -> Arc<Self> {
             Arc::new(Self(StdMutex::new(WaitForgeState {
+                reset_during_read: None,
                 pr: PrView {
                     state: PrState::Open,
                     draft: false,
@@ -4392,8 +4404,16 @@ mod tests {
 
     impl Forge for WaitFakeForge {
         fn pr<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, PrView> {
-            let view = self.0.lock().unwrap().pr.clone();
-            Box::pin(async move { Ok(view) })
+            let mut f = self.0.lock().unwrap();
+            let view = f.pr.clone();
+            let reset = f.reset_during_read.take();
+            Box::pin(async move {
+                if let Some((db, record)) = reset {
+                    db.inbox_reset("original", Some(&record), DaemonState::now_secs())
+                        .unwrap();
+                }
+                Ok(view)
+            })
         }
         fn checks<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<Check>> {
             let checks = self.0.lock().unwrap().checks.clone();
@@ -4529,6 +4549,56 @@ mod tests {
             let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
             let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             (status, parsed)
+        }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[tokio::test]
+    async fn a_reset_during_registration_keeps_the_watch_without_reviving_its_recipient() {
+        let h = WaitHarness::new().await;
+        let db = h.state.landing_store().unwrap();
+        let (record, _) = h.adopt_session("original").await;
+        let writer = crate::tokens::Writer::Session {
+            session: "original".into(),
+        };
+        let request = |pr| {
+            serde_json::from_value::<LandRequest>(serde_json::json!({
+                "repo": "vaportown/vapor", "pr": pr, "url": "", "session_id": "original",
+                "merge": false, "types_lines": true,
+            }))
+            .unwrap()
+        };
+        // A delayed lookup can create the first subscription or join a prior one.
+        for (pr, wait, joined) in [(84, false, false), (85, true, true)] {
+            if joined {
+                h.state.register_landing(request(pr)).await.unwrap();
+            }
+            h.forge
+                .update(|f| f.reset_during_read = Some((db.clone(), record.clone())));
+            let registered = if wait {
+                h.state
+                    .register_waiting_landing(&writer, request(pr))
+                    .await
+                    .unwrap()
+                    .landing
+            } else {
+                h.state.register_landing(request(pr)).await.unwrap().landing
+            };
+            let row = db.landing(&registered.id).unwrap().unwrap();
+            assert!(row.next_poll.is_some());
+            assert_eq!(row.sessions.len(), 1);
+            assert!(
+                row.sessions[0].muted,
+                "prior conversation was reattached to #{pr}"
+            );
+            assert_eq!(h.state.landing_message_target(&row), None);
+            if !wait {
+                assert!(registered.cannot_message);
+            }
+            let fresh = h.state.register_landing(request(pr)).await.unwrap().landing;
+            assert_eq!(fresh.id, registered.id);
+            let row = db.landing(&fresh.id).unwrap().unwrap();
+            assert_eq!(h.state.landing_message_target(&row), Some(record.as_str()));
         }
     }
 

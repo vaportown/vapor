@@ -556,7 +556,11 @@ impl TuiState {
 
     pub(crate) fn reply_area(&self, frame: &mut Frame, area: Rect) -> Rect {
         self.reply.painted.set(false);
-        if self.reply_target().is_none() || area.height < 3 || area.width == 0 {
+        if self.editing_tabs()
+            || self.reply_target().is_none()
+            || area.height < 3
+            || area.width == 0
+        {
             return area;
         }
         let reply = &self.reply;

@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Cumulus 0.18.0 linked field.evidence to the guide and the host validator for one to eight observations. The accepted one-trail statement matched the index. In a disposable copy changing only the lock to dc685c7 passed the local scan but both --verify-pin and the historical check rejected it. Both guides and justfile use vlint 0.10.0. Ran the recipe body with Bash for all 22 terminal goals and for two named goals. An unknown goal failed. Inspected the four search and recovery checkpoints.",
-    "fingerprint": "bad4f5db90895363343c484465b812f7796dbff9a8676970e464ae9a483cf6e6"
+    "evidence": "Cumulus 0.18.0 traced field.evidence to docs/field-memory.md and verified the one-to-eight limit in vapor-store/src/field_memory.rs. The one-trail wording and accepted status match .spec/index.json. Substituting dc685c7 in a disposable copy passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and justfile use vlint 0.10.0. Ran the Bash recipe body for all 22 terminal goals, for two named goals and with an invalid goal. Verified the four search and recovery screens.",
+    "fingerprint": "1bdd3474465c9914f4a5a81c27689027d652b7ab8282702ac303db898be12b6a"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the Health manual with 53beeb00 and the changes in tree b93d00d0. The continuity and local_health cases covered cleared editors, unanswered panels, delayed confirmations on the original attempt, retries, denominators, and missing answers. At 67 and 128 columns, terminal replies and split echoes yielded one handoff. Editing, shrinking, and questions withheld Enter. In the a2ebee1c terminal and unit tests a queued question blocked a logged limit, an unfamiliar visible layout allowed it, a split clear retired the launch goal, and an ordinary switch preserved it. A pending Antigravity writer prevented review and a newer full step vetoed a retry at paste and Enter. Compared the log discovery and 15 ms startup retry references with Cargo.toml for 0.7.56.",
-    "fingerprint": "835ddf81d7042eda6718962727bee371fda28472a8491647b82bf2f73b891a3f"
+    "evidence": "Read the continuity, log discovery, and local Health paths in tree 50e28a1f and checked Cargo.toml for 0.7.57. The 67- and 128-column trials on fc866206 covered split echoes, terminal replies, editing, and truncation. The Health tests covered later confirmations on the same attempt, retries, questions, missing answers, and the 15 ms startup retry. The 50e28a1f terminal cases allowed an unfamiliar visible layout, kept a question open through an erased screen, and cancelled a switch after progress.",
+    "fingerprint": "b59a5ab2fc42109b5b1b4b1cc1a9663ed4687720810b04b77edbb11f31a783c9"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -259,9 +259,9 @@
   },
   "land.cancel": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Read ended and cancelled in crates/vapor/src/land_cli.rs, poll and step in crates/vapor-core/src/landing.rs, and cancel_landing and recall in crates/vapord/src/landing.rs. Confirmed the 45-second deadline check before each 500 ms poll sleep, external auto_merge handling without duplicate merge requests, persistent cancel_requested recovery across restarts, and separate GitHub merge queue semantics. Ran land_cli and daemon_api cancellation tests; all passed.",
-    "fingerprint": "626eee346d460289d2e3135390ab2651a96d57feea6d6fc62ba83ae883b67f55"
+    "date": "2026-12-17",
+    "evidence": "Traced ended and cancelled, the landing state machine, and the daemon recall in 50e28a1f. The CLI checks its 45-second deadline before the 500 ms sleep and request, so a final poll can finish later. The GitHub command disables auto-merge without removing a merge queue entry. The CLI and loopback landing tests cover a pending read, queued merge, failed recall, and recovery across restart. Muting a notice leaves the cancellation state intact.",
+    "fingerprint": "8773512c6e2772521999bbb969e0acbff3fe9a9789cc74cc5509c5300a0d7892"
   },
   "land.checks": {
     "assessment": "supported",
@@ -277,9 +277,9 @@
   },
   "land.forges": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Verified landing_join_checked in crates/vapor-store/src/landings.rs after adding landing_sessions.muted = 0 on registration/join: the (host, repo, pr) store key, all ten forge families, seven merge-capable adapters, three recall-capable adapters (GitHub, GitLab, and Azure Repos), and three watch-only adapters remain unchanged. Ran full cargo test --workspace including vapor-core, vapor-store, vapor-sim, land_cli, and vapord daemon_api landing tests; all passed.",
-    "fingerprint": "48b6ab738ca2892a27f2dca2dc5001d1290513a281e494f0f01daaf1c2ed87d1"
+    "date": "2026-12-17",
+    "evidence": "Compared both forms of vapor land --forges with the catalog, forge_client, and landing handlers in 50e28a1f. The ten adapters include seven with merge support and three with recall. GitHub, GitLab, and Azure Repos support recall. The forge, landing, and CLI tests cover parsing, method selection, and provider responses. The reader captured before the forge read scopes notice delivery. It leaves the key for each host, repository, and pull request, authentication method, CI classification, and merge and recall requests intact.",
+    "fingerprint": "587f48ec5270a72053745a46a5d2dacda3df743b424e2154701e5e4a53c9d71b"
   },
   "land.head": {
     "assessment": "supported",
@@ -290,8 +290,8 @@
   "land.wait": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On 027437fd with borrowed wrapper lookup, explicit session IDs still take precedence. Wrapper matches use the same update, creation and ID order. The landing guide matches the CLI exit codes and the daemon join logic. Workspace loopback tests covered both exit codes, outside-session waits, a draft, cancellation, a concurrent merge, a disconnected caller, conflicts and waiting for a new head after failed checks.",
-    "fingerprint": "f7955beaca7375e31932625fd3b799cb0028c66138c3ac7a617c796131593ad8"
+    "evidence": "Compared the command reference and agent guide with land_cli and the registration path in 50e28a1f. The CLI and loopback tests covered exit 0 and 1, a caller outside a session, a draft, cancellation, conflict, a new head after failed checks, and joining an active merge. The captured recipient only controls future notices. A watch without a new merge request preserves a merge in progress.",
+    "fingerprint": "25a8189711846bfc0cb670cc1a02e6c569e58db1bf52a6b55ca44c9e1f5d760d"
   },
   "land.watch": {
     "assessment": "supported",
@@ -314,8 +314,8 @@
   "messaging.reset": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In tree 0525e1fa on 7f76facb, client, inbox, and landing tests passed. A 404 or 405 pauses claims. A successful reset admits fresh messages. The wrapper rejects a claim spanning the reset. The store mutes earlier recipients while preserving watches. A reset between publication and enqueue selects another recipient or drops the notice. At e00460de, the reset and inbox tests passed with pending host notifications. Waking the poller cannot grant a previous conversation access to the editor.",
-    "fingerprint": "3c50a280ad9c2840ad5fbc3a5e3b7d18294e92be6e9376c52ea52141b8105655"
+    "evidence": "In 50e28a1f the store and daemon tests muted a registration whose forge read crossed a reset. A late read left a newer registration and an unrelated reader intact. Earlier watches continued. A reset before enqueue retired the recipient. The wrapper tests and fc866206 mock-host trials with 204, 404, and 405 rejected a claim across reset, paused delivery on an unsupported host, and admitted fresh messages after success.",
+    "fingerprint": "fd17215f15986cd2ba49c124efd0b98c0c7ff595230364097cd950c2ec717820"
   },
   "mission.admission": {
     "assessment": "supported",
@@ -355,9 +355,9 @@
   },
   "mission.effort": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.44 source, mission_routing.rs exposes the effort order and bounded catalog reader within the crate. The 17 mission_routing tests passed, including Astra with persistent and max, the highest listed fallback, and native launch arguments. routing_setup_reports_requested_effort_from_the_preview and routed_pty_preserves_the_work_class_across_provider_limits passed in the workspace suite.",
-    "fingerprint": "ef7f60c1f0287c06f449b96439e04a7c1df948a5a2ae93e39a94e9e9187732d6"
+    "date": "2026-12-17",
+    "evidence": "Read codex_default_effort, the setup interview, and bind_spawn in 50e28a1f. The provider tests cover Astra preferring persistent, the highest recognized fallback, and native arguments. The setup test checks the requested effort in the preview and the empty result. The routed terminal test followed the work class across a switch. The local model binding passes the same model and extra arguments to the adapter.",
+    "fingerprint": "0e917d31ef031a2143b427d4bd7232a739a926b9218721edc44679b58226b0a6"
   },
   "mission.families": {
     "assessment": "supported",
@@ -386,8 +386,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared pass_prompt, the private wrapper claim, approval routing, and ConversationContext in b93d00d0. The a2ebee1c mailbox tests withheld a private answer from the shared prompt, rejected stale claims, and delivered one eligible answer or expiry. Withdrawal, a forgotten reply, and an unrelated signal could not supply a successor. The private title and approval tests suppressed the launch goal, running title, and exit title, and retained the person's control of approvals.",
-    "fingerprint": "2dbaee03ce3d5465c41a80794b5b21dac0b353c5daa8a31b22f8e0c0bcf3c074"
+    "evidence": "Compared the guide, pass_prompt, the private wrapper claim, and approval routing in 50e28a1f. The mailbox, withdrawal, and expiry cases cover one eligible successor, a forgotten reply, an edited brief, and unrelated signals. The wrapper withholds the private goal and title and leaves approval with the person. The one-time permission command excludes Mission identities. The record and terminal tests on fc866206 covered redaction and rejection of a stale claim.",
+    "fingerprint": "d4e6151782e5203acb3d804f25a9bf8c9e639489a126c8f85ba7cd1bdf9bf96b"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -452,8 +452,14 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On the combined 0.7.52 tree, two store tests and six host tests covered replaying and removing a 32000-line transcript, metadata-only lists and wrong subjects. Personal writing captured only on first save. A mixed transcript and body failed. Meeting links stayed private. A session could neither list nor read the private link. Local authorization gates list, read and save. The 30-column journey kept the draft through a lost receipt and ignored F2 in a personal note. Opening a Links chip and returning preserved the turn, scroll position and draft. An address mismatch withheld content.",
-    "fingerprint": "03ee7a8dc5d9db01695b0f2a967dd4ebb5cdb3df9ad48a6723e2124de0d3cece"
+    "evidence": "The isolated 0.7.56 host and CLI with pinned Trail passed test-mission-lifecycle.py including test-panel-readers.py. A 7300-second transcript survived an exact retry. Metadata omitted the transcript and the tab used Meeting plus the note ID. A wrong host or session failed, and reading after removal returned 404. In a disposable home VAPOR_SESSION_ID blocked all five notes commands before transport. Checked the terminal Notes detail and library paths in the combined replay.",
+    "fingerprint": "49631ff2ee95016d617b5576a7e48dc80a9cd1c169be96766b6708bba79d4c01"
+  },
+  "notification.permission": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "In test-session-approval.py the 0.7.56 CLI, isolated host and synthetic wrapper verified expiry, Allow once, interruption and Reject once with distinct host and session bound records. An altered version failed with 409, the interrupted call left no typed input, and a later verdict did not create a second request. The compatibility run against 0.7.54 accepted the same form. Only Allow once returns 0.",
+    "fingerprint": "310488ffaedaaae657362baa61e33939c7c3253679d0047ad06b78cf920fadab"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -506,14 +512,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50082072997 measured 18,645,336 runtime bytes and 25,557,936 installed bytes on Linux ARM64 musl. Confirmed installed caps match #613 for all targets, matched the guide, accepted each exact runtime, installed and Trail ceiling, and separately rejected one byte over each cap for all four targets.",
-    "fingerprint": "d29c738f2565f42ed7350956b008fdfa9588a66791580ae7d6085cc9e50c367f"
+    "evidence": "Run 50142787449 measured 28,646,072 installed bytes on x86_64 GNU, 31,244,672 on x86_64 musl, and a 16,778,608-byte arm64 Mac image. Both release-build modes call test-release-archive.py and runtime-sizes.py --archive. Both release_limits tests passed. With hard-linked command names, a distinct helper and Trail, all four targets accepted the table limits and each rejected one byte over the respective runtime, installed and Trail limit.",
+    "fingerprint": "38ae6c441771771868d1f2485fbb629a33770e5a2e59121b9006e7105df8ab34"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Measured separately in Linux Fast CI 50065600038 and 50074737268, the CLI reached 8.824738 MiB and the daemon reached 12.009758 MiB. Applied the two script limits to the combined guide and checked the two source values and the edit fixtures. The combined package remains subject to the same measurements.",
-    "fingerprint": "738af870a135f1447f7b64113e6f796cd9fcc0089c16e739168c2bf37aa14e7a"
+    "evidence": "Fast CI 50142787449 measured CLI 9.005180359 and daemon 11.975357056 MiB. The guide and the enforced limits are 9.25 and 12.25 MiB. Traced CI --release-budgets through check-budgets.sh and runtime-sizes.py. Both standalone shares minus half the link savings rounded up to the byte matched the actual script for 0, 3, 4 and 99 bytes saved.",
+    "fingerprint": "a22bac4b6c98e0d9d38c958210a2a319e6d5f8e608f8d0733b24d195ac2deeed"
   },
   "reset.background": {
     "assessment": "supported",
@@ -560,14 +566,14 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified 19 delayed or conflicting errors and cancellations. A genuine append delivered once. Twelve edits during admission and twelve around failed launches sent no prompt. The original prefix survives the retry. A different file or request cannot inherit the refusal. Confirmed the cache detects a replacement with the same length and mtime. Checked both sides of a clipped log with a large ordinary tool result. A conflicting or cancelled refusal is inert. A current refusal after a closed turn echo can still switch. Replayed twelve transcript-only errors with old records before the refusal and twelve after. Verified that current or anonymous cancellations and genuine work still withdraw the switch. The terminal journey switched once after a quota row following the answer. The parser denies older answers after a new request, a tool step, ambiguous activity, a partial write or an unrelated error. Reviewed both meters and the no-capacity terminal cases. Repeated the final replacement check with queued title and dialog updates. Title changes permit up to three new checks. A conflicting complete frame withdraws the replacement. The Antigravity cases reproduced an early full answer and a newer private request. A pending request waited for the preview. With no redraw, the updated preview resumed once. Verified that an active full Antigravity writer owns its matching preview, including after a new conversation. A missing or linked preview and two competing writers withheld the switch. Both a blank preview step and a full answer ahead of the preview prevented replay without authorizing a new review. Both native transitions in one read and a synchronized redraw before a clear withdrew the replacement. A complete menu followed by a plain clear also withdrew it, including for each split of the clear sequence. Replaying intermediate pixels inside one synchronized update did not stop admission. Two terminal runs withheld a delayed preview, one with a still open full log and one after the writer closed. Each originally failed. With the correction both recapped only after the 1.5 second delay. All 19 Antigravity quota tests passed. The input checks also covered an erase after cursor home and a new synchronized update beginning after a menu. Replayed new work during a missing preview. Matching new progress in both logs originally allowed the old refusal to switch clients. Rechecked the original time after waiting for both logs to finish, including a preview split before the newline.",
-    "fingerprint": "607b73389833e86e73f08e65010be485b5aebec74cbf45e4ffe6334704287880"
+    "evidence": "Traced admission and CheckOriginalBeforeStop in 50e28a1f. Both checks require a visible idle frame for a log-based refusal. The terminal regression reproduced a switch during a blank redraw before the guard. With the guard the original kept its question. The progress test cancelled admission, an unfamiliar visible layout admitted the switch, and the rotation properties passed.",
+    "fingerprint": "1fc29fb0a057767d3343846c1dfdfc6f31e107b72462d7543c24ab0be137ac44"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Each of eight simultaneous sessions in one pool transferred its own request and previous answer once. Four resumed and four recapped. Hard refusals and pickers each recovered from one failed launch instead of announcing a 30-minute wait. A second crash kept the regular wait. Work, typed input, choices, drafts and refusals stopped a quick retry, even after a redraw. Checked working directories for all three providers and capacity arriving before and after the wait notice. Twelve edits around a failed replacement on three limit screens sent no prompt and displayed a request to check the original.",
-    "fingerprint": "5a1a71e36c7c05e210be4f3e5c3f27066cefa347e67fb79cbd1021894c79bb89"
+    "evidence": "Traced build_spawn_spec and the terminal switch in 50e28a1f. Each adapter receives the session directory. Provider and terminal tests cover the launch directory, a handoff, a repeated offer, capacity arriving while waiting, and an exhausted pool. The pool tests check output from the original while waiting. The blank redraw test kept the original pane and its question through admission.",
+    "fingerprint": "ce1721afd2d7b3399d54f0eae33a3fde3433c655ecaf8031d3ca3080b6de5d1f"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -644,8 +650,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Ran the pinned vlint 0.10.0 find-session journey and the extracted session_list test. At 110 columns Search receipts appears under Needs you, before Working and Review sidebar. At 54 columns the detail shows the headline and prompt. An empty search hides both rows until Esc restores them. All four SVGs matched byte for byte with both output variables and with only the legacy destination available. Verified all three search mutation cases still exercise the moved test.",
-    "fingerprint": "a900c877d97b4704fab321323ddf55f8f2806494df0c83508159f7bc38c1d7a0"
+    "evidence": "Ran vlint 0.10.0 on all 22 terminal journeys and again on find-session and read-forum. The 110-column screen places Search receipts under Needs you above Review sidebar under Working. The 54-column detail shows the prompt and headline. A failed search hides both rows and Escape restores them. The four SVGs were byte-identical with both output variables set and with only RA_WALK_DIR, and the old destination stayed empty when VLINT_WALK_DIR was set.",
+    "fingerprint": "bcb81e2dfb4bac753b11fbe47f5f9c01451737a8c168fc4643e325c3d964fa39"
   },
   "trail.approvals": {
     "assessment": "supported",

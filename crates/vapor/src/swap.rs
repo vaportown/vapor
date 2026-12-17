@@ -2155,15 +2155,21 @@ impl LivePty {
         !work_stale && !dialog_stale && self.limit_activity_allows(cls)
     }
 
+    // At detection and again before stopping the original, a logged
+    // refusal may fall between erase and repaint. Wait for visible text
+    // because the next rows may ask the person a question.
+    fn transcript_limit_frame(&self) -> bool {
+        self.native_activity() == SessionActivity::Idle
+            && self
+                .screen
+                .grid()
+                .iter()
+                .flatten()
+                .any(|c| !c.is_whitespace())
+    }
+
     fn transcript_limit_current(&self, at_ms: u64) -> bool {
-        // A logged refusal can precede the first screen or land between
-        // erase and repaint. The next rows may ask the person a question.
-        self.screen
-            .grid()
-            .iter()
-            .flatten()
-            .any(|c| !c.is_whitespace())
-            && self.native_activity() == SessionActivity::Idle
+        self.transcript_limit_frame()
             && self.native_progress.is_none_or(|p| at_ms > unix_ms(p.at))
             && self
                 .native_dialog_progress
@@ -6117,7 +6123,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                             Some(_) => {
                                 active.native_dialog_progress == dialog_progress
-                                    && active.native_activity() == SessionActivity::Idle
+                                    && active.transcript_limit_frame()
                                     && transcript_confirmed
                                     && (active.provider != ProviderKind::Claude
                                         || check_view.at_empty_prompt)
@@ -7226,16 +7232,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.place_resumed_conversation(&resume, account)?;
             }
         }
-        let mut spec = adapter.build_spawn_spec(
-            account,
-            &self.config.cwd,
-            route.as_ref().map(|r| r.model.as_str()).or(self
-                .config
-                .model
-                .as_deref()
-                .filter(|_| !foreign)),
-            &extra,
-        )?;
+        let model = route.as_ref().map(|r| r.model.as_str()).or(self
+            .config
+            .model
+            .as_deref()
+            .filter(|_| !foreign));
+        let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;
         if let Some(r) = route.as_ref() {
             r.bind_spawn(&mut spec)?;
         }

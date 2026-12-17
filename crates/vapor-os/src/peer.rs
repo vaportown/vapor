@@ -16,8 +16,19 @@ use std::net::SocketAddr;
 /// Identity of this particular lifetime of a PID, stable across daemon restart.
 /// Its spelling is host-private. A caller comparing processes also binds the PID.
 pub fn process_birth(pid: u32) -> Option<String> {
+    birth(pid, false)
+}
+
+pub(crate) fn birth(pid: u32, own: bool) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid only reads the effective uid.
+        if own
+            && std::fs::metadata(format!("/proc/{pid}")).ok()?.uid() != unsafe { libc::geteuid() }
+        {
+            return None;
+        }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // Field 22 (starttime) is index 19 after the closing parenthesis of comm.
         let ticks: u64 = stat[stat.rfind(')')? + 1..]
@@ -53,6 +64,10 @@ pub fn process_birth(pid: u32) -> Option<String> {
         }
         // SAFETY: the complete record was written above.
         let info = unsafe { info.assume_init() };
+        // SAFETY: geteuid only reads the effective uid.
+        if own && info.pbi_uid != unsafe { libc::geteuid() } {
+            return None;
+        }
         Some(format!(
             "{}/{}",
             info.pbi_start_tvsec, info.pbi_start_tvusec
@@ -60,7 +75,7 @@ pub fn process_birth(pid: u32) -> Option<String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = pid;
+        let _ = (pid, own);
         None
     }
 }

@@ -76,6 +76,33 @@ if os.environ.get("FIXTURE_IDLE"):
 
 (home / "child-started").touch()
 while True:
+    # Request a decision without sending any keystrokes to this PTY.
+    if (home / "ask-permission").exists():
+        case = (home / "ask-permission").read_text()
+        (home / "ask-permission").unlink()
+        env = {k:v for k,v in os.environ.items()
+               if k not in ("VAPOR_SESSION_CREDENTIAL", "VAPOR_SESSION_TOKEN")}
+        if case == "unbound":
+            env["VAPOR_SESSION_ID"] = "other"
+        if case == "wrong-task":
+            env["VAPOR_TASK_ID"] = "other"
+        cmd = [env["FIXTURE_CLI"], "ask", "--permission", "Write fixture.txt?",
+               "--wait", "1" if case == "expire" else "15"]
+        if case == "interrupted":
+            asking = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            until = time.monotonic() + 10
+            while not (home / "interrupt-ask").is_file() and time.monotonic() < until:
+                time.sleep(.02)
+            asking.terminate()
+            output, _ = asking.communicate(timeout=5)
+            result = [asking.returncode, output.decode()]
+        else:
+            answer = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+            result = [answer.returncode, answer.stdout.decode()]
+        out = home / "decision.tmp"
+        out.write_text(json.dumps(result))
+        out.rename(home / ("decision-" + case))
     if (home / "check-files").is_file():
         (home / "check-files").unlink()
         # spec[verify files.agents.scoped-access] spec[verify forum.compat.v1-routes]
@@ -488,6 +515,74 @@ def check_input(home, frame, subject, instance, person, draw, received, request)
     return all_input
 
 
+# spec[verify notification.needs-you.declared]
+def check_permissions(home, request, subject):
+    def declare(case):
+        marker = home / "ask-permission.tmp"
+        marker.write_text(case)
+        marker.rename(home / "ask-permission")
+        return home / ("decision-" + case)
+
+    def result(path):
+        wait_for(path.exists, "missing permission receipt", seconds=22)
+        return json.loads(path.read_text())
+
+    def records():
+        status, view = request("/v2/notifications?all=1&session=" + subject["task_id"])
+        assert status == 200
+        return [r for r in view["notifications"] if r["title"] == "Write fixture.txt?"]
+
+    for mismatch in ["unbound", "wrong-task"]:
+        denied, output = result(declare(mismatch))
+        assert denied and not output and not records()
+    previous = set()
+    cases = [("expire", 3), ("allow_once", 0), ("interrupted", None), ("reject_once", 6)]
+    for index, (case, expected) in enumerate(cases):
+        path = declare(case)
+
+        def newest():
+            fresh = [r for r in records() if r["id"] not in previous]
+            assert len(fresh) <= 1
+            assert fresh or not path.exists(), "the session did not declare one permission"
+            return fresh[0] if fresh else None
+
+        row = wait_for(newest, "no declared permission", seconds=18)
+        previous.add(row["id"])
+        assert row["refs"] == {"session": subject["task_id"]} and row["need"] == "permission"
+        assert row["origin"] == {"how":"declared", "signal":"agent"} and row["count"] == 1
+        assert row["request"] == {"answer":{"kind":"approval"}, "answer_path":"mailbox",
+                                  "actions":[{"id":"allow_once","label":"Allow once"},
+                                             {"id":"reject_once","label":"Reject once"}],
+                                  "expires":row["request"]["expires"]}
+        assert row["request"]["expires"] > row["opened"]
+        route = "/v2/notifications/" + row["id"] + "/answer"
+        decision = dict(request_id=f"{index+1:032x}", action="reject_once" if case == "reject_once" else "allow_once",
+                        seen_updated=row["updated"], host_id=subject["host_id"])
+        if case == "interrupted":
+            # A late Allow once cannot answer the next request, even for the same action.
+            (home / "interrupt-ask").touch()
+            code, out = result(path)
+            assert code and not out
+            assert request(route, decision, True)[0] == 200
+            continue
+        if case != "expire":
+            stale = dict(decision, request_id=f"{index+10:032x}", seen_updated="2000-01-01T00:00:00.000Z")
+            assert request(route, stale, True)[0] == 409
+            assert request(route, decision, True)[0] == 200
+        code, out = result(path)
+        assert code == expected, (case, code)
+        assert request(route, dict(decision, action="allow_once", request_id=f"{index+20:032x}"), True)[0] == 409
+        final = request("/v2/notifications/" + row["id"])[1]["resolution"]
+        if case == "expire":
+            assert not out and final["reason"] == "expired"
+        else:
+            assert final["action"] == case and final["reason"] == "answered"
+            assert json.loads(out) == dict(id=row["id"], session=subject["task_id"],
+                                           host=subject["host_id"], title=row["title"],
+                                           expires=row["request"]["expires"], resolution=final)
+    assert len(records()) == len(cases)
+
+
 def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired_input_only=False):
     if parent_namespace is not None:
         helpers["check_namespace"](parent_namespace)
@@ -652,6 +747,8 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
             (home / "check-files").touch()
             wait_for(lambda: any(home.glob("files-*")), "first client did not check its files")
             assert (home / "files-ok").exists(), (home / "files-failed").read_text()
+            check_permissions(home, request, subject)
+            assert not received() and effective(True) == first
             # spec[verify files.preview.host-reference]
             data = (home / "result.md").read_bytes()
             selection = dict(host=subject["host_id"], task=subject["task_id"], session=subject["session_id"],

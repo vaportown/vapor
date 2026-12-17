@@ -874,7 +874,7 @@ impl<'a> SessionLine<'a> {
                 Line::from(vec![prefix, Span::raw(body)])
             }
             Self::Activity(row) => {
-                let (status, tone) = session_status(row);
+                let (status, tone) = session_status(state, row);
                 let (_, provider, _) = crate::ui::provider(row.task.provider);
                 let meta = projected(
                     state,
@@ -966,7 +966,7 @@ fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
 }
 
 // spec[impl session.grid.activity]
-fn session_status(row: &PresentedSessionRow) -> (&'static str, Color) {
+fn session_status<'a>(state: &'a TuiState, row: &PresentedSessionRow) -> (&'a str, Color) {
     use vapor_proto::{AttentionKind, TaskState};
     let task = &row.task;
     if row.bucket == vapor_app_core::SessionBucket::NeedsYou
@@ -982,7 +982,12 @@ fn session_status(row: &PresentedSessionRow) -> (&'static str, Color) {
         return (reason, color(surface::WARN));
     }
     match task.state {
-        TaskState::Working => (live_activity(task), ACCENT),
+        TaskState::Working => (
+            state
+                .counted_activity(task)
+                .unwrap_or_else(|| live_activity(task)),
+            ACCENT,
+        ),
         TaskState::Launching => ("Launching", ACCENT),
         TaskState::Waiting => ("Waiting", ACCENT),
         TaskState::Idle if row.bucket == vapor_app_core::SessionBucket::Working => {
@@ -1365,6 +1370,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     // spec[impl session.timeline.composer]
     // Reserve the reply below the conversation before laying out pinned tabs.
     let detail_area = state.reply_area(frame, detail_area);
+    let detail_area = state.mission_jump_area(frame, detail_area);
     let detail_area = state.panel_area(frame, detail_area);
     let title = session_title(state, t, S::SESSION_DETAIL_HEADER_VISUAL);
     let border = if layout.list.is_none() {
@@ -1390,7 +1396,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     // A preview needs four rows for the heading and four for both summaries.
     // While writing, keep live activity first even when long titles wrap.
     let compact = state.replying() || inner.height < 4 || (sections.is_some() && inner.height < 8);
-    let (status, tone) = session_status(row);
+    let (status, tone) = session_status(state, row);
     let label = Span::styled(title, Style::default().add_modifier(Modifier::BOLD));
     let mut body = if compact {
         Text::from(Line::from(vec![
@@ -1531,6 +1537,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             MissionWake::Question { question_id } => format!("Forum question {question_id}"),
         };
         let area = state.chat_area(frame, area);
+        let area = state.mission_jump_area(frame, area);
         let area = state.panel_area(frame, area);
         let border = back_block(state, area, "", "‹ Missions");
         let inner = border.inner(area);

@@ -1,0 +1,345 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A title belongs to the selected tab, even if the host reorders the strip.
+use super::*;
+use crossterm::event::KeyModifiers;
+use serde_json::json;
+use vapor_proto::panel::{App, Kind, Panel, Tab};
+use vapor_tui::app::panel::{Answer, Request};
+
+fn panel_with_review(mission: bool) -> (TuiState, Instant, Panel) {
+    let mut state = compact_sessions(vec![host_session("studio")]);
+    state.enable_session_input(true);
+    if mission {
+        state.handle_key(KeyCode::Char('5'));
+        state.missions.push(serde_json::from_value(json!({
+            "id":"guides", "host":"studio", "revision":7, "status":"paused",
+            "brief":{"title":"Care for the guides","instructions":"Check onboarding.","project":"Guides",
+                "cwd":"/demo/guides","work_class":"taste","daily_microfuel":20000000,
+                "capacity_microfuel":60000000,"estimate_microfuel":10000000,"wake":{"kind":"manual"}},
+            "balance_microfuel":0, "goals":[], "pending_wake":false
+        })).unwrap());
+    }
+    state.handle_key(KeyCode::Enter);
+    let now = Instant::now();
+    let request = state.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*request else {
+        panic!()
+    };
+    let mut panel = Panel::initial(subject.clone());
+    assert_eq!(
+        subject.kind,
+        if mission {
+            Kind::Mission
+        } else {
+            Kind::Session
+        }
+    );
+    if mission {
+        assert!(panel.tabs.is_empty());
+        panel.revision = 4;
+        panel.tabs.push(Tab {
+            id: "forum".into(),
+            title: "Forum".into(),
+            app: App::Forum,
+            pinned: true,
+            target: None,
+        });
+    } else {
+        assert!(panel.tabs[0].pinned && panel.tabs[0].app == App::Forum);
+    }
+    state.finish_panel(&request, Some(Answer::Panel(panel.clone())));
+    let forum = state.panel_request(now, true).unwrap();
+    assert!(
+        matches!(&*forum, Request::Forum { project, thread: None, .. }
+        if project == if mission { "Guides" } else { "Terminal" })
+    );
+    state.finish_panel(
+        &forum,
+        Some(Answer::Forum(vapor_proto::ViewNode::SectionList {
+            sections: vec![],
+        })),
+    );
+    state.handle_key(KeyCode::Char('v'));
+    (state, now, panel)
+}
+
+// spec[verify field.tab.several] spec[verify field.agent.tabs+2]
+#[test]
+fn rename_the_same_tab_after_a_conflict_and_reconcile_a_lost_reply_once() {
+    let (mut s, now, mut panel) = panel_with_review(false);
+    s.set_terminal_width(30);
+    let first = checkpoint(&s, 30, "tab-title-before.svg");
+    assert!(first.contains("F2 Rename"), "{first}");
+    click_label(&mut s, &first, "F2 Rename");
+    s.paste_reading("Weekly reviw");
+    s.handle_key(KeyCode::Left);
+    s.handle_key(KeyCode::Char('e'));
+    let draft = checkpoint(&s, 30, "tab-title-draft.svg");
+    assert!(
+        draft.contains("Weekly review")
+            && draft.contains("Enter save")
+            && draft.contains("Esc cancel")
+            && !draft.contains("i Reply")
+            && !draft.contains("n New prompt")
+            && !draft.contains("/ search"),
+        "{draft}"
+    );
+    assert!(
+        s.panel_request(now + Duration::from_secs(6), true)
+            .is_none()
+    );
+    // Delete edits the text at the caret.
+    s.handle_key(KeyCode::Delete);
+    s.handle_modified_key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    s.handle_key(KeyCode::Enter);
+    let save = s.panel_request(now, true).unwrap();
+    let Request::Set(change) = &*save else {
+        panic!()
+    };
+    let mut expected = panel.clone();
+    expected.tabs[0].title = "Weekly review".into();
+    assert_eq!(change, &expected);
+    s.handle_key(KeyCode::Enter);
+    s.finish_panel(&save, None);
+    let read = s.panel_request(now, true).unwrap();
+    assert!(matches!(&*read, Request::Read(scope) if scope==&panel.subject));
+    panel.revision += 1;
+    panel.tabs[0].title = "Team notes".into();
+    panel.tabs.insert(
+        0,
+        Tab {
+            id: "other".into(),
+            title: "Overview".into(),
+            app: App::Notes,
+            target: None,
+            pinned: true,
+        },
+    );
+    panel.focus = Some("other".into());
+    s.finish_panel(&read, Some(Answer::Panel(panel.clone())));
+    s.handle_key(KeyCode::Enter);
+    assert!(
+        s.panel_request(now, true).is_none(),
+        "a new title needs a visible review"
+    );
+    s.set_terminal_width(128);
+    let conflict = checkpoint(&s, 128, "tab-title-conflict.svg");
+    assert!(
+        conflict.contains("Team notes")
+            && conflict.contains("Weekly review")
+            && conflict.contains("Enter replace")
+            && !conflict.contains("i Reply")
+            && !conflict.contains("n New prompt")
+            && !conflict.contains("/ search"),
+        "{conflict}"
+    );
+    for key in "qivx+".chars() {
+        s.handle_key(KeyCode::Char(key));
+        s.handle_modified_key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    }
+    assert!(!s.should_quit && s.panel_request(now, true).is_none());
+    click_label(&mut s, &conflict, "Enter replace");
+    let second = s.panel_request(now, true).unwrap();
+    let Request::Set(retry) = &*second else {
+        panic!()
+    };
+    panel.tabs[1].title = "Weekly review".into();
+    assert_eq!(retry, &panel);
+    s.finish_panel(&second, None);
+    let check = s.panel_request(now, true).unwrap();
+    assert!(matches!(&*check, Request::Read(scope) if scope == &panel.subject));
+    panel.revision += 1;
+    s.finish_panel(&check, Some(Answer::Panel(panel)));
+    let done = checkpoint(&s, 128, "tab-title-recovered.svg");
+    assert!(
+        done.contains("Weekly review")
+            && done.contains("Overview")
+            && !done.contains("Enter replace"),
+        "{done}"
+    );
+    assert!(
+        s.panel_request(now, true).is_none(),
+        "reconciliation must not replay a write"
+    );
+}
+
+// spec[verify field.tab.forum-pinned+2] spec[verify app.panel.built-ins+2]
+// spec[verify app.panel.discovery] spec[verify app.panel.vocabulary]
+#[test]
+fn closing_the_last_forum_tab_leaves_apps_available_on_sessions_and_missions() {
+    for mission in [false, true] {
+        let (mut s, now, mut panel) = panel_with_review(mission);
+        let width = if mission { 128 } else { 30 };
+        s.set_terminal_width(width);
+        let ready = checkpoint(
+            &s,
+            width,
+            if mission {
+                "mission-title-before.svg"
+            } else {
+                "panel-forum-default.svg"
+            },
+        );
+        assert!(
+            ready.contains("Forum") && ready.contains("F2 Rename"),
+            "{ready}"
+        );
+        if mission {
+            s.handle_key(KeyCode::F(2));
+            s.paste_reading("Guide review");
+            let draft = checkpoint(&s, width, "mission-title-edit.svg");
+            assert!(
+                draft.contains("Guide review")
+                    && draft.contains("Enter save")
+                    && !draft.contains("i Ask")
+                    && !draft.contains("Continue chat"),
+                "{draft}"
+            );
+            click_label(&mut s, &draft, "Enter save");
+            let save = s.panel_request(now, true).unwrap();
+            let Request::Set(change) = &*save else {
+                panic!()
+            };
+            panel.tabs[0].title = "Guide review".into();
+            assert_eq!(change, &panel);
+            panel.revision += 1;
+            s.finish_panel(&save, Some(Answer::Panel(panel.clone())));
+            let saved = checkpoint(&s, width, "mission-title-saved.svg");
+            assert!(
+                saved.contains("Guide review") && saved.contains("F2 Rename"),
+                "{saved}"
+            );
+        }
+        s.handle_key(KeyCode::F(2));
+        s.paste_reading("Do not save");
+        s.handle_key(KeyCode::Esc);
+        assert!(s.panel_request(now, true).is_none());
+        if mission {
+            // spec[verify field.agent.visibility+2]
+            s.handle_key(KeyCode::Char(' '));
+            let collapsed = checkpoint(&s, width, "mission-title-collapsed.svg");
+            assert!(
+                collapsed.contains("Guide review")
+                    && collapsed.contains("Expand")
+                    && !collapsed.contains("F2 Rename"),
+                "{collapsed}"
+            );
+            click_label(&mut s, &collapsed, "Expand");
+        }
+        s.handle_key(KeyCode::Delete);
+        let close = s.panel_request(now, true).unwrap();
+        let Request::Set(page) = &*close else {
+            panic!()
+        };
+        panel.tabs.clear();
+        assert_eq!(page, &panel);
+        panel.revision += 1;
+        s.finish_panel(&close, Some(Answer::Panel(panel.clone())));
+        let empty = checkpoint(
+            &s,
+            width,
+            if mission {
+                "mission-title-empty.svg"
+            } else {
+                "panel-forum-empty.svg"
+            },
+        );
+        assert!(
+            !empty.contains("Do not save")
+                && !empty.contains("F2 Rename")
+                && empty.contains("+ Apps")
+                && empty.contains("No tabs")
+                && !empty.contains("p pin")
+                && !empty.contains("Enter open")
+                && !empty.contains("Del close"),
+            "{empty}"
+        );
+        if mission {
+            s.handle_key(KeyCode::Char('+'));
+        } else {
+            click_label(&mut s, &empty, "+ Apps");
+        }
+        let apps = checkpoint(
+            &s,
+            width,
+            if mission {
+                "mission-title-apps.svg"
+            } else {
+                "panel-forum-apps.svg"
+            },
+        );
+        for label in [
+            "Forum",
+            "Browser",
+            "Music",
+            "Links",
+            "Notes",
+            "Files",
+            "Custom apps",
+            "Docs",
+        ] {
+            assert!(apps.contains(label), "{label}: {apps}");
+        }
+        assert!(
+            !apps.contains("Field")
+                && !apps.contains("Do not save")
+                && !apps.contains("i Reply")
+                && !apps.contains("i Ask")
+                && !apps.contains("n New prompt")
+                && !apps.contains("/ search"),
+            "{apps}"
+        );
+        if mission {
+            assert_eq!(
+                s.handle_key(KeyCode::Char('d')),
+                Some(TuiAction::OpenPanelDocs)
+            );
+            s.handle_key(KeyCode::Enter);
+        } else {
+            assert_eq!(
+                activate_label(&mut s, &apps, "d Docs"),
+                Some(TuiAction::OpenPanelDocs)
+            );
+            click_label(&mut s, &apps, "Forum");
+        }
+        let pin = s.panel_request(now, true).unwrap();
+        let Request::Set(added) = &*pin else { panic!() };
+        assert_eq!(added.subject, panel.subject);
+        assert_eq!(added.revision, panel.revision);
+        let [tab] = added.tabs.as_slice() else {
+            panic!()
+        };
+        assert!(tab.pinned && tab.app == App::Forum && tab.id != "forum");
+        assert_eq!(added.focus.as_ref(), Some(&tab.id));
+        let mut restored = added.clone();
+        restored.revision += 1;
+        s.finish_panel(&pin, Some(Answer::Panel(restored)));
+        let request = s.panel_request(now, true).unwrap();
+        assert!(
+            matches!(&*request, Request::Forum { project, thread:None, .. } if project == if mission { "Guides" } else { "Terminal" })
+        );
+        s.finish_panel(
+            &request,
+            Some(Answer::Forum(vapor_proto::ViewNode::SectionList {
+                sections: vec![],
+            })),
+        );
+        let again = checkpoint(
+            &s,
+            width,
+            if mission {
+                "mission-title-restored.svg"
+            } else {
+                "panel-forum-restored.svg"
+            },
+        );
+        assert!(
+            again.contains("Forum")
+                && again.contains("No threads here yet")
+                && !again.contains("No tabs"),
+            "{again}"
+        );
+    }
+}

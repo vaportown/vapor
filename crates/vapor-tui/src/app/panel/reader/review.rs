@@ -216,6 +216,7 @@ impl Review {
             doc: Arc::new(doc),
             page,
             pages,
+            note: None,
             review: Some(Box::new(self.clone())),
         })
     }

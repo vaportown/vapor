@@ -8,6 +8,7 @@
 //! the one-line messages a session's wrapper claims, types at an empty prompt, and
 //! settles. Both are host-local: neither feeds the replication outbox.
 
+use std::sync::Arc;
 use vapor_proto::{InboxMessage, InboxSettle, MessageDeliveryMode};
 
 use super::VaporStore;
@@ -58,6 +59,13 @@ pub(crate) fn migrate(conn: &SqliteConn) -> Result<(), String> {
 const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
     claimed_at, settled_at, outcome";
 const INBOX_MODE: &str = "(SELECT delivery_mode FROM session_inbox_meta WHERE message_id = i.id)";
+
+/// A request waiting for a forge reply. The store keeps only a weak
+/// reference, so a cancelled request needs no cleanup or deadline.
+pub struct LandingRecipient {
+    record: String,
+    wrapper: Option<String>,
+}
 
 /// One session record registered on a landing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,7 +358,44 @@ impl VaporStore {
         forbid_foreign_session: bool,
         now: u64,
     ) -> Result<LandingJoin, String> {
+        self.landing_join_after_lookup(new, forbid_foreign_session, now, None)
+    }
+
+    /// Capture the conversation before waiting on the forge. The pending
+    /// request and its reader share the daemon's store, including across clones.
+    #[must_use]
+    pub fn landing_recipient(&self, record: &str, wrapper: Option<&str>) -> Arc<LandingRecipient> {
+        let reader = Arc::new(LandingRecipient {
+            record: record.to_owned(),
+            wrapper: wrapper.map(str::to_owned),
+        });
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .landing_lookups
+            .retain(|pending| pending.strong_count() != 0);
+        guard.landing_lookups.push(Arc::downgrade(&reader));
+        reader
+    }
+
+    /// A reset while the forge was reading the pull request mutes the
+    /// registration. A late reply must also leave a fresh registration alone.
+    // spec[impl session.commands.durable+2]
+    pub fn landing_join_after_lookup(
+        &self,
+        new: &NewLanding<'_>,
+        forbid_foreign_session: bool,
+        now: u64,
+        recipient: Option<Arc<LandingRecipient>>,
+    ) -> Result<LandingJoin, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let muted = recipient.is_some_and(|reader| {
+            let pending = Arc::downgrade(&reader);
+            new.session != Some((reader.record.as_str(), reader.wrapper.as_deref()))
+                || !guard
+                    .landing_lookups
+                    .iter()
+                    .any(|entry| entry.ptr_eq(&pending))
+        });
         guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
             let existing = conn.query(
@@ -444,13 +489,15 @@ impl VaporStore {
             if let Some((session, wrapper)) = new.session {
                 conn.execute(
                     "INSERT INTO landing_sessions (landing_id, session, wrapper_session, registered, muted) \
-                     VALUES (?1, ?2, ?3, ?4, 0) ON CONFLICT(landing_id, session) DO UPDATE SET \
-                     wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0",
+                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(landing_id, session) DO UPDATE SET \
+                     wrapper_session = excluded.wrapper_session, registered = excluded.registered, muted = 0 \
+                     WHERE excluded.muted = 0",
                     &[
                         id.as_str().into(),
                         session.into(),
                         opt_text(wrapper),
                         now.into(),
+                        muted.into(),
                     ],
                 )?;
             }
@@ -935,8 +982,8 @@ impl VaporStore {
         session_record: Option<&str>,
         now: u64,
     ) -> Result<usize, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.conn.with_tx(|conn| {
             let has_requeue = !conn
                 .query_cached(
                     "SELECT 1 FROM pragma_table_info('session_inbox') WHERE name = 'requeue'",
@@ -964,7 +1011,16 @@ impl VaporStore {
                 &[wrapper_session.into(), opt_text(session_record)],
             )?;
             Ok(cancelled + retired)
-        })
+        })?;
+        // The same lock covers the join and the successful reset. Match
+        // either identity, as for registrations already stored above.
+        guard.landing_lookups.retain(|entry| {
+            entry.upgrade().is_some_and(|reader| {
+                reader.wrapper.as_deref() != Some(wrapper_session)
+                    && Some(reader.record.as_str()) != session_record
+            })
+        });
+        Ok(changed)
     }
 
     /// Records that a wrapper session asks for its messages, and forgets those
@@ -1800,6 +1856,41 @@ mod tests {
             }
             other => panic!("unexpected join outcome: {other:?}"),
         }
+    }
+
+    // spec[verify session.commands.durable+2]
+    #[test]
+    fn a_late_forge_reply_cannot_overwrite_a_new_readers_registration() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let stale = store.landing_recipient("record-1", Some("wrapper-1"));
+        let other = store.landing_recipient("record-2", Some("wrapper-2"));
+        store
+            .inbox_reset("reattached", Some("record-1"), 110)
+            .unwrap();
+        let current = NewLanding {
+            session: Some(("record-1", Some("reattached"))),
+            ..new("current", 84, "record-1")
+        };
+        let (row, _) = store.landing_register(&current, 111).unwrap();
+        let late = new("old", 84, "record-1");
+        let LandingJoin::Joined(after, false) = store
+            .landing_join_after_lookup(&late, false, 112, Some(stale))
+            .unwrap()
+        else {
+            panic!("the watch should continue")
+        };
+        assert_eq!(after.sessions, row.sessions);
+        let unrelated = NewLanding {
+            session: Some(("record-2", Some("wrapper-2"))),
+            ..new("other", 85, "record-2")
+        };
+        let LandingJoin::Joined(row, true) = store
+            .landing_join_after_lookup(&unrelated, false, 113, Some(other))
+            .unwrap()
+        else {
+            panic!("the second watch should start")
+        };
+        assert!(!row.sessions[0].muted);
     }
 
     #[test]
