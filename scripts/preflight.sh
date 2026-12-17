@@ -16,6 +16,15 @@ else
   unset PLATFORM_LEDGER_BASE
 fi
 
+# Release archives compare the packaged root help byte-for-byte. Catch a stale
+# fixture before compiling every target. The CLI test still checks actual output.
+echo "==> Checking the CLI help fixture..."
+sed -n '/^vapor {VERSION} /,/^.*"$/p' "$ROOT_DIR/crates/vapor/src/command.rs" \
+  | sed '$s/"$//' | diff -u "$ROOT_DIR/crates/vapor/tests/golden/help.txt" - || {
+    echo 'For a deliberate change, run UPDATE_FIXTURES=1 cargo test -p vapor --lib help_matches_golden_file' >&2
+    exit 1
+  }
+
 echo "==> Checking formatting..."
 cargo fmt --manifest-path "$ROOT_DIR/Cargo.toml" --all -- --check
 

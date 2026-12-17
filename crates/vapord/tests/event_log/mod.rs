@@ -273,7 +273,8 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let meta: Meta = serde_json::from_str(&body).unwrap();
     assert!(meta.has_feature("local-dispatch-provider-receipts-v1"));
     let reminders = std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1");
-    assert_eq!(meta.features.len(), 36 + usize::from(reminders));
+    assert!(meta.has_feature(vapor_proto::dispatch::WRITING_FEATURE));
+    assert_eq!(meta.features.len(), 37 + usize::from(reminders));
     assert!(meta.has_feature(vapor_providers::rex_recovery::FEATURE));
     assert_eq!(
         meta.has_feature(vapor_proto::session_approval::CHECKPOINT_FEATURE),
