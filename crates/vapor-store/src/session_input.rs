@@ -84,6 +84,18 @@ impl VaporStore {
     }
 
     pub fn queue_input(&self, send: &SendInput, now: u64) -> Result<Receipt> {
+        self.queue_input_with_predecessors(send, now)
+            .map(|(receipt, _)| receipt)
+    }
+
+    /// Return earlier pending IDs only on a fresh enqueue. The active
+    /// wrapper can retain consent for this bounded queue without keeping
+    /// any prompt text or changing consent when a caller replays a send.
+    pub fn queue_input_with_predecessors(
+        &self,
+        send: &SendInput,
+        now: u64,
+    ) -> Result<(Receipt, Option<Vec<String>>)> {
         let subject = &send.target.subject;
         let host = subject.host_id.as_str();
         let id = send.request_id.as_str();
@@ -103,6 +115,7 @@ impl VaporStore {
                 "SELECT digest,phase FROM _vapor_session_input WHERE host=?1 AND request=?2",
                 &[host.into(), id.into()],
             )?;
+            let mut previous = None;
             let phase = if let Some(row) = rows.first() {
                 if row.get_string(0) != digest {
                     return Err(Refusal::Conflict);
@@ -117,12 +130,15 @@ impl VaporStore {
                     Timing::Reply => 15,
                 };
                 let waiting = tx.query_cached(
-                    "SELECT count(1) FROM _vapor_session_input WHERE subject=?1 AND phase='queued'",
-                    &[key.as_str().into()],
-                )?[0].get_u64(0);
-                if waiting >= MAX_QUEUED || (waiting > 0 && send.timing == Timing::Reply) {
+                    "SELECT request FROM _vapor_session_input WHERE subject=?1 AND phase='queued' LIMIT ?2",
+                    &[key.as_str().into(), MAX_QUEUED.into()],
+                )?;
+                if waiting.len() as u64 >= MAX_QUEUED
+                    || (!waiting.is_empty() && send.timing == Timing::Reply)
+                {
                     return Err(Refusal::Conflict);
                 }
+                previous = Some(waiting.iter().map(|row| row.get_string(0)).collect());
                 tx.execute_cached(
                     "INSERT INTO _vapor_session_input(host,request,subject,target,digest,expires,phase,body)
                     VALUES(?1,?2,?3,?4,?5,?6,'queued',?7)",
@@ -133,7 +149,7 @@ impl VaporStore {
                 )?;
                 Phase::Queued
             };
-            Ok(Receipt { request_id: id.into(), phase })
+            Ok((Receipt { request_id: id.into(), phase }, previous))
         })
     }
 

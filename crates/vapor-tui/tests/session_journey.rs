@@ -5750,6 +5750,110 @@ fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
     assert_eq!(state.draft, "Keep this prompt");
 }
 
+// The host saves eligible links only after a submitted receipt. This
+// journey covers the local person's control over that one source.
+#[test]
+fn link_saving_requires_a_visible_choice_and_rereads_after_a_lost_receipt() {
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    let (mut state, now) = reading_panel(App::Links);
+    let list = json!({"hits":[],"mode":"lexical"});
+    reading_reply(&mut state, now, "/v1/links/list", |_| Some(list.clone()));
+    state.set_terminal_width(30);
+    let actions = checkpoint(&state, 30, "links-auto-list.svg");
+    click_label(&mut state, &actions, "Auto-save");
+    let policy = |enabled: bool, revision: u64| json!({"host_id":"studio","enabled":enabled,"revision":revision});
+    let read = |s: &mut TuiState, enabled: bool, revision: u64| {
+        scoped_reply(s, now, "/v1/links/status", None, |q| {
+            assert_eq!(q, &json!({"host_id":"studio"}));
+            Some(policy(enabled, revision))
+        });
+    };
+    read(&mut state, false, 0);
+    state.handle_key(KeyCode::Enter);
+    assert!(
+        state.panel_request(now, true).is_none(),
+        "a stale key cannot opt in"
+    );
+    let off = checkpoint(&state, 30, "links-auto-off.svg");
+    assert!(
+        off.contains("Auto-save off")
+            && off.contains("this host")
+            && off.contains("sent replies")
+            && off.contains("Turn on"),
+        "{off}"
+    );
+    state.handle_key(KeyCode::Esc);
+    reading_reply(&mut state, now, "/v1/links/list", |_| Some(list.clone()));
+    state.handle_key(KeyCode::Char('a'));
+    read(&mut state, false, 4);
+    let off = checkpoint(&state, 30, "links-auto-confirm.svg");
+    click_label(&mut state, &off, "Turn on");
+    scoped_reply(&mut state, now, "/v1/links/on", None, |q| {
+        assert_eq!(q, &json!({"host_id":"studio","revision":4}));
+        None
+    });
+    let uncertain = checkpoint(&state, 30, "links-auto-unknown.svg");
+    assert!(
+        uncertain.contains("Unconfirmed") && uncertain.contains("r check"),
+        "{uncertain}"
+    );
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &uncertain, "r check");
+    read(&mut state, true, 5);
+    let on = checkpoint(&state, 54, "links-auto-on.svg");
+    assert!(
+        on.contains("Auto-save on") && on.contains("Turn off"),
+        "{on}"
+    );
+    state.handle_key(KeyCode::Enter);
+    scoped_reply(&mut state, now, "/v1/links/off", None, |q| {
+        assert_eq!(q, &json!({"host_id":"studio","revision":5}));
+        Some(policy(false, 6))
+    });
+    let saved = checkpoint(&state, 54, "links-auto-disabled.svg");
+    assert!(
+        saved.contains("Auto-save off") && saved.contains("Esc list"),
+        "{saved}"
+    );
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Esc);
+    reading_reply(&mut state, now, "/v1/links/list", |_| Some(list));
+}
+
+#[test]
+fn automatic_saving_rejects_uncorrelated_or_incomplete_receipts() {
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    for wrong in [
+        json!({"enabled":true}),
+        json!({"host_id":"elsewhere","enabled":true,"revision":3}),
+        json!({"host_id":"studio","enabled":true,"revision":4}),
+        json!({"host_id":"studio","enabled":false,"revision":3}),
+    ] {
+        let (mut state, now) = reading_panel(App::Links);
+        reading_reply(&mut state, now, "/v1/links/list", |_| {
+            Some(json!({"hits":[],"mode":"lexical"}))
+        });
+        state.handle_key(KeyCode::Char('a'));
+        scoped_reply(&mut state, now, "/v1/links/status", None, |_| {
+            Some(json!({"host_id":"studio","enabled":false,"revision":2}))
+        });
+        let screen = session_frame(&state);
+        assert!(screen.contains("Turn on"), "{screen}");
+        state.handle_key(KeyCode::Enter);
+        scoped_reply(&mut state, now, "/v1/links/on", None, |_| Some(wrong));
+        assert!(session_frame(&state).contains("Unconfirmed"));
+        state.handle_key(KeyCode::Char('r'));
+        scoped_reply(&mut state, now, "/v1/links/status", None, |_| {
+            Some(json!({"host_id":"wrong","enabled":true,"revision":3}))
+        });
+        assert!(!session_frame(&state).contains("Turn off"));
+    }
+}
+
 // spec[verify library.reader.search]
 #[test]
 fn filtered_links_open_the_matching_pdf_page_and_keep_search_context() {
