@@ -77,11 +77,15 @@ impl TuiState {
     }
 
     pub(crate) fn reviewing_mission(&self) -> bool {
-        self.mission_review.as_ref().is_some_and(|r| r.open)
+        self.kept.review.is_some() || self.mission_review.as_ref().is_some_and(|r| r.open)
     }
 
     pub(super) fn prepare_mission(&mut self) -> Option<TuiAction> {
-        if !self.manual_missions || self.voice.recording() || self.draft.trim().is_empty() {
+        if !self.manual_missions
+            || self.voice.recording()
+            || self.draft.trim().is_empty()
+            || self.unresolved_prompt()
+        {
             return None;
         }
         if let Some(r) = self.mission_review.as_deref_mut()

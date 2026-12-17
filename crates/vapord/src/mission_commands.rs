@@ -19,6 +19,8 @@ use vapor_store::{
     mission_effects::{AdmissionAnswer, CommandWriter},
 };
 
+mod kept;
+
 type Response = (StatusCode, Json<Value>);
 
 #[derive(serde::Deserialize)]
@@ -29,6 +31,7 @@ struct Target {
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/missions", post(create))
+        .merge(kept::routes())
         .route("/missions/{mission}/commands", post(command))
         .route("/missions/{mission}/requests/{request}", get(receipt))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -211,7 +214,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn request(
+    pub(super) async fn request(
         app: &Router,
         path: &str,
         token: Option<&str>,

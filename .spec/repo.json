@@ -34,7 +34,22 @@
     "summary.media.context": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "summary.media.render": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "mission.reader.target": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
+    "mission.reader.latest": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
+    "mission.reader.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"}],
+    "list.create-target": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "start-session"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "steer-mission"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-terminal-mission"}
+    ],
     "session.live.freshness": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}, {"kind": "budget", "file": "scripts/test-surface-session.py"}],
+    "mission.keep.no-copy": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-session"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-terminal-mission"}
+    ],
+    "mission.domain.prompt-into": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-session"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "keep-terminal-mission"}
+    ],
     "session.timeline.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
     "ui.focus.prompt": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},

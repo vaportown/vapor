@@ -110,10 +110,16 @@ impl TuiState {
         ))
     }
 
+    pub(in crate::app) fn visible_rename(&self) -> Option<Control> {
+        self.rename_control().filter(|control| {
+            self.frame
+                .borrow()
+                .contains(&WidgetId::Panel(control.clone()))
+        })
+    }
+
     pub(super) fn begin_title(&mut self, control: Control) {
-        if self.rename_control().as_ref() == Some(&control)
-            && self.frame.borrow().contains(&WidgetId::Panel(control))
-        {
+        if self.visible_rename().as_ref() == Some(&control) {
             // Retire a background read started against this frame.
             self.panel.pending = None;
             self.panel.title = Some(Box::default());

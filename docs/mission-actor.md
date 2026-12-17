@@ -59,6 +59,44 @@ A **stay** records when a session belonged to a Mission. Compare the session cou
 
 Startup repair visits at most 500 rows per batch. On a new launch, the session and first stay commit together. A native resume keeps the logical child name and raises its generation. The old stay keeps its original generation, so a late exit from the old process cannot settle the new start.
 
+## Keep a running session
+
+<!-- claim[mission.keep] -->
+Use the CLI on the session’s host, outside a wrapped session. Check that `vapor mission --help` lists `keep`, `kept`, and `prompt`, and that `GET /v2/meta` lists `local-session-keep-v1`. The host offers these controls only at level `on`. If either check fails, leave the session running. These local controls use actor IDs. They are separate from version 1 Mission briefs and the portable command vocabulary.
+
+<!-- claim[mission.keep] -->
+Select a running session in the host’s session list. Copy its host ID, record ID, creation time and wrapper session ID together. Use the four field names in `vapor mission --help` for the [subject](../crates/vapor-proto/src/session_approval.rs). Save a JSON object with that `subject` and a fresh `request_id` in `keep-sample.json`. This example uses `keep-sample` as its ID.
+
+<!-- watch[mission.keep,mission.admission] -->
+```sh
+vapor mission keep --json-stdin < keep-sample.json
+vapor mission request root keep-sample
+vapor mission kept
+```
+
+<!-- claim[mission.keep] -->
+Keep returns the session’s own Mission ID. The host adds one journal entry while the wrapper continues with the same Trail. It starts no work. An expired or replaced wrapper gives `409 session`. Select the live session again before trying to keep it.
+
+<!-- claim[mission.keep] -->
+Find that ID in `kept`. Each page contains up to 32 Missions. When `next` contains an ID, pass it to `vapor mission kept --after ID`. A row shows the project, if any, along with the status, revision and whether you can send a prompt. The session link appears only when the host can identify a single live child.
+
+<!-- claim[mission.keep] -->
+The host uses the Mission’s project even when your prompt starts with another `@project`. When the Mission has no project, the host can use the prefix or words in your prompt to choose one.
+
+<!-- claim[mission.keep] -->
+To start more work, use the exact Mission ID and displayed revision from a row with `can_prompt` set to `true`. Replace the sample host and revision below with that selection. The prompt can contain up to 8,192 UTF-8 bytes. The command arguments must also fit in 16 KiB after JSON escaping.
+
+<!-- watch[mission.keep,mission.admission] -->
+```sh
+vapor mission prompt "$mission" --json-stdin <<'JSON'
+{"request_id":"compare","host_id":"sample-host","expected_revision":2,"prompt":"Compare the second sample."}
+JSON
+vapor mission request "$mission" compare
+```
+
+<!-- claim[mission.keep] -->
+A `queued` reply means the host accepted a new child launch. The first wrapper receives no input. A receipt showing `waiting_slot` means the launch is waiting for capacity. Check the same receipt again. On `409 stale`, reload the list and confirm the selection before submitting a new request. If a reply goes missing, repeat the identical input with the same ID, even after a restart.
+
 ## Read a request on its host
 
 Use the same identity and machine that submitted the request. For the example above, these are the equivalent lookups on that host, with `mission` set to the ID returned by `start`. The script performs both inside its temporary environment.
@@ -82,11 +120,14 @@ First read `entry`. A pending entry may have no step or effect. A completed step
 
 | Local CLI | Authenticated route |
 | --- | --- |
+| `vapor mission keep --json-stdin` | `POST /v2/missions/keep` keeps the selected session’s Mission. |
+| `vapor mission kept` | `GET /v2/missions/kept` lists kept Missions on the host. |
+| `vapor mission prompt ID --json-stdin` | `POST /v2/missions/{id}/prompt` requests a new child at the selected revision. |
 | `vapor mission start --json-stdin` | `POST /v2/missions` creates an actor and optionally requests a session start. |
 | `vapor mission command ID --json-stdin` | `POST /v2/missions/{id}/commands` admits a command. |
 | `vapor mission request ID REQUEST_ID` | `GET /v2/missions/{id}/requests/{request_id}` retrieves a receipt for this issuer. |
 
-The [routes](../crates/vapord/src/mission_commands.rs) limit the request body to 64 KiB. [Admission](../crates/vapor-store/src/mission_effects/admission.rs) limits serialized command arguments to 16 KiB and checks the command and its issuer. The Mission, issuer, and request ID identify one submission. An ID used by someone else gives you no access to their receipt.
+The [routes](../crates/vapord/src/mission_commands.rs) limit the request body to 64 KiB, or 4 KiB for Keep. [Admission](../crates/vapor-store/src/mission_effects/admission.rs) limits serialized command arguments to 16 KiB and checks the command and its issuer. The Mission, issuer, and request ID identify one submission. An ID used by someone else gives you no access to their receipt.
 
 | Response | What to check |
 | --- | --- |

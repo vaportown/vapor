@@ -1,6 +1,30 @@
 {
   "version": 1,
   "journeys": {
+    "keep-terminal-mission": {
+      "title": "Keep a session and send new work to its Mission",
+      "start": "Open a synthetic live session on the local host. The host offers kept Missions to the person.",
+      "steps": [
+        {"action":"Open the running installer session at 30 columns.","expect":"F8 Keep Mission is available from the session.","image":"keep-session.svg"},
+        {"action":"Click F8 Keep Mission and try an immediate confirmation.","expect":"The review names the local session and explains what will stay in place. Only a fresh confirmation can keep it.","image":"keep-review.svg"},
+        {"action":"Confirm Keep, lose the reply and widen to 128 columns.","expect":"Retry sends the original request with the same ID and wrapper.","image":"keep-retry.svg"},
+        {"action":"Retry, receive the old reply and then the matching reply.","expect":"Only the matching receipt shows the kept Mission ID. Escape returns to the same session.","image":"keep-saved.svg"},
+        {"action":"Press n, write a prompt and narrow to 30 columns.","expect":"Enter starts a session, Ctrl+N opens a new Mission review and F8 chooses a kept Mission.","image":"kept-draft.svg"},
+        {"action":"Click F8 Kept.","expect":"The picker shows two Missions on this host.","image":"kept-list.svg"},
+        {"action":"Select the second Mission and press Enter.","expect":"The review shows the destination, its ID and the prompt before any send.","image":"kept-target.svg"},
+        {"action":"Send after the host changes that Mission, then widen.","expect":"The prompt remains available with a refresh action.","image":"kept-stale.svg"},
+        {"action":"Refresh and click the corrected Mission.","expect":"The revised destination needs a fresh confirmation.","image":"kept-review.svg"},
+        {"action":"Click Send and receive a matching receipt.","expect":"The prompt is queued. The next session may still be pending.","image":"kept-queued.svg"},
+        {"action":"Send a second prompt and receive a mismatched receipt.","expect":"Only the same request is available for retry.","image":"kept-unconfirmed.svg"},
+        {"action":"Escape to the original prompt and press Enter.","expect":"The prompt remains visible. Enter cannot start a new session. F8 reopens the retry.","image":"kept-unsent.svg"},
+        {"action":"Close the unconfirmed draft, lose local access and reopen it.","expect":"The draft stays intact. Check the Mission and edit the draft before sending again.","image":"kept-withdrawn.svg"},
+        {"action":"Open a separate list with a paused Mission.","expect":"The paused item cannot receive work. The next page is available.","image":"kept-paused.svg"},
+        {"action":"Visit the next page and come back after the host removes the last Mission.","expect":"The empty picker explains how to keep a session. Escape restores the prompt.","image":"kept-empty.svg"},
+        {"action":"Queue a prompt on a terminal with 30 columns and 8 rows. Press End.","expect":"The receipt shows the Mission and request IDs. Each fits on one line for copying.","image":"kept-receipt.svg"}
+      ],
+      "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/tests/documents/kept_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/src/app/kept.rs","crates/vapor-tui/src/app/kept/view.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/ui.rs","crates/vapor/src/command/conversation/kept.rs","crates/vapor/src/command/conversation.rs","crates/vapor/src/command.rs"]
+    },
     "terminal-monochrome": {
       "title": "Navigate the terminal without color",
       "start": "Set NO_COLOR=1 in a Kitty terminal and open Pool with two synthetic harnesses.",
@@ -46,6 +70,18 @@
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
       "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
+    "keep-session": {
+      "title": "Keep a running session and start more work in its Mission",
+      "start": "A temporary host runs one scripted session in a sample project.",
+      "steps": [
+        {"action":"Try to keep the session from its wrapper and from a stale selection.","expect":"Both requests fail. The Mission is still temporary."},
+        {"action":"Keep the current session as the person at this computer.","expect":"The same session keeps running with its original Mission, journal and Trail exchange."},
+        {"action":"Refresh the Mission list and send a second prompt at the selected revision.","expect":"An older revision fails. The chosen prompt waits for room and starts one new session in that Mission."},
+        {"action":"Restart the temporary host after both sessions exit and repeat the two requests.","expect":"Both receipts survive. No extra session starts."}
+      ],
+      "run":["python3","scripts/test-mission-lifecycle.py","--case","keep","target/debug"],
+      "sources":["scripts/test-mission-keep.py","scripts/test-mission-lifecycle.py","crates/vapor/src/mission.rs","crates/vapord/src/mission_commands/kept.rs","crates/vapor-store/src/mission_effects/admission/keep.rs"]
+    },
     "nearby-file-source": {
       "title": "Read a session file for a nearby preview",
       "start": "An isolated host and a registered wrapper own a synthetic Markdown document and a one-pixel PNG.",
@@ -88,7 +124,14 @@
         {"action":"Receive the ended revision.","expect":"Pause, resume, and wake are unavailable.","image":"mission-ended.svg"},
         {"action":"Disconnect the host.","expect":"The error names the host and the footer offers refresh.","image":"mission-offline.svg"},
         {"action":"Refresh after reconnecting.","expect":"The host reports no Missions. The n shortcut names the setup interview.","image":"mission-recovery.svg"},
+        {"action":"Select a daily report with a long title at 30 columns.","expect":"The title leaves room for the status.","image":"overview-list.svg"},
+        {"action":"Open the report with a long result.","expect":"The daily schedule, UTC time, fuel gauge, summary and question prompt appear together.","image":"overview-daily.svg"},
+        {"action":"Scroll to the end of the report.","expect":"The complete title remains available below the result.","image":"overview-title.svg"},
+        {"action":"Ask about Friday, receive a paused revision with a past date and a corrected result, press Enter and widen the terminal.","expect":"The updated result appears beside the saved schedule. The question remains unsent and available for review.","image":"overview-paused.svg"},
+        {"action":"Return to a report with a wake request and a small fuel debt.","expect":"The empty gauge and exact debt explain why the Mission is waiting.","image":"overview-debt.svg"},
+        {"action":"End the report while its previous run ID remains in the record.","expect":"The outcome remains visible, the prompt names read-only access and no next pass is promised.","image":"overview-ended.svg"},
         {"action":"Open a Mission with a 40 KiB paragraph and a question before its closing sentence.","expect":"An excerpt shows the outcome and question above the brief. Show result opens the full text.","image":"result-folded.svg"},
+        {"action":"Start a question, try the previous result button and type x at 30 columns.","expect":"The letter enters the question. Escape restores Show result.","image":"result-question.svg"},
         {"action":"Receive the agent summary for this result.","expect":"The folded result shows a summary marker, the outcome, and the open question without the full evidence.","image":"result-summary.svg"},
         {"action":"Click Show result.","expect":"The expanded result includes the evidence and a collapse action.","image":"result-open.svg"},
         {"action":"Press End, then narrow the window to 30 columns.","expect":"The last line and collapse action remain accessible.","image":"result-end.svg"},
@@ -146,7 +189,7 @@
         {"action":"Open the exited session and try i.","expect":"The session offers a way back without an input or send control.","image":"mission-session-read-only.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app/panel/citations.rs","crates/vapor-tui/tests/documents/reading_chips.rs","crates/vapor-tui/src/app/mission_chat.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs","crates/vapor-tui/src/app/panel/title.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/src/app/mission_jump.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor/src/client.rs","crates/vapor-tui/tests/documents/mission_sessions.rs","crates/vapor-tui/tests/documents/mission_passes.rs"]
+      "sources":["crates/vapor-tui/src/app/panel/citations.rs","crates/vapor-tui/tests/documents/reading_chips.rs","crates/vapor-tui/src/app/mission_chat.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/mission.rs","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/mission.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/voice.rs","crates/vapor-tui/tests/documents/new_mission.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor/src/command.rs","crates/vapor/src/mission_panel.rs","crates/vapor-tui/src/app/panel/title.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/src/app/mission_jump.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor/src/client.rs","crates/vapor-tui/tests/documents/mission_sessions.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor-tui/src/workspace/mission_overview.rs","crates/vapor-tui/tests/documents/mission_overview.rs"]
     },
     "trail-budget": {
       "title": "Check a fuel budget against a verified provider login meter",
@@ -164,7 +207,7 @@
       "start": "Synthetic sessions on two hosts share a record ID. The real terminal renderer starts in a wide window.",
       "steps": [
         {"action":"Open the session grid at 118 columns.","expect":"The list owns the arrows and offers Tab to reply.","image":"keys-grid.svg"},
-        {"action":"Press Tab, type and move the caret with the arrows.","expect":"The selection stays on one host. Escape keeps the reply.","image":"keys-edit.svg"},
+        {"action":"Press Tab, click the previous New prompt button before the next frame, type and move the caret with the arrows.","expect":"The reply keeps the keyboard. Session shortcuts disappear until Escape.","image":"keys-edit.svg"},
         {"action":"Press Escape then Right.","expect":"The neighboring host is selected with a clean prompt.","image":"keys-other.svg"},
         {"action":"Draft a separate reply there. Press Tab, Left, then i and insert at the saved caret.","expect":"Only the first host’s edited text appears. No draft was sent.","image":"keys-return.svg"},
         {"action":"Leave the prompt, move across, resize to 30 columns, then use Home and End.","expect":"The compact list selects the last row. Enter opens that row.","image":"keys-list.svg"},
@@ -173,16 +216,24 @@
         {"action":"Open a new prompt, type a draft and close it. Search and return to the prompt.","expect":"The typed prompt returns with undo available.","image":"keys-new.svg"},
         {"action":"Widen a session with a long original open and two neighboring sessions.","expect":"The original remains readable and the grid offers Tab to reply.","image":"keys-original.svg"},
         {"action":"Press Tab, type a reply, then press Escape and Down.","expect":"The next grid row has focus without the first session’s original or reply.","image":"keys-below.svg"},
-        {"action":"Press Up and Tab to return.","expect":"The first session’s reply is still editable.","image":"keys-restored.svg"},
+        {"action":"Press Up and Tab to return.","expect":"The first session’s reply is editable. The Original shortcut stays hidden during entry.","image":"keys-restored.svg"},
         {"action":"In the wide pool, use End and Right to move into the running session list.","expect":"The right pane has focus. Left restores the selected harness.","image":"keys-pool.svg"},
         {"action":"Select a session in a 30-column window and click ? Keys.","expect":"The guide includes the actions missing from the short footer. Enter and number keys cannot open a session or switch workspaces behind it.","image":"keys-guide.svg"},
         {"action":"Scroll with the wheel, use Page Down, then drag the scrollbar to the end.","expect":"The last section shows how to switch between Kitty and Unicode. The guide can still be closed from the top row.","image":"keys-graphics.svg"},
         {"action":"Resize, click Esc back and open the saved draft.","expect":"The selected session and the question mark typed into the draft are intact.","image":"keys-resume.svg"},
         {"action":"Leave a saved prompt in Sessions. Read the shortcuts on the Missions list and in a Mission.","expect":"The guide shows n for the setup interview in both places. Returning to Sessions restores the draft.","image":"keys-mission-guide.svg"},
-        {"action":"Pause the Mission on the host while the guide is open. Press Esc and p before the workspace redraws.","expect":"The Mission stays paused. Only a new press after p resume appears can resume it."}
+        {"action":"Pause the Mission on the host while the guide is open. Press Esc and p before the workspace redraws.","expect":"The Mission stays paused. Only a new press after p resume appears can resume it."},
+        {"action":"Read a session with pinned Notes at 30 columns.","expect":"The session owns n. The Meeting button remains clickable.","image":"keys-session.svg"},
+        {"action":"Press v and click the previous New prompt button before the panel redraws.","expect":"Notes owns n. Pressing v returns to the session.","image":"keys-notes.svg"},
+        {"action":"Focus the Forum tab of a session at 30 columns and click ? Keys.","expect":"The panel guide shows how to resize, collapse, rename, pin, move and close tabs. It points to the app documentation.","image":"keys-panel.svg"},
+        {"action":"Try Delete in the guide and immediately after closing it. Press F2, paste Review and type a question mark.","expect":"The tab remains open. F1 leaves the title in the editor. Esc cancels and ? opens the guide again.","image":"keys-panel-title.svg"},
+        {"action":"Press F1 with the Forum tab of a Mission focused at 128 columns.","expect":"The guide names the return key for the Mission. Esc returns to the tab, then + and d open app documentation.","image":"keys-panel-wide.svg"},
+        {"action":"Widen to 128 columns with Notes focused.","expect":"New prompt, Open in Rex and Find sessions work as buttons. Their keys belong to Notes.","image":"keys-note-buttons.svg"},
+        {"action":"Click v Session and repeat the click before the next frame.","expect":"The session regains its shortcuts and Notes keeps its buttons.","image":"keys-session-back.svg"},
+        {"action":"At 30 columns with Notes focused, press n, try the previous Meeting and Session buttons, then type n/vip.","expect":"Only the typed characters enter the title. Session and tab commands stay out of the editor.","image":"keys-note-title.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/documents/mod.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/tests/tui_render.rs"]
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/src/app/panel/reader/microphone.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/documents/mod.rs","crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/tests/tui_render.rs","crates/vapor-tui/src/app/original.rs","crates/vapor-tui/src/session_detail.rs"]
     },
     "find-session": {
       "title": "Find and read a session on wide and narrow terminals",
@@ -289,7 +340,7 @@
         {"action":"Press F7 and l before repaint, then widen.","expect":"Map stays selected and waits for another key to open.","image":"chip-wide.svg"},
         {"action":"Press l without host access.","expect":"Retry replaces the reading.","image":"chip-offline.svg"},
         {"action":"Reconnect and press r.","expect":"The cited PDF page opens.","image":"chip-pdf.svg"},
-        {"action":"Press Esc, /, bv+ and all four arrows.","expect":"Search keeps bv+ and shows editing controls. Back stays clickable without a keyboard shortcut.","image":"chip-search.svg"},
+        {"action":"Press Esc, /, bv+ and all four arrows.","expect":"Search keeps bv+ and hides the original turn’s shortcuts. Back stays clickable.","image":"chip-search.svg"},
         {"action":"Press Esc once.","expect":"The list stays open. Search closes.","image":"chip-search-cancelled.svg"},
         {"action":"Open search again and type b.","expect":"The search accepts the letter and offers Back by click.","image":"chip-search-back.svg"},
         {"action":"Click Back during search.","expect":"Map remains selected.","image":"chip-pdf-return.svg"},
@@ -301,7 +352,11 @@
         {"action":"Open a confirmed turn with a saved Guide address.","expect":"The guide chip identifies the source.","image":"chip-withdraw-start.svg"},
         {"action":"Open the guide, withdraw the summary, then receive the late article.","expect":"The article and temporary reader stay closed.","image":"chip-withdrawn.svg"},
         {"action":"Press i to resume the draft.","expect":"The unsent reply remains in the session.","image":"chip-withdraw-draft.svg"},
+        {"action":"Focus Notes above an image and file reference.","expect":"Preview, Save copy and Pin file remain clickable without session shortcuts.","image":"original-panel-controls.svg"},
         {"action":"Read a reply containing a complete Vapor file ID.","expect":"Pin file offers a preview without opening the file automatically.","image":"original-file.svg"},
+        {"action":"Press i, click the previous preview button and type xms[]f at 30 columns.","expect":"The draft contains the six characters. The attachment label remains visible without its commands.","image":"original-typing.svg"},
+        {"action":"Widen to 128 columns without leaving the draft.","expect":"The original text remains available for reference. Preview, Save and Pin file stay out of the editor.","image":"original-typing-wide.svg"},
+        {"action":"Press Esc to keep the draft.","expect":"Collapse, Preview, Save and Pin file return. A click on Preview reads the same image.","image":"original-buttons-back.svg"},
         {"action":"Pin the file but lose access before preview.","expect":"The Files tab offers refresh while the original reply stays readable.","image":"original-file-unavailable.svg"},
         {"action":"Choose refresh after access returns.","expect":"The selected file opens above the same reply without opening a system app.","image":"original-file-back.svg"},
         {"action":"Preview a WebP attachment after receiving bytes of the wrong type.","expect":"Only the matching image appears. The caption and save action stay in the 39-column reader.","image":"original-webp.svg"},
@@ -332,10 +387,10 @@
         {"action":"Add Links and lose confirmation.","expect":"Refresh is offered without assuming the change was saved.","image":"panel-stale.svg"},
         {"action":"Refresh after a concurrent reorder and rename.","expect":"The latest host order replaces the unconfirmed edit.","image":"panel-revised.svg"},
         {"action":"Replace the conversation with another host using the same session record ID.","expect":"No previous tabs or posts remain.","image":"panel-replaced.svg"},
-        {"action":"Open Notes in a session panel.","expect":"The person can add a transcript to the empty list.","image":"notes-empty.svg"},
+        {"action":"Open Notes in a session panel.","expect":"The n key adds a transcript. New prompt remains a separate button.","image":"notes-empty.svg"},
         {"action":"Start a note, name it, and paste over one MiB of text.","expect":"The size warning leaves the prior text in place.","image":"notes-limit.svg"},
         {"action":"Press Escape after entering a long transcript.","expect":"Notes asks before discarding the draft. Escape keeps the words.","image":"notes-protect.svg"},
-        {"action":"Choose Keep and return to the draft.","expect":"The title, transcript and save action remain available.","image":"notes-compose.svg"},
+        {"action":"Choose Keep and return to the draft.","expect":"The title, transcript and save action remain available. The editor hides unrelated session and tab shortcuts.","image":"notes-compose.svg"},
         {"action":"Save and lose the response.","expect":"The editor offers to retry the same note.","image":"notes-retry.svg"},
         {"action":"Try to change the unconfirmed note, then press Escape.","expect":"The original text stays locked for retry. Keep the draft without deleting a saved copy.","image":"notes-unconfirmed.svg"},
         {"action":"Retry the save, pin the note, and reopen it by ID.","expect":"The opening paragraph appears in the session panel and the reply action stays visible.","image":"notes-open.svg"},
@@ -414,7 +469,7 @@
         {"action":"Reopen the document but receive a different ID.","expect":"The panel withholds the file contents and offers refresh.","image":"file-gone.svg"}
       ],
       "run": ["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources": ["crates/vapor-tui/src/app/activity.rs","crates/vapor/src/terminal_reads/activity.rs","crates/vapor/src/summary_panel.rs","crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/src/app/panel/music.rs","crates/vapor/src/file_cli/panel/music.rs","crates/vapor-tui/src/app/panel/reader/review.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/src/app/panel/reader/microphone.rs","crates/vapor-tui/src/app/panel/reader/notes.rs","crates/vapor-tui/tests/documents/note_details.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor/src/file_cli/panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/original.rs","crates/vapor-tui/src/app/original/raster.rs","crates/vapor-tui/src/app/original/diagram.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/src/document/sketch.rs","crates/vapor-tui/src/app/reply/links.rs","scripts/test-session-approval.py","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/documents/session_list.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/session_journey.rs","scripts/test-turn-system-mission.py","crates/vapor-tui/tests/documents/generated_summary.rs","crates/vapor-tui/tests/documents/generated-summary.json","crates/vapor-tui/src/app/panel/title.rs","crates/vapor-tui/tests/documents/tab_titles.rs"]
+      "sources": ["crates/vapor-tui/src/app/activity.rs","crates/vapor/src/terminal_reads/activity.rs","crates/vapor/src/summary_panel.rs","crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/src/app/panel/music.rs","crates/vapor/src/file_cli/panel/music.rs","crates/vapor-tui/src/app/panel/reader/review.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/src/app/panel/reader/microphone.rs","crates/vapor-tui/src/app/panel/reader/notes.rs","crates/vapor-tui/tests/documents/note_details.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor/src/file_cli/panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/original.rs","crates/vapor-tui/src/app/original/raster.rs","crates/vapor-tui/src/app/original/diagram.rs","crates/vapor-tui/src/app/guide.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/src/document/sketch.rs","crates/vapor-tui/src/app/reply/links.rs","scripts/test-session-approval.py","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/documents/session_list.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/session_journey.rs","scripts/test-turn-system-mission.py","crates/vapor-tui/tests/documents/generated_summary.rs","crates/vapor-tui/tests/documents/generated-summary.json","crates/vapor-tui/src/app/panel/title.rs","crates/vapor-tui/tests/documents/tab_titles.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/app/panel/reader/chip.rs","crates/vapor-tui/tests/documents/reading_chips.rs"]
     },
     "dictate-prompt": {
       "title": "Dictate, review, and send a terminal prompt",
@@ -638,9 +693,9 @@
         {"action":"Press F7 and l, then click Next in Forum.","expect":"Only the click changes the pinned citation. Guide appears without taking focus.","image":"forum-citation-click.svg"},
         {"action":"Press v and F7.","expect":"Forum shows its shortcuts and cycles back to Trip at the same scroll position.","image":"forum-citation-focus.svg"},
         {"action":"Press F7 and click the previous citation before repaint.","expect":"Guide replaces Trip without opening the stale link.","image":"forum-citation-next.svg"},
-        {"action":"Press l to open the saved guide after host access is lost.","expect":"The reader offers retry and Back.","image":"forum-citation-lost.svg"},
+        {"action":"Press l to open the saved guide after host access is lost and try i.","expect":"Retry and Back remain available. Reply stays hidden until the person returns to Forum.","image":"forum-citation-lost.svg"},
         {"action":"Press b, then return to the first citation with F7.","expect":"The Forum scroll position and selected citation return before cycling.","image":"forum-citation-return.svg"},
-        {"action":"Click Search and paste quiet cove.","expect":"Text is the default and typing sends no request.","image":"forum-panel-search.svg"},
+        {"action":"Click Search and paste quiet cove.","expect":"Forum offers Tab and Enter. Session shortcuts disappear while typing. Typing sends no request.","image":"forum-panel-search.svg"},
         {"action":"Press Enter.","expect":"Only matching posts in this project appear.","image":"forum-panel-text.svg"},
         {"action":"Click Meaning to include local semantic matches.","expect":"The panel shows the search mode and the same phrase.","image":"forum-panel-meaning.svg"},
         {"action":"Disable semantic search, refresh, and select result five.","expect":"The panel names the text fallback and keeps results navigable.","image":"forum-panel-fallback.svg"},
@@ -703,7 +758,7 @@
         {"action":"Press F7 and click the previous Trip label before repaint.","expect":"Guide becomes selected without opening either link.","image":"forum-links-next.svg"},
         {"action":"Press Tab and click the previous citation.","expect":"The source view offers View without any active citations.","image":"forum-links-code.svg"},
         {"action":"Try F7 and l in the source, press Tab and widen to 128 columns.","expect":"The complete drawing and the selected Guide citation return.","image":"forum-links-wide.svg"},
-        {"action":"Click Guide and receive the Trip record by mistake.","expect":"The reader hides the unrelated article and offers Back.","image":"forum-links-missing.svg"},
+        {"action":"Click Guide, receive the Trip record by mistake and try i and x.","expect":"The reader hides the unrelated article and keeps Back available. Neither key opens the underlying session.","image":"forum-links-missing.svg"},
         {"action":"Click Back.","expect":"The full illustration and Guide return unchanged.","image":"forum-links-return.svg"},
         {"action":"Open Guide and withdraw panel access before the read finishes.","expect":"The late response cannot restore either the saved article or the Forum post.","image":"forum-links-withdrawn.svg"},
         {"action":"Scroll to the end of the first page.","expect":"The footer offers only the next direction.","image":"forum-first-page.svg"},
@@ -712,7 +767,7 @@
         {"action":"Disconnect and press r.","expect":"The stale post disappears and refresh requests the Forum page.","image":"forum-offline.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/document/sketch.rs","crates/vapord/src/workspace_http/post_search.rs","crates/vapor-search/src/query.rs","crates/vapor/src/client.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/thread/full.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/forum_full.rs"]
+      "sources":["crates/vapor-tui/src/document/sketch.rs","crates/vapord/src/workspace_http/post_search.rs","crates/vapor-search/src/query.rs","crates/vapor/src/client.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor/src/command.rs","crates/vapor-app-core/plugins/forum-plugin.ts","crates/vapor-tui/src/document.rs","crates/vapor-tui/src/forum_thread.rs","crates/vapor-tui/src/forum_panel.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/thread/full.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/tests/documents/forum_full.rs","crates/vapor-tui/src/app/panel/reader/chip.rs","crates/vapor-tui/src/app/reply.rs"]
     },
     "read-markdown": {
       "title": "Read a Mission brief and inspect a Forum post’s source",

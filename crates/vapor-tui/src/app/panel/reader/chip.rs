@@ -8,6 +8,15 @@ use super::*;
 use vapor_library::references::Target;
 
 impl TuiState {
+    /// A citation opened from a focused app returns to that app first.
+    /// A link from a session can release the reader straight to the reply.
+    pub(crate) fn returns_to_panel(&self) -> bool {
+        self.panel
+            .return_to_turn
+            .as_ref()
+            .is_some_and(|prior| prior.focused && !prior.collapsed)
+    }
+
     pub(crate) fn temporary_reader_shortcuts(&self) -> Option<&'static [&'static str]> {
         self.panel.return_to_turn.as_ref()?;
         Some(match &self.panel.reader.editing {

@@ -313,9 +313,9 @@
   },
   "mission.admission": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Six runs of examples/mission-receipt.py agreed. Admission and replay returned queued. The receipt reported done and fx=1:2.0 ok across restart. Changing the arguments returned HTTP 409 and left the receipt intact. The daemon and store tests confirmed issuer isolation. A delayed read retried. A failed write ran once. Changing the command version, issuer mapping, or example input reopened review.",
-    "fingerprint": "44c61937a669e2da029ba18db5d3f413a0422c806c6a7601a980bd641ec9584f"
+    "date": "2026-12-17",
+    "evidence": "On tree d798b4650109, python3 examples/mission-receipt.py against the staged runtime returned queued, then done fx=1:2.0 ok, then queued after restart. A changed request returned HTTP 409 and left the receipt intact. The daemon test mission_routes_keep_the_recorded_issuer_on_commands_replays_and_reads passed. The keep-session replay also recovered both admissions and isolated the person from the wrapped session.",
+    "fingerprint": "6f7229a8913052060d03689667115f7a047da56d3bc060b306ce6a2108c2a4f2"
   },
   "mission.answers": {
     "assessment": "supported",
@@ -376,6 +376,12 @@
     "date": "2026-12-17",
     "evidence": "Compared the Mission manual to the observer, current prompt and delivery state after integrating 066d32a4. The regression reproduced the missing alert after a confirmed switch. The corrected check permits a saved bundle and blocks a pending receipt. Supplied-clock tests cover both thresholds, stale idle status, redraw, reset, permission, capacity wait, and resumption. The long terminal test switched an Antigravity Mission to Codex, waited for a question and draft, and exited at the empty prompt. All four terminal parser proofs passed.",
     "fingerprint": "ab04e28a799439887e21c6ba3273e327d82ccad0dd718828d6757a71834af6e1"
+  },
+  "mission.keep": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "On tree d798b4650109, vlint walk keep-session verified the same live wrapper, session, Mission, journal and Trail exchange. Stale selections and the wrapped client were refused. A second prompt waited for capacity and launched one new child in the original project despite another project prefix. After restart both replies replayed with no new launch. Five store tests and four daemon tests passed, including the 32-row page, paused continuation, process reuse, issuer isolation and local discovery.",
+    "fingerprint": "2eef3982a47768edc2e83681e70082a365cc57bba07ac5e1f5819e54325a0771"
   },
   "mission.private": {
     "assessment": "supported",

@@ -4,6 +4,8 @@
 //! Terminal replies use exactly the person-only sessions input protocol.
 //! A disconnected request is never replayed by this adapter.
 
+mod kept;
+
 use std::{sync::Arc, time::Duration};
 use tokio::{
     runtime::Handle,
@@ -43,6 +45,8 @@ pub(super) async fn input(request: &InputRequest) -> Option<InputResponse> {
 
 #[derive(Default)]
 pub(super) struct Requests {
+    kept_offer: Pending<(), String>,
+    kept: Pending<vapor_tui::app::kept::Request, vapor_tui::app::kept::Response>,
     // A person can leave one editor while its receipt is in flight.
     // Reading a different session must not abandon the original receipt.
     pending: Vec<Pending<InputRequest, InputResponse>>,
@@ -99,6 +103,7 @@ impl Requests {
     }
 
     pub(super) fn collect(&mut self, state: &mut TuiState) {
+        self.collect_kept(state);
         if let Some((request, result)) = poll(&mut self.chat) {
             state.finish_mission_chat(&request, result.unwrap_or(Delivery::Unknown));
         }
