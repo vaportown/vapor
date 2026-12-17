@@ -525,6 +525,11 @@ fn linux_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
 #[cfg(target_os = "macos")]
 mod macos_writers;
 
+#[cfg(feature = "local-reply")]
+mod child_writers;
+#[cfg(feature = "local-reply")]
+pub(crate) use child_writers::owned_child_writers;
+
 /// The target this build runs on, as `arch-os-env` (for example
 /// `x86_64-linux-gnu`): what a measurement that depends on the compiled code, such as
 /// stack depth, is valid for.

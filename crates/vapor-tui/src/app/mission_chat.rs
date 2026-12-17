@@ -198,23 +198,22 @@ impl TuiState {
         &task.prompt
     }
 
+    pub(super) fn discussion_mission(&self, task: &TaskRecord) -> Option<&str> {
+        let mut matches = std::iter::once(&self.chat)
+            .chain(&self.other_chats)
+            .filter_map(|chat| chat.conversation.as_ref())
+            .filter(|discussion| discussion.source.matches(task));
+        let first = &matches.next()?.request;
+        (matches.next().is_none() && first.host == task.host_id.as_ref()?.0).then_some(&first.id)
+    }
+
     // Return to a verified discussion. The ordinary reply editor owns
     // drafts and receipts. Opening it can only request input availability.
     pub(super) fn continue_chat(&mut self) -> Option<TuiAction> {
         let source = self.chat_session(self.chat_target()?)?.clone();
-        let task = unique_session(&self.tasks, &source.host.as_ref()?.0, &source.task_id)?;
-        self.browser.set_query("");
-        self.browser.select_record(task);
-        self.workspace = WorkspaceTab::Sessions;
-        self.present();
-        if !self
-            .selected_task()
-            .is_some_and(|task| source.matches(task))
-        {
-            self.workspace = WorkspaceTab::Missions;
+        if !self.open_linked_session(&source) {
             return None;
         }
-        self.open_session_detail();
         self.begin_reply()
     }
 
@@ -338,7 +337,7 @@ impl TuiState {
                     ..Default::default()
                 };
                 if focus {
-                    self.workspace = WorkspaceTab::Sessions;
+                    self.leave_mission();
                     self.browser.set_query("");
                     self.activate_task(*task, false);
                     self.open_session_detail();
@@ -353,15 +352,21 @@ impl TuiState {
 
     // spec[impl mission.reader.composer]
     pub(crate) fn chat_area(&self, frame: &mut Frame, area: Rect) -> Rect {
+        if self.editing_tabs() {
+            return area;
+        }
         let Some(m) = self.chat_target() else {
             return area;
         };
         let chat = self.chat_for(m);
         if area.height >= 3 && self.chat_session(m).is_some() {
-            let controls = if area.width >= 29 {
-                ["c Continue chat", "i New chat"]
-            } else {
-                ["c Continue", "i New"]
+            // A focused app owns c. The chat remains clickable, and i
+            // always leaves the panel to start a new question.
+            let controls = match (area.width >= 29, self.panel_focused()) {
+                (true, true) => ["Continue chat", "i New chat"],
+                (true, false) => ["c Continue chat", "i New chat"],
+                (false, true) => ["Continue", "i New"],
+                (false, false) => ["c Continue", "i New"],
             };
             let bottom = area.bottom() - 1;
             let row = shortcut_rows_with_targets(area.width, 1, &controls, |index, mut target| {

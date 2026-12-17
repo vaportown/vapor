@@ -3,10 +3,12 @@
 
 //! TUI state model, pane navigation, and keybinding actions.
 
+pub mod activity;
 pub(crate) mod chapters;
 pub(crate) mod guide;
 pub(crate) mod mission;
 pub mod mission_chat;
+pub(crate) mod mission_jump;
 mod navigation;
 pub mod original;
 pub mod panel;
@@ -102,6 +104,7 @@ const CHECK_REX: &str = "May have started. Check Rex.";
 /// Complete state for the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiState {
+    activity: activity::Activity,
     pub(crate) replies: crate::replies::Replies,
     pub(crate) apps_directory: Option<std::path::PathBuf>,
     pub(crate) apps: Option<crate::local_apps::AppsPage>,
@@ -417,6 +420,7 @@ impl TuiState {
         daemon_label: impl Into<String>,
     ) -> Self {
         Self {
+            activity: Default::default(),
             replies: Default::default(),
             apps_directory: None,
             apps: None,
@@ -516,6 +520,7 @@ impl TuiState {
     /// Advance the display from the last host clock sample. A usage event
     /// cannot move that clock, even if its reading is dated in the future.
     pub fn advance_pool_clock(&mut self, now: Instant) {
+        self.check_activity_focus();
         let anchor = *self.pool_anchor.get_or_insert(now);
         self.pool_age_secs = self
             .pool_age_secs
@@ -576,6 +581,7 @@ impl TuiState {
             self.selected_session = index;
         }
         self.clamp_selections();
+        self.check_activity();
         result
     }
 
@@ -684,6 +690,7 @@ impl TuiState {
         }
         self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
         self.sessions = next;
+        self.check_activity();
         self.recheck_reply();
         self.recheck_original();
         self.check_chapters();
@@ -1647,6 +1654,12 @@ impl TuiState {
         if self.guide_key(key, modifiers) {
             return None;
         }
+        if self.reading_full_forum() {
+            if modifiers.is_empty() {
+                self.full_forum_key(key);
+            }
+            return None;
+        }
         if self.replying() {
             return self.reply_key(key, modifiers);
         }
@@ -1767,6 +1780,9 @@ impl TuiState {
             if key == KeyCode::Char('o') {
                 return self.open_in_rex();
             }
+            if key == KeyCode::Char('b') {
+                return self.mission_jump_key(key);
+            }
             if compact_reader && matches!(key, KeyCode::Up | KeyCode::Down) {
                 self.detail_reader
                     .wheel(if key == KeyCode::Up { -1 } else { 1 });
@@ -1857,6 +1873,7 @@ impl TuiState {
                     return None;
                 }
                 KeyCode::Char('c') if self.mission_detail => return self.continue_chat(),
+                KeyCode::Char('s') if self.mission_detail => return self.mission_jump_key(key),
                 KeyCode::Char('x') if self.mission_detail => {
                     let mission = self.missions.get(self.mission_selection)?;
                     if self.mission_reading.toggle_result(mission) {
@@ -1874,7 +1891,9 @@ impl TuiState {
                 KeyCode::Char('[') if !self.mission_detail && !self.mission_cursors.is_empty() => {
                     return Some(TuiAction::PreviousMissions);
                 }
-                KeyCode::Char('r') => return Some(TuiAction::LoadMissions),
+                KeyCode::Char('r') => {
+                    return self.mission_jump_key(key).or(Some(TuiAction::LoadMissions));
+                }
                 KeyCode::Char(c @ ('p' | 'w')) => {
                     let mission = self.missions.get(self.mission_selection)?;
                     let (_, _, action) = self

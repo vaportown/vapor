@@ -1,6 +1,26 @@
 {
   "version": 1,
   "cases": {
+    "notification.permission-refusal": {
+      "path": "crates/vapor/src/notification_cli/permission.rs",
+      "before": "Some(\"reject_once\") => Ok(6),",
+      "after": "Some(\"reject_once\") => Ok(0),",
+      "expect": ["notification.permission"],
+      "expectBroken": ["notification.permission"]
+    },
+    "notification.permission-control": {
+      "path": "crates/vapor/src/notification_cli/permission.rs",
+      "before": "fn one_action_one_scope_and_one_bounded_deadline()",
+      "after": "fn one_declaration()",
+      "expect": []
+    },
+    "notification.permission-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Only **Allow once** exits 0.",
+      "after": "Either answer exits 0.",
+      "expect": ["notification.permission"]
+    },
     "mission.idle-threshold": {
       "path": "crates/vapor/src/autopilot.rs",
       "before": "since(started) >= Duration::from_secs(2 * 3600)",
@@ -7666,8 +7686,8 @@
     "docs.replay-walk": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "vlint walk find-session",
-      "after": "vlint walk find-pane",
+      "before": ".tgz vlint walk find-session",
+      "after": ".tgz vlint walk find-pane",
       "expect": ["development.checks", "terminal.replay"]
     },
     "docs.mission-built": {
@@ -8723,7 +8743,7 @@
     },
     "release.gnu-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 27.25",
+      "before": "\"executablesMiB\": 27.5",
       "after": "\"executablesMiB\": 25.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8737,7 +8757,7 @@
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 29.75",
+      "before": "\"executablesMiB\": 30.0",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8772,7 +8792,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.0",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.25",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

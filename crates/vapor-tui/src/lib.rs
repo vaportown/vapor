@@ -389,6 +389,9 @@ where
                 event,
                 Event::Resize(..) | Event::FocusLost | Event::FocusGained
             );
+            if matches!(event, Event::FocusLost | Event::FocusGained) {
+                state.activity_focus(matches!(event, Event::FocusGained));
+            }
             if reflow {
                 state.frame.borrow_mut().clear();
                 state.hover = None;
@@ -398,6 +401,7 @@ where
             for action in handle_event(&mut state, &mut recorder, event, key_releases) {
                 on_tick_or_action(Some(action), &mut state);
             }
+            state.check_activity_focus();
             state.voice_stall(busy.elapsed());
             // A continuous wheel stream must not starve painting. Finish
             // draining voice input before evaluating a held-key deadline.

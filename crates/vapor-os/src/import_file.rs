@@ -36,6 +36,21 @@ pub fn file_version(path: &Path, cap: u64) -> io::Result<FileVersion> {
 }
 
 impl ImportFile {
+    /// Verify the writer's descriptor identity before consuming any bytes.
+    #[cfg(feature = "local-reply")]
+    pub(crate) fn private_version(&self, file: (u64, u64)) -> Option<FileVersion> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.before.nlink() != 1 {
+                return None;
+            }
+        }
+        (crate::private_file::file_identity(&self.before)? == file
+            && crate::private_file::owned_private_regular(&self.file).ok()?)
+        .then(|| FileVersion(self.before.clone()))
+    }
+
     /// The source's size at admission. A successful copy writes exactly this many bytes.
     pub fn byte_len(&self) -> u64 {
         self.before.len()

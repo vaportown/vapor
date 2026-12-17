@@ -14,7 +14,7 @@ use vapor_tui::{
     app::reply::{InputRequest, InputResponse},
 };
 
-async fn input(request: &InputRequest) -> Option<InputResponse> {
+pub(super) async fn input(request: &InputRequest) -> Option<InputResponse> {
     let (method, body) = match request {
         InputRequest::Read(subject) => ("read", serde_json::to_vec(subject)),
         InputRequest::Send(send) => ("send", serde_json::to_vec(send)),
@@ -114,7 +114,7 @@ impl Requests {
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient, local_history_home};
 use vapor_proto::chapters::{AttachmentQuery, AttachmentReport, TurnQuery, TurnReport};
-use vapor_tui::app::original::{Preview, preview_png};
+use vapor_tui::app::original::{Preview, preview_attachment};
 
 async fn history<T: serde::de::DeserializeOwned>(mode: &str, body: serde_json::Value) -> Option<T> {
     let home = local_history_home("Session original").ok()?;
@@ -178,7 +178,7 @@ async fn attachment(query: &AttachmentQuery, save: bool) -> Option<Preview> {
         } else {
             // A valid attachment can exceed the decoder's limits or use
             // another format. Retrying the same bytes cannot change that.
-            Some(preview_png(&request, &report).unwrap_or(Preview::Unsupported))
+            Some(preview_attachment(&request, &report).unwrap_or(Preview::Unsupported))
         }
     })
     .await

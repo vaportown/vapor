@@ -64,6 +64,13 @@ impl SurfaceProjection {
     pub fn receive(&mut self, state: &mut TuiState, bytes: &[u8]) -> Result<SurfaceUpdate, String> {
         let frame: Frame =
             serde_json::from_slice(bytes).map_err(|_| "invalid surface session message")?;
+        if frame.kind == "reconnecting"
+            || (frame.kind == "http"
+                && frame.status != 200
+                && matches!(frame.resource.as_str(), "tasks" | "snapshot"))
+        {
+            state.pause_activity();
+        }
         if matches!(frame.status, 401..=403)
             && matches!(frame.kind.as_str(), "http" | "reconnecting")
         {
@@ -141,6 +148,7 @@ impl SurfaceProjection {
                     return Ok(SurfaceUpdate::Applied);
                 }
                 if frame.started_sequence < self.discarded_through {
+                    state.pause_activity();
                     return Ok(SurfaceUpdate::Refresh);
                 }
                 let replay = self
@@ -158,6 +166,7 @@ impl SurfaceProjection {
                         )?;
                     }
                     state.update_snapshot(next);
+                    state.activity_snapshot(true);
                     return Ok(SurfaceUpdate::Snapshot);
                 } else {
                     let mut next: Vec<TaskRecord> = serde_json::from_value(frame.body)
@@ -170,6 +179,7 @@ impl SurfaceProjection {
                         )?;
                     }
                     state.update_tasks(next);
+                    state.activity_snapshot(false);
                 }
             }
             _ => {}

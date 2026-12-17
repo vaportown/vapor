@@ -13,6 +13,7 @@ pub mod reader;
 #[cfg(test)]
 mod tests;
 mod thread;
+mod title;
 use super::{SessionSource, TuiAction, TuiState};
 use crate::{forum_panel::clean, pointer::WidgetId, scroll, ui::color};
 use crossterm::event::KeyCode as Key;
@@ -66,6 +67,8 @@ pub enum Answer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Control {
     Add,
+    Rename(String, u64),
+    TitleKey(Key),
     ReturnToTurn,
     Toggle,
     Taller,
@@ -75,12 +78,14 @@ pub(crate) enum Control {
     Thread(String),
     Result(String),
     ForumBody,
+    FullForum(Key),
     Citation(Key, citations::Citation),
     ResultCitation(Key, citations::Citation),
     FindKey(Key),
     Docs,
     Custom,
     ReadKey(Key),
+    NoteDetails,
     ReadRow(usize),
     File(String),
     SaveFile,
@@ -107,6 +112,7 @@ pub(crate) struct Shared {
     next: Option<Request>,
     refresh: Option<Instant>,
     selected: usize,
+    title: Option<Box<title::Title>>,
     picker: Option<usize>,
     picker_list: PanelList,
     focused: bool,
@@ -172,6 +178,7 @@ impl PanelList {
     }
 }
 
+// spec[impl app.panel.built-ins+2]
 const APPS: [(App, &str, &str); 7] = [
     (App::Forum, "◉", "Forum"),
     (App::Browser, "◎", "Browser"),
@@ -197,6 +204,10 @@ impl Shared {
 
     fn active(&self) -> Option<&Tab> {
         self.panel.as_ref()?.tabs.get(self.selected)
+    }
+
+    fn empty(&self) -> bool {
+        self.picker.is_none() && self.panel.as_ref().is_some_and(|page| page.tabs.is_empty())
     }
 
     fn changing_tabs(&self) -> bool {
@@ -238,6 +249,7 @@ impl Shared {
 
     fn show(&mut self, index: usize) {
         self.picker = None;
+        self.title = None;
         self.selected = index;
         self.error = None;
         self.forum = Forum::default();
@@ -367,7 +379,9 @@ impl Shared {
     }
 
     fn expanded_height(&self) -> u16 {
-        if self.reader.reviewing() {
+        if self.reader.showing_note_details() {
+            self.height.unwrap_or(10).max(5)
+        } else if self.reader.reviewing() {
             self.height.unwrap_or(9).max(5)
         } else {
             // Keep a line of text between a reader's title and actions.
@@ -449,6 +463,7 @@ impl TuiState {
 
     fn panel_ready_for_reference(&self) -> bool {
         self.owns_panel()
+            && self.panel.title.is_none()
             && self.panel.return_to_turn.is_none()
             && self.panel.panel.is_some()
             && !self.panel.reader.editing()
@@ -529,6 +544,8 @@ impl TuiState {
         }
         let request = if let Some(next) = panel.next.take() {
             next
+        } else if panel.title.is_some() {
+            return None;
         } else if let Some(refresh) = panel.take_link_refresh() {
             refresh
         } else if panel.return_to_turn.is_some() {
@@ -595,9 +612,19 @@ impl TuiState {
                         .is_none_or(|old| page.revision >= old.revision)
                     && !matches!(&**request,Request::Set(edit) if page.revision<=edit.revision) =>
             {
-                panel.receive(page, matches!(&**request, Request::Set(_)), replying);
-                panel.refresh_reading();
+                let renaming = panel.title.is_some();
+                panel.receive(
+                    page,
+                    !renaming && matches!(&**request, Request::Set(_)),
+                    replying,
+                );
+                if renaming {
+                    panel.check_title();
+                } else {
+                    panel.refresh_reading();
+                }
             }
+            (Request::Set(_), _) if panel.title.is_some() => panel.check_saved_title(),
             (
                 Request::Forum {
                     project,
@@ -649,6 +676,7 @@ impl TuiState {
                 panel.forum = Forum::default();
                 panel.picker = None;
                 panel.panel = None;
+                panel.title = None;
                 panel.reader = reader::Reader::default();
                 panel.files = files::Files::default();
                 panel.custom = None;
@@ -692,6 +720,27 @@ impl TuiState {
 
     pub(crate) fn panel_control(&mut self, control: Control) -> Option<TuiAction> {
         if !self.owns_panel() {
+            return None;
+        }
+        if let Control::TitleKey(key) = control {
+            self.title_key(key, crossterm::event::KeyModifiers::empty());
+            return None;
+        }
+        if self.panel.title.is_some() {
+            return None;
+        }
+        if let Control::FullForum(key) = control {
+            if key == Key::Char('f') {
+                self.open_full_forum();
+            }
+            return None;
+        }
+        if control == Control::NoteDetails {
+            self.toggle_note_details();
+            return None;
+        }
+        if matches!(control, Control::Rename(..)) {
+            self.begin_title(control);
             return None;
         }
         if let Control::ResultCitation(key, chip) = &control {
@@ -842,6 +891,16 @@ impl TuiState {
         if !self.owns_panel() {
             return None;
         }
+        if key == Key::Char('f') && self.panel.active().is_some_and(|tab| tab.app == App::Forum) {
+            self.open_full_forum();
+            return None;
+        }
+        if key == Key::F(2)
+            && let Some(control) = self.rename_control()
+        {
+            self.begin_title(control);
+            return None;
+        }
         if self.panel.return_to_turn.is_some() && matches!(key, Key::Char('b' | 'v')) {
             self.panel.restore_turn();
             return None;
@@ -853,6 +912,10 @@ impl TuiState {
             self.panel.picker = None;
             self.panel.focused = !self.panel.focused;
             self.panel.collapsed = false;
+            return None;
+        }
+        if key == Key::Char('d') && self.panel.active().is_some_and(|tab| tab.app == App::Notes) {
+            self.toggle_note_details();
             return None;
         }
         let panel = &mut self.panel;
@@ -1054,9 +1117,13 @@ impl TuiState {
             return area;
         }
         let panel = &self.panel;
+        if let Some(title) = &panel.title {
+            return self.title_area(frame, area, title);
+        }
         let tabs = panel.panel.as_ref().map_or(&[][..], |p| p.tabs.as_slice());
+        // spec[impl field.agent.visibility+2]
         let open = panel.picker.is_some() || tabs.iter().any(|t| t.pinned) || panel.focused;
-        let desired = if !open {
+        let desired = if !open || panel.empty() {
             1
         } else if panel.collapsed {
             2
@@ -1102,7 +1169,13 @@ impl TuiState {
         let room = add.x - area.x;
         if let Some(text) = panel.error {
             frame.render_widget(Line::styled(text, muted), Rect::new(x, area.y, room, 1));
+        } else if panel.empty() && panel.focused {
+            frame.render_widget(
+                Line::styled("No tabs", muted),
+                Rect::new(x, area.y, room, 1),
+            );
         } else if !tabs.is_empty() && open {
+            // spec[impl field.tab.several]
             let width = (room / (tabs.len() as u16).min((room / 11).max(1))).clamp(1, 20);
             let slots = (room / width).max(1) as usize;
             let start = panel.selected.saturating_add(1).saturating_sub(slots);
@@ -1148,7 +1221,20 @@ impl TuiState {
                     false,
                 );
             }
-            if area.width >= 24
+            let mut offset = 16;
+            if area.width >= 25
+                && let Some(control) = self.rename_control()
+            {
+                self.panel_item(
+                    frame,
+                    Rect::new(area.x + offset, y, 9, 1),
+                    control,
+                    "F2 Rename",
+                    false,
+                );
+                offset += 10;
+            }
+            if area.width >= offset + 8
                 && panel.return_to_turn.is_none()
                 && !self.replying()
                 && !panel.reader.editing()
@@ -1156,7 +1242,7 @@ impl TuiState {
             {
                 frame.render_widget(
                     Line::styled(if panel.focused { "Esc back" } else { "v Tabs" }, muted),
-                    Rect::new(area.x + 16, y, area.width - 16, 1),
+                    Rect::new(area.x + offset, y, area.width - offset, 1),
                 );
             }
         }
@@ -1167,6 +1253,7 @@ impl TuiState {
                 .visible
                 .set(usize::from(body.height.saturating_sub(1).max(1)));
             if let Some(index) = panel.picker {
+                // spec[impl app.panel.discovery] spec[impl app.panel.vocabulary]
                 self.frame.borrow_mut().app_choice = Some(index);
                 let rows = usize::from(body.height.saturating_sub(1).max(1));
                 let start = panel.picker_list.reveal(index, APPS.len(), rows);

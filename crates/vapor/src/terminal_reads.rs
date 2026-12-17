@@ -4,6 +4,8 @@
 //! Keep daemon waits off the terminal thread. Only the terminal may change
 //! selection, install a page, or assign an image slot.
 
+mod activity;
+
 use crate::{VaporClient, surface_session::FeedStatus};
 use std::collections::BTreeMap;
 use tokio::{runtime::Handle, sync::oneshot};
@@ -113,6 +115,7 @@ struct Opening {
 #[derive(Default)]
 pub(crate) struct TerminalReads {
     opening: Option<Opening>,
+    activity: activity::Activity,
     tasks: Read<Vec<TaskRecord>>,
     snapshot: Read<PoolSnapshot>,
     probe: Read<PoolSnapshot>,
@@ -170,6 +173,10 @@ impl TerminalReads {
             };
         }
         self.opening = None;
+    }
+
+    pub(crate) fn activity(&mut self, state: &mut TuiState, host: &str, handle: &Handle) {
+        self.activity.start(state, host, handle);
     }
 
     /// Reads started before a launch cannot describe the newly selected row
@@ -377,6 +384,7 @@ impl TerminalReads {
         handle: &Handle,
         status: FeedStatus,
     ) -> bool {
+        self.activity.collect(state, status == FeedStatus::Active);
         if status == FeedStatus::Denied {
             if let Some(pending) = &self.opening
                 && state.status_message == pending.notice

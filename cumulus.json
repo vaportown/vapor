@@ -2290,12 +2290,12 @@
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 21.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 27.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 27.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 22.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 29.75},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 30.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 18.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 24.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 16.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 16.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.5},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.25},
         {"path": "crates/vapor/tests/release_limits.rs"},
@@ -2316,7 +2316,7 @@
       "maxAgeDays": 365,
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 9.0},
+        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 9.25},
         {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 12.25},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},
@@ -2947,11 +2947,26 @@
       "terms": ["Uppercase `W`", "Lowercase `w`", "Move through its observations"],
       "review": "Follow the Forum and Mission keyboard paths. In inspect-workflow and steer-mission, check the link list, step, example, return, and withdrawn link. Verify the close key and the controls after a resize."
     },
+    "notification.permission": {
+      "maxAgeDays": 90,
+      "statement": "Outside a Mission, a session can ask for permission for one action. Only the matching, unexpired Allow once answer exits 0. Each invocation opens a fresh request and leaves the terminal and approval settings alone.",
+      "sources": [
+        {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "pub async fn run_ask(args: &[String]) -> Result<i32, String> {", "end": "return permission::run(&permission::Ask::parse(args)?).await;"}},
+        {"path": "crates/vapor/src/notification_cli/permission.rs", "range": {"start": "impl Ask {", "end": "#[cfg(test)]"}},
+        {"path": "crates/vapor/src/notification_cli/permission.rs", "line": "Some(\"reject_once\") => Ok(6),"},
+        {"path": "crates/vapord/src/notifications_v2.rs", "line": "Writer::Session { session } => Some(session.as_str()),"},
+        {"path": "crates/vapord/src/panel.rs", "line": ".is_some_and(|session| hint.as_bytes() == session.as_bytes()))"}
+      ],
+      "mentions": ["vapor ask --permission"],
+      "review": "Run the session approval fixture with a private host. Compare the host, session, record, and deadline across mismatched identities, expiry, rejection, and approval. Check that an interruption cannot issue a second request or type a key."
+    },
     "mission.private": {
       "maxAgeDays": 90,
       "statement": "A Mission pass can ask for a private reply without waiting. Omit choices for text or provide at least two options. An active Mission can save that request in its checkpoint. The next eligible wrapper receives the answer or expiry. Approval requests in that pass go to the person.",
       "scope": "Typed replies, deadlines, and private approvals. A pause before the checkpoint can prevent the host from saving this wait. An answer cannot override pause, fuel limits, or a change to the brief.",
       "sources": [
+        {"path": "crates/vapor/src/guide.md", "contains": "asks the person and waits"},
+        {"path": "crates/vapor/src/guide.md", "contains": "For a private reply, run"},
         {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "fn ask(args: &[String]) -> Result<Plan, String> {", "end": "Ok(Plan::Ask(body, wait))"}},
         {"path": "crates/vapor/src/notification_cli.rs", "range": {"start": "Plan::Ask(body, wait) => {", "end": "let id = record[\"id\"].as_str().ok_or(\"The daemon named no record.\")?;"}},
         {"path": "crates/vapor-store/src/notifications.rs", "range": {"start": "let mut response = json!({ \"notification\": row.view(), \"opened\": opened });", "end": "remember(conn, &w, \"open\", &row.id, &response)?;"}},
@@ -2996,9 +3011,8 @@
         {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"missions/request_wait.sql\"),"},
         {"path": "crates/vapor-store/src/schema_inputs.rs", "line": "include_str!(\"missions.sql\"),"}
       ],
+      "mentions": ["asks the person and waits", "For a private reply, run"],
       "targets": [
-        {"path": "crates/vapor/src/guide.md", "quote": "asks the person and waits", "context": "line"},
-        {"path": "crates/vapor/src/guide.md", "quote": "For a private reply, run", "context": "line"},
         {"path": "docs/missions.md", "quote": "| When you answer privately on the host", "context": "line"},
         {"path": "docs/missions.md", "quote": "Use a private question for a local detail", "context": "line"},
         {"path": "docs/missions.md", "quote": "An answer or expiry makes the Mission eligible", "context": "line"},

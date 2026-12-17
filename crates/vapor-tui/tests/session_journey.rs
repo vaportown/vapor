@@ -4,10 +4,16 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/forum_full.rs"]
+mod forum_full;
 #[path = "documents/generated_summary.rs"]
 mod generated_summary;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/mission_sessions.rs"]
+mod mission_sessions;
+#[path = "documents/note_details.rs"]
+mod note_details;
 #[path = "documents/reading_chips.rs"]
 mod reading_chips;
 #[path = "documents/scrolling.rs"]
@@ -15,6 +21,8 @@ mod scrolling;
 #[path = "documents/session_list.rs"]
 mod session_list;
 mod support;
+#[path = "documents/tab_titles.rs"]
+mod tab_titles;
 use std::time::{Duration, Instant};
 use support::checkpoint;
 use vapor_proto::{AttentionKind, PoolSnapshot, TaskAttention, TaskRecord};
@@ -2110,14 +2118,7 @@ fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     assert!(bottom.contains("```"), "{bottom}");
     state.handle_key(KeyCode::Tab);
     assert!(screen(&state, 72, 20).contains("Result: Passed"));
-    let sketch = r#"```vapor-sketch
-{"layout":"sketch","id":"meeting","width":740,"height":218,"ariaLabel":"Review the draft before saving it to a session.",
-"items":[{"kind":"box","x":44,"y":54,"width":214,"height":90,"copies":2,"text":"Draft"},
-{"kind":"arrow","points":[[284,99],[430,99]]},
-{"kind":"label","x":356,"y":58,"size":26,"text":"Review"},
-{"kind":"pill","x":462,"y":54,"width":245,"height":90,"color":"purple","text":"Notes"}]}
-```"#;
-    state.set_forum_page(Some(page("illustration", sketch)));
+    state.set_forum_page(Some(page("illustration", forum_full::SKETCH)));
     let picture = support::sized_surface(110, 38, "forum-sketch.svg", |frame| {
         ui::draw_frame(frame, &state)
     });
@@ -4989,7 +4990,7 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
 }
 
 // spec[verify field.panel.above-title] spec[verify field.panel.height]
-// spec[verify app.panel.discovery]
+// spec[verify app.panel.discovery] spec[verify field.agent.visibility+2]
 #[test]
 fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     use vapor_proto::panel::{App, Panel, Tab};
@@ -5079,7 +5080,9 @@ fn launch_pinned_panel_follows_its_owner_and_recovers_from_stale_edits() {
     click_label(&mut state, &wide, "Collapse");
     let folded = checkpoint(&state, 134, "panel-collapse.svg");
     assert!(
-        folded.contains("Expand") && !folded.contains("Ready for review."),
+        folded.contains("Expand")
+            && folded.contains("New take")
+            && !folded.contains("Ready for review."),
         "{folded}"
     );
     click_label(&mut state, &folded, "+ Apps");
@@ -5950,8 +5953,7 @@ fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
     state.handle_key(KeyCode::Char('v'));
     let unfocused = checkpoint(&state, 30, "personal-note-pinned.svg");
     assert!(
-        unfocused.contains("Meeting")
-            && unfocused.contains("Note")
+        unfocused.contains("Meeting   Note")
             && !unfocused.contains("w Note")
             && !unfocused.contains("n Meeting"),
         "{unfocused}"
@@ -6981,6 +6983,7 @@ fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
     for line in ["Night Bus", "Model A", "1.0 MiB", "Play", "Project", "WAV"] {
         assert!(ready.contains(line), "{ready}");
     }
+    assert!(ready.contains("Play       Project   WAV"), "{ready}");
     for hint in ["Enter play", "s Project", "w WAV"] {
         assert!(!ready.contains(hint), "{ready}");
     }
@@ -7115,6 +7118,7 @@ fn forum_panel_at_minimum_height_keeps_the_selected_match_visible() {
     assert_eq!(state.panel_request(now, true).as_deref(), Some(&*opened));
 }
 
+// spec[verify forum.page.search]
 #[test]
 fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     use vapor_proto::{
@@ -7331,14 +7335,47 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     );
     assert!(detail.contains("l Links · p2 · Harbor"), "{detail}");
     assert!(state.panel_request(now, true).is_none());
+    state.set_terminal_width(30);
+    let narrow = checkpoint(&state, 30, "forum-match-narrow.svg");
+    assert!(
+        narrow.contains("Esc back / Edit m Text f Full") && narrow.contains("Quiet cove"),
+        "{narrow}"
+    );
+    click_label(&mut state, &narrow, "f Full");
+    state.set_terminal_width(54);
+    let full = checkpoint(&state, 54, "forum-match-full.svg");
+    assert!(
+        full.contains("Quiet cove by the lighthouse.")
+            && full.contains("Tab Source")
+            && !full.contains("Reply to session"),
+        "{full}"
+    );
+    let read_map = |state: &mut TuiState| {
+        reading_reply(state, now, "/v1/links/read", |query| {
+            assert_eq!(query["id"], "33333333333333333333333333333333");
+            Some(serde_json::json!({
+                "id":query["id"],"url":"https://example.org/harbor.pdf","title":"Harbor",
+                "format":"pdf","summary":"","markdown":"Cover\u{c}Cove map","kept":true,"revision":1
+            }))
+        })
+    };
+    assert!(full.contains("l Links · p2 · Harbor"), "{full}");
+    state.handle_key(KeyCode::Char('l'));
+    read_map(&mut state);
+    let opened = checkpoint(&state, 54, "forum-match-pdf.svg");
+    assert!(
+        opened.contains("Cove map") && opened.contains("b Back") && !opened.contains("Cover"),
+        "{opened}"
+    );
+    state.handle_key(KeyCode::Char('b'));
+    assert_eq!(checkpoint(&state, 54, "forum-match-restored.svg"), full);
+    state.handle_key(KeyCode::End);
+    state.handle_key(KeyCode::PageDown);
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &full, "Esc Back");
+    assert_eq!(checkpoint(&state, 54, "forum-match-back.svg"), detail);
     click_label(&mut state, &detail, "l Links");
-    reading_reply(&mut state, now, "/v1/links/read", |query| {
-        assert_eq!(query["id"], "33333333333333333333333333333333");
-        Some(serde_json::json!({
-            "id":query["id"],"url":"https://example.org/harbor.pdf","title":"Harbor",
-            "format":"pdf","summary":"","markdown":"Cover\u{c}Cove map","kept":true,"revision":1
-        }))
-    });
+    read_map(&mut state);
     let map = checkpoint(&state, 54, "forum-citation-pdf.svg");
     assert!(map.contains("Cove map") && !map.contains("Cover"), "{map}");
     state.set_terminal_width(30);

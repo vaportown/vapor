@@ -125,9 +125,11 @@ pub(crate) struct Original {
     index: usize,
     files: Vec<String>,
     file_index: usize,
+    diagram_reading: RefCell<Reading>,
     readings: Vec<vapor_library::references::Chip>,
     reading_index: usize,
     media: Option<Arc<AttachmentQuery>>,
+    saving: bool,
     preview: Option<Arc<Preview>>,
 }
 
@@ -142,12 +144,34 @@ pub enum Preview {
         pixels: tiny_skia::Pixmap,
         image: KittyImage,
     },
+    Diagram(Box<diagram::Diagram>),
     Saved(String),
     Unsupported,
     Missing,
 }
 
+mod diagram;
 mod raster;
+
+/// The host verifies the bytes against their source. Recheck the exact turn,
+/// source revision, and attachment ID before decoding them in the worker.
+// spec[impl summary.media.render] spec[impl summary.media.context]
+pub fn preview_attachment(query: &AttachmentQuery, report: &AttachmentReport) -> Option<Preview> {
+    use base64::Engine;
+    if report.kind != "diagram" {
+        return preview_png(query, report);
+    }
+    if !query.accepts(report)
+        || report.base64.len() > vapor_proto::chapters::MAX_ORIGINAL_BYTES.div_ceil(3) * 4
+    {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&report.base64)
+        .ok()?;
+    let drawing = diagram::Diagram::decode(&report.media_type, &bytes)?;
+    Some(Preview::Diagram(Box::new(drawing)))
+}
 
 /// Decode outside the terminal loop. Only bounded, freshly encoded pixels
 /// reach the terminal, never the original byte stream or an untrusted URI.
@@ -213,6 +237,21 @@ fn referenced_files(text: &str) -> Vec<String> {
 }
 
 impl Original {
+    fn diagram(&self) -> Option<&diagram::Diagram> {
+        match self.preview.as_deref()? {
+            Preview::Diagram(diagram) => Some(diagram),
+            _ => None,
+        }
+    }
+
+    fn active_reader(&self) -> &RefCell<Reading> {
+        if self.diagram().is_some() {
+            &self.diagram_reading
+        } else {
+            &self.reading
+        }
+    }
+
     fn fetch(&mut self, save: bool) -> Option<TuiAction> {
         let report = self.report.as_ref()?;
         let item = report.attachments.get(self.index)?;
@@ -221,6 +260,7 @@ impl Original {
                 .attachment(report.source_revision.clone(), item.id.clone()),
         );
         self.media = Some(Arc::clone(&request));
+        self.saving = save;
         self.preview = None;
         Some(TuiAction::ReadAttachment { request, save })
     }
@@ -284,6 +324,11 @@ impl TuiState {
             .then_some(reading)
     }
 
+    pub(super) fn viewing_diagram(&self) -> bool {
+        self.current_original()
+            .is_some_and(|o| o.diagram().is_some())
+    }
+
     pub(super) fn recheck_original(&mut self) {
         if self.original.is_some() && self.current_original().is_none() {
             self.close_original();
@@ -322,9 +367,11 @@ impl TuiState {
             index: 0,
             files: Vec::new(),
             file_index: 0,
+            diagram_reading: Default::default(),
             readings: Vec::new(),
             reading_index: 0,
             media: None,
+            saving: false,
             preview: None,
         });
         Some(TuiAction::ReadOriginal(query))
@@ -360,6 +407,13 @@ impl TuiState {
     pub(crate) fn original_key(&mut self, key: Key) -> Option<TuiAction> {
         self.recheck_original();
         if key == Key::Esc {
+            if let Some(original) = self.original.as_mut()
+                && original.diagram().is_some()
+            {
+                original.preview = None;
+                self.frame.borrow_mut().clear();
+                return None;
+            }
             self.close_original();
             return None;
         }
@@ -368,7 +422,9 @@ impl TuiState {
             return self.retry_original(&shown);
         }
         let original = self.original.as_mut()?;
-        if let Some(id) = original.files.get(original.file_index) {
+        if original.diagram().is_none()
+            && let Some(id) = original.files.get(original.file_index)
+        {
             if key == Key::Char('f') {
                 let id = id.clone();
                 self.pin_referenced_file(id);
@@ -416,12 +472,17 @@ impl TuiState {
                     original.preview = None;
                     return None;
                 }
+                Key::Char('m') if original.diagram().is_some() => {
+                    original.preview = None;
+                    self.frame.borrow_mut().clear();
+                    return None;
+                }
                 Key::Char('m') if original.media.is_none() => return original.fetch(false),
                 Key::Char('s') if original.media.is_none() => return original.fetch(true),
                 _ => {}
             }
         }
-        original.reading.borrow_mut().key(key);
+        original.active_reader().borrow_mut().key(key);
         None
     }
 
@@ -454,7 +515,9 @@ impl TuiState {
                 .is_some_and(|q| Arc::ptr_eq(q, query))
         {
             reading.media = None;
+            reading.diagram_reading = Default::default();
             reading.preview = Some(Arc::new(preview));
+            self.frame.borrow_mut().clear();
         }
     }
 
@@ -557,14 +620,21 @@ impl TuiState {
             let compact = area.width < 32;
             let gap = if compact { " " } else { "  " };
             let next = if compact { "[]" } else { "[] Next" };
-            let save = if item.kind != "image" && matches!(preview, Some(Preview::Missing)) {
+            let diagram = item.kind == "diagram";
+            let missing = matches!(preview, Some(Preview::Missing));
+            let save = if missing
+                && reading.saving
+                && (!(diagram || item.kind == "image") || area.width >= 24)
+            {
                 "s Retry save"
             } else if compact {
                 "s Save"
             } else {
                 "s Save copy"
             };
-            let open = if matches!(preview, Some(Preview::Missing)) {
+            let open = if reading.diagram().is_some() {
+                "m Back"
+            } else if missing && !reading.saving {
                 "m Retry"
             } else if compact {
                 "m View"
@@ -586,11 +656,10 @@ impl TuiState {
                 }
                 Some(Preview::Image { .. }) => save.to_owned(),
                 Some(Preview::Saved(path)) => crate::forum_panel::clean(path, false),
+                _ if reading.media.is_some() && reading.saving => "Saving copy…".to_owned(),
                 _ if reading.media.is_some() => "Opening attachment…".to_owned(),
-                // Only still images have a terminal decoder. Always leave
-                // enough room for the explicit save action on narrow screens.
                 Some(Preview::Unsupported) => format!("{save}{gap}No preview"),
-                _ if item.kind != "image" => save.to_owned(),
+                _ if item.kind != "image" && !diagram => save.to_owned(),
                 _ => format!("{open}{gap}{save}"),
             };
             let controls = if count > 1 {
@@ -634,6 +703,18 @@ impl TuiState {
                 area.y += 1;
                 area.height -= 1;
             }
+        }
+        if let Some(diagram) = reading.diagram() {
+            let area = diagram.draw(self, frame, area);
+            self.record(area, WidgetId::Original);
+            reading.diagram_reading.borrow_mut().draw_scrollable(
+                self,
+                frame,
+                crate::scroll::Pane::Original,
+                area,
+                &diagram.body,
+            );
+            return true;
         }
         if area.height >= 2
             && area.width >= 12
@@ -706,7 +787,7 @@ impl TuiState {
 
     pub(crate) fn seek_original(&self, offset: usize) {
         if let Some(reading) = self.current_original() {
-            reading.reading.borrow_mut().seek(offset);
+            reading.active_reader().borrow_mut().seek(offset);
         }
     }
 
@@ -720,11 +801,17 @@ impl TuiState {
     }
 
     pub(crate) fn attachment_overlay(&self, out: &mut Overlay) {
-        if let Some(rect) = self.frame.borrow().attachment
-            && let Some(Preview::Image { image, .. }) =
-                self.current_original().and_then(|o| o.preview.as_deref())
-        {
-            out.place(image, rect);
+        let Some(rect) = self.frame.borrow().attachment else {
+            return;
+        };
+        match self.current_original().and_then(|o| o.preview.as_deref()) {
+            Some(Preview::Image { image, .. }) => out.place(image, rect),
+            Some(Preview::Diagram(diagram)) => {
+                if let Some(image) = diagram.overlay() {
+                    out.place(image, rect);
+                }
+            }
+            _ => {}
         }
     }
 }

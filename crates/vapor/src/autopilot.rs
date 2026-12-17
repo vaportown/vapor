@@ -974,8 +974,19 @@ fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
     parts.next().is_none()
 }
 
+pub(crate) fn tool_activity(kind: vapor_core::activity::ToolKind) -> LiveActivity {
+    use vapor_core::activity::ToolKind;
+    match kind {
+        ToolKind::Read => LiveActivity::ReadingFiles,
+        ToolKind::Edit | ToolKind::Move | ToolKind::Delete => LiveActivity::EditingFiles,
+        ToolKind::Execute => LiveActivity::RunningCommands,
+        ToolKind::Search | ToolKind::Fetch => LiveActivity::Searching,
+        _ => LiveActivity::CallingTools,
+    }
+}
+
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
-    use vapor_core::activity::{Client, ToolKind, kind_of};
+    use vapor_core::activity::{Client, kind_of};
     use vapor_proto::ProviderKind;
     let client = match provider {
         ProviderKind::Claude => Client::ClaudeCode,
@@ -1047,13 +1058,7 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
         }
         if let Some((name, _)) = label.split_once('(') {
             return match kind_of(client, name.trim_end()) {
-                Some(ToolKind::Read) => LiveActivity::ReadingFiles,
-                Some(ToolKind::Edit | ToolKind::Move | ToolKind::Delete) => {
-                    LiveActivity::EditingFiles
-                }
-                Some(ToolKind::Execute) => LiveActivity::RunningCommands,
-                Some(ToolKind::Search | ToolKind::Fetch) => LiveActivity::Searching,
-                Some(_) => LiveActivity::CallingTools,
+                Some(kind) => tool_activity(kind),
                 None if name.starts_with("mcp__") => LiveActivity::CallingTools,
                 None => LiveActivity::Working,
             };

@@ -9,7 +9,7 @@ use serde_json::{from_str, from_value, json};
 use std::sync::Arc;
 use vapor_proto::{HostId, NATIVE_SESSION_FACET, ProviderKind, SessionId};
 
-// spec[verify summary.reader.disclosure] spec[verify summary.media.render]
+// spec[verify summary.reader.disclosure] spec[verify summary.media.render] spec[verify summary.media.context]
 #[test]
 fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
     let mut replies: serde_json::Value = from_str(include_str!("generated-summary.json")).unwrap();
@@ -97,6 +97,126 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
             && !last.contains("Private"),
         "{last}"
     );
+    assert!(last.contains("m Preview"), "{last}");
+    let Some(TuiAction::ReadAttachment {
+        request: diagram,
+        save: false,
+    }) = state.handle_key(Key::Char('m'))
+    else {
+        panic!()
+    };
+    let media = from_value(replies["media"].clone()).unwrap();
+    assert!(diagram.accepts(&media));
+    let mut wrong = media.clone();
+    wrong.source_revision = "f".repeat(64);
+    use vapor_tui::{GraphicsMode, app::original::preview_attachment, ui};
+    assert!(preview_attachment(&diagram, &wrong).is_none());
+    let mut gone = state.clone();
+    gone.handle_key(Key::Char(']'));
+    gone.finish_attachment(&diagram, preview_attachment(&diagram, &media).unwrap());
+    let retired = checkpoint(&gone, 110, "generated-late-diagram.svg");
+    assert!(
+        retired.contains("S01") && !retired.contains("Private"),
+        "{retired}"
+    );
+    state.finish_attachment(&diagram, vapor_tui::app::original::Preview::Missing);
+    state.set_terminal_width(30);
+    let retry = checkpoint(&state, 30, "generated-diagram-retry.svg");
+    assert!(
+        retry.contains("m Retry") && retry.contains("s Save") && !retry.contains("Retry save"),
+        "{retry}"
+    );
+    let Some(TuiAction::ReadAttachment {
+        request: fresh,
+        save: false,
+    }) = activate_label(&mut state, &retry, "m Retry")
+    else {
+        panic!()
+    };
+    assert_eq!(diagram, fresh);
+    assert!(!Arc::ptr_eq(&diagram, &fresh));
+    assert!(activate_label(&mut state, &retry, "m Retry").is_none());
+    state.finish_attachment(&diagram, preview_attachment(&diagram, &media).unwrap());
+    let waiting = checkpoint(&state, 30, "generated-diagram-waiting.svg");
+    assert!(
+        waiting.contains("Opening attachment") && !waiting.contains("Private"),
+        "{waiting}"
+    );
+    state.finish_attachment(&fresh, preview_attachment(&fresh, &media).unwrap());
+    state.graphics_mode = GraphicsMode::KittyGraphics;
+    let native = checkpoint(&state, 30, "generated-diagram-kitty.svg");
+    assert!(
+        native.contains("S32")
+            && native.contains("Private")
+            && native.contains("N32")
+            && native.contains("m Back")
+            && native.contains("s Save"),
+        "{native}"
+    );
+    let bounds = ratatui::layout::Rect::new(0, 0, 30, 22);
+    let commands = ui::render_kitty_overlay(&state, bounds).unwrap();
+    assert!(
+        commands.contains("a=T,f=100")
+            && !commands.contains(&media.base64)
+            && !commands.contains("Private")
+    );
+    // The Kitty stream must carry visible geometry and leave the native
+    // text cells clear. Cell-only screenshots cannot catch an opaque raster.
+    use base64::Engine;
+    let encoded: String = commands
+        .split("\x1b_G")
+        .skip(1)
+        .filter_map(|part| part.split_once(';')?.1.split_once('\x1b').map(|p| p.0))
+        .collect();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    let chart = tiny_skia::Pixmap::decode_png(&png).unwrap();
+    assert_eq!((chart.width(), chart.height()), (210, 60));
+    assert!(chart.pixel(40, 10).unwrap().alpha() > 0);
+    assert!(chart.pixel(120, 30).unwrap().alpha() > 0);
+    assert_eq!(chart.pixel(40, 30).unwrap().alpha(), 0);
+    let mut withdrawn = state.clone();
+    withdrawn.clear_session_summaries();
+    assert!(ui::render_kitty_overlay(&withdrawn, bounds).is_none());
+    withdrawn.finish_attachment(&fresh, preview_attachment(&fresh, &media).unwrap());
+    let private = checkpoint(&withdrawn, 30, "generated-diagram-withdrawn.svg");
+    assert!(
+        !private.contains("S32") && !private.contains("Private") && !private.contains("Mermaid"),
+        "{private}"
+    );
+    // Returning to the session list paints its provider mark. The diagram's
+    // image id must be absent even if the late response was valid.
+    let image_id = commands
+        .split_once(",i=")
+        .unwrap()
+        .1
+        .split(',')
+        .next()
+        .unwrap();
+    let icons = ui::render_kitty_overlay(&withdrawn, bounds).unwrap_or_default();
+    assert!(!icons.contains(&format!(",i={image_id},")));
+    state.no_color = true;
+    let text = checkpoint(&state, 30, "generated-diagram-text.svg");
+    assert!(
+        text.contains("│ Private │──→│ N32 │")
+            && text.contains("Private-->N32")
+            && !text.contains("Reviewed the"),
+        "{text}"
+    );
+    assert!(ui::render_kitty_overlay(&state, bounds).is_none());
+    state.graphics_mode = GraphicsMode::UnicodeTruecolor;
+    state.no_color = false;
+    assert_eq!(
+        checkpoint(&state, 30, "generated-diagram-unicode.svg"),
+        text
+    );
+    activate_label(&mut state, &text, "m Back");
+    state.set_terminal_width(110);
+    assert_eq!(
+        checkpoint(&state, 110, "generated-diagram-return.svg"),
+        last
+    );
     let Some(TuiAction::ReadAttachment {
         request,
         save: true,
@@ -109,7 +229,7 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
     state.set_terminal_width(30);
     let missing = checkpoint(&state, 30, "generated-missing.svg");
     assert!(
-        missing.contains("s Retry save") && missing.contains("S32"),
+        missing.contains("s Retry save") && missing.contains("S32") && missing.contains("m View"),
         "{missing}"
     );
     state.handle_key(Key::Char(']'));

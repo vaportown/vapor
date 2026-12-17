@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Cumulus 0.18.0 linked field.evidence to the guide and the host validator for one to eight observations. The accepted one-trail statement matched the index. In a disposable copy changing only the lock to dc685c7 passed the local scan but both --verify-pin and the historical check rejected it. Both guides and justfile use vlint 0.10.0. Ran the recipe body with Bash for all 22 terminal goals and for two named goals. An unknown goal failed. Inspected the four search and recovery checkpoints.",
-    "fingerprint": "bad4f5db90895363343c484465b812f7796dbff9a8676970e464ae9a483cf6e6"
+    "evidence": "Cumulus 0.18.0 traced field.evidence to docs/field-memory.md and verified the one-to-eight limit in vapor-store/src/field_memory.rs. The one-trail wording and accepted status match .spec/index.json. Substituting dc685c7 in a disposable copy passed the local scan and failed both --verify-pin and the historical gate. Both agent guides and justfile use vlint 0.10.0. Ran the Bash recipe body for all 22 terminal goals, for two named goals and with an invalid goal. Verified the four search and recovery screens.",
+    "fingerprint": "1bdd3474465c9914f4a5a81c27689027d652b7ab8282702ac303db898be12b6a"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -380,8 +380,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed pass_prompt and both mailbox paths against 2e44e386. The daemon test withheld the answer from the shared prompt, excluded previews on a private wait and omitted the summary request on resumption. Store tests exercised withdrawal, forgotten text, late expiry, unrelated signals and exactly one eligible successor.",
-    "fingerprint": "540a5d5cf4fbd936529896a2564c3b66d87598b9d1bf90be0f656f8c34279fce"
+    "evidence": "At 10165c3d the same six passages cover private delivery, with both guide phrases required. The daemon and store checks recorded at 2e44e386 cover redaction, withdrawal, expiry, forgotten text, and one eligible successor. Both private approval tests and the prewarm guard passed. The one-time permission command excludes Mission run identities.",
+    "fingerprint": "121b56b1deb1b11cd15e53f98fcea6de4c438c348976e067a764907f17e0f1ed"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -446,8 +446,14 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On the combined 0.7.52 tree, two store tests and six host tests covered replaying and removing a 32000-line transcript, metadata-only lists and wrong subjects. Personal writing captured only on first save. A mixed transcript and body failed. Meeting links stayed private. A session could neither list nor read the private link. Local authorization gates list, read and save. The 30-column journey kept the draft through a lost receipt and ignored F2 in a personal note. Opening a Links chip and returning preserved the turn, scroll position and draft. An address mismatch withheld content.",
-    "fingerprint": "03ee7a8dc5d9db01695b0f2a967dd4ebb5cdb3df9ad48a6723e2124de0d3cece"
+    "evidence": "The isolated 0.7.56 host and CLI with pinned Trail passed test-mission-lifecycle.py including test-panel-readers.py. A 7300-second transcript survived an exact retry. Metadata omitted the transcript and the tab used Meeting plus the note ID. A wrong host or session failed, and reading after removal returned 404. In a disposable home VAPOR_SESSION_ID blocked all five notes commands before transport. Checked the terminal Notes detail and library paths in the combined replay.",
+    "fingerprint": "49631ff2ee95016d617b5576a7e48dc80a9cd1c169be96766b6708bba79d4c01"
+  },
+  "notification.permission": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "In test-session-approval.py the 0.7.56 CLI, isolated host and synthetic wrapper verified expiry, Allow once, interruption and Reject once with distinct host and session bound records. An altered version failed with 409, the interrupted call left no typed input, and a later verdict did not create a second request. The compatibility run against 0.7.54 accepted the same form. Only Allow once returns 0.",
+    "fingerprint": "310488ffaedaaae657362baa61e33939c7c3253679d0047ad06b78cf920fadab"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -500,14 +506,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50082072997 measured 18,645,336 runtime bytes and 25,557,936 installed bytes on Linux ARM64 musl. Confirmed installed caps match #613 for all targets, matched the guide, accepted each exact runtime, installed and Trail ceiling, and separately rejected one byte over each cap for all four targets.",
-    "fingerprint": "d29c738f2565f42ed7350956b008fdfa9588a66791580ae7d6085cc9e50c367f"
+    "evidence": "Run 50142787449 measured 28,646,072 installed bytes on x86_64 GNU, 31,244,672 on x86_64 musl, and a 16,778,608-byte arm64 Mac image. Both release-build modes call test-release-archive.py and runtime-sizes.py --archive. Both release_limits tests passed. With hard-linked command names, a distinct helper and Trail, all four targets accepted the table limits and each rejected one byte over the respective runtime, installed and Trail limit.",
+    "fingerprint": "38ae6c441771771868d1f2485fbb629a33770e5a2e59121b9006e7105df8ab34"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Measured separately in Linux Fast CI 50065600038 and 50074737268, the CLI reached 8.824738 MiB and the daemon reached 12.009758 MiB. Applied the two script limits to the combined guide and checked the two source values and the edit fixtures. The combined package remains subject to the same measurements.",
-    "fingerprint": "738af870a135f1447f7b64113e6f796cd9fcc0089c16e739168c2bf37aa14e7a"
+    "evidence": "Fast CI 50142787449 measured CLI 9.005180359 and daemon 11.975357056 MiB. The guide and the enforced limits are 9.25 and 12.25 MiB. Traced CI --release-budgets through check-budgets.sh and runtime-sizes.py. Both standalone shares minus half the link savings rounded up to the byte matched the actual script for 0, 3, 4 and 99 bytes saved.",
+    "fingerprint": "a22bac4b6c98e0d9d38c958210a2a319e6d5f8e608f8d0733b24d195ac2deeed"
   },
   "reset.background": {
     "assessment": "supported",
@@ -638,8 +644,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Ran the pinned vlint 0.10.0 find-session journey and the extracted session_list test. At 110 columns Search receipts appears under Needs you, before Working and Review sidebar. At 54 columns the detail shows the headline and prompt. An empty search hides both rows until Esc restores them. All four SVGs matched byte for byte with both output variables and with only the legacy destination available. Verified all three search mutation cases still exercise the moved test.",
-    "fingerprint": "a900c877d97b4704fab321323ddf55f8f2806494df0c83508159f7bc38c1d7a0"
+    "evidence": "Ran vlint 0.10.0 on all 22 terminal journeys and again on find-session and read-forum. The 110-column screen places Search receipts under Needs you above Review sidebar under Working. The 54-column detail shows the prompt and headline. A failed search hides both rows and Escape restores them. The four SVGs were byte-identical with both output variables set and with only RA_WALK_DIR, and the old destination stayed empty when VLINT_WALK_DIR was set.",
+    "fingerprint": "bcb81e2dfb4bac753b11fbe47f5f9c01451737a8c168fc4643e325c3d964fa39"
   },
   "trail.approvals": {
     "assessment": "supported",

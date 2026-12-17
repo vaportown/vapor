@@ -6,6 +6,7 @@
 
 mod chip;
 mod microphone;
+mod notes;
 mod review;
 mod view;
 pub(super) use view::tail;
@@ -152,7 +153,7 @@ impl Query {
             .map(|data| Answer(data, value["mode"] == "semantic"))
     }
 
-    fn note(&self, row: &Value) -> Option<Row> {
+    fn note(&self, row: &Value) -> Option<(Row, notes::Info)> {
         let origin = if matches!(self.action, Action::Library(_)) {
             let source: Subject = serde_json::from_value(row["subject"].clone()).ok()?;
             if !source.valid()
@@ -169,37 +170,22 @@ impl Query {
             }
             None
         };
-        let mut info = if row["personal"] == true {
-            "Personal note".into()
-        } else {
-            clean(row["source"].as_str()?, false)
-        };
-        if let Some(seconds) = row["duration_secs"].as_u64() {
-            info.push_str(&format!(" · {}m {:02}s", seconds / 60, seconds % 60));
+        let title = row["title"].as_str()?;
+        if title.is_empty() || title.trim() != title || title.chars().take(129).count() > 128 {
+            return None;
         }
-        let at = row["started_at"]
-            .as_u64()
-            .or_else(|| row["created_at"].as_u64())?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        let minutes = now.saturating_sub(at) / 60;
-        let age = match minutes {
-            0 => "now".to_string(),
-            1..=59 => format!("{minutes}m ago"),
-            60..=1439 => format!("{}h ago", minutes / 60),
-            _ => format!("{}d ago", minutes / 1440),
-        };
-        info.push_str(&format!(" · {age}"));
-        Some(Row {
-            private: false,
-            origin,
-            id: id(row)?,
-            title: clean(row["title"].as_str()?, false),
+        let info = notes::Info::read(row)?;
+        Some((
+            Row {
+                private: false,
+                origin,
+                id: id(row)?,
+                title: clean(title, false),
+                info: info.summary(),
+                page: 0,
+            },
             info,
-            page: 0,
-        })
+        ))
     }
 
     fn decode(&self, v: &Value) -> Option<Data> {
@@ -267,7 +253,10 @@ impl Query {
                     return None;
                 }
                 return Some(Data::Rows(
-                    notes.iter().map(|n| self.note(n)).collect::<Option<_>>()?,
+                    notes
+                        .iter()
+                        .map(|n| self.note(n).map(|(row, _)| row))
+                        .collect::<Option<_>>()?,
                 ));
             }
             Action::List(App::Links, _) | Action::RefreshLinks(_) => {
@@ -343,16 +332,16 @@ impl Query {
             return review::Review::start(v, page).map(Data::Page);
         }
         let mut title = marked_title(v)?;
-        let (doc, pages) = if app == App::Notes {
-            let row = self.note(v)?;
-            title.push_str(&format!(" · {}", row.info));
+        let (doc, pages, note) = if app == App::Notes {
+            let (row, info) = self.note(v)?;
+            title = row.title;
             let text = v["transcript"].as_str()?;
             if text.len() > MAX_TEXT || text.trim().is_empty() {
                 return None;
             }
             let mut doc = Document::default();
             doc.push(&clean(text, true), Style::default());
-            (doc, 1)
+            (doc, 1, Some(info.details(&title, &self.subject, row.info)))
         } else {
             let text = v["markdown"].as_str()?;
             if text.len() > MAX_TEXT {
@@ -382,6 +371,7 @@ impl Query {
             (
                 Document::read(&format!("{intro}{}\n\n{url}", clean(body, true))),
                 pages.len(),
+                None,
             )
         };
         Some(Data::Page(Page {
@@ -390,6 +380,7 @@ impl Query {
             doc: Arc::new(doc),
             page,
             pages,
+            note,
             review: None,
         }))
     }
@@ -449,6 +440,7 @@ struct Page {
     doc: Arc<Document>,
     page: usize,
     pages: usize,
+    note: Option<Box<notes::Details>>,
     review: Option<Box<review::Review>>,
 }
 
@@ -789,6 +781,8 @@ impl Shared {
                         && prior.id == id
                         && prior.page == page.page
                         && prior.doc.text() == page.doc.text()
+                        && prior.note.as_ref().map(|note| note.doc.text())
+                            == page.note.as_ref().map(|note| note.doc.text())
                 }) {
                     r.page = Some(page);
                     r.scroll = RefCell::default();
@@ -894,6 +888,11 @@ impl Shared {
             return false;
         }
         let r = &mut self.reader;
+        if let Some(details) = r.page.as_mut().and_then(|page| page.note.as_mut())
+            && details.key(key)
+        {
+            return true;
+        }
         if r.all_notes() && matches!(key, Key::Char('n' | 'w' | 'p')) {
             return true;
         }
@@ -1180,10 +1179,16 @@ impl TuiState {
     }
 
     pub(crate) fn editing_reader(&self) -> bool {
-        self.panel_focused() && (self.panel.reader.editing() || self.panel.forum.find.editing())
+        self.panel_focused()
+            && (self.panel.title.is_some()
+                || self.panel.reader.editing()
+                || self.panel.forum.find.editing())
     }
 
     pub(crate) fn reader_control_allowed(&self, control: &Control) -> bool {
+        if self.panel.title.is_some() {
+            return matches!(control, Control::TitleKey(_));
+        }
         let required = match (&self.panel.reader.editing, control) {
             (Some(Edit::Discard { token, .. }), Control::ReadKey(Key::Char('d'))) => Some(token),
             (
@@ -1209,14 +1214,20 @@ impl TuiState {
     }
 
     pub fn paste_reading(&mut self, text: &str) {
-        if self.panel_focused() && self.panel.forum.find.editing() {
+        if self.panel_focused()
+            && let Some(title) = &mut self.panel.title
+        {
+            title.append(text);
+        } else if self.panel_focused() && self.panel.forum.find.editing() {
             self.panel.forum.find.append(text);
         } else if self.editing_reader() && !self.panel.reader.busy && !self.recording_note() {
             self.panel.reader.append(text);
         }
     }
     pub(crate) fn edit_reading_key(&mut self, key: Key, mods: Mods) {
-        if self.panel.forum.find.editing() {
+        if self.panel.title.is_some() {
+            self.title_key(key, mods);
+        } else if self.panel.forum.find.editing() {
             self.panel.find_edit(key, mods)
         } else if self.panel.reader.confirming() {
             if mods.is_empty() && self.reader_control_allowed(&Control::ReadKey(key)) {

@@ -109,16 +109,28 @@ impl Guide {
         let mut guide = Self::default();
         guide.section(state.workspace.label());
         let current = state.frame.borrow();
+        let jump = current.mission_jump().map(|jump| jump.shortcut());
         for &label in &current.shortcuts {
             match label {
                 "/" | "/ search" | "g graphics" => continue,
+                "r refresh" if matches!(jump, Some((Key::Char('r'), _))) => continue,
                 "↑↓" => guide.action("↑↓ scroll"),
                 _ if state.original.is_some() && label.starts_with("Esc ") => continue,
                 _ => guide.action(label),
             }
         }
+        if let Some((_, hint)) = jump {
+            guide.action(hint);
+        }
+        if current.contains(&WidgetId::MissionKey(Key::Char('c'))) {
+            guide.action("c continue chat");
+            guide.action("i new chat");
+        }
         if state.workspace == WorkspaceTab::Sessions {
-            if state.original.is_some() {
+            if state.viewing_diagram() {
+                guide.action("Esc back to original");
+                guide.action("x collapse original");
+            } else if state.original.is_some() {
                 guide.action("Esc collapse original");
             } else if state.current_turn().is_some() {
                 guide.action("x original turn");
