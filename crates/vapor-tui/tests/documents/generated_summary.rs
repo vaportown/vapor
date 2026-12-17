@@ -77,11 +77,14 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
         pending.contains("Opening original") && !pending.contains("S01"),
         "{pending}"
     );
+    let first_diagram = full.attachments[0].id.clone();
     state.finish_original(&next, Some(full));
     let opened = checkpoint(&state, 30, "generated-original.svg");
+    let words = opened.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        opened.contains("Reviewed the second sample.")
-            && opened.contains("S01")
+        words.contains("Reviewed the second sample.")
+            && words.contains("S01 response latency by platform across repeated runs")
+            && words.contains("s Save")
             && !opened.contains("Private"),
         "{opened}"
     );
@@ -102,6 +105,29 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
         panic!()
     };
     assert!(request.accepts(&from_value(replies["media"].take()).unwrap()));
+    state.finish_attachment(&request, vapor_tui::app::original::Preview::Missing);
+    state.set_terminal_width(30);
+    let missing = checkpoint(&state, 30, "generated-missing.svg");
+    assert!(
+        missing.contains("s Retry save") && missing.contains("S32"),
+        "{missing}"
+    );
+    state.handle_key(Key::Char(']'));
+    let another = checkpoint(&state, 30, "generated-another.svg");
+    assert!(
+        another.contains("S01") && !another.contains("Retry"),
+        "{another}"
+    );
+    let Some(TuiAction::ReadAttachment {
+        request: other,
+        save: true,
+    }) = activate_label(&mut state, &another, "s Save")
+    else {
+        panic!()
+    };
+    assert_eq!(other.attachment_id, first_diagram);
+    assert_eq!(other.expected_revision, request.expected_revision);
+    assert_eq!(other.turn_query(), *next);
     state.handle_key(Key::Esc);
     state.set_terminal_width(54);
     let back = checkpoint(&state, 54, "generated-back.svg");

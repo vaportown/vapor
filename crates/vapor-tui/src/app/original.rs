@@ -495,14 +495,33 @@ impl TuiState {
                 item.kind,
                 crate::forum_panel::clean(&item.label, false)
             );
-            frame.render_widget(Line::styled(label, accent), area);
-            area.y += 1;
-            area.height -= 1;
+            // Keep the description with its media even on a phone-sized
+            // terminal. Leave room for the controls and the response text.
+            let caption = Paragraph::new(Line::styled(label, accent))
+                .wrap(ratatui::widgets::Wrap { trim: true });
+            let rows = caption
+                .line_count(area.width)
+                .min(usize::from((area.height / 3).max(1))) as u16;
+            frame.render_widget(
+                caption,
+                Rect {
+                    height: rows,
+                    ..area
+                },
+            );
+            area.y += rows;
+            area.height -= rows;
             let preview = reading.preview.as_deref();
             let compact = area.width < 32;
             let gap = if compact { " " } else { "  " };
             let next = if compact { "[]" } else { "[] Next" };
-            let save = if compact { "s Save" } else { "s Save copy" };
+            let save = if item.kind != "image" && matches!(preview, Some(Preview::Missing)) {
+                "s Retry save"
+            } else if compact {
+                "s Save"
+            } else {
+                "s Save copy"
+            };
             let open = if matches!(preview, Some(Preview::Missing)) {
                 "m Retry"
             } else if compact {
