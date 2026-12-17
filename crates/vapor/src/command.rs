@@ -1824,7 +1824,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                         summary_panel
                             .borrow_mut()
-                            .collect(state, status.get() != FeedStatus::Denied);
+                            .collect(state, status.get() != FeedStatus::Denied, &handle);
                     },
                     || {
                         if status.get() != FeedStatus::Active {
