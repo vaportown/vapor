@@ -177,7 +177,14 @@ mod tests {
             fs::hard_link(&path, &other).unwrap();
             assert!(observe().is_none());
             fs::remove_file(&other).unwrap();
-            let mut opened = observe().unwrap().1;
+            // Darwin can still report the removed alias for the open vnode.
+            // Resolve the remaining name and check the original inode and
+            // single link before starting the independent replacement case.
+            let remaining = crate::import_file::open_for_import(&path, 512).unwrap();
+            assert!(remaining.private_version(original.writer.file).is_some());
+            drop(remaining);
+            let (restored, mut opened) = observe().expect("sole writer at the surviving path");
+            assert!(restored.writer == original.writer);
             fs::rename(&path, &other).unwrap();
             crate::private_file::open(&path, crate::private_file::Create::New)
                 .unwrap()
