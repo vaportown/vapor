@@ -6024,6 +6024,252 @@ fn automatic_saving_rejects_uncorrelated_or_incomplete_receipts() {
     }
 }
 
+fn queued_link(state: &mut TuiState) -> std::sync::Arc<vapor_tui::app::reply::InputRequest> {
+    use vapor_proto::session_input::{Availability, Phase, Receipt, Target};
+    use vapor_tui::app::reply::{InputRequest, InputResponse};
+    state.handle_key(KeyCode::Char('v'));
+    let Some(TuiAction::SessionInput(read)) = state.handle_key(KeyCode::Char('i')) else {
+        panic!("session reply")
+    };
+    let InputRequest::Read(subject) = &*read else {
+        panic!()
+    };
+    state.finish_session_input(
+        &read,
+        Some(InputResponse::Offer(Availability {
+            prompt_revision: 12,
+            target: Target {
+                subject: subject.clone(),
+                instance: "a".repeat(32),
+                generation: "b".repeat(32),
+            },
+            idle: false,
+        })),
+    );
+    state.paste_reply("Read https://example.org/cove");
+    let Some(TuiAction::SessionInput(send)) = state.handle_key(KeyCode::Enter) else {
+        panic!("queue link")
+    };
+    let InputRequest::Send(sent) = &*send else {
+        panic!()
+    };
+    state.finish_session_input(
+        &send,
+        Some(InputResponse::Receipt(Receipt {
+            phase: Phase::Queued,
+            request_id: sent.request_id.clone(),
+        })),
+    );
+    let Some(TuiAction::SessionInput(status)) = state.handle_key(KeyCode::Enter) else {
+        panic!("check delivery")
+    };
+    assert!(matches!(&*status, InputRequest::Status(key) if key.request_id == sent.request_id));
+    status
+}
+
+fn confirm_link(
+    state: &mut TuiState,
+    status: &std::sync::Arc<vapor_tui::app::reply::InputRequest>,
+) {
+    use vapor_proto::session_input::{Phase, Receipt};
+    use vapor_tui::app::reply::{InputRequest, InputResponse};
+    let InputRequest::Status(key) = &**status else {
+        panic!()
+    };
+    state.finish_session_input(
+        status,
+        Some(InputResponse::Receipt(Receipt {
+            phase: Phase::Submitted,
+            request_id: key.request_id.clone(),
+        })),
+    );
+}
+
+fn links(titles: &[&str]) -> serde_json::Value {
+    use serde_json::json;
+    let hits = titles.iter().map(|title| {
+        json!({"item":{"id":title,"title":title,"url":format!("https://example.org/{title}")}})
+    }).collect::<Vec<_>>();
+    json!({"mode":"lexical","hits":hits})
+}
+
+// spec[ref library.capture.prompt-links+2]
+#[test]
+fn submitted_reply_refreshes_only_the_matching_links_list_once() {
+    use vapor_proto::panel::App;
+    use vapor_proto::session_input::{Phase, Receipt};
+    use vapor_tui::app::{
+        panel::{Answer, Request},
+        reply::InputResponse,
+    };
+    let (mut state, now) = reading_panel(App::Links);
+    reading_reply(&mut state, now, "/v1/links/list", |_| {
+        Some(links(&["Map", "Beach"]))
+    });
+    let status = queued_link(&mut state);
+    let before = checkpoint(&state, 54, "links-reply-pending.svg");
+    assert!(
+        before.contains("Map") && !before.contains("Cove"),
+        "{before}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.finish_session_input(
+        &status,
+        Some(InputResponse::Receipt(Receipt {
+            phase: Phase::Submitted,
+            request_id: "z".repeat(32),
+        })),
+    );
+    assert!(state.panel_request(now, true).is_none());
+    let Some(TuiAction::SessionInput(status)) = state.handle_key(KeyCode::Enter) else {
+        panic!()
+    };
+    confirm_link(&mut state, &status);
+    let update = state
+        .panel_request(now, true)
+        .expect("refresh visible Links");
+    let Request::Reader(query) = &*update else {
+        panic!()
+    };
+    assert_eq!(query.post().unwrap().0, "/v1/links/list");
+    state.handle_key(KeyCode::Char('v'));
+    state.handle_key(KeyCode::Down);
+    let rows = links(&["Cove", "Map", "Beach"]);
+    state.finish_panel(
+        &update,
+        query
+            .answer(&serde_json::to_vec(&rows).unwrap())
+            .map(Answer::Reader),
+    );
+    confirm_link(&mut state, &status);
+    assert!(state.panel_request(now, true).is_none());
+    let after = checkpoint(&state, 54, "links-reply-updated.svg");
+    assert!(after.contains("Cove") && after.contains("Beach"), "{after}");
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/read", |q| {
+        assert_eq!(q["id"], "Beach");
+        None
+    });
+}
+
+#[test]
+fn submitted_reply_handles_first_save_and_a_removed_selection() {
+    use vapor_proto::panel::App;
+    let (mut state, now) = reading_panel(App::Links);
+    reading_reply(&mut state, now, "/v1/links/list", |_| Some(links(&[])));
+    let status = queued_link(&mut state);
+    confirm_link(&mut state, &status);
+    reading_reply(&mut state, now, "/v1/links/list", |_| {
+        Some(links(&["Cove"]))
+    });
+    let first = checkpoint(&state, 42, "links-reply-first.svg");
+    assert!(first.contains("Cove"), "{first}");
+    state.handle_key(KeyCode::Char('v'));
+    state.handle_key(KeyCode::Char('m'));
+    for c in "water".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/search", |q| {
+        assert_eq!(q["semantic"], true);
+        Some(links(&["Cove"]))
+    });
+    let status = queued_link(&mut state);
+    confirm_link(&mut state, &status);
+    let reload = |q: &serde_json::Value| {
+        assert_eq!(q["semantic"], false);
+        assert_eq!(q["filter"]["q"], "water");
+        Some(links(&["Beach"]))
+    };
+    reading_reply(&mut state, now, "/v1/links/search", reload);
+    state.handle_key(KeyCode::Char('v'));
+    state.handle_key(KeyCode::Enter);
+    assert!(state.panel_request(now, true).is_none());
+    let changed = checkpoint(&state, 42, "links-reply-removed.svg");
+    assert!(
+        changed.contains("r refresh") && !changed.contains("Cove"),
+        "{changed}"
+    );
+    state.handle_key(KeyCode::Char('r'));
+    reading_reply(&mut state, now, "/v1/links/search", reload);
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/read", |q| {
+        assert_eq!(q["id"], "Beach");
+        None
+    });
+}
+
+#[test]
+fn submitted_reply_for_a_parked_draft_does_not_touch_another_host() {
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::{Answer, Request};
+    let mut state = compact_sessions(vec![host_session("studio"), host_session("west")]);
+    state.enable_session_input(true);
+    state.handle_key(KeyCode::Enter);
+    let now = pin_reading_tab(&mut state, App::Links, "Links");
+    state.handle_key(KeyCode::Char('v'));
+    reading_reply(&mut state, now, "/v1/links/list", |_| Some(links(&["Map"])));
+    let status = queued_link(&mut state);
+    state.handle_key(KeyCode::Esc);
+    state.set_terminal_width(118);
+    checkpoint(&state, 118, "links-reply-host.svg");
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.selected_task().unwrap().title, "west");
+    let now = pin_reading_tab(&mut state, App::Links, "Links");
+    let load = state.panel_request(now, true).unwrap();
+    let Request::Reader(q) = &*load else { panic!() };
+    let rows = serde_json::to_vec(&links(&["Beach"])).unwrap();
+    state.finish_panel(&load, q.answer(&rows).map(Answer::Reader));
+    confirm_link(&mut state, &status);
+    assert!(state.panel_request(now, true).is_none());
+}
+
+#[test]
+fn submitted_reply_preserves_a_busy_list_and_search_draft() {
+    use vapor_proto::panel::App;
+    use vapor_tui::app::panel::Request;
+    let (mut state, now) = reading_panel(App::Links);
+    reading_reply(&mut state, now, "/v1/links/list", |_| Some(links(&["Map"])));
+    state.handle_key(KeyCode::Char('f'));
+    let status = queued_link(&mut state);
+    confirm_link(&mut state, &status);
+    let check_filter = |q: &serde_json::Value| assert_eq!(q["filter"]["format"], "pdf");
+    reading_reply(&mut state, now, "/v1/links/list", |q| {
+        check_filter(q);
+        Some(links(&["Map"]))
+    });
+    let update = state
+        .panel_request(now, true)
+        .expect("read after pending list");
+    let Request::Reader(query) = &*update else {
+        panic!()
+    };
+    let (path, bytes) = query.post().unwrap();
+    assert_eq!(path, "/v1/links/list");
+    check_filter(&serde_json::from_slice(&bytes).unwrap());
+    state.handle_key(KeyCode::Char('v'));
+    for key in "/waves".chars() {
+        state.handle_key(KeyCode::Char(key));
+    }
+    state.finish_panel(&update, None);
+    let draft = checkpoint(&state, 54, "links-reply-search.svg");
+    assert!(
+        draft.contains("waves") && draft.contains("Enter search"),
+        "{draft}"
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(session_frame(&state).contains("Map"));
+    for key in "/waves".chars() {
+        state.handle_key(KeyCode::Char(key));
+    }
+    state.handle_key(KeyCode::Enter);
+    reading_reply(&mut state, now, "/v1/links/search", |q| {
+        check_filter(q);
+        assert_eq!(q["filter"]["q"], "waves");
+        Some(links(&[]))
+    });
+}
+
 // spec[verify library.reader.search]
 #[test]
 fn filtered_links_open_the_matching_pdf_page_and_keep_search_context() {
