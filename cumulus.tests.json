@@ -1,6 +1,50 @@
 {
   "version": 1,
   "cases": {
+    "mission.idle-threshold": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "since(started) >= Duration::from_secs(2 * 3600)",
+      "after": "since(started) >= Duration::from_secs(90)",
+      "expect": ["mission.idle"]
+    },
+    "mission.idle-confirmed": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "pending.is_some_and(|handoff| handoff.check.is_some())",
+      "after": "pending.is_some()",
+      "expect": ["health.recovery", "mission.idle"],
+      "expectBroken": ["mission.idle"]
+    },
+    "mission.idle-verification": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "if let Some(mut check) = self.check.take() {",
+      "after": "if let Some(check) = self.check.as_mut() {",
+      "expect": ["health.recovery", "mission.idle"],
+      "expectBroken": ["mission.idle"]
+    },
+    "mission.idle-control": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "fn a_late_checkpoint_is_observed_without_reading_a_file_on_every_tick()",
+      "after": "fn a_late_checkpoint_test()",
+      "expect": []
+    },
+    "mission.idle-visible": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "|| !seen.at_empty_prompt",
+      "after": "|| false",
+      "expect": ["mission.idle"]
+    },
+    "mission.idle-withdrawal": {
+      "path": "crates/vapor/src/autopilot.rs",
+      "before": "if !self.sent_mission_warning",
+      "after": "if false",
+      "expect": ["mission.idle"]
+    },
+    "rotation.antigravity-screen-in-prompt": {
+      "path": "crates/vapor-providers/src/antigravity.rs",
+      "before": "let continuation_prompt = if target_account.provider == ProviderKind::Codex {",
+      "after": "let continuation_prompt = if false {",
+      "expect": ["rotation.handoff"]
+    },
     "rex.recovery-working": {
       "path": "crates/vapord/src/tasks.rs",
       "before": "let working = task.state == TaskState::Working && task.attention.is_none();",
