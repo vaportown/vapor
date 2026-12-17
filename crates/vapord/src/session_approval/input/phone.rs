@@ -102,6 +102,7 @@ fn items(
         .flatten()
 }
 
+#[inline]
 fn member(
     state: &DaemonState,
     db: &VaporStore,
@@ -109,6 +110,11 @@ fn member(
     loc: &Locator,
     proof: &Verified,
 ) -> bool {
+    // The same command enum serves local and paired callers. Keep the
+    // approval and delivery paths unreachable even inside a default host.
+    if !cfg!(feature = "paired-session-input") {
+        return false;
+    }
     let who = &proof.who;
     loc.matches(who)
         && proof.current(state)
@@ -553,6 +559,29 @@ impl Offer {
             }
             _ => Err(Error::CONFLICT),
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "paired-session-input")))]
+#[tokio::test]
+async fn default_hosts_do_not_register_paired_input_management() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let state = DaemonState::new(Default::default(), None, None);
+    state.set_local_token("fixture-person".into());
+    let local = crate::http::router(state);
+    for op in ["selection", "prepare", "approve", "revoke"] {
+        let req = Request::post(format!("/v2/paired-session-input/{op}"))
+            .extension(ConnectInfo(Peer::Process(1)))
+            .header("host", "127.0.0.1:7845")
+            .header("authorization", "Bearer fixture-person")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(
+            local.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }
 
