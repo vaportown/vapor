@@ -379,16 +379,20 @@ impl TuiState {
                 return None;
             }
         }
-        if let Some(chip) = original.readings.get(original.reading_index) {
-            if key == Key::Char('l') {
-                let target = chip.target.clone();
-                self.open_reading_chip(target);
+        if matches!(key, Key::Char('l') | Key::F(7))
+            && let Some(chip) = original.readings.get(original.reading_index)
+        {
+            let shown = WidgetId::ReadingChip(key, original.query.clone(), original.reading_index);
+            if !self.frame.borrow().contains(&shown) {
                 return None;
             }
             if key == Key::F(7) {
                 original.reading_index = (original.reading_index + 1) % original.readings.len();
-                return None;
+            } else {
+                let target = chip.target.clone();
+                self.open_reading_chip(target);
             }
+            return None;
         }
         let attachments = &original.report.as_ref()?.attachments;
         if let Key::Char(command @ ('[' | ']' | 'm' | 's')) = key {

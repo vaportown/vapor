@@ -164,7 +164,15 @@ impl TuiState {
         let Some(links) = self.forum_citations() else {
             return area;
         };
-        self.draw_links(frame, area, links, Control::Citation)
+        // A pinned Forum page can share the screen with the selected turn
+        // or Mission. Only one of these owns the keyboard shortcuts.
+        self.draw_links(
+            frame,
+            area,
+            links,
+            Control::Citation,
+            self.panel.focused && !self.replying(),
+        )
     }
 
     pub(crate) fn draw_result_links(&self, frame: &mut Frame, area: Rect) -> Rect {
@@ -174,7 +182,7 @@ impl TuiState {
         let Some(links) = self.result_links() else {
             return area;
         };
-        self.draw_links(frame, area, &links, Control::ResultCitation)
+        self.draw_links(frame, area, &links, Control::ResultCitation, true)
     }
 
     fn draw_links(
@@ -183,6 +191,7 @@ impl TuiState {
         mut area: Rect,
         links: &Citations,
         control: fn(Key, Citation) -> Control,
+        shortcuts: bool,
     ) -> Rect {
         if area.height < 2 || area.width < 10 {
             return area;
@@ -190,13 +199,18 @@ impl TuiState {
         let Some(chip) = links.chips.get(links.selected.get()) else {
             return area;
         };
-        let next = if links.chips.len() > 1 {
-            if area.width >= 21 { "F7 next" } else { "F7" }
-        } else {
+        let next = if links.chips.len() <= 1 {
             ""
+        } else if !shortcuts {
+            "Next"
+        } else if area.width >= 21 {
+            "F7 next"
+        } else {
+            "F7"
         };
         let width = area.width - next.len() as u16;
-        let label = format!("l {}", clean(&chip.0.label, false));
+        let prefix = if shortcuts { "l" } else { "↗" };
+        let label = format!("{prefix} {}", clean(&chip.0.label, false));
         self.panel_item(
             frame,
             Rect::new(area.x, area.y, width, 1),

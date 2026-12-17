@@ -7154,6 +7154,27 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
         "{before}"
     );
     assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('v'));
+    let unfocused = checkpoint(&state, 54, "forum-citation-blur.svg");
+    assert!(
+        unfocused.contains("Links · Trip")
+            && unfocused.contains("Next")
+            && !unfocused.contains("l Links")
+            && !unfocused.contains("F7"),
+        "{unfocused}"
+    );
+    state.handle_key(KeyCode::F(7));
+    state.handle_key(KeyCode::Char('l'));
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &unfocused, "Next");
+    let changed = checkpoint(&state, 54, "forum-citation-click.svg");
+    assert!(
+        changed.contains("Links · Guide") && !changed.contains("F7"),
+        "{changed}"
+    );
+    state.handle_key(KeyCode::Char('v'));
+    state.handle_key(KeyCode::F(7));
+    assert_eq!(checkpoint(&state, 54, "forum-citation-focus.svg"), before);
     state.handle_key(KeyCode::F(7));
     click_label(&mut state, &before, "l Links");
     assert!(state.panel_request(now, true).is_none());

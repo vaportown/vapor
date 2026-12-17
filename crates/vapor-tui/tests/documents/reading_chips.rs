@@ -106,7 +106,9 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     click_label(&mut state, &page, "Back");
     assert_eq!(checkpoint(&state, 39, "chip-return.svg"), before);
     state.handle_key(KeyCode::F(7));
-    // Ignore a press from the previous frame after selecting Map.
+    // The map must appear before either a key or a stale click can open it.
+    state.handle_key(KeyCode::Char('l'));
+    assert!(state.panel_request(now, true).is_none());
     click_label(&mut state, &before, "Guide");
     assert!(state.panel_request(now, true).is_none());
     state.set_terminal_width(132);
@@ -194,6 +196,13 @@ fn a_chip_never_guesses_or_displays_another_article_on_mismatch() {
         "{rejected}"
     );
     state.handle_key(KeyCode::Char('b'));
+    state.handle_key(KeyCode::Char('l'));
+    assert!(state.panel_request(now, true).is_none());
+    let back = checkpoint(&state, 54, "chip-refused-return.svg");
+    assert!(
+        back.contains("Guide") && !back.contains("Unavailable"),
+        "{back}"
+    );
     state.handle_key(KeyCode::Char('l'));
     let late = state.panel_request(now, true).unwrap();
     state.update_tasks(vec![host_session("studio-b")]);
