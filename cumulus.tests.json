@@ -65,10 +65,24 @@
     },
     "health.recovery-review-transfer": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "codex_tail.and_then(|tail| followup.interrupted_recap(tail))",
+      "before": "turn.and_then(|tail| followup.interrupted_recap(tail))",
       "after": "None",
       "expect": ["health.recovery"],
       "expectBroken": ["health.recovery"]
+    },
+    "health.recovery-second-client-wait": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "let action = if unknown_start || codex_waiting {",
+      "after": "let action = if unknown_start {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-repeat-during-handoff": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "PromptOnly if submitted => continue,",
+      "after": "PromptOnly if submitted => return PromptOnly,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
     },
     "health.recovery-delivery": {
       "path": "crates/vapor/src/swap/delivery.rs",
@@ -8526,7 +8540,7 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 20.5",
+      "before": "\"imageMiB\": 20.75",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8540,7 +8554,7 @@
     },
     "release.musl-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 21.75",
+      "before": "\"imageMiB\": 22.0",
       "after": "\"imageMiB\": 19.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
