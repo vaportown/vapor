@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Exercise a packaged chapter reader with a private host and synthetic transcript."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,62 @@ import time
 from urllib.parse import urlencode
 
 UnixHTTP = runpy.run_path(str(Path(__file__).with_name("test-trail.py")))["UnixHTTP"]
+
+
+def codex_media(api, home, host, trail, env, image):
+    # spec[verify summary.media.extract] spec[verify summary.final.fallback]
+    native = "00000000-0000-4000-8000-000000000088"
+    video = base64.b64encode(b"\x00\x00\x00\x10ftypisom0000").decode()
+    placeholder = "Unable to render here."
+    content = [
+        {"type":"output_text", "text":placeholder},
+        {"type":"output_video", "video_url":"data:video/mp4;base64," + video, "caption":"Flow over time"},
+        {"type":"output_text", "text":"```mermaid\ngraph LR\nA-->B\n```"},
+        {"type":"image", "image_url":"https://example.invalid/image.png", "alt":"External preview"},
+    ]
+    records = [
+        ("session_meta", {"id":native}),
+        ("turn_context", {"turn_id":"one"}),
+        ("event_msg", {"type":"user_message", "id":"prompt", "message":"Present the results."}),
+        ("response_item", {"type":"image_generation_call", "status":"completed", "result":image}),
+        ("response_item", {"type":"message", "role":"assistant", "phase":"commentary", "content":[
+            {"type":"output_image", "image_url":"data:image/png;base64," + image, "alt":"Old preview"}]}),
+        ("response_item", {"type":"message", "role":"assistant", "phase":"final_answer", "content":content}),
+        ("event_msg", {"type":"turn_complete", "turn_id":"one", "last_agent_message":placeholder}),
+    ]
+    transcript = home / ".codex" / "sessions" / ("rollout-" + native + ".jsonl")
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("".join(
+        json.dumps({"type":kind, "timestamp":f"2026-12-15T00:00:{i:02}Z", "payload":payload}) + "\n"
+        for i, (kind, payload) in enumerate(records)))
+    subprocess.run([trail, "sync", "--codex", transcript], env=env,
+                   stdout=subprocess.DEVNULL, check=True, timeout=15)
+    task = api("POST", "/v1/sessions/adopt", {"pid":0, "provider":"codex", "account_id":"example",
+               "host_id":host, "session_id":"codex-media", "native_session_id":native, "cwd":str(home)})
+    selection = {"task_id":task["id"], "session_id":"codex-media"}
+    ready = api("GET", "/v1/history/chapters?" + urlencode(selection | {"host_id":host}))
+    selection["trail_session_id"] = ready["trail_session_id"]
+    compact = api("POST", "/v1/history/session-summaries",
+                  {"host_id":host, "tasks":[selection | {"reply_excerpt":True}]})
+    excerpt = compact["sessions"][0]["reply_excerpt"]
+    assert excerpt["summary"] == "3 attachments · Flow over time", excerpt
+    assert excerpt["exchange_id"] == ready["latest_turn"]["exchange_id"]
+    turn = selection | {"host_id":host, "turn":1, "exchange_id":excerpt["exchange_id"]}
+    full = api("GET", "/v1/history/turn?" + urlencode(turn))
+    assert full["response"] == placeholder
+    assert [(a["kind"], a["label"]) for a in full["attachments"]] == [
+        ("image", "Image"), ("video", "Flow over time"), ("diagram", "Diagram")]
+    for attachment in full["attachments"]:
+        captured = turn | {"expected_revision":full["source_revision"], "attachment_id":attachment["id"]}
+        body = api("GET", "/v1/history/attachment?" + urlencode(captured))
+        assert body["state"] == "ready" and body["kind"] == attachment["kind"]
+        if body["kind"] == "diagram":
+            assert b"A-->B" in base64.b64decode(body["base64"])
+        else:
+            assert body["base64"] == (image if body["kind"] == "image" else video)
+    api("POST", "/v1/history/forget", {"session_id":selection["trail_session_id"]})
+    assert api("GET", "/v1/history/turn?" + urlencode(turn))["state"] == "unavailable"
+    print("Verified the Codex compact caption, unchanged original, three local attachments and withdrawal.")
 
 
 def run(binaries, completion_reader=None):
@@ -149,6 +206,7 @@ def run(binaries, completion_reader=None):
             assert media() == {"state":"unavailable","reason":"withheld"}
             assert read(**query) == {"state":"unavailable","reason":"withheld"}
             print("Verified person-authenticated live task linkage, compact and expanded chapters, scope changes, and withdrawal.")
+            codex_media(api, home, host, trail, env, image)
         finally:
             daemon.terminate()
             daemon.wait(timeout=15)

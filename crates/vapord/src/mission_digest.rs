@@ -797,11 +797,17 @@ impl Job<'_> {
         }
         let selected = source(&self.path, &self.history, &self.host, &self.grant, false).await?;
         let (_, answer, captions) = self.selection(selected).await?;
-        let line = vapor_core::activity::shorten_message(if answer.trim().is_empty() {
-            &captions
-        } else {
-            &answer
-        });
+        let line = vapor_core::activity::shorten_message(
+            if crate::trail::prefer_attachment_caption(
+                &self.grant.session_id,
+                &answer,
+                !captions.is_empty(),
+            ) {
+                &captions
+            } else {
+                &answer
+            },
+        );
         let line = line
             .split_whitespace()
             .take(38)
