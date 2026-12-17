@@ -17,7 +17,7 @@
       "maxAgeDays": 120,
       "statement": "With local opt-in, Rex can reopen a saved conversation. Vapor uses a background tab after a wrapper crash and prompts only interrupted work when the person enables continuation.",
       "sources": [
-        {"path": "crates/vapor/src/command.rs", "contains": "fn parse_rex_args<I>"},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "fn parse_rex_args<I>(mut iter: I) -> Result<Command, String>", "end": "fn parse_dispatch_args<I>(mut iter: I) -> Result<Command, String>"}},
         {"path": "crates/vapor/src/rex/recovery.rs"},
         {"path": "crates/vapor/src/rex/recovery/options.rs"},
         {"path": "crates/vapor/src/rex/recovery/recorder.rs"},

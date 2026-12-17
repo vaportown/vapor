@@ -530,8 +530,8 @@
   "rex.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "I checked the recorder and launch gate. On an isolated Rex server, working and idle synthetic clients restored with a delayed service. Only working clients got a prompt. A lost wrapper opened a background tab and retained the old draft and focus. After losing the layout, the test recovered each conversation once. Normal exits, closed panes and opt-out stayed closed. An upgrade from the 0.7.35 service restored all three conversations without an automatic prompt.",
-    "fingerprint": "42d61cc5991319f64f00b21a60fcbb5005ee81fa7a6625385bd7a245b8d74aa7"
+    "evidence": "The full parse_rex_args selector covers on, off, and the explicit --continue choice. The recovery path defaults continuation off and checks for interrupted work without a pending user request.",
+    "fingerprint": "a4d6ad1259c15cf1561440e94949a265bc879f626916892332a321d47dc13823"
   },
   "rotation.handoff": {
     "assessment": "supported",
