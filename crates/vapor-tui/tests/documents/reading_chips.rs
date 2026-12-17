@@ -96,7 +96,11 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     });
     let page = checkpoint(&state, 39, "chip-reader.svg");
     assert!(
-        page.contains("Saved article text") && page.contains("Esc list") && page.contains("Back"),
+        page.contains("Saved article text")
+            && page.contains("Esc list")
+            && page.matches("b Back").count() == 1
+            && page.contains("Space collapse")
+            && !page.contains("p pin"),
         "{page}"
     );
     click_label(&mut state, &page, "Back");
@@ -148,7 +152,12 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     }
     let search = checkpoint(&state, 132, "chip-search.svg");
     assert!(
-        search.contains("bv+") && search.contains("b Back"),
+        search.contains("bv+")
+            && search.contains("‹ Back")
+            && search.contains("Ctrl+U clear")
+            && !search.contains("b Back")
+            && !search.contains("p pin")
+            && !search.contains("Del close"),
         "{search}"
     );
     state.handle_key(KeyCode::Esc);

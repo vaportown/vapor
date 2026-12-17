@@ -8,6 +8,15 @@ use super::*;
 use vapor_library::references::Target;
 
 impl TuiState {
+    pub(crate) fn temporary_reader_shortcuts(&self) -> Option<&'static [&'static str]> {
+        self.panel.return_to_turn.as_ref()?;
+        Some(match &self.panel.reader.editing {
+            Some(Edit::Search(_)) => &["Ctrl+U clear", "Backspace delete"],
+            Some(_) => &["Esc cancel"],
+            None => &["↑↓ browse", "Space collapse", "- = resize"],
+        })
+    }
+
     // spec[impl library.reader.open]
     pub(in crate::app) fn open_reading_chip(&mut self, target: Target) {
         if !self.can_open_reading_chip() {

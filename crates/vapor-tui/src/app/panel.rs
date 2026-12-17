@@ -1041,7 +1041,12 @@ impl TuiState {
         let viewport = Rect::new(area.x, area.y, area.width, height);
         let add = Rect::new(area.right() - 7, area.y, 7, 1);
         if panel.return_to_turn.is_some() {
-            self.panel_item(frame, add, Control::ReturnToTurn, " b Back", false);
+            let back = if panel.reader.editing() {
+                " ‹ Back"
+            } else {
+                " b Back"
+            };
+            self.panel_item(frame, add, Control::ReturnToTurn, back, false);
         } else {
             self.panel_item(frame, add, Control::Add, " + Apps", panel.picker.is_some());
         }
@@ -1096,18 +1101,9 @@ impl TuiState {
                     false,
                 );
             }
-            if area.width >= 24 {
+            if area.width >= 24 && panel.return_to_turn.is_none() {
                 frame.render_widget(
-                    Line::styled(
-                        if panel.return_to_turn.is_some() {
-                            "b Back"
-                        } else if panel.focused {
-                            "Esc back"
-                        } else {
-                            "v Tabs"
-                        },
-                        muted,
-                    ),
+                    Line::styled(if panel.focused { "Esc back" } else { "v Tabs" }, muted),
                     Rect::new(area.x + 16, y, area.width - 16, 1),
                 );
             }
