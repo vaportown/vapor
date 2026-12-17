@@ -156,7 +156,7 @@ impl Messages {
     }
 }
 
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b".-_+:".contains(&c))

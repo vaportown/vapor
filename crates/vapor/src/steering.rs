@@ -250,7 +250,12 @@ mod tests {
         } else {
             "inProgress"
         };
-        respond(&mut socket,json!({"id":page["id"],"result":{"data":[{"status":status,"itemsView":"notLoaded","id":TURN}]}})).await;
+        let id = if case == "advanced" {
+            "88888888-2222-4333-8444-555555555555"
+        } else {
+            TURN
+        };
+        respond(&mut socket,json!({"id":page["id"],"result":{"data":[{"status":status,"itemsView":"notLoaded","id":id}]}})).await;
         if case != "ended" {
             for pass in [1, 2] {
                 let read = next(&mut socket, "thread/read").await;
@@ -260,7 +265,7 @@ mod tests {
                 );
                 let flags = match (case, pass) {
                     ("approval", 1) => vec!["waitingOnApproval"],
-                    ("question", 2) => vec!["waitingOnUserInput"],
+                    ("question", 2) | ("asking", 1) => vec!["waitingOnUserInput"],
                     _ => vec![],
                 };
                 respond(
@@ -270,12 +275,15 @@ mod tests {
                     }}}),
                 )
                 .await;
-                if !flags.is_empty() {
+                if !flags.is_empty() || matches!(case, "tools" | "advanced") {
                     break;
                 }
             }
         }
-        if matches!(case, "ended" | "approval" | "question" | "menu") {
+        if matches!(
+            case,
+            "ended" | "approval" | "question" | "menu" | "tools" | "advanced" | "asking"
+        ) {
             assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
             return;
         }
@@ -295,6 +303,80 @@ mod tests {
             _ => unreachable!(),
         };
         respond(&mut socket, result).await;
+    }
+
+    // An in-memory client supplies only an active turn header. It never
+    // receives a request to read turn content or send a correction.
+    // spec[verify session.activity.tools-summarized]
+    #[tokio::test]
+    async fn active_tools_require_a_live_turn_and_matching_working_screen() {
+        use crate::autopilot::{Pace, Status, StatusTracker, tool_activity};
+        use vapor_proto::{ProviderKind, SessionId};
+        let channel = Channel {
+            home: "/fixture".into(),
+            thread: THREAD.into(),
+            cwd: "/work".into(),
+        };
+        let records = [
+            json!({"type":"session_meta","payload":{"id":THREAD,"originator":"codex-tui","source":"cli"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":TURN}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"first","arguments":"private"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"first","output":"private"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"second","arguments":"private"}}),
+        ]
+        .into_iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+        async fn header(channel: &Channel, case: &str) -> Option<(String, String)> {
+            let (stream, client) = duplex(16384);
+            let probe = async {
+                let turn = channel.discover(stream).await?;
+                Some((turn.thread, turn.id))
+            };
+            let (result, ()) = tokio::join!(probe, scripted(client, case));
+            result
+        }
+
+        timeout(Duration::from_secs(3), async {
+            let before = header(&channel, "tools").await.unwrap();
+            let (kind, count) =
+                vapor_providers::codex::active_tool_run(records.as_bytes(), &before.0, &before.1)
+                    .unwrap();
+            let label = tool_activity(kind);
+            let mut tracker = StatusTracker::new(
+                SessionId("fixture".into()),
+                std::time::Instant::now(),
+                Pace::default(),
+            );
+            let show = |state: &StatusTracker, after: Option<&(String, String)>| {
+                (after == Some(&before) && state.working_detail() == Some(label))
+                    .then_some((label.label(), count.get()))
+            };
+            for (visible, matched) in [
+                ("• Running private", true),
+                ("• Reading private", false),
+                ("• Thinking…", false),
+                ("• Running private", true),
+            ] {
+                let grid = vec![visible.chars().collect()];
+                tracker.set_base(Status::working().with_working_frame(ProviderKind::Codex, &grid));
+                assert_eq!(show(&tracker, Some(&before)).is_some(), matched);
+            }
+            for (case, expected) in [
+                ("tools", Some(("Running commands", 2))),
+                ("ended", None),
+                ("approval", None),
+                ("asking", None),
+                ("advanced", None),
+            ] {
+                let after = header(&channel, case).await;
+                assert_eq!(show(&tracker, after.as_ref()), expected, "{case}");
+            }
+            tracker.set_base(Status::idle());
+            assert!(show(&tracker, Some(&before)).is_none());
+        })
+        .await
+        .unwrap();
     }
 
     // spec[verify session.live.steer]
