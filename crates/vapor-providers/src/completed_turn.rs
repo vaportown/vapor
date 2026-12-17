@@ -465,7 +465,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
 }
 
 mod antigravity;
-pub use antigravity::{AntigravityLimitSnapshot, antigravity_completed_turn};
+pub use antigravity::{
+    AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
+};
 pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
 
 /// A terminal refusal can remain visible after a long result pushes the

@@ -836,6 +836,110 @@ fn an_overdue_handoff_sees_the_receipt_before_the_next_idle_poll() {
     }
 }
 
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_logged_limit_must_wait_for_the_first_visible_frame() {
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.screen = VtScreen::new(24, 100, SCREEN_SCROLLBACK);
+    pty.draw(b"\x1b]2;Starting\x07");
+    assert!(!pty.transcript_limit_current(u64::MAX));
+    pty.draw(b"Unrecognized layout");
+    assert!(pty.transcript_limit_current(u64::MAX));
+    pty.draw(b"\x1b[2J\x1b[H");
+    assert!(!pty.transcript_limit_current(u64::MAX));
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_known_full_writer_prevents_screen_review_while_the_preview_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    reader.child_pid = None;
+    reader.agy_brain = Some(dir.path().to_owned());
+    let id = "11111111-2222-4333-8444-000000000003";
+    let logs = dir.path().join(id).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let full = logs.join("transcript_full.jsonl");
+    let output = pty.last_change;
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NoTranscript
+    ));
+    let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":3,"content":"Wait for me."});
+    fs::write(&full, format!("{request}\n")).unwrap();
+    assert!(matches!(
+        reader.antigravity_writer(vec![full.clone()]),
+        Err(AntigravityWriterError::WaitingForPreview)
+    ));
+    // The earlier miss is cached. Neither the cache nor a closed writer
+    // can turn the old answer on screen into the latest completed turn.
+    for frame in [output, output + Duration::from_secs(1)] {
+        assert!(matches!(
+            reader.read_completed_turn(frame),
+            CompletedTurnRead::NotCompleted
+        ));
+    }
+    let primary = logs.join("transcript.jsonl");
+    let reply = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Waiting."});
+    for file in [&primary, &full] {
+        fs::write(file, format!("{request}\n{reply}\n")).unwrap();
+    }
+    assert!(matches!(
+        reader.read_completed_turn(output + Duration::from_secs(2)),
+        CompletedTurnRead::Found(turn) if turn.assistant_response == "Waiting."
+    ));
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_newer_full_step_vetoes_an_antigravity_retry_at_paste_and_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    reader.child_pid = None;
+    reader.agy_brain = Some(dir.path().to_owned());
+    let id = "11111111-2222-4333-8444-000000000003";
+    reader.set_native_id(Some(id));
+    let logs = dir.path().join(id).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let primary = logs.join("transcript.jsonl");
+    let full = logs.join("transcript_full.jsonl");
+    let error = serde_json::json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
+        "step_index":2,"created_at":"2026-12-13T01:00:02Z","error":"UNAVAILABLE (code 503)"});
+    fs::write(&primary, format!("{error}\n")).unwrap();
+    let output = pty.last_change;
+    for later in [
+        serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":3,"created_at":"2026-12-13T01:00:03Z","content":"Finished."}),
+        serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+            "step_index":3,"content":"Wait for me."}),
+        serde_json::json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
+            "step_index":3,"error":"quota exceeded"}),
+    ] {
+        fs::write(&full, format!("{error}\n")).unwrap();
+        assert!(matches!(
+            reader.continuation_failure(output),
+            FailureRead::Ready(Some(f)) if f.kind == FailureKind::Transient
+        ));
+        fs::write(&full, format!("{error}\n{later}\n")).unwrap();
+        assert!(matches!(
+            reader.continuation_failure(output),
+            FailureRead::Ready(None)
+        ));
+    }
+    fs::write(&full, format!("{error}\n{{")).unwrap();
+    assert!(matches!(
+        reader.continuation_failure(output),
+        FailureRead::Ready(None)
+    ));
+}
+
 // spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
 #[test]
 fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
@@ -896,23 +1000,57 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     assert!(written.text().is_empty());
 }
 
+// spec[verify session.commands.durable+2] spec[verify session.rotation.at-limit]
+#[test]
+fn resetting_the_goal_discards_queued_and_partly_drawn_titles() {
+    let mut config = RunnerConfig::new(ProviderKind::Codex, ".");
+    config.initial_prompt = Some("x".repeat(19_001));
+    let mut context = ConversationContext::new(&config);
+    let mut followup = AutoFollowup::new(true, 1, 0, config.pace);
+    let mut continuation = Continuation::new(true, 0);
+    let mut inbox = InboxAtExit {
+        inbox: Inbox::new(config.pace),
+        link: None,
+    };
+    context
+        .titles
+        .feed(b"\x1b]2;Prior task\x07\x1b]2;Still old");
+    followup.client_replaced(1, 0);
+    assert_eq!(context.followup_goal(), config.initial_prompt.as_deref());
+    context.reset(&mut inbox, &mut continuation, &mut followup, &mut None);
+    context.titles.feed(b" text\x07");
+    assert!(context.take_title(None).is_none());
+    assert!(context.followup_goal().is_none());
+    context.titles.feed(b"\x1b]2;New task\x07");
+    context.facts.task = context.take_title(Some(Instant::now()));
+    assert_eq!(context.followup_goal(), Some("New task"));
+}
+
 // spec[verify session.rotation.at-limit]
 #[test]
 fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
     let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
     let title = Some("Build complete");
-    assert_eq!(config.followup_goal(title), title);
+    let goal = |config: &RunnerConfig| {
+        let mut context = ConversationContext::new(config);
+        context.facts.task = title.map(str::to_owned);
+        context.followup_goal().map(str::to_owned)
+    };
+    assert_eq!(goal(&config).as_deref(), title);
     config.initial_prompt = Some("  ".into());
-    assert_eq!(config.followup_goal(title), title);
+    assert_eq!(goal(&config).as_deref(), title);
     config.initial_prompt = Some(format!("{} Ask first.", "line ".repeat(500)));
-    assert_eq!(
-        config.followup_goal(title),
-        config.initial_prompt.as_deref()
-    );
+    assert_eq!(goal(&config), config.initial_prompt);
     config.private_mailbox = true;
-    assert!(config.followup_goal(title).is_none());
+    for tick in [Some(Instant::now()), None] {
+        let mut context = ConversationContext::new(&config);
+        assert!(context.facts.task.is_none());
+        context.titles.feed(b"\x1b]2;Private title\x07");
+        assert!(context.take_title(tick).is_none());
+    }
+    assert!(goal(&config).is_none());
     config.initial_prompt = None;
-    assert!(config.followup_goal(title).is_none());
+    assert!(goal(&config).is_none());
 }
 
 // spec[verify session.rotation.at-limit]
@@ -1315,6 +1453,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         config_dir: Some(dir.to_path_buf()),
         agy_brain: None,
         agy_pending_full: RefCell::default(),
+        agy_scan_blocked: false,
         native_id: None,
         wake_tx,
         cwd: cwd_str.clone(),
@@ -1423,6 +1562,7 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         config_dir: None,
         agy_brain: None,
         agy_pending_full: RefCell::default(),
+        agy_scan_blocked: false,
         native_id: None,
         wake_tx,
         cwd: "/Users/dev/src/vapor".into(),

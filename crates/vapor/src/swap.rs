@@ -8,6 +8,8 @@ mod admission;
 use admission::{AdmissionResult, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
+mod context;
+use context::ConversationContext;
 mod inbox_recipient;
 #[cfg(test)]
 use inbox_recipient::InboxRecipient;
@@ -1014,18 +1016,6 @@ pub struct RunnerConfig {
 }
 
 impl RunnerConfig {
-    // Approval summaries can follow the title. A follow-up decision needs
-    // the full session goal, including any conditions at the end.
-    fn followup_goal<'a>(&'a self, title: Option<&'a str>) -> Option<&'a str> {
-        if self.private_mailbox {
-            return None;
-        }
-        self.initial_prompt
-            .as_deref()
-            .filter(|p| !p.trim().is_empty())
-            .or(title)
-    }
-
     fn defaults_to_auto_review(&self) -> bool {
         !self.private_mailbox
             && self.native_auto_review
@@ -2166,7 +2156,14 @@ impl LivePty {
     }
 
     fn transcript_limit_current(&self, at_ms: u64) -> bool {
-        self.native_activity() == SessionActivity::Idle
+        // A logged refusal can precede the first screen or land between
+        // erase and repaint. The next rows may ask the person a question.
+        self.screen
+            .grid()
+            .iter()
+            .flatten()
+            .any(|c| !c.is_whitespace())
+            && self.native_activity() == SessionActivity::Idle
             && self.native_progress.is_none_or(|p| at_ms > unix_ms(p.at))
             && self
                 .native_dialog_progress
@@ -3480,8 +3477,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             link: inbox_link,
         };
         let mut view = ScreenView::default();
-        // The client's window title names what the session is working on.
-        let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
+        let mut context = ConversationContext::new(&self.config);
         // Requests for permission: judged off this thread, answered here.
         let session_oversight =
             |active_provider: ProviderKind| -> vapor_core::approval::OversightLevel {
@@ -3532,17 +3528,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         approver.apply_session_policy(last_policy.enabled, false, now_secs());
         approver.set_review_route(active.review_route);
         let (judged_tx, judged_rx) = mpsc::channel::<(SessionPolicy, String, ReviewResult)>();
-        let mut facts = SessionFacts {
-            private_mailbox: self.config.private_mailbox,
-            cwd: self.config.cwd.clone(),
-            home: std::env::var("HOME").ok(),
-            task: self
-                .config
-                .initial_prompt
-                .as_deref()
-                .filter(|_| !self.config.private_mailbox)
-                .map(|p| p.chars().take(2_000).collect()),
-        };
 
         emit_osc(
             &mut host_out,
@@ -3608,7 +3593,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     let progress = active.native_progress;
                     client_reported = active.absorb(&chunk, self.config.answer_status_query);
-                    titles.feed(&chunk);
+                    context.titles.feed(&chunk);
 
                     view = ScreenView::read(&active);
                     let cls = view.classification;
@@ -3641,11 +3626,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_input = None;
                         park = None;
                         parked_transcript_failure = None;
-                        // A working Antigravity client also accepts a draft for
-                        // the next turn. Only the person's submit or clear ends it.
-                        if active.provider != ProviderKind::Antigravity {
-                            router.forget_draft_at(before_display);
-                        }
+                        // A working editor accepts the person's next draft.
+                        // Redraws can split both its echo and a reset command.
+                        // Only a submit or clear ends that draft.
                     }
                     let limit_reason = is_limit_state(cls);
                     if limit_reason.is_some() {
@@ -3736,7 +3719,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             let _ = host_out.write_all(&chunk);
                             let _ = host_out.flush();
                             active.absorb(&chunk, false);
-                            titles.feed(&chunk);
+                            context.titles.feed(&chunk);
                         }
                         if !ended {
                             let _ = write!(
@@ -4704,10 +4687,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 )
                 .then(|| active.native_id.clone())
                 .flatten();
-                inbox.conversation_reset();
-                if let Some(link) = inbox_link {
-                    link.request_reset();
-                }
+                followup_cancel.cancel();
+                context.reset(
+                    &mut inbox,
+                    &mut continuation,
+                    &mut followup,
+                    &mut pending_handoff,
+                );
                 if active.provider == ProviderKind::Codex && active.conversation_source.is_some() {
                     check_conversation_at = Some(now + Duration::from_millis(300));
                     check_conversation_retry_at = Some(now + Duration::from_millis(1200));
@@ -4766,10 +4752,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     check_conversation_at = None;
                     check_conversation_retry_at = None;
                     if reset_from_native_id.take().as_deref() != Some(old.as_str()) {
-                        inbox.conversation_reset();
-                        if let Some(link) = inbox_link {
-                            link.request_reset();
-                        }
+                        followup_cancel.cancel();
+                        context.reset(
+                            &mut inbox,
+                            &mut continuation,
+                            &mut followup,
+                            &mut pending_handoff,
+                        );
                     }
                 }
                 true
@@ -4851,7 +4840,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     None,
                     active.provider,
                     &active.account.id,
-                    &facts,
+                    &context.facts,
                     || active.screen.tail_text(40),
                     &active.modes,
                 );
@@ -4877,7 +4866,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     approver.advance_checks(
                         Instant::now(),
                         stamp,
-                        &facts,
+                        &context.facts,
                         || active.screen.tail_text(40),
                         move || {
                             let _ = wake.send(PtyEvent::Wake);
@@ -5271,6 +5260,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             };
             let inbox_no_dialogs_base = !verifying_handoff
+                && !router.has_draft()
                 && view.dialog.is_none()
                 && view.folder_question.is_none()
                 && view.account_copy.is_none()
@@ -5396,10 +5386,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             check_conversation_at = None;
                             check_conversation_retry_at = None;
                             if reset_from_native_id.take().as_deref() != Some(old.as_str()) {
-                                inbox.conversation_reset();
-                                if let Some(link) = inbox_link {
-                                    link.request_reset();
-                                }
+                                followup_cancel.cancel();
+                                context.reset(
+                                    &mut inbox,
+                                    &mut continuation,
+                                    &mut followup,
+                                    &mut pending_handoff,
+                                );
                             }
                         }
                         if let Some(cb) = &self.on_spawn {
@@ -5454,10 +5447,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 };
                 let mut check_floor = |prompt: &str| {
-                    let branch = checked_out_branch(Path::new(&facts.cwd));
+                    let branch = checked_out_branch(Path::new(&context.facts.cwd));
                     let floor_facts = vapor_core::approval::FloorFacts {
-                        cwd: &facts.cwd,
-                        home: facts.home.as_deref(),
+                        cwd: &context.facts.cwd,
+                        home: context.facts.home.as_deref(),
                         branch: branch.as_deref(),
                     };
                     vapor_core::followup::followup_floor(prompt, &floor_facts)
@@ -5474,8 +5467,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         screen_epoch: active.screen.screen_epoch(),
                     },
                     active.provider,
-                    &facts.cwd,
-                    self.config.followup_goal(facts.task.as_deref()),
+                    &context.facts.cwd,
+                    context.followup_goal(),
                     &active.modes,
                     &mut read_turn,
                     &mut check_floor,
@@ -5725,11 +5718,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 refresh_work = false;
                 self.health.refresh_activity(&tracker);
             }
-            if let Some(title) = titles
-                .take_due(now)
-                .filter(|_| !self.config.private_mailbox)
-            {
-                facts.task = Some(title.clone());
+            if let Some(title) = context.take_title(Some(now)) {
+                context.facts.task = Some(title.clone());
                 self.emit_event(PoolEvent::SessionTitle {
                     session_id: self.config.session_id.clone(),
                     title,
@@ -5753,7 +5743,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let _ = approver.report_approval(record, &active, &mut host_out, &mut last_osc_status);
         }
         // A title the client set shortly before it exited is its last name.
-        if let Some(title) = titles.take_last().filter(|_| !self.config.private_mailbox) {
+        if let Some(title) = context.take_title(None) {
             self.emit_event(PoolEvent::SessionTitle {
                 session_id: self.config.session_id.clone(),
                 title,
@@ -7868,6 +7858,7 @@ struct FailureReader {
     config_dir: Option<PathBuf>,
     agy_brain: Option<PathBuf>,
     agy_pending_full: RefCell<Option<stage::TranscriptRevision>>,
+    agy_scan_blocked: bool,
     native_id: Option<String>,
     wake_tx: mpsc::Sender<PtyEvent>,
     cwd: String,
@@ -7895,6 +7886,7 @@ impl FailureReader {
             config_dir,
             agy_brain,
             agy_pending_full: RefCell::default(),
+            agy_scan_blocked: false,
             native_id: pty.native_id.clone(),
             wake_tx: pty.wake_tx.clone(),
             cwd: cwd.to_string(),
@@ -7921,6 +7913,7 @@ impl FailureReader {
             self.tree_path = None;
             self.last_verified_codex = None;
             self.agy_pending_full.take();
+            self.agy_scan_blocked = false;
             self.validation = RolloutValidation::default();
             self.last = None;
         }
@@ -8051,7 +8044,9 @@ impl FailureReader {
             }
         }
         self.probed_output = Some(last_output);
-        self.tree_path = self.active_path();
+        let scan = self.antigravity_conversation();
+        self.agy_scan_blocked = scan.is_err();
+        self.tree_path = scan.ok().flatten();
         self.probe_finished = Some(Instant::now());
         self.tree_path.clone()
     }
@@ -8065,6 +8060,16 @@ impl FailureReader {
         // whose modification timestamps cannot distinguish rapid rewrites.
         self.last = None;
         let failure = self.read(output);
+        if self.provider == ProviderKind::Antigravity
+            && failure
+                .as_ref()
+                .is_some_and(|f| f.kind == FailureKind::Transient)
+            && !self.last.as_ref().is_some_and(|(revision, _)| {
+                vapor_providers::completed_turn::antigravity_retry_current(revision)
+            })
+        {
+            return FailureRead::Ready(None);
+        }
         if self.probe.is_some() {
             FailureRead::Pending
         } else {
@@ -8098,7 +8103,7 @@ impl FailureReader {
     /// or to a screen-only switch.
     fn antigravity_conversation(&self) -> Result<Option<PathBuf>, AntigravityWriterError> {
         let Some(pid) = self.child_pid else {
-            return Ok(self.named_antigravity_path());
+            return self.antigravity_writer(Vec::new());
         };
         let deadline = Instant::now() + Duration::from_millis(250);
         let scan = match tree_writer_scan(pid, deadline) {
@@ -8163,7 +8168,17 @@ impl FailureReader {
             active = Some(path);
         }
         let Some(path) = active else {
-            return Ok(self.named_antigravity_path());
+            let preview = self.named_antigravity_file("transcript.jsonl");
+            if preview.is_none()
+                && let Some(full) = self.named_antigravity_file("transcript_full.jsonl")
+            {
+                *prior = Some(
+                    stage::TranscriptRevision::read(&full)
+                        .map_err(|_| AntigravityWriterError::Unverified)?,
+                );
+                return Err(AntigravityWriterError::WaitingForPreview);
+            }
+            return Ok(preview);
         };
         if full.is_some() {
             *prior = full;
@@ -8177,14 +8192,14 @@ impl FailureReader {
         }
     }
 
-    fn named_antigravity_path(&self) -> Option<PathBuf> {
+    fn named_antigravity_file(&self, name: &str) -> Option<PathBuf> {
         let id = self
             .native_id
             .as_deref()
             .filter(|id| vapor_providers::trail::uuid(id))?;
         safe_no_symlink_file(
             self.agy_brain.as_deref()?,
-            &[id, ".system_generated", "logs", "transcript.jsonl"],
+            &[id, ".system_generated", "logs", name],
         )
     }
 
@@ -8243,6 +8258,12 @@ impl FailureReader {
         let Some(path) = self.conversation_for_completed_turn(last_output) else {
             return if self.probe.is_some() {
                 CompletedTurnRead::Pending
+            } else if self.provider == ProviderKind::Antigravity
+                && (self.agy_scan_blocked || self.agy_pending_full.borrow().is_some())
+            {
+                // A pending preview or failed writer scan is not permission
+                // to review an older screen during the negative cache window.
+                CompletedTurnRead::NotCompleted
             } else {
                 CompletedTurnRead::NoTranscript
             };

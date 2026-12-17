@@ -132,6 +132,40 @@
       "after": "pub struct WrittenAnswers {",
       "expect": []
     },
+    "health.recovery-new-conversation": {
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "self.initial_goal = None;",
+      "after": "self.initial_goal = self.initial_goal;",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-goal-control": {
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "The launch goal belongs to the first conversation, even if the",
+      "after": "The first conversation keeps its goal, even if the",
+      "expect": []
+    },
+    "health.recovery-goal-manual": {
+      "kind": "document",
+      "path": "docs/health.md",
+      "before": "retires the goal and pending decisions",
+      "after": "keeps the goal and pending decisions",
+      "expect": ["health.recovery"]
+    },
+    "health.recovery-retry-sibling": {
+      "path": "crates/vapor-providers/src/completed_turn/antigravity.rs",
+      "before": "primary.unchanged() && sibling_revision(&sibling).is_some_and(|after| after == before)",
+      "after": "primary.unchanged()",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-writer-gap": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "self.agy_scan_blocked || self.agy_pending_full.borrow().is_some()",
+      "after": "false",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-keeps-retried-attempt": {
       "path": "crates/vapor-store/src/local_health/report.rs",
       "before": "record.retried += u64::from(row.retried);",
@@ -11170,11 +11204,18 @@
       "expect": ["mission.private", "trail.approvals"],
       "expectBroken": []
     },
+    "mission.private-launch-goal": {
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "!config.private_mailbox && !p.trim().is_empty()",
+      "after": "!p.trim().is_empty()",
+      "expect": ["health.recovery", "mission.private"],
+      "expectBroken": []
+    },
     "mission.private-title": {
-      "path": "crates/vapor/src/swap.rs",
-      "before": "titles.take_last().filter(|_| !self.config.private_mailbox)",
-      "after": "titles.take_last()",
-      "expect": ["mission.private"],
+      "path": "crates/vapor/src/swap/context.rs",
+      "before": "title.filter(|_| !self.facts.private_mailbox)",
+      "after": "title",
+      "expect": ["health.recovery", "mission.private"],
       "expectBroken": ["mission.private"]
     },
     "mission.private-health": {

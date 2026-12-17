@@ -129,13 +129,13 @@ fn answer_body(step: &Value) -> bool {
     agy_step_text(step).is_some() || agy_content_truncated(step)
 }
 
-fn limit_step(path: &Path) -> Result<Option<Value>, ()> {
+fn last_step(path: &Path, at_limit: bool) -> Result<Option<Value>, ()> {
     let window = read_turn_tail(ProviderKind::Antigravity, path).map_err(|_| ())?;
     let records = window.records();
     if !records.is_empty() && !records.ends_with('\n') {
         return Err(());
     }
-    latest_step(records.lines().rev(), true)
+    latest_step(records.lines().rev(), at_limit)
         .map(|step| step.map(|(_, value)| value))
         .map_err(|_| ())
 }
@@ -143,7 +143,7 @@ fn limit_step(path: &Path) -> Result<Option<Value>, ()> {
 /// A complete answer in either file can prevent a replay. Other activity
 /// ahead of the preview may include instructions the handoff cannot see.
 /// Wait for the preview in that case. Never put private text in a handoff.
-fn latest_at_limit<'a>(
+fn reconcile_latest<'a>(
     preview: Option<&'a Value>,
     full: Option<&'a Value>,
 ) -> Result<Option<&'a Value>, ()> {
@@ -181,6 +181,33 @@ fn latest_at_limit<'a>(
     Err(())
 }
 
+/// A transient error in the preview can authorize a retry only while the
+/// full log has no newer step. A quota error here also supersedes the retry.
+/// The caller has verified the preview error at this exact revision.
+// spec[impl session.rotation.at-limit]
+#[must_use]
+pub fn antigravity_retry_current(primary: &TranscriptRevision) -> bool {
+    let sibling = primary.path().with_file_name("transcript_full.jsonl");
+    let Some(before) = sibling_revision(&sibling) else {
+        return false;
+    };
+    if before.is_some() {
+        let Ok(Some(preview)) = last_step(primary.path(), false) else {
+            return false;
+        };
+        let Ok(other) = last_step(&sibling, false) else {
+            return false;
+        };
+        if !matches!(
+            reconcile_latest(Some(&preview), other.as_ref()),
+            Ok(Some(step)) if step["type"] == "ERROR_MESSAGE"
+        ) {
+            return false;
+        }
+    }
+    primary.unchanged() && sibling_revision(&sibling).is_some_and(|after| after == before)
+}
+
 /// Evidence tied to both files, including the absence of a sibling.
 /// A whole-second answer may belong to a client launched that second.
 /// Its latest possible timestamp may prevent replay but never start work.
@@ -197,14 +224,14 @@ impl AntigravityLimitSnapshot {
         let path = primary.path();
         let sibling = path.with_file_name("transcript_full.jsonl");
         let full = sibling_revision(&sibling)?;
-        let preview = limit_step(path).ok()?;
+        let preview = last_step(path, true).ok()?;
         let other = full
             .as_ref()
-            .map(|_| limit_step(&sibling))
+            .map(|_| last_step(&sibling, true))
             .transpose()
             .ok()?
             .flatten();
-        let last = latest_at_limit(preview.as_ref(), other.as_ref()).ok()?;
+        let last = reconcile_latest(preview.as_ref(), other.as_ref()).ok()?;
         let answer_ms = match last.filter(|step| finished(step)) {
             Some(step) if answer_body(step) => Some(record_latest_ms(&step["created_at"])?),
             _ => None,

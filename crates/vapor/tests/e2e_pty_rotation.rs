@@ -1286,18 +1286,19 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
     /// painting the idle editor, with no echo of the draft yet.
     struct TypeAtNotice {
         host: SharedBuf,
-        keys: &'static [u8],
-        cue: &'static str,
+        cues: std::collections::VecDeque<(&'static str, &'static [u8])>,
         tx: mpsc::Sender<Vec<u8>>,
     }
 
     impl Write for TypeAtNotice {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let count = self.host.write(bytes)?;
-            if !self.keys.is_empty() && self.host.as_string().contains(self.cue) {
-                self.tx
-                    .send(std::mem::take(&mut self.keys).to_vec())
-                    .unwrap();
+            if let Some(&(cue, keys)) = self.cues.front()
+                && !keys.is_empty()
+                && self.host.as_string().contains(cue)
+            {
+                self.cues.pop_front();
+                self.tx.send(keys.to_vec()).unwrap();
             }
             Ok(count)
         }
@@ -1561,8 +1562,7 @@ printf x >> attempts"#,
         let (tx, rx) = mpsc::channel();
         let host = TypeAtNotice {
             host: output.clone(),
-            keys,
-            cue,
+            cues: [(cue, keys)].into(),
             tx,
         };
         let outcome = PtySessionRunner::new(config, store)
@@ -4032,6 +4032,7 @@ printf x >> attempts"#,
                 INBOX_E2E_ID,
                 "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
             ),
+            None,
         )
     }
 
@@ -4042,6 +4043,7 @@ printf x >> attempts"#,
         cols: u16,
         idle_settle: Duration,
         message: InboxMessage,
+        draft: Option<(&'static str, &'static [u8])>,
     ) -> (String, Vec<(String, &'static str)>) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
@@ -4077,6 +4079,12 @@ printf x >> attempts"#,
 
         let script_str = path.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
+        let (input, typed) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: host_out.clone(),
+            cues: draft.into_iter().collect(),
+            tx: input,
+        };
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
@@ -4084,7 +4092,7 @@ printf x >> attempts"#,
             })
             .with_judge(|_| panic!("a command on the hard floor is never judged"))
             .with_inbox(rx, settle, Arc::clone(&idle))
-            .run_with_writer(host_out.clone(), None)
+            .run_with_writer(host, draft.map(|_| typed))
             .expect("session should run");
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
@@ -4094,6 +4102,44 @@ printf x >> attempts"#,
         );
         let settled = settled.lock().unwrap().clone();
         (captured, settled)
+    }
+
+    // spec[verify session.commands.durable+2]
+    fn real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft() {
+        let dir = unique_temp_dir("inbox-redraw");
+        let mut message = InboxMessage::simple("msg/during-work", "Any updates?");
+        message.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
+        let frame = "\x1b[2J\x1b[H• Working (2m 31s • esc to interrupt)\r\n› ";
+        let draft = frame_file(
+            &dir,
+            "draft",
+            &format!("{frame}my notes\r\n  GPT-6.3-Astra"),
+        );
+        let split = frame_file(&dir, "split", frame);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             printf 'type notes here'\n\
+             notes=$(dd bs=1 count=8 2>/dev/null)\n\
+             test \"$notes\" = 'my notes' || exit 2\n\
+             cat '{draft}'\n\
+             sleep 3.2\n\
+             cat '{split}'\n\
+             stty raw -echo min 0 time 7\n\
+             leak=$(dd bs=128 count=1 2>/dev/null)\n\
+             printf 'my notes\\r\\n'\n\
+             test -z \"$leak\"\n"
+        );
+        run_inbox_message(
+            &dir,
+            &script,
+            ProviderKind::Codex,
+            67,
+            Duration::from_secs(60),
+            message,
+            Some(("type notes here", b"my notes")),
+        );
     }
 
     // spec[verify session.commands.durable+2]
@@ -4141,6 +4187,7 @@ printf x >> attempts"#,
             67,
             Duration::from_secs(60),
             message,
+            None,
         );
         let id = "msg/status/1".to_owned();
         assert_eq!(
@@ -6825,9 +6872,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 root = root_rollout.display()
             ),
             RolloutLimit::Question | RolloutLimit::QueuedQuestion => format!(
-                "stty raw -echo min 0 time 6\ncat '{}'\n\
+                "stty raw -echo min 0 time 6\n{}\ncat '{}'\n\
                  dd bs=1 count=1 of=unexpected-input 2>/dev/null\n\
                  cat '{}'\nsleep 0.15\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0",
+                // The rollout can record the limit before the first screen
+                // reveals a queued question. Leave time for a writer scan.
+                if case == RolloutLimit::QueuedQuestion {
+                    "printf '\\033]2;Starting\\007'\nIFS= read -r early && exit 7"
+                } else { ":" },
                 frame_file(&dir, "question", if case == RolloutLimit::QueuedQuestion {
                     "\x1b[2J\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n                      ⚠ weekly limit: only 5% left\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~"
                 } else {
@@ -8242,12 +8294,36 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
     }
 
     fn real_pty_follows_up_after_completed_turn_and_only_once() {
+        check_completed_followup(false);
+    }
+
+    // spec[verify session.commands.durable+2]
+    fn real_pty_a_split_clear_while_working_retires_the_launch_goal() {
+        check_completed_followup(true);
+    }
+
+    fn check_completed_followup(reset: bool) {
         let dir = unique_temp_dir("auto-followup");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
         let project = cfg.join("projects").join(slug_for_cwd(&cwd));
         fs::create_dir_all(&project).unwrap();
 
+        let reset_keys = if reset {
+            format!(
+                "stty raw -echo\n\
+                 printf 'start clear'\n\
+                 test \"$(dd bs=1 count=3 2>/dev/null)\" = /cl || exit 2\n\
+                 cat '{}'\n\
+                 printf '\\033]2;finish clear\\007'\n\
+                 test \"$(dd bs=1 count=4 2>/dev/null)\" = \"$(printf 'ear\\r')\" || exit 3\n\
+                 sleep 0.1\n\
+                 printf '\\033]2;Parser work\\007'\n",
+                frame_file(&dir, "before-clear", samples::CLAUDE_WORKING),
+            )
+        } else {
+            String::new()
+        };
         let prompt_body = "Wire swap.rs and run cargo clippy.";
         let expected_line = format!("{FOLLOWUP_PREFIX}{prompt_body}");
         let draft = samples::CLAUDE_IDLE.replace("❯ ", &format!("❯ {expected_line}"));
@@ -8257,6 +8333,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             &format!(
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
+                 {reset_keys}\n\
                  cat '{working}'\n\
                  sleep 0.05\n\
                  now=$({STAMP})\n\
@@ -8290,6 +8367,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-followup-1".to_string());
+        config.initial_prompt = Some("Unrelated launch goal".into());
         config.cols = 160;
         config.pace = fast_pace();
         config.pace.idle_settle = Duration::from_millis(40);
@@ -8299,6 +8377,9 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         let calls_ref = Arc::clone(&judge_calls);
         let saw_remaining = Arc::new(AtomicBool::new(false));
         let saw_ref = Arc::clone(&saw_remaining);
+        let saw_launch = Arc::new(AtomicBool::new(false));
+        let launch_ref = Arc::clone(&saw_launch);
+        let (input, typed) = mpsc::channel();
         let script_str = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
@@ -8308,6 +8389,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             })
             .with_followup_judge(move |prompt| {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
+                launch_ref.store(prompt.contains("Unrelated launch goal"), Ordering::SeqCst);
                 if prompt.contains("Remaining: wire swap.rs and run cargo clippy.") {
                     saw_ref.store(true, Ordering::SeqCst);
                 }
@@ -8323,11 +8405,22 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
                     },
                 ))
             })
-            .run_with_writer(host_out.clone(), None)
+            .run_with_writer(
+                TypeAtNotice {
+                    host: host_out.clone(),
+                    cues: [
+                        ("start clear", b"/cl".as_slice()),
+                        ("finish clear", b"ear\r".as_slice()),
+                    ]
+                    .into(),
+                    tx: input,
+                },
+                reset.then_some(typed),
+            )
             .expect("session should run");
         let captured = host_out.as_string();
-
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(saw_launch.load(Ordering::SeqCst), !reset);
         assert!(
             saw_remaining.load(Ordering::SeqCst),
             "judge prompt should carry the completed assistant response"
@@ -8521,6 +8614,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
         real_pty_reports_a_model_limit_on_every_harness_and_the_way_to_another_model,
+        real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
@@ -8583,6 +8677,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_follows_up_after_completed_turn_and_only_once,
+        real_pty_a_split_clear_while_working_retires_the_launch_goal,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
         real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft,

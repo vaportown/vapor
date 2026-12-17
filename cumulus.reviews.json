@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "At 17dde6b7, the continuity and local_health tests covered a cleared editor, a delayed log, an unanswered panel, and a review retry. A matching receipt updates the original switch once. Recovery counts distinguish retries and late confirmations. The comparison matches attempts within each kind of work. A missing final answer allows a resume without a recap. At 67 and 128 columns, a terminal reply during startup and a split echo each led to one handoff. An edit, shrinking echo, or question blocked Enter. The follow-up tests preserved the ordered requests or withheld review. Antigravity tests compared the preview with the full log. Compared both release references with Cargo.toml after integrating 6becb526. The log discovery and Health changes target 0.7.56.",
-    "fingerprint": "0dcba2cb6346c25ff3af076848f66cfdf7d5cea414321555ce31a06d9512a7a4"
+    "evidence": "Compared the Health manual with 53beeb00 and the changes in tree b93d00d0. The continuity and local_health cases covered cleared editors, unanswered panels, delayed confirmations on the original attempt, retries, denominators, and missing answers. At 67 and 128 columns, terminal replies and split echoes yielded one handoff. Editing, shrinking, and questions withheld Enter. In the a2ebee1c terminal and unit tests a queued question blocked a logged limit, an unfamiliar visible layout allowed it, a split clear retired the launch goal, and an ordinary switch preserved it. A pending Antigravity writer prevented review and a newer full step vetoed a retry at paste and Enter. Compared the log discovery and 15 ms startup retry references with Cargo.toml for 0.7.56.",
+    "fingerprint": "835ddf81d7042eda6718962727bee371fda28472a8491647b82bf2f73b891a3f"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -386,8 +386,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed pass_prompt and both mailbox paths against 2e44e386. The daemon test withheld the answer from the shared prompt, excluded previews on a private wait and omitted the summary request on resumption. Store tests exercised withdrawal, forgotten text, late expiry, unrelated signals and exactly one eligible successor.",
-    "fingerprint": "540a5d5cf4fbd936529896a2564c3b66d87598b9d1bf90be0f656f8c34279fce"
+    "evidence": "Compared pass_prompt, the private wrapper claim, approval routing, and ConversationContext in b93d00d0. The a2ebee1c mailbox tests withheld a private answer from the shared prompt, rejected stale claims, and delivered one eligible answer or expiry. Withdrawal, a forgotten reply, and an unrelated signal could not supply a successor. The private title and approval tests suppressed the launch goal, running title, and exit title, and retained the person's control of approvals.",
+    "fingerprint": "2dbaee03ce3d5465c41a80794b5b21dac0b353c5daa8a31b22f8e0c0bcf3c074"
   },
   "mission.refresh": {
     "assessment": "supported",
