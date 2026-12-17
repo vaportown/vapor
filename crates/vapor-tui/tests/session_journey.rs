@@ -4,6 +4,8 @@
 //! Replays keypresses against the production reducer and Ratatui renderer.
 use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
+#[path = "documents/generated_summary.rs"]
+mod generated_summary;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
 #[path = "documents/reading_chips.rs"]
@@ -4676,10 +4678,28 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
         !refused.contains("Evidence.") && refused.contains("unavailable"),
         "{refused}"
     );
-    state.handle_key(KeyCode::Char('x'));
-    let Some(TuiAction::ReadOriginal(current)) = state.handle_key(KeyCode::Char('x')) else {
+    assert!(refused.contains("r Retry"));
+    // A later turn may arrive between the failure and the explicit retry.
+    {
+        let mut late = state.clone();
+        let mut advanced = rows.clone();
+        advanced.sessions[0].chapter.last_turn = 3;
+        advanced.sessions[0].latest_turn.turn = 3;
+        advanced.sessions[0].latest_turn.exchange_id = "e_22635b11502532f4bbc60356".into();
+        let refresh = late.summary_query("studio", &["shared".into()]).unwrap();
+        assert!(late.apply_session_summaries(&refresh, Some(advanced)));
+        assert_eq!(
+            late.handle_key(KeyCode::Char('r')),
+            Some(TuiAction::ReadOriginal(query.clone()))
+        );
+        late.clear_session_summaries();
+        assert!(late.handle_key(KeyCode::Char('r')).is_none());
+    }
+    let Some(TuiAction::ReadOriginal(current)) = state.handle_key(KeyCode::Char('r')) else {
         panic!()
     };
+    assert_eq!(query, current);
+    assert!(state.handle_key(KeyCode::Char('r')).is_none());
     state.finish_original(&query, Some(report("e_22635b11502532f4bbc60355")));
     assert!(!checkpoint(&state, 54, "original-pending.svg").contains("Evidence."));
     // spec[verify summary.media.render]

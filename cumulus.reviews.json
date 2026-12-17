@@ -385,9 +385,9 @@
   },
   "mission.replay": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Vapor 0.7.42 adds the limit replay beside the Mission instructions. The mission-lifecycle command matches docs/mission-delivery.md and vlint.journeys.json. I ran it against the debug CLI, daemon, and pinned Trail 0.6.7. The isolated provider completed the restart, answer, grant, and capacity cases.",
-    "fingerprint": "b0a9733eafb82d914d3d796823b45f06c5128cedbdddf9a74a3fec9b60059f42"
+    "date": "2026-12-17",
+    "evidence": "Ran the complete Mission lifecycle script against an isolated packaged daemon, CLI and pinned Trail 0.6.12. It passed the restart, Forum answer, grant, capacity and digest checks. Running the automatic case separately matched the session list, two chapters, original turn and diagram responses used by the terminal replay.",
+    "fingerprint": "b69beb6ba0542b209d0b0eacf9641e7ad4fd09a9b597a52eaff9b18d9cfe5294"
   },
   "mission.result": {
     "assessment": "supported",
