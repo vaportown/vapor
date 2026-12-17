@@ -696,7 +696,13 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
     let mut latest = u64::MAX;
     let mut ended = false;
     let mut commentary = false;
-    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+    let mut through = tail.len();
+    for line in tail.split_inclusive('\n').rev() {
+        let prefix = &tail[..through];
+        through -= line.len();
+        if line.trim().is_empty() {
+            continue;
+        }
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             return false;
         };
@@ -734,7 +740,14 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
                 commentary = true;
             }
             (Some("event_msg"), Some("user_message")) => {
-                return commentary && item["message"] == prompt;
+                return commentary
+                    && item["message"] == prompt
+                    && handoff_progress(
+                        vapor_proto::ProviderKind::Codex,
+                        prefix,
+                        prompt,
+                        started_ms,
+                    ) == HandoffProgress::PromptOnly;
             }
             (Some("response_item"), Some("message")) if item["role"] == "user" => {
                 return commentary
@@ -742,7 +755,13 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
                         parts.len() == 1
                             && parts[0]["type"] == "input_text"
                             && parts[0]["text"] == prompt
-                    });
+                    })
+                    && handoff_progress(
+                        vapor_proto::ProviderKind::Codex,
+                        prefix,
+                        prompt,
+                        started_ms,
+                    ) == HandoffProgress::PromptOnly;
             }
             _ => return false,
         }
@@ -772,91 +791,95 @@ pub fn handoff_progress(
     if !tail.ends_with('\n') {
         return Unknown;
     }
-    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+    // Both representations of one request may arrive on opposite sides
+    // of real work. Only its first copy can establish prompt-only delivery.
+    let mut submitted = false;
+    let mut last = Unknown;
+    for line in tail.lines().filter(|s| !s.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
-            return Unknown;
+            last = Unknown;
+            continue;
         };
         let at = match provider {
             ProviderKind::Antigravity => record_ms(&row["created_at"]),
             _ => record_ms(&row["timestamp"]),
         };
         if at.is_some_and(|at| at < started_ms) {
-            return Unknown;
+            last = Unknown;
+            continue;
         }
-        // An inherited conversation can contain earlier replies and tools.
         let progress = if at.is_some() { Advanced } else { Unknown };
         let request = |text: &str| if text == prompt { PromptOnly } else { progress };
-        match provider {
-            ProviderKind::Codex => {
-                let item = &row["payload"];
-                if row["type"] == "response_item" {
-                    return match item["type"].as_str() {
-                        Some("message") if item["role"] == "developer" => continue,
-                        Some("message") if item["role"] == "assistant" => progress,
-                        Some("message") => crate::codex::response_request(&row)
-                            .as_deref()
-                            .map_or(Unknown, request),
-                        _ if codex_response_work(item) => progress,
-                        _ => Unknown,
-                    };
+        let item = &row["payload"];
+        let observed = match provider {
+            ProviderKind::Codex if row["type"] == "response_item" => match item["type"].as_str() {
+                Some("message") if item["role"] == "developer" => continue,
+                Some("message") if item["role"] == "assistant" => progress,
+                Some("message") => crate::codex::response_request(&row)
+                    .as_deref()
+                    .map_or(Unknown, request),
+                _ if codex_response_work(item) => progress,
+                _ => Unknown,
+            },
+            ProviderKind::Codex if row["type"] != "event_msg" => continue,
+            ProviderKind::Codex => match item["type"].as_str() {
+                Some("user_message") => item["message"].as_str().map_or(Unknown, request),
+                // Codex can echo the user message before writing the
+                // client's context. Require the original request too.
+                Some("item_completed") if item["item"]["type"] == "UserMessage" => {
+                    let content = &item["item"]["content"];
+                    if content.as_array().is_some_and(|parts| {
+                        parts.len() == 1 && parts[0]["type"] == "text" && parts[0]["text"] == prompt
+                    }) {
+                        continue;
+                    }
+                    Unknown
                 }
-                if row["type"] != "event_msg" {
+                Some("agent_message" | "exec_command_begin" | "exec_command_end") => progress,
+                _ if codex_work_item(item) => progress,
+                Some("task_complete" | "turn_complete")
+                    if item["last_agent_message"]
+                        .as_str()
+                        .is_none_or(str::is_empty) =>
+                {
                     continue;
                 }
-                match item["type"].as_str() {
-                    Some("user_message") => {
-                        return item["message"].as_str().map_or(Unknown, request);
-                    }
-                    // Codex can echo the user message before writing the
-                    // client's context. Require the original request too.
-                    Some("item_completed") if item["item"]["type"] == "UserMessage" => {
-                        let content = &item["item"]["content"];
-                        if !content.as_array().is_some_and(|parts| {
-                            parts.len() == 1
-                                && parts[0]["type"] == "text"
-                                && parts[0]["text"] == prompt
-                        }) {
-                            return Unknown;
-                        }
-                    }
-                    Some("agent_message" | "exec_command_begin" | "exec_command_end") => {
-                        return progress;
-                    }
-                    _ if codex_work_item(item) => return progress,
-                    Some("task_complete" | "turn_complete")
-                        if item["last_agent_message"]
-                            .as_str()
-                            .is_none_or(str::is_empty) => {}
-                    Some("error" | "token_count" | "stream_error") => {}
-                    _ => return Unknown,
-                }
-            }
+                Some("error" | "token_count" | "stream_error") => continue,
+                _ => Unknown,
+            },
             ProviderKind::Claude => match row["type"].as_str() {
-                Some("user") => {
+                Some("user")
                     if row["message"]["content"].as_array().is_some_and(|content| {
                         content.iter().any(|part| part["type"] == "tool_result")
-                    }) {
-                        return progress;
-                    }
-                    return crate::claude::extract_public_turns(line, 1)
-                        .first()
-                        .filter(|t| t.role == "user")
-                        .map_or(Unknown, |t| request(&t.text));
+                    }) =>
+                {
+                    progress
                 }
-                Some("assistant") if claude_usage_limit(&row) => {}
-                Some("assistant") => return progress,
-                Some("attachment" | "queue-operation") => return Unknown,
-                _ => {}
+                Some("user") => crate::claude::extract_public_turns(line, 1)
+                    .first()
+                    .filter(|t| t.role == "user")
+                    .map_or(Unknown, |t| request(&t.text)),
+                Some("assistant") if claude_usage_limit(&row) => continue,
+                Some("assistant") => progress,
+                Some("attachment" | "queue-operation") => Unknown,
+                _ => continue,
             },
             ProviderKind::Antigravity => match agy_handoff_step(&row) {
                 Some(AgyStep::Ignore) => continue,
-                Some(AgyStep::Request(text)) => return request(text),
-                Some(AgyStep::Tool | AgyStep::Answer) => return Advanced,
-                None => return Unknown,
+                Some(AgyStep::Request(text)) => request(text),
+                Some(AgyStep::Tool | AgyStep::Answer) => Advanced,
+                None => Unknown,
             },
+        };
+        match observed {
+            PromptOnly if submitted => continue,
+            PromptOnly => submitted = true,
+            Advanced if submitted => return Advanced,
+            _ => {}
         }
+        last = observed;
     }
-    Unknown
+    last
 }
 
 enum AgyStep<'a> {

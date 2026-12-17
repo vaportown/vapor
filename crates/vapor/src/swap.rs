@@ -1713,7 +1713,8 @@ impl LivePty {
         self.modes.feed(chunk);
         let mut reported = false;
         let watching = self.agy.as_ref().is_some_and(agy_opus::Client::watching);
-        for &byte in chunk {
+        let mut remaining = chunk;
+        while let Some(&byte) = remaining.first() {
             // One PTY read can include the working frame and the subsequent
             // clear. Observe it before a cursor move can erase the evidence.
             if watching
@@ -1722,7 +1723,7 @@ impl LivePty {
             {
                 client.observe(&self.screen);
             }
-            let Some(event) = self.screen.feed_byte_with_status(byte) else {
+            let Some(event) = self.screen.feed_next(&mut remaining) else {
                 continue;
             };
             match event {
@@ -4281,7 +4282,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // can confirm a limit, but cannot authorize further work.
                 let window = active_conversation
                     .as_deref()
-                    .filter(|_| active.provider != ProviderKind::Antigravity)
+                    .filter(|_| {
+                        active.provider != ProviderKind::Antigravity || pending_handoff.is_some()
+                    })
                     .and_then(|path| read_limit_tail(active.provider, path).ok());
                 let turn = window.as_ref().and_then(|w| w.for_automation());
                 let unknown_start = active.provider != ProviderKind::Antigravity
@@ -4359,30 +4362,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let pending = pending_handoff
                     .as_ref()
                     .filter(|_| selection.current() && completed.is_none());
+                // Decide the fate of a pending handoff from the same checked
+                // snapshot. A clipped tail can start with a delayed prompt
+                // echo, after a question or worker that still needs attention.
+                let codex_waiting = active.provider == ProviderKind::Codex
+                    && turn.is_some_and(|tail| vapor_providers::codex::turn_status(tail).waiting());
                 let mut prior = None;
-                let action = if unknown_start {
+                let action = if unknown_start || codex_waiting {
                     stage::HandoffAction::Recap
                 } else if let Some(pending) = pending
-                    && let Some((action, source)) =
-                        pending.carry(&failures, active_conversation.as_deref())
+                    && let Some((action, source)) = pending.carry(&failures, turn)
                 {
                     prior = Some(pending.bundle.as_ref());
                     completed = source;
                     action
-                } else if pending.is_some_and(|p| p.action == stage::HandoffAction::Recap)
+                } else if active.provider == ProviderKind::Codex
+                    && pending.is_some_and(|p| p.action == stage::HandoffAction::Recap)
                     && self.approval_control.current() == last_policy
-                    && let Some(source) =
-                        codex_tail.and_then(|tail| followup.interrupted_recap(tail))
+                    && let Some(source) = turn.and_then(|tail| followup.interrupted_recap(tail))
                 {
                     // Stage this writer's progress as well as the previous answer.
                     // Only the original, still pending decision goes to the reviewer.
                     completed = Some(source);
                     stage::HandoffAction::Recap
                 } else if advisory_only
-                    || (active.provider == ProviderKind::Codex
-                        && turn.is_some_and(|tail| {
-                            vapor_providers::codex::turn_status(tail).waiting()
-                        }))
                     || completed.is_some()
                     || !self.config.auto_continue
                     || (active.provider == ProviderKind::Antigravity
@@ -7958,16 +7961,14 @@ impl PendingHandoff {
     fn carry(
         &self,
         reader: &FailureReader,
-        path: Option<&Path>,
+        tail: Option<&str>,
     ) -> Option<(stage::HandoffAction, Option<CompletedTurn>)> {
         use vapor_providers::interrupted::{HandoffProgress, handoff_progress};
         let original = || Some((self.action, self.completed.clone()));
         if self.submission == Submission::BeforeEnter {
             return original();
         }
-        if let Some(window) = path.and_then(|path| read_turn_tail(reader.provider, path).ok())
-            && let Some(tail) = window.for_automation()
-        {
+        if let Some(tail) = tail {
             let start = unix_ms(reader.started_at);
             let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
             match handoff_progress(reader.provider, tail, &prompt, start) {
@@ -11190,7 +11191,10 @@ mod tests {
             generation: 0,
             submission: Submission::Submitted,
         };
-        let carry = || pending.carry(&reader, reader.active_path().as_deref());
+        let carry = || {
+            let window = read_limit_tail(reader.provider, &reader.active_path().unwrap()).unwrap();
+            pending.carry(&reader, window.for_automation())
+        };
         assert!(matches!(carry(), Some((stage::HandoffAction::Recap, None))));
         fs::write(&path, concat!(
             r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-01T00:00:00Z","tool_calls":[{"name":"edit"}]}"#, "\n"

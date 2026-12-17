@@ -6531,6 +6531,21 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_progress_after_a_second_limit_on_a_large_result() {
+        check_warning_recap(Replacement::LargeLastResult);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_revives_a_recap_across_an_open_question() {
+        check_warning_recap(Replacement::EchoAfterQuestion);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_revives_a_recap_across_an_intervening_tool() {
+        check_warning_recap(Replacement::EchoAfterTool);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw() {
         check_warning_recap(Replacement::PartialRecord);
     }
@@ -6644,6 +6659,9 @@ exit 0
         PartialReply,
         DatedCommentary,
         CommentaryAfterTool,
+        LargeLastResult,
+        EchoAfterQuestion,
+        EchoAfterTool,
     }
 
     fn check_warning_recap(replacement: Replacement) {
@@ -6688,7 +6706,10 @@ exit 0
                 | Replacement::SpinnerWithoutLog
         );
         let dated = matches!(replacement, Replacement::DatedCommentary);
-        let tool = matches!(replacement, Replacement::CommentaryAfterTool);
+        let large_last = matches!(replacement, Replacement::LargeLastResult);
+        let question = matches!(replacement, Replacement::EchoAfterQuestion);
+        let echo = question || matches!(replacement, Replacement::EchoAfterTool);
+        let tool = large_last || echo || matches!(replacement, Replacement::CommentaryAfterTool);
         let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
         let recap_only = answered || unverified || (partial && !dated) || early_refusal;
         let wide = matches!(replacement, Replacement::WideForm);
@@ -6858,6 +6879,9 @@ exit 8
                 | Replacement::SpinnerWithoutLog
                 | Replacement::PartialReply
                 | Replacement::DatedCommentary
+                | Replacement::LargeLastResult
+                | Replacement::EchoAfterQuestion
+                | Replacement::EchoAfterTool
                 | Replacement::CommentaryAfterTool
         ) {
             format!(
@@ -6891,14 +6915,27 @@ exit 8
                 let request = request
                     .replace("payload=>", "timestamp=>$ARGV[1],payload=>")
                     .replace("\"$line\" >&3", "\"$line\" \"$now\" >&3");
-                let call = if tool {
-                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","name":"run"}}\n' "$now" >&3"#
+                let call = if question {
+                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","name":"request_user_input","call_id":"open","arguments":{"questions":[{"id":"deploy","question":"Which build?"}]}}}\n' "$now" >&3"#
+                } else if tool {
+                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","call_id":"build","name":"run"}}\n' "$now" >&3"#
                 } else {
                     ""
                 };
                 format!("{stamp}\n{request}\n{call}")
             } else {
                 request.to_owned()
+            };
+            let result = r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#;
+            // A late second copy cannot make new activity look like a
+            // simple text recap. Put the first copy outside both windows.
+            let repeat = if echo {
+                format!(
+                    r#"{result}
+perl -MJSON::PP -e 'print encode_json({{type=>"event_msg",timestamp=>$ARGV[1],payload=>{{type=>"user_message",message=>$ARGV[0]}}}}),"\n"' "$line" "$now" >&3"#
+                )
+            } else {
+                String::new()
             };
             let partial_reply = if partial {
                 r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Read the build report."}]}}\n' "$now" >&3"#
@@ -6907,7 +6944,9 @@ exit 8
             };
             // Reopen the writer well after the first quiet interval. A single
             // retry can read an empty process tree and lose the partial reply.
-            let finish = if unverified {
+            let finish = if large_last {
+                format!("{result}\ncat '{refusal}'")
+            } else if unverified {
                 format!("cat '{refusal}'")
             } else if answered {
                 format!(
@@ -6930,6 +6969,7 @@ echo '{{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-00000000
 {request}
 {work}
 now=$({STAMP})
+{repeat}
 {partial_reply}
 {finish}"#,
                 log.display()
@@ -7002,13 +7042,14 @@ if {late}; then
     sleep 2.15
     # The reader need not see a new screen to discover the answer.
 fi
-if {recap_only}; then exit 0; fi
+# Even a recap-only client must finish its answer and leave the
+# editor idle long enough for a mistaken follow-up to arrive.
 now=$({STAMP})
 perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
 stty raw -echo min 0 time 60
 if ! {late}; then cat '{idle}'; fi
-if {disputed}; then
+if {disputed} || {recap_only}; then
     stty raw -echo min 0 time 25
     dd bs=65536 count=1 of=unexpected 2>/dev/null
     exit 0
@@ -7152,6 +7193,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             })
             .find(|bundle| bundle.target_account.0 == "claude:c")
             .unwrap();
+        if recap_only {
+            assert!(
+                fs::read(dir.join("unexpected")).unwrap().is_empty(),
+                "received input after a recap-only switch"
+            );
+        }
         if answered {
             assert_eq!(
                 bundle.recent_turns[bundle.last_final_answer_index.unwrap()].text,
@@ -7496,6 +7543,9 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged,
         real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log,
         real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress,
+        real_pty_codex_warning_keeps_progress_after_a_second_limit_on_a_large_result,
+        real_pty_codex_warning_never_revives_a_recap_across_an_open_question,
+        real_pty_codex_warning_never_revives_a_recap_across_an_intervening_tool,
         real_pty_codex_warning_yields_to_navigation_during_redraw,
         real_pty_codex_warning_yields_to_a_numeric_choice_during_redraw,
         real_pty_codex_warning_recovers_across_repeated_split_frames,

@@ -407,6 +407,7 @@
         {"action":"Add a harness before or after the wait notice. Repeat with a reset alone.","expect":"The pane stays open. Vapor counts one refusal and sends one handoff."},
         {"action":"Hit another limit on the first replacement.","expect":"The next harness gets the original request and answer. The picker spends no reset or quota."},
         {"action":"Refuse after Enter. Try no log, a header, a request, a turn start or a spinner.","expect":"The next client recaps the answer and leaves the request alone."},
+        {"action":"Hit a second limit after a tool returns over 2 MiB. Repeat the handoff request after a tool call or an open question.","expect":"The third client keeps the previous answer and new progress. Its editor stays empty after the recap."},
         {"action":"Interrupt a recap after progress. Omit the request time or add a tool call.","expect":"The answer and progress survive. Only a dated request with commentary alone gets reviewed."},
         {"action":"Show the picker as a fast handoff finishes.","expect":"The next client gets the new result even without a spinner."},
         {"action":"Submit a request after a startup message. Skip the working frame and show a limit.","expect":"Claude and Codex switch once. The request counts as a submission."},

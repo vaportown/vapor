@@ -358,6 +358,13 @@ fn only_a_fresh_interrupted_recap_with_commentary_can_keep_its_review() {
         json!({"type":"agent_message","phase":"commentary","message":"Checking."}),
     );
     assert!(codex_interrupted_recap(&lines(&event_rows), prompt, start));
+    let mirrored = lines(&[
+        request.clone(),
+        event_rows[0].clone(),
+        progress.clone(),
+        limit.clone(),
+    ]);
+    assert!(codex_interrupted_recap(&mirrored, prompt, start));
     for other in [
         started(7_000),
         codex(7_000, json!({"type":"request_user_input","call_id":"q"})),
@@ -378,6 +385,17 @@ fn only_a_fresh_interrupted_recap_with_commentary_can_keep_its_review() {
             limit.clone(),
         ]);
         assert!(!codex_interrupted_recap(&log, prompt, start), "{other}");
+        // A second copy of the handoff cannot erase work, a question
+        // or a different request before the first words of the recap.
+        let echo = codex(6_500, json!({"type":"user_message","message":prompt}));
+        let echoed = lines(&[
+            request.clone(),
+            other.clone(),
+            echo,
+            progress.clone(),
+            limit.clone(),
+        ]);
+        assert!(!codex_interrupted_recap(&echoed, prompt, start), "{other}");
     }
 
     for i in 0..3 {
@@ -491,6 +509,15 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
         assert_eq!(read(&tail, prompt), PromptOnly);
         assert_eq!(read(&tail, "Other handoff."), Advanced);
         assert_eq!(read(tail.trim_end(), prompt), Unknown);
+        let mirrored = lines(&[request.clone(), request.clone(), refusal.clone()]);
+        assert_eq!(read(&mirrored, prompt), PromptOnly, "{provider:?}");
+        let echoed = lines(&[
+            request.clone(),
+            action.clone(),
+            request.clone(),
+            refusal.clone(),
+        ]);
+        assert_eq!(read(&echoed, prompt), Advanced, "{provider:?}");
         let acted = lines(&[request, action, refusal]);
         assert_eq!(read(&acted, prompt), Advanced);
         assert_eq!(
