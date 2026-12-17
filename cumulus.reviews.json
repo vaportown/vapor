@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed dee38f4f against 9a593e89 and the four guide passages. The session_input test covers duplicate settlements, an interrupted reply, and revocation. I traced each path through the host. Only submitted receipts consume the matching candidate. A correction must retain its original consent epoch at both claim and capture. The store tests for competing edits, PDF page and heading search, and lexical fallback are unchanged.",
-    "fingerprint": "11b1c1e49744c256922c821de711f0821960ca757b5641f23ca0e3863a6897bc"
+    "evidence": "Reviewed the confirmed-input path and its synthetic session tests. Waiting for a fresh prompt leaves queued follow-ups out of Links. Only a submitted receipt with consent at both enqueue and settlement can capture its own URLs. Checking status, cancelling and a duplicate settlement cannot repeat the capture. Link edits, PDF search and fallback search are unchanged.",
+    "fingerprint": "379dab43c66615722cb744d5c6bb4a1bf231bdec75b05871956377714eb4d4b1"
   },
   "messaging.fallback": {
     "assessment": "supported",
