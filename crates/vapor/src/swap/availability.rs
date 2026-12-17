@@ -200,14 +200,26 @@ fn eligible<T: PoolTransport + 'static>(
         .collect()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::LocalPoolStore;
-    use crate::swap::tests::codex_account;
 
     fn account(id: &str) -> AccountRecord {
-        codex_account(id, id, std::path::Path::new("/tmp"), false)
+        AccountRecord {
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider: ProviderKind::Codex,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+            facets: Default::default(),
+        }
     }
 
     fn runner() -> PtySessionRunner<LocalPoolStore> {

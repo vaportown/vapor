@@ -14383,7 +14383,7 @@ mod tests {
         }
     }
 
-    pub(super) fn codex_account(
+    fn codex_account(
         id: &str,
         label: &str,
         config_dir: &Path,
