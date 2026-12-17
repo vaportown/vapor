@@ -31,12 +31,18 @@ struct Reply {
     answer: String,
 }
 
+// Both log representations use a user message for an answer. It is still
+// activity, but it supplies context for the task instead of replacing it.
+// Keep malformed answers out of the request slot too. Only apply_reply can
+// establish that all items were answered.
+pub(crate) fn question_reply_body(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix("<send_user_message_question_reply>")?
+        .strip_suffix("</send_user_message_question_reply>")
+}
+
 fn apply_reply(forms: &mut HashMap<String, Form>, text: &str) {
-    let Some(body) = text
-        .trim()
-        .strip_prefix("<send_user_message_question_reply>")
-        .and_then(|s| s.strip_suffix("</send_user_message_question_reply>"))
-    else {
+    let Some(body) = question_reply_body(text) else {
         return;
     };
     let Ok(replies) = serde_json::from_str::<Vec<Reply>>(body) else {

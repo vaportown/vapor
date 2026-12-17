@@ -77,6 +77,41 @@
       "expect": ["health.recovery"],
       "expectBroken": ["health.recovery"]
     },
+    "rotation.unlabelled": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "self.public.mark_answer(answer);",
+      "after": "drop(answer);",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.question-reply": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "if question_reply_body(&turn.text).is_none() {",
+      "after": "if true {",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.tool-group": {
+      "path": "crates/vapor-providers/src/claude.rs",
+      "before": "self.complete = !self.blocked && final_message(row);",
+      "after": "self.complete = final_message(row);",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
+    "health.recovery-answer-task": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "&& crate::codex::question_reply_body(text).is_none()",
+      "after": "&& true",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-panel-hold": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "} else if view.dialog.is_some() {",
+      "after": "} else if false {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-truncated-turn": {
       "path": "crates/vapor-providers/src/completed_turn.rs",
       "before": "self.start_known.then_some(&self.records)",
@@ -8146,7 +8181,7 @@
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 29.0",
+      "before": "\"executablesMiB\": 29.25",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

@@ -6050,6 +6050,11 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_recaps_a_request_with_two_answered_questions() {
+        check_warning_recap(Replacement::AnsweredForm);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff() {
         check_warning_recap(Replacement::Refuses);
     }
@@ -6169,6 +6174,7 @@ exit 0
 
     enum Replacement {
         Ready,
+        AnsweredForm,
         InstantAnswer,
         FirstResponseRefused,
         LateReceipt,
@@ -6201,7 +6207,10 @@ exit 0
         let title = matches!(replacement, Replacement::Title);
         let chain = !matches!(
             replacement,
-            Replacement::Ready | Replacement::Repainting | Replacement::PartialRecord
+            Replacement::Ready
+                | Replacement::AnsweredForm
+                | Replacement::Repainting
+                | Replacement::PartialRecord
         ) && !instant
             && !silent
             && !title;
@@ -6216,6 +6225,14 @@ exit 0
         );
         let partial = matches!(replacement, Replacement::PartialReply);
         let recap_only = answered || unverified || partial || early_refusal;
+        let answered_form = matches!(replacement, Replacement::AnsweredForm);
+        let answers = if answered_form {
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask-a","arguments":{"questions":[{"title":"Which target?"},{"title":"Which test group?"}]}}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<send_user_message_question_reply>\n[{\"question\":\"Which target?\",\"answer\":\"Desktop\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",0]\"}]\n</send_user_message_question_reply>"}]}}
+{"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>\n[{\"question\":\"Which test group?\",\"answer\":\"Smoke\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",1]\"}]\n</send_user_message_question_reply>"}}"#
+        } else {
+            ""
+        };
         let dir = unique_temp_dir("warning-recap");
         let cwd = dir.to_string_lossy().into_owned();
         let profile = dir.join("codex");
@@ -6241,6 +6258,11 @@ cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
 {{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
 EOF
+if {answered_form}; then
+    cat >&3 <<'ANSWERS'
+{answers}
+ANSWERS
+fi
 if {chain}; then
     # A large tool result moves the request outside the completion reader's tail.
     perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
@@ -6413,6 +6435,12 @@ if {silent}; then
         cat '{idle}'
     fi
     sleep 2.35
+    if ! {logged}; then
+        printf '\033[2J\033[H  Ask · Drink\r\n  Which drink?\r\n  ❯ 1. Tea\r\n    2. Coffee\r\n  ↑/↓ to navigate · Enter to select · Esc to cancel'
+        sleep 1.05
+        cat '{idle}'
+        sleep 1
+    fi
     stty raw -echo min 0 time 0
     dd bs=65536 count=1 of=unexpected 2>/dev/null
     exit 0
@@ -6568,10 +6596,15 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             return;
         }
         assert_eq!(bundle.active_prompt.as_deref(), Some("Check both builds."));
-        assert_eq!(bundle.last_final_answer_index, Some(1));
+        let answer_index = if answered_form { 3 } else { 1 };
+        assert_eq!(bundle.last_final_answer_index, Some(answer_index));
         assert!(bundle.staged_transcript_path.is_none());
+        if answered_form {
+            assert!(bundle.recent_turns[1].text.contains("Desktop"));
+            assert!(bundle.recent_turns[2].text.contains("Smoke"));
+        }
         assert_eq!(
-            bundle.recent_turns[1].text,
+            bundle.recent_turns[answer_index].text,
             "First build passed. Second build pending."
         );
         assert_eq!(
@@ -6593,10 +6626,21 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
                 );
                 return;
             }
-            assert!(events.lock().unwrap().iter().any(|e| matches!(
-                e, PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
-                if why.message.contains("check whether the handoff was submitted")
-            )), "{output}");
+            let log = events.lock().unwrap();
+            let warning = |e: &PoolEvent| {
+                matches!(
+                    e, PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
+                    if why.message.contains("check whether the handoff was submitted")
+                )
+            };
+            let question = log.iter().position(|e| matches!(e,
+                PoolEvent::SessionStatus { activity: SessionActivity::NeedsYou, attention: Some(why), .. }
+                if why.kind == AttentionKind::Question)).expect("the live question takes precedence");
+            assert!(log[..question].iter().any(warning), "{output}");
+            assert!(
+                log[question + 1..].iter().any(warning),
+                "an unanswered handoff still needs attention after the panel closes: {log:?}"
+            );
             assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
             return;
         }
@@ -6613,6 +6657,13 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             return;
         }
         assert_eq!(prompts.len(), 1);
+        if answered_form {
+            let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
+            let task: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(task["user_prompt"], "Check both builds.");
+            assert!(task["recent_turns"].to_string().contains("Desktop"));
+            assert!(task["recent_turns"].to_string().contains("Smoke"));
+        }
         assert!(
             prompts[0].contains("Check both builds.")
                 && prompts[0].contains("Second build pending.")
@@ -6858,6 +6909,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
+        real_pty_codex_warning_recaps_a_request_with_two_answered_questions,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
         real_pty_failed_client_returns_mouse_and_keys_to_the_shell,

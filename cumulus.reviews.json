@@ -199,9 +199,9 @@
   },
   "health.recovery": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree a cleared editor stayed unconfirmed. A later matching response closed the same attempt with no second paste. Service replays checked the first limit signal, saved context and one follow-up after a reviewer outage. A pending panel and an unresolved form outside the log window stopped input. The latter recorded a withheld recap review. Health tests retained confirmation time and harness, excluded open and withheld attempts from the rate, and flagged a regression with 21 matches per build.",
-    "fingerprint": "55b84745fc99df3272ac9c4425ff6b847f15cee594965d415a3720c488200c90"
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.46 tree a cleared editor stayed unconfirmed. A temporary question took priority and restored the warning on close. A matching late response confirmed the handoff without a second paste. Service replays checked the first signal, saved context, partial forms, withheld review for an incomplete log and one follow-up after a reviewer outage. Health tests retained time and harness, excluded open and withheld attempts from the rate, and flagged a regression at 21 matches per build.",
+    "fingerprint": "ae0e88b662a80f4cea67772bc86aff0b9c0e45ca848f93a6e1198467227a207a"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -493,9 +493,9 @@
   },
   "release.archive": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "I checked all four releaseTargets rows and the separate Trail cap against the guide. Both archive modes call runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed exactly at every limit. One extra byte in the image, total or Trail failed on all four targets. The release_limits tests passed. The changed limits use the bytes reported by CI 49931928325.",
-    "fingerprint": "1a387e809ae8d45eaa13067139d59a256445c7f88fec301d48cfeec773e9f539"
+    "date": "2026-12-17",
+    "evidence": "I checked all four releaseTargets rows and the separate Trail cap against the guide. Both archive modes call runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed exactly at every limit. One extra byte in the image, total or Trail failed on all four targets. The release_limits tests passed. The changed limits use the bytes reported by CI 49931928325 and 49937595510.",
+    "fingerprint": "be07ce5ce960b07b3d76e51771b60202c5e56322c28aa8914f3b8553ad9b584b"
   },
   "release.shares": {
     "assessment": "supported",
@@ -535,9 +535,9 @@
   },
   "rotation.handoff": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree swap.rs keeps 80 terminal lines and the Codex and Claude Code readers retain 20 public messages. I checked the source watermark and staged files. The oversized rollout test skips a record over 2 MiB and keeps the next request. The Claude Code tests retain a stop sequence and reject a null stop reason. The long terminal tests cover an Antigravity quota footer and a stale editor repaint. Long paths shorten the typed line while preserving the JSON.",
-    "fingerprint": "adbff15b72ca4da1fe082936b746c9914c5d2fd7e206115a5429af6ed008ead5"
+    "date": "2026-12-17",
+    "evidence": "In the 0.7.46 tree swap.rs takes 80 terminal lines. The Codex and Claude Code readers retain 20 public messages. I checked the watermark and staged copies. An oversized record was skipped and the next request kept. A two-part form kept its request in both the handoff and review. A clean completion identified an unlabelled Codex event. A split Claude Code reply kept its text through a blank last row and ignored worker and metadata rows. Long paths shortened the typed line while keeping the JSON. The Antigravity preview kept work above the quota notice.",
+    "fingerprint": "abc8b3801e969dc43a45977cdd3c09c35db37b012141e00623df0130ddb0f3df"
   },
   "rotation.opus": {
     "assessment": "supported",

@@ -79,8 +79,12 @@ fn screen_outcome(active: &LivePty, view: &ScreenView) -> Option<RecoveryOutcome
     }
     if is_limit_state(view.classification).is_some() || offers_paid_usage(&active.screen) {
         Some(RecoveryOutcome::Limited)
-    } else if view.dialog.is_some()
-        || view.folder_question.is_some()
+    } else if view.dialog.is_some() {
+        // The panel takes priority in the status bar. Its appearance
+        // proves neither delivery nor withdrawal. Keep looking for a
+        // receipt and restore any warning when it disappears.
+        None
+    } else if view.folder_question.is_some()
         || view.account_copy.is_some()
         || view.approval.is_some()
         || active.native_activity() == SessionActivity::NeedsYou

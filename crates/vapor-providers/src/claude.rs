@@ -871,46 +871,89 @@ pub(crate) fn final_message(row: &Value) -> bool {
     }
 }
 
+// The handoff and the follow-up review must see the same public message.
+// A worker or metadata row can appear between two fragments of one answer.
+pub(crate) fn main_record(row: &Value) -> bool {
+    row["isSidechain"] != true
+        && row["agentId"].is_null()
+        && row["isMeta"] != true
+        && row["isCompactSummary"] != true
+}
+
+pub(crate) fn same_answer(id: Option<&str>, row: &Value) -> bool {
+    row["type"] == "assistant" && id.is_some_and(|id| !id.is_empty() && row["message"]["id"] == id)
+}
+
+/// Claude can put the end marker on a row with no text at all. Read the
+/// marker from the newest part, but never let it erase an earlier tool call.
+#[derive(Default)]
+pub(crate) struct AssistantMessage {
+    text: String,
+    blocked: bool,
+    complete: bool,
+}
+
+impl AssistantMessage {
+    pub fn append(&mut self, row: &Value) {
+        let message = &row["message"];
+        self.blocked |= row["isApiErrorMessage"] == true
+            || message["model"] == "<synthetic>"
+            || message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+        self.complete = !self.blocked && final_message(row);
+        if let Some(turn) = parse_claude_turn(row).filter(|t| t.role == "assistant") {
+            if !self.text.is_empty() {
+                self.text.push('\n');
+            }
+            self.text.push_str(&turn.text);
+        }
+    }
+
+    pub fn final_text(self) -> Option<String> {
+        (self.complete && !self.text.is_empty()).then_some(self.text)
+    }
+
+    fn flush(&mut self, turns: &mut HandoffHistory) {
+        let value = std::mem::take(self);
+        if !value.text.is_empty() {
+            turns.push(
+                PublicTurn {
+                    role: "assistant".into(),
+                    text: value.text,
+                },
+                value.complete,
+            );
+        }
+    }
+}
+
 fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
     let mut turns = HandoffHistory::new(max_turns);
-    // Claude can split one answer across adjacent assistant records,
-    // setting the stop reason only on its last part. Count it as one message.
-    let mut partial: Option<(String, PublicTurn, bool)> = None;
+    let mut partial = AssistantMessage::default();
+    let mut id = None;
     for line in jsonl.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        let val = serde_json::from_str::<Value>(trimmed).unwrap_or(Value::Null);
-        let mut public = parse_claude_turn(&val);
-        let id = val["message"]["id"].as_str().filter(|s| !s.is_empty());
-        if let Some((previous, mut text, done)) = partial.take() {
-            if let Some(turn) = &mut public
-                && turn.role == "assistant"
-                && id == Some(previous.as_str())
-            {
-                text.text.push('\n');
-                text.text.push_str(&turn.text);
-                *turn = text;
-            } else {
-                turns.push(text, done && id != Some(previous.as_str()));
-            }
+        let val = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
+        if !main_record(&val) {
+            continue;
         }
-        if let Some(turn) = public {
-            let complete = final_message(&val)
-                && !crate::completed_turn::claude_has_tool_use(&val["message"]["content"]);
-            if turn.role == "assistant"
-                && let Some(id) = id
-            {
-                partial = Some((id.to_owned(), turn, complete));
-            } else {
-                turns.push(turn, complete);
-            }
+        if !same_answer(id.as_deref(), &val) {
+            partial.flush(&mut turns);
+            id = val["message"]["id"]
+                .as_str()
+                .filter(|_| val["type"] == "assistant")
+                .map(str::to_owned);
+        }
+        if val["type"] == "assistant" {
+            partial.append(&val);
+        } else if let Some(turn) = parse_claude_turn(&val) {
+            turns.push(turn, final_message(&val));
         }
     }
-    if let Some((_, turn, complete)) = partial {
-        turns.push(turn, complete);
-    }
+    partial.flush(&mut turns);
     turns
 }
 
@@ -928,11 +971,7 @@ pub(crate) fn question_pending(jsonl: &str) -> bool {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if row["isSidechain"] == true
-            || !row["agentId"].is_null()
-            || row["isMeta"] == true
-            || row["isCompactSummary"] == true
-        {
+        if !main_record(&row) {
             continue;
         }
         let content = &row["message"]["content"];
@@ -984,11 +1023,8 @@ pub(crate) fn request_text(row: &Value) -> Option<String> {
 fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     let msg = val.get("message").unwrap_or(val);
     // A worker's reply or Claude's own refusal is not the final answer.
-    if val["isSidechain"] == true
-        || !val["agentId"].is_null()
+    if !main_record(val)
         || val["isApiErrorMessage"] == true
-        || val["isMeta"] == true
-        || val["isCompactSummary"] == true
         || val["type"] == "api-request-blob"
         || msg["model"] == "<synthetic>"
     {
@@ -1026,7 +1062,7 @@ fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     })
 }
 
-fn extract_text_content(content: &Value) -> Option<String> {
+pub(crate) fn extract_text_content(content: &Value) -> Option<String> {
     if let Some(s) = content.as_str() {
         let trimmed = s.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_string());
@@ -2375,6 +2411,73 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn recovery_groups_only_public_claude_fragments_even_when_the_last_one_is_empty() {
+        use crate::completed_turn::claude_completed_turn;
+        use serde_json::json;
+        for (last, expected) in [
+            (json!([]), "First part."),
+            (json!("  "), "First part."),
+            (
+                json!([{"type":"thinking","thinking":"private"}]),
+                "First part.",
+            ),
+            (json!("Last part."), "First part.\nLast part."),
+        ] {
+            for flag in ["isSidechain", "agentId", "isMeta", "isCompactSummary"] {
+                let private = if flag == "agentId" {
+                    json!("subagent")
+                } else {
+                    json!(true)
+                };
+                let hidden = json!({"type":"assistant",(flag):private,"message":{"id":"n","content":"Hidden fragment."}});
+                let mut log = String::new();
+                for row in [
+                    json!({"type":"user","message":{"content":"Old request."}}),
+                    json!({"type":"assistant","message":{"id":"o","stop_reason":"end_turn","content":"Old reply."}}),
+                    hidden.clone(),
+                    json!({"type":"user","message":{"content":"New request."}}),
+                    json!({"type":"assistant","message":{"id":"n","stop_reason":null,"content":"First part."}}),
+                    hidden,
+                    json!({"type":"assistant","message":{"id":"n","stop_reason":"end_turn","content":last}}),
+                ] {
+                    log.push_str(&row.to_string());
+                    log.push('\n');
+                }
+                let completed = claude_completed_turn(&log).unwrap();
+                let (turns, index) = public_history(&log, 20).finish();
+                assert_eq!(turns[index.unwrap()].text, expected, "{flag} {last}");
+                assert_eq!(completed.assistant_response, expected, "{flag} {last}");
+                assert_eq!(completed.user_prompt.as_deref(), Some("New request."));
+                assert!(
+                    completed
+                        .recent_turns
+                        .iter()
+                        .chain(&turns)
+                        .all(|t| !t.text.contains("Hidden"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_does_not_finish_a_tool_group_from_a_later_text_marker() {
+        let log = concat!(
+            r#"{"type":"assistant","message":{"id":"o","stop_reason":"end_turn","content":"Last final."}}"#,
+            "\n",
+            r#"{"type":"user","message":{"content":"Next request."}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"n","stop_reason":null,"content":[{"type":"tool_use","id":"q","name":"AskUserQuestion"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"n","stop_reason":"end_turn","content":"Still asking."}}"#,
+            "\n",
+        );
+        let (turns, index) = public_history(log, 20).finish();
+        assert_eq!(turns[index.unwrap()].text, "Last final.");
+        assert!(crate::completed_turn::claude_completed_turn(log).is_none());
     }
 
     #[test]

@@ -215,7 +215,7 @@ impl HandoffHistory {
         }
         self.turns.push((turn, complete));
         if self.turns.len() > self.limit {
-            let request = self.turns.iter().rposition(|(t, _)| t.role == "user");
+            let request = self.request_index();
             let answer = self.answer_index();
             let oldest = (0..self.turns.len())
                 .find(|i| self.limit < 2 || (Some(*i) != request && Some(*i) != answer))
@@ -224,16 +224,37 @@ impl HandoffHistory {
         }
     }
 
+    // A completion can identify a message already in history. Preserve
+    // its place, or restore it if later progress displaced it.
+    pub fn mark_answer(&mut self, answer: PublicTurn) {
+        if let Some((_, marked)) = self
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|(turn, _)| turn == &answer)
+        {
+            *marked = true;
+        } else {
+            self.push(answer, true);
+        }
+    }
+
+    pub fn last_is(&self, turn: &PublicTurn) -> bool {
+        self.turns.last().is_some_and(|(last, _)| last == turn)
+    }
+
+    fn request_index(&self) -> Option<usize> {
+        self.turns.iter().rposition(|(turn, _)| {
+            turn.role == "user" && crate::codex::question_reply_body(&turn.text).is_none()
+        })
+    }
+
     fn answer_index(&self) -> Option<usize> {
         self.turns.iter().rposition(|(_, complete)| *complete)
     }
 
     pub fn last_request(&self) -> Option<String> {
-        self.turns
-            .iter()
-            .rev()
-            .find(|(t, _)| t.role == "user")
-            .map(|(t, _)| t.text.clone())
+        self.request_index().map(|i| self.turns[i].0.text.clone())
     }
 
     /// A replacement can start work and then hit a second limit. Splice its
@@ -256,7 +277,7 @@ impl HandoffHistory {
             return None;
         }
         let prior = source.previous?;
-        let i = self.turns.iter().rposition(|(t, _)| t.role == "user")?;
+        let i = self.request_index()?;
         let prompt = &self.turns[i].0.text;
         if self.answer_index().is_some_and(|answer| answer > i)
             || request.as_ref() != Some(prompt)

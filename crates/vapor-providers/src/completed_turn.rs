@@ -63,34 +63,6 @@ fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
     out
 }
 
-fn extract_claude_text(content: &Value) -> Option<String> {
-    if let Some(s) = content.as_str() {
-        let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
-    }
-    let arr = content.as_array()?;
-    let mut parts = Vec::new();
-    for block in arr {
-        if matches!(
-            block["type"].as_str(),
-            Some("text" | "input_text" | "output_text")
-        ) && let Some(text) = block["text"].as_str()
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed);
-            }
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join("\n"))
-}
-
-pub(crate) fn claude_has_tool_use(content: &Value) -> bool {
-    content
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|b| b["type"].as_str() == Some("tool_use")))
-}
-
 pub(crate) fn is_claude_synthetic_user_text(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("<local-command-stdout>")
@@ -118,7 +90,7 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             break;
         };
-        if row["isSidechain"] == true || !row["agentId"].is_null() {
+        if !crate::claude::main_record(&row) {
             continue;
         }
         rows.push((line, row));
@@ -142,15 +114,6 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         }
     }
     let (final_line, final_row) = rows.get(idx)?;
-    if final_row["type"] != "assistant"
-        || final_row["isApiErrorMessage"] == true
-        || final_row["message"]["model"] == "<synthetic>"
-        || final_row["isMeta"] == true
-        || final_row["isCompactSummary"] == true
-        || !crate::claude::final_message(final_row)
-    {
-        return None;
-    }
     let final_msg_id = final_row["message"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -163,37 +126,17 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         .unwrap_or_default();
     let id = turn_id("claude", key, final_line);
 
-    // Coalesce multi-row assistant messages sharing the same `message.id`.
-    let mut group_texts = Vec::new();
-    let mut end_group = idx;
-    while end_group < rows.len() {
-        let (_, row) = &rows[end_group];
-        if row["type"] != "assistant" {
-            break;
-        }
-        let row_msg_id = row["message"]["id"].as_str().filter(|s| !s.is_empty());
-        if end_group > idx {
-            match (final_msg_id.as_deref(), row_msg_id) {
-                (Some(expected), Some(actual)) if expected == actual => {}
-                _ => break,
-            }
-        }
-        if row["isApiErrorMessage"] == true
-            || row["message"]["model"] == "<synthetic>"
-            || claude_has_tool_use(&row["message"]["content"])
-        {
-            return None;
-        }
-        if let Some(text) = extract_claude_text(&row["message"]["content"]) {
-            group_texts.push(text);
-        }
+    let mut end_group = idx + 1;
+    while end_group < rows.len()
+        && crate::claude::same_answer(final_msg_id.as_deref(), &rows[end_group].1)
+    {
         end_group += 1;
     }
-    group_texts.reverse();
-    let assistant_response = group_texts.join("\n");
-    if assistant_response.trim().is_empty() {
-        return None;
+    let mut message = crate::claude::AssistantMessage::default();
+    for (_, row) in rows[idx..end_group].iter().rev() {
+        message.append(row);
     }
+    let assistant_response = message.final_text()?;
 
     // Walk backward from `end_group` to find this turn's `user_prompt` and prior turns.
     let mut user_prompt: Option<String> = None;
@@ -221,7 +164,8 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
                     continue;
                 }
                 if prior_rev.len() < MAX_PRIOR_TURNS
-                    && let Some(text) = extract_claude_text(&row["message"]["content"])
+                    && let Some(text) =
+                        crate::claude::extract_text_content(&row["message"]["content"])
                 {
                     if let Some(last) = prior_rev.last_mut()
                         && last.role == "assistant"
@@ -340,7 +284,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 else {
                     continue;
                 };
-                if assistant_response.is_none() && ev["phase"] != "commentary" {
+                if assistant_response.is_none()
+                    && (ev["phase"].is_null() || ev["phase"] == "final_answer")
+                {
                     assistant_response = Some(text.to_owned());
                 } else if user_prompt.is_some()
                     && prior_rev.len() < MAX_PRIOR_TURNS
@@ -361,9 +307,18 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 else {
                     continue;
                 };
-                if user_prompt.is_none() && in_current_turn {
+                // Keep form answers in the review context. A reply can
+                // appear twice, once as an event and once as a response.
+                if user_prompt.is_none()
+                    && in_current_turn
+                    && crate::codex::question_reply_body(text).is_none()
+                {
                     user_prompt = Some(text.to_owned());
-                } else if user_prompt.as_deref() != Some(text) && prior_rev.len() < MAX_PRIOR_TURNS
+                } else if user_prompt.as_deref() != Some(text)
+                    && prior_rev.len() < MAX_PRIOR_TURNS
+                    && prior_rev
+                        .last()
+                        .is_none_or(|t| t.role != "user" || t.text != text)
                 {
                     prior_rev.push(PublicTurn {
                         role: "user".into(),
