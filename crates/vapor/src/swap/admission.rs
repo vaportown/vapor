@@ -133,6 +133,56 @@ pub(super) fn wait_for_replacement_admission(
     }
 }
 
+impl WalkEvidence<'_> {
+    /// EOF alone must withdraw a switch. A client can also fail after
+    /// we have already staged its refused request. Finish that transfer
+    /// only if EOF was the only new read, a normal error exit is confirmed
+    /// and the same checked conversation ends in a fresh hard refusal.
+    pub(super) fn failed_at_refusal(
+        &self,
+        active: &mut LivePty,
+        reads_at_refusal: u64,
+        staged: Option<&HandoffBundle>,
+    ) -> bool {
+        if !active.eof_seen
+            || active.absorbed_reads != reads_at_refusal
+            || active.reads.load(Ordering::Acquire) != reads_at_refusal.wrapping_add(1)
+            || self.warning
+            || self.failure_id.is_some()
+            || self.revision.is_none()
+            || !matches!(active.provider, ProviderKind::Codex | ProviderKind::Claude)
+            || staged
+                .and_then(|b| b.active_prompt.as_deref())
+                .is_none_or(|p| p.trim().is_empty())
+        {
+            return false;
+        }
+        let Ok(Some(status)) = active.child.try_wait() else {
+            return false;
+        };
+        if status.signal().is_some() || !(1..=125).contains(&status.exit_code()) {
+            return false;
+        }
+        self.source
+            .path
+            .and_then(|path| read_limit_tail(active.provider, path).ok())
+            .is_some_and(|tail| {
+                let Some(records) = tail.for_automation() else {
+                    return false;
+                };
+                let started = unix_ms(active.started_at);
+                if active.provider == ProviderKind::Codex
+                    && vapor_providers::interrupted::codex_exit_matches_notice(records, started)
+                {
+                    return true;
+                }
+                self.reader.parse_failure(records).is_some_and(|failure| {
+                    failure.kind == FailureKind::UsageLimit && failure.at_ms > started
+                })
+            })
+    }
+}
+
 /// Lives on the original limit latch, across redraws and pool changes.
 /// A retry always re-enters normal selection and admission. It cannot
 /// send input to a previous replacement or claim a second reset.

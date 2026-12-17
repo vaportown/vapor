@@ -4249,6 +4249,13 @@
       "expect": ["rotation.order", "rotation.pane"],
       "expectBroken": []
     },
+    "health.recovery-revision": {
+      "path": "crates/vapor-store/src/local_health/capture.rs",
+      "before": "switch_details=excluded.switch_details,",
+      "after": "switch_details=NULL,",
+      "expect": ["health.recovery"],
+      "expectBroken": ["health.recovery"]
+    },
     "health.recovery-startup-retry": {
       "path": "crates/vapor-store/src/local_health/report.rs",
       "before": "switches.continued_after_startup_retry += 1;",
@@ -4343,6 +4350,20 @@
       "before": "transcript_advanced,",
       "after": "transcript_advanced: false,",
       "expect": ["rotation.order"]
+    },
+    "rotation.pane-original-exit": {
+      "path": "crates/vapor/src/swap/admission.rs",
+      "before": "if status.signal().is_some() || !(1..=125).contains(&status.exit_code()) {",
+      "after": "if false {",
+      "expect": ["rotation.order", "rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.order-rewrite": {
+      "path": "crates/vapor-providers/src/stage.rs",
+      "before": "changed: vapor_os::private_file::file_change_time(&meta),",
+      "after": "changed: None,",
+      "expect": ["health.recovery", "rotation.order"],
+      "expectBroken": []
     },
     "rotation.file-growth": {
       "path": "crates/vapor-providers/src/stage.rs",

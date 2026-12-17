@@ -28,6 +28,48 @@ fn lines(rows: &[Value]) -> String {
     rows.iter().map(|row| format!("{row}\n")).collect()
 }
 
+#[test]
+fn only_a_fresh_terminal_error_can_corroborate_the_final_screen_on_exit() {
+    let record = |message| {
+        json!({
+            "timestamp":stamp(NOW_MS),"type":"event_msg",
+            "payload":{"type":"task_complete","last_agent_message":null,
+                       "error":{"message":message}}
+        })
+    };
+    let matches = |s: &str| codex_exit_matches_notice(s, NOW_MS - 1);
+    for text in [
+        "You've hit your usage limit.",
+        "You’ve hit your usage limit.",
+        "You hit your usage limit.",
+    ] {
+        let row = record(text);
+        let tail = lines(std::slice::from_ref(&row));
+        assert!(matches(&tail));
+        assert!(codex_turn_failure(&tail).is_none());
+        assert!(!codex_exit_matches_notice(&tail, NOW_MS));
+        assert!(!matches(tail.trim_end()));
+        assert!(!matches(&format!("{tail}{{")));
+        assert!(!matches(&format!("{tail}{{}}\n")));
+        let mut different = row.clone();
+        different["payload"]["error"]["codex_error_info"] = json!("server_overloaded");
+        assert!(!matches(&lines(&[different])));
+        let mut answered = row.clone();
+        answered["payload"]["last_agent_message"] = json!("Done");
+        assert!(!matches(&lines(&[answered])));
+        let mut quoted = row;
+        quoted["type"] = json!("response_item");
+        assert!(!matches(&lines(&[quoted])));
+    }
+    for text in [
+        "usage limit",
+        "You've hit your usage limit. Do something else.",
+        "You hit your limit.",
+    ] {
+        assert!(!matches(&lines(&[record(text)])));
+    }
+}
+
 /// The count of a transient failure, and nothing for any other outcome.
 fn transient(failure: Option<TurnFailure>) -> Option<u32> {
     failure

@@ -16,6 +16,33 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// A local check on the exact transcript read for a decision. A client
+/// can rewrite a request without changing the inode or file size. Keep
+/// change times local so the handoff format stays portable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptRevision {
+    pub watermark: vapor_proto::TranscriptWatermark,
+    pub(crate) path: PathBuf,
+    modified: SystemTime,
+    changed: Option<(i64, i64)>,
+}
+
+impl TranscriptRevision {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let (watermark, meta) = watermark_and_metadata(path)?;
+        Ok(Self {
+            watermark,
+            path: path.to_owned(),
+            modified: meta.modified()?,
+            changed: vapor_os::private_file::file_change_time(&meta),
+        })
+    }
+
+    pub fn unchanged(&self) -> bool {
+        Self::read(&self.path).is_ok_and(|current| current == *self)
+    }
+}
+
 /// Captures an inode + byte-length watermark for a regular file.
 ///
 /// Refuses symlinks so callers never track or stage a symlinked transcript.

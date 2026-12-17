@@ -784,6 +784,20 @@ impl Snapshot {
                 switches.continued_after_startup_retry, switches.startup_retries
             );
         }
+        if switches.original_exits > 0 {
+            let _ = writeln!(
+                text,
+                "  Continued after the original client exited  {} of {}",
+                switches.continued_after_original_exit, switches.original_exits
+            );
+        }
+        if switches.stopped_on_rewrite > 0 {
+            let _ = writeln!(
+                text,
+                "  Stopped after a transcript rewrite  {}",
+                switches.stopped_on_rewrite
+            );
+        }
         if switches.withdrawn > 0 {
             let unit = if switches.withdrawn == 1 {
                 "switch"
@@ -1101,6 +1115,9 @@ mod tests {
         window.switches.withdrawn = 2;
         window.switches.startup_retries = 3;
         window.switches.continued_after_startup_retry = 1;
+        window.switches.original_exits = 2;
+        window.switches.continued_after_original_exit = 1;
+        window.switches.stopped_on_rewrite = 1;
         let changes = &mut window.account_changes;
         changes.verified = 6;
         changes.failed = 1;
@@ -1126,7 +1143,9 @@ mod tests {
         let text = report.text();
         assert!(text.contains("2 withdrawn switches"), "{text}");
         assert!(
-            text.contains("Continued after a startup retry  1 of 3"),
+            text.contains("Continued after a startup retry  1 of 3")
+                && text.contains("Continued after the original client exited  1 of 2")
+                && text.contains("Stopped after a transcript rewrite  1"),
             "{text}"
         );
         assert!(text.contains("40.0% (4 of 10)"));

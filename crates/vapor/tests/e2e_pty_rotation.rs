@@ -5985,6 +5985,26 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission() {
+        check_rollout_limit(RolloutLimit::FailedExit);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission() {
+        check_rollout_limit(RolloutLimit::MessageExit);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_a_clean_exit_during_admission_cancels_the_switch() {
+        check_rollout_limit(RolloutLimit::CleanExit);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_a_rewrite_with_the_same_size_and_mtime_cancels_the_switch() {
+        check_rollout_limit(RolloutLimit::Rewritten);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens() {
         check_rollout_limit(RolloutLimit::Reopens);
     }
@@ -6036,6 +6056,10 @@ printf x >> attempts"#,
 
     #[derive(PartialEq, Eq)]
     enum RolloutLimit {
+        FailedExit,
+        MessageExit,
+        CleanExit,
+        Rewritten,
         UnknownScreen,
         Question,
         Resumed,
@@ -6079,6 +6103,11 @@ printf x >> attempts"#,
     }
 
     fn check_rollout_limit(case: RolloutLimit) {
+        let exiting = matches!(
+            case,
+            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit
+        );
+        let rewritten = case == RolloutLimit::Rewritten;
         let resumed = case == RolloutLimit::Resumed;
         let warning = matches!(
             case,
@@ -6131,13 +6160,27 @@ printf x >> attempts"#,
         // before the first frame. Only the fallback cases start with a live
         // writer. Publish a closed file for cases that start in the gap.
         let pending = root_rollout.with_extension("pending");
-        let live = matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
+        let live = exiting
+            || rewritten
+            || matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
         let publish = format!(
             "exec 3>&-\nmv '{}' '{}'",
             pending.display(),
             root_rollout.display()
         );
         let screen = match case {
+            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit => {
+                drop(signal_fifo(&dir.join("original.fifo")));
+                format!(
+                    "cat '{}'\nIFS= read -r ack < retired.fifo || exit 8\nexit {}",
+                    frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                    if case == RolloutLimit::CleanExit { 0 } else { 3 }
+                )
+            }
+            RolloutLimit::Rewritten => format!(
+                "cat '{}'",
+                frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
+            ),
             RolloutLimit::DuringAdmission | RolloutLimit::ResumedDuringAdmission
             | RolloutLimit::MessageOnly | RolloutLimit::WarningResumed
             | RolloutLimit::WarningCompleted | RolloutLimit::Command => {
@@ -6211,7 +6254,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let child_client = dir.join("mock_codex_child.sh");
         let result = if warning {
             r#""last_agent_message":"Ready to publish.""#
-        } else if case == RolloutLimit::MessageOnly {
+        } else if matches!(case, RolloutLimit::MessageOnly | RolloutLimit::MessageExit) {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit."}"#
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
@@ -6248,7 +6291,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             ),
         );
         let launcher_a = dir.join("mock_profile_launcher.sh");
-        let launch = if person || case == RolloutLimit::Question {
+        let launch = if exiting {
+            // Only B can tell A to exit. Keep this descriptor until the
+            // launcher itself exits so B can wait for EOF before admission.
+            format!(
+                "#!/bin/sh\n{WATCHDOG}\nexec 8<>original.fifo\n'{}'\nexit $?\n",
+                child_client.display()
+            )
+        } else if person || case == RolloutLimit::Question {
             format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
         } else {
             format!(
@@ -6266,6 +6316,10 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             &script_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
+                 if test -p original.fifo; then\n\
+                    exec 8<original.fifo\nprintf 'stop\\n' > retired.fifo\n\
+                    IFS= read -r ack <&8 && exit 6\n\
+                 fi\n\
                  if test -p open.fifo && test ! -e opened; then\n\
                     printf 'open\\n' > open.fifo\nIFS= read -r ack < ready.fifo || exit 7\n: > opened\n\
                  fi\ncat '{idle}'\n\
@@ -6316,6 +6370,21 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                     a.clone()
                 } else {
                     starts.fetch_add(1, Ordering::SeqCst);
+                    if rewritten {
+                        let modified = fs::metadata(&root_rollout).unwrap().modified().unwrap();
+                        let before = fs::read_to_string(&root_rollout).unwrap();
+                        let after =
+                            before.replace("verify release budgets", "cancel release budgets");
+                        assert_ne!(before, after);
+                        assert_eq!(before.len(), after.len());
+                        fs::write(&root_rollout, after).unwrap();
+                        fs::File::options()
+                            .write(true)
+                            .open(&root_rollout)
+                            .unwrap()
+                            .set_modified(modified)
+                            .unwrap();
+                    }
                     if resumed {
                         let mut original = fs::OpenOptions::new()
                             .append(true)
@@ -6373,10 +6442,22 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
         assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
-        if resumed || new_turn || person || resumed_early || question {
+        if resumed
+            || new_turn
+            || person
+            || resumed_early
+            || question
+            || rewritten
+            || case == RolloutLimit::CleanExit
+        {
+            if exiting || rewritten {
+                assert_eq!(starts, 1, "{captured}");
+            }
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
-            assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
+            if !exiting {
+                assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
+            }
             assert!(!captured.contains("CODEX_RECEIVED_HANDOFF"));
             assert!(!captured.contains("No harness has capacity"));
             assert!(
@@ -7653,6 +7734,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
+        real_pty_a_rewrite_with_the_same_size_and_mtime_cancels_the_switch,
+        real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission,
+        real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission,
+        real_pty_a_clean_exit_during_admission_cancels_the_switch,
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,

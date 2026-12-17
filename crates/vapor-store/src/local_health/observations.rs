@@ -48,6 +48,22 @@ pub enum SwitchOutcome {
     Unconfirmed,
 }
 
+/// Extra facts about an attempt. Keep the v1 timing payload readable
+/// during an upgrade, including after a rollback.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchDetails {
+    pub startup_retry: bool,
+    pub original: Option<OriginalChange>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalChange {
+    FailedAtLimit,
+    Rewritten,
+}
+
 /// First actionable signal, before any retries or later corroboration.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -372,8 +388,8 @@ pub enum Sample {
         preparation_ms: Option<u64>,
         admission_ms: Option<u64>,
         attempts: u64,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        startup_retry: bool,
+        #[serde(skip)]
+        details: SwitchDetails,
     },
     Approval {
         outcome: ReviewOutcome,

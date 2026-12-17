@@ -599,6 +599,39 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
     latest
 }
 
+/// Some older clients end a refused turn with just the error message.
+/// This can corroborate a native usage notice on a failed client's final
+/// screen. Never use a message alone for transcript-only detection.
+pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
+    let Some(line) = tail
+        .strip_suffix('\n')
+        .and_then(|text| text.lines().next_back())
+    else {
+        return false;
+    };
+    let Ok(row) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let event = &row["payload"];
+    let error = &event["error"];
+    row["type"] == "event_msg"
+        && record_ms(&row["timestamp"]).is_some_and(|at| at > started_ms)
+        && matches!(
+            event["type"].as_str(),
+            Some("turn_complete" | "task_complete")
+        )
+        && event["last_agent_message"].is_null()
+        && error.as_object().is_some_and(|fields| fields.len() == 1)
+        && matches!(
+            error["message"].as_str(),
+            Some(
+                "You've hit your usage limit."
+                    | "You’ve hit your usage limit."
+                    | "You hit your usage limit."
+            )
+        )
+}
+
 /// May an independently recognized Codex limit still describe the current turn?
 /// A writer that reopens can reveal more recent work under a stale screen.
 /// A picker can recap a verified completion written after it appeared.

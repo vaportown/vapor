@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
 use vapor_store::local_health::{
-    LimitSignal, Observer, Recovery, RecoveryEvidence, RecoveryKind, RecoveryOutcome, ReviewCause,
-    ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming, Sample, SavedContext,
-    Scope, SwitchOutcome, UnreadableReason, WithdrawalEvent,
+    LimitSignal, Observer, OriginalChange, Recovery, RecoveryEvidence, RecoveryKind,
+    RecoveryOutcome, ReviewCause, ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource,
+    ReviewTiming, Sample, SavedContext, Scope, SwitchDetails, SwitchOutcome, UnreadableReason,
+    WithdrawalEvent,
 };
 
 fn ms(duration: Duration) -> u64 {
@@ -201,7 +202,10 @@ impl Health {
             health: self,
             input,
             time: SwitchTime {
-                startup_retry,
+                details: SwitchDetails {
+                    startup_retry,
+                    original: None,
+                },
                 ..SwitchTime::new(Instant::now())
             },
             complete: false,
@@ -758,7 +762,7 @@ struct SwitchTime {
     preparation: Option<Duration>,
     admission: Option<Duration>,
     attempts: u64,
-    startup_retry: bool,
+    details: SwitchDetails,
     failed: bool,
     delivered: bool,
     result: Option<SwitchOutcome>,
@@ -774,7 +778,7 @@ impl SwitchTime {
             preparation: None,
             admission: None,
             attempts: 0,
-            startup_retry: false,
+            details: SwitchDetails::default(),
             failed: false,
             delivered: false,
             result: None,
@@ -832,7 +836,7 @@ impl SwitchTime {
             preparation_ms: self.preparation.map(ms),
             admission_ms: self.admission.map(ms),
             attempts: self.attempts,
-            startup_retry: self.startup_retry,
+            details: self.details,
         }
     }
 }
@@ -855,6 +859,12 @@ impl Switch<'_> {
     }
     pub(super) fn admitting(&mut self) {
         self.time.change(Stage::Admission, Instant::now());
+    }
+    pub(super) fn original_failed(&mut self) {
+        self.time.details.original = Some(OriginalChange::FailedAtLimit);
+    }
+    pub(super) fn rewritten(&mut self) {
+        self.time.details.original = Some(OriginalChange::Rewritten);
     }
     pub(super) fn admitted_or_declined(&mut self) {
         self.time.change(Stage::Other, Instant::now());
@@ -1080,6 +1090,9 @@ mod tests {
             let mut watch = health.watch();
             watch.handoff(RecoveryKind::Recap, now, true, true);
             let mut switch = health.switching(7, matches!(case, "cleared" | "withdrawn"));
+            if case == "cleared" {
+                switch.original_failed();
+            }
             switch.delivery(delivery);
             let receipt = switch.await_receipt().unwrap();
             switch.finish(&WalkOutcome::Committed);
@@ -1125,6 +1138,8 @@ mod tests {
         // The later receipt changes the same retry; it cannot add another.
         assert_eq!(window.switches.startup_retries, 2);
         assert_eq!(window.switches.continued_after_startup_retry, 1);
+        assert_eq!(window.switches.original_exits, 1);
+        assert_eq!(window.switches.continued_after_original_exit, 1);
     }
 
     fn observe_delivery(

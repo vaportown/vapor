@@ -614,7 +614,7 @@ pub fn antigravity_completed_turn(
 pub struct TurnTail {
     records: String,
     start_known: bool,
-    clipped_codex: Option<crate::codex::Revision>,
+    clipped_codex: Option<crate::stage::TranscriptRevision>,
     local: std::sync::OnceLock<crate::codex::RolloutCheck>,
 }
 
@@ -673,7 +673,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
     use crate::interrupted::read_tail_window;
     let read = |size| -> std::io::Result<TurnTail> {
         let original = if provider == ProviderKind::Codex {
-            Some(crate::codex::Revision::read(path)?)
+            Some(crate::stage::TranscriptRevision::read(path)?)
         } else {
             None
         };
@@ -682,7 +682,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
             || from_start
             || tail_has_boundary(provider, &records);
         if let Some(revision) = &original
-            && crate::codex::Revision::read(path)? != *revision
+            && crate::stage::TranscriptRevision::read(path)? != *revision
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,

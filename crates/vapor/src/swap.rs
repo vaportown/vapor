@@ -4182,6 +4182,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Some(_) => None,
             };
             if rotation.phase() == RotationPhase::Running
+                && !exit_requested
                 && !limit.redeemed
                 && let Some((reason_owned, transcript_failure_id)) = detected_limit
             {
@@ -4238,9 +4239,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     writer_recheck = Some(retry);
                     continue;
                 }
-                let source_watermark = active_conversation
+                let source_revision = active_conversation
                     .as_deref()
-                    .and_then(|path| stage::capture_watermark(path).ok());
+                    .and_then(|path| stage::TranscriptRevision::read(path).ok());
+                let source_watermark = source_revision.as_ref().map(|r| r.watermark.clone());
                 if active.provider == ProviderKind::Antigravity
                     && active_conversation.is_some()
                     && source_watermark.is_none()
@@ -4560,6 +4562,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &router,
                     WalkEvidence {
                         forward: prior,
+                        revision: source_revision.as_ref(),
                         source: stage::HandoffSource {
                             path: active_conversation.as_deref(),
                             action,
@@ -4599,6 +4602,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     view = ScreenView::read(&active);
+                    if matches!(delivery, SwitchDelivery::Rewritten) {
+                        // Retire this refusal as well as its staged handoff.
+                        // A re-read could otherwise apply an old failure to
+                        // the edited request. A new turn releases the hold.
+                        limit.set_walked(enters_before, advisory_only);
+                        let notice = "The conversation changed during the switch. Check the original request before continuing.";
+                        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
+                        write!(host_out, "\r\n[vapor] {notice}\r\n")
+                            .and_then(|()| host_out.flush())
+                            .map_err(|e| format!("failed to write wait notice: {e}"))?;
+                    }
                     if matches!(delivery, SwitchDelivery::RecheckLog)
                         && let Some(observed) = &mut limit.codex_limit
                     {
@@ -5930,6 +5944,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
+        let reads_at_refusal = active.absorbed_reads;
         let progress = active.native_progress;
         let dialog_progress = active.native_dialog_progress;
         let agy_id = (active.provider == ProviderKind::Antigravity)
@@ -6191,7 +6206,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let caught_up = active.drain_before_key(host_out, false)?;
 
                     let check_view = ScreenView::read(active);
-                    let still_limited = caught_up
+                    let failed_exit = !caught_up
+                        && replacement_ready
+                        && evidence.failed_at_refusal(active, reads_at_refusal, staged.as_ref());
+                    let still_limited = (caught_up || failed_exit)
                         && active.screen.frame_complete()
                         && active.native_progress == progress
                         && match evidence.failure_id {
@@ -6245,11 +6263,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         ProviderKind::Codex => false,
                     };
-                    let transcript_advanced = conversation_changed
+                    let moved = conversation_changed
                         || writer_appeared
                         || rotation
                             .watermark()
                             .is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false));
+                    let rewritten = !moved && evidence.revision.is_some_and(|r| !r.unchanged());
+                    let transcript_advanced = moved || rewritten;
 
                     // Serialize the last input check and the target change. A key
                     // racing this transition stays on A and cancels the walk, or
@@ -6267,7 +6287,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let still_limited = still_limited
                         && pending_pty.is_some()
                         && router.input_current(evidence.input_at_detection)
-                        && active.output_current();
+                        && (failed_exit || active.output_current());
                     // Recovery or a person's input takes priority over trying another
                     // harness. Otherwise retire only this unavailable replacement.
                     if still_limited && !transcript_advanced && !replacement_ready {
@@ -6299,7 +6319,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     } else {
                         outcome = WalkOutcome::Withdrawn;
-                        if (transcript_advanced && active.provider == ProviderKind::Codex)
+                        if rewritten && still_limited {
+                            timing.rewritten();
+                            delivered = SwitchDelivery::Rewritten;
+                        } else if (transcript_advanced && active.provider == ProviderKind::Codex)
                             || (still_limited && agy_writer_appeared)
                         {
                             delivered = SwitchDelivery::RecheckLog;
@@ -6351,7 +6374,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // down after SIGKILL, print the swap banner on the primary screen so it
                     // lands in host scrollback, then restore the exact modes Child B enabled
                     // before painting Child B's screen.
-                    active.kill_and_reap();
+                    if active.eof_seen {
+                        timing.original_failed();
+                    } else {
+                        active.kill_and_reap();
+                    }
                     host_out
                         .write_all(&active.modes.reset_bytes())
                         .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
@@ -7807,6 +7834,8 @@ enum SwitchDelivery {
     },
     /// The original log changed while the replacement was starting.
     RecheckLog,
+    /// A same-size edit can change the request behind the same refusal.
+    Rewritten,
     Other,
 }
 
@@ -7838,6 +7867,7 @@ struct PendingHandoff {
 
 struct WalkEvidence<'a> {
     forward: Option<&'a HandoffBundle>,
+    revision: Option<&'a stage::TranscriptRevision>,
     source: stage::HandoffSource<'a>,
     warning: bool,
     failure_id: Option<&'a str>,
@@ -13540,6 +13570,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         forward: None,
+                        revision: None,
                         source: stage::HandoffSource {
                             path: source_path.as_deref(),
                             action: stage::HandoffAction::Resume,
@@ -13756,6 +13787,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         forward: None,
+                        revision: None,
                         source: stage::HandoffSource {
                             path: None,
                             action: stage::HandoffAction::Resume,
@@ -13956,6 +13988,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         forward: None,
+                        revision: None,
                         source: stage::HandoffSource {
                             path: None, action: stage::HandoffAction::Resume, previous: None,
                         },
