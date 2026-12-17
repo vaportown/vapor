@@ -51,11 +51,14 @@ impl Reader {
         let Some(Edit::Meeting {
             body,
             frozen: false,
-            ..
+            note,
         }) = &mut self.editing
         else {
             return;
         };
+        if note.personal {
+            return;
+        }
         let mic = &mut self.mic;
         if mic.active() {
             mic.stopping.get_or_insert(now);

@@ -108,6 +108,7 @@ mod triggers_v2;
 mod untracked;
 pub mod update;
 mod workspace_http;
+mod writing_links;
 #[cfg(target_os = "macos")]
 pub use workspace_http::index_local_embeddings;
 
