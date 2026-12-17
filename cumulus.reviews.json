@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed six and eight concurrent clients, a 94 second receipt, correction of the original attempt, capture off and migration. The 0.7.35 and 0.7.49 readers opened the new stores. Checked 20 missed 94 second receipts on 0.7.49. Traced exit, cancellation and rewrite counts separately across three layouts, including a changed request between attempts. The health record contains the decision and timing without the request, answer or digest. Checked the recorded review and delivery counts after old messages on both sides of a valid completion.",
-    "fingerprint": "3b82130987bf2a9351823bc25fcf0a4729aa212638a29151c6ffa2f1eb786374"
+    "evidence": "With ten reply delays from 0.1 to 127 seconds, each handoff recorded one start and sent one follow-up. Four overdue answers updated the same attempt. Concurrent synthetic sessions reported 140 switches, including seven second refusals. Observer tests covered a busy database at startup, the 15 ms retry limit and opt-out. Terminal tests kept a purchase question in a long reply and saved a larger answer without reviewing it. Parser tests checked complete requests across the 512 KiB and 2 MiB windows and required matching Antigravity steps. Verified that second, tenth, hundredth and millisecond timestamps use the upper bound only to withhold replay. Compared outcomes with the local report and documentation.",
+    "fingerprint": "e3ec1c5a3d013e5cfae015093857c7c2bfa14fe0900e0712e8041a23625f9a94"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -578,8 +578,8 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.48 recovery patch interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
-    "fingerprint": "04f02156aa15630e669f9afe7ffd066acf2b06b2b4fca734744ddf695580a13d"
+    "evidence": "Verified that a newly written failure can wake the idle reader at two seconds in the short test and a second write cannot shorten the three-second wait. The reader checked the same failure again at five seconds before typing. The workspace and terminal tests cover opt-out, a changed draft, cancelled turns and an unresolved question. Compared interruption policy, flags, triggers and guide for the 15-second initial wait, 30-minute cap and 12 attempts in six hours.",
+    "fingerprint": "e05f3ff84edd408e88be3fcdd09adc9a0b0589171da63f844fdbeee889a6eb2b"
   },
   "spaces.terminal": {
     "assessment": "supported",

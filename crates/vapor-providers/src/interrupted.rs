@@ -89,6 +89,12 @@ pub(crate) fn record_ms(timestamp: &Value) -> Option<u64> {
     Some(record_interval(timestamp)?.start)
 }
 
+/// Latest possible millisecond for a record with limited precision.
+/// Use only to prevent a replay. Authorizing work requires the lower bound.
+pub(crate) fn record_latest_ms(timestamp: &Value) -> Option<u64> {
+    record_interval(timestamp)?.next_back()
+}
+
 /// The milliseconds consistent with the precision of a recorded timestamp.
 /// A whole second can contain both a refusal and work that follows it.
 fn record_interval(timestamp: &Value) -> Option<std::ops::Range<u64>> {

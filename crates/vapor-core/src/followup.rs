@@ -48,12 +48,8 @@ pub const MAX_FOLLOWUP_PROMPT_CHARS: usize = 260;
 /// Longest judge rationale kept, in characters.
 const MAX_RATIONALE_CHARS: usize = 400;
 
-/// Characters kept from the start and end of a long assistant response so the judge always
-/// sees both the opening summary and the closing list of remaining tasks or questions.
-const RESPONSE_HEAD_CHARS: usize = 2_000;
-const RESPONSE_TAIL_CHARS: usize = 6_000;
-const MAX_USER_PROMPT_CHARS: usize = 3_000;
-const MAX_TASK_CHARS: usize = 2_000;
+/// Combined redacted text of the task, current request, response and context.
+const MAX_REVIEW_CHARS: usize = 19_000;
 const MAX_TURN_CHARS: usize = 1_500;
 const MAX_CONTEXT_TURNS: usize = 4;
 /// Maximum combined character count for recent turns and current answers.
@@ -201,46 +197,61 @@ pub fn is_question_reply(text: &str) -> bool {
         .starts_with("<send_user_message_question_reply>")
 }
 
-/// Builds the judge prompt for `context`. A decision that would omit
-/// any of the person's current answers has to be withheld.
+/// Builds the judge prompt only if the current task, request, final
+/// response and matched choices all fit after redaction.
+// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn followup_prompt(context: &FollowupContext<'_>) -> Option<String> {
-    // Matched replies come last. Share the existing character allowance
-    // across them instead of clipping a choice or dropping an earlier one.
-    let mut remaining = MAX_CONTEXT_CHARS;
-    let mut recent = Vec::new();
-    for turn in context.recent_turns.iter().rev() {
-        let reply = turn.role == "user" && is_question_reply(turn.text);
-        if !reply && (recent.len() >= MAX_CONTEXT_TURNS || remaining == 0) {
-            continue;
-        }
-        let text = redact_secrets(turn.text);
-        let text = if reply {
-            text
-        } else {
-            clip_tail(&text, remaining.min(MAX_TURN_CHARS))
-        };
-        remaining = remaining.checked_sub(text.chars().count())?;
-        recent.push(serde_json::json!({
-            "role": clip_head(turn.role, 32),
-            "text": text,
-        }));
-    }
-    recent.reverse();
+    // A restriction or a question can appear anywhere. Share the review
+    // budget across the current fields and reserve space for every matched
+    // choice before spending any on optional history.
     let redacted_task = context.task.map(redact_secrets);
     let redacted_user = context.user_prompt.map(redact_secrets);
     let redacted_response = redact_secrets(context.assistant_response);
+    let remaining = [
+        redacted_task.as_deref(),
+        redacted_user.as_deref(),
+        Some(redacted_response.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .try_fold(MAX_REVIEW_CHARS, |left, text| {
+        left.checked_sub(text.chars().count())
+    })?;
+    let mut remaining = remaining.min(MAX_CONTEXT_CHARS);
+    let mut selected = Vec::new();
+    for mandatory in [true, false] {
+        for (index, turn) in context.recent_turns.iter().enumerate().rev() {
+            if !mandatory && (selected.len() >= MAX_CONTEXT_TURNS || remaining == 0) {
+                break;
+            }
+            let reply = turn.role == "user" && is_question_reply(turn.text);
+            if reply != mandatory {
+                continue;
+            }
+            let mut text = redact_secrets(turn.text);
+            if !mandatory {
+                text = clip_tail(&text, remaining.min(MAX_TURN_CHARS));
+            }
+            remaining = remaining.checked_sub(text.chars().count())?;
+            selected.push((
+                index,
+                serde_json::json!({
+                    "role": clip_head(turn.role, 32),
+                    "text": text,
+                }),
+            ));
+        }
+    }
+    selected.sort_unstable_by_key(|(index, _)| *index);
+    let recent: Vec<_> = selected.into_iter().map(|(_, item)| item).collect();
     let data = serde_json::json!({
         "client": context.client,
         "cwd": clip_head(context.cwd, 512),
-        "task": redacted_task.as_deref().map(|t| clip_head_tail(t, MAX_TASK_CHARS / 2, MAX_TASK_CHARS / 2)),
+        "task": redacted_task,
         "recent_turns": recent,
-        "user_prompt": redacted_user.as_deref().map(|u| clip_head_tail(u, MAX_USER_PROMPT_CHARS / 2, MAX_USER_PROMPT_CHARS / 2)),
-        "assistant_response": clip_head_tail(
-            &redacted_response,
-            RESPONSE_HEAD_CHARS,
-            RESPONSE_TAIL_CHARS,
-        ),
+        "user_prompt": redacted_user,
+        "assistant_response": redacted_response,
         "source": if context.from_screen_tail { "screen_tail" } else { "transcript" },
         "auto_followups_so_far": context.auto_followups_so_far,
         "max_auto_followups": context.max_auto_followups,
@@ -823,15 +834,86 @@ mod tests {
         .unwrap();
         let (_, data) = prompt.split_once("\nDATA:\n").unwrap();
         let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
-        for (field, max) in [
-            ("task", MAX_TASK_CHARS),
-            ("user_prompt", MAX_USER_PROMPT_CHARS),
-        ] {
-            let value = parsed[field].as_str().unwrap();
-            assert!(value.starts_with("Check these targets."));
-            assert!(value.ends_with("Do not publish."), "{field}");
-            assert!(value.chars().count() <= max + 32);
+        for field in ["task", "user_prompt"] {
+            assert_eq!(parsed[field], long, "{field}");
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_review_must_keep_constraints_in_the_middle_of_each_current_field() {
+        let middle = |before, after| {
+            format!(
+                "{} Check with me first. {}",
+                "界".repeat(before),
+                "x".repeat(after)
+            )
+        };
+        let task = middle(1100, 1100);
+        let request = middle(1600, 1600);
+        let result = middle(2100, 6100);
+        let context = FollowupContext {
+            client: "claude",
+            cwd: "/repo",
+            task: Some(&task),
+            recent_turns: &[],
+            user_prompt: Some(&request),
+            assistant_response: &result,
+            from_screen_tail: false,
+            auto_followups_so_far: 0,
+            max_auto_followups: 5,
+        };
+        let prompt = followup_prompt(&context).unwrap();
+        let (_, data) = prompt.split_once("\nDATA:\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(parsed["task"], task);
+        assert_eq!(parsed["user_prompt"], request);
+        assert_eq!(parsed["assistant_response"], result);
+
+        let oversized = "界".repeat(19_001);
+        for index in 0..3 {
+            let mut row = context.clone();
+            match index {
+                0 => row.task = Some(&oversized),
+                1 => row.user_prompt = Some(&oversized),
+                _ => row.assistant_response = &oversized,
+            }
+            assert!(followup_prompt(&row).is_none());
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn recent_context_cannot_crowd_out_a_current_answer() {
+        let history = "b".repeat(1500);
+        let choice = "<send_user_message_question_reply>Wait.</send_user_message_question_reply>";
+        let original = "界".repeat(19_000 - choice.chars().count());
+        let turns = [
+            FollowupTurn {
+                role: "user",
+                text: choice,
+            },
+            FollowupTurn {
+                role: "assistant",
+                text: &history,
+            },
+        ];
+        let mut context = FollowupContext {
+            client: "codex",
+            cwd: "/repo",
+            task: None,
+            recent_turns: &turns,
+            user_prompt: None,
+            assistant_response: &original,
+            from_screen_tail: false,
+            auto_followups_so_far: 0,
+            max_auto_followups: 5,
+        };
+        let prompt = followup_prompt(&context).unwrap();
+        assert!(prompt.contains(choice) && prompt.contains(&original));
+        assert!(!prompt.contains(&history));
+        context.user_prompt = Some("a");
+        assert!(followup_prompt(&context).is_none());
     }
 
     #[test]
@@ -840,7 +922,7 @@ mod tests {
         let middle = "b".repeat(10_000);
         let tail = "c".repeat(3_000) + " CLOSING_QUESTION: Shall I finish step 3?";
         let full = format!("{head}{middle}{tail}");
-        let clipped = clip_head_tail(&full, RESPONSE_HEAD_CHARS, RESPONSE_TAIL_CHARS);
+        let clipped = clip_head_tail(&full, 2_000, 6_000);
         assert!(clipped.contains("OPENING_MARKER"));
         assert!(clipped.contains("CLOSING_QUESTION: Shall I finish step 3?"));
         assert!(clipped.contains("[... middle truncated ...]"));

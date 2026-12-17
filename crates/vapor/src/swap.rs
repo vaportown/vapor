@@ -43,7 +43,7 @@ use vapor_proto::{
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{
-    CompletedTurn, antigravity_answer_time, codex_completed_turn, read_completed_turn,
+    CompletedTurn, antigravity_last_possible_answer_ms, codex_completed_turn, read_completed_turn,
     read_limit_tail, read_turn_tail,
 };
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
@@ -4320,7 +4320,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let agy_answer = active.provider == ProviderKind::Antigravity
                     && active_conversation
                         .as_deref()
-                        .and_then(antigravity_answer_time)
+                        .and_then(antigravity_last_possible_answer_ms)
                         .is_some_and(|at| at >= unix_ms(active.started_at));
                 let mut completed = match active.provider {
                     ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),

@@ -6781,6 +6781,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_a_question_in_the_middle_of_the_answer() {
+        check_warning_recap(Replacement::LongAnswer);
+    }
+
+    fn real_pty_codex_warning_saves_the_answer_when_it_cannot_be_reviewed() {
+        check_warning_recap(Replacement::OverBudget);
+    }
+
     fn real_pty_codex_warning_recaps_a_request_with_two_answered_questions() {
         check_warning_recap(Replacement::AnsweredForm);
     }
@@ -6960,6 +6968,8 @@ exit 0
 
     enum Replacement {
         Ready,
+        LongAnswer,
+        OverBudget,
         AnsweredForm,
         NativeForm,
         WideForm,
@@ -7014,6 +7024,8 @@ exit 0
         let chain = !matches!(
             replacement,
             Replacement::Ready
+                | Replacement::LongAnswer
+                | Replacement::OverBudget
                 | Replacement::LateAfterSpinner
                 | Replacement::AnsweredForm
                 | Replacement::NativeForm
@@ -7041,7 +7053,19 @@ exit 0
         let echo = question || matches!(replacement, Replacement::EchoAfterTool);
         let tool = large_last || echo || matches!(replacement, Replacement::CommentaryAfterTool);
         let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
-        let recap_only = answered || unverified || (partial && !dated) || early_refusal;
+        let over_budget = matches!(replacement, Replacement::OverBudget);
+        let long_answer = over_budget || matches!(replacement, Replacement::LongAnswer);
+        let recap_only =
+            answered || unverified || (partial && !dated) || early_refusal || long_answer;
+        let original = if long_answer {
+            format!(
+                "First build passed. {} May I buy another runner? {} Second build pending.",
+                "result ".repeat(340),
+                "detail ".repeat(if over_budget { 2600 } else { 930 })
+            )
+        } else {
+            "First build passed. Second build pending.".to_owned()
+        };
         let wide = matches!(replacement, Replacement::WideForm);
         let native = wide || matches!(replacement, Replacement::NativeForm);
         let answered_form = native || matches!(replacement, Replacement::AnsweredForm);
@@ -7149,7 +7173,7 @@ cat >&3 <<EOF
 EOF
 else
 cat >&3 <<EOF
-{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"{original}"}}}}
 EOF
 fi
 if {partial_record}; then printf '{{"type":"event_msg","payload":{{"type":"token_count"}}}}' >&3; fi
@@ -7469,11 +7493,18 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             })
             .with_followup_judge(move |prompt| {
                 tx.send(prompt.to_owned()).unwrap();
-                Ok((
+                let decision = if prompt.contains("May I buy another runner?") {
+                    FollowupVerdict::NeedsPerson {
+                        rationale: "Buying a runner needs a decision.".into(),
+                    }
+                } else {
                     FollowupVerdict::Followup {
                         prompt: next.into(),
                         rationale: "One requested build is pending.".into(),
-                    },
+                    }
+                };
+                Ok((
+                    decision,
                     ApprovalJudge {
                         provider: ProviderKind::Claude,
                         model: "opus".into(),
@@ -7578,10 +7609,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
                     .any(|t| t.text.contains("PRIVATE_MARKER"))
             );
         }
-        assert_eq!(
-            bundle.recent_turns[answer_index].text,
-            "First build passed. Second build pending."
-        );
+        assert_eq!(bundle.recent_turns[answer_index].text, original);
         assert_eq!(
             received,
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
@@ -7632,12 +7660,17 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         if late {
             assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
         }
-        if unverified || (partial && !dated) || early_refusal {
+        if over_budget || unverified || (partial && !dated) || early_refusal {
             assert!(prompts.is_empty());
             assert!(received.contains("Stop after the recap."));
             return;
         }
         assert_eq!(prompts.len(), 1);
+        if long_answer {
+            assert!(prompts[0].contains(&original));
+            assert!(received.contains("Stop after the recap."));
+            return;
+        }
         if answered_form {
             let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
             let task: serde_json::Value = serde_json::from_str(data).unwrap();
@@ -7897,6 +7930,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
+        real_pty_codex_warning_keeps_a_question_in_the_middle_of_the_answer,
+        real_pty_codex_warning_saves_the_answer_when_it_cannot_be_reviewed,
         real_pty_codex_warning_recaps_a_request_with_two_answered_questions,
         real_pty_codex_warning_keeps_native_answers_across_long_progress,
         real_pty_codex_warning_keeps_choices_after_a_large_output_and_replayed_markers,

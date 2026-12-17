@@ -252,6 +252,13 @@
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },
+    "health.recovery-whole-current-request": {
+      "path": "crates/vapor-core/src/followup.rs",
+      "before": "left.checked_sub(text.chars().count())",
+      "after": "Some(left.saturating_sub(text.chars().count()))",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-reserve-choices": {
       "path": "crates/vapor-core/src/followup.rs",
       "before": "remaining = remaining.checked_sub(text.chars().count())?;",
@@ -361,6 +368,13 @@
       "path": "crates/vapor/src/swap/delivery.rs",
       "before": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,",
       "after": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::NotCompleted,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-match-shortened-answer": {
+      "path": "crates/vapor-providers/src/completed_turn/antigravity.rs",
+      "before": "!text.starts_with(prefix)",
+      "after": "false",
       "expect": ["health.recovery"],
       "expectBroken": []
     },
@@ -5196,7 +5210,7 @@
       "path": "crates/vapor-providers/src/interrupted.rs",
       "before": "Some(start..start.checked_add(width)?)",
       "after": "Some(start..start.checked_add(1)?)",
-      "expect": ["rotation.order"]
+      "expect": ["health.recovery", "rotation.order"]
     },
     "rotation.agy-message": {
       "path": "crates/vapor-providers/src/antigravity.rs",

@@ -637,7 +637,7 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
         reader.read_completed_turn(output),
         CompletedTurnRead::NotCompleted
     ));
-    assert!(antigravity_answer_time(&primary).is_some());
+    assert!(antigravity_last_possible_answer_ms(&primary).is_some());
     reply["truncated_fields"] = serde_json::json!([]);
     reply["content"] = serde_json::json!("Passed. Which target should I deploy?");
     fs::write(&full, reply.to_string()).unwrap();

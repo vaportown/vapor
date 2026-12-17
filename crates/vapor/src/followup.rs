@@ -795,8 +795,6 @@ impl AutoFollowup {
         if self.is_evaluated(&turn.id) {
             return FollowupAction::Nothing;
         }
-        // Ignore historical turns from before the current client launched (compare whole
-        // seconds so Antigravity's whole-second timestamps in the launch second still qualify).
         // Transcript evidence must be at least as new as this launch and
         // the most recent change to automatic approval. A screen snapshot
         // belongs to this PTY and has no transcript timestamp.

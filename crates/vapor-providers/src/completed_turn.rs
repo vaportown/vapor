@@ -8,17 +8,13 @@
 //! ended on an error, a usage limit, an aborted turn, an unfinished JSON line, a pending
 //! tool call, or a user message with no assistant reply yet.
 
-use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
-use crate::interrupted::{
-    DEFAULT_TAIL_BYTES, antigravity_turn_failure, claude_turn_failure, codex_turn_failure,
-    read_tail, record_ms,
-};
+use crate::interrupted::{DEFAULT_TAIL_BYTES, claude_turn_failure, codex_turn_failure, record_ms};
 
 /// Read more only when a large tool result can have pushed a request or
 /// turn boundary past [`DEFAULT_TAIL_BYTES`].
@@ -447,185 +443,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     })
 }
 
-fn agy_is_checkpoint(step: &Value) -> bool {
-    step["type"] == "CHECKPOINT" && step["source"] == "SYSTEM" && step["status"] == "DONE"
-}
-
-pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
-    for key in ["tool_calls", "function_calls"] {
-        if !step[key].is_null() && step[key].as_array().is_none_or(|arr| !arr.is_empty()) {
-            return true;
-        }
-    }
-    false
-}
-
-pub(crate) fn agy_content_truncated(step: &Value) -> bool {
-    step["truncated_fields"].as_array().is_some_and(|arr| {
-        arr.iter()
-            .any(|v| matches!(v.as_str(), Some("content" | "text")))
-    })
-}
-
-pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
-    step["content"]
-        .as_str()
-        .or_else(|| step["text"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-// A full reply can be flushed after the visible transcript. Match
-// both the step and its origin. Replayed rows must agree on the text.
-fn agy_complete_text(step: &Value, full: Option<&str>) -> Option<String> {
-    if !agy_content_truncated(step) {
-        return agy_step_text(step).map(str::to_owned);
-    }
-    let index = step["step_index"].as_u64()?;
-    let created = step["created_at"].as_str().filter(|s| !s.is_empty())?;
-    let mut found = None;
-    for line in full?.lines().rev().filter(|line| !line.trim().is_empty()) {
-        let row: Value = serde_json::from_str(line).ok()?;
-        if row["step_index"].as_u64() != Some(index) {
-            continue;
-        }
-        if row["type"] != step["type"]
-            || row["source"] != step["source"]
-            || row["created_at"] != created
-            || row["status"] != step["status"]
-            || !row["error"].is_null()
-            || agy_has_tool_calls(&row)
-            || agy_content_truncated(&row)
-        {
-            return None;
-        }
-        let text = agy_step_text(&row)?;
-        if found.as_deref().is_some_and(|prior| prior != text) {
-            return None;
-        }
-        found = Some(text.to_owned());
-    }
-    found
-}
-
-fn agy_final_step<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(&'a str, Value)> {
-    for line in lines.filter(|line| !line.trim().is_empty()) {
-        let step: Value = serde_json::from_str(line).ok()?;
-        if agy_is_checkpoint(&step) {
-            continue;
-        }
-        return (step["type"] == "PLANNER_RESPONSE"
-            && step["source"] == "MODEL"
-            && step["status"] == "DONE"
-            && step["error"].is_null()
-            && !agy_has_tool_calls(&step))
-        .then_some((line, step));
-    }
-    None
-}
-
-/// The final marker is enough to prevent replay of a finished request at
-/// a limit. Never send private Antigravity content to a handoff reviewer.
-// spec[impl session.rotation.at-limit]
-#[must_use]
-pub fn antigravity_answer_time(path: &Path) -> Option<u64> {
-    let window = read_turn_tail(ProviderKind::Antigravity, path).ok()?;
-    let (_, step) = agy_final_step(window.for_automation()?.lines().rev())?;
-    if agy_step_text(&step).is_none() && !agy_content_truncated(&step) {
-        return None;
-    }
-    record_ms(&step["created_at"])
-}
-
-/// Extracts an Antigravity turn for automatic review. A shortened
-/// request or answer needs its matching full text before it can authorize
-/// a decision. A missing or disputed row can conceal a question.
-// spec[impl session.rotation.at-limit]
-#[must_use]
-pub fn antigravity_completed_turn(
-    steps_text: &str,
-    full_steps_text: Option<&str>,
-) -> Option<CompletedTurn> {
-    if antigravity_turn_failure(steps_text).is_some() {
-        return None;
-    }
-    let mut lines = steps_text
-        .lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty());
-    let (final_line, final_step) = agy_final_step(&mut lines)?;
-    let step_index = final_step["step_index"].as_u64();
-    let assistant_response = agy_complete_text(&final_step, full_steps_text)?;
-
-    let at_ms = record_ms(&final_step["created_at"]).unwrap_or(0);
-    let key = match (
-        final_step["created_at"].as_str().filter(|s| !s.is_empty()),
-        step_index,
-    ) {
-        (Some(ts), Some(idx)) => format!("{ts}:{idx}"),
-        (Some(ts), None) => ts.to_owned(),
-        (None, Some(idx)) => format!("step:{idx}"),
-        (None, None) => String::new(),
-    };
-    let id = turn_id("antigravity", &key, final_line);
-
-    let mut user_prompt: Option<String> = None;
-    let mut prior_rev: Vec<PublicTurn> = Vec::new();
-    for line in lines {
-        let Ok(step) = serde_json::from_str::<Value>(line) else {
-            user_prompt.as_ref()?;
-            break;
-        };
-        let is_user = step["type"] == "USER_INPUT"
-            && matches!(step["source"].as_str(), Some("USER_EXPLICIT" | "USER"));
-        if is_user {
-            if step["status"].as_str().is_some_and(|s| s != "DONE") || !step["error"].is_null() {
-                if user_prompt.is_none() {
-                    return None;
-                }
-                break;
-            }
-            if user_prompt.is_none() {
-                user_prompt = Some(agy_complete_text(&step, full_steps_text)?);
-            } else if prior_rev.len() < MAX_PRIOR_TURNS
-                && !agy_content_truncated(&step)
-                && let Some(text) = agy_step_text(&step)
-            {
-                prior_rev.push(PublicTurn {
-                    role: "user".into(),
-                    text: text.to_owned(),
-                });
-            }
-        } else if user_prompt.is_some()
-            && step["type"] == "PLANNER_RESPONSE"
-            && step["source"] == "MODEL"
-            && step["status"] == "DONE"
-            && !agy_has_tool_calls(&step)
-            && !agy_content_truncated(&step)
-            && prior_rev.len() < MAX_PRIOR_TURNS
-            && let Some(text) = agy_step_text(&step)
-        {
-            prior_rev.push(PublicTurn {
-                role: "assistant".into(),
-                text: text.to_owned(),
-            });
-        }
-        if user_prompt.is_some() && prior_rev.len() >= MAX_PRIOR_TURNS {
-            break;
-        }
-    }
-    prior_rev.reverse();
-
-    Some(CompletedTurn {
-        id,
-        at_ms,
-        user_prompt,
-        assistant_response,
-        recent_turns: prior_rev,
-        has_active_background: false,
-        has_pending_question: false,
-    })
-}
+mod antigravity;
+pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+pub use antigravity::{antigravity_completed_turn, antigravity_last_possible_answer_ms};
 
 /// A terminal refusal can remain visible after a long result pushes the
 /// request, open questions and earlier work beyond both read windows.
@@ -724,9 +544,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
             None
         };
         let (records, from_start) = read_tail_window(path, size)?;
-        let start_known = provider == ProviderKind::Antigravity
-            || from_start
-            || tail_has_boundary(provider, &records);
+        let start_known = from_start || tail_has_boundary(provider, &records);
         if let Some(revision) = &original
             && crate::stage::TranscriptRevision::read(path)? != *revision
         {
@@ -769,6 +587,13 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
 }
 
 fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
+    if provider == ProviderKind::Antigravity {
+        return tail.lines().rev().any(|line| {
+            line.contains("USER_INPUT")
+                && serde_json::from_str::<Value>(line)
+                    .is_ok_and(|step| step["type"] == "USER_INPUT")
+        });
+    }
     if provider == ProviderKind::Claude {
         return tail.lines().rev().any(|line| {
             line.contains("user")
@@ -828,21 +653,7 @@ pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<Comple
     match provider {
         ProviderKind::Claude => claude_completed_turn(tail),
         ProviderKind::Codex => codex_completed_turn(tail),
-        ProviderKind::Antigravity => {
-            // The request can be clipped even when the answer fits.
-            let needs_full = tail.contains("\"truncated_fields\"");
-            let full_tail = if needs_full {
-                let sibling = path.with_file_name("transcript_full.jsonl");
-                fs::symlink_metadata(&sibling)
-                    .ok()
-                    .filter(|m| m.file_type().is_file())
-                    .and_then(|_| read_tail(&sibling, DEFAULT_TAIL_BYTES).ok())
-                    .filter(|text| text.ends_with('\n'))
-            } else {
-                None
-            };
-            antigravity_completed_turn(tail, full_tail.as_deref())
-        }
+        ProviderKind::Antigravity => antigravity::read(path, tail),
     }
 }
 
@@ -851,6 +662,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+    use std::fs;
 
     fn lines(rows: &[Value]) -> String {
         let mut out = String::new();
@@ -2312,6 +2124,86 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn an_antigravity_answer_in_the_launch_second_can_prevent_replay_only() {
+        let path = std::env::temp_dir().join(format!("vapor-time-{}.jsonl", rand::random::<u64>()));
+        fs::File::create_new(&path).unwrap();
+        let base = record_ms(&json!("2026-12-13T01:00:03Z")).unwrap();
+        for (stamp, first, last) in [
+            ("03Z", 0, 999),
+            ("03.2Z", 200, 299),
+            ("03.23Z", 230, 239),
+            ("03.234Z", 234, 234),
+        ] {
+            let reply = json!({"step_index":1,"created_at":format!("2026-12-13T01:00:{stamp}"),
+                "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Finished."});
+            fs::write(&path, lines(&[reply])).unwrap();
+            assert_eq!(
+                antigravity_last_possible_answer_ms(&path),
+                Some(base + last)
+            );
+            let turn = read_completed_turn(ProviderKind::Antigravity, &path).unwrap();
+            assert_eq!(turn.at_ms, base + first);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_wide_antigravity_result_cannot_hide_the_request_or_replay_the_answer() {
+        let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        let sibling = dir.join("transcript_full.jsonl");
+        let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+            "step_index":1,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Do not publish."});
+        let mut preview = user.clone();
+        preview["content"] = json!("Build it.");
+        preview["truncated_fields"] = json!(["content"]);
+        let reply = json!({"step_index":3,"created_at":"2026-12-13T01:00:03Z",
+            "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"May I publish?"});
+        let tool = |size| json!({"type":"GENERIC","step_index":2,"content":"x".repeat(size)});
+        for size in [DEFAULT_TAIL_BYTES + 32, EXPANDED_TAIL_BYTES + 32] {
+            let work = tool(size);
+            fs::write(
+                &sibling,
+                lines(&[user.clone(), work.clone(), reply.clone()]),
+            )
+            .unwrap();
+            for input in [&user, &preview] {
+                fs::write(&path, lines(&[input.clone(), work.clone(), reply.clone()])).unwrap();
+                assert!(antigravity_last_possible_answer_ms(&path).is_some());
+                let found = read_completed_turn(ProviderKind::Antigravity, &path);
+                if size < EXPANDED_TAIL_BYTES {
+                    assert_eq!(
+                        found.unwrap().user_prompt.as_deref(),
+                        user["content"].as_str()
+                    );
+                } else {
+                    assert!(found.is_none(), "The request did not fit.");
+                }
+            }
+        }
+        // Even when the short file fits, a tool result in the full
+        // transcript can put a request outside the safe read.
+        fs::write(&path, lines(&[preview, reply.clone()])).unwrap();
+        assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        fs::write(
+            &sibling,
+            lines(&[user, tool(DEFAULT_TAIL_BYTES + 32), reply]),
+        )
+        .unwrap();
+        let turn = read_completed_turn(ProviderKind::Antigravity, &path).unwrap();
+        assert_eq!(
+            turn.user_prompt.as_deref(),
+            Some("Build it. Do not publish.")
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_file(sibling).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
         let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
             "step_index":3,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Wait for me before publishing."});
@@ -2348,6 +2240,7 @@ mod tests {
             ("function_calls", json!({"name":"tool"})),
             ("truncated_fields", json!(["content"])),
             ("content", json!(" ")),
+            ("content", json!("A different answer.")),
         ] {
             let mut altered = answer.clone();
             altered[key] = value;
@@ -2359,7 +2252,7 @@ mod tests {
         let partial = format!("{answer}\n{{");
         assert!(antigravity_completed_turn(&compact, Some(&partial)).is_none());
         let mut conflict = answer.clone();
-        conflict["content"] = json!("Other result.");
+        conflict["content"] = json!("Build passed. Other result.");
         for rows in [
             [answer.clone(), conflict.clone()],
             [conflict, answer.clone()],
@@ -2367,6 +2260,15 @@ mod tests {
             assert!(antigravity_completed_turn(&compact, Some(&lines(&rows))).is_none());
         }
         let mut blank = user.clone();
+        blank["source"] = json!("UNKNOWN");
+        assert!(
+            antigravity_completed_turn(
+                &lines(&[user.clone(), blank.clone(), answer.clone()]),
+                None
+            )
+            .is_none()
+        );
+        blank = user.clone();
         blank["content"] = json!("");
         let mixed = lines(&[user, blank, answer]);
         assert!(antigravity_completed_turn(&mixed, None).is_none());
