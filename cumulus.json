@@ -369,6 +369,7 @@
         {"path": "docs/prompt-history.md", "quote": "vapor history auto-summaries on --source"},
         {"path": "docs/prompt-history.md", "quote": "**Claude Sonnet receives the selected text.**"},
         {"path": "docs/prompt-history.md", "quote": "After a completed turn, the host sends"},
+        {"path": "docs/prompt-history.md", "quote": "If the helper says to continue a chapter and also closes it"},
         {"path": "docs/prompt-history.md", "quote": "When a turn fails or you interrupt it"},
         {"path": "docs/prompt-history.md", "quote": "The example reserves two fuel"},
         {"path": "docs/prompt-history.md", "quote": "Use `vapor history auto-summaries off`"},

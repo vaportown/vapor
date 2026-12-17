@@ -213,7 +213,7 @@
     "assessment": "supported",
     "date": "2026-12-17",
     "evidence": "The packaged synthetic automatic run retained a local excerpt for a malformed first turn and the verified second turn despite conflicting chapter fields, without another call or a change to chapter text. Three ordinary turns produced two chapters. All 32 diagram labels reached the helper. A pending Codex placeholder followed its captions and the original retained all three media bodies. Manual publication, revised source rejection, consent withdrawal and usage settlement passed with Trail 0.6.12.",
-    "fingerprint": "68f1ba2f5857c7f256b2e3d6e007f236c7133475190400d42c7e828e983a8d7a"
+    "fingerprint": "0a976fa2f969bc3184e8ee6ca83253aa54f400e6cdb0878d5842a0208e4faa17"
   },
   "history.import": {
     "assessment": "supported",
