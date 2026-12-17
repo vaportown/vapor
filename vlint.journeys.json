@@ -1,6 +1,19 @@
 {
   "version": 1,
   "journeys": {
+    "terminal-monochrome": {
+      "title": "Navigate the terminal without color",
+      "start": "Set NO_COLOR=1 in a Kitty terminal and open Pool with two synthetic harnesses.",
+      "steps": [
+        {"action":"Read the selected harness and the ready count.","expect":"Reverse video marks the row. Four solid cells show that one of two harnesses is ready.","image":"mono-pool.svg"},
+        {"action":"Resize to 30 columns and 12 rows. Press ?.","expect":"The keyboard guide shows a scroll thumb, page keys, and Esc back.","image":"mono-guide.svg"},
+        {"action":"Press End, then Esc and g.","expect":"The thumb reaches the end. The guide shows how to start in Unicode mode. Back in Pool, g enables Kitty images.","image":"mono-guide-end.svg"},
+        {"action":"On a fresh start with NO_COLOR=1, open Weather chart.","expect":"The session title and four rising bars appear without a Kitty image.","image":"mono-chart.svg"},
+        {"action":"Press Esc and narrow the terminal. Press / and enter a mix of block characters and a wide letter.","expect":"Search shows each typed character and the caret. Esc returns to the selected session.","image":"mono-search.svg"}
+      ],
+      "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
+      "sources":["crates/vapor-tui/src/graphics.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/canvas.rs","crates/vapor-tui/tests/tui_render.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
     "first-run": {
       "title": "Start Vapor and import local sign-ins",
       "start": "A new host has no service. The terminal receives synthetic service and provider results.",
@@ -144,7 +157,10 @@
         {"action":"Click Open draft and press Enter.","expect":"The draft returns. Enter sends nothing. Ctrl+R retries once.","image":"side-return.svg"},
         {"action":"Receive an HTTP 400 rejection at 30 columns with Missions available.","expect":"The draft, HTTP code, and close shortcut fit. Enter retries the launch.","image":"side-retry.svg"},
         {"action":"Receive a permitted recent reply in the local session list.","expect":"The reply has an excerpt label and the activity stays visible.","image":"side-reply.svg"},
+        {"action":"Narrow the list to 30 columns.","expect":"The reply keeps its label and ends with an ellipsis. Reading files and the project name remain on the line above.","image":"preview-reply.svg"},
         {"action":"Open the session at 30 columns.","expect":"The excerpt is readable in the detail. Withdrawing access removes it.","image":"side-detail.svg"},
+        {"action":"Open two working sessions side by side at 104 columns.","expect":"An ellipsis marks the end of each shortened title and turn. The activity and project stay visible.","image":"preview-grid.svg"},
+        {"action":"Select the checkout session, narrow the window, and open its detail.","expect":"The reader shows the complete title, latest turn, and pending response. Escape returns to the same session.","image":"preview-detail.svg"},
         {"action":"Watch a working session in a compact list.","expect":"Reading files appears under the automatic title.","image":"summary-working.svg"},
         {"action":"Widen the terminal as Reading files changes to Thinking while the summary runs.","expect":"Thinking replaces Reading files. The chapter and latest turn remain above the pending request and response.","image":"summary-pending.svg"},
         {"action":"Read the completed chapter as the session starts waiting.","expect":"Waiting replaces Thinking. The chapter summary precedes the latest turn in detail.","image":"summary-ready.svg"},
@@ -278,7 +294,7 @@
         {"action":"Reopen the document but receive a different ID.","expect":"The panel withholds the file contents and offers refresh.","image":"file-gone.svg"}
       ],
       "run": ["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources": ["crates/vapor/src/summary_panel.rs","crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/src/app/panel/music.rs","crates/vapor/src/file_cli/panel/music.rs","crates/vapor-tui/src/app/panel/reader/review.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/src/app/panel/reader/microphone.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor/src/file_cli/panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/original.rs", "crates/vapor-tui/src/app/original/raster.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources": ["crates/vapor/src/summary_panel.rs","crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/src/app/panel/music.rs","crates/vapor/src/file_cli/panel/music.rs","crates/vapor-tui/src/app/panel/reader/review.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/src/app/panel/reader/microphone.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor/src/file_cli/panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/original.rs", "crates/vapor-tui/src/app/original/raster.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/documents/session_list.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "dictate-prompt": {
       "title": "Dictate, review, and send a terminal prompt",

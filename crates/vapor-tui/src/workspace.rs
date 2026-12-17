@@ -677,7 +677,7 @@ pub(crate) fn voice_row(state: &TuiState, width: u16) -> Option<Line<'static>> {
         )),
         VoicePhase::Arming => ink(pick(s("Starting…  F2 cancel"), s("Starting…"), s("…"))),
         VoicePhase::Listening => {
-            let (dot, style) = if v.no_color {
+            let (dot, style) = if state.no_color {
                 ("*", Style::default().fg(INK))
             } else {
                 ("●", Style::default().fg(ALERT))
@@ -775,6 +775,39 @@ enum SessionLine<'a> {
     Reply(&'a PresentedSessionRow, &'a str),
 }
 
+/// Keep the last cell for an ellipsis only after finding another grapheme.
+/// The byte count is an upper bound on cells, so short labels need no scan.
+fn card_preview(text: &str, mut room: usize) -> String {
+    use crate::forum_panel::{clean, safe};
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    if room == 0 {
+        return String::new();
+    }
+    if text.len() > room {
+        let mut cut = 0;
+        for (at, cluster) in text.grapheme_indices(true) {
+            if room > 0 {
+                cut = at;
+            }
+            // Single-line cleaning turns each control into a space, including
+            // both characters in a CRLF pair. Only copy the visible prefix.
+            let cells = if cluster.chars().all(safe) {
+                cluster.width()
+            } else {
+                cluster.chars().count()
+            };
+            let Some(rest) = room.checked_sub(cells) else {
+                let mut visible = clean(&text[..cut], false);
+                visible.push('…');
+                return visible;
+            };
+            room = rest;
+        }
+    }
+    clean(text, false)
+}
+
 impl<'a> SessionLine<'a> {
     fn row(&self) -> Option<&'a PresentedSessionRow> {
         match self {
@@ -786,6 +819,9 @@ impl<'a> SessionLine<'a> {
     }
 
     fn render(&self, state: &TuiState, width: u16) -> Paragraph<'a> {
+        let preview = |text: &str, prefix: usize| {
+            card_preview(text, usize::from(width).saturating_sub(prefix))
+        };
         let line = match *self {
             Self::Section(name) => Line::styled(
                 name,
@@ -794,15 +830,16 @@ impl<'a> SessionLine<'a> {
             Self::Title(row) => {
                 let task = Some(&row.task);
                 let (_, _, color) = crate::ui::provider(row.task.provider);
-                let symbol = crate::forum_panel::clean(row_visual(state, row).0, false);
+                let symbol = Span::styled(
+                    crate::forum_panel::clean(row_visual(state, row).0, false),
+                    Style::new().fg(color).add_modifier(Modifier::BOLD),
+                );
                 let title = session_title(state, &row.task, S::SESSION_ROW_TITLE);
+                let title = preview(&title, symbol.width() + 1);
                 let mut line = Line::from(vec![
-                    Span::styled(symbol, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                    symbol,
                     Span::raw(" "),
-                    Span::styled(
-                        crate::forum_panel::clean(&title, false),
-                        Style::new().fg(INK).add_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled(title, Style::new().fg(INK).add_modifier(Modifier::BOLD)),
                 ]);
                 for slot in [S::SESSION_ROW_BADGES, S::SESSION_ROW_TRAILING_ACTIONS] {
                     let badge = projected(state, task, slot, "");
@@ -821,24 +858,21 @@ impl<'a> SessionLine<'a> {
                 } else {
                     text
                 };
-                let mut line = summary_line(state, compact, pending);
-                line.spans.insert(
-                    0,
-                    Span::styled(
-                        if pending || !crate::session_detail::generated(text) {
-                            "   "
-                        } else {
-                            " ✦ "
-                        },
-                        Style::new().fg(MUTED),
-                    ),
-                );
+                let marker = if pending || !crate::session_detail::generated(text) {
+                    "   "
+                } else {
+                    " ✦ "
+                };
+                let prefix = Span::styled(marker, Style::new().fg(MUTED));
+                let mut line = style_summary(state, preview(compact, prefix.width()), pending);
+                line.spans.insert(0, prefix);
                 line
             }
-            Self::Reply(_, text) => Line::from(vec![
-                Span::styled("   Reply · ", Style::new().fg(MUTED)),
-                Span::raw(crate::forum_panel::clean(text, false)),
-            ]),
+            Self::Reply(_, text) => {
+                let prefix = Span::styled("   Reply · ", Style::new().fg(MUTED));
+                let body = preview(text, prefix.width());
+                Line::from(vec![prefix, Span::raw(body)])
+            }
             Self::Activity(row) => {
                 let (status, tone) = session_status(row);
                 let (_, provider, _) = crate::ui::provider(row.task.provider);
@@ -1015,8 +1049,11 @@ fn session_sections(
 
 // spec[impl summary.pending.original]
 fn summary_line(state: &TuiState, text: &str, pending: bool) -> Line<'static> {
+    style_summary(state, crate::forum_panel::clean(text, false), pending)
+}
+
+fn style_summary(state: &TuiState, text: String, pending: bool) -> Line<'static> {
     use unicode_segmentation::UnicodeSegmentation;
-    let text = crate::forum_panel::clean(text, false);
     let Some(phase) = state.summary_phase.filter(|_| pending) else {
         return Line::from(text);
     };
@@ -1967,4 +2004,46 @@ fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
         &mut ListState::default().with_selected(selected),
     );
     state.document(frame, Pane::Threads, inner, top, count);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_preview_keeps_whole_graphemes_and_marks_only_overflow() {
+        for (text, room, expected) in [
+            ("abc", 0, ""),
+            ("a", 1, "a"),
+            ("界", 1, "…"),
+            ("a界", 3, "a界"),
+            ("a界b", 3, "a…"),
+            ("a界b", 2, "a…"),
+            ("e\u{301}xy", 2, "e\u{301}…"),
+            ("👩‍💻xy", 3, "👩‍💻…"),
+            ("a\r\nb", 4, "a  b"),
+            ("a\u{202e}bc", 3, "a …"),
+        ] {
+            assert_eq!(card_preview(text, room), expected, "{text:?} at {room}");
+        }
+    }
+
+    #[test]
+    fn session_preview_keeps_the_pending_highlight_on_visible_cells() {
+        let mut state = TuiState::new(
+            Default::default(),
+            crate::GraphicsMode::UnicodeTruecolor,
+            "",
+            "",
+        );
+        let text = "Read e\u{301}界 and continue";
+        for phase in [0, 1, 15] {
+            state.summary_phase = Some(phase);
+            let line = style_summary(&state, card_preview(text, 9), true);
+            assert_eq!(line.to_string(), "Read e\u{301}界…");
+            assert_eq!(line.width(), 9);
+            assert_eq!(line.spans[1].style.fg, Some(ACCENT));
+            assert_eq!(line.spans[1].content.contains('…'), phase == 1);
+        }
+    }
 }

@@ -191,6 +191,8 @@ pub struct TuiState {
     pub selected_session: usize,
     pub(crate) canvas: std::cell::RefCell<crate::canvas::CanvasCache>,
     pub graphics_mode: GraphicsMode,
+    /// Use the terminal's own text and background colors, even under an explicit Kitty overlay.
+    pub no_color: bool,
     pub rex_summary: String,
     pub daemon_label: String,
     pub rex_focus_available: bool,
@@ -501,6 +503,7 @@ impl TuiState {
             selected_session: 0,
             canvas: Default::default(),
             graphics_mode,
+            no_color: false,
             rex_summary: rex_summary.into(),
             daemon_label: daemon_label.into(),
             rex_focus_available: true,

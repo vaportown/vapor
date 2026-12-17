@@ -1,0 +1,145 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Find a session in the list, then read its full text in detail.
+use super::{bind_summary, compact_sessions, host_session, session_frame, support, task};
+use crossterm::event::KeyCode;
+use ratatui::{Terminal, backend::TestBackend};
+use support::checkpoint;
+use vapor_proto::{AttentionKind, PoolSnapshot, TaskAttention};
+use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
+
+#[test]
+fn find_session_then_recover_from_empty_search() {
+    let mut state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    let mut waiting = task("b", "Search receipts", "waiting");
+    waiting.attention = Some(TaskAttention {
+        kind: AttentionKind::Permission,
+        message: "Approve the search".into(),
+        since_secs: 19,
+    });
+    state.update_tasks(vec![task("a", "Review sidebar", "working"), waiting]);
+    state.handle_key(KeyCode::Char('1'));
+    let regular = checkpoint(&state, 110, "regular.svg");
+    assert!(regular.contains("Session detail"));
+    // A missing heading must fail. Restrict the search to the list so text
+    // in the selected session's detail cannot satisfy the ordering check.
+    let list_row = |label: &str| {
+        regular
+            .lines()
+            .filter_map(|line| line.split('│').nth(1))
+            .position(|row| row.contains(label))
+            .unwrap_or_else(|| panic!("missing {label} in the session list"))
+    };
+    assert!(list_row("Needs you") < list_row("Search receipts"));
+    assert!(list_row("Search receipts") < list_row("Working"));
+    assert!(list_row("Working") < list_row("Review sidebar"));
+    state.handle_key(KeyCode::Char('/'));
+    for c in "terminal receipts".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.selected_task().unwrap().id, "b");
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Enter);
+    let compact = checkpoint(&state, 54, "compact.svg");
+    assert!(compact.contains("Read the search results"));
+    assert!(compact.contains("Check the session browser on two screens."));
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('/'));
+    state.handle_key(KeyCode::Char('z'));
+    state.handle_key(KeyCode::Enter);
+    assert!(checkpoint(&state, 54, "empty.svg").contains("No matching sessions"));
+    state.handle_key(KeyCode::Esc);
+    let recovered = checkpoint(&state, 54, "recovered.svg");
+    assert!(recovered.contains("Review sidebar"));
+    assert!(recovered.contains("Search receipts"));
+    state.handle_key(KeyCode::Char('n'));
+    for c in "Build".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::Dispatch("Build".into()))
+    );
+    // A failed dispatch retains the editable prompt and never retries on a refresh.
+    assert_eq!(state.draft, "Build");
+    state.handle_key(KeyCode::Esc);
+}
+
+// spec[verify ui.terminal.responsive] spec[verify session.grid.activity]
+#[test]
+fn session_preview_marks_only_clipped_text_and_keeps_the_full_reader() {
+    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use ratatui::{
+        layout::Rect,
+        style::{Color, Modifier},
+    };
+    let mut work = host_session("studio");
+    work.headline = "Reading files".into();
+    bind_summary(&mut work);
+    let mut state = compact_sessions(vec![task("a", "Check quantities", "working"), work]);
+    state.graphics_mode = GraphicsMode::KittyGraphics;
+    let read = state.summary_query("studio", &["shared".into()]).unwrap();
+    let rows = serde_json::from_value(serde_json::json!({
+        "host_id":"studio", "sessions":[{
+            "task_id":"shared","session_id":"wrapper","source":"supplied_digests",
+            "trail_session_id":"codex:22635b11502532f4bbc60355",
+            "chapter":{"first_turn":1,"last_turn":1,"title":"Review checkout across devices","summary":"Compare two browsers."},
+            "latest_turn":{"turn":1,"exchange_id":"a","summary":"Testing one cart in two tabs."},
+            "pending_from":2,
+            "pending_turn":{"turn":2,"exchange_id":"b","request":"Compare totals.","response":"Checking whether both tabs agree."}
+        }]
+    })).unwrap();
+    assert!(state.apply_session_summaries(&read, Some(rows)));
+    state.set_terminal_width(104);
+    let grid = support::sized_surface(104, 24, "preview-grid.svg", |f| ui::draw_frame(f, &state));
+    for label in [
+        ">_ Review checkout across dev…",
+        "✦ Testing one cart in two ta…",
+        "Checking whether both tabs…",
+        "Reading files      terminal",
+    ] {
+        assert!(grid.contains(label), "Missing {label} in {grid}");
+    }
+    let marks = ui::render_kitty_overlay(&state, Rect::new(0, 0, 104, 24)).unwrap();
+    assert_eq!(marks.matches("c=2,r=1,").count(), 2);
+    assert!(marks.contains("\x1b[6;2H") && marks.contains("\x1b[6;32H"));
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.selected_task().unwrap().id, "shared");
+    state.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: 60,
+        row: 7,
+        modifiers: KeyModifiers::NONE,
+    });
+    let mut view = Terminal::new(TestBackend::new(104, 24)).unwrap();
+    view.draw(|f| ui::draw_frame(f, &state)).unwrap();
+    let buffer = view.backend().buffer();
+    let [r, g, b] = vapor_proto::surface::SELECTION.rgb;
+    for y in [5, 7, 8] {
+        let cell = &buffer[(60, y)];
+        assert_eq!(cell.symbol(), "…");
+        assert_eq!(cell.bg, Color::Rgb(r, g, b));
+        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+    }
+    assert!(buffer[(60, 5)].modifier.contains(Modifier::BOLD));
+    state.set_terminal_width(54);
+    state.handle_key(KeyCode::Enter);
+    let detail = checkpoint(&state, 54, "preview-detail.svg");
+    for text in [
+        "Review checkout across devices",
+        "Testing one cart in two tabs.",
+        "Checking whether both tabs agree.",
+    ] {
+        assert!(detail.contains(text), "Missing {text} in {detail}");
+    }
+    state.handle_key(KeyCode::Esc);
+    assert_eq!(state.selected_task().unwrap().id, "shared");
+    assert!(session_frame(&state).contains("Testing one cart in two tabs."));
+}

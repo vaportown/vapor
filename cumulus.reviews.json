@@ -14,8 +14,8 @@
   "development.checks": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Cumulus 0.16.0 traced field.evidence to the guide and its one-to-eight validator. The accepted one-trail rule matched the index. A disposable copy with dc685c7 in the lock alone passed the local check, while --verify-pin and the historical CI gate both rejected it. Both guides match the vlint 0.10.0 package in justfile. Ran the recipe body directly with Bash. It passed all 21 terminal goals by default, two named goals, and rejected an unknown goal. Inspected the four find-session checkpoints.",
-    "fingerprint": "c756261c63480b6ec55f75d6e25b167088b3d4ef6e12a054d51cd7dea949ecc5"
+    "evidence": "Cumulus 0.18.0 linked field.evidence to the guide and the host validator for one to eight observations. The accepted one-trail statement matched the index. In a disposable copy changing only the lock to dc685c7 passed the local scan but both --verify-pin and the historical check rejected it. Both guides and justfile use vlint 0.10.0. Ran the recipe body with Bash for all 22 terminal goals and for two named goals. An unknown goal failed. Inspected the four search and recovery checkpoints.",
+    "fingerprint": "bad4f5db90895363343c484465b812f7796dbff9a8676970e464ae9a483cf6e6"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -632,8 +632,8 @@
   "terminal.replay": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The pinned vlint 0.10.0 find-session walk placed Search receipts under Needs you, above Working and Review sidebar at 110 columns. At 54 columns its detail showed the prompt and headline. The empty search hid both rows until Escape restored both titles. Replayed the compiled test with both output variables, then with the legacy fallback. The primary directory won and all four images matched byte for byte.",
-    "fingerprint": "2b7f20c9ac9fe0409424990a06243f040afe0f71f2e183d4dbd2bc52530c894f"
+    "evidence": "Ran the pinned vlint 0.10.0 find-session journey and the extracted session_list test. At 110 columns Search receipts appears under Needs you, before Working and Review sidebar. At 54 columns the detail shows the headline and prompt. An empty search hides both rows until Esc restores them. All four SVGs matched byte for byte with both output variables and with only the legacy destination available. Verified all three search mutation cases still exercise the moved test.",
+    "fingerprint": "a900c877d97b4704fab321323ddf55f8f2806494df0c83508159f7bc38c1d7a0"
   },
   "trail.approvals": {
     "assessment": "supported",

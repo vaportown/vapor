@@ -70,7 +70,7 @@ impl SurfaceProjection {
             self.denied = true;
             self.changes.clear();
             self.bytes = 0;
-            let links = state.terminal_links;
+            let (links, no_color) = (state.terminal_links, state.no_color);
             *state = TuiState::new(
                 PoolSnapshot::default(),
                 state.graphics_mode,
@@ -78,6 +78,7 @@ impl SurfaceProjection {
                 state.daemon_label.clone(),
             );
             state.terminal_links = links;
+            state.no_color = no_color;
             state.status_message = Some(format!(
                 "Surface access requires authorization (HTTP {}).",
                 frame.status
@@ -209,6 +210,7 @@ mod tests {
         deliver(&mut p, &mut s, base).unwrap();
         assert_eq!(s.tasks.len(), 1);
         assert_eq!(s.tasks[0].host_id.as_ref().unwrap().0, "b");
+        s.no_color = true;
         s.draft = "title from previous workspace".into();
         deliver(
             &mut p,
@@ -217,6 +219,7 @@ mod tests {
         )
         .unwrap();
         assert!(s.tasks.is_empty());
+        assert!(s.no_color);
         assert!(s.draft.is_empty());
         assert_eq!(
             deliver(

@@ -293,9 +293,11 @@ impl TuiState {
             let y = area.y + scale(first, h - size, last) as u16;
             let rect = Rect::new(x, y, 1, size as u16);
             for line in rect.y..rect.bottom() {
-                frame.buffer_mut()[(x, line)]
-                    .set_symbol("┃")
-                    .set_fg(color(surface::ACCENT));
+                let cell = &mut frame.buffer_mut()[(x, line)];
+                cell.set_symbol("┃").set_fg(color(surface::ACCENT));
+                if self.no_color {
+                    cell.modifier.insert(ratatui::style::Modifier::REVERSED);
+                }
             }
             thumb = Some(rect);
             // A range is useful on a large list. Only consume unused cells

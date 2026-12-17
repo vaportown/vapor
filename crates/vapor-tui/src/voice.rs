@@ -345,7 +345,6 @@ pub struct Voice {
     pub notice: Option<String>,
     /// Whether voice can work here, refreshed by the run loop before `/voice` is read.
     pub host: Result<(), String>,
-    pub no_color: bool,
     /// The terminal application, named in the microphone line when known.
     pub terminal_app: Option<String>,
 }
@@ -386,7 +385,6 @@ impl Default for Voice {
             told_hold: false,
             notice: None,
             host: Ok(()),
-            no_color: false,
             terminal_app: None,
         }
     }

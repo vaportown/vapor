@@ -40,54 +40,79 @@ impl GraphicsMode {
 
 /// Detects whether Kitty Graphics Protocol should be enabled using process environment variables.
 pub fn detect_graphics_mode(override_graphics: Option<bool>) -> GraphicsMode {
-    detect_graphics_mode_from(override_graphics, |key| std::env::var(key).ok())
+    detect_terminal(override_graphics).graphics
 }
 
-/// Detects [`GraphicsMode`] using a custom environment lookup function (useful for testing).
-pub fn detect_graphics_mode_from<F>(override_graphics: Option<bool>, get_env: F) -> GraphicsMode
-where
-    F: Fn(&str) -> Option<String>,
-{
-    if let Some(enabled) = override_graphics {
-        return if enabled {
-            GraphicsMode::KittyGraphics
-        } else {
-            GraphicsMode::UnicodeTruecolor
-        };
-    }
+pub(crate) fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty())
+}
 
-    let is_non_empty = |key: &str| get_env(key).is_some_and(|v| !v.trim().is_empty());
+pub(crate) struct TerminalFeatures {
+    pub graphics: GraphicsMode,
+    pub links: bool,
+    pub no_color: bool,
+    pub program: String,
+}
 
-    // TERM describes the receiver. Environment variables from an outer
-    // Kitty or Rex survive inside multiplexers without graphics passthrough.
+pub(crate) fn detect_terminal(override_graphics: Option<bool>) -> TerminalFeatures {
+    terminal_from(override_graphics, |key| {
+        std::env::var_os(key).map(|value| value.to_string_lossy().into_owned())
+    })
+}
+
+/// Detects [`GraphicsMode`] using a custom environment lookup function.
+pub fn detect_graphics_mode_from(
+    override_graphics: Option<bool>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> GraphicsMode {
+    terminal_from(override_graphics, get_env).graphics
+}
+
+fn terminal_from(
+    override_graphics: Option<bool>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> TerminalFeatures {
     let term = get_env("TERM").unwrap_or_default().to_ascii_lowercase();
-    if is_non_empty("TMUX")
-        || is_non_empty("STY")
-        || term == "dumb"
-        || term.starts_with("screen")
-        || term.starts_with("tmux")
-    {
-        return GraphicsMode::UnicodeTruecolor;
+    let program = get_env("TERM_PROGRAM").unwrap_or_default();
+    let name = program.to_ascii_lowercase();
+    let no_color = get_env("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let kitty = override_graphics.unwrap_or_else(|| {
+        let is_set = |key: &str| get_env(key).is_some_and(|v| !v.trim().is_empty());
+        // An outer terminal's markers can survive inside a multiplexer.
+        if is_set("TMUX")
+            || is_set("STY")
+            || term == "dumb"
+            || term.starts_with("screen")
+            || term.starts_with("tmux")
+        {
+            return false;
+        }
+        matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty")
+            || is_set("REX_SESSION")
+            || is_set("REX_SERVER")
+            || is_set("REX_BLOCK")
+            || is_set("KITTY_WINDOW_ID")
+            || matches!(name.as_str(), "ghostty" | "wezterm" | "kitty" | "rex")
+    });
+    let graphics = if kitty && (!no_color || override_graphics == Some(true)) {
+        GraphicsMode::KittyGraphics
+    } else {
+        GraphicsMode::UnicodeTruecolor
+    };
+    // A receiver can still open OSC 8 links when NO_COLOR suppresses images.
+    let links = term != "dumb"
+        && (kitty
+            || matches!(
+                name.as_str(),
+                "iterm.app" | "wezterm" | "ghostty" | "vscode" | "rex"
+            )
+            || term.contains("kitty"));
+    TerminalFeatures {
+        graphics,
+        links,
+        no_color,
+        program,
     }
-    if matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty")
-        || is_non_empty("REX_SESSION")
-        || is_non_empty("REX_SERVER")
-        || is_non_empty("REX_BLOCK")
-        || is_non_empty("KITTY_WINDOW_ID")
-    {
-        return GraphicsMode::KittyGraphics;
-    }
-
-    if let Some(term_program) = get_env("TERM_PROGRAM")
-        && (term_program.eq_ignore_ascii_case("ghostty")
-            || term_program.eq_ignore_ascii_case("wezterm")
-            || term_program.eq_ignore_ascii_case("kitty")
-            || term_program.eq_ignore_ascii_case("rex"))
-    {
-        return GraphicsMode::KittyGraphics;
-    }
-
-    GraphicsMode::UnicodeTruecolor
 }
 
 /// Smoothly interpolates an RGB color for a usage percentage in basis points (`0..=10_000`):
@@ -567,6 +592,42 @@ pub fn encode_osc8_link(url: &str, label: &str) -> String {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+
+    #[test]
+    fn monochrome_keeps_confirmed_links_on_supported_receivers() {
+        let detect = |term: &str, key: &str, value: &str, flag, mono| {
+            terminal_from(flag, |k| match k {
+                "TERM" => Some(term.into()),
+                "NO_COLOR" if mono => Some("1".into()),
+                _ if k == key => Some(value.into()),
+                _ => None,
+            })
+        };
+        for (term, key, value) in [
+            ("xterm-ghostty", "", ""),
+            ("xterm-256color", "TERM_PROGRAM", "Kitty"),
+            ("xterm-256color", "REX_SESSION", "fixture"),
+            ("xterm-256color", "KITTY_WINDOW_ID", "5"),
+        ] {
+            let normal = detect(term, key, value, None, false);
+            let mono = detect(term, key, value, None, true);
+            assert!(normal.links && mono.links, "{term} {key}");
+            assert_eq!(normal.graphics, GraphicsMode::KittyGraphics);
+            assert_eq!(mono.graphics, GraphicsMode::UnicodeTruecolor);
+        }
+        for mono in [false, true] {
+            for term in ["tmux-256color", "screen", "dumb"] {
+                assert!(!detect(term, "REX_SESSION", "fixture", None, mono).links);
+            }
+            for mux in ["TMUX", "STY"] {
+                assert!(!detect("xterm-ghostty", mux, "1", None, mono).links);
+            }
+            assert!(!detect("dumb", "", "", Some(true), mono).links);
+            assert!(detect("xterm", "", "", Some(true), mono).links);
+            assert!(!detect("xterm-ghostty", "", "", Some(false), mono).links);
+            assert!(detect("xterm", "TERM_PROGRAM", "iTerm.app", Some(false), mono).links);
+        }
+    }
 
     #[test]
     fn resize_retransmits_even_stationary_marks_once_after_the_screen_clear() {

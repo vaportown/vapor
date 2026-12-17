@@ -40,7 +40,7 @@
 3. **Single source of truth for palette tokens.** Colors come from `vapor_proto::surface` via `ui::color(token)`. Edit `specs/ui/theme.toml` or `specs/ui/workspace.spec.yaml` and run `python3 scripts/generate-surface.py` rather than hardcoding RGB values in widgets.
 4. **Register pointer targets where labels draw.** `draw_frame` calls `state.frame.borrow_mut().clear()` at the start of every paint. Every clickable widget must call `state.record(rect, WidgetId::...)` using the rendered `Rect` so `pointer.rs` hit tests match on-screen cells after resize.
 5. **OSC 8 hyperlink cleanup.** `render_synchronized_frame` tracks the previous hyperlink cell range (`previous_link`) and repaints those cells when the link moves or disappears, because terminal emulators retain OSC 8 cell attributes across Ratatui diffs.
-6. **Bounded vector surfaces (`canvas.rs`).** `ViewNode::Canvas2D` refuses dimensions outside `1..=1024` or more than 2,048 commands, caps cell placement at 48 columns by 12 rows, caches one `Arc<Pixmap>` per `(node, columns, rows)`, and always draws Unicode half-block (`▀`) cells as both the snapshot representation and the non-Kitty fallback.
+6. **Bounded vector surfaces (`canvas.rs`).** `ViewNode::Canvas2D` refuses dimensions outside `1..=1024` or more than 2,048 commands, caps cell placement at 48 columns by 12 rows and caches one `Arc<Pixmap>` per `(node, columns, rows)`. Keep a Unicode preview beneath Kitty images. The raster renderer uses half blocks in color and shades by brightness in monochrome.
 
 7. **Session layout.** `workspace::SessionLayout` places session titles, activity, summaries, hit targets and Kitty icons. Below 100 columns, detail replaces the list. Above the breakpoint, arrow keys follow visible rows and columns while j/k keep reading order. Keep the prompt below the reader and tabs above the title.
 
@@ -66,6 +66,7 @@ Keep a separate `scroll::ListOffset` for each scrollable list. Wheel and page ge
 
 - **No blocking I/O on the terminal thread.** `run_tui_with_updates` polls input at `tick_rate` (default 250 ms) and refreshes snapshots at `refresh_interval` (default 2 s), skipping daemon refreshes while `state.voice.recording()` is true. All network and daemon work happens through `TuiAction` callbacks or background update channels.
 - **Synchronized frames.** `render_synchronized_frame` wraps every draw, OSC 8 write, and Kitty overlay update in DEC Mode 2026 (`graphics::SYNC_BEGIN` / `graphics::SYNC_END`).
+- **Monochrome frames.** Any nonempty `NO_COLOR` value, including `0`, keeps terminal text in the person's default colors and disables automatic Kitty images. `vapor tui --graphics` and `g` can enable images separately. Use `ui::finish_frame` once per viewport before Ratatui computes the diff. It maps palette roles to text attributes. Only raster drawing may turn pixels into shade glyphs.
 - **Diff Kitty overlays before emitting.** `Overlay::changes` reuses unchanged images when their placement moves within the same viewport. Transmit visible images again after a resize clears the screen, even when their coordinates stay the same. Free only IDs allocated by this process. Paint labels and cell previews underneath so a terminal that ignores Kitty commands still shows useful content.
 - **Cache wrapped line indices.** `forum_thread::ThreadView`, `document::Document`, and `canvas::CanvasCache` cache width-dependent layout so idle ticks and scroll events visit only visible rows instead of re-wrapping full transcripts.
 - **Terminal restoration on exit and external editor handoff.** `TerminalGuard` restores raw mode, alternate screen, mouse capture, bracketed paste, keyboard enhancement flags, and Kitty graphics on drop. `Ctrl-G` drops `TerminalGuard`, runs `external_editor::edit`, re-enters `TerminalGuard`, clears cached overlays, and forces `terminal.clear()`.
@@ -95,11 +96,14 @@ With `just` 1.29 or later, run every journey that names `vapor-tui` in its repla
 ```bash
 just vlint-walks
 just vlint-walks keyboard-focus
+just vlint-walks terminal-monochrome
 just vlint-walks find-session inspect-pool read-forum
 just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
 ```
 
 Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from a short footer. Click `? Keys` or press `?` or `F1` in a workspace. Wheel, page and drag to the last line, resize, then press `Esc`. Check the same selection, reply and saved prompt on return. The guide reuses the original turn reader. It owns input until closed and clears pointer targets, Kitty images and OSC 8 links. Editors keep `?` as text.
+
+Use `just vlint-walks terminal-monochrome` to inspect Pool selection, the moving scroll thumb, chart shading and typed block characters at narrow widths. This headless journey uses synthetic data and needs no graphics terminal.
 
 The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. Use `just vlint-walks scroll-terminal` to replay wheel input, page keys, resizing and returning from a later Forum page. These journeys use synthetic data with the terminal renderer and run headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
 
