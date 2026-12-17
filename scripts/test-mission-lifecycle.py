@@ -95,6 +95,12 @@ elif "--max-budget-usd" in args:
     if material["turn"]==3:
         assert material["request"]=="Draft the announcement." and material["response"]=="Drafted the news."
         assert material["current_chapter"]=="The sample passed both checks."
+    elif material["request"]=="Review the diagrams.":
+        response=material["response"]
+        assert material["turn"]==2 and response.startswith("Reviewed the second sample.")
+        assert len(material["request"].encode())+len(response.encode()) <= 2048
+        assert re.findall(r"diagram: S([0-9]{2})",response)==[f"{n:02}" for n in range(1,33)]
+        assert "graph LR" not in response
     else:
         expected="Reviewed the second sample." if material["turn"]==2 else "Checked the sample."
         assert material["request"] == "Review the sample." and material["response"] == expected

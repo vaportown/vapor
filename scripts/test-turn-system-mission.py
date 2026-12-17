@@ -353,6 +353,13 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
             assistant["message"]["id"] = f"m{ordinal}"
             if ordinal == 2:
                 assistant["message"]["content"][0]["text"] = "Reviewed the second sample."
+                # spec[verify summary.media.context]
+                if suffix == "22":
+                    user["message"]["content"] = "Review the diagrams."
+                    assistant["message"]["content"].extend(
+                        {"type":"diagram", "mermaid":f"graph LR\nPrivate-->N{n}",
+                         "alt":f"S{n:02} response latency by platform across repeated runs"}
+                        for n in range(1, 33))
             if ordinal == 3:
                 user["message"]["content"] = "Draft the announcement."
                 assistant["message"]["content"][0]["text"] = "Drafted the news."
