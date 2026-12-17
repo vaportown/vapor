@@ -142,7 +142,9 @@ pub(crate) struct SummaryPanel {
     last: Option<(SummaryRead, Instant)>,
     awaiting_index: Option<(SummaryRead, Instant)>,
     preview_until: Option<Instant>,
-    retry_after: Option<Instant>,
+    // Keep only query identities and deadlines. A refused read for one
+    // selection must not leave an unrelated conversation blank.
+    denied: Vec<(SessionSummaryQuery, Instant)>,
 }
 
 impl SummaryPanel {
@@ -244,8 +246,9 @@ impl SummaryPanel {
         // request in flight through ordinary activity and row reordering.
         self.pending
             .take_if(|pending| !pending.read.same_scope(read));
+        self.denied.retain(|(_, deadline)| now < *deadline);
         if self.pending.is_some()
-            || self.retry_after.is_some_and(|retry| now < retry)
+            || self.denied.iter().any(|(query, _)| query == &read.query)
             || self
                 .last
                 .as_ref()
@@ -294,7 +297,12 @@ impl SummaryPanel {
         // Pace denial retries even though clearing this read advances its
         // generation. An abandoned request cannot delay a different session.
         if next.is_none() && read.is_current(state) {
-            self.retry_after = Some(now + REFRESH);
+            // A selected row can change on every keypress. Bound the number
+            // of failed batches even if the host stays unavailable.
+            if self.denied.len() == chapters::MAX_SESSION_SUMMARIES {
+                self.denied.remove(0);
+            }
+            self.denied.push((read.query.clone(), now + REFRESH));
         }
         let mut due = issued + REFRESH;
         let applied = match next {
@@ -784,6 +792,82 @@ mod tests {
         pending.send(None).unwrap();
         panel.collect_at(&mut state, now);
         assert!(panel.request(&fresh, now).is_some());
+    }
+
+    // spec[verify session.timeline.chapter-reader]
+    #[test]
+    fn a_denied_read_does_not_leave_a_replacement_session_blank() {
+        let (mut state, first) = fixture();
+        let mut panel = SummaryPanel::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let select = |state: &mut TuiState, wrapper: &str| {
+            let mut task = state.selected_task().unwrap().clone();
+            task.session_id = Some(vapor_proto::SessionId(wrapper.into()));
+            state.update_tasks(vec![task]);
+            state.summary_query("station", &["task".into()]).unwrap()
+        };
+        panel.request(&first, start).unwrap().send(None).unwrap();
+        panel.collect_at(&mut state, start);
+        let second = select(&mut state, "second");
+        let read = panel.request(&second, at(1)).expect("fresh session");
+        read.send(None).unwrap();
+        panel.collect_at(&mut state, at(1));
+        let first = select(&mut state, "wrapper");
+        assert!(panel.request(&first, at(2)).is_none());
+        let second = select(&mut state, "second");
+        assert!(panel.request(&second, at(20)).is_none());
+        let first = select(&mut state, "wrapper");
+        complete_read(&mut panel, &mut state, &first, at(20), Some(1));
+        let second = select(&mut state, "second");
+        assert!(panel.request(&second, at(21)).is_some());
+    }
+
+    #[test]
+    fn the_same_wrapper_at_a_different_host_gets_its_own_summary() {
+        let (mut state, first) = fixture();
+        let mut panel = SummaryPanel::default();
+        let start = Instant::now();
+        panel.request(&first, start).unwrap().send(None).unwrap();
+        panel.collect_at(&mut state, start);
+        let mut task = state.selected_task().unwrap().clone();
+        task.host_id = Some(vapor_proto::HostId("studio".into()));
+        state.update_tasks(vec![task]);
+        let second = state.summary_query("studio", &["task".into()]).unwrap();
+        assert_eq!(first.query.tasks, second.query.tasks);
+        let mut rows = visible_turn(Some(1));
+        rows.host_id = "studio".into();
+        assert!(second.query.accepts(&rows));
+        panel
+            .request(&second, start)
+            .unwrap()
+            .send(Some(Projection::All(rows)))
+            .unwrap();
+        panel.collect_at(&mut state, start);
+        assert!(panel.last.is_some_and(|(read, _)| read == second));
+    }
+
+    #[test]
+    fn a_host_outage_keeps_only_recent_denials() {
+        let (mut state, first) = fixture();
+        let mut panel = SummaryPanel::default();
+        let start = Instant::now();
+        for index in 0..=chapters::MAX_SESSION_SUMMARIES {
+            let (mut fresh, _) = fixture();
+            let mut task = fresh.selected_task().unwrap().clone();
+            task.id = index.to_string();
+            fresh.update_tasks(vec![task]);
+            let read = fresh
+                .summary_query("station", &[index.to_string()])
+                .unwrap();
+            panel.request(&read, start).unwrap().send(None).unwrap();
+            panel.collect_at(&mut fresh, start);
+        }
+        assert_eq!(panel.denied.len(), chapters::MAX_SESSION_SUMMARIES);
+        assert_eq!(panel.denied[0].0.tasks[0].task_id, "1");
+        complete_read(&mut panel, &mut state, &first, start, Some(1));
+        assert!(panel.request(&first, start + REFRESH).is_some());
+        assert!(panel.denied.is_empty());
     }
 
     #[test]

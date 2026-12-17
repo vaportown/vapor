@@ -4432,9 +4432,18 @@ mod tests {
         let db = state.vapor_store().unwrap();
         let mut task = state.get_task(&key).unwrap();
         assert!(task.rex_block.is_some());
-        task.created_at_secs -= LAUNCH_DEADLINE.as_secs();
+        // Do not put the live admission exactly on a wall-clock boundary.
+        // Exercise that boundary independently with a fixed observation time.
+        let deadline = LAUNCH_DEADLINE.as_secs();
+        task.created_at_secs -= 2 * deadline;
         db.upsert_task(&task).unwrap();
         state.reload_tasks();
+        let due = task.created_at_secs + deadline;
+        assert_eq!(
+            state.expire_trigger_launches(due - 1, task.created_at_secs, deadline),
+            Some(due),
+            "a launch still owns the trigger until its deadline"
+        );
         // This daemon started less than the deadline ago: a wrapper may be
         // attaching right now, so the record keeps its time.
         state.start_runs().await;

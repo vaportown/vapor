@@ -99,8 +99,18 @@ def verify(api, host, session):
                  format="pdf",markdown="First page\f# Stars\n\nLight from a distant galaxy.")
     assert item["kept"]
     assert item["summary"] == "Excerpt · Light from a distant galaxy."
-    silent = links("save", url="https://example.org/blank", summary="", markdown=item["summary"])
+    silent = links("save", url=item["url"] + "-other", summary="", markdown=item["summary"])
     assert silent["summary"] == ""
+
+    # spec[verify library.reader.chip]
+    # A terminal chip searches the local index, then opens by exact URL and ID.
+    # A similarly named article also matches the search. Never take the first hit.
+    found = links("search", semantic=False, filter={"q":item["url"], "limit":100})
+    assert found["mode"] == "lexical"
+    candidates = [row["item"] for row in found["hits"]]
+    assert {row["id"] for row in candidates} == {item["id"], silent["id"]}
+    exact, = [row for row in candidates if row["url"] == item["url"] and row["kept"]]
+    assert links("read", id=exact["id"]) == item
     assert links("forget", id=silent["id"], revision=silent["revision"])["removed"]
     assert links("read", id=item["id"])==item
     hit, = links("search", filter={"format":"pdf","q":"galaxy"})["hits"]

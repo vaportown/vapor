@@ -107,6 +107,20 @@ fn caption_context(captions: &str, limit: usize) -> String {
     out
 }
 
+fn local_preview(session_id: &str, answer: String, labels: String) -> String {
+    if labels.is_empty() {
+        answer
+    } else if crate::trail::prefer_attachment_caption(session_id, &answer, true) {
+        if answer.trim().is_empty() {
+            labels
+        } else {
+            format!("{labels}\n{answer}")
+        }
+    } else {
+        format!("{answer}\n{labels}")
+    }
+}
+
 // The full scrubbed selection stays available to the local reader. Keep the
 // question at the end and the initial request in the bounded provider input.
 fn model_text(
@@ -567,11 +581,7 @@ impl Job<'_> {
         let (model_request, model_answer) =
             model_text(&prompt, &answer, &labels, self.grant.max_microfuel);
         // Keep the local preview independent of helper truncation.
-        let preview = if labels.is_empty() {
-            answer
-        } else {
-            format!("{answer}\n{labels}")
-        };
+        let preview = local_preview(&self.grant.session_id, answer, labels);
         let current = cleaned(self.state, &current).await?;
         let old = cleaned(self.state, &old).await?;
         let session_id = match &self.authority {
@@ -690,6 +700,13 @@ impl Job<'_> {
         }
         if amount > self.grant.max_microfuel {
             return Err("budget");
+        }
+        if automatic && let Some(summary) = attempt.turn_only {
+            // Preserve the last verified revision just as for local excerpts.
+            // Manual Missions require the full, unambiguous observation.
+            source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+            let summary = cleaned(self.state, &summary).await?;
+            return self.publish_local(record, generation, prev, summary).await;
         }
         let digest = attempt.digest.ok_or("unqualified")?;
         // This lookup also withdraws indexed prose if privacy was revoked during the call.
@@ -1020,6 +1037,24 @@ pub(crate) async fn generate(
         other => other,
     }
 }
+#[test]
+fn a_codex_rendering_placeholder_never_leads_the_pending_turn() {
+    let placeholder = "Unable to render here.";
+    let labels = "diagram: Reset flow\nimage: New panel";
+    let preview =
+        |sid, answer: &str, labels: &str| local_preview(sid, answer.into(), labels.into());
+    assert_eq!(
+        preview("codex:fixture", placeholder, labels),
+        format!("{labels}\n{placeholder}")
+    );
+    assert_eq!(preview("codex:fixture", placeholder, ""), placeholder);
+    assert_eq!(preview("codex:fixture", "", labels), labels);
+    let prose = "Unable to render here. Open the guide.";
+    for (sid, answer) in [("codex:fixture", prose), ("claude:fixture", placeholder)] {
+        assert_eq!(preview(sid, answer, labels), format!("{answer}\n{labels}"));
+    }
+}
+
 #[test]
 fn long_replies_preserve_the_ask_and_captions() {
     let label = Attachment {

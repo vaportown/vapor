@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Ran the Forum cases and the read-forum and scroll-terminal journeys, including the first and second page, Tab for source and Escape back to the same thread title. Traced Enter and the bracket keys to the selected thread and the host cursor. The Plugins focus change leaves those actions in Forum. Confirmed the source toggle for complete Mission briefs and the answer callbacks in the Mac and iPhone views at Vapor 0.14.65.",
-    "fingerprint": "9745fbf4a0d2674a6b90e45e0798b5517f1a067aa49cddfdc63967170e82a337"
+    "evidence": "All 16 Forum scenarios in the terminal session suite passed with the new original close path. The path releases temporary session readers and hit targets on leaving a turn. Forum still enters the selected thread, pages with brackets, toggles its source, and returns to the same title. The wheel, project change, 70000-line post and stale thread targets passed. No change to the previously verified Mac and phone readers.",
+    "fingerprint": "493ec81eb6b690dad041c03a414cebae3c5bb5b39f64bd7e5acd95fc1c02292f"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "With Trail 0.6.12 and a temporary daemon, reproduced the Codex render placeholder on the previous binary. Verified that the revised excerpt describes three attachments, that expansion keeps the original text and that withdrawal closes access. Checked the same caption fallback for local digest failures. Selection, helper input and automatic consent are unchanged.",
-    "fingerprint": "b9be67ae2f73230d84defc9eeadd74525d348eab57c29e3bdc252158a2951f04"
+    "evidence": "The packaged synthetic automatic run retained a local excerpt for a malformed first turn and the verified second turn despite conflicting chapter fields, without another call or a change to chapter text. Three ordinary turns produced two chapters. All 32 diagram labels reached the helper. A pending Codex placeholder followed its captions and the original retained all three media bodies. Manual publication, revised source rejection, consent withdrawal and usage settlement passed with Trail 0.6.12.",
+    "fingerprint": "0a976fa2f969bc3184e8ee6ca83253aa54f400e6cdb0878d5842a0208e4faa17"
   },
   "history.import": {
     "assessment": "supported",
@@ -446,8 +446,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the synthetic host test saved personal text and replayed its receipt, rejected a mixed transcript and body, and omitted meeting links. A session could neither read the private link nor list it. The 30-column Notes journey opened a draft, ignored F2 in a personal note, and retried the same save after a lost receipt. Local authorization still applies before list, read and save.",
-    "fingerprint": "89db3f120fcf148a4b35d91f5e7943bdfaed8a7c73c7944a776582f6ec0532c8"
+    "evidence": "On the combined 0.7.52 tree, two store tests and six host tests covered replaying and removing a 32000-line transcript, metadata-only lists and wrong subjects. Personal writing captured only on first save. A mixed transcript and body failed. Meeting links stayed private. A session could neither list nor read the private link. Local authorization gates list, read and save. The 30-column journey kept the draft through a lost receipt and ignored F2 in a personal note. Opening a Links chip and returning preserved the turn, scroll position and draft. An address mismatch withheld content.",
+    "fingerprint": "03ee7a8dc5d9db01695b0f2a967dd4ebb5cdb3df9ad48a6723e2124de0d3cece"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -500,14 +500,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "CI run 50070402591 measured 28,344,376 GNU and 30,941,568 musl bytes for the x86-64 runtime and separate plugin host. With hard-linked CLI and daemon names, I checked that the table matches each target and that exact caps pass. One additional byte failed separately for the runtime, native installation and Trail on all four targets.",
-    "fingerprint": "8f30e6c15470a875b54a71bbe33ffac54bc9a19fe2dabbcbdaebed69b1993b0f"
+    "evidence": "CI 50070402591 measured 28,344,376 GNU and 30,941,568 musl bytes on x86-64. CI 50074737268 after Links measured 25,492,400 musl bytes on ARM64. The guide agrees with the four current targets. With a hard-linked runtime and separate plugin host, I checked each exact limit and a rejection one byte above each runtime, installed total and Trail limit.",
+    "fingerprint": "ca6d4acc8d2b90d112a46879e33877e2261e795668fb3a192c9f3c8235f415fc"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Fast on Linux in CI run 49969829358 measured CLI 8.531628 MiB and daemon 11.839725 MiB. The guide and release check use the synchronized CLI limit of 8.75 MiB and unchanged daemon limit of 12 MiB. I traced the check to runtime-sizes.py and tested standalone sizes 900 and 1100 bytes with 100 and 101 bytes saved. Both yielded shares of 850 and 1050 bytes.",
-    "fingerprint": "6d718eb10cb0ea0b97c2fc28956dc4eb425508e7ac46c46cdb8a3d45ef408c99"
+    "evidence": "Measured separately in Linux Fast CI 50065600038 and 50074737268, the CLI reached 8.824738 MiB and the daemon reached 12.009758 MiB. Applied the two script limits to the combined guide and checked the two source values and the edit fixtures. The combined package remains subject to the same measurements.",
+    "fingerprint": "738af870a135f1447f7b64113e6f796cd9fcc0089c16e739168c2bf37aa14e7a"
   },
   "reset.background": {
     "assessment": "supported",
