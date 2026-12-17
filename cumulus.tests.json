@@ -1442,6 +1442,12 @@
       ],
       "expectBroken": []
     },
+    "links.saved-writing-consent": {
+      "path": "crates/vapord/src/writing_links.rs",
+      "before": "if !policy.writing {",
+      "after": "if !policy.enabled {",
+      "expect": ["links.saved"]
+    },
     "links.saved-doc": {
       "kind": "document",
       "path": "crates/vapor/src/guide.md",

@@ -136,20 +136,34 @@ impl Reader {
                         tail(&note.title, body.width.saturating_sub(9))
                     ));
                     rows.push(format!(
-                        "{} Transcript · {} B",
+                        "{} {} · {} B",
                         if *editing_text { "›" } else { " " },
+                        if note.personal {
+                            "Personal note"
+                        } else {
+                            "Transcript"
+                        },
                         note.transcript.len()
                     ));
                     rows.push(if let Some(live) = self.mic.preview() {
                         tail(live, body.width)
                     } else if note.transcript.is_empty() {
-                        "Type or paste the transcript".into()
+                        if note.personal {
+                            "Write a private note"
+                        } else {
+                            "Type or paste the transcript"
+                        }
+                        .into()
                     } else {
                         preview = Some((rows.len(), note.transcript.as_str(), true));
                         String::new()
                     });
                     if !*frozen && self.notice.is_none() && body.height >= 5 {
-                        rows.push(self.mic.status());
+                        rows.push(if note.personal {
+                            "Only you can read this note".into()
+                        } else {
+                            self.mic.status()
+                        });
                     }
                     if self.mic.active() {
                         (Key::F(2), "F2 stop", " · Esc stop")
@@ -171,13 +185,22 @@ impl Reader {
                     rows.push(if frozen {
                         "Save unconfirmed".into()
                     } else {
-                        "Unsaved meeting".into()
+                        if matches!(&**draft,Edit::Meeting {note,..} if note.personal) {
+                            "Unsaved note"
+                        } else {
+                            "Unsaved meeting"
+                        }
+                        .into()
                     });
                     rows.push("Discard draft?".into());
                     state.frame.borrow_mut().reader_confirmation = std::sync::Arc::downgrade(token);
                     (Key::Char('d'), "Ctrl-D discard", " · Esc keep")
                 }
-                Edit::Confirm { url, token } => {
+                Edit::Confirm {
+                    url,
+                    token,
+                    private,
+                } => {
                     // Give the prompt, scrollable URL and action one row
                     // each before enabling Enter for this exact selection.
                     if body.height < 3 + u16::from(self.notice.is_some()) || body.width < 23 {
@@ -190,7 +213,14 @@ impl Reader {
                     if !self.busy {
                         state.frame.borrow_mut().reader_confirmation = Arc::downgrade(token);
                     }
-                    rows.push("Save this link?".to_string());
+                    rows.push(
+                        if *private {
+                            "Save privately?"
+                        } else {
+                            "Save this link?"
+                        }
+                        .to_string(),
+                    );
                     preview = Some((rows.len(), url.as_str(), false));
                     rows.push(String::new());
                     (Key::Enter, "Enter save", " · Esc cancel")
@@ -214,8 +244,15 @@ impl Reader {
                         }
                         .into(),
                     );
-                    rows.push("Links from your sent replies".into());
-                    rows.push("All sessions on this host".into());
+                    rows.push(
+                        if before.replies_only {
+                            "Sent replies only"
+                        } else {
+                            "Prompts, replies, your notes"
+                        }
+                        .into(),
+                    );
+                    rows.push("This host · no transcripts".into());
                     (
                         Key::Enter,
                         if before.enabled {
@@ -374,17 +411,31 @@ impl Reader {
             button(frame, back, Key::Esc, label);
         } else if app == App::Notes {
             let mut add = line(body.y);
-            let label = if body.width >= 30 {
+            let label = if body.width >= 36 {
                 "n Add transcript"
             } else {
-                "n Add"
+                "n Meeting"
             };
             add.width = add.width.min(label.width() as u16 + 1);
             button(frame, add, Key::Char('n'), label);
             let mut library = line(body.y);
             library.x += add.width;
             library.width -= add.width;
-            button(frame, library, Key::Char('a'), "· a All notes");
+            let mut write = library;
+            write.width = write.width.min(8);
+            button(frame, write, Key::Char('w'), "w Note");
+            library.x += write.width;
+            library.width -= write.width;
+            button(
+                frame,
+                library,
+                Key::Char('a'),
+                if body.width >= 29 {
+                    "a All notes"
+                } else {
+                    "a All"
+                },
+            );
         } else {
             let mut rect = line(body.y);
             let mut remaining = body.width;
