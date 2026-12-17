@@ -1555,6 +1555,47 @@ impl VaporClient {
         req: &DispatchRequest,
         panel: Option<&str>,
     ) -> Result<DispatchResponse, crate::rex_panel::LaunchFailure> {
+        self.dispatch_legacy(req, panel, false).await
+    }
+
+    /// Only the terminal composer reaches this path. Unattributed CLI and
+    /// Mission starts deliberately use the unchanged legacy transport.
+    pub(crate) async fn dispatch_composed(
+        &self,
+        mut req: DispatchRequest,
+        panel: Option<&str>,
+    ) -> Result<DispatchResponse, crate::rex_panel::LaunchFailure> {
+        if req.prompt.contains("://")
+            && let Some(ep) = self.endpoint.as_ref().filter(|ep| ep.is_local())
+            && let Ok(token) = local_actor_token(Some("Enter a prompt outside the session."))
+            && let Ok(Ok(reply)) = tokio::time::timeout(
+                Duration::from_secs(1),
+                self.req_async(ep, "GET", "/v2/meta", None),
+            )
+            .await
+            && reply.status == 200
+            && reply.body.len() <= 256 * 1024
+            && let Ok(meta) = serde_json::from_slice::<vapor_events::Meta>(&reply.body)
+            && !meta.host.trim().is_empty()
+            && meta
+                .features
+                .iter()
+                .any(|f| f.name == vapor_proto::dispatch::WRITING_FEATURE)
+        {
+            req.host_id = Some(vapor_proto::HostId(meta.host));
+            let mut client = self.clone();
+            client.bearer_token = Some(token);
+            return client.dispatch_legacy(&req, panel, true).await;
+        }
+        self.dispatch_from_panel(&req, panel).await
+    }
+
+    async fn dispatch_legacy(
+        &self,
+        req: &DispatchRequest,
+        panel: Option<&str>,
+        person: bool,
+    ) -> Result<DispatchResponse, crate::rex_panel::LaunchFailure> {
         use crate::rex_panel::LaunchFailure::{Rejected, Unconfirmed};
         let ep = self
             .endpoint
@@ -1571,8 +1612,11 @@ impl VaporClient {
         let target = if let Some(block) =
             panel.filter(|b| ep.is_local() && vapor_core::dispatch::panel::valid_block(b))
         {
-            path = format!("/v1/dispatch?beside={block}");
+            let marker = if person { "&prompt_author=person" } else { "" };
+            path = format!("/v1/dispatch?beside={block}{marker}");
             path.as_str()
+        } else if person {
+            "/v1/dispatch?prompt_author=person"
         } else {
             "/v1/dispatch"
         };
@@ -3339,6 +3383,7 @@ fn decode_dispatch_receipt(
 pub(crate) async fn dispatch_with_route(
     request: &vapor_proto::dispatch::RoutedDispatchRequest,
     as_json: bool,
+    person_prompt: bool,
 ) -> Result<i32, String> {
     let submission = if request
         .receipt
@@ -3365,7 +3410,11 @@ pub(crate) async fn dispatch_with_route(
     let response = http_request_async_with_auth(
         &endpoint,
         "POST",
-        "/v2/dispatch",
+        if person_prompt {
+            "/v2/dispatch?prompt_author=person"
+        } else {
+            "/v2/dispatch"
+        },
         Some(&body),
         Some(&token),
         CONNECT_TIMEOUT,
@@ -3956,6 +4005,7 @@ where
     let bounded = raw_req.starts_with(b"GET /api/native/spaces ")
         || raw_req.starts_with(b"POST /api/native/spaces ")
         || raw_req.starts_with(b"POST /v2/dispatch ")
+        || raw_req.starts_with(b"POST /v2/dispatch?")
         || raw_req.starts_with(b"GET /v1/history/turn?")
         || raw_req.starts_with(b"GET /v2/meta ")
         || raw_req.starts_with(b"POST /v2/session-approval/")

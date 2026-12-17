@@ -16,6 +16,8 @@ use vapor_store::{
 #[serde(deny_unknown_fields)]
 struct Link {
     subject: Subject,
+    #[serde(default)]
+    private: bool,
     #[serde(flatten)]
     item: Save,
 }
@@ -45,6 +47,17 @@ struct Library {
 struct PolicyReview {
     host_id: String,
     revision: Option<u64>,
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonalNote {
+    subject: Subject,
+    id: String,
+    title: String,
+    source: String,
+    body: String,
 }
 
 fn note_index(entries: Vec<SavedMeeting>) -> Value {
@@ -90,6 +103,7 @@ enum Op {
     Choices(Listing),
     Note(Locate),
     SaveNote(Meeting),
+    Personal(PersonalNote),
     RemoveNote(Locate),
     Links(Find),
     Article(Locate),
@@ -106,6 +120,7 @@ impl Op {
             Self::Notes(v) | Self::Choices(v) => &v.subject,
             Self::Note(v) | Self::RemoveNote(v) | Self::Article(v) => &v.subject,
             Self::SaveNote(v) => &v.subject,
+            Self::Personal(v) => &v.subject,
             Self::Links(v) => &v.subject,
             Self::Save(v, _) => &v.subject,
             Self::Edit(v) => &v.subject,
@@ -131,6 +146,9 @@ impl Op {
             "/v1/notes/library" => Self::Library(decode(body)?),
             "/v1/notes/list" => Self::Notes(decode(body)?),
             "/v1/notes/read" => Self::Note(decode(body)?),
+            // A human-authored note has an explicit body. Never infer
+            // authorship from a transcript without recording metadata.
+            "/v1/notes/save" if body.get("body").is_some() => Self::Personal(decode(body)?),
             "/v1/notes/save" => Self::SaveNote(decode(body)?),
             "/v1/notes/forget" => Self::RemoveNote(decode(body)?),
             "/v1/links/keep" => Self::Keep(decode(body)?),
@@ -145,7 +163,9 @@ impl Op {
                     Self::Policy(change)
                 } else {
                     let review: PolicyReview = decode(body)?;
-                    if change.is_some() != review.revision.is_some() {
+                    if change.is_some() != review.revision.is_some()
+                        || review.scope.as_deref().is_some_and(|s| s != "writing")
+                    {
                         return Err(StatusCode::BAD_REQUEST);
                     }
                     Self::PanelPolicy(review, change)
@@ -169,9 +189,23 @@ impl Op {
             }
             let policy = match change {
                 None => db.reading_policy(host)?,
+                Some(on) if review.scope.is_some() => {
+                    db.change_writing_policy(host, on, review.revision.ok_or("invalid")?)?
+                }
                 Some(on) => db.change_reading_policy(host, on, review.revision)?,
             };
-            return Ok(json!({"host_id":host,"enabled":policy.enabled,"revision":policy.revision}));
+            let mut receipt =
+                json!({"host_id":host,"enabled":policy.enabled,"revision":policy.revision});
+            if review.scope.is_some() {
+                receipt["scope"] = json!(if policy.writing {
+                    "writing"
+                } else if policy.enabled {
+                    "replies"
+                } else {
+                    "off"
+                });
+            }
+            return Ok(receipt);
         }
         if let Self::Policy(change) = self {
             let policy = match change {
@@ -203,7 +237,7 @@ impl Op {
         ) {
             return Err("forbidden".into());
         }
-        let scope = Scope {
+        let mut scope = Scope {
             host: host.to_owned(),
             kind: match subject.kind {
                 Kind::Session => "session",
@@ -212,21 +246,97 @@ impl Op {
             .into(),
             id: subject.id.clone(),
         };
+        // Private note addresses never resolve in an agent's session or a Mission,
+        // even when an item ID appears in a shared tab. Check the narrow scope first.
+        let private_scope = || Scope {
+            kind: "note".into(),
+            ..scope.clone()
+        };
+        if session.is_none() && scope.kind == "session" {
+            let id = match &self {
+                Self::Article(q) => Some(&q.id),
+                Self::Edit(q) => Some(&q.id),
+                Self::Forget(q) => Some(&q.id),
+                _ => None,
+            };
+            if let Some(id) = id
+                && db.reading_read(&private_scope(), id)?.is_some()
+            {
+                scope.kind = "note".into();
+            }
+        }
         Ok(match self {
             Self::Choices(_) => {
-                let urls = db
-                    .reading_enabled(host)?
-                    .map(|epoch| state.approval_controls().reading_choices(&scope, epoch))
-                    .unwrap_or_default();
-                json!({"urls":urls})
+                let mut urls = Vec::new();
+                let mut private = Vec::new();
+                if scope.kind == "session"
+                    && let Some(epoch) = db.reading_enabled(host)?
+                {
+                    urls = state.approval_controls().reading_choices(&scope, epoch);
+                    urls.extend(state.writing_choices().urls(&scope, epoch));
+                    let mut seen = std::collections::HashSet::new();
+                    urls.retain(|url| seen.insert(url.clone()));
+                    // Keep each selection within the reader response limit.
+                    urls.truncate(256);
+                    scope.kind = "note".into();
+                    private = state.writing_choices().urls(&scope, epoch);
+                    private.truncate(256);
+                }
+                if private.is_empty() {
+                    json!({"urls":urls})
+                } else {
+                    json!({"urls":urls,"private_urls":private})
+                }
             }
             Self::Notes(q) => note_index(db.meetings(&q.subject, q.offset)?),
             Self::Note(q) => json!(db.read_meeting(&q.subject, &q.id)?.ok_or("missing")?),
             Self::SaveNote(q) => json!(db.save_meeting(q, now)?),
+            Self::Personal(q) => {
+                if session.is_some() || scope.kind != "session" {
+                    return Err("forbidden".into());
+                }
+                let pending = crate::writing_links::Pending::prepare(
+                    &db,
+                    host,
+                    &q.body,
+                    vapor_library::capture::Source::NoteByPerson,
+                );
+                let (saved, inserted) = db.save_note(
+                    Meeting {
+                        subject: q.subject,
+                        id: q.id,
+                        title: q.title,
+                        transcript: q.body,
+                        source: q.source,
+                        started_at: None,
+                        duration_secs: None,
+                    },
+                    now,
+                    true,
+                )?;
+                if inserted && let Some(pending) = pending {
+                    scope.kind = "note".into();
+                    pending.save(&db, &state, scope);
+                }
+                json!(saved)
+            }
             Self::RemoveNote(q) => json!({"removed":db.forget_meeting(&q.subject,&q.id)?}),
-            Self::Links(q) => json!({"hits":db.reading_list(&scope,&q.filter)?, "mode":"lexical"}),
+            Self::Links(q) => {
+                let hits = if session.is_none() {
+                    db.personal_readings(&scope, &q.filter)?
+                } else {
+                    db.reading_list(&scope, &q.filter)?
+                };
+                json!({"hits":hits, "mode":"lexical"})
+            }
             Self::Article(q) => json!(db.reading_read(&scope, &q.id)?.ok_or("missing")?),
             Self::Save(mut q, extract) => {
+                if q.private {
+                    if session.is_some() || scope.kind != "session" {
+                        return Err("forbidden".into());
+                    }
+                    scope.kind = "note".into();
+                }
                 if extract {
                     q.item.summary =
                         vapor_library::extract::summary(&q.item.title, &q.item.markdown);

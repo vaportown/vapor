@@ -5907,8 +5907,57 @@ fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
     assert_eq!(state.draft, "Keep this prompt");
 }
 
+// spec[verify library.capture.prompt-links+2]
+#[test]
+fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
+    use crossterm::event::KeyModifiers;
+    use serde_json::json;
+    use vapor_proto::panel::App;
+    let (mut state, now) = reading_panel(App::Notes);
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(json!({"notes":[]}))
+    });
+    let empty = checkpoint(&state, 30, "personal-note-list.svg");
+    assert!(
+        empty.contains("w Note") && empty.contains("n Meeting"),
+        "{empty}"
+    );
+    click_label(&mut state, &empty, "w Note");
+    for c in "Book".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    state.handle_key(KeyCode::F(2));
+    state.paste_reading("https://example.org/book");
+    let draft = checkpoint(&state, 54, "personal-note-draft.svg");
+    assert!(
+        draft.contains("Personal note") && draft.contains("Only you") && !draft.contains("F2"),
+        "{draft}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let sent = reading_reply(&mut state, now, "/v1/notes/save", |_| None);
+    assert_eq!(sent["body"], "https://example.org/book");
+    assert!(sent.get("transcript").is_none());
+    let retry = checkpoint(&state, 54, "personal-note-retry.svg");
+    assert!(retry.contains("Ctrl-S retry"), "{retry}");
+    state.handle_modified_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let repeated = reading_reply(&mut state, now, "/v1/notes/save", |q| {
+        let mut saved = q.clone();
+        saved["created_at"] = json!(1790000000);
+        saved["personal"] = json!(true);
+        saved["transcript"] = saved.as_object_mut().unwrap().remove("body").unwrap();
+        Some(saved)
+    });
+    assert_eq!(repeated, sent);
+    assert!(matches!(
+        state.panel_request(now, true).as_deref(),
+        Some(vapor_tui::app::panel::Request::Set(_))
+    ));
+}
+
 // The host saves eligible links only after a submitted receipt. This
-// journey covers the local person's control over that one source.
+// journey covers the local person's control over eligible writing.
 #[test]
 fn link_saving_requires_a_visible_choice_and_rereads_after_a_lost_receipt() {
     use serde_json::json;
@@ -5919,10 +5968,10 @@ fn link_saving_requires_a_visible_choice_and_rereads_after_a_lost_receipt() {
     state.set_terminal_width(30);
     let actions = checkpoint(&state, 30, "links-auto-list.svg");
     click_label(&mut state, &actions, "Auto-save");
-    let policy = |enabled: bool, revision: u64| json!({"host_id":"studio","enabled":enabled,"revision":revision});
+    let policy = |enabled: bool, revision: u64| json!({"host_id":"studio","enabled":enabled,"revision":revision,"scope":if enabled {"writing"} else {"off"}});
     let read = |s: &mut TuiState, enabled: bool, revision: u64| {
         scoped_reply(s, now, "/v1/links/status", None, |q| {
-            assert_eq!(q, &json!({"host_id":"studio"}));
+            assert_eq!(q, &json!({"host_id":"studio","scope":"writing"}));
             Some(policy(enabled, revision))
         });
     };
@@ -5935,8 +5984,8 @@ fn link_saving_requires_a_visible_choice_and_rereads_after_a_lost_receipt() {
     let off = checkpoint(&state, 30, "links-auto-off.svg");
     assert!(
         off.contains("Auto-save off")
-            && off.contains("this host")
-            && off.contains("sent replies")
+            && off.contains("This host · no transcripts")
+            && off.contains("Prompts, replies, your notes")
             && off.contains("Turn on"),
         "{off}"
     );
@@ -5947,7 +5996,10 @@ fn link_saving_requires_a_visible_choice_and_rereads_after_a_lost_receipt() {
     let off = checkpoint(&state, 30, "links-auto-confirm.svg");
     click_label(&mut state, &off, "Turn on");
     scoped_reply(&mut state, now, "/v1/links/on", None, |q| {
-        assert_eq!(q, &json!({"host_id":"studio","revision":4}));
+        assert_eq!(
+            q,
+            &json!({"host_id":"studio","scope":"writing","revision":4})
+        );
         None
     });
     let uncertain = checkpoint(&state, 30, "links-auto-unknown.svg");
@@ -5966,7 +6018,10 @@ fn link_saving_requires_a_visible_choice_and_rereads_after_a_lost_receipt() {
     );
     state.handle_key(KeyCode::Enter);
     scoped_reply(&mut state, now, "/v1/links/off", None, |q| {
-        assert_eq!(q, &json!({"host_id":"studio","revision":5}));
+        assert_eq!(
+            q,
+            &json!({"host_id":"studio","scope":"writing","revision":5})
+        );
         Some(policy(false, 6))
     });
     let saved = checkpoint(&state, 54, "links-auto-disabled.svg");
@@ -5996,7 +6051,7 @@ fn automatic_saving_rejects_uncorrelated_or_incomplete_receipts() {
         });
         state.handle_key(KeyCode::Char('a'));
         scoped_reply(&mut state, now, "/v1/links/status", None, |_| {
-            Some(json!({"host_id":"studio","enabled":false,"revision":2}))
+            Some(json!({"host_id":"studio","enabled":false,"revision":2,"scope":"off"}))
         });
         let screen = session_frame(&state);
         assert!(screen.contains("Turn on"), "{screen}");

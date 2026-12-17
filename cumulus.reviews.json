@@ -31,9 +31,9 @@
   },
   "dispatch.panel": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "On the branch based on ceb54464, the private Rex server focus test passed. Workspace and long tests covered mixed 6 by 3 layouts, active and finished owners, failed replacements, stale pane links, custom buckets, and a lost reply. The pinned find-session walk placed Open draft beside Open in Rex at 30 columns. Losing confirmation before close, during search, or after return kept Enter blocked. Ctrl+R retried once. HTTP 400 allowed Enter. A late success cleared only the submitted revision.",
-    "fingerprint": "4802df419cb2b4a2bd9da2fb8f32ea72d53b6828fcca6e6b8c04762b84da2481"
+    "date": "2026-12-17",
+    "evidence": "On base 9a593e89, the Rex composer still carries the current block to dispatch. The local feature check affects only prompts with possible links. Both client paths pass the same beside parameter to the same host and leave rejection and unconfirmed dispatch handling unchanged. The journey tests retained the draft and retry controls after a lost reply.",
+    "fingerprint": "63c885b57c20abcf4d5f8c6a6b0ee59bcb55f33db8358de3b80fdb5a75ae5168"
   },
   "dispatch.placement": {
     "assessment": "supported",
@@ -43,9 +43,9 @@
   },
   "dispatch.provider": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At base 062de4a2 with the terminal layout change, resolve_route_intent tracks provider and window choices separately. The daemon API tests ran the routing hook with and without a pinned client, kept the requested provider at launch, and accepted the tab override. Failure and invalid route fixtures kept the default or configured limit.",
-    "fingerprint": "1b43eb16ab962777af937f7083719c004d025d99e71a9513d1f6db81d38b3ddf"
+    "date": "2026-12-17",
+    "evidence": "On base 9a593e89, the dispatch parser accepts the personal prompt option only with a selected host and prompt from stdin. The extra flag changes the query on the local request and leaves the provider route and JSON receipt intact. The synthetic server started a routed request, then answered a repeated start and a status check from its receipt.",
+    "fingerprint": "2265f05e11b9457173134843932251bf30935f90fbb805725cb79ffb7bf59e30"
   },
   "event.content": {
     "assessment": "supported",
@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Against base 15b6787e, the synthetic HTTP test listed both links immediately after a confirmed reply. Duplicates, unsent drafts and changes to consent produced no extra saves. The terminal journeys kept the selected article through an insertion, preserved the search draft and text fallback on a second page, and protected a different host from late receipts. They also covered stale edit approvals and PDF page search.",
-    "fingerprint": "2a2b8d433d9a6fe5271a39ca7bd893628be439ea84289e8e024d54ac53877878"
+    "evidence": "On base 9a593e89, the synthetic host launch test saved a single reading for a duplicated address after an explicit upgrade. A replies-only grant skipped initial messages. Removing a reading and replaying the launch receipt did not restore it. A note with six links offered private choices without saving. Only the local person can read note links. Existing edit paths still check the submitting session and the current revision.",
+    "fingerprint": "26bf73023b8ddf6c90dea78d6fc34049101d1945556cb0363d30c503fac2ae5d"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -440,14 +440,14 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Against base 15b6787e, the host tests denied an agent caller and a mismatched host. The store tests replayed a long transcript, kept the personal list free of transcript text and removed the scoped meeting. The terminal retried the same note, rejected a mismatched subject, and pinned the generic Notes title and original note ID. The reply refresh path accepts only a Links list.",
-    "fingerprint": "9ccd5ddd656fbea4701f79bc1e3af1e1477e78fc82a85116a0d8c23e601afb45"
+    "evidence": "On base 9a593e89, the synthetic host test saved personal text and replayed its receipt, rejected a mixed transcript and body, and omitted meeting links. A session could neither read the private link nor list it. The 30-column Notes journey opened a draft, ignored F2 in a personal note, and retried the same save after a lost receipt. Local authorization still applies before list, read and save.",
+    "fingerprint": "89db3f120fcf148a4b35d91f5e7943bdfaed8a7c73c7944a776582f6ec0532c8"
   },
   "panel.tabs": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "The 0.7.45 host pinned a saved note by ID without exposing the transcript, refused a pin for a removed session and kept library recovery separate. Terminal journeys covered a refused file preview, refresh above the same reply, proposal handling, changed hosts and stale edits. The Notes JSON allowance left panel and Links limits intact. In a disposable host the new CLI returned the caller’s own panel and verified project. Missing credentials, another session, wrapper and person requests and a named subject were refused. The panel replay checked focus, duplicate delivery, revisions and URL rejection. Confirmed the sensitive-label path test uses the approved sample home.",
-    "fingerprint": "023fd93079fa6fd8609cecbde8f257eb439a9584015d3c214500a18ce68922d5"
+    "date": "2026-12-17",
+    "evidence": "On base 9a593e89, the panel command still handles read, context and set separately. Scoped consent input is confined to Links. The terminal journeys pinned Notes by ID, kept the reply attached to its original session, and tested stale panel edits. The host test rejected a pin for a session no longer present.",
+    "fingerprint": "3b8e063c2ef62971daea5aca48bae377836a59c6156c9e68724b4abe13be18e3"
   },
   "plugin.output": {
     "assessment": "supported",
@@ -530,8 +530,8 @@
   "rex.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "I checked the recorder and launch gate. On an isolated Rex server, working and idle synthetic clients restored with a delayed service. Only working clients got a prompt. A lost wrapper opened a background tab and retained the old draft and focus. After losing the layout, the test recovered each conversation once. Normal exits, closed panes and opt-out stayed closed. An upgrade from the 0.7.35 service restored all three conversations without an automatic prompt.",
-    "fingerprint": "42d61cc5991319f64f00b21a60fcbb5005ee81fa7a6625385bd7a245b8d74aa7"
+    "evidence": "On base 9a593e89, the full parse_rex_args selector covers on, off and the explicit --continue choice. The recovery path still defaults continuation off and checks for interrupted work without a pending user request. The Links option is parsed in the separate dispatch command.",
+    "fingerprint": "a4d6ad1259c15cf1561440e94949a265bc879f626916892332a321d47dc13823"
   },
   "rotation.handoff": {
     "assessment": "supported",

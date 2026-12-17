@@ -444,6 +444,7 @@ struct RuntimeNotes {
     health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
+    writing_choices: crate::writing_links::Choices,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
     limit_persist_pending: std::sync::atomic::AtomicBool,
@@ -537,6 +538,7 @@ impl Default for RuntimeNotes {
             conversation_resume_lock: Mutex::default(),
             file_upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             chapter_reads: Default::default(),
+            writing_choices: Default::default(),
             limit_persist_pending: std::sync::atomic::AtomicBool::new(false),
             applying_reports: tokio::sync::Mutex::new(()),
             local_leases: LocalLeases::default(),
@@ -1105,6 +1107,10 @@ impl DaemonState {
                 probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
+    }
+
+    pub(crate) fn writing_choices(&self) -> &crate::writing_links::Choices {
+        &self.inner.runtime.writing_choices
     }
 
     /// Returns this daemon's local `HostId`.
@@ -2422,13 +2428,14 @@ impl DaemonState {
     ) -> Result<DispatchResponse, DispatchError> {
         self.dispatch_checked(req, None, None, LaunchSource::Panel(block), None)
             .await
+            .map(|(response, _)| response)
     }
 
     pub(crate) async fn dispatch_routed(
         &self,
         req: vapor_proto::dispatch::RoutedDispatchRequest,
         attached_file: Option<vapor_files::FileId>,
-    ) -> Result<DispatchResponse, DispatchError> {
+    ) -> Result<(DispatchResponse, bool), DispatchError> {
         let key = vapor_store::session_views::DispatchKey::for_request(&req)
             .map_err(DispatchError::Failed)?;
         let route = RoutedLaunch {
@@ -2443,17 +2450,19 @@ impl DaemonState {
             cwd: req.cwd,
             provider: req.provider,
         };
-        let response = self
+        let (response, fresh) = self
             .dispatch_checked(dispatch, None, None, LaunchSource::Direct, Some(route))
             .await?;
         // A wrapper can attach while Rex loses its reply. Before reporting success,
         // require the same durable local receipt that a reconnecting client would see.
-        let Some(key) = key else { return Ok(response) };
+        let Some(key) = key else {
+            return Ok((response, fresh));
+        };
         match self.lookup_launch(key).await? {
             vapor_store::session_views::DispatchLookup::Confirmed(task)
                 if task.id == response.task.id && task.prompt == response.task.prompt =>
             {
-                Ok(DispatchResponse { task: *task })
+                Ok((DispatchResponse { task: *task }, fresh))
             }
             _ => Err(DispatchError::Failed("No confirmed launch receipt.".into())),
         }
@@ -2487,6 +2496,7 @@ impl DaemonState {
         };
         self.dispatch_checked(req, None, None, LaunchSource::Forum(&confirmed), None)
             .await
+            .map(|(response, _)| response)
     }
 
     pub(crate) async fn dispatch_with_run(
@@ -2516,6 +2526,7 @@ impl DaemonState {
     ) -> Result<DispatchResponse, DispatchError> {
         self.dispatch_checked(req, mission, keyed, LaunchSource::Direct, None)
             .await
+            .map(|(response, _)| response)
     }
 
     async fn dispatch_checked(
@@ -2529,7 +2540,7 @@ impl DaemonState {
         keyed: Option<&Keyed>,
         source: LaunchSource<'_>,
         route: Option<RoutedLaunch>,
-    ) -> Result<DispatchResponse, DispatchError> {
+    ) -> Result<(DispatchResponse, bool), DispatchError> {
         let start = !matches!(
             route
                 .as_ref()
@@ -2562,7 +2573,7 @@ impl DaemonState {
         source: LaunchSource<'_>,
         route: Option<RoutedLaunch>,
         observe: &mut health::Dispatch<'_>,
-    ) -> Result<DispatchResponse, DispatchError> {
+    ) -> Result<(DispatchResponse, bool), DispatchError> {
         if req
             .host_id
             .as_ref()
@@ -2611,7 +2622,8 @@ impl DaemonState {
                 }
                 DispatchLookup::Confirmed(task) if task.prompt == req.prompt => {
                     observe.replay();
-                    return Ok(DispatchResponse { task: *task });
+                    // Reading a receipt (including a repeated start) is never a new writing.
+                    return Ok((DispatchResponse { task: *task }, false));
                 }
                 DispatchLookup::Unconfirmed
                 | DispatchLookup::Confirmed(_)
@@ -3174,7 +3186,7 @@ impl DaemonState {
                     }
                 }
                 self.publish_if_present(updated.clone());
-                Ok(DispatchResponse { task: updated })
+                Ok((DispatchResponse { task: updated }, true))
             }
             Err(err) if mission.is_some() || keyed.is_some() => Err(DispatchError::Failed(
                 format!("Rex launch acknowledgement unavailable: {err}"),
@@ -3188,7 +3200,7 @@ impl DaemonState {
                     // The wrapper can attach before the Rex client loses its reply.
                     // Do not overwrite that session or open another one.
                     if rec.session_id.is_some() && rec.has_launch_evidence() {
-                        return Ok(DispatchResponse { task: rec });
+                        return Ok((DispatchResponse { task: rec }, true));
                     }
                     rec.state = TaskState::Failed;
                     rec.headline = if receipted {
