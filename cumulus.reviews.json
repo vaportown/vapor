@@ -446,8 +446,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On the combined 0.7.52 tree, two store tests and six host tests covered replaying and removing a 32000-line transcript, metadata-only lists and wrong subjects. Personal writing captured only on first save. A mixed transcript and body failed. Meeting links stayed private. A session could neither list nor read the private link. Local authorization gates list, read and save. The 30-column journey kept the draft through a lost receipt and ignored F2 in a personal note. Opening a Links chip and returning preserved the turn, scroll position and draft. An address mismatch withheld content.",
-    "fingerprint": "03ee7a8dc5d9db01695b0f2a967dd4ebb5cdb3df9ad48a6723e2124de0d3cece"
+    "evidence": "At f522a086 with the staged 0.7.55 runtime and pinned Trail 0.6.12, test-mission-lifecycle.py saved and retried a synthetic 7,300 second meeting. Its list omitted the transcript and the panel held the generic Meeting label with the note ID. A wrong host and a wrong session could not read it. Removal left no list entry and the read returned 404. The session CLI refused all five Notes operations before opening the socket. Title editing excludes the private library and routes only title keys while focused.",
+    "fingerprint": "13e43424172d38b7b7895a70406792299d06a509b03419b02d9121ecdb1a89dd"
   },
   "notification.permission": {
     "assessment": "supported",
