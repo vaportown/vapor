@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch a cleared editor stayed unconfirmed. A temporary question took priority and restored the warning on close. A matching late response confirmed the handoff without a second paste. Service replays checked the first signal, saved context, partial forms, withheld review for an incomplete log and one follow-up after a reviewer outage. Health tests retained time and harness, excluded open and withheld attempts from the rate, and flagged a regression at 21 matches per build.",
-    "fingerprint": "ae0e88b662a80f4cea67772bc86aff0b9c0e45ca848f93a6e1198467227a207a"
+    "evidence": "A cleared editor stayed unconfirmed. A question took priority then restored the warning, and a late matching response confirmed delivery without a second paste. Private 0.7.47 replays with three clients saw two limits, two recaps and one follow-up after an outage. A tool, unanswered form or unknown event before the second limit withheld review. Tests checked missing request times, error rates, saved context and a regression with 21 matches per build.",
+    "fingerprint": "743025e3e005c6665af6a13e3298f8aad5620f562b1d831831f6df415cb775de"
   },
   "health.screen-labels": {
     "assessment": "supported",

@@ -44,6 +44,9 @@ Look at `resume` for interrupted work and `recap` for a finished answer. `saved`
 When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. For example, `done` means the reviewer found no work to continue and `needs_person` means the decision belongs to you. Both leave the editor alone. A `withheld` review can mean the start of the original turn was missing, so Vapor could not rule out an open question. Vapor can still move the session and recap the saved answer. `followup` covers ordinary reviews. `transient` covers retries after temporary errors. Under `question`, a cleared panel means it left the screen. Vapor cannot tell which answer you gave from that change.
 
 <!-- claim[health.recovery] -->
+If Codex hits another limit while recapping, check `recap_review` after the next switch. Vapor can still review the original answer when the log shows the exact recap request followed only by dated progress messages before the refusal. A missing request time or a tool call during that progress leaves the review on hold.
+
+<!-- claim[health.recovery] -->
 Each attempt keeps its latest outcome. Trying another reviewer or checking the same answer again updates the attempt. Compare `retried` with `recovered_after_retry`. Under `problem`, the numerator counts failed, timed out, unavailable and unconfirmed attempts. The denominator adds verified limit checks, confirmed starts and decisions for the group you’re reading. It excludes open attempts, withdrawals, withheld input, new limits, caps and question panels. This differs from the switch failure rate above. A missing group means Vapor has no matching observations for it.
 
 ## Capture an example

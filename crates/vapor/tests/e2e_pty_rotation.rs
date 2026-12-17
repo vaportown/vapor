@@ -6097,6 +6097,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress() {
         check_warning_recap(Replacement::PartialReply);
+        check_warning_recap(Replacement::DatedCommentary);
+        check_warning_recap(Replacement::CommentaryAfterTool);
     }
 
     // spec[verify session.rotation.at-limit]
@@ -6193,6 +6195,8 @@ exit 0
         RequestOnly,
         SpinnerWithoutLog,
         PartialReply,
+        DatedCommentary,
+        CommentaryAfterTool,
     }
 
     fn check_warning_recap(replacement: Replacement) {
@@ -6223,8 +6227,10 @@ exit 0
                 | Replacement::RequestOnly
                 | Replacement::SpinnerWithoutLog
         );
-        let partial = matches!(replacement, Replacement::PartialReply);
-        let recap_only = answered || unverified || partial || early_refusal;
+        let dated = matches!(replacement, Replacement::DatedCommentary);
+        let tool = matches!(replacement, Replacement::CommentaryAfterTool);
+        let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
+        let recap_only = answered || unverified || (partial && !dated) || early_refusal;
         let answered_form = matches!(replacement, Replacement::AnsweredForm);
         let answers = if answered_form {
             r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask-a","arguments":{"questions":[{"title":"Which target?"},{"title":"Which test group?"}]}}}
@@ -6326,6 +6332,8 @@ exit 8
             Replacement::StartsThenRefuses
                 | Replacement::SpinnerWithoutLog
                 | Replacement::PartialReply
+                | Replacement::DatedCommentary
+                | Replacement::CommentaryAfterTool
         ) {
             format!(
                 "cat '{}'\nsleep 0.4",
@@ -6350,6 +6358,22 @@ exit 8
                 ""
             } else {
                 r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",payload=>{type=>"message",role=>"user",content=>[{type=>"input_text",text=>$ARGV[0]}]}}),"\n"' "$line" >&3"#
+            };
+            // Only a dated matching request followed by text alone can keep
+            // the pending review. An earlier tool call changes that decision.
+            let request = if dated || tool {
+                let stamp = format!("now=$({STAMP})");
+                let request = request
+                    .replace("payload=>", "timestamp=>$ARGV[1],payload=>")
+                    .replace("\"$line\" >&3", "\"$line\" \"$now\" >&3");
+                let call = if tool {
+                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","name":"run"}}\n' "$now" >&3"#
+                } else {
+                    ""
+                };
+                format!("{stamp}\n{request}\n{call}")
+            } else {
+                request.to_owned()
             };
             let partial_reply = if partial {
                 r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Read the build report."}]}}\n' "$now" >&3"#
@@ -6651,7 +6675,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         if late {
             assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
         }
-        if unverified || partial || early_refusal {
+        if unverified || (partial && !dated) || early_refusal {
             assert!(prompts.is_empty());
             assert!(received.contains("Stop after the recap."));
             return;

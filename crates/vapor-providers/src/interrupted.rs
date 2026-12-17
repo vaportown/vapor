@@ -679,6 +679,77 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
     false
 }
 
+/// A replacement can reach another limit while writing a recap. Keep the
+/// original review only for a dated, exact request followed by commentary
+/// alone. This cannot authorize replay of an interrupted task. Unknown rows,
+/// tool calls, new turns, questions and even an unphased reply close the path.
+// spec[impl session.rotation.at-limit]
+#[must_use]
+pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {
+    if !crate::stage::is_recap_prompt(prompt)
+        || !codex_turn_failure(tail)
+            .is_some_and(|f| f.kind == FailureKind::UsageLimit && f.at_ms > started_ms)
+        || crate::codex::turn_status(tail).waiting()
+    {
+        return false;
+    }
+    let mut latest = u64::MAX;
+    let mut ended = false;
+    let mut commentary = false;
+    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let Some(at) = record_ms(&row["timestamp"]) else {
+            return false;
+        };
+        if at < started_ms || at > latest {
+            return false;
+        }
+        latest = at;
+        let item = &row["payload"];
+        match (row["type"].as_str(), item["type"].as_str()) {
+            (Some("event_msg"), Some("token_count")) => {}
+            (Some("event_msg"), Some("error")) if !commentary && codex_usage_limit(item) => {}
+            (Some("event_msg"), Some("task_complete" | "turn_complete"))
+                if !commentary && !ended && item["last_agent_message"].is_null() =>
+            {
+                ended = true;
+            }
+            (Some("event_msg"), Some("agent_message"))
+                if item["phase"] == "commentary" && item["message"].is_string() =>
+            {
+                commentary = true;
+            }
+            (Some("response_item"), Some("message"))
+                if item["role"] == "assistant"
+                    && item["phase"] == "commentary"
+                    && item["content"].as_array().is_some_and(|parts| {
+                        !parts.is_empty()
+                            && parts
+                                .iter()
+                                .all(|p| p["type"] == "output_text" && p["text"].is_string())
+                    }) =>
+            {
+                commentary = true;
+            }
+            (Some("event_msg"), Some("user_message")) => {
+                return commentary && item["message"] == prompt;
+            }
+            (Some("response_item"), Some("message")) if item["role"] == "user" => {
+                return commentary
+                    && item["content"].as_array().is_some_and(|parts| {
+                        parts.len() == 1
+                            && parts[0]["type"] == "input_text"
+                            && parts[0]["text"] == prompt
+                    });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// What a replacement recorded after a handoff. A log header or a
 /// working indicator alone cannot establish that the request ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

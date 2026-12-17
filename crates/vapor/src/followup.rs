@@ -287,6 +287,21 @@ impl AutoFollowup {
         }
     }
 
+    /// Only an outstanding recap can transfer its original answer. A decision,
+    /// policy change or intervention retires it before a later switch.
+    pub(crate) fn interrupted_recap(&self, tail: &str) -> Option<CompletedTurn> {
+        let recap = self.recap.as_ref()?;
+        let source = recap.source.as_ref()?;
+        (self.review_evidence.is_none()
+            && !self.is_evaluated(&source.id)
+            && vapor_providers::interrupted::codex_interrupted_recap(
+                tail,
+                &recap.prompt,
+                self.client_started_ms,
+            ))
+        .then(|| source.clone())
+    }
+
     /// Vapor Approve policy changed mid-session; cancel any in-flight evaluation or paste
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.

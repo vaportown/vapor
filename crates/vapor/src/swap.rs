@@ -4348,6 +4348,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     prior = Some(pending.bundle.as_ref());
                     completed = source;
                     action
+                } else if pending.is_some_and(|p| p.action == stage::HandoffAction::Recap)
+                    && self.approval_control.current() == last_policy
+                    && let Some(source) =
+                        codex_tail.and_then(|tail| followup.interrupted_recap(tail))
+                {
+                    // Stage this writer's progress as well as the previous answer.
+                    // Only the original, still pending decision goes to the reviewer.
+                    completed = Some(source);
+                    stage::HandoffAction::Recap
                 } else if advisory_only
                     || codex_tail
                         .is_some_and(|tail| vapor_providers::codex::turn_status(tail).waiting())
@@ -4710,6 +4719,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     last_policy.enabled || policy.revision > last_policy.revision.saturating_add(1);
                 let now_ms = unix_ms(SystemTime::now());
                 followup.policy_changed(now_ms);
+                if let Some(pending) = &mut pending_handoff {
+                    pending.completed = None;
+                }
                 followup_cancel.cancel();
                 if interrupted {
                     continuation.client_replaced(now_ms);

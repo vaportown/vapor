@@ -330,6 +330,81 @@ fn a_codex_failure_waits_for_its_record_terminator() {
     assert!(codex_turn_failure(&format!("{row}\n")).is_some());
 }
 
+// spec[verify session.rotation.at-limit]
+#[test]
+fn only_a_fresh_interrupted_recap_with_commentary_can_keep_its_review() {
+    let prompt = "You are continuing an active coding session in demo after Vapor switched this session to another harness. Recap the last final answer for the person, including results, links, pending work, and any question. Stop after the recap.";
+    let start = NOW_MS - 10_000;
+    let request = json!({"type":"response_item","timestamp":stamp(NOW_MS-8_000),"payload":{"type":"message","role":"user","content":[{"type":"input_text","text":prompt}]}});
+    let progress = json!({"type":"response_item","timestamp":stamp(NOW_MS-6_000),"payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Looking at the last answer."}]}});
+    let limit = failed(5_000, json!("usage_limit_exceeded"));
+    let rows = [request.clone(), progress.clone(), limit.clone()];
+    let log = lines(&rows);
+    assert!(codex_interrupted_recap(&log, prompt, start));
+    assert!(!codex_interrupted_recap(log.trim_end(), prompt, start));
+    assert!(!codex_interrupted_recap(&log, prompt, NOW_MS - 7_000));
+    assert!(!codex_interrupted_recap(
+        &log,
+        &format!("{prompt} Other"),
+        start
+    ));
+    assert!(!codex_interrupted_recap(&lines(&rows[1..]), prompt, start));
+    assert!(!codex_interrupted_recap(&lines(&rows[..2]), prompt, start));
+
+    let mut event_rows = rows.clone();
+    event_rows[0] = codex(8_000, json!({"type":"user_message","message":prompt}));
+    event_rows[1] = codex(
+        6_000,
+        json!({"type":"agent_message","phase":"commentary","message":"Checking."}),
+    );
+    assert!(codex_interrupted_recap(&lines(&event_rows), prompt, start));
+    for other in [
+        started(7_000),
+        codex(7_000, json!({"type":"request_user_input","call_id":"q"})),
+        codex(
+            7_000,
+            json!({"type":"agent_message","phase":"final_answer","message":"Already done."}),
+        ),
+        codex(7_000, json!({"type":"user_message","message":"Wait."})),
+        codex(7_000, json!({"type":"exec_command_begin"})),
+        codex(7_000, json!({"type":"something_new"})),
+        json!({"timestamp":stamp(NOW_MS-7_000),"type":"response_item","payload":{"type":"function_call","name":"run"}}),
+        json!({"timestamp":stamp(NOW_MS-7_000),"type":"response_item","payload":{"type":"custom_tool_call_output"}}),
+    ] {
+        let log = lines(&[
+            request.clone(),
+            other.clone(),
+            progress.clone(),
+            limit.clone(),
+        ]);
+        assert!(!codex_interrupted_recap(&log, prompt, start), "{other}");
+    }
+
+    for i in 0..3 {
+        let mut missing = rows.clone();
+        missing[i]["timestamp"] = Value::Null;
+        assert!(!codex_interrupted_recap(&lines(&missing), prompt, start));
+    }
+    for phase in [Value::Null, json!("final_answer")] {
+        let mut final_reply = rows.clone();
+        final_reply[1]["payload"]["phase"] = phase;
+        assert!(!codex_interrupted_recap(
+            &lines(&final_reply),
+            prompt,
+            start
+        ));
+    }
+    let mut empty = rows.clone();
+    empty[1]["payload"]["content"][0]["text"] = Value::Null;
+    assert!(!codex_interrupted_recap(&lines(&empty), prompt, start));
+    let mut twice = rows.to_vec();
+    twice.insert(2, codex(5_500, json!({"type":"task_complete"})));
+    assert!(!codex_interrupted_recap(&lines(&twice), prompt, start));
+    let mut unordered = rows.clone();
+    unordered[1]["timestamp"] = json!(stamp(NOW_MS - 9_000));
+    assert!(!codex_interrupted_recap(&lines(&unordered), prompt, start));
+}
+
 #[test]
 fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};

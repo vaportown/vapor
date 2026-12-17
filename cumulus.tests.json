@@ -56,6 +56,20 @@
       "expect": ["health.recovery"],
       "expectBroken": []
     },
+    "health.recovery-second-limit": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "if at < started_ms || at > latest {",
+      "after": "if at < started_ms {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-review-transfer": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "codex_tail.and_then(|tail| followup.interrupted_recap(tail))",
+      "after": "None",
+      "expect": ["health.recovery"],
+      "expectBroken": ["health.recovery"]
+    },
     "health.recovery-delivery": {
       "path": "crates/vapor/src/swap/delivery.rs",
       "before": "&& turn.at_ms >= unix_ms(active.started_at)",

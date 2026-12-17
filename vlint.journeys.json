@@ -355,7 +355,7 @@
         {"action":"Start work while a retry sits in the editor.","expect":"Vapor submits only for the original failure. New work leaves the draft alone."},
         {"action":"Hit another limit on the first replacement.","expect":"The next harness gets the original request and answer. The picker spends no reset or quota."},
         {"action":"Refuse after Enter. Try no log, a header, a request, a turn start or a spinner alone.","expect":"The next client recaps the saved answer. Vapor leaves the uncertain request alone."},
-        {"action":"Interrupt a recap after progress.","expect":"The next client recaps the original answer and new progress."},
+        {"action":"Interrupt a recap after a dated progress message. Repeat without the request time and after a tool call.","expect":"The next client keeps the original answer and progress in every case. Only the dated request with commentary alone gets a follow-up review."},
         {"action":"Show the picker as a fast handoff finishes.","expect":"The next client gets the new result even without a spinner."},
         {"action":"Press Down as the picker draws. Redraw it.","expect":"You keep the picker and the client."},
         {"action":"Show Claude's limit menu. Redraw the new welcome screen.","expect":"Vapor waits for an empty editor and sends one handoff."},
