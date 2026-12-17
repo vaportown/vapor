@@ -7686,8 +7686,8 @@
     "docs.replay-walk": {
       "kind": "document",
       "path": "AGENTS.md",
-      "before": "vlint walk find-session",
-      "after": "vlint walk find-pane",
+      "before": ".tgz vlint walk find-session",
+      "after": ".tgz vlint walk find-pane",
       "expect": ["development.checks", "terminal.replay"]
     },
     "docs.mission-built": {
