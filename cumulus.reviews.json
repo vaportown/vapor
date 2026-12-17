@@ -7,9 +7,9 @@
   },
   "cli.doctor": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "At 3dfbaa23, doctor --json counted one ready, one held, and one signed-out harness against a loopback daemon. A stopped daemon gave no counts and exit 0. The membership report appeared with shadow and on and disappeared with off. All 14 mission_shadow tests passed.",
-    "fingerprint": "22f7e96ac70c051efd569d03e0e9620ff09f3b5a50cec5ecf422941b47a28dab"
+    "date": "2026-12-17",
+    "evidence": "Exercised vapor doctor --json with a disposable database, four harnesses and a loopback daemon. Browser offline left the daemon and harness totals readable. Mission diagnostics counted one unlinked session and one older pass with shadow or on, and omitted the count with off. Stopping the daemon reported an error. The store digest and directory stayed unchanged. The Mission storage tests also cover damaged rows, restarts and tombstones.",
+    "fingerprint": "45ead4f4e2e319c811548078360fe866c239111e3da13e414ba58acfeae5e5cb"
   },
   "development.checks": {
     "assessment": "supported",

@@ -386,10 +386,13 @@ fn plan(conn: &SqliteConn, host: &str) -> Result<ImplicitMissionPlan, String> {
     } else {
         "0"
     };
+    // Let the decoder below report a damaged row by id. A JSON function on
+    // that row would otherwise abort the entire read-only plan.
     let sql = format!(
-        "SELECT t.id,{membership},json_type(t.facets_json,'$.\"vapor.mission\"') IS NOT NULL,
-            {valid_mission},t.record_json,t.facets_json FROM core_tasks t WHERE {} ORDER BY t.id",
-        OWN_LIVE
+        "SELECT t.id,{membership},
+            CASE WHEN json_valid(t.facets_json) THEN json_type(t.facets_json,'$.\"vapor.mission\"') IS NOT NULL END,
+            CASE WHEN json_valid(t.facets_json) THEN {valid_mission} END,
+            t.record_json,t.facets_json FROM core_tasks t WHERE {OWN_LIVE} ORDER BY t.id"
     );
     for row in conn.query(&sql, &[host.into(), normalize_device_hex16(host).into()])? {
         plan.sessions += 1;
@@ -426,18 +429,34 @@ pub struct ShadowWorker {
     execute_commands: bool,
 }
 
-#[derive(Serialize)]
-struct RepairStay {
-    mission: String,
-    child: String,
-    status: &'static str,
-    outcome: Option<&'static str>,
-    project: Option<String>,
-    created: u64,
-    updated: u64,
-    title: String,
-    title_source: &'static str,
-    pid: Option<u32>,
+/// Stage a checked root directly. The temporary table stays private to the
+/// worker and the durable inserts still run as a set after the whole page.
+fn stage_root(conn: &SqliteConn, host: &str, task: TaskRecord) -> Result<(), String> {
+    // Match SQLite's integer affinity for unsigned values outside its signed
+    // range without wrapping a far-future timestamp into a negative one.
+    fn timestamp(secs: u64) -> SqlVal {
+        i64::try_from(secs).map_or_else(|_| secs.to_string().into(), SqlVal::Int)
+    }
+
+    let (status, outcome) = status(&task);
+    conn.execute_cached(
+        "INSERT INTO temp.shadow_first_stays
+         (mission,child,status,outcome,project,host,created,updated,title,title_source,pid)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'auto',?10)",
+        &[
+            mint_id(task.created_at_secs)?.into(),
+            format!("session/{}", task.id).into(),
+            status.into(),
+            outcome.map(str::to_owned).into(),
+            (!task.project.is_empty()).then_some(task.project).into(),
+            host.into(),
+            timestamp(task.created_at_secs),
+            timestamp(task.updated_at_secs),
+            task.title.chars().take(120).collect::<String>().into(),
+            task.pid.map_or(SqlVal::Null, |pid| i64::from(pid).into()),
+        ],
+    )?;
+    Ok(())
 }
 
 impl ShadowWorker {
@@ -461,13 +480,16 @@ impl ShadowWorker {
 
     /// Visits at most 500 rows, returning the last rowid for the next batch.
     pub fn repair_batch(&self, after: i64) -> Result<Option<i64>, String> {
+        // A stay settles membership, even for an earlier conversation in a
+        // continuation. Only a tombstone needs attention in that case. CASE
+        // keeps SQLite from parsing each settled prompt to check its host.
         let eligible = format!(
-            "(({} AND json_type(t.facets_json,'$.\"vapor.mission\"') IS NULL
-               AND NOT EXISTS(SELECT 1 FROM mission_children c WHERE c.child='session/'||t.id)
-               AND NOT EXISTS(SELECT 1 FROM mission_child_stays s WHERE s.child='session/'||t.id))
-              OR (t.deleted=1 AND EXISTS(SELECT 1 FROM mission_child_stays s
-               WHERE s.child='session/'||t.id)))",
-            OWN_LIVE
+            "(CASE WHEN EXISTS(SELECT 1 FROM mission_child_stays s WHERE s.child='session/'||t.id)
+                   THEN t.deleted=1
+                   WHEN {OWN_LIVE} AND json_valid(t.facets_json)
+                   THEN json_type(t.facets_json,'$.\"vapor.mission\"') IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM mission_children c WHERE c.child='session/'||t.id)
+                   ELSE 0 END)"
         );
         let host_id = normalize_device_hex16(&self.host);
         let scan = format!(
@@ -495,58 +517,44 @@ impl ShadowWorker {
         // Consume this 500-id page once. Re-reading the first 500 eligible records
         // after every short write repeatedly checks records that are already in this page.
         let ids: Vec<_> = candidates.iter().map(|r| r.get_i64(0)).collect();
+        let page = serde_json::to_string(&ids).map_err(|err| err.to_string())?;
         self.conn.with_tx(|conn| {
-                let mut roots = Vec::with_capacity(ids.len());
-                let mut continuations = Vec::new();
-                let page = serde_json::to_string(&ids).map_err(|err| err.to_string())?;
-                let rows = conn.query_cached(&read, &[
-                    self.host.as_str().into(), host_id.as_str().into(), page.into()
-                ])?;
-                for row in rows {
-                    if row.get_i64(2) == 1 {
-                        remove_record(conn, &row.get_string(3))?;
-                        continue;
+            let mut staged = false;
+            let mut continuations = Vec::new();
+            let rows = conn.query_cached(
+                &read,
+                &[
+                    self.host.as_str().into(),
+                    host_id.as_str().into(),
+                    page.into(),
+                ],
+            )?;
+            for row in rows {
+                if row.get_i64(2) == 1 {
+                    remove_record(conn, &row.get_string(3))?;
+                    continue;
+                }
+                let (Ok(mut task), Ok(facets)) = (row.json::<TaskRecord>(0), row.json(1)) else {
+                    continue;
+                };
+                task.facets = facets;
+                if previous(&task).is_some() {
+                    continuations.push(task);
+                } else {
+                    if !staged {
+                        conn.execute_cached("DELETE FROM temp.shadow_first_stays", &[])?;
+                        staged = true;
                     }
-                    let (Ok(mut task), Ok(facets)) = (row.json::<TaskRecord>(0), row.json(1)) else {
-                        continue;
-                    };
-                    task.facets = facets;
-                    if previous(&task).is_some() {
-                        continuations.push(task);
-                    } else {
-                        let (child_status, outcome) = status(&task);
-                        roots.push(RepairStay {
-                            mission: mint_id(task.created_at_secs)?,
-                            child: format!("session/{}", task.id),
-                            status: child_status,
-                            outcome,
-                            project: (!task.project.is_empty()).then_some(task.project),
-                            created: task.created_at_secs,
-                            updated: task.updated_at_secs,
-                            title: task.title.chars().take(120).collect(),
-                            title_source: "auto",
-                            pid: task.pid,
-                        });
-                    }
+                    stage_root(conn, &self.host, task)?;
                 }
-                if !roots.is_empty() {
-                    conn.execute_cached("DELETE FROM temp.shadow_first_stays", &[])?;
-                    let records = serde_json::to_string(&roots).map_err(|err| err.to_string())?;
-                    conn.execute_cached(
-                        "INSERT INTO temp.shadow_first_stays SELECT
-                         json_extract(value,'$.mission'),json_extract(value,'$.child'),
-                         json_extract(value,'$.status'),json_extract(value,'$.outcome'),
-                         json_extract(value,'$.project'),?2,json_extract(value,'$.created'),
-                         json_extract(value,'$.updated'),json_extract(value,'$.title'),
-                         json_extract(value,'$.title_source'),json_extract(value,'$.pid') FROM json_each(?1)",
-                        &[records.into(), self.host.as_str().into()],
-                    )?;
-                    conn.exec_batch(include_str!("mission_shadow_repair.sql"))?;
-                }
-                for task in continuations {
-                    enroll(conn, &self.host, &task, true)?;
-                }
-                Ok(())
+            }
+            if staged {
+                conn.exec_batch(include_str!("mission_shadow_repair.sql"))?;
+            }
+            for task in continuations {
+                enroll(conn, &self.host, &task, true)?;
+            }
+            Ok(())
         })?;
         Ok(ids.last().copied())
     }
@@ -941,7 +949,8 @@ fn route_child(
     if event == "session.updated" &&
         (data["state"] != "failed" || conn.query_cached(
             "SELECT 1 FROM core_tasks WHERE id=?1 AND deleted=0 AND
-             json_extract(record_json,'$.state')='failed' AND json_type(facets_json,'$.\"vapor.lost\"') IS NOT NULL",
+             json_extract(record_json,'$.state')='failed' AND
+             CASE WHEN json_valid(facets_json) THEN json_type(facets_json,'$.\"vapor.lost\"') IS NOT NULL END",
             &[child.strip_prefix("session/").unwrap_or("").into()])?.is_empty()) {
         return Ok(());
     }
@@ -964,9 +973,11 @@ fn route_child(
         "session.ended" => {
             let Some(code) = data["exit_code"].as_i64() else {
                 // A signal or missing exit status alone cannot prove a failure.
+                // Only a readable facet map can establish that the lost marker is absent.
                 let record = conn.query_cached(
                     "SELECT json_extract(record_json,'$.state'),json_type(facets_json,'$.\"vapor.lost\"')
-                     FROM core_tasks WHERE id=?1 AND deleted=0",
+                     FROM core_tasks WHERE id=?1 AND deleted=0 AND
+                     CASE WHEN json_valid(facets_json) THEN json_type(facets_json)='object' END",
                     &[child.strip_prefix("session/").unwrap_or("").into()])?;
                 let reason = record
                     .first()
