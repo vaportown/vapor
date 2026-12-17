@@ -259,6 +259,27 @@
       "expect": ["health.recovery"],
       "expectBroken": []
     },
+    "health.recovery-collapsed-question": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "valid && !working_above(lines, editor)",
+      "after": "valid",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-weekly-meter": {
+      "path": "crates/vapor-vt/src/codex_screen.rs",
+      "before": "if weekly_meter(&lines[row]) {",
+      "after": "if false {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-keep-earlier-instructions": {
+      "path": "crates/vapor-core/src/followup.rs",
+      "before": "remaining = remaining.checked_sub(redacted.chars().count())?;",
+      "after": "remaining = remaining.saturating_sub(redacted.chars().count());",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-reserve-choices": {
       "path": "crates/vapor-core/src/followup.rs",
       "before": "remaining = remaining.checked_sub(text.chars().count())?;",

@@ -5541,6 +5541,15 @@ printf x >> attempts"#,
         );
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_above_the_weekly_meter_switches_once() {
+        let screen = samples::CODEX_USAGE_LIMIT.replace(
+            "› Ask Codex",
+            "                                    ⚠ weekly limit: 0% left · /status\r\n› Ask Codex",
+        );
+        immediate_limit(ProviderKind::Codex, samples::CODEX_IDLE, &screen, false);
+    }
+
     fn real_pty_claude_menu_after_a_submitted_turn_without_a_spinner() {
         immediate_limit(
             ProviderKind::Claude,
@@ -6006,6 +6015,11 @@ printf x >> attempts"#,
         check_rollout_limit(RolloutLimit::Question);
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_question_in_the_idle_queue_holds_a_logged_limit() {
+        check_rollout_limit(RolloutLimit::QueuedQuestion);
+    }
+
     fn real_pty_original_progress_during_admission_cancels_the_rotation() {
         check_rollout_limit(RolloutLimit::Resumed);
     }
@@ -6166,6 +6180,7 @@ printf x >> attempts"#,
         Append,
         UnknownScreen,
         Question,
+        QueuedQuestion,
         Resumed,
         Reopens,
         DuringAdmission,
@@ -6281,7 +6296,9 @@ printf x >> attempts"#,
         let closed_echo = matches!(case, RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix);
         let delayed_user =
             closed_echo || matches!(case, RolloutLimit::ForeignUser | RolloutLimit::ClippedUser);
+        let question = matches!(case, RolloutLimit::Question | RolloutLimit::QueuedQuestion);
         let live = exiting
+            || question
             || delayed_user
             || stale
             || appended
@@ -6360,11 +6377,15 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root = root_rollout.display()
             ),
-            RolloutLimit::Question => format!(
+            RolloutLimit::Question | RolloutLimit::QueuedQuestion => format!(
                 "stty raw -echo min 0 time 6\ncat '{}'\n\
                  dd bs=1 count=1 of=unexpected-input 2>/dev/null\n\
                  cat '{}'\nsleep 0.15\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 0",
-                frame_file(&dir, "question", "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\nPick one.\r\n  › 1. First\r\n    2. Second\r\n  tab to add notes | enter to\r\n  submit answer | esc to interrupt"),
+                frame_file(&dir, "question", if case == RolloutLimit::QueuedQuestion {
+                    "\x1b[2J\x1b[H• Queued follow-up inputs\r\n  ? 1 question\r\n    ⇧← to answer\r\n                      ⚠ weekly limit: 8% left · /status\r\n› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~"
+                } else {
+                    "\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\nPick one.\r\n  › 1. First\r\n    2. Second\r\n  tab to add notes | enter to\r\n  submit answer | esc to interrupt"
+                }),
                 frame_file(&dir, "resumed", samples::CODEX_WORKING)
             ),
             RolloutLimit::Person => format!(
@@ -6483,7 +6504,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 "#!/bin/sh\n{WATCHDOG}\nexec 8<>original.fifo\n'{}'\nexit $?\n",
                 child_client.display()
             )
-        } else if person || case == RolloutLimit::Question {
+        } else if person || question {
             format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
         } else {
             format!(
@@ -6628,7 +6649,6 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             if stale { 3 } else { 0 },
             "captured:\n{captured}"
         );
-        let question = case == RolloutLimit::Question;
         if question {
             assert!(fs::read(dir.join("unexpected-input")).unwrap().is_empty());
             let log = events.lock().unwrap();
@@ -6796,6 +6816,16 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_session_goal_after_a_shorter_request() {
         check_warning_recap(Replacement::LongGoal);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_instructions_from_before_a_correction() {
+        check_warning_recap(Replacement::Steered);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_withholds_review_if_earlier_instructions_cannot_fit() {
+        check_warning_recap(Replacement::HugeSteered);
     }
 
     fn real_pty_codex_warning_skips_review_if_the_goal_would_be_clipped() {
@@ -6993,6 +7023,8 @@ exit 0
         OverBudget,
         LongGoal,
         HugeGoal,
+        Steered,
+        HugeSteered,
         AnsweredForm,
         NativeForm,
         WideForm,
@@ -7051,6 +7083,8 @@ exit 0
                 | Replacement::OverBudget
                 | Replacement::LongGoal
                 | Replacement::HugeGoal
+                | Replacement::Steered
+                | Replacement::HugeSteered
                 | Replacement::LateAfterSpinner
                 | Replacement::AnsweredForm
                 | Replacement::NativeForm
@@ -7078,7 +7112,19 @@ exit 0
         let echo = question || matches!(replacement, Replacement::EchoAfterTool);
         let tool = large_last || echo || matches!(replacement, Replacement::CommentaryAfterTool);
         let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
-        let over_budget = matches!(replacement, Replacement::OverBudget | Replacement::HugeGoal);
+        let over_budget = matches!(
+            replacement,
+            Replacement::OverBudget | Replacement::HugeGoal | Replacement::HugeSteered
+        );
+        let steered = matches!(replacement, Replacement::Steered | Replacement::HugeSteered);
+        let earlier = if steered {
+            format!(
+                "May I buy another runner? Wait for approval. {}the hold.",
+                "keep ".repeat(if over_budget { 3820 } else { 410 })
+            )
+        } else {
+            String::new()
+        };
         let long_answer = matches!(
             replacement,
             Replacement::OverBudget | Replacement::LongAnswer
@@ -7095,6 +7141,7 @@ exit 0
             || (partial && !dated)
             || early_refusal
             || long_answer
+            || steered
             || goal.is_some();
         let original = if long_answer {
             format!(
@@ -7112,7 +7159,7 @@ exit 0
         let start = if wide {
             r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"earlier"}}
 {"type":"event_msg","payload":{"type":"task_started","turn_id":"source"}}"#
-        } else if native {
+        } else if native || steered {
             r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"source"}}"#
         } else {
             ""
@@ -7160,6 +7207,9 @@ cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
 {start}
 EOF
+if {steered}; then
+    echo '{{"type":"event_msg","payload":{{"type":"user_message","message":"{earlier}"}}}}' >&3
+fi
 if {identical}; then
     echo '{{"type":"event_msg","payload":{{"type":"user_message","message":"Check both builds."}}}}' >&3
 fi
@@ -7622,7 +7672,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             19
         } else if identical {
             3
-        } else if old_turn {
+        } else if old_turn || steered {
             2
         } else {
             1
@@ -7706,6 +7756,13 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             return;
         }
         assert_eq!(prompts.len(), 1);
+        if steered {
+            let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
+            let input: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(input["user_prompt"], "Check both builds.");
+            assert_eq!(input["earlier_requests"], serde_json::json!([earlier]));
+            return;
+        }
         if let Some(goal) = goal {
             let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
             let input: serde_json::Value = serde_json::from_str(data).unwrap();
@@ -7970,6 +8027,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_recovers_across_repeated_split_frames,
         real_pty_codex_warning_recovers_when_the_log_finishes_without_a_redraw,
         real_pty_codex_question_holds_a_logged_limit_until_the_person_answers,
+        real_pty_codex_question_in_the_idle_queue_holds_a_logged_limit,
         real_pty_codex_warning_recovers_a_reply_between_screen_updates,
         real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice,
         real_pty_codex_warning_reviews_a_recap_written_silently_after_idle,
@@ -7977,6 +8035,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
+        real_pty_codex_warning_keeps_instructions_from_before_a_correction,
+        real_pty_codex_warning_withholds_review_if_earlier_instructions_cannot_fit,
         real_pty_codex_warning_keeps_the_session_goal_after_a_shorter_request,
         real_pty_codex_warning_skips_review_if_the_goal_would_be_clipped,
         real_pty_codex_warning_keeps_a_question_in_the_middle_of_the_answer,
@@ -8016,6 +8076,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
         real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
+        real_pty_codex_refusal_above_the_weekly_meter_switches_once,
         real_pty_claude_menu_after_a_submitted_turn_without_a_spinner,
         real_pty_claude_menu_allows_a_fresh_submission_after_dismissal,
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,

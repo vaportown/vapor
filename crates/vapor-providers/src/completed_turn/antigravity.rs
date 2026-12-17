@@ -230,6 +230,7 @@ pub fn antigravity_completed_turn(
         at_ms,
         user_prompt,
         assistant_response,
+        earlier_requests: Vec::new(),
         recent_turns: prior_rev,
         has_active_background: false,
         has_pending_question: false,

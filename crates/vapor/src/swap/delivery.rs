@@ -292,6 +292,7 @@ impl PendingHandoff {
             if let CompletedTurnRead::Found(turn) = read
                 && turn.at_ms >= unix_ms(active.started_at)
                 && !turn.assistant_response.trim().is_empty()
+                && turn.earlier_requests.is_empty()
                 && turn.user_prompt.as_deref()
                     == Some(typed_input::join_lines(&self.bundle.continuation_prompt).as_str())
             {

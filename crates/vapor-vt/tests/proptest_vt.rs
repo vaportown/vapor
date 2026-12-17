@@ -127,6 +127,34 @@ proptest! {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn codex_meter_never_supplies_a_refusal_or_hides_a_question(
+        cols in 56usize..=130,
+        remaining in 0u8..=100,
+        detail in prop::bool::ANY,
+        chunks in prop::collection::vec(1usize..=29, 1..=22),
+        case in 0u8..=4,
+    ) {
+        let label = if detail { " · /status" } else { "" };
+        let meter = format!("⚠ weekly limit: {remaining}% left{label}");
+        let after = match case {
+            1 => "  ? 1 question\r\n",
+            2 => "• Done.\r\n",
+            _ => "",
+        };
+        let prompt = if case == 3 { "› Hold the release" } else { "› Ask Codex to do anything" };
+        let notice = if case == 4 { "" } else { "■ You've hit your usage limit.\r\n" };
+        let width = cols - 3;
+        let frame = format!("{notice}{after}{meter:>width$}\r\n{prompt}\r\n\r\n  GPT-6.3-Astra persistent · ~\r\n  ← for agents · ? for shortcuts");
+        let mut screen = VtScreen::new(15, cols, 0);
+        feed_in_chunks(&mut screen, frame.as_bytes(), &chunks);
+        prop_assert_eq!(
+            vapor_vt::classify_codex(&screen) == vapor_vt::CodexState::UsageLimitRefusal,
+            case == 0
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn gemini_model_comes_from_the_settled_footer_across_byte_splits(
         cols in 54usize..=142,
         chunks in prop::collection::vec(1usize..=29, 1..=21),

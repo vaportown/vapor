@@ -5555,6 +5555,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     CompletedTurnRead::Found(turn) => TurnRead::Ready(TurnSnapshot {
                         id: turn.id,
                         at_ms: turn.at_ms,
+                        earlier_requests: turn.earlier_requests,
                         user_prompt: turn.user_prompt,
                         assistant_response: turn.assistant_response,
                         recent_turns: turn.recent_turns,
@@ -5576,6 +5577,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         TurnRead::Ready(TurnSnapshot {
                             id: screen_turn_id(trimmed),
                             at_ms: 0,
+                            earlier_requests: Vec::new(),
                             user_prompt: None,
                             assistant_response: trimmed.to_owned(),
                             recent_turns: Vec::new(),

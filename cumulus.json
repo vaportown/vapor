@@ -101,6 +101,7 @@
         {"path": "crates/vapor/src/followup.rs", "range": {"start": "pub(crate) fn client_replaced(&mut self, client_started_ms: u64, selection_generation: u64) {", "end": "pub(crate) fn expect_recap(&mut self, prompt: String, source: Option<CompletedTurn>) {"}},
         {"path": "crates/vapor/src/followup.rs", "range": {"start": "let evidence = turn.evidence();", "end": "self.review_evidence = Some(evidence);"}},
         {"path": "crates/vapor-providers/src/completed_turn.rs", "range": {"start": "pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {", "end": "pub struct TurnTail {"}},
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn weekly_meter(line: &str) -> bool {", "end": "const DIALOG_HEADINGS: [&str; 9] = ["}},
         {"path": "crates/vapor-vt/src/dialog.rs", "range": {"start": "fn numbered_question(rows: &[String]) -> bool {", "end": "#[cfg(test)]"}},
         {"path": "crates/vapor-providers/src/judge.rs", "line": "attempt();"},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {", "end": "/// What a replacement recorded after a handoff. A log header or a"}},

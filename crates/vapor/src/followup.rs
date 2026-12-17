@@ -56,6 +56,7 @@ pub(crate) enum TurnRead {
 pub(crate) struct TurnSnapshot {
     pub id: String,
     pub at_ms: u64,
+    pub earlier_requests: Vec<String>,
     pub user_prompt: Option<String>,
     pub assistant_response: String,
     pub recent_turns: Vec<PublicTurn>,
@@ -72,6 +73,7 @@ impl TurnSnapshot {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(self.at_ms.to_le_bytes());
+        hash.update(self.earlier_requests.len().to_le_bytes());
         hash.update([u8::from(self.has_pending_question)]);
         hash.update([
             u8::from(self.from_screen_tail),
@@ -83,6 +85,7 @@ impl TurnSnapshot {
             &self.assistant_response,
         ]
         .into_iter()
+        .chain(self.earlier_requests.iter().map(String::as_str))
         .chain(
             self.recent_turns
                 .iter()
@@ -610,6 +613,7 @@ impl AutoFollowup {
                         if let TurnRead::Ready(turn) = result
                             && !turn.from_screen_tail
                             && turn.at_ms >= *sent_ms
+                            && turn.earlier_requests.is_empty()
                             && turn.user_prompt.as_ref() == Some(&paste.line)
                             && !turn.assistant_response.trim().is_empty()
                         {
@@ -862,7 +866,8 @@ impl AutoFollowup {
         let evidence = turn.evidence();
         if let Some(recap) = &self.recap {
             let Some(source) = recap.source.as_ref().filter(|source| {
-                turn.user_prompt.as_deref() == Some(&recap.prompt)
+                turn.earlier_requests.is_empty()
+                    && turn.user_prompt.as_deref() == Some(&recap.prompt)
                     && source.user_prompt.as_deref().is_some_and(|request| {
                         !request.trim().is_empty()
                             && !request.trim_start().starts_with("Vapor:")
@@ -890,6 +895,7 @@ impl AutoFollowup {
                     t.role == "user" && vapor_core::followup::is_question_reply(&t.text)
                 }),
             );
+            turn.earlier_requests.clone_from(&source.earlier_requests);
             turn.user_prompt.clone_from(&source.user_prompt);
             turn.assistant_response
                 .clone_from(&source.assistant_response);
@@ -922,6 +928,7 @@ impl AutoFollowup {
             client: provider.as_str(),
             cwd,
             task,
+            earlier_requests: &turn.earlier_requests,
             recent_turns: &recent,
             user_prompt: turn.user_prompt.as_deref(),
             assistant_response: &turn.assistant_response,
@@ -1034,6 +1041,7 @@ mod tests {
             at_ms,
             user_prompt: user.map(str::to_owned),
             assistant_response: reply.into(),
+            earlier_requests: Vec::new(),
             recent_turns: Vec::new(),
             from_screen_tail: false,
             has_active_background: false,
@@ -1075,6 +1083,7 @@ mod tests {
                     at_ms: 9_600,
                     user_prompt: Some("Check both builds.".into()),
                     assistant_response: "Checked one. The other remains.".into(),
+                    earlier_requests: Vec::new(),
                     recent_turns: vec![],
                     has_active_background: false,
                     has_pending_question: false,
@@ -1100,6 +1109,7 @@ mod tests {
             "done",
             "needs person",
             "wrong handoff",
+            "extra request",
             "input",
             "missing source",
             "missing request",
@@ -1120,6 +1130,7 @@ mod tests {
                 at_ms: 9_000,
                 user_prompt: (case != "missing request").then(|| "Check both builds.".into()),
                 assistant_response: "Builds passed.".into(),
+                earlier_requests: Vec::new(),
                 recent_turns: if case == "over budget" {
                     vec![vapor_proto::PublicTurn {
                         role: "user".into(),
@@ -1140,6 +1151,7 @@ mod tests {
                     role:"user".into(),
                     text:format!("<send_user_message_question_reply>Skip smoke tests. {}</send_user_message_question_reply>",if case=="choices too long" {"?".repeat(6100)}else{String::new()})
                 }),
+                "extra request" => turn.earlier_requests.push("Stop here.".into()),
                 "wrong handoff" => turn.user_prompt = Some(format!("{prompt} Different path.")),
                 "already reviewed" => af.remember_evaluated(source.id.clone()),
                 "cap" => af.consecutive = 2,
@@ -1227,6 +1239,7 @@ mod tests {
                     at_ms: 9_000,
                     user_prompt: Some("Verify both builds.".into()),
                     assistant_response: "One remaining build.".into(),
+                    earlier_requests: Vec::new(),
                     recent_turns: vec![],
                     has_active_background: false,
                     has_pending_question: false,
@@ -1383,6 +1396,7 @@ mod tests {
         for change in [
             "answer",
             "request",
+            "correction",
             "background",
             "question",
             "before enter",
@@ -1432,6 +1446,7 @@ mod tests {
             match change {
                 "answer" => updated.assistant_response = "The build passed.".into(),
                 "request" => updated.user_prompt = Some("Wait for my answer.".into()),
+                "correction" => updated.earlier_requests.push("Hold the release.".into()),
                 "background" => updated.has_active_background = true,
                 "question" => updated.has_pending_question = true,
                 "before enter" => {
@@ -1862,6 +1877,7 @@ mod tests {
             "input",
             "policy",
             "new client",
+            "extra request",
             "late spinner",
             "late work",
             "screen",
@@ -1901,6 +1917,7 @@ mod tests {
                 "Still need to verify the release.",
             );
             match case {
+                "extra request" => reply.earlier_requests.push("Stop here.".into()),
                 "other" | "late spinner" => reply.user_prompt = Some("Another request.".into()),
                 "stale" => reply.at_ms = sent_ms - 1,
                 "input" => f.selection_generation += 1,

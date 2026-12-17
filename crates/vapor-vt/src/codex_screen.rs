@@ -624,20 +624,92 @@ fn background_terminals_bar(line: &str) -> bool {
     hint_eq_clauses(&after[sep.len_utf8()..], &["/ps to view", "/stop to close"])
 }
 
+/// Codex pins this meter above the editor, with room for the shortcut
+/// only in wider panes. The meter is never itself a refusal.
+fn weekly_meter(line: &str) -> bool {
+    let Some(text) = line
+        .strip_prefix(INDENT)
+        .map(|rest| rest.trim_matches(' '))
+        .and_then(|rest| rest.strip_prefix("⚠ weekly limit: "))
+    else {
+        return false;
+    };
+    let text = text.strip_suffix(" · /status").unwrap_or(text);
+    let Some(percent) = text.strip_suffix("% left") else {
+        return false;
+    };
+    matches!(
+        percent.as_bytes(),
+        [b'0'..=b'9'] | [b'1'..=b'9', b'0'..=b'9'] | b"100"
+    )
+}
+
+/// The last non-status row above the editor or the suggestion.
+fn history_bottom(lines: &[String], editor: usize) -> Option<usize> {
+    let mut history = (0..editor).rev().filter(|row| {
+        let line = &lines[*row];
+        !(is_blank(line) || is_decorative(line) || background_terminals_bar(line))
+    });
+    let row = history.next()?;
+    if weekly_meter(&lines[row]) {
+        history.next()
+    } else {
+        Some(row)
+    }
+}
+
+/// A collapsed question is a wait only when work has stopped. Require
+/// all three adjacent rows in their live position. A status update or
+/// later turn below the shortcut puts the old queue back in history.
+fn waiting_above(lines: &[String], editor: usize) -> bool {
+    let Some(end) = history_bottom(lines, editor) else {
+        return false;
+    };
+    if end < 2
+        || lines[end].trim_end() != "    ⇧← to answer"
+        || lines[end - 2].trim_end() != "• Queued follow-up inputs"
+    {
+        return false;
+    }
+    let Some((count, noun)) = lines[end - 1]
+        .trim_end()
+        .strip_prefix("  ? ")
+        .and_then(|text| text.split_once(' '))
+    else {
+        return false;
+    };
+    let valid = match noun {
+        "question" => count == "1",
+        "questions" => {
+            !count.starts_with('0')
+                && count.bytes().all(|b| b.is_ascii_digit())
+                && count.parse::<u32>().is_ok_and(|n| n > 1)
+        }
+        _ => false,
+    };
+    valid && !working_above(lines, editor)
+}
+
+pub(crate) fn queued_question(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .rev()
+        .take(EDITOR_REACH + ACTIVITY_REACH)
+        .any(|line| line.trim_end() == "    ⇧← to answer")
+        && editor(lines).is_some_and(|e| waiting_above(lines, e.row))
+}
+
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
-/// that also start in the first column, with only blank rows, rules, and the client's live
-/// background-terminal strip between it and the editor.
+/// that also start in the first column, with only blank rows, rules, the weekly meter
+/// and the client's live background-terminal strip between it and the editor.
 ///
 /// That is the history fence. Codex appends to its history, so a newer message, a turn's
 /// status or a finished turn's separator would sit between an old notice and the editor,
 /// and a notice with any of them under it is conversation. Rows the client indents in
 /// history (quoted output, a message's later rows) are never the notice and never part of it.
 fn limit_notice_above(lines: &[String], editor: usize) -> bool {
-    let Some(bottom) = (0..editor).rev().find(|row| {
-        let line = &lines[*row];
-        !(is_blank(line) || is_decorative(line) || background_terminals_bar(line))
-    }) else {
+    let Some(bottom) = history_bottom(lines, editor) else {
         return false;
     };
     let mut top = bottom;
@@ -691,6 +763,9 @@ const DIALOG_LABELS: [&str; 8] = [
 /// Whether a dialog's choices or key hint sit directly above the editor. Such an editor is
 /// not ready for a prompt: the keyboard may belong to the dialog.
 fn dialog_above(lines: &[String], editor: usize) -> bool {
+    if editor < lines.len() && waiting_above(lines, editor) {
+        return true;
+    }
     // The rows within reach of the editor, nearest first, rules not counted.
     let near = || {
         lines[..editor]
@@ -1553,6 +1628,48 @@ mod tests {
         }
         // Without the editor nothing says the notice is the last thing drawn.
         assert_eq!(read(&lines(NOTICE)), Reading::Unknown);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn only_a_pinned_weekly_meter_can_sit_between_the_refusal_and_editor() {
+        for editor in [RULED, PLAIN] {
+            for meter in [
+                "                                    ⚠ weekly limit: 0% left · /status",
+                "                                          ⚠ weekly limit: 8% left",
+                "                  ⚠ weekly limit: 11% left · /status",
+            ] {
+                let shown = format!("{NOTICE}\n\n{meter}");
+                assert_eq!(above(&shown, editor), Reading::UsageLimit, "{shown}");
+                assert_eq!(above(meter, editor), Reading::Idle);
+                let draft = editor.replace("Ask Codex to do anything", "my draft");
+                assert_eq!(above(&shown, &draft), Reading::Unknown);
+                let working = format!("{NOTICE}\n• Working (9s • esc to interrupt)\n{meter}");
+                assert_eq!(above(&working, editor), Reading::Working);
+                for newer in [
+                    "• All done.",
+                    "  ? 1 question",
+                    "› another request",
+                    "  Queued follow-up inputs",
+                    "  ⚠ weekly limit: 8% left · /status extra",
+                ] {
+                    let rows = format!("{NOTICE}\n\n{newer}\n{meter}");
+                    assert_ne!(above(&rows, editor), Reading::UsageLimit, "{rows}");
+                }
+            }
+            for text in [
+                "⚠ weekly limit: 0% left",
+                "  ⚠ weekly limit: -1% left",
+                "   ⚠ weekly limit: 001% left",
+                "   ⚠ weekly limit: 101% left",
+                "   ⚠ weekly limit: 8% left · /reset",
+                "   ⚠ weekly limit: 8% left · /status now",
+                "   ⚠ weekly limit: 8% left to use",
+            ] {
+                let shown = format!("{NOTICE}\n\n{text}");
+                assert_ne!(above(&shown, editor), Reading::UsageLimit, "{shown}");
+            }
+        }
     }
 
     #[test]

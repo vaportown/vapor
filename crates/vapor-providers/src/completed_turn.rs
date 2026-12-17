@@ -30,7 +30,10 @@ pub struct CompletedTurn {
     pub id: String,
     /// When the response was recorded, in Unix milliseconds (`0` when absent).
     pub at_ms: u64,
-    /// The user prompt that started this turn, when visible in the tail.
+    /// Earlier requests and corrections within this same turn, oldest first.
+    /// They are required review input, even if prior history must be clipped.
+    pub earlier_requests: Vec<String>,
+    /// The latest request in this turn, kept separate to match the handoff.
     pub user_prompt: Option<String>,
     /// The assistant's final text response.
     pub assistant_response: String,
@@ -188,6 +191,7 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
     Some(CompletedTurn {
         id,
         at_ms,
+        earlier_requests: Vec::new(),
         user_prompt,
         assistant_response,
         recent_turns: prior_rev,
@@ -285,6 +289,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     // `task_complete`, then find `user_prompt` and prior turns.
     let mut user_prompt: Option<String> = None;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
+    let mut earlier_requests: Vec<String> = Vec::new();
     let mut in_current_turn = true;
     let prior = &events[idx + 1..];
     for (i, (_, row)) in prior.iter().enumerate() {
@@ -325,8 +330,19 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 if vapor_core::followup::is_question_reply(text) {
                     continue;
                 }
-                if user_prompt.is_none() && in_current_turn {
-                    user_prompt = Some(text.to_owned());
+                if in_current_turn {
+                    // Steering a running turn does not supersede every earlier
+                    // condition. Only fold adjacent copies of the same input
+                    // (response_item and event_msg), never an A, B, A sequence.
+                    if user_prompt.is_none() {
+                        user_prompt = Some(text.to_owned());
+                    } else if earlier_requests
+                        .last()
+                        .or(user_prompt.as_ref())
+                        .is_some_and(|last| last != text)
+                    {
+                        earlier_requests.push(text.to_owned());
+                    }
                 } else if user_prompt.as_deref() != Some(text)
                     && prior_rev.len() < MAX_PRIOR_TURNS
                     && prior_rev
@@ -430,11 +446,13 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         }
         user_prompt = Some(request);
     }
+    earlier_requests.reverse();
     prior_rev.extend(answers);
 
     Some(CompletedTurn {
         id,
         at_ms,
+        earlier_requests,
         user_prompt,
         assistant_response,
         recent_turns: prior_rev,
@@ -2123,6 +2141,41 @@ mod tests {
     }
 
     mod antigravity;
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn corrections_retain_the_current_requests_in_order_outside_the_history_limit() {
+        let start =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}});
+        let end = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Build passed."}});
+        let event = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let item = |text: &str| json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+        let mut rows = vec![
+            start("past"),
+            event("Old request."),
+            end("past"),
+            start("live"),
+        ];
+        let mut expected = vec![
+            "Build.".to_owned(),
+            "Do not publish.".to_owned(),
+            "Build.".to_owned(),
+        ];
+        expected.extend((0..8).map(|n| format!("Check {n}.")));
+        for (i, input) in expected.iter().enumerate() {
+            if i % 2 == 0 {
+                rows.extend([event(input), item(input)]);
+            } else {
+                rows.extend([item(input), event(input)]);
+            }
+        }
+        rows.extend([event("Also check the report."), end("live")]);
+        let turn = codex_completed_turn(&lines(&rows)).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), Some("Also check the report."));
+        assert_eq!(turn.earlier_requests, expected);
+        assert!(turn.recent_turns.iter().any(|t| t.text == "Old request."));
+        assert!(!turn.recent_turns.iter().any(|t| expected.contains(&t.text)));
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
