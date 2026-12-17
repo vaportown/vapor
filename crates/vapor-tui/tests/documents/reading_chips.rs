@@ -103,6 +103,14 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
             && !page.contains("p pin"),
         "{page}"
     );
+    assert!(
+        page.contains("i Edit") && !page.contains("? Keys"),
+        "{page}"
+    );
+    let mut direct = state.clone();
+    direct.handle_key(KeyCode::Char('?'));
+    direct.handle_key(KeyCode::Char('i'));
+    assert!(session_frame(&direct).contains("Check the index later"));
     click_label(&mut state, &page, "Back");
     assert_eq!(checkpoint(&state, 39, "chip-return.svg"), before);
     state.handle_key(KeyCode::F(7));
@@ -157,6 +165,7 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
         search.contains("bv+")
             && search.contains("‹ Back")
             && search.contains("Ctrl+U clear")
+            && !search.contains("x Collapse")
             && !search.contains("b Back")
             && !search.contains("p pin")
             && !search.contains("Del close"),
@@ -173,7 +182,13 @@ fn a_session_chip_returns_to_the_same_turn_and_rechecks_the_destination() {
     assert_eq!(checkpoint(&state, 132, "chip-pdf-return.svg"), wide);
     state.handle_key(KeyCode::Char('i'));
     let reopened = checkpoint(&state, 132, "chip-draft.svg");
-    assert!(reopened.contains("Check the index later"), "{reopened}");
+    assert!(
+        reopened.contains("Check the index later")
+            && !reopened.contains("x Collapse")
+            && !reopened.contains("l ↗")
+            && !reopened.contains("F7 "),
+        "{reopened}"
+    );
 }
 
 // spec[verify library.reader.open]

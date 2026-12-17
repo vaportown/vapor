@@ -4,7 +4,9 @@
 //! The offscreen Browser test supplies one Annex B access unit (F) or one input
 //! message (I) at a time. Each record starts with its ASCII tag and a big-endian
 //! u32 byte count. Wait for R before sending. Each reply carries the receiving
-//! peer's bytes. D cuts the simulated link. Subsequent requests return X.
+//! peer's bytes. Empty B returns the viewer offer and host answer fingerprint
+//! digests in that order (32 bytes each). D cuts the simulated link. Subsequent
+//! requests, including B, return X.
 //!
 //! Like the peer simulations, this exercises transport only. Offer and answer
 //! stay inside Pair. The pipes expose no signalling, sockets, or Browser actions.
@@ -35,7 +37,7 @@ fn request(input: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
     input.read_exact(&mut size)?;
     let size = u32::from_be_bytes(size) as usize;
     match (tag[0], size) {
-        (b'F', 5..=FRAME_LIMIT) | (b'I', 1..=MAX_PAYLOAD_BYTES) | (b'D', 0) => {}
+        (b'F', 5..=FRAME_LIMIT) | (b'I', 1..=MAX_PAYLOAD_BYTES) | (b'B' | b'D', 0) => {}
         _ => return Err(Error::new(ErrorKind::InvalidData, "Invalid lab record")),
     }
     let mut bytes = vec![0; size];
@@ -46,11 +48,15 @@ fn request(input: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((tag[0], bytes)))
 }
 
-pub fn serve(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
+pub fn serve(input: impl Read, out: impl Write) -> io::Result<()> {
     let mut pair = Pair::new(47, Link::clean(5), Firewall::default(), Policy::Any);
     if !pair.connect() || pair.viewer.rung() != Some(Rung::Direct) {
         return Err(Error::other("WebRTC peers did not connect"));
     }
+    serve_connected(pair, input, out)
+}
+
+fn serve_connected(pair: Pair, mut input: impl Read, mut out: impl Write) -> io::Result<()> {
     reply(&mut out, b'R', &[])?;
     let mut live = Some(pair);
     while let Some((tag, bytes)) = request(&mut input)? {
@@ -59,6 +65,15 @@ pub fn serve(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             continue;
         };
         let received = match tag {
+            b'B' => {
+                let offer = pair.viewer.fingerprint_digest();
+                let answer = pair.host.fingerprint_digest();
+                let Some((offer, answer)) = offer.zip(answer) else {
+                    return Err(Error::other("Missing WebRTC peer fingerprint"));
+                };
+                reply(&mut out, tag, &[offer, answer].concat())?;
+                continue;
+            }
             b'F' => {
                 pair.host
                     .send_frame(pair.net.now, &bytes)
@@ -103,6 +118,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn binding_follows_the_connected_peers_and_expires_with_the_link() {
+        let mut pair = Pair::new(47, Link::clean(5), Firewall::default(), Policy::Any);
+        assert!(pair.connect());
+        let offer = pair.viewer.fingerprint_digest().unwrap();
+        let answer = pair.host.fingerprint_digest().unwrap();
+        assert_ne!(offer, answer);
+        let mut expected = b"R\0\0\0\0".to_vec();
+        let binding = [offer, answer].concat();
+        reply(&mut expected, b'B', &binding).unwrap();
+        reply(&mut expected, b'I', b"move").unwrap();
+        reply(&mut expected, b'B', &binding).unwrap();
+        reply(&mut expected, b'D', &[]).unwrap();
+        reply(&mut expected, b'X', &[]).unwrap();
+        let commands = b"B\0\0\0\0I\0\0\0\x04moveB\0\0\0\0D\0\0\0\0B\0\0\0\0";
+        let mut received = Vec::new();
+        serve_connected(pair, &commands[..], &mut received).unwrap();
+        assert_eq!(received, expected);
+
+        let mut next = Vec::new();
+        serve(&b"B\0\0\0\0"[..], &mut next).unwrap();
+        assert_eq!(next.len(), 74);
+        assert_eq!(&next[..10], b"R\0\0\0\0B\0\0\0\x40");
+        assert_ne!(&next[10..42], &offer);
+        assert_ne!(&next[42..], &answer);
+    }
+
+    #[test]
     fn browser_frames_and_input_cross_one_connection_until_the_path_drops() {
         let mut frame = vec![0, 0, 0, 1, 0x67, 0x64, 0, 31, 0, 0, 0, 1, 0x68, 0x80];
         frame.extend([0, 0, 0, 1, 0x65]);
@@ -133,6 +175,7 @@ mod tests {
         }
         for mut record in [
             &b"F\0\0\0\x05avcc!"[..],
+            b"B\0\0\0\x01",
             b"D\0\0\0\x01",
             b"F\0\x20\0\x01",
             b"I\0\0\x30\x01",

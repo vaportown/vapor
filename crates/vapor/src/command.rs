@@ -1709,6 +1709,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let mut have_snapshot = feed.borrow().is_none() && !first_run;
                 let mut refresh_after_setup = first_run;
                 let inputs = std::cell::RefCell::new(conversation::Requests::default());
+                if manual_missions {
+                    inputs.borrow_mut().discover_kept(&handle);
+                }
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
                 let rex_panel = std::cell::RefCell::new(crate::rex_panel::RexPanel::default());
                 let summary_panel =
@@ -1789,6 +1792,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                         Some(TuiAction::MissionChat(question)) => {
                             inputs.borrow_mut().chat(question,&client,&handle);
+                        }
+                        Some(TuiAction::Kept(request)) => {
+                            inputs.borrow_mut().kept(request,&handle);
                         }
                         Some(TuiAction::SessionInput(request)) => {
                             inputs.borrow_mut().start(request, state, &handle);

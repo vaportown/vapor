@@ -36,6 +36,9 @@ const HELP: &str = "Give a project continuing attention.
   vapor mission forum-claim-show <project> <work-item-id>
   vapor mission checkpoint --json-stdin
   vapor mission command --json-stdin
+  vapor mission keep --json-stdin
+  vapor mission kept [--after <mission-id>]
+  vapor mission prompt <mission-id> --json-stdin
   vapor mission start --json-stdin
   vapor mission command <mission-id> --json-stdin
   vapor mission request <mission-id|root> <request-id>
@@ -45,6 +48,13 @@ Run vapor mission create in a Git checkout directly under ~/src or a folder
 open in Rex.
 Use --project NAME and --cwd /absolute/path to select it on the host.
 The name must match the folder name or the Rex session label.
+
+To keep a live session on a local host with Mission execution enabled, send a
+fresh request_id and a subject with host_id, task_id, created_at_secs and
+session_id. Only the person outside a session can keep it. Save the returned
+Mission ID. Use kept to find its current revision. Send prompt with host_id,
+request_id, expected_revision and prompt to start a new child. Repeat the
+same input to recover a lost reply. Check request for the launch result.
 
 Set VAPOR_HOST_ID when selecting a paired host. The command form accepts a
 MissionCommand with a request ID and expected revision for repeatable writes.";
@@ -303,7 +313,26 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         .transpose()?;
     let tail = args.get(1..).unwrap_or_default();
     use crate::client::encode_path_segment;
+    if matches!(cmd, "keep" | "kept" | "prompt") {
+        crate::client::require_person_context("Local Missions")?;
+        if !std::env::var(crate::client::AUTH_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
+        {
+            crate::client::local_person_home("Local Missions")?;
+        }
+    }
     let actor_path = match (cmd, tail) {
+        ("keep", [flag]) if flag == "--json-stdin" => Some("/v2/missions/keep".into()),
+        ("keep", _) => return Err("usage: vapor mission keep --json-stdin".into()),
+        ("kept", []) => Some("/v2/missions/kept".into()),
+        ("kept", [flag, after]) if flag == "--after" => Some(format!(
+            "/v2/missions/kept?after={}",
+            encode_path_segment(after)
+        )),
+        ("kept", _) => return Err("usage: vapor mission kept [--after <mission-id>]".into()),
+        ("prompt", [id, flag]) if flag == "--json-stdin" => {
+            Some(format!("/v2/missions/{}/prompt", encode_path_segment(id)))
+        }
+        ("prompt", _) => return Err("usage: vapor mission prompt <mission-id> --json-stdin".into()),
         ("start", [flag]) if flag == "--json-stdin" => Some("/v2/missions".to_owned()),
         ("command", [id, flag]) if flag == "--json-stdin" => {
             Some(format!("/v2/missions/{}/commands", encode_path_segment(id)))
@@ -320,7 +349,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             return Err("Run this command on the mission's host.".into());
         }
         if let Some(host) = &host {
-            path.push_str("?host_id=");
+            path.push_str(if path.contains('?') {
+                "&host_id="
+            } else {
+                "?host_id="
+            });
             path.push_str(&encode_path_segment(host));
         }
         let session = std::env::var_os(crate::swap::SESSION_ID_ENV)
@@ -347,7 +380,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 home.as_deref(),
             )
         };
-        let body = if cmd == "request" {
+        let body = if matches!(cmd, "request" | "kept") {
             None
         } else {
             Some(read_input_bytes()?)

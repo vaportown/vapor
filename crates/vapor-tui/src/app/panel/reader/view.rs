@@ -170,7 +170,7 @@ impl Reader {
                     } else if *frozen {
                         (Key::Char('s'), "Ctrl-S retry", " · Esc cancel")
                     } else {
-                        (Key::Char('s'), "Ctrl-S save", " · Tab field · Esc cancel")
+                        (Key::Char('s'), "Ctrl-S save", " · Esc cancel")
                     }
                 }
                 Edit::Discard { draft, token } => {

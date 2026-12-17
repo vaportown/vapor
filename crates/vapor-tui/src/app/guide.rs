@@ -33,7 +33,7 @@ impl TuiState {
             && self.apps.is_none()
             && self.workflows.is_none()
             && !self.editing_reader()
-            && !self.panel_focused()
+            && (!self.panel_focused() || self.can_show_tab_keys())
     }
 
     // spec[impl ui.focus.navigation]
@@ -71,7 +71,7 @@ impl TuiState {
     }
 
     pub(crate) fn draw_keys_trigger(&self, frame: &mut Frame, area: Rect, used: usize) {
-        if area.height < 2 || !self.can_show_keys() {
+        if area.height < 2 || self.panel_focused() || !self.can_show_keys() {
             return;
         }
         let mut row = area;
@@ -87,6 +87,15 @@ impl TuiState {
             _ => return,
         };
         self.guide_button(frame, row, label, WidgetId::ShowKeys);
+    }
+
+    // Leave v Session in the header and keep Esc visible in the footer.
+    pub(crate) fn panel_keys_trigger(&self, frame: &mut Frame, mut row: Rect) -> Rect {
+        if row.width >= 16 && row.height > 0 && self.can_show_keys() {
+            self.guide_button(frame, row, "? Keys", WidgetId::ShowKeys);
+            row.width -= 8;
+        }
+        row
     }
 
     // spec[impl ui.action.gesture]
@@ -107,6 +116,28 @@ impl TuiState {
 impl Guide {
     fn capture(state: &TuiState) -> Self {
         let mut guide = Self::default();
+        if state.panel_focused() {
+            guide.section("Shared panel");
+            guide.action(if state.workspace == WorkspaceTab::Missions {
+                "v return to Mission"
+            } else {
+                "v return to session"
+            });
+            guide.action("Space collapse");
+            guide.action("-/= resize");
+            guide.action("←/→ switch tabs");
+            guide.action("[/] move tab");
+            if !state.viewing_note_library() {
+                guide.action("p pin or unpin");
+            }
+            if state.visible_rename().is_some() {
+                guide.action("F2 rename tab");
+            }
+            guide.action("Del close tab");
+            guide.action("+ choose an app");
+            guide.action("+ then d for app docs");
+            return guide;
+        }
         guide.section(state.workspace.label());
         let current = state.frame.borrow();
         let jump = current.mission_jump().map(|jump| jump.shortcut());

@@ -26,6 +26,7 @@ pub(crate) enum WidgetId {
     Tab(char),
     AppKey(KeyCode),
     MissionKey(KeyCode),
+    KeptChoice(usize),
     MissionJump(Box<crate::app::mission_jump::Jump>),
     AppRow(usize),
     Pages,
@@ -46,6 +47,7 @@ pub(crate) enum WidgetId {
         usize,
     ),
     Page(String, String),
+    FocusSession,
     NewPrompt,
     Search,
     RexPane,
@@ -54,8 +56,19 @@ pub(crate) enum WidgetId {
     PageBody,
 }
 
+/// A tap must never become text or a command for the next keyboard owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyboardOwner {
+    Workspace,
+    Reply,
+    Panel,
+    PanelInput,
+    NestedReader,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FrameCtx {
+    pub keyboard: Option<KeyboardOwner>,
     pub shortcuts: Vec<&'static str>,
     pub grid_columns: usize,
     pub side_by_side: bool,
@@ -72,6 +85,7 @@ pub(crate) struct FrameCtx {
 
 impl FrameCtx {
     pub fn clear(&mut self) {
+        self.keyboard = None;
         self.shortcuts.clear();
         self.grid_columns = 0;
         self.side_by_side = false;
@@ -119,6 +133,40 @@ impl FrameCtx {
 }
 
 impl TuiState {
+    pub(crate) fn panel_blocks_detail(&self) -> bool {
+        matches!(
+            self.frame.borrow().keyboard,
+            Some(KeyboardOwner::PanelInput | KeyboardOwner::NestedReader)
+        )
+    }
+
+    /// An editor consumes a tap outside its field. A browsing panel can
+    /// release focus and follow the button, but owns the navigation keys.
+    pub(crate) fn detail_buttons(&self) -> bool {
+        self.editor == InputMode::Normal && !self.replying() && !self.panel_blocks_detail()
+    }
+
+    pub(crate) fn detail_shortcuts(&self) -> bool {
+        matches!(
+            self.frame.borrow().keyboard,
+            None | Some(KeyboardOwner::Workspace)
+        )
+    }
+
+    pub(crate) fn keyboard_owner(&self) -> KeyboardOwner {
+        if self.replying() {
+            KeyboardOwner::Reply
+        } else if !self.panel_focused() {
+            KeyboardOwner::Workspace
+        } else if self.editing_tabs() || self.editing_reader() {
+            KeyboardOwner::PanelInput
+        } else if self.returns_to_panel() {
+            KeyboardOwner::NestedReader
+        } else {
+            KeyboardOwner::Panel
+        }
+    }
+
     pub(crate) fn record(&self, area: Rect, id: WidgetId) {
         self.frame.borrow_mut().record(area, id);
     }
@@ -289,6 +337,15 @@ impl TuiState {
             return None;
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
+        if left
+            && self
+                .frame
+                .borrow()
+                .keyboard
+                .is_some_and(|owner| owner != self.keyboard_owner())
+        {
+            return None;
+        }
         if self.reading_full_forum() {
             use crate::app::panel::Control;
             if left && let Some(WidgetId::Panel(control)) = target {
@@ -324,6 +381,10 @@ impl TuiState {
         {
             return None;
         }
+        if left && !self.reviewing_mission() && target == Some(WidgetId::MissionKey(KeyCode::F(8)))
+        {
+            return self.handle_key(KeyCode::F(8));
+        }
         if left
             && self.editor == InputMode::Composer
             && !self.reviewing_mission()
@@ -337,6 +398,10 @@ impl TuiState {
         }
         if self.reviewing_mission() {
             return match (target, event.kind) {
+                (Some(WidgetId::KeptChoice(index)), _) if left => {
+                    self.choose_kept(index);
+                    None
+                }
                 (Some(WidgetId::MissionKey(KeyCode::Char('s'))), _) if left => self
                     .handle_modified_key(
                         KeyCode::Char('s'),
@@ -377,6 +442,12 @@ impl TuiState {
             return None;
         }
         // Check the panel's current focus before an outside click can release it.
+        if left && target == WidgetId::FocusSession {
+            if self.keyboard_owner() == KeyboardOwner::Panel {
+                self.panel_key(KeyCode::Char('v'));
+            }
+            return None;
+        }
         if left && let WidgetId::MissionJump(jump) = &target {
             return self.follow_mission_jump(jump);
         }

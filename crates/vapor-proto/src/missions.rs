@@ -5,6 +5,8 @@
 //! Fuel amounts use integer microfuel. Time fields use Unix seconds.
 use serde::{Deserialize, Serialize};
 
+pub mod local;
+
 /// The original tuple is the unmarked response for ordinary passes, including
 /// those launched on an older host. A private reply needs an aware wrapper.
 pub type PassContext = (String, WorkClass, std::path::PathBuf, bool);

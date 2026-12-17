@@ -10,6 +10,105 @@ use std::time::Instant;
 
 // spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
 #[test]
+fn keyboard_focus_keeps_session_buttons_out_of_the_note_draft() {
+    use super::{activate_label, chapter_frame_at, click_label, pin_reading_tab, reading_reply};
+    use KeyCode::{Char, Enter};
+    use vapor_app_core::InputMode;
+    use vapor_proto::panel::App;
+
+    let mut task = host_session("studio");
+    task.rex_block = Some("block-1".into());
+    let mut state = compact_sessions(vec![task.clone()]);
+    state.enable_session_input(true);
+    state.set_terminal_width(30);
+    state.handle_key(Enter);
+    let now = pin_reading_tab(&mut state, App::Notes, "Notes");
+    reading_reply(&mut state, now, "/v1/notes/list", |_| {
+        Some(serde_json::json!({"notes":[]}))
+    });
+    let session = checkpoint(&state, 30, "keys-session.svg");
+    assert!(
+        session.contains("n New prompt") && !session.contains("n Meeting"),
+        "{session}"
+    );
+    state.handle_key(Char('v'));
+    click_label(&mut state, &session, "n New prompt");
+    assert_eq!(state.editor, InputMode::Normal);
+    let panel = checkpoint(&state, 30, "keys-notes.svg");
+    assert!(
+        panel.contains("v Session")
+            && panel.contains("n Meeting")
+            && panel.contains("More")
+            && !panel.contains("PgDn more")
+            && panel.contains("New prompt")
+            && !panel.contains("n New prompt"),
+        "{panel}"
+    );
+    let mut wide = state.clone();
+    wide.set_terminal_width(128);
+    let buttons = checkpoint(&wide, 128, "keys-note-buttons.svg");
+    assert!(
+        buttons.contains("Open in Rex")
+            && !buttons.contains("o Open in Rex")
+            && buttons.contains("Find sessions")
+            && !buttons.contains("/ search"),
+        "{buttons}"
+    );
+    let mut prompt = wide.clone();
+    click_label(&mut prompt, &buttons, "New prompt");
+    assert_eq!(prompt.editor, InputMode::Composer);
+    let mut search = wide.clone();
+    click_label(&mut search, &buttons, "Find sessions");
+    assert_eq!(search.editor, InputMode::Search);
+    assert_eq!(
+        activate_label(&mut wide.clone(), &buttons, "Open in Rex"),
+        Some(TuiAction::OpenInRex(Box::new(task)))
+    );
+    click_label(&mut wide, &buttons, "v Session");
+    click_label(&mut wide, &buttons, "v Session");
+    let session = checkpoint(&wide, 128, "keys-session-back.svg");
+    assert!(
+        session.contains("n New prompt")
+            && session.contains("o Open in Rex")
+            && session.contains("/ search")
+            && !session.contains("n Add transcript"),
+        "{session}"
+    );
+    state.handle_key(Char('n'));
+    // A second tap on the former button must not type its shortcut into the title.
+    click_label(&mut state, &panel, "n Meeting");
+    click_label(&mut state, &panel, "v Session");
+    for c in "n/vip".chars() {
+        assert_eq!(state.handle_key(Char(c)), None);
+    }
+    let draft = checkpoint(&state, 30, "keys-note-title.svg");
+    assert!(
+        draft.contains("Title  n/vip")
+            && !draft.contains("New prompt")
+            && !draft.contains("i Reply")
+            && !draft.contains("Enter open")
+            && !draft.contains("Apps")
+            && !draft.contains("Collapse")
+            && draft.contains("Esc cancel")
+            && draft.contains("Tab field")
+            && draft.contains("2 min per segment"),
+        "{draft}"
+    );
+    assert!(state.panel_request(now, true).is_none());
+
+    state.set_terminal_width(128);
+    let draft = chapter_frame_at(&state, 128);
+    assert!(
+        draft.contains("Title  n/vip")
+            && !draft.contains("Open in Rex")
+            && !draft.contains("Del close"),
+        "{draft}"
+    );
+    assert!(state.draft.is_empty());
+}
+
+// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
+#[test]
 fn tab_focuses_a_visible_forum_thread_without_opening_it() {
     use KeyCode as Key;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -159,6 +258,8 @@ fn keyboard_focus_follows_the_editor_grid_and_picker_across_resizes() {
         state.finish_session_input(&read, answer);
     };
     edit(&mut state, KeyCode::Tab, "north");
+    // The header was painted before the reply took the keyboard.
+    super::click_label(&mut state, &grid, "n New prompt");
     state.paste_reply("Run tests");
     state.handle_key(KeyCode::Left);
     state.handle_key(KeyCode::Right);
@@ -168,7 +269,11 @@ fn keyboard_focus_follows_the_editor_grid_and_picker_across_resizes() {
     }
     let draft = checkpoint(&state, 118, "keys-edit.svg");
     assert!(
-        draft.contains("Run tests") && draft.contains("Tab grid") && draft.contains("Enter reply"),
+        draft.contains("Run tests")
+            && draft.contains("Tab grid")
+            && draft.contains("Enter reply")
+            && !draft.contains("New prompt")
+            && !draft.contains("/ search"),
         "{draft}"
     );
     assert_eq!(state.selected_task().unwrap().title, "north");
