@@ -9,6 +9,13 @@ CREATE TABLE IF NOT EXISTS mission_records (
     affordable_at INTEGER,
     waiting_question TEXT
 );
+-- A separate local projection avoids copying derived text into receipts,
+-- earlier admissions, command responses, or the mission journal.
+CREATE TABLE IF NOT EXISTS _vapor_mission_summaries (
+    mission TEXT PRIMARY KEY REFERENCES mission_records(id) ON DELETE CASCADE,
+    host TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS mission_due ON mission_records(host, due, id) WHERE due IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mission_question ON mission_records(waiting_question, project) WHERE waiting_question IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mission_host ON mission_records(host, id);

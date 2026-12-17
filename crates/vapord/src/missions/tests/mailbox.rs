@@ -66,17 +66,25 @@ async fn the_private_wrapper_claim_delivers_one_current_mailbox_or_withholds_it_
             .unwrap();
         let wake = &note_body["notification"]["mission_next_wake"];
         assert_eq!(wake["kind"], "event");
+        db.set_auto_summary(host, "all", 20, 1, 99).unwrap();
         let parked = post(
             app.clone(),
             &format!("/v1/missions/runs/{}/checkpoint", first.id),
             json!({
                 "capability":mission_receipts::capability(&project,&first.id).unwrap(),
-                "checkpoint":{"run_id":first.id,"result":result,"goals":[],"next_wake":wake}
+                "checkpoint":{"run_id":first.id,"result":result,"summary":"Private","goals":[],"next_wake":wake}
             }),
             Some("owner"),
         )
         .await;
         assert_eq!(parked.0, StatusCode::OK, "{}", parked.1);
+        assert!(
+            db.mission(host, &first.mission_id, 101)
+                .unwrap()
+                .unwrap()
+                .last_summary
+                .is_none()
+        );
         db.mission_settle(host, &first.id, Some(1), 101).unwrap();
         let passage = "synthetic-folder-selection";
         db.notification_step(
@@ -102,6 +110,7 @@ async fn the_private_wrapper_claim_delivers_one_current_mailbox_or_withholds_it_
         mission_receipts::prepare(&project, &next.id).unwrap();
         let run = db.mission_run(host, &next.id).unwrap().unwrap();
         let shared = pass_prompt(&db, &run).unwrap();
+        assert!(!shared.contains("separate summary field"));
         assert!(!shared.contains(passage));
         vapor_core::dispatch::check_direct_prompt(&shared).unwrap();
         if protect_answer {

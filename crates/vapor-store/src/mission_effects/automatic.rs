@@ -90,6 +90,24 @@ fn policy(db: &SqliteConn, host: &str, now: u64) -> Result<Policy, String> {
         epoch: 0,
     })
 }
+impl Policy {
+    pub fn allows_mission_summary(&self, started: u64, claude_only: bool) -> bool {
+        self.enabled
+            && started > self.since
+            && (self.source == "all" || (self.source == "claude" && claude_only))
+    }
+}
+
+pub(crate) fn mission_permitted(
+    db: &SqliteConn,
+    host: &str,
+    started: u64,
+    claude_only: bool,
+    now: u64,
+) -> bool {
+    policy(db, host, now).is_ok_and(|p| p.allows_mission_summary(started, claude_only))
+}
+
 impl Approval {
     fn current(&self, db: &SqliteConn, device: &str, now: u64) -> Result<bool, String> {
         let job = &self.job;
@@ -132,6 +150,7 @@ impl VaporStore {
             db.exec_batch(include_str!("../digest_calls.sql"))?;
             db.exec_batch(include_str!("../automatic_summaries.sql"))?;
             db.execute_cached("DELETE FROM automatic_summary_queue WHERE host=?1", &[host.into()])?;
+            db.execute_cached("DELETE FROM _vapor_mission_summaries WHERE host=?1", &[host.into()])?;
             db.execute_cached(
                 "INSERT INTO automatic_summaries(host,epoch,since,source,daily,per_turn,cursor)
                 VALUES(?1,1,?2,?3,?4,?5,(SELECT COALESCE(MAX(seq),0) FROM events))
