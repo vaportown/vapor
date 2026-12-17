@@ -1370,7 +1370,7 @@
     },
     "links.saved-source": {
       "path": "crates/vapor-store/src/reading.rs",
-      "before": "if enabled(db, &scope.host)? != Some(epoch)",
+      "before": "if policy(db, &scope.host)?.active_epoch() != Some(epoch)",
       "after": "if false",
       "expect": [
         "links.saved"
@@ -1385,6 +1385,20 @@
       "expect": [
         "links.saved"
       ]
+    },
+    "links.saved-queued-consent": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Turning it on skips earlier messages",
+      "after": "Turning it on saves earlier messages",
+      "expect": ["links.saved"]
+    },
+    "links.saved-shortcut": {
+      "path": "crates/vapor-tui/src/app/panel/reader/view.rs",
+      "before": "('a', \"a Auto-save\".into())",
+      "after": "('b', \"b Auto-save\".into())",
+      "expect": ["links.saved"],
+      "expectBroken": ["links.saved"]
     },
     "links.saved-pdf": {
       "path": "crates/vapor/src/panel/pdf.rs",

@@ -39,9 +39,19 @@ enum Action {
     Library(usize),
     Open(App, String, usize),
     Choices,
+    // spec[ref library.capture.prompt-links+2]
+    // None reads the host's current setting. A write carries exactly the
+    // setting shown before the person chose its opposite.
+    Saving(Option<Saving>),
     SaveLink(String),
     Review(review::Command),
     SaveNote(Arc<Note>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Saving {
+    enabled: bool,
+    revision: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -85,6 +95,15 @@ impl Query {
             Action::Open(App::Notes, id, _) => ("/v1/notes/read", json!({"subject":s,"id":id})),
             Action::Open(App::Links, id, _) => ("/v1/links/read", json!({"subject":s,"id":id})),
             Action::Choices => ("/v1/links/choices", json!({"subject":s})),
+            Action::Saving(None) => ("/v1/links/status", json!({"host_id":s.host_id})),
+            Action::Saving(Some(before)) => (
+                if before.enabled {
+                    "/v1/links/off"
+                } else {
+                    "/v1/links/on"
+                },
+                json!({"host_id":s.host_id,"revision":before.revision}),
+            ),
             Action::SaveLink(url) => ("/v1/links/save", json!({"subject":s,"url":url})),
             Action::Review(change) => change.post(s)?,
             Action::SaveNote(note) => (
@@ -158,6 +177,19 @@ impl Query {
 
     fn decode(&self, v: &Value) -> Option<Data> {
         let (app, asked, page) = match &self.action {
+            Action::Saving(previous) => {
+                let enabled = v["enabled"].as_bool()?;
+                let revision = v["revision"].as_u64()?;
+                if v["host_id"] != self.subject.host_id
+                    || enabled && revision == 0
+                    || previous.is_some_and(|p| {
+                        p.enabled == enabled || p.revision.checked_add(1) != Some(revision)
+                    })
+                {
+                    return None;
+                }
+                return Some(Data::Saving(Saving { enabled, revision }));
+            }
             Action::Choices => {
                 let rows = v["urls"]
                     .as_array()?
@@ -345,6 +377,7 @@ enum Data {
     Rows(Vec<Row>),
     Page(Page),
     Removed,
+    Saving(Saving),
 }
 
 #[derive(Clone)]
@@ -431,6 +464,10 @@ enum Edit {
         url: String,
         token: Arc<()>,
     },
+    Saving {
+        before: Saving,
+        token: Arc<()>,
+    },
 }
 
 fn fresh_id() -> Option<String> {
@@ -488,7 +525,7 @@ impl Shared {
         }
         if matches!(
             action,
-            Action::SaveNote(_) | Action::SaveLink(_) | Action::Review(_)
+            Action::SaveNote(_) | Action::SaveLink(_) | Action::Review(_) | Action::Saving(_)
         ) && self.reader.busy
         {
             return;
@@ -575,6 +612,23 @@ impl Shared {
             r.semantic = *semantic;
         }
         match answer.map(|a| a.0) {
+            Some(Data::Saving(before)) => {
+                if matches!(q.action, Action::Saving(None)) {
+                    r.editing = Some(Edit::Saving {
+                        before,
+                        token: Arc::new(()),
+                    });
+                } else {
+                    // A repeated Enter cannot reverse a just-confirmed change.
+                    r.editing = None;
+                    r.retry = Some(Action::Saving(None));
+                    r.notice = Some(if before.enabled {
+                        "Auto-save on"
+                    } else {
+                        "Auto-save off"
+                    });
+                }
+            }
             Some(Data::Removed) => {
                 self.complete_review(q, None);
             }
@@ -645,6 +699,15 @@ impl Shared {
                 r.return_end = false;
                 r.page = None;
                 r.notice = Some(match &q.action {
+                    Action::Saving(previous) => {
+                        r.editing = None;
+                        r.retry = Some(Action::Saving(None));
+                        if previous.is_some() {
+                            "Unconfirmed"
+                        } else {
+                            "Unavailable"
+                        }
+                    }
                     Action::Review(change) => {
                         r.retry = Some(change.refresh());
                         "Unconfirmed · r refresh · Esc list"
@@ -753,7 +816,10 @@ impl Shared {
             return true;
         }
         if r.busy {
-            return matches!(key, Key::Enter | Key::Char('n' | '/' | 'f' | 'k' | 'c'));
+            return matches!(
+                key,
+                Key::Enter | Key::Char('n' | '/' | 'f' | 'k' | 'c' | 'a')
+            );
         }
         let at_edge = r.list.at_edge(key, wheel, r.selected, r.rows.len());
         match key {
@@ -787,6 +853,7 @@ impl Shared {
                 r.selected = 0;
                 self.fetch(Action::Choices)
             }
+            Key::Char('a') if !notes && !r.choices => self.fetch(Action::Saving(None)),
             Key::Char('f' | 'k' | 'm') if !notes && !r.choices => {
                 if key == Key::Char('m') {
                     r.filter.meaning = !r.filter.meaning;
@@ -855,6 +922,16 @@ impl Shared {
     fn edit_key(&mut self, key: Key, mods: Mods) {
         let r = &mut self.reader;
         if r.busy {
+            return;
+        }
+        if let Some(Edit::Saving { before, .. }) = &r.editing {
+            if key == Key::Esc {
+                r.editing = None;
+                self.list(App::Links);
+            } else if key == Key::Enter && mods.is_empty() {
+                let action = Action::Saving(Some(*before));
+                self.fetch(action);
+            }
             return;
         }
         if matches!(r.editing, Some(Edit::Discard { .. })) {
@@ -966,7 +1043,10 @@ impl TuiState {
     pub(crate) fn reader_control_allowed(&self, control: &Control) -> bool {
         let required = match (&self.panel.reader.editing, control) {
             (Some(Edit::Discard { token, .. }), Control::ReadKey(Key::Char('d'))) => Some(token),
-            (Some(Edit::Confirm { token, .. }), Control::ReadKey(Key::Enter)) => Some(token),
+            (
+                Some(Edit::Confirm { token, .. } | Edit::Saving { token, .. }),
+                Control::ReadKey(Key::Enter),
+            ) => Some(token),
             (_, Control::ReadKey(Key::Enter)) => self.panel.reader.confirmation(),
             _ => None,
         };

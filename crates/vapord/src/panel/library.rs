@@ -40,6 +40,13 @@ struct Library {
     offset: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyReview {
+    host_id: String,
+    revision: Option<u64>,
+}
+
 fn note_index(entries: Vec<SavedMeeting>) -> Value {
     let mut entries = json!(entries);
     if let Some(all) = entries.as_array_mut() {
@@ -91,6 +98,7 @@ enum Op {
     Keep(Change),
     Forget(Change),
     Policy(Option<bool>),
+    PanelPolicy(PolicyReview, Option<bool>),
 }
 impl Op {
     fn subject(&self) -> Option<&Subject> {
@@ -102,7 +110,7 @@ impl Op {
             Self::Save(v, _) => &v.subject,
             Self::Edit(v) => &v.subject,
             Self::Keep(v) | Self::Forget(v) => &v.subject,
-            Self::Policy(_) | Self::Library(_) => return None,
+            Self::Policy(_) | Self::PanelPolicy(..) | Self::Library(_) => return None,
         })
     }
 
@@ -127,9 +135,22 @@ impl Op {
             "/v1/notes/forget" => Self::RemoveNote(decode(body)?),
             "/v1/links/keep" => Self::Keep(decode(body)?),
             "/v1/links/forget" => Self::Forget(decode(body)?),
-            "/v1/links/status" if body == json!({}) => Self::Policy(None),
-            "/v1/links/on" if body == json!({}) => Self::Policy(Some(true)),
-            "/v1/links/off" if body == json!({}) => Self::Policy(Some(false)),
+            "/v1/links/status" | "/v1/links/on" | "/v1/links/off" => {
+                let change = match path {
+                    "/v1/links/on" => Some(true),
+                    "/v1/links/off" => Some(false),
+                    _ => None,
+                };
+                if body == json!({}) {
+                    Self::Policy(change)
+                } else {
+                    let review: PolicyReview = decode(body)?;
+                    if change.is_some() != review.revision.is_some() {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    Self::PanelPolicy(review, change)
+                }
+            }
             _ => return Err(StatusCode::BAD_REQUEST),
         })
     }
@@ -142,6 +163,16 @@ impl Op {
         session: Option<&str>,
     ) -> Result<Value, String> {
         let now = DaemonState::now_secs();
+        if let Self::PanelPolicy(review, change) = self {
+            if session.is_some() || review.host_id != host {
+                return Err("forbidden".into());
+            }
+            let policy = match change {
+                None => db.reading_policy(host)?,
+                Some(on) => db.change_reading_policy(host, on, review.revision)?,
+            };
+            return Ok(json!({"host_id":host,"enabled":policy.enabled,"revision":policy.revision}));
+        }
         if let Self::Policy(change) = self {
             let policy = match change {
                 None => db.reading_enabled(host)?,
@@ -210,7 +241,9 @@ impl Op {
                 db.reading_forget(&scope, &q.id, q.revision)?;
                 json!({"removed":true})
             }
-            Self::Policy(_) | Self::Library(_) => return Err("invalid".into()),
+            Self::Policy(_) | Self::PanelPolicy(..) | Self::Library(_) => {
+                return Err("invalid".into());
+            }
         })
     }
 }
@@ -325,6 +358,51 @@ pub(super) async fn handle(
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
+}
+
+#[test]
+fn link_preference_is_local_revision_bound_and_preserves_existing_callers() {
+    let db = VaporStore::open_in_memory("fixture").unwrap();
+    let state = DaemonState::new(Default::default(), None, None);
+    let run = |path: &str, body: Value| {
+        Op::parse(path, body, true)
+            .unwrap()
+            .run(state.clone(), db.clone(), "fixture", None)
+    };
+    let status = "/v1/links/status";
+    let on = "/v1/links/on";
+    let off = "/v1/links/off";
+    let read = || run(status, json!({"host_id":"fixture"})).unwrap();
+    let write = |path, revision: u64| run(path, json!({"host_id":"fixture","revision":revision}));
+    for path in [on, off, status] {
+        assert!(Op::parse(path, json!({"host_id":"fixture"}), false).is_err());
+        assert!(Op::parse(path, json!({}), false).is_err());
+    }
+    assert!(Op::parse(on, json!({"host_id":"fixture"}), true).is_err());
+    assert!(run(status, json!({"host_id":"other"})).is_err());
+    assert!(run(on, json!({"host_id":"other","revision":0})).is_err());
+    assert_eq!(
+        read(),
+        json!({"host_id":"fixture","enabled":false,"revision":0})
+    );
+    assert_eq!(
+        write(on, 0).unwrap(),
+        json!({"host_id":"fixture","enabled":true,"revision":1})
+    );
+    assert_eq!(run(status, json!({})).unwrap(), json!({"enabled":true}));
+    assert_eq!(run(off, json!({})).unwrap(), json!({"enabled":false}));
+    assert!(write(on, 0).is_err());
+    assert_eq!(
+        read(),
+        json!({"host_id":"fixture","enabled":false,"revision":2})
+    );
+    assert_eq!(run(on, json!({})).unwrap(), json!({"enabled":true}));
+    assert!(write(off, 1).is_err());
+    assert_eq!(
+        write(off, 3).unwrap(),
+        json!({"host_id":"fixture","enabled":false,"revision":4})
+    );
+    assert_eq!(db.reading_enabled("fixture").unwrap(), None);
 }
 
 #[test]

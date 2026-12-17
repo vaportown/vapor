@@ -394,6 +394,18 @@
         },
         {
           "path": "crates/vapord/src/session_approval/input.rs"
+        },
+        {
+          "path": "crates/vapor-store/src/session_input.rs",
+          "range": {"start":"pub fn queue_input_with_predecessors(", "end":"Ok((Receipt { request_id: id.into(), phase }, previous))"}
+        },
+        {
+          "path": "crates/vapor-tui/src/app/panel/reader.rs",
+          "line": "Key::Char('a') if !notes && !r.choices => self.fetch(Action::Saving(None)),"
+        },
+        {
+          "path": "crates/vapor-tui/src/app/panel/reader/view.rs",
+          "line": "('a', \"a Auto-save\".into()),"
         }
       ],
       "targets": [
@@ -414,7 +426,7 @@
           "quote": "The person controls automatic saving"
         }
       ],
-      "review": "Try a draft, interrupted delivery, duplicate, confirmed prompt and revoked capture. Review a competing edit and test PDF search by heading and page. Check fallback when local search by meaning is unavailable."
+      "review": "Try a draft, interrupted delivery, duplicate, confirmed prompt and revoked capture. Check that enabling saving in Links skips a queued reply, and that a stale change cannot reverse a newer opt-out. Review a competing edit and test PDF search by heading and page. Check fallback when local search by meaning is unavailable."
     },
     "notes.private": {
       "maxAgeDays": 120,
