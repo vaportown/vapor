@@ -609,6 +609,14 @@ fn base_title(task: &TaskRecord) -> String {
     make_pane_slug(extract_at_project(&task.prompt).1)
 }
 
+/// Check one project against its canonical directory without listing any others.
+pub(crate) fn matches_source_project(src: &Path, project: &str, path: &Path) -> bool {
+    Path::new(project).file_name().and_then(|s| s.to_str()) == Some(project)
+        && !project.starts_with('.')
+        && src.join(project).canonicalize().ok().as_deref() == Some(path)
+        && path.join(".git").exists()
+}
+
 /// This report repeated or regressed an identified approval. The reporter may stop
 /// retrying it without appending a log row or changing the accepted decision.
 #[derive(Debug)]
@@ -1655,7 +1663,7 @@ impl DaemonState {
         }
     }
 
-    fn terminal_title_of(&self, task_id: &str) -> Option<String> {
+    pub(crate) fn terminal_title_of(&self, task_id: &str) -> Option<String> {
         self.inner
             .runtime
             .naming
@@ -2308,11 +2316,7 @@ impl DaemonState {
             if !path.is_dir() {
                 return Err("Choose a project directory.".into());
             }
-            if Path::new(&project).file_name().and_then(|s| s.to_str()) == Some(project.as_str())
-                && !project.starts_with('.')
-                && src.join(&project).canonicalize().ok().as_deref() == Some(path.as_path())
-                && path.join(".git").exists()
-            {
+            if matches_source_project(&src, &project, &path) {
                 return Ok(path);
             }
             let matches = rex.list_sessions().unwrap_or_default().iter().any(|s| {

@@ -147,6 +147,8 @@ impl Form {
         match key {
             Key::Tab | Key::Down => self.select((self.focus + 1) % count),
             Key::BackTab | Key::Up => self.select((self.focus + count - 1) % count),
+            Key::PageUp => self.select(0),
+            Key::PageDown => self.select(count - 1),
             _ => match &mut self.fields[self.focus].1 {
                 Input::Layout(layout) if matches!(key, Key::Left | Key::Right | Key::Char(' ')) => {
                     let layouts = [

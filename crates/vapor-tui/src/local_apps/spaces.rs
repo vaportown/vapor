@@ -80,6 +80,8 @@ pub(super) struct Spaces {
     cursor: usize,
     scroll: usize,
     last: Cell<usize>,
+    info_area: Cell<ratatui::layout::Rect>,
+    visible: Cell<usize>,
     editor: Option<Editor>,
     review: Option<Review>,
     fetched: Option<Instant>,
@@ -246,6 +248,32 @@ impl Spaces {
         None
     }
 
+    pub(super) fn wheel_info(&mut self, event: crossterm::event::MouseEvent, key: Key) -> bool {
+        if self.editing()
+            || self.last.get() == 0
+            || !self
+                .info_area
+                .get()
+                .contains((event.column, event.row).into())
+        {
+            return false;
+        }
+        self.scroll_info(key);
+        true
+    }
+
+    fn scroll_info(&mut self, key: Key) {
+        let last = self.last.get();
+        if let Some(to) = crate::scroll::position(
+            key,
+            self.scroll.min(last),
+            last,
+            usize::from(self.info_area.get().height),
+        ) {
+            self.scroll = to;
+        }
+    }
+
     pub(super) fn key(
         &mut self,
         key: Key,
@@ -278,21 +306,8 @@ impl Spaces {
         if key == Key::Char('y') && reviewing {
             return Ok(Some(Operation::Space(Job::Send)));
         }
-        if matches!(key, Key::PageDown | Key::PageUp) || reviewing {
-            let step = if matches!(key, Key::PageDown | Key::PageUp) {
-                5
-            } else {
-                1
-            };
-            match key {
-                Key::PageDown | Key::Down | Key::Char('j') => {
-                    self.scroll = (self.scroll + step).min(self.last.get())
-                }
-                Key::PageUp | Key::Up | Key::Char('k') => {
-                    self.scroll = self.scroll.saturating_sub(step)
-                }
-                _ => {}
-            }
+        if (self.last.get() > 0 && crate::scroll::page_key(key)) || reviewing {
+            self.scroll_info(key);
         } else if key == Key::Char('r') {
             return Ok(Some(self.reload()));
         } else {
@@ -302,7 +317,11 @@ impl Spaces {
                     return self.activate(row.action, library);
                 }
             } else {
-                navigate(&mut self.cursor, rows.len(), key);
+                if rows.is_empty() {
+                    self.scroll_info(key);
+                } else {
+                    navigate(&mut self.cursor, rows.len(), key, self.visible.get());
+                }
             }
         }
         Ok(None)

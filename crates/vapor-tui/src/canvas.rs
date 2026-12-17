@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Terminal rendering of approved vector surfaces. Keep one bounded raster between frames.
-use crate::{GraphicsMode, TuiState, graphics::encode_kitty_png};
+use crate::{
+    GraphicsMode, TuiState,
+    graphics::{KittyImage, Overlay},
+};
 use ratatui::{Frame, layout::Rect, style::Color};
 use std::sync::Arc;
 use tiny_skia::Pixmap;
@@ -24,7 +27,7 @@ struct Raster {
     pixels: Arc<Pixmap>,
     node: ViewNode,
     rows: u16,
-    kitty: Option<String>,
+    kitty: Option<KittyImage>,
     columns: u16,
 }
 
@@ -39,14 +42,12 @@ impl CanvasCache {
         self.placement = None;
     }
 
-    pub(crate) fn overlay(&self) -> Option<String> {
-        let region = self.placement?;
-        let image = self.raster.as_ref()?.kitty.as_ref()?;
-        Some(format!(
-            "\x1b[s\x1b[{};{}H{image}\x1b[u",
-            region.y + 1,
-            region.x + 1
-        ))
+    pub(crate) fn overlay(&self, out: &mut Overlay) {
+        if let Some(region) = self.placement
+            && let Some(image) = self.raster.as_ref().and_then(|r| r.kitty.as_ref())
+        {
+            out.place(image, region);
+        }
     }
 }
 
@@ -68,13 +69,8 @@ pub(crate) fn draw(frame: &mut Frame, state: &TuiState, area: Rect, node: &ViewN
     {
         return false;
     }
-    // Fit the logical aspect ratio in cells twice as tall as they are wide.
-    let available_columns = u32::from(area.width.min(48));
-    let available_rows = u32::from(area.height.min(12));
-    let columns = available_columns.min((available_rows * 2 * width / height).max(1)) as u16;
-    let rows = (u32::from(columns) * height)
-        .div_ceil(2 * width)
-        .clamp(1, available_rows) as u16;
+    let target = fit(area, *width, *height);
+    let (columns, rows) = (target.width, target.height);
     let mut cache = state.canvas.borrow_mut();
     if cache
         .raster
@@ -102,33 +98,50 @@ pub(crate) fn draw(frame: &mut Frame, state: &TuiState, area: Rect, node: &ViewN
         return false;
     };
     if state.graphics_mode == GraphicsMode::KittyGraphics && raster.kitty.is_none() {
-        raster.kitty = encode_kitty_png(2, &raster.pixels, columns, rows).ok();
+        raster.kitty = KittyImage::new(2, &raster.pixels);
     }
-    // Half-block cells also serve as the snapshot and as a fallback if Kitty is unavailable.
-    let rgb = |x, y| {
-        let pixel = raster
-            .pixels
-            .pixel(x, y)
-            .expect("point inside raster")
-            .demultiply();
-        let alpha = u16::from(pixel.alpha());
-        let blend = |v| ((u16::from(v) * alpha + 20 * (255 - alpha)) / 255) as u8;
+    draw_pixels(frame, target, &raster.pixels);
+    cache.placement = Some(target);
+    true
+}
+
+/// Keep the same aspect ratio in cells approximately twice as tall as
+/// they are wide. Leave room for the caption on either rendering backend.
+pub(crate) fn fit(area: Rect, width: u32, height: u32) -> Rect {
+    if area.is_empty() || width == 0 || height == 0 {
+        return Rect::default();
+    }
+    let max_rows = u32::from(area.height.min(12));
+    let cols = (max_rows * 2 * width / height).clamp(1, u32::from(area.width.min(48)));
+    let rows = (cols * height).div_ceil(2 * width).clamp(1, max_rows);
+    Rect::new(area.x, area.y, cols as u16, rows as u16)
+}
+
+/// Keep a full-color underlay even on Kitty. Terminal multiplexers and
+/// remote sessions can silently ignore a graphics command.
+pub(crate) fn draw_pixels(frame: &mut Frame, area: Rect, pixels: &Pixmap) {
+    if area.is_empty() {
+        return;
+    }
+    let bg = vapor_proto::surface::PANEL.rgb;
+    let rgb = |x: u16, y: u16| {
+        let px = (u32::from(x) * 2 + 1) * pixels.width() / (2 * u32::from(area.width));
+        let py = (u32::from(y) * 2 + 1) * pixels.height() / (4 * u32::from(area.height));
+        let p = pixels.pixel(px, py).expect("point inside raster");
+        let a = 255 - u16::from(p.alpha());
+        let blend = |v: u8, b: u8| v.saturating_add(((u16::from(b) * a + 127) / 255) as u8);
         Color::Rgb(
-            blend(pixel.red()),
-            blend(pixel.green()),
-            blend(pixel.blue()),
+            blend(p.red(), bg[0]),
+            blend(p.green(), bg[1]),
+            blend(p.blue(), bg[2]),
         )
     };
-    for y in 0..rows {
-        for x in 0..columns {
-            let px = u32::from(x) * 6 + 3;
-            let py = u32::from(y) * 12 + 3;
+    for y in 0..area.height {
+        for x in 0..area.width {
             frame.buffer_mut()[(area.x + x, area.y + y)]
                 .set_symbol("▀")
-                .set_fg(rgb(px, py))
-                .set_bg(rgb(px, py + 6));
+                .set_fg(rgb(x, 2 * y))
+                .set_bg(rgb(x, 2 * y + 1));
         }
     }
-    cache.placement = Some(Rect::new(area.x, area.y, columns, rows));
-    true
 }

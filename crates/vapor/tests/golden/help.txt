@@ -55,6 +55,7 @@ USAGE:
   vapor links import-pdf --json-stdin               Extract local PDF pages with pdftotext
   vapor links status|on|off                          Control automatic saving from sent prompts
   vapor panel read [--json-stdin] | set --json-stdin   Read or arrange conversation tabs
+  vapor panel context                                  Read this session's panel, project and title
   vapor history auto-summaries (status|off|on --source claude|all --daily-fuel N --turn-fuel N)
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history turn --query-stdin        Open a local reply and its attachment list

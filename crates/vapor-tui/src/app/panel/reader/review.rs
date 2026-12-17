@@ -388,6 +388,9 @@ impl Shared {
             }
             return true;
         }
+        // A suggestion and the saved file are already bound to this review.
+        // Crossing a page must stay on that side without issuing a new read.
+        let edge = reader.scroll.borrow().at_edge(key);
         let index = match key {
             Key::Char('k') if !review.original && !review.stale() => {
                 if review.offer.proposal_for.is_some() && review.saved.is_none() {
@@ -408,11 +411,16 @@ impl Shared {
             }
             Key::Char('>') if page.page + 1 < page.pages => page.page + 1,
             Key::Char('<') if page.page > 0 => page.page - 1,
+            Key::Down | Key::PageDown if edge && page.page + 1 < page.pages => page.page + 1,
+            Key::Up | Key::PageUp if edge && page.page > 0 => page.page - 1,
             Key::Char('k' | 'o' | 'd' | '<' | '>') => return true,
             _ => return false,
         };
         reader.page = review.page(index);
         reader.scroll = Default::default();
+        if matches!(key, Key::Up | Key::PageUp) {
+            reader.scroll.get_mut().start_at_end();
+        }
         true
     }
 

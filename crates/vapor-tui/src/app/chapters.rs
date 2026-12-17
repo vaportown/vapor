@@ -366,6 +366,15 @@ impl TuiState {
             self.should_quit = true;
             return None;
         }
+        if matches!(key, Key::Up | Key::Down | Key::Char('k' | 'j')) {
+            self.detail_reader
+                .wheel(if matches!(key, Key::Up | Key::Char('k')) {
+                    -1
+                } else {
+                    1
+                });
+            return None;
+        }
         if self.detail_reader.key(key) {
             return None;
         }

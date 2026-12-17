@@ -3,7 +3,11 @@
 
 //! Terminal editing state. The draft is always the Markdown that will be sent.
 //! Positions are byte offsets in that draft. Decorations never replace its text.
-use std::{cell::RefCell, collections::VecDeque, ops::Range};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    ops::Range,
+};
 
 use crossterm::event::{KeyCode, KeyModifiers as Mods};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -184,6 +188,15 @@ enum Seek {
     Row(usize),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct Viewport {
+    width: u16,
+    height: u16,
+    top: usize,
+    detached: bool,
+    more: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ComposerEdit {
     // An undo or a reopened composer can have the same text as a sent draft.
@@ -191,6 +204,7 @@ pub struct ComposerEdit {
     cursor: usize,
     known_len: usize,
     rows: RefCell<RowIndex>,
+    viewport: Cell<Viewport>,
     markdown: RefCell<MarkdownLines>,
     preferred_column: Option<usize>,
     tokens: Vec<Token>,
@@ -203,7 +217,8 @@ pub struct EditorView {
     pub lines: Vec<String>,
     pub source_offsets: Vec<usize>,
     pub tones: Vec<LineTone>,
-    /// Display cells, relative to the top-left corner of the visible rows.
+    /// Display cells relative to the visible rows. The row is u16::MAX
+    /// while the wheel has scrolled the insertion point off screen.
     pub caret: (u16, u16),
 }
 
@@ -250,6 +265,7 @@ impl ComposerEdit {
     // Apply a replacement without making another history entry. Token positions in
     // both fragments are relative to their fragment, so unrelated edits need no snapshots.
     fn swap(&mut self, body: &mut String, range: Range<usize>, fragment: &Fragment) -> Fragment {
+        self.viewport.get_mut().detached = false;
         let first = self.tokens.partition_point(|t| t.span.end <= range.start);
         let last = self.tokens.partition_point(|t| t.span.start < range.end);
         let mut removed: Vec<_> = self.tokens.drain(first..last).collect();
@@ -751,6 +767,35 @@ impl ComposerEdit {
         });
         if let Some(byte) = found {
             self.cursor = byte;
+        } else if dir > 1 {
+            self.cursor = body.len();
+        }
+    }
+
+    /// Wheel reading never moves the byte where typing or dictation resumes.
+    pub(crate) fn wheel(&self, body: &str, key: KeyCode) {
+        let mut view = self.viewport.get();
+        if view.width == 0 || view.height == 0 {
+            return;
+        }
+        if key == KeyCode::Up {
+            view.top = view.top.saturating_sub(1);
+        } else {
+            let last = (self.position(body, view.width, body.len()).0 + 1)
+                .saturating_sub(usize::from(view.height));
+            view.top = (view.top + 1).min(last);
+        }
+        view.detached = true;
+        self.viewport.set(view);
+    }
+
+    pub(crate) fn scroll_hint(&self) -> &'static str {
+        let view = self.viewport.get();
+        match (view.top > 0, view.more) {
+            (true, true) => " ↑↓ ",
+            (true, false) => " ↑ ",
+            (false, true) => " ↓ ",
+            (false, false) => "",
         }
     }
 
@@ -770,11 +815,19 @@ impl ComposerEdit {
             body.len()
         };
         let (row, col) = self.position(body, width, at);
-        let top = (row + 1).saturating_sub(usize::from(height));
+        let previous = self.viewport.get();
+        let detached = previous.detached && previous.width == width && previous.height == height;
+        let top = if detached {
+            previous.top
+        } else {
+            (row + 1).saturating_sub(usize::from(height))
+        };
+        let mut more = false;
         let mut lines = Vec::new();
         let mut source_offsets = Vec::new();
         self.walk(body, width, Seek::Row(top), |r, _, mark| {
             if r >= top + usize::from(height) {
+                more = true;
                 return false;
             }
             if r < top {
@@ -800,11 +853,23 @@ impl ComposerEdit {
             .iter()
             .map(|&byte| markdown.at(body, byte))
             .collect();
+        self.viewport.set(Viewport {
+            width,
+            height,
+            top,
+            detached,
+            more,
+        });
         EditorView {
             lines,
             source_offsets,
             tones,
-            caret: (col as u16, (row - top) as u16),
+            caret: (
+                col as u16,
+                row.checked_sub(top)
+                    .filter(|r| *r < usize::from(height))
+                    .map_or(u16::MAX, |r| r as u16),
+            ),
         }
     }
 
@@ -813,9 +878,14 @@ impl ComposerEdit {
     // spec[impl compose.terminal.edit]
     pub fn key(&mut self, body: &mut String, key: KeyCode, mods: Mods, width: u16) -> bool {
         self.sync(body);
+        self.viewport.get_mut().detached = false;
         let control = Mods::CONTROL;
         let word = mods == control || mods == Mods::ALT;
-        if !(matches!(key, KeyCode::Up | KeyCode::Down) && mods.is_empty()) {
+        if !(matches!(
+            key,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+        ) && mods.is_empty())
+        {
             self.preferred_column = None;
         }
         match key {
@@ -854,6 +924,19 @@ impl ComposerEdit {
             }
             KeyCode::Up | KeyCode::Down if mods.is_empty() => {
                 self.move_row(body, width, if key == KeyCode::Up { -1 } else { 1 }, None)
+            }
+            KeyCode::PageUp | KeyCode::PageDown if mods.is_empty() => {
+                let delta = i32::from(self.viewport.get().height.saturating_sub(1).max(1));
+                self.move_row(
+                    body,
+                    width,
+                    if key == KeyCode::PageUp {
+                        -delta
+                    } else {
+                        delta
+                    },
+                    None,
+                )
             }
             KeyCode::Backspace | KeyCode::Delete if mods.is_empty() || word => {
                 let right = key == KeyCode::Delete;
