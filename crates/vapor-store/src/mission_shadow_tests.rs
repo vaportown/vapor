@@ -268,6 +268,89 @@ proptest! {
     }
 }
 
+#[test]
+fn restarting_repair_skips_settled_pages_and_preserves_the_last_root() {
+    let fixture = Fixture::new();
+    let db = fixture.store();
+    let worker = fixture.worker();
+    let mut task = sample_task("s1", "first page", 2);
+    task.host_id = Some(HostId(HOST.to_owned()));
+    task.project.clear();
+    worker
+        .conn
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+         INSERT INTO core_tasks(id,record_json,hlc,updated_at_secs)
+         SELECT 's'||i,json_set(?1,'$.id','s'||i),'0',2 FROM n",
+            &[serde_json::to_string(&task).unwrap().into()],
+        )
+        .unwrap();
+    let title = "🪂".repeat(120);
+    let mut last = sample_task("last", &format!("{title} extra"), 91);
+    last.created_at_secs = 73;
+    last.project = "the 'other' project".to_owned();
+    last.state = TaskState::Exited;
+    last.pid = Some(u32::MAX);
+    db.upsert_task(&last).unwrap();
+    db.enable_mission_shadow(HOST).unwrap();
+    assert!(worker.repair_batch(0).unwrap().is_some());
+    assert_eq!(count(&worker.conn, "mission_child_stays"), 500);
+    let first = worker
+        .conn
+        .query(
+            "SELECT count(*) FROM mission_actors a JOIN mission_children c ON c.mission=a.id
+         WHERE a.project IS NULL AND a.outcome IS NULL AND c.pid IS NULL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(first[0].get_u64(0), 500);
+    // A settled root needs only a membership and deletion check. Invalid
+    // metadata there must not block a later repair or be silently rewritten.
+    worker
+        .conn
+        .execute("UPDATE core_tasks SET facets_json='{' WHERE id='s1'", &[])
+        .unwrap();
+    // Restart at zero with a partial page. Don't reuse any of the 500 staged roots.
+    assert!(worker.repair_batch(0).unwrap().is_some());
+    assert!(fixture.worker().repair_batch(0).unwrap().is_none());
+    assert_eq!(count(&worker.conn, "mission_actors"), 501);
+    assert_eq!(
+        worker
+            .conn
+            .query("SELECT facets_json FROM core_tasks WHERE id='s1'", &[],)
+            .unwrap()[0]
+            .get_string(0),
+        "{"
+    );
+    let rows = worker
+        .conn
+        .query(
+            "SELECT a.title,a.title_source,a.project,a.created,a.updated,a.ended_at,a.outcome,
+         c.status,c.pid,a.origin_host,b.ready=b.seq FROM mission_actors a
+         JOIN mission_children c ON c.mission=a.id JOIN mission_mailbox b ON b.mission=a.id
+         WHERE c.child='session/last'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].0,
+        vec![
+            SqlVal::Text(title),
+            "auto".into(),
+            last.project.into(),
+            73_i64.into(),
+            91_i64.into(),
+            91_i64.into(),
+            "finished".into(),
+            "exited".into(),
+            i64::from(u32::MAX).into(),
+            HOST.into(),
+            1_i64.into(),
+        ]
+    );
+}
+
 /// Measure the startup repair on an indexed prior-format database. Preparing the
 /// released-shaped records and checking their resulting memberships are outside the timer.
 #[test]
@@ -705,6 +788,71 @@ fn a_new_continuation_adopts_unrepaired_ancestors_in_reverse_insertion_order() {
     db.remove_task("original", 5).unwrap();
     db.remove_task("branch", 6).unwrap();
     assert_eq!(count(&worker.conn, "mission_actors"), 0);
+}
+
+#[test]
+fn an_unreadable_facet_does_not_block_repair_of_other_sessions() {
+    let file = Fixture::new();
+    let db = file.store();
+    for id in ["a", "b"] {
+        db.upsert_task(&sample_task(id, "synthetic", 9)).unwrap();
+    }
+    let worker = file.worker();
+    worker
+        .conn
+        .execute("UPDATE core_tasks SET facets_json='{' WHERE id='a'", &[])
+        .unwrap();
+    db.enable_mission_shadow(HOST).unwrap();
+    assert!(worker.repair_batch(0).unwrap().is_some());
+    assert!(worker.repair_batch(0).unwrap().is_none());
+    assert_eq!(count(&worker.conn, "mission_child_stays"), 1);
+    assert_eq!(member(&worker.conn, "b").1, 1);
+    let plan = migration_plan(&file.path(), HOST).unwrap();
+    assert_eq!(plan.anomalies, ["a"]);
+    assert_eq!(plan.with_stay, 1);
+    worker
+        .conn
+        .execute("UPDATE core_tasks SET facets_json='{}' WHERE id='a'", &[])
+        .unwrap();
+    assert!(worker.repair_batch(0).unwrap().is_some());
+    assert_eq!(count(&worker.conn, "mission_child_stays"), 2);
+}
+
+#[test]
+fn an_unreadable_facet_cannot_infer_a_lost_or_exited_child_or_hold_up_later_events() {
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    db.upsert_task(&sample_task("a", "synthetic", 7)).unwrap();
+    let worker = file.worker();
+    for bad in ["{", "[]", "null"] {
+        worker.conn.execute(
+            "UPDATE core_tasks SET record_json=json_set(record_json,'$.state','failed'),facets_json=?1 WHERE id='a'",
+            &[bad.into()],
+        ).unwrap();
+        event(&worker.conn, "session.updated", json!({"state":"failed"}));
+        event(&worker.conn, "session.ended", json!({"exit_code":null}));
+        drain(&worker);
+        assert_eq!(
+            worker
+                .conn
+                .query("SELECT status FROM mission_children", &[])
+                .unwrap()[0]
+                .get_string(0),
+            "running",
+            "damaged facet bag {bad}"
+        );
+    }
+    event(&worker.conn, "session.ended", json!({"exit_code":0}));
+    drain(&worker);
+    assert_eq!(
+        worker
+            .conn
+            .query("SELECT outcome FROM mission_actors", &[])
+            .unwrap()[0]
+            .get_string(0),
+        "finished"
+    );
 }
 
 #[test]

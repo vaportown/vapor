@@ -661,7 +661,7 @@ impl TuiState {
         self.panel.focused && !self.panel.collapsed && self.owns_panel()
     }
 
-    pub(crate) fn choosing_app(&self) -> bool {
+    pub fn choosing_app(&self) -> bool {
         self.panel_focused() && self.panel.picker.is_some()
     }
 
