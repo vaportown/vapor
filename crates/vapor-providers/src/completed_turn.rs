@@ -656,8 +656,10 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
     }
     // A client may replay the same start (or end) after the original
     // request and form have scrolled out of this read. A clipped window
-    // needs evidence of a *previous* turn. A lone start is insufficient.
+    // needs a start for the current turn and evidence of a previous
+    // one. Two ends alone can be a delayed replay from an unseen turn.
     let mut latest = None;
+    let mut started = false;
     for line in tail.lines().rev() {
         if ![
             "task_started",
@@ -685,9 +687,10 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
         }
         if let Some(id) = item["turn_id"].as_str().filter(|v| !v.trim().is_empty()) {
             if latest.as_deref().is_some_and(|newer| newer != id) {
-                return true;
+                return started;
             }
             latest.get_or_insert_with(|| id.to_owned());
+            started |= matches!(item["type"].as_str(), Some("task_started" | "turn_started"));
         }
     }
     false
@@ -1213,6 +1216,16 @@ mod tests {
                     1
                 );
             }
+            let same = codex_completed_turn(&(log.clone() + &lines(&[finish("b")]))).unwrap();
+            assert_eq!(same.user_prompt.as_deref(), Some("Check both builds."));
+            let another = codex_completed_turn(&(log.clone() + &lines(&[finish("c")]))).unwrap();
+            assert!(another.user_prompt.is_none());
+            assert!(
+                another
+                    .recent_turns
+                    .iter()
+                    .all(|turn| !turn.text.contains("Desktop"))
+            );
             let standalone = lines(&[start("b"), msg, finish("b")]);
             let turn = codex_completed_turn(&standalone).unwrap();
             assert!(turn.has_pending_question);
@@ -1404,6 +1417,61 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn a_replay_cannot_replace_a_final_stored_outside_the_completion() {
+        let end = |answer: Option<&str>| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":answer}});
+        for response in [
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Package verified."}]}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"Package verified."}}),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"Package verified."}}),
+        ] {
+            let mut log = lines(&[
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the package."}}),
+                response,
+                end(None),
+            ]);
+            let original = codex_completed_turn(&log).unwrap();
+            assert_eq!(original.assistant_response, "Package verified.");
+            let same = log.clone() + &lines(&[end(Some("Package verified."))]);
+            assert_eq!(codex_completed_turn(&same), Some(original));
+            log.push_str(&lines(&[end(Some("Package failed."))]));
+            assert!(codex_completed_turn(&log).is_none());
+            assert!(crate::codex::turn_status(&log).waiting());
+            let turns = crate::codex::extract_public_turns(&log, 20);
+            assert_eq!(turns.last().unwrap().text, "Package verified.");
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_delayed_replay_cannot_replace_a_more_recent_turn_or_claim_new_input() {
+        let end = |id: &str, text: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":text}});
+        let user = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let prefix = lines(&[
+            user("Test both."),
+            end("a", "Passed."),
+            user("Test once more."),
+            end("b", "Failed."),
+        ]);
+        for activity in [vec![], vec![user("Hold the release.")]] {
+            let mut log = prefix.clone() + &lines(&activity);
+            log.push_str(&lines(&[end("a", "Passed.")]));
+            assert!(codex_completed_turn(&log).is_none());
+            assert!(crate::codex::turn_status(&log).waiting());
+            let turns = crate::codex::extract_public_turns(&log, 20);
+            assert_eq!(
+                turns.iter().rfind(|t| t.role == "assistant").unwrap().text,
+                "Failed."
+            );
+            log.push_str(&lines(&[user("Run the tests."), end("c", "Done.")]));
+            let turn = codex_completed_turn(&log).unwrap();
+            assert_eq!(turn.user_prompt.as_deref(), Some("Run the tests."));
+            assert_eq!(turn.assistant_response, "Done.");
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn a_disputed_completion_holds_automatic_resume_and_keeps_the_proven_answer() {
         let end = |message: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"abc","last_agent_message":message}});
         let mut log = lines(&[end("First result."), end("Contradictory result.")]);
@@ -1573,8 +1641,49 @@ mod tests {
         assert!(known(&[start("a"), start("b"), end("b")]));
         assert!(!known(&[end("b"), end("b")]));
         assert!(!known(&[end("b"), start("b"), end("b")]));
-        assert!(known(&[end("a"), end("b")]));
+        // Without a start, a delayed end from the unseen prefix could
+        // take a newer request as its own.
+        assert!(!known(&[end("a"), end("b")]));
         assert!(known(&[end("a"), start("b")]));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_clipped_replay_cannot_attach_to_a_newer_request() {
+        let path =
+            std::env::temp_dir().join(format!("vapor-replay-{}.jsonl", rand::random::<u64>()));
+        fs::File::create_new(&path).unwrap();
+        let finish = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Build passed."}});
+        let user = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        for size in [DEFAULT_TAIL_BYTES, EXPANDED_TAIL_BYTES] {
+            let older = lines(&[
+                finish("old"),
+                json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(size)}}),
+                user("Test."),
+                finish("latest"),
+            ]);
+            let stale = older.clone() + &lines(&[user("Hold the release."), finish("old")]);
+            fs::write(&path, stale).unwrap();
+            assert!(
+                read_completed_turn(ProviderKind::Codex, &path).is_none(),
+                "{size}"
+            );
+            let fresh = older
+                + &lines(&[
+                    json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"fresh"}}),
+                    user("Check Linux."),
+                    finish("fresh"),
+                ]);
+            fs::write(&path, fresh).unwrap();
+            assert_eq!(
+                read_completed_turn(ProviderKind::Codex, &path)
+                    .unwrap()
+                    .user_prompt
+                    .as_deref(),
+                Some("Check Linux.")
+            );
+        }
+        fs::remove_file(path).unwrap();
     }
 
     // spec[verify session.rotation.at-limit]

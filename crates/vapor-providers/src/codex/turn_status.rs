@@ -207,7 +207,7 @@ impl Forms {
         std::mem::take(self).take_replies()
     }
 
-    fn pending(&self) -> bool {
+    pub(super) fn pending(&self) -> bool {
         self.carry
             || self.unknown
             || self.ambiguous
@@ -268,7 +268,7 @@ impl Forms {
     /// the declaration to the next turn only until we see its first input.
     /// An ordinary request ends the exchange, even on older clients that
     /// do not write a start marker.
-    pub(super) fn observe(&mut self, row: &Value) -> Vec<PublicTurn> {
+    pub(super) fn observe(&mut self, row: &Value, open: Option<&str>) -> Vec<PublicTurn> {
         let item = &row["payload"];
         if super::withheld_input(row) {
             self.ambiguous = true;
@@ -302,6 +302,13 @@ impl Forms {
                 }
             }
             (Some("event_msg"), Some("turn_complete" | "task_complete")) => {
+                // A later, unrelated completion can have neither a start
+                // marker nor user input. Its answer owns no prior form.
+                let previous = if self.completed && !super::same_turn(open, item) {
+                    self.reset()
+                } else {
+                    Vec::new()
+                };
                 if !self.completed && !self.carry {
                     for call in self.calls.values_mut() {
                         if let Call::Async(form) = call {
@@ -313,6 +320,7 @@ impl Forms {
                     }
                 }
                 self.completed = true;
+                return previous;
             }
             (Some("response_item"), Some("function_call"))
                 if matches!(item["name"].as_str(), Some(ASK | "request_user_input")) =>
@@ -350,20 +358,51 @@ impl Forms {
     }
 }
 
+/// A stale completion can arrive after an unrelated turn has finished.
+/// Keep enough IDs for every completion in a 2 MiB read. Bound both the
+/// number and size of keys when streaming a much larger session history.
+#[derive(Default)]
+struct ClosedTurns {
+    ids: HashSet<[u8; 32]>,
+    order: std::collections::VecDeque<[u8; 32]>,
+}
+
+impl ClosedTurns {
+    fn insert(&mut self, id: &str) -> bool {
+        use sha2::{Digest, Sha256};
+        const WINDOW: usize = 32_768;
+        let key: [u8; 32] = Sha256::digest(id).into();
+        if !self.ids.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        if self.order.len() > WINDOW
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+}
+
 /// A completion can be replayed under a later timestamp. A new request
 /// or any work between copies invalidates the replay, even in older logs
 /// without a start marker. Keep the same rule for history and automation.
 #[derive(Default)]
 pub(super) struct Completions {
+    closed: ClosedTurns,
     id: Option<String>,
     answer: Option<String>,
+    pending_answer: Option<String>,
     failed: bool,
     intervening: bool,
     pub(super) disputed: bool,
 }
 
 impl Completions {
-    pub(super) fn observe(&mut self, row: &Value) {
+    /// Return false for a disputed completion. It must not replace either
+    /// the public answer or the form state of the active exchange.
+    pub(super) fn observe(&mut self, row: &Value) -> bool {
         let item = &row["payload"];
         let kind = item["type"].as_str();
         let event = row["type"] == "event_msg";
@@ -385,25 +424,39 @@ impl Completions {
                     self.answer = text.map(str::to_owned);
                 }
             } else {
-                *self = Self {
-                    id: item["turn_id"].as_str().map(str::to_owned),
-                    answer: text.map(str::to_owned),
-                    failed,
-                    ..Self::default()
-                };
+                let id = item["turn_id"].as_str().filter(|s| !s.trim().is_empty());
+                if id.is_some_and(|id| !self.closed.insert(id)) {
+                    self.disputed = true;
+                    self.intervening = true;
+                    return false;
+                }
+                self.id = id.map(str::to_owned);
+                self.answer = text.map(str::to_owned).or(self.pending_answer.take());
+                self.failed = failed;
+                self.intervening = false;
+                self.disputed = false;
             }
-        } else if self.id.is_some()
-            && !(event && super::repeated_start(self.id.as_deref(), item))
+            return !self.disputed;
+        }
+        let start = event && matches!(kind, Some("task_started" | "turn_started"));
+        let request = new_request(row);
+        if start
+            || request
+            || (event && matches!(kind, Some("error" | "task_aborted" | "turn_aborted")))
+        {
+            self.pending_answer = None;
+        } else if let Some(answer) = super::final_message(row) {
+            self.pending_answer = Some(answer);
+        }
+        if self.id.is_some()
             && (crate::interrupted::codex_turn_activity(row) || (event && kind == Some("error")))
         {
             self.intervening = true;
-            if self.disputed
-                && ((event && matches!(kind, Some("task_started" | "turn_started")))
-                    || new_request(row))
-            {
+            if start || request {
                 self.disputed = false;
             }
         }
+        true
     }
 }
 
@@ -471,8 +524,9 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
             continue;
         };
         let item = &row["payload"];
-        completions.observe(&row);
-        if row["type"] == "event_msg" && super::repeated_start(open_turn.as_deref(), item) {
+        if (row["type"] == "event_msg" && super::repeated_start(open_turn.as_deref(), item))
+            || !completions.observe(&row)
+        {
             continue;
         }
         // Older logs omit turn starts. A real request after completion
@@ -483,7 +537,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
             running.clear();
             completed = false;
         }
-        forms.observe(&row);
+        forms.observe(&row, open_turn.as_deref());
         match (row["type"].as_str(), item["type"].as_str()) {
             (Some("event_msg"), Some("turn_complete" | "task_complete")) => {
                 open_turn = item["turn_id"].as_str().map(str::to_owned);

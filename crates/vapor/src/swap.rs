@@ -4356,6 +4356,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if unknown_start {
                     completed = None;
                 }
+                // A fresh Codex completion comes from a bounded tail. Check it
+                // against the full conversation staged below. A decision carried
+                // through a second limit has its own, previously checked source.
+                let fresh_codex = active.provider == ProviderKind::Codex && completed.is_some();
                 let pending = pending_handoff
                     .as_ref()
                     .filter(|_| selection.current() && completed.is_none());
@@ -4654,7 +4658,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         } else {
                             action
                         };
-                        let completed = completed.map(|turn| recap_source(turn, &bundle));
+                        let completed = completed
+                            .filter(|turn| !fresh_codex || matches_codex_answer(turn, &bundle))
+                            .map(|turn| recap_source(turn, &bundle));
                         if submission != Submission::BeforeEnter
                             && action == stage::HandoffAction::Recap
                         {
@@ -7901,6 +7907,27 @@ impl Submission {
             Self::BeforeEnter
         }
     }
+}
+
+/// A late replay can have a plausible start and end in the short tail,
+/// while the full history places that answer *before* the new request.
+/// Check the order as well as the text. Two builds can say the same thing.
+fn matches_codex_answer(turn: &CompletedTurn, bundle: &HandoffBundle) -> bool {
+    let (Some(request), Some(answer)) = (&turn.user_prompt, bundle.last_final_answer_index) else {
+        return false;
+    };
+    bundle.active_prompt.as_ref() == Some(request)
+        && bundle
+            .recent_turns
+            .get(answer)
+            .is_some_and(|t| t.role == "assistant" && t.text == turn.assistant_response)
+        && bundle
+            .recent_turns
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, t)| t.role == "user" && !vapor_core::followup::is_question_reply(&t.text))
+            .is_some_and(|(i, t)| i < answer && t.text == *request)
 }
 
 /// A long tool result can push the request outside the tail read for

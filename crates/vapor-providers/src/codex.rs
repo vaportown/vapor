@@ -218,23 +218,14 @@ impl CodexHistory {
 
     fn record(&mut self, record: &Value) {
         let item = record.get("payload").unwrap_or(record);
-        self.completions.observe(record);
-        if self.completions.disputed
-            && matches!(
-                item["type"].as_str(),
-                Some("task_complete" | "turn_complete")
-            )
-        {
-            self.unlabelled = None;
-            return;
-        }
-        if repeated_start(self.turn_id.as_deref(), item) {
+        if repeated_start(self.turn_id.as_deref(), item) || !self.completions.observe(record) {
             return;
         }
         if self.completed && turn_status::new_request(record) {
             self.turn_id = None;
         }
-        self.public.add_replies(self.forms.observe(record));
+        self.public
+            .add_replies(self.forms.observe(record, self.turn_id.as_deref()));
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
         let repeated_end = end && same_turn(self.turn_id.as_deref(), item);
@@ -442,6 +433,21 @@ pub(crate) fn response_request(row: &Value) -> Option<String> {
     extract_text_content(&item["content"], true)
 }
 
+pub(crate) fn final_message(row: &Value) -> Option<String> {
+    let item = &row["payload"];
+    if row["type"] == "event_msg"
+        && item["type"] == "agent_message"
+        && (item["phase"].is_null() || item["phase"] == "final_answer")
+    {
+        return item["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    response_answer(row)
+}
+
 pub(crate) fn response_answer(row: &Value) -> Option<String> {
     let item = &row["payload"];
     if row["type"] != "response_item"
@@ -596,6 +602,12 @@ pub fn build_session_handoff(
 
         history = read_public_turns(src_rollout)
             .map_err(|_| "Could not read the active Codex conversation.".to_owned())?;
+
+        // A clipped tail cannot overrule an unresolved form or a
+        // replay recognized only while streaming the full history.
+        if history.completions.disputed || history.forms.pending() {
+            source.action = HandoffAction::Recap;
+        }
 
         // claim[rotation.handoff]
         // Only Codex gets a staged copy. The watermark can retain the original path.

@@ -378,6 +378,8 @@
         {"action":"Show the Codex picker after the first of two builds.","expect":"The new client recaps the result. Vapor reviews the request and asks once for the second build."},
         {"action":"Answer the first question. On the next turn, replay that reply and answer the second question. Scroll both replies off screen.","expect":"The handoff and review keep each choice once with the original request. The second build runs once."},
         {"action":"Submit both choices on one Codex form. Repeat the turn start after a large tool result.","expect":"The next client and reviewer get the matching choices. Unrelated tool data stays out."},
+        {"action":"Log a final answer separately. Repeat its completion with a different answer and hit a hard limit.","expect":"Vapor switches and keeps the first answer. The new client recaps it and receives no further input."},
+        {"action":"Finish two builds with identical results separated by a large tool output. Hold the release before a late copy of the first result.","expect":"The recap keeps the latest answer and the hold request. Vapor never asks for another build."},
         {"action":"Cover a delivery warning with a question. Close it.","expect":"The warning returns until delivery is confirmed. Vapor sends nothing."},
         {"action":"Redraw the picker in pieces. Leave a log record open.","expect":"Vapor switches once when the menu and record settle."},
         {"action":"Cover a logged refusal with a question.","expect":"Vapor waits and checks again when the panel closes."},

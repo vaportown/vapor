@@ -6440,6 +6440,16 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_attaches_a_clipped_replay_to_a_newer_request() {
+        check_warning_recap(Replacement::OldTurn);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_first_answer_at_a_hard_limit_after_a_disputed_replay() {
+        check_warning_recap(Replacement::Disputed);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_native_answers_across_long_progress() {
         check_warning_recap(Replacement::NativeForm);
     }
@@ -6581,6 +6591,8 @@ exit 0
         Ready,
         AnsweredForm,
         NativeForm,
+        Disputed,
+        OldTurn,
         InstantAnswer,
         FirstResponseRefused,
         LateReceipt,
@@ -6613,11 +6625,15 @@ exit 0
         let logged = deferred || matches!(replacement, Replacement::RepaintAfterReceipt);
         let silent = logged || matches!(replacement, Replacement::SilentClear);
         let title = matches!(replacement, Replacement::Title);
+        let old_turn = matches!(replacement, Replacement::OldTurn);
+        let disputed = old_turn || matches!(replacement, Replacement::Disputed);
         let chain = !matches!(
             replacement,
             Replacement::Ready
                 | Replacement::AnsweredForm
                 | Replacement::NativeForm
+                | Replacement::Disputed
+                | Replacement::OldTurn
                 | Replacement::Repainting
                 | Replacement::PartialRecord
         ) && !instant
@@ -6669,7 +6685,12 @@ exit 0
         fs::create_dir_all(&project).unwrap();
         let rollout =
             day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
-        let warning = frame_file(&dir, "warning", samples::CODEX_RATE_WARNING);
+        let frame = if disputed {
+            samples::CODEX_USAGE_LIMIT
+        } else {
+            samples::CODEX_RATE_WARNING
+        };
+        let warning = frame_file(&dir, "warning", frame);
         let a = dir.join("mock-codex");
         write_executable_script(
             &a,
@@ -6683,6 +6704,12 @@ now=$({STAMP})
 cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
 {start}
+EOF
+if {old_turn}; then
+    echo '{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed. Second build pending."}}}}' >&3
+    perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
+fi
+cat >&3 <<EOF
 {{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
 EOF
 if {answered_form}; then
@@ -6700,9 +6727,24 @@ fi
 if {native}; then
     echo '{{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"source"}}}}' >&3
 fi
+if {old_turn}; then
+cat >&3 <<EOF
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
+{{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"old"}}}}
+{{"type":"event_msg","payload":{{"type":"user_message","message":"Hold the release."}}}}
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed. Second build pending."}}}}
+EOF
+elif {disputed}; then
+cat >&3 <<EOF
+{{"type":"response_item","payload":{{"type":"message","role":"assistant","phase":"final_answer","content":"First build passed. Second build pending."}}}}
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":null}}}}
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"Both builds failed."}}}}
+EOF
+else
 cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
 EOF
+fi
 if {partial_record}; then printf '{{"type":"event_msg","payload":{{"type":"token_count"}}}}' >&3; fi
 cat '{warning}'
 if {partial_record}; then
@@ -6721,8 +6763,8 @@ if {repaint}; then
     done
     [ -e admitted ] || exit 8
 fi
-if ! {chain}; then
-    # Redraw the title without changing the choices.
+if ! {chain} && ! {disputed}; then
+    # Only the picker has a title. Keep the inline refusal intact.
     for i in $(seq 1 99); do
         printf '\033[1;18H%02d' "$i"
         sleep 0.08
@@ -6910,6 +6952,11 @@ perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",con
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
 stty raw -echo min 0 time 60
 if ! {late}; then cat '{idle}'; fi
+if {disputed}; then
+    stty raw -echo min 0 time 25
+    dd bs=65536 count=1 of=unexpected 2>/dev/null
+    exit 0
+fi
 line=$(dd bs=1 count={size} 2>/dev/null)
 [ -n "$line" ] || exit 3
 cat '{draft}'
@@ -6960,8 +7007,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         let started = AtomicBool::new(false);
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
-            .with_claim_reset_callback(|account| {
-                assert_eq!(account.id.0, "codex:b", "A warning must not spend a reset");
+            .with_claim_reset_callback(move |account| {
+                assert_eq!(
+                    account.id.0,
+                    if disputed { "codex:a" } else { "codex:b" },
+                    "A warning must not spend a reset"
+                );
                 None
             })
             .with_spawn_customizer(move |account, mut spec| {
@@ -7021,6 +7072,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
                         .is_empty()
                 );
                 vec!["claude:b"]
+            } else if disputed {
+                vec!["codex:a"]
             } else if chain && !answered {
                 vec!["codex:b"]
             } else {
@@ -7051,8 +7104,19 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             assert!(rx.try_iter().next().is_none());
             return;
         }
-        assert_eq!(bundle.active_prompt.as_deref(), Some("Check both builds."));
-        let answer_index = if answered_form { 19 } else { 1 };
+        let request = if old_turn {
+            "Hold the release."
+        } else {
+            "Check both builds."
+        };
+        assert_eq!(bundle.active_prompt.as_deref(), Some(request));
+        let answer_index = if answered_form {
+            19
+        } else if old_turn {
+            2
+        } else {
+            1
+        };
         assert_eq!(bundle.last_final_answer_index, Some(answer_index));
         assert!(bundle.staged_transcript_path.is_none());
         if answered_form {
@@ -7084,6 +7148,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let prompts: Vec<_> = rx.try_iter().collect();
+        if disputed {
+            assert!(prompts.is_empty());
+            assert!(received.contains("Stop after the recap."));
+            assert!(fs::read(dir.join("unexpected")).unwrap().is_empty());
+            return;
+        }
         if silent {
             assert!(prompts.is_empty());
             let extra = fs::read(dir.join("unexpected")).unwrap();
@@ -7386,6 +7456,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_recaps_a_request_with_two_answered_questions,
         real_pty_codex_warning_keeps_native_answers_across_long_progress,
+        real_pty_codex_warning_keeps_the_first_answer_at_a_hard_limit_after_a_disputed_replay,
+        real_pty_codex_warning_never_attaches_a_clipped_replay_to_a_newer_request,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
         real_pty_failed_client_returns_mouse_and_keys_to_the_shell,

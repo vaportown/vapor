@@ -161,10 +161,59 @@
       "expect": ["health.recovery", "rotation.handoff"],
       "expectBroken": []
     },
+    "rotation.recap-from-history": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "if history.completions.disputed || history.forms.pending() {",
+      "after": "if false {",
+      "expect": ["rotation.handoff"],
+      "expectBroken": ["rotation.handoff"]
+    },
+    "health.recovery-clipped-replay": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "return started;",
+      "after": "return true;",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-compare-history": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": ".filter(|turn| !fresh_codex || matches_codex_answer(turn, &bundle))",
+      "after": ".filter(|_| true)",
+      "expect": ["health.recovery"],
+      "expectBroken": ["health.recovery"]
+    },
+    "health.recovery-verify-order": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "i < answer && t.text == *request",
+      "after": "t.text == *request",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "rotation.replay-after-another-turn": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "if id.is_some_and(|id| !self.closed.insert(id)) {",
+      "after": "if false {",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.replay-of-separate-answer": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.answer = text.map(str::to_owned).or(self.pending_answer.take());",
+      "after": "self.answer = text.map(str::to_owned);",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "health.recovery-expire-choice": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "let previous = if self.completed && !super::same_turn(open, item) {",
+      "after": "let previous = if false {",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
     "rotation.disputed-completion": {
       "path": "crates/vapor-providers/src/codex.rs",
-      "before": "if self.completions.disputed",
-      "after": "if false",
+      "before": " || !self.completions.observe(record) {",
+      "after": " {",
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },
