@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Native renderers for the shared session presentation and Forum page.
+mod mission_overview;
 use crate::{app::TuiState, pointer::WidgetId, scroll::Pane, ui::color, voice};
 use ratatui::{
     Frame,
@@ -1491,33 +1492,8 @@ fn mission_status(m: &vapor_proto::missions::Mission) -> &'static str {
     }
 }
 
-fn mission_fuel(m: &vapor_proto::missions::Mission) -> Line<'static> {
-    let mut line = Line::raw("Fuel  ");
-    let cap = i128::from(m.brief.capacity_microfuel);
-    if cap > 0 {
-        let cells = (i128::from(m.balance_microfuel).clamp(0, cap) * 6 / cap) as usize;
-        line.push_span(Span::styled("▰".repeat(cells), Style::new().fg(ACCENT)));
-        line.push_span(Span::styled("▱".repeat(6 - cells), Style::new().fg(MUTED)));
-        line.push_span(Span::raw(" "));
-    }
-    line.push_span(Span::styled(
-        format!("{:.2} available", m.balance_microfuel as f64 / 1e6),
-        Style::new().fg(if m.balance_microfuel < m.brief.estimate_microfuel {
-            ALERT
-        } else {
-            INK
-        }),
-    ));
-    line.push_span(Span::styled(
-        format!("  ·  {:.2} per day", m.brief.daily_microfuel as f64 / 1e6),
-        Style::new().fg(MUTED),
-    ));
-    line
-}
-
 fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
     use crate::forum_panel::clean;
-    use vapor_proto::missions::MissionWake;
     let selected = state
         .missions
         .get(state.mission_selection)
@@ -1526,16 +1502,6 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
         state.mission_reading.clear();
     }
     if let Some(m) = selected {
-        let next = match &m.brief.wake {
-            MissionWake::Manual => "On request".to_owned(),
-            MissionWake::Event { key } => format!("Event {key}"),
-            MissionWake::At { at_secs } => format!("At {at_secs} (Unix seconds)"),
-            MissionWake::Interval {
-                every_secs,
-                next_at_secs,
-            } => format!("Every {every_secs}s, next at {next_at_secs}"),
-            MissionWake::Question { question_id } => format!("Forum question {question_id}"),
-        };
         let area = state.chat_area(frame, area);
         let area = state.mission_jump_area(frame, area);
         let area = state.panel_area(frame, area);
@@ -1557,12 +1523,8 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             ]
         };
         let width = usize::from(inner.width);
-        let mut content = wrap(vec![
-            Line::styled(clean(&m.brief.title, false), Style::default().fg(ACCENT)),
-            Line::from(format!("Status    {}", mission_status(m))),
-            mission_fuel(m),
-            Line::from(format!("Return    {}", clean(&next, false))),
-        ]);
+        let (overview, more) = mission_overview::lines(m, width, state.pool_now_secs());
+        let mut content = wrap(overview);
         let result_start = content.rows;
         if let Some(result) = &page.latest {
             if let Some(excerpt) = page.excerpt.as_ref().filter(|_| !reading.expanded.get()) {
@@ -1577,7 +1539,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
                 content.append(wrap(heading("Latest result", MUTED)));
                 content.indexed(result.for_width(width), &rows.latest);
             }
-            if page.excerpt.is_some() {
+            if page.excerpt.is_some() && state.detail_buttons() {
                 // The disclosure remains reachable even at the end of a long log.
                 let label = if reading.expanded.get() {
                     " x Collapse "
@@ -1609,6 +1571,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             )),
             Line::from(format!("Model preferences    {:?}", m.pass_work_class())),
         ];
+        lines.extend(more);
         if let Some(pool) = &m.funding_pool {
             lines.push(Line::from(format!("Fuel pool    {}", clean(pool, false))));
         }
@@ -1641,8 +1604,18 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
             content.append(wrap(heading("Pass history", ACCENT)));
             let mut button =
                 |start: usize, label: &'static str, key: Option<crossterm::event::KeyCode>| {
+                    use crossterm::event::KeyCode as Key;
+                    let label = match key {
+                        Some(Key::Char('[')) if !state.detail_shortcuts() => "Newer passes",
+                        Some(Key::Char(']')) if !state.detail_shortcuts() => "Older passes",
+                        Some(Key::Enter) if !state.detail_buttons() => "Read failed",
+                        Some(Key::Enter) if !state.detail_shortcuts() => "Read failed · Retry",
+                        _ => label,
+                    };
                     let mut style = Style::new().fg(MUTED);
-                    let target = key.map(WidgetId::MissionKey);
+                    let target = key
+                        .filter(|_| state.detail_buttons())
+                        .map(WidgetId::MissionKey);
                     if let Some(target) = &target {
                         style = style.fg(ACCENT);
                         if state.hovered(target) {
@@ -1677,7 +1650,7 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
                 );
             }
         }
-        if page.excerpt.is_some() && !reading.expanded.get() {
+        if page.excerpt.is_some() && !reading.expanded.get() && state.detail_buttons() {
             let offset = state.page_scroll.get();
             let y = result_start.saturating_sub(offset);
             let end = result_end
@@ -1709,19 +1682,19 @@ fn missions(frame: &mut Frame, area: Rect, state: &TuiState) {
     let border = block("Missions");
     let body = border.inner(area);
     let rows = state.missions.iter().map(|m| {
-        ListItem::new(format!(
-            "{}   {}",
-            clean(&m.brief.title, false),
-            mission_status(m)
-        ))
-        .style(Style::default().add_modifier(match &state.hover {
-            Some(WidgetId::Mission(host, id, revision))
-                if host == &m.host && id == &m.id && *revision == m.revision =>
-            {
-                Modifier::UNDERLINED
-            }
-            _ => Modifier::empty(),
-        }))
+        let status = mission_status(m);
+        // Reserve the selection marker and the status before fitting the title.
+        let room = usize::from(body.width).saturating_sub(status.len() + 4);
+        ListItem::new(format!("{}  {status}", card_preview(&m.brief.title, room))).style(
+            Style::default().add_modifier(match &state.hover {
+                Some(WidgetId::Mission(host, id, revision))
+                    if host == &m.host && id == &m.id && *revision == m.revision =>
+                {
+                    Modifier::UNDERLINED
+                }
+                _ => Modifier::empty(),
+            }),
+        )
     });
     let mut selection =
         state

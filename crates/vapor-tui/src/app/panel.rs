@@ -689,6 +689,10 @@ impl TuiState {
         self.panel.focused && !self.panel.collapsed && self.owns_panel()
     }
 
+    pub(super) fn can_show_tab_keys(&self) -> bool {
+        self.can_suspend_panel() && self.panel.active().is_some() && !self.reading_full_forum()
+    }
+
     pub fn choosing_app(&self) -> bool {
         self.panel_focused() && self.panel.picker.is_some()
     }
@@ -1097,6 +1101,18 @@ impl TuiState {
             return;
         }
         rect.height = 1;
+        if (self.panel.reader.editing() || self.panel.forum.find.editing())
+            && !self.reader_control_allowed(&control)
+        {
+            // Keep the tab name for context without promising a tab change.
+            if matches!(control, Control::Switch(_)) {
+                frame.render_widget(
+                    Line::styled(label, Style::new().fg(color(surface::MUTED))),
+                    rect,
+                );
+            }
+            return;
+        }
         let id = WidgetId::Panel(control);
         self.record(rect, id.clone());
         let mut style = Style::new().fg(color(surface::ACCENT));

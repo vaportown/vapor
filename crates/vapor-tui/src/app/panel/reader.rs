@@ -1185,6 +1185,27 @@ impl TuiState {
                 || self.panel.forum.find.editing())
     }
 
+    pub(crate) fn reader_edit_shortcuts(&self) -> Option<&'static [&'static str]> {
+        if self.panel.forum.find.editing() {
+            return Some(&["Esc cancel", "Ctrl+U clear", "Backspace delete"]);
+        }
+        let reader = &self.panel.reader;
+        if !reader.editing() {
+            return None;
+        }
+        if reader.busy || reader.mic.active() {
+            return Some(&[]);
+        }
+        Some(match &reader.editing {
+            Some(Edit::Meeting { frozen: false, .. }) => {
+                &["Tab field", "Ctrl+U clear", "Backspace delete"]
+            }
+            Some(Edit::Search(_)) => &["Ctrl+U clear", "Backspace delete"],
+            // Save and discard confirmations carry their own controls.
+            _ => &[],
+        })
+    }
+
     pub(crate) fn reader_control_allowed(&self, control: &Control) -> bool {
         if self.panel.title.is_some() {
             return matches!(control, Control::TitleKey(_));

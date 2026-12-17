@@ -23,7 +23,38 @@ use serde_json::value::RawValue;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use vapor_proto::session_views::*;
-use vapor_store::VaporStore;
+use vapor_store::{VaporStore, session_views::paired::PairedViewLifetime};
+
+pub(crate) const WHILE_SHARED_FEATURE: &str = "sessions-paired-while-shared-v1";
+
+/// This opt-in belongs only to the local person route. The public locator,
+/// paired device requests and ordinary reusable creation keep their old schema.
+fn paired_creation(
+    body: &RawValue,
+) -> Result<(paired::CreatePairedSessionView, PairedViewLifetime), Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WhileShared {
+        while_shared: Box<RawValue>,
+    }
+    if let Ok(request) = decode(body) {
+        return Ok((request, PairedViewLifetime::Reusable));
+    }
+    // Struct deserialization also accepts positional arrays. Both levels must
+    // be objects so the person has to name the lifetime and all coordinates.
+    if !cfg!(feature = "paired-session-input") || !body.get().trim_start().starts_with('{') {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let request: WhileShared = decode(body)?;
+    if !request.while_shared.get().trim_start().starts_with('{') {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok((
+        decode(&request.while_shared)?,
+        PairedViewLifetime::WhileShared,
+    ))
+}
+
 pub(crate) mod fuel;
 mod fuel_field;
 type Error = StatusCode;
@@ -103,7 +134,8 @@ async fn manage(
         };
     }
     if uri.path().ends_with("/create-paired") {
-        return crate::relay::paired::create(state, decode(&body)?)
+        let (request, lifetime) = paired_creation(&body)?;
+        return crate::relay::paired::create(state, request, lifetime)
             .await
             .map(|locator| Json(locator).into_response());
     }
@@ -555,6 +587,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn while_shared_requires_an_explicit_creation_envelope() {
+        let ordinary = r#"{"host_id":"isolated-host","project":"p","instance_id":"sessions","device_id":"phone"}"#;
+        let request = |body: &str| paired_creation(serde_json::from_str(body).unwrap());
+        assert!(matches!(
+            request(ordinary),
+            Ok((_, PairedViewLifetime::Reusable))
+        ));
+        let dedicated = format!(r#"{{"while_shared":{ordinary}}}"#);
+        // This is the old host's decoder. It must refuse the opt-in rather than
+        // silently issue a reusable grant to a newer application.
+        assert!(serde_json::from_str::<paired::CreatePairedSessionView>(&dedicated).is_err());
+        assert_eq!(
+            matches!(
+                request(&dedicated),
+                Ok((_, PairedViewLifetime::WhileShared))
+            ),
+            cfg!(feature = "paired-session-input")
+        );
+        let positionals = r#"["isolated-host","p","sessions","phone"]"#;
+        for invalid in [
+            format!("[{ordinary}]"),
+            format!("[{positionals}]"),
+            format!(r#"{{"while_shared":{positionals}}}"#),
+            format!(r#"{{"while_shared":{ordinary},"while_shared":{ordinary}}}"#),
+            format!(r#"{{"while_shared":{ordinary},"grant_id":"other"}}"#),
+            dedicated.replace(
+                r#""device_id":"phone""#,
+                r#""device_id":"phone","device_id":"other""#,
+            ),
+            ordinary.replace(r#""device_id""#, r#""while_shared":true,"device_id""#),
+            r#"{"while_shared":null}"#.into(),
+        ] {
+            assert!(matches!(
+                request(&invalid),
+                Err(StatusCode::UNPROCESSABLE_ENTITY)
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn management_preserves_the_typed_json_envelope_before_applying_an_operation() {
         let person = "fixture-person";
@@ -583,6 +655,16 @@ mod tests {
                 "application/json",
                 r#"{"host_id":"isolated-host","project":"p","instance_id":"panel","device_id":"phone"}"#,
                 StatusCode::FORBIDDEN,
+            ),
+            (
+                "create-paired",
+                "application/json",
+                r#"{"while_shared":{"host_id":"isolated-host","project":"p","instance_id":"sessions","device_id":"phone"}}"#,
+                if cfg!(feature = "paired-session-input") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                },
             ),
             (
                 "create",

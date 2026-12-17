@@ -209,10 +209,15 @@ fn full_page_citations_follow_only_the_current_reading_and_survive_a_lost_read()
             "summary":"","kept":true,"revision":1
         }))
     });
+    assert!(super::chapter_frame_at(&state, 128).contains("b Back"));
+    for c in ['i', 'x'] {
+        assert_eq!(state.handle_key(Key::Char(c)), None);
+    }
     let missing = checkpoint(&state, 128, "forum-links-missing.svg");
     assert!(
         missing.contains("Unavailable")
             && missing.contains("b Back")
+            && !missing.contains("i Reply")
             && !missing.contains("Private contents"),
         "{missing}"
     );

@@ -4,7 +4,7 @@
 //! Local commands for mission actors. Each request takes its issuer from the
 //! authenticated transport, including reads of a previously admitted request.
 
-use crate::{DaemonState, events_v2::Guard, tokens::Writer};
+use crate::{DaemonState, events_v2::Guard, http::Peer, tokens::Writer};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
@@ -19,7 +19,20 @@ use vapor_store::{
     mission_effects::{AdmissionAnswer, CommandWriter},
 };
 
+mod kept;
+
 type Response = (StatusCode, Json<Value>);
+type Caller = (
+    State<DaemonState>,
+    Extension<Arc<Guard>>,
+    HeaderMap,
+    Option<Extension<ConnectInfo<Peer>>>,
+);
+
+fn identified(peer: Option<Extension<ConnectInfo<Peer>>>) -> Option<Peer> {
+    peer.map(|p| p.0.0)
+        .filter(|p| !matches!(p, Peer::Unknown | Peer::Process(0)))
+}
 
 #[derive(serde::Deserialize)]
 struct Target {
@@ -29,6 +42,7 @@ struct Target {
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/missions", post(create))
+        .merge(kept::routes())
         .route("/missions/{mission}/commands", post(command))
         .route("/missions/{mission}/requests/{request}", get(receipt))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -98,16 +112,39 @@ impl Operation {
 }
 
 async fn respond(
-    state: DaemonState,
-    guard: Arc<Guard>,
-    headers: HeaderMap,
+    (State(state), Extension(guard), headers, peer): Caller,
     target: Target,
     operation: Operation,
 ) -> Response {
+    if headers.get_all("authorization").iter().count() > 1 {
+        return refused(StatusCode::FORBIDDEN, "grant");
+    }
     let writer = match guard.authenticated_writer(&headers) {
         Ok(writer) => writer,
         Err((status, _)) => return refused(status, "authentication"),
     };
+    // A session credential retains its own namespace. A person credential
+    // always needs the local process check, even on a receipt or replay.
+    if matches!(writer, Writer::Person) {
+        let Some(peer) = identified(peer) else {
+            return refused(StatusCode::FORBIDDEN, "grant");
+        };
+        let caller = state.clone();
+        if !matches!(
+            crate::blocking::run(move || crate::connections::not_from_a_session(
+                &caller,
+                Some(peer)
+            ))
+            .await,
+            Ok(Ok(()))
+        ) {
+            return refused(StatusCode::FORBIDDEN, "grant");
+        }
+    } else if matches!(&operation, Operation::Command { body, .. }
+        if matches!(body.command.as_str(), "turn.summarize" | "turn.summarize@1"))
+    {
+        return refused(StatusCode::FORBIDDEN, "grant");
+    }
     if target
         .host_id
         .as_deref()
@@ -143,65 +180,28 @@ async fn respond(
 }
 
 async fn create(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
+    caller: Caller,
     Query(target): Query<Target>,
-    headers: HeaderMap,
     Json(body): Json<MissionStartRequest>,
 ) -> Response {
-    respond(state, guard, headers, target, Operation::Create(body)).await
+    respond(caller, target, Operation::Create(body)).await
 }
 
 async fn command(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
+    caller: Caller,
     Path(mission): Path<String>,
     Query(target): Query<Target>,
-    headers: HeaderMap,
-    peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     Json(body): Json<CommandRequest>,
 ) -> Response {
-    if matches!(body.command.as_str(), "turn.summarize" | "turn.summarize@1") {
-        if !matches!(guard.authenticated_writer(&headers), Ok(Writer::Person)) {
-            return refused(StatusCode::FORBIDDEN, "grant");
-        }
-        let caller = state.clone();
-        if !matches!(
-            crate::blocking::run(move || crate::connections::not_from_a_session(
-                &caller,
-                peer.map(|p| p.0.0)
-            ))
-            .await,
-            Ok(Ok(()))
-        ) {
-            return refused(StatusCode::FORBIDDEN, "grant");
-        }
-    }
-    respond(
-        state,
-        guard,
-        headers,
-        target,
-        Operation::Command { mission, body },
-    )
-    .await
+    respond(caller, target, Operation::Command { mission, body }).await
 }
 
 async fn receipt(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
+    caller: Caller,
     Path((mission, request)): Path<(String, String)>,
     Query(target): Query<Target>,
-    headers: HeaderMap,
 ) -> Response {
-    respond(
-        state,
-        guard,
-        headers,
-        target,
-        Operation::Receipt { mission, request },
-    )
-    .await
+    respond(caller, target, Operation::Receipt { mission, request }).await
 }
 
 #[cfg(test)]
@@ -211,7 +211,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn request(
+    pub(super) async fn request(
         app: &Router,
         path: &str,
         token: Option<&str>,
@@ -240,11 +240,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_person_needs_one_credential_and_an_identifiable_peer_on_every_actor_route() {
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("local-fixture".into());
+        let app = crate::http::router(state);
+        let peer = |pid| {
+            app.clone()
+                .layer(Extension(ConnectInfo(Peer::Process(pid))))
+        };
+        let local = peer(std::process::id());
+        let unknown = app.clone().layer(Extension(ConnectInfo(Peer::Unknown)));
+        let duplicate = local.layer(axum::middleware::map_request(
+            |mut req: axum::extract::Request| async {
+                req.headers_mut()
+                    .append("authorization", "Bearer local-fixture".parse().unwrap());
+                req
+            },
+        ));
+        for (path, body) in [
+            (
+                "/v2/missions",
+                Some(json!({"request_id":"start","start":{"prompt":{"text":"Test"}}})),
+            ),
+            (
+                "/v2/missions/root/commands",
+                Some(
+                    json!({"request_id":"set","command":"state.set","args":{"path":"count","value":1}}),
+                ),
+            ),
+            ("/v2/missions/root/requests/start", None),
+            ("/v2/missions/kept", None),
+            (
+                "/v2/missions/keep",
+                Some(
+                    json!({"request_id":"keep","subject":{"host_id":"host","task_id":"record","session_id":"wrap","created_at_secs":1}}),
+                ),
+            ),
+            (
+                "/v2/missions/root/prompt",
+                Some(
+                    json!({"request_id":"prompt","host_id":"host","expected_revision":1,"prompt":"Test"}),
+                ),
+            ),
+        ] {
+            for rejected in [&app, &unknown, &peer(0), &duplicate] {
+                assert_eq!(
+                    request(rejected, path, Some("local-fixture"), None, body.clone())
+                        .await
+                        .0,
+                    StatusCode::FORBIDDEN,
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn mission_routes_keep_the_recorded_issuer_on_commands_replays_and_reads() {
         let state = DaemonState::new(Default::default(), None, None);
         state.set_local_token("fixture-person".into());
         let db = state.vapor_store().unwrap();
-        let app = crate::http::router(state.clone());
+        let app = crate::http::router(state.clone()).layer(Extension(ConnectInfo(
+            crate::http::Peer::Process(std::process::id()),
+        )));
         let start = json!({"request_id":"start","start":{"prompt":{"text":"Test"}}});
         let person = Some("fixture-person");
         let path = "/v2/missions";

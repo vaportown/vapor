@@ -163,7 +163,32 @@ fn binding(state: &DaemonState, task: &TaskRecord) -> Result<(Subject, u32), Err
     ))
 }
 
+/// The task read lock must cover both this check and the requested operation.
+pub(crate) fn live_wrapper_pid(
+    state: &DaemonState,
+    task: &TaskRecord,
+    subject: &Subject,
+) -> Option<u32> {
+    let (bound, pid) = binding(state, task).ok()?;
+    if bound != *subject || task.facets.contains_key("vapor.mission") {
+        return None;
+    }
+    let birth = vapor_os::peer::process_birth(pid)?;
+    let sessions = state.approval_controls().0.lock().ok()?;
+    sessions
+        .get(&subject.session_id)?
+        .matches(subject, pid, &birth)
+        .then_some(pid)
+}
+
 impl Presence {
+    fn matches(&self, subject: &Subject, pid: u32, birth: &str) -> bool {
+        self.subject == *subject
+            && self.pid == pid
+            && self.process_birth.as_deref() == Some(birth)
+            && self.seen.elapsed() < FRESH
+    }
+
     fn status(&self, revision: u32, enabled: bool) -> Status {
         Status {
             subject: self.subject.clone(),
@@ -249,12 +274,7 @@ fn person_setting(
                 .map_err(|_| Error::SERVICE_UNAVAILABLE)?;
             let live = sessions
                 .get(&subject.session_id)
-                .filter(|l| {
-                    l.subject == *subject
-                        && l.pid == pid
-                        && l.process_birth.as_ref() == Some(&birth)
-                        && l.seen.elapsed() < FRESH
-                })
+                .filter(|l| l.matches(subject, pid, &birth))
                 .ok_or(Error::NOT_FOUND)?;
             let (revision, enabled) = if let Some(change) = change {
                 if change.instance != live.instance {
@@ -618,11 +638,13 @@ mod tests {
                 .is_ok()
         );
         let peer = Some(Peer::Process(pid));
+        assert_eq!(live_wrapper_pid(&state, &task, &subject), None);
         let first = synchronize(&state, peer, &req, true).unwrap().0;
         req.sequence += 1;
         req.applied_revision = Some(first.revision);
         let confirmed = synchronize(&state, peer, &req, true).unwrap().0;
         assert!(confirmed.applied && confirmed.enabled);
+        assert_eq!(live_wrapper_pid(&state, &task, &subject), Some(pid));
         assert_eq!(
             state
                 .approval_controls()
@@ -649,6 +671,7 @@ mod tests {
                 .get_mut(&subject.session_id)
                 .unwrap()
                 .process_birth = birth;
+            assert_eq!(live_wrapper_pid(&state, &task, &subject), None);
             assert!(
                 state
                     .approval_controls()

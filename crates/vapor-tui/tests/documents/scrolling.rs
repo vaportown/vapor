@@ -34,7 +34,7 @@ fn state(tab: char) -> TuiState {
     s
 }
 
-fn screen(state: &TuiState, width: u16, height: u16) -> String {
+pub(super) fn screen(state: &TuiState, width: u16, height: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| ui::draw_frame(f, state)).unwrap();
     term.backend()

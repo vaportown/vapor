@@ -242,6 +242,7 @@ async fn confirm(
 pub(crate) async fn create(
     state: DaemonState,
     d: CreatePairedSessionView,
+    lifetime: vapor_store::session_views::paired::PairedViewLifetime,
 ) -> Result<SessionViewLocator, StatusCode> {
     let (cloud, target) = confirm(&state, &d.host_id, &d.device_id, Purpose::Sessions).await?;
     crate::blocking::run(move || {
@@ -256,7 +257,7 @@ pub(crate) async fn create(
         state
             .vapor_store()
             .ok()?
-            .create_paired_session_view(&grant, &target)
+            .create_paired_session_view_with_lifetime(&grant, &target, lifetime)
             .ok()
             .flatten()
     })

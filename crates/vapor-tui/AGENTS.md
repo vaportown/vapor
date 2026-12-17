@@ -9,6 +9,7 @@
 | `src/lib.rs` | Terminal lifecycle, DEC 2026 synchronized frame loop, signal handling, and event dispatch | `TuiConfig`, `TerminalGuard`, `ExitSignals`, `run_tui`, `run_tui_with_updates` |
 | `src/app.rs` | Core state model, tab and pane navigation, key intent dispatch, and daemon action emission | `TuiState`, `ActivePane`, `TuiAction`, `VisibleSessions`, `SummaryRead` |
 | `src/app/reply.rs` and `src/app/mission_chat.rs` | Existing session input, delivery receipts and scoped Mission questions | `InputRequest`, `Question`, `Delivery` |
+| `src/app/kept.rs` | Keep a live session and address new work to a kept Mission on this host | `Request`, `Response`, `Review` |
 | `src/app/original.rs` and `src/app/panel.rs` | Private turn disclosure, attachment previews and conversation tabs | `Original`, `Shared`, `Request` |
 | `src/ui.rs` | Root 3-band layout, header, pool split view, footer shortcuts, OSC 8 page links, and Kitty gauge placement | `draw_frame`, `workspace_areas`, `render_kitty_overlay`, `shortcut_rows`, `page_hyperlink` |
 | `src/workspace.rs` | Sessions, Forum, Missions, and Plugins tab renderers, context menu items, and composer draft transforms | `draw`, `DRAFT_ACTIONS`, `draft_action_label`, `menu_items`, `ForumIndexScroll`, `visible_icons` |
@@ -101,9 +102,13 @@ just vlint-walks find-session inspect-pool read-forum
 just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
 ```
 
-Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from a short footer. Click `? Keys` or press `?` or `F1` in a workspace. Wheel, page and drag to the last line, resize, then press `Esc`. Check the same selection, reply and saved prompt on return. The guide reuses the original turn reader. It owns input until closed and clears pointer targets, Kitty images and OSC 8 links. Editors keep `?` as text.
+Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from a short footer. Click `? Keys` or press `?` or `F1` in a workspace. Wheel, page and drag to the last line, resize, then press `Esc`. Check the same selection, reply and saved prompt on return. Press `v` to focus an app tab and `?` to read the panel shortcuts. Try Delete during the guide and immediately after Escape, then type `?` in the tab title. The guide reuses the original turn reader. It owns input until closed and clears pointer targets, Kitty images and OSC 8 links. Editors keep `?` as text.
 
 Use `just vlint-walks terminal-monochrome` to inspect Pool selection, the moving scroll thumb, chart shading and typed block characters at narrow widths. This headless journey uses synthetic data and needs no graphics terminal.
+
+Run `just vlint-walks steer-mission` to open a daily report at 30 columns. Check its schedule, fuel balance and newest result, then start a question. After a pause and a resize, the corrected result should appear with the question still unsent. The same walk shows a fuel debt and an ended Mission.
+
+Run `just vlint-walks keep-terminal-mission` to review a live session with `F8 Keep Mission` and send a new prompt with `F8 Kept Mission`. Check the host, session and Mission before confirming with `Ctrl+S`. A changed Mission needs a fresh choice. A lost reply offers the same request for retry. Escape keeps an unsent prompt. The headless walk uses synthetic session data at 30 and 128 columns. Run `cargo test -p vapor --lib command::conversation::kept` to check the local requests against a loopback fixture.
 
 The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. Use `just vlint-walks scroll-terminal` to replay wheel input, page keys, resizing and returning from a later Forum page. These journeys use synthetic data with the terminal renderer and run headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.
 

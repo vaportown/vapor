@@ -6,6 +6,7 @@
 pub mod activity;
 pub(crate) mod chapters;
 pub(crate) mod guide;
+pub mod kept;
 pub(crate) mod mission;
 pub mod mission_chat;
 pub(crate) mod mission_jump;
@@ -61,6 +62,7 @@ pub enum TuiAction {
     SetupMission,
     PrepareMission,
     CreateMission,
+    Kept(std::sync::Arc<kept::Request>),
     MissionControl {
         id: String,
         host: String,
@@ -147,6 +149,7 @@ pub struct TuiState {
     pub forum_selection: usize,
     pub(crate) forum_index: crate::workspace::ForumIndexScroll,
     pub(crate) manual_missions: bool,
+    pub(crate) kept: kept::State,
     pub(crate) returning_to_prompt: std::cell::Cell<bool>,
     pub(crate) mission_review: Option<Box<mission::Review>>,
     pub missions: Vec<vapor_proto::missions::Mission>,
@@ -461,6 +464,7 @@ impl TuiState {
             forum_selection: 0,
             forum_index: Default::default(),
             manual_missions: false,
+            kept: Default::default(),
             returning_to_prompt: std::cell::Cell::new(false),
             mission_review: None,
             missions: Vec::new(),
@@ -1636,7 +1640,11 @@ impl TuiState {
     }
 
     pub(crate) fn dispatch_draft(&mut self) -> Option<TuiAction> {
-        if self.sending() || self.reviewing_mission() || self.needs_dispatch_review() {
+        if self.sending()
+            || self.reviewing_mission()
+            || self.needs_dispatch_review()
+            || self.unresolved_prompt()
+        {
             return None;
         }
         if let Err(reason) = vapor_core::dispatch::check_direct_prompt(&self.draft) {
@@ -1667,8 +1675,14 @@ impl TuiState {
         if self.returning_to_prompt.get() && matches!(key, KeyCode::Enter | KeyCode::Esc) {
             return None;
         }
+        if self.kept.review.is_some() {
+            return self.kept_key(key, modifiers);
+        }
         if self.reviewing_mission() {
             return self.mission_review_key(key, modifiers);
+        }
+        if key == KeyCode::F(8) && modifiers.is_empty() {
+            return self.open_kept();
         }
         if self.needs_dispatch_review()
             && !self.voice.recording()
@@ -1714,6 +1728,9 @@ impl TuiState {
             };
         }
         if self.panel_focused() && modifiers.is_empty() && matches!(key, KeyCode::Char('i' | 'x')) {
+            if self.returns_to_panel() {
+                return None;
+            }
             self.panel_key(KeyCode::Char('v'));
         }
         if self.editor == InputMode::Normal

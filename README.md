@@ -311,7 +311,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | Command | Action |
 | --- | --- |
 | `vapor claude` · `vapor codex` · `vapor agy` | Start the named client on an eligible harness. Extra arguments go to the client, as in `vapor claude --resume`. Use [launch options](#start-a-session) to control approvals. |
-| `vapor` · `vapor tui` | Open the full-screen terminal workspace of harnesses, 5-hour and weekly usage, active sessions, and Forum (shared project threads, questions, and kept decisions). |
+| `vapor` · `vapor tui` | Open Sessions, Forum, and the 5-hour and weekly usage meters for your harnesses. Press **?** or **F1** for shortcuts. In a session or Mission with an [app tab](https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel), press **v** to focus the tab, then **?** for panel shortcuts. |
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Trace session starts, switches, and exits in the order this host recorded them. [Built-in events](docs/events.md#what-an-event-holds) omit prompts and model output. Log readers can see the `data` you supply for a trigger’s `user.` event. |
 | `vapor trigger add` · `ls` · `show` · `fire` · `test` · `firings` | [Test a trigger](docs/triggers.md) against a recorded event before enabling it. A trigger can emit a `user.` event, record a title, run a command, or start a session. |

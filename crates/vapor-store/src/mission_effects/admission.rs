@@ -3,6 +3,8 @@
 
 use super::{SqliteConn, VaporStore};
 
+mod keep;
+
 /// Arrival from the authenticated daemon route. The request body carries no writer.
 #[derive(Debug, Clone, Copy)]
 pub enum CommandWriter<'a> {
@@ -104,6 +106,17 @@ impl VaporStore {
         request: &vapor_kernel::shapes::CommandRequest,
         at: u64,
     ) -> Result<AdmissionAnswer, String> {
+        self.admit_command(mission, writer, request, None, at)
+    }
+
+    fn admit_command(
+        &self,
+        mission: &str,
+        writer: CommandWriter<'_>,
+        request: &vapor_kernel::shapes::CommandRequest,
+        kept: Option<(&str, u64)>,
+        at: u64,
+    ) -> Result<AdmissionAnswer, String> {
         use serde_json::json;
         let issuer = writer.stored();
         let command = request
@@ -119,6 +132,9 @@ impl VaporStore {
             .mission_shadow_host
             .as_deref()
             .ok_or("local mission execution is disabled")?;
+        if kept.is_some_and(|(expected, _)| expected != host) {
+            return Ok(AdmissionAnswer::refused(404, "host"));
+        }
         inner.conn.with_tx(|conn| {
             if let Some(first) = first_answer(conn, mission, &issuer, &request.request_id, &digest)? {
                 return Ok(first);
@@ -136,7 +152,8 @@ impl VaporStore {
                 return Ok(AdmissionAnswer::refused(422, "invalid"));
             }
             let rows = conn.query_cached(
-                "SELECT status,claim_state FROM mission_actors WHERE id=?1 AND origin_host=?2",
+                "SELECT status,claim_state,revision,kept=1 AND parent='root' AND v1_ledger IS NULL
+                   FROM mission_actors WHERE id=?1 AND origin_host=?2",
                 &[mission.into(), host.into()],
             )?;
             let Some(actor) = rows.first() else {
@@ -155,6 +172,11 @@ impl VaporStore {
             }
             if actor.get_string(1) != "held" {
                 return Ok(AdmissionAnswer::refused(409, "claim_lost"));
+            }
+            if let Some((_, revision)) = kept
+                && (actor.get_u64(3) != 1 || actor.get_u64(2) != revision || actor.text(0) != "active")
+            {
+                return Ok(AdmissionAnswer::refused(409, "stale"));
             }
             if actor.get_string(0) == "ended" {
                 return Ok(AdmissionAnswer::refused(409, "ended"));
@@ -468,7 +490,9 @@ pub(super) fn checked_start(args: &serde_json::Value) -> Result<(), ()> {
         return Err(());
     }
     match prompt.iter().next().map(|(k, v)| (k.as_str(), v.as_str())) {
-        Some(("text", Some(text))) if !text.trim().is_empty() && text.len() <= 8192 => {}
+        Some(("text", Some(text)))
+            if !text.trim().is_empty()
+                && text.len() <= vapor_proto::missions::local::MAX_PROMPT_BYTES => {}
         Some(("writing", Some(id)))
             if id.starts_with("writing/") && id.len() > 8 && id.len() <= 256 => {}
         Some(("from", Some("mission"))) => {}
