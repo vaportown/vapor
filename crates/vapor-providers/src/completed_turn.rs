@@ -220,13 +220,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     }
     // A later genuine end can resolve a dispute. Earlier rejected
     // markers and fallback answers must no longer split this exchange.
-    let filtered;
-    let records = if replayed {
-        filtered = crate::codex::review_replay(rollout_tail)?;
-        &filtered
-    } else {
-        rollout_tail
-    };
+    let records = crate::codex::decision_records(rollout_tail, replayed)?;
     let body = records.strip_suffix('\n')?;
     let mut events: Vec<(&str, Value)> = Vec::new();
     let mut found_end = false;
@@ -648,7 +642,9 @@ impl TurnTail {
         if self.clipped_codex.is_none() {
             return Some(self.records());
         }
-        crate::interrupted::codex_failure_candidate(self.records())?;
+        if !crate::interrupted::codex_failure_candidate(self.records()) {
+            return None;
+        }
         if self.rejects_refusal() {
             return None;
         }
@@ -1543,6 +1539,69 @@ mod tests {
             let turns = crate::codex::extract_public_turns(&log, 20);
             assert_eq!(turns.last().unwrap().text, "Package verified.");
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn delayed_records_do_not_change_a_completed_request_or_its_recap() {
+        let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+        let start = |id: &str| event(json!({"type":"task_started","turn_id":id}));
+        let user = |id: &str, text: &str| {
+            event(json!({"type":"user_message","turn_id":id,"message":text}))
+        };
+        let end = |id: &str, text: &str| {
+            event(json!({"type":"task_complete","turn_id":id,"last_agent_message":text}))
+        };
+        let old = user("old", "Use the previous build.");
+        let prior = [
+            start("old"),
+            old.clone(),
+            end("old", "Done."),
+            start("new"),
+            user("new", "Only verify budgets."),
+        ];
+        let done = end("new", "First build passed. The second is pending.");
+        let expected =
+            codex_completed_turn(&(lines(&prior) + &lines(std::slice::from_ref(&done)))).unwrap();
+        for echo in [
+            old,
+            event(json!({"type":"turn_aborted","turn_id":"old"})),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","turn_id":"old","content":"Use the previous build."}}),
+        ] {
+            for suffix in [[echo.clone(), done.clone()], [done.clone(), echo.clone()]] {
+                let raw = lines(&prior) + &lines(&suffix);
+                let turn = codex_completed_turn(&raw).unwrap();
+                assert_eq!(turn.user_prompt.as_deref(), Some("Only verify budgets."));
+                assert_eq!(turn, expected);
+            }
+            // A real tool result after completion still invalidates the
+            // review. Filtering a delayed record cannot undo the work.
+            let work = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"build","output":"A later result."}});
+            let raw = lines(&prior) + &lines(&[done.clone(), work, echo]);
+            assert!(codex_completed_turn(&raw).is_none());
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_new_submission_after_abort_does_not_inherit_the_cancelled_question() {
+        let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+        let raw = lines(&[
+            event(json!({"type":"task_started","turn_id":"first"})),
+            event(json!({"type":"user_message","message":"Run the tests."})),
+            event(
+                json!({"type":"request_user_input","call_id":"ask","questions":[{"id":"target","question":"Which platform?"}]}),
+            ),
+            event(json!({"type":"turn_aborted","turn_id":"first"})),
+            event(json!({"type":"user_message","turn_id":"new","message":"Check the budget."})),
+            event(
+                json!({"type":"task_complete","turn_id":"new","last_agent_message":"Build passed."}),
+            ),
+        ]);
+        let turn = codex_completed_turn(&raw).expect("the person started a different request");
+        assert_eq!(turn.user_prompt.as_deref(), Some("Check the budget."));
+        assert!(!turn.has_pending_question);
+        assert!(!crate::codex::turn_status(&raw).waiting());
     }
 
     // spec[verify session.rotation.at-limit]

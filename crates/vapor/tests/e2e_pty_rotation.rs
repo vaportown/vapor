@@ -6020,6 +6020,11 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_accepts_a_bare_current_error_before_a_closed_turn_echo() {
+        check_rollout_limit(RolloutLimit::ClosedSuffix);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_accepts_a_bare_current_error_after_a_closed_turn_echo() {
         check_rollout_limit(RolloutLimit::ClosedEcho);
     }
@@ -6126,6 +6131,7 @@ printf x >> attempts"#,
         ForeignUser,
         ClippedUser,
         ClosedEcho,
+        ClosedSuffix,
         CleanExit,
         Rewritten,
         Grown,
@@ -6246,10 +6252,9 @@ printf x >> attempts"#,
         // before the first frame. Only the fallback cases start with a live
         // writer. Publish a closed file for cases that start in the gap.
         let pending = root_rollout.with_extension("pending");
-        let delayed_user = matches!(
-            case,
-            RolloutLimit::ForeignUser | RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho
-        );
+        let closed_echo = matches!(case, RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix);
+        let delayed_user =
+            closed_echo || matches!(case, RolloutLimit::ForeignUser | RolloutLimit::ClippedUser);
         let live = exiting
             || delayed_user
             || stale
@@ -6262,7 +6267,7 @@ printf x >> attempts"#,
             root_rollout.display()
         );
         let screen = match case {
-            RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho => "printf 'Unrecognized layout\\r\\n'\nsleep 3\nexit 9".into(),
+            RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix => "printf 'Unrecognized layout\\r\\n'\nsleep 3\nexit 9".into(),
             RolloutLimit::ClippedWrong => "printf 'Unrecognized layout\\r\\n'\nsleep 1.8\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3".into(),
             RolloutLimit::ClippedAbort | RolloutLimit::Aborted | RolloutLimit::WrongTurn => format!(
                 "cat '{}'\nsleep 1.2\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3",
@@ -6361,7 +6366,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
         };
-        let begin = if case == RolloutLimit::ClosedEcho {
+        let begin = if closed_echo {
             format!(
                 r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed."}}}}\n' "$now" >&3
 {start_turn}
@@ -6385,13 +6390,15 @@ printf '%s\n' "$new_turn" >&3"#
 {padding}
 printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old",{result}}}}}\n' "$now" >&3"#
             )
-        } else if case == RolloutLimit::ClosedEcho {
-            format!(
-                r#"{large_result}
-printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"old"}}}}\n' "$now" >&3
-printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"user_message","turn_id":"old","message":"Start a different build."}}}}\n' "$now" >&3
-printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"error","turn_id":"new","codex_error_info":"usage_limit_exceeded"}}}}\n' "$now" >&3"#
-            )
+        } else if closed_echo {
+            let echo = r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"old"}}\n' "$now" >&3
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","turn_id":"old","message":"Start a different build."}}\n' "$now" >&3"#;
+            let error = r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"error","turn_id":"new","codex_error_info":"usage_limit_exceeded"}}\n' "$now" >&3"#;
+            if case == RolloutLimit::ClosedSuffix {
+                format!("{large_result}\n{error}\n{echo}")
+            } else {
+                format!("{large_result}\n{echo}\n{error}")
+            }
         } else if case == RolloutLimit::ClippedUser {
             format!(
                 r#"{large_result}
@@ -7933,6 +7940,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_refusal_rejects_a_clipped_foreign_error_without_a_screen,
         real_pty_codex_refusal_matches_a_clipped_current_error_after_a_delayed_request,
         real_pty_codex_refusal_accepts_a_bare_current_error_after_a_closed_turn_echo,
+        real_pty_codex_refusal_accepts_a_bare_current_error_before_a_closed_turn_echo,
         real_pty_codex_refusal_keeps_the_current_request_after_a_delayed_user_row,
         real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events,
         real_pty_codex_refusal_cannot_revive_a_request_after_wrong_turn_events,

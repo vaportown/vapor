@@ -72,6 +72,54 @@ fn only_a_fresh_terminal_error_can_corroborate_the_final_screen_on_exit() {
 
 // spec[verify session.rotation.at-limit]
 #[test]
+fn late_records_from_a_closed_turn_cannot_erase_an_active_refusal() {
+    let event =
+        |payload: Value| json!({"timestamp":stamp(NOW_MS),"type":"event_msg","payload":payload});
+    let prefix = [
+        event(
+            json!({"type":"task_complete","turn_id":"old","last_agent_message":"First build passed."}),
+        ),
+        event(json!({"type":"task_started","turn_id":"new"})),
+        event(json!({"type":"user_message","turn_id":"new","message":"Check the budget."})),
+        event(json!({"type":"error","turn_id":"new","codex_error_info":"usage_limit_exceeded"})),
+    ];
+    let raw = lines(&prefix);
+    let refusal = codex_turn_failure(&raw).unwrap();
+    for echo in [
+        event(json!({"type":"turn_aborted","turn_id":"old"})),
+        event(json!({"type":"user_message","turn_id":"old","message":"Use the previous build."})),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","turn_id":"old","content":"Use the previous build."}}),
+    ] {
+        let tail = raw.clone() + &lines(std::slice::from_ref(&echo));
+        assert_eq!(codex_turn_failure(&tail).as_ref(), Some(&refusal));
+        assert!(codex_limit_still_current(&tail, NOW_MS - 1, None));
+        for (error, message_only) in [
+            (json!({"codex_error_info":"usage_limit_exceeded"}), false),
+            (json!({"message":"You've hit your usage limit."}), true),
+        ] {
+            let end = event(json!({"type":"task_complete","turn_id":"new","error":error}));
+            let completed = lines(&prefix[..3]) + &lines(&[end, echo.clone()]);
+            assert_eq!(codex_turn_failure(&completed).is_some(), !message_only);
+            assert_eq!(
+                codex_exit_matches_notice(&completed, NOW_MS - 1),
+                message_only
+            );
+        }
+        for id in ["new", "other", ""] {
+            let mut active = echo.clone();
+            active["payload"]["turn_id"] = json!(id);
+            let current = raw.clone() + &lines(&[active]);
+            assert!(codex_turn_failure(&current).is_none());
+            assert!(!codex_limit_still_current(&current, NOW_MS - 1, None));
+        }
+    }
+    let work = event(json!({"type":"agent_message","message":"Work resumed."}));
+    let echo = event(json!({"type":"turn_aborted","turn_id":"old"}));
+    assert!(codex_turn_failure(&(raw + &lines(&[work, echo]))).is_none());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
 fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
     let event =
         |payload: Value| json!({"timestamp":stamp(NOW_MS),"type":"event_msg","payload":payload});

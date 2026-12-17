@@ -153,12 +153,16 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
 
 /// A short, complete log can contain the same disputed end as a clipped
 /// one. Use the identical filter before walking backwards for its request.
-pub(crate) fn review_replay(records: &str) -> Option<String> {
+pub(crate) fn decision_records(records: &str, replayed: bool) -> Option<std::borrow::Cow<'_, str>> {
+    if !replayed {
+        return Some(std::borrow::Cow::Borrowed(records));
+    }
     let mut turns = CodexHistory::new(0);
     turns.review = Some(ReviewWindow::default());
     read_records(&mut turns, records.as_bytes()).ok()?;
     let window = turns.review?;
-    (!turns.completions.disputed && !window.incomplete).then_some(window.records)
+    (!turns.completions.disputed && !window.incomplete)
+        .then_some(std::borrow::Cow::Owned(window.records))
 }
 
 /// Read one record at a time. A long session can occupy hundreds of MiB,
@@ -468,7 +472,8 @@ impl CodexHistory {
         let item = record.get("payload").unwrap_or(record);
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
-        if !self.completions.observe(record, self.turn_id.as_deref()) {
+        let disposition = self.completions.observe(record, self.turn_id.as_deref());
+        if disposition == turn_status::Disposition::Ignore {
             // Disputed rows do not belong to the active turn. An
             // immediate repeated start still fences an idle receipt.
             if !self.completions.disputed
@@ -485,6 +490,21 @@ impl CodexHistory {
                 self.unlabelled = None;
             }
             return;
+        }
+        if disposition == turn_status::Disposition::NewRequestAfterAbort {
+            // An accepted new request after cancellation is a new exchange,
+            // even on clients that skip the start marker. Keep public turns,
+            // but never let an old form or fallback answer cross the boundary.
+            self.forms = Default::default();
+            self.turn_id = item["turn_id"].as_str().map(str::to_owned);
+            self.completed = false;
+            self.interrupted = false;
+            self.unlabelled = None;
+            self.provisional = None;
+            self.last_user_was_item = None;
+            if let Some(window) = &mut self.review {
+                *window = ReviewWindow::default();
+            }
         }
         // Some clients replay a final message without its start. Only
         // the end identifies which request it belonged to. A following

@@ -247,7 +247,7 @@
     },
     "rotation.disputed-completion": {
       "path": "crates/vapor-providers/src/codex.rs",
-      "before": "if !self.completions.observe(record, self.turn_id.as_deref()) {",
+      "before": "if disposition == turn_status::Disposition::Ignore {",
       "after": "if false {",
       "expect": ["rotation.handoff"],
       "expectBroken": []
@@ -373,8 +373,8 @@
     },
     "rotation.handoff-discarded-final": {
       "path": "crates/vapor-providers/src/codex.rs",
-      "before": "self.provisional = None;",
-      "after": "self.finish_message();",
+      "before": "self.provisional = None;\n                self.unlabelled = None;",
+      "after": "self.finish_message();\n                self.unlabelled = None;",
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },
@@ -4379,9 +4379,23 @@
       "expect": ["health.recovery", "rotation.handoff", "rotation.order"],
       "expectBroken": []
     },
+    "rotation.filter-closed-records": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "replayed = true;\n                continue;",
+      "after": "replayed = false;\n                continue;",
+      "expect": ["health.recovery", "rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.use-checked-records": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "if !replayed {",
+      "after": "if true {",
+      "expect": ["rotation.order"],
+      "expectBroken": []
+    },
     "rotation.verify-refusal-owner": {
       "path": "crates/vapor-providers/src/interrupted.rs",
-      "before": "if crate::codex::turn_status(rollout_tail).disputed_completion {",
+      "before": "if status.disputed_completion || status.aborted {",
       "after": "if false {",
       "expect": ["rotation.order"],
       "expectBroken": []

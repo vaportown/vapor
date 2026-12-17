@@ -506,11 +506,31 @@ pub(super) struct Completions {
     pub(super) disputed: bool,
 }
 
+/// Both the public history and the follow-up reader must apply the
+/// same boundaries, including on short transcripts read in one pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Disposition {
+    Keep,
+    Ignore,
+    NewRequestAfterAbort,
+}
+
 impl Completions {
+    pub(super) fn observe(&mut self, row: &Value, open: Option<&str>) -> Disposition {
+        let aborted = self.aborted;
+        if !self.accepts_record(row, open) {
+            Disposition::Ignore
+        } else if aborted && !self.aborted && new_request(row) {
+            Disposition::NewRequestAfterAbort
+        } else {
+            Disposition::Keep
+        }
+    }
+
     /// Skip an old turn from its first replayed marker. Waiting for its
     /// end would already put an obsolete final in the public handoff.
     /// A different request inside the replay still belongs to the person.
-    pub(super) fn observe(&mut self, row: &Value, open: Option<&str>) -> bool {
+    fn accepts_record(&mut self, row: &Value, open: Option<&str>) -> bool {
         let item = &row["payload"];
         let kind = item["type"].as_str();
         let event = row["type"] == "event_msg";
@@ -644,7 +664,13 @@ impl Completions {
     }
 
     fn earlier_turn(&self, id: &str) -> bool {
-        self.expected.is_some_and(|owner| owner != fingerprint(id)) && self.closed.get(id).is_some()
+        // After a terminal error there may be no open turn. Until
+        // activity resumes the last completion still names the owner.
+        let different = match self.expected {
+            Some(owner) => owner != fingerprint(id),
+            None => !self.intervening && self.id.as_deref().is_some_and(|last| last != id),
+        };
+        different && self.closed.get(id).is_some()
     }
 
     pub(super) fn rejects_refusal(&self) -> bool {
@@ -826,9 +852,22 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
             continue;
         };
         let item = &row["payload"];
-        if !completions.observe(&row, open_turn.as_deref()) {
-            replayed |= completions.disputed;
-            continue;
+        match completions.observe(&row, open_turn.as_deref()) {
+            Disposition::Ignore => {
+                // A known late record need not make this turn disputed.
+                // Never let a later reverse scan put the record back.
+                replayed = true;
+                continue;
+            }
+            Disposition::NewRequestAfterAbort => {
+                replayed = true;
+                forms = Forms::default();
+                calls.clear();
+                running.clear();
+                completed = false;
+                open_turn = item["turn_id"].as_str().map(str::to_owned);
+            }
+            Disposition::Keep => {}
         }
         // Older logs omit turn starts. A real request after completion
         // starts a new exchange even without a marker.

@@ -519,16 +519,31 @@ pub(crate) fn codex_turn_activity(row: &Value) -> bool {
 /// when its bare `error` event is the last word so far. `rollout_tail` may begin mid-file;
 /// a last line that is still being written means nothing is reported.
 pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
-    let failure = codex_failure_candidate(rollout_tail)?;
-    if crate::codex::turn_status(rollout_tail).disputed_completion {
+    let raw = scan_codex_failure(rollout_tail, false);
+    if raw.is_none()
+        && !(rollout_tail.contains("\"turn_id\"") && codex_failure_candidate(rollout_tail))
+    {
         return None;
     }
-    Some(failure)
+    let (status, _, _, replayed) = crate::codex::turn_context(rollout_tail);
+    if status.disputed_completion || status.aborted {
+        return None;
+    }
+    if !replayed {
+        return raw;
+    }
+    let records = crate::codex::decision_records(rollout_tail, true)?;
+    scan_codex_failure(&records, false)
 }
 
-/// A cheap filter for deciding when to validate a clipped log. This
-/// result alone cannot authorize a switch or retry.
-pub(crate) fn codex_failure_candidate(rollout_tail: &str) -> Option<TurnFailure> {
+/// A tagged request or abort *might* be an old echo. Scan past it
+/// only to decide whether a clipped log needs validation. This hint
+/// never supplies a failure or authorizes a switch.
+pub(crate) fn codex_failure_candidate(tail: &str) -> bool {
+    scan_codex_failure(tail, true).is_some()
+}
+
+fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<TurnFailure> {
     let mut latest: Option<TurnFailure> = None;
     // An older Codex records the error first and then completes the turn without one.
     let mut bare_completion = false;
@@ -541,6 +556,18 @@ pub(crate) fn codex_failure_candidate(rollout_tail: &str) -> Option<TurnFailure>
             break;
         };
         if codex_turn_activity(&row) {
+            let item = &row["payload"];
+            if look_past_echoes
+                && item["turn_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+                && (matches!(
+                    item["type"].as_str(),
+                    Some("turn_aborted" | "task_aborted" | "user_message")
+                ) || (item["type"] == "message" && item["role"] == "user"))
+            {
+                continue;
+            }
             latest.as_ref()?;
             bare_completion = false;
             continue;
@@ -613,6 +640,13 @@ pub(crate) fn codex_failure_candidate(rollout_tail: &str) -> Option<TurnFailure>
 /// This can corroborate a native usage notice on a failed client's final
 /// screen. Never use a message alone for transcript-only detection.
 pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
+    let (status, _, _, replayed) = crate::codex::turn_context(tail);
+    if status.aborted || status.disputed_completion || !tail.ends_with('\n') {
+        return false;
+    }
+    let Some(tail) = crate::codex::decision_records(tail, replayed) else {
+        return false;
+    };
     let Some(line) = tail
         .strip_suffix('\n')
         .and_then(|text| text.lines().next_back())
@@ -640,7 +674,6 @@ pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
                     | "You hit your usage limit."
             )
         )
-        && !crate::codex::turn_status(tail).disputed_completion
 }
 
 /// May an independently recognized Codex limit still describe the current turn?
@@ -649,10 +682,16 @@ pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
 /// Check record order as well as time. The next turn can start in the
 /// same millisecond as that completion. This check never infers a limit from text.
 pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>) -> bool {
-    let status = crate::codex::turn_status(tail);
+    let (status, _, _, replayed) = crate::codex::turn_context(tail);
     if (!tail.is_empty() && !tail.ends_with('\n')) || status.aborted {
         return false;
     }
+    // Keep the original evidence for a disputed answer. It may be
+    // recapped, but it cannot authorize resuming a request.
+    let Some(tail) = crate::codex::decision_records(tail, replayed && !status.disputed_completion)
+    else {
+        return false;
+    };
     let mut undated_request = false;
     for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
         let Ok(row) = serde_json::from_str::<Value>(line) else {

@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed six and eight concurrent clients, a 94 second receipt, correction of the original attempt, capture off and migration. The 0.7.35 and 0.7.49 readers opened the new stores. Checked 20 missed 94 second receipts on 0.7.49. Traced exit, cancellation and rewrite counts separately across three layouts, including a changed request between attempts. The health record contains the decision and timing without the request, answer or digest.",
-    "fingerprint": "8b0f496d0b088d26e7facf7dd11e3592d6e09f78734a0ddd14a099b86361ed50"
+    "evidence": "Replayed six and eight concurrent clients, a 94 second receipt, correction of the original attempt, capture off and migration. The 0.7.35 and 0.7.49 readers opened the new stores. Checked 20 missed 94 second receipts on 0.7.49. Traced exit, cancellation and rewrite counts separately across three layouts, including a changed request between attempts. The health record contains the decision and timing without the request, answer or digest. Checked the recorded review and delivery counts after old messages on both sides of a valid completion.",
+    "fingerprint": "3b82130987bf2a9351823bc25fcf0a4729aa212638a29151c6ffa2f1eb786374"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified native and asynchronous forms, 24 choices, conflicting answers and delayed messages. Replayed 32768 later completions. A cancelled turn remains closed. Explicit resubmission under a new ID can proceed, even with identical text. An old tagged request cannot replace the current one. Checked the staged Codex copy and public-only Claude Code and Antigravity transfers.",
-    "fingerprint": "482d16113a24f862674562bb589914d133ada8078c36902395ebbbf10496a560"
+    "evidence": "Verified native and asynchronous forms, 24 choices, conflicting answers and delayed messages. Replayed 32768 later completions. A cancelled turn remains closed. Explicit resubmission under a new ID can proceed, even with identical text. An old tagged request cannot replace the current one. Checked the staged Codex copy and public-only Claude Code and Antigravity transfers. Fourteen completed-answer cases sent one review and one follow-up for the right request, including after a cancelled form and across a large result.",
+    "fingerprint": "69904cd533045601882eb24021cbcaf0b14e6d791e048b14fe42b8376fb09b0f"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -548,8 +548,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified 19 delayed or conflicting errors and cancellations. A genuine append delivered once. Twelve edits during admission and twelve around failed launches sent no prompt. The original prefix survives the retry. A different file or request cannot inherit the refusal. Confirmed the cache detects a replacement with the same length and mtime. Checked both sides of a clipped log with a large ordinary tool result. A conflicting or cancelled refusal is inert. A current refusal after a closed turn echo can still switch.",
-    "fingerprint": "56984cf0d440844076824fe79108ed6839cb61a04bdfc9c16cdc49417e2534e5"
+    "evidence": "Verified 19 delayed or conflicting errors and cancellations. A genuine append delivered once. Twelve edits during admission and twelve around failed launches sent no prompt. The original prefix survives the retry. A different file or request cannot inherit the refusal. Confirmed the cache detects a replacement with the same length and mtime. Checked both sides of a clipped log with a large ordinary tool result. A conflicting or cancelled refusal is inert. A current refusal after a closed turn echo can still switch. Replayed twelve transcript-only errors with old records before the refusal and twelve after. Verified that current or anonymous cancellations and genuine work still withdraw the switch.",
+    "fingerprint": "9f0120dfbf5f9f35b316805746cb5fc921fa56b4663095baa767b5554082bd4a"
   },
   "rotation.pane": {
     "assessment": "supported",
