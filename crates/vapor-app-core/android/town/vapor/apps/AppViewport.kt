@@ -12,6 +12,16 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 
+// A new ScrollView clamps every offset to zero until it measures the content.
+internal fun ScrollView.restoreAfterLayout(offset: () -> Int) {
+    viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
+        override fun onGlobalLayout() {
+            viewTreeObserver.removeOnGlobalLayoutListener(this)
+            scrollTo(0, offset())
+        }
+    })
+}
+
 /** Lightweight descriptions of an already loaded snapshot. Binding a row never opens it. */
 internal class AppRows {
     enum class Kind { Entry, Card, Heading, Code, Action }
@@ -82,12 +92,7 @@ internal class AppViewport(private val ui: NativeAppsActivity) {
                 }
             }
             if (previous != null) {
-                scroller.viewTreeObserver.addOnGlobalLayoutListener(object : ViewTreeObserver.OnGlobalLayoutListener {
-                    override fun onGlobalLayout() {
-                        scroller.viewTreeObserver.removeOnGlobalLayoutListener(this)
-                        scroller.scrollTo(0, top(previous.resolve(rows)) - previous.offset)
-                    }
-                })
+                scroller.restoreAfterLayout { top(previous.resolve(rows)) - previous.offset }
             }
             return header
         }

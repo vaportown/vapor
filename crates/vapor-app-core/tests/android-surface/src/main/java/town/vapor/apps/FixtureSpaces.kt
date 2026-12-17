@@ -31,6 +31,7 @@ internal object FixtureSpaces : SpacesApi {
     private var offered = JSONArray()
     val actions = mutableListOf<String>()
     val reads = mutableListOf<String>()
+    @Volatile var changeDetail: ((JSONObject) -> Unit)? = null
 
     override fun start() = SignIn("test", "AAAA-BBBB", Long.MAX_VALUE, 1L)
 
@@ -77,7 +78,7 @@ internal object FixtureSpaces : SpacesApi {
                 .put("role", if (space == missing) "member" else "owner")
                 .put("items", JSONArray()).put("offers", JSONArray()).put("invites", JSONArray())
         }
-        return JSONObject(detail.toString())
+        return JSONObject(detail.toString()).also { changeDetail?.invoke(it) }
     }
 
     override fun submit(body: String): String {
