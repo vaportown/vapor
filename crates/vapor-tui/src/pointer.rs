@@ -19,6 +19,7 @@ pub(crate) enum WidgetId {
     Pool(crate::ActivePane),
     Mission(String, String, u64),
     Thread(String),
+    FocusThread,
     Lifecycle,
     Tab(char),
     AppKey(KeyCode),
@@ -357,6 +358,11 @@ impl TuiState {
                     .iter()
                     .position(|m| m.id == *id && m.host == *host && m.revision == *revision)?;
                 self.handle_key(KeyCode::Enter)
+            }
+            (WidgetId::FocusThread, _)
+                if left && self.workspace == Tab::Forum && self.forum_index.reading.get() =>
+            {
+                self.handle_key(KeyCode::Tab)
             }
             (WidgetId::Thread(id), _)
                 if left && self.workspace == Tab::Forum && self.forum_thread.is_none() =>

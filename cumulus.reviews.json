@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Vapor b1c2cf00 with asynchronous terminal reads. vlint 0.10.0 read-forum and steer-mission passed, including the source and return checkpoints. Checked 3, Enter, bracket paging, Esc and Tab through workspace_keys, the TUI handler, Destination::forum, forum_page_at and the current project, thread and cursor guards. Shared question composer and active-host answer controls in MainWindowView and IOSForumPage verified at Vapor for Mac and iPhone 0.14.61 (b0f4c1b9).",
-    "fingerprint": "1cb43c25ae09061432e55a689c50dd612a0e90396fd66d15775de2232823b70e"
+    "evidence": "Replayed read-forum, steer-mission and scroll-terminal on c05d61e6 with this change. Checked 3, Enter, brackets, Tab and Esc. The focused row and the return image match byte for byte. The insertion test keeps the same title in place through two updates. LoadForum uses Destination::forum and forum_page_at with the active project, thread and page. Checked onAnswerQuestion and onPostReply in the shipped Mac and iPhone views at 9b55dc31.",
+    "fingerprint": "f1732970f5dbaeaa4262cdfbfbf28b00bbeaf1dc0cd4e3d61be420ba01d8af12"
   },
   "forum.overlap": {
     "assessment": "supported",
