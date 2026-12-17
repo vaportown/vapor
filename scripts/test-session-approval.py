@@ -505,7 +505,14 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
         if owner:
             headers["Authorization"] = "Bearer " + token_path.read_text().strip()
         with contextlib.closing(conn):
-            conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+            try:
+                conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body), headers)
+            except BrokenPipeError:
+                # The auth middleware can reject the headers before http.client
+                # sends the body. Read that same response and require 401/403
+                # below. Never retry or accept a dropped connection as refusal.
+                if owner or path != "/v2/paired-session-input/selection":
+                    raise
             response = conn.getresponse()
             data = response.read(1024 * 1024)
             if raw:
