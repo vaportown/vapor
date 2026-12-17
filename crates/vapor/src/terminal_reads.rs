@@ -4,7 +4,7 @@
 //! Keep daemon waits off the terminal thread. Only the terminal may change
 //! selection, install a page, or assign an image slot.
 
-use crate::VaporClient;
+use crate::{VaporClient, surface_session::FeedStatus};
 use std::collections::BTreeMap;
 use tokio::{runtime::Handle, sync::oneshot};
 use vapor_proto::{PluginInfo, PoolSnapshot, TaskRecord, ViewNode, WorkspacePage};
@@ -69,6 +69,7 @@ pub(crate) struct TerminalReads {
     tasks: Read<Vec<TaskRecord>>,
     snapshot: Read<PoolSnapshot>,
     probe: Read<PoolSnapshot>,
+    probe_on_feed: bool,
     slots: Option<(SessionSlotRead, Read<Slots>)>,
     requested_rows: bool,
     icons: Vec<(String, Read<Option<SessionIcon>>)>,
@@ -77,6 +78,14 @@ pub(crate) struct TerminalReads {
 }
 
 impl TerminalReads {
+    /// Reads started before a launch cannot describe the newly selected row
+    /// or its pool lease, even if a reply is already in the mailbox.
+    pub(crate) fn after_launch(&mut self) {
+        self.tasks = Read::default();
+        self.snapshot = Read::default();
+        self.probe = Read::default();
+    }
+
     pub(crate) fn refresh(
         &mut self,
         state: &TuiState,
@@ -96,12 +105,19 @@ impl TerminalReads {
         }
     }
 
-    pub(crate) fn probe(&mut self, state: &TuiState, client: &VaporClient, handle: &Handle) {
+    pub(crate) fn probe(
+        &mut self,
+        state: &TuiState,
+        client: &VaporClient,
+        handle: &Handle,
+        status: FeedStatus,
+    ) {
         if self.probe.0.is_some() {
             return;
         }
         // An older fallback response must never replace the probe's snapshot.
         self.snapshot = Read::default();
+        self.probe_on_feed = status == FeedStatus::Active;
         let client = client.clone();
         self.probe
             .start(state, handle, async move { client.probe().await });
@@ -217,11 +233,15 @@ impl TerminalReads {
             return;
         };
         if !target.current(state) {
+            target.clear_loading(state);
             self.panel = None;
             return;
         }
         let Some(reply) = read.take() else { return };
-        state.status_message = reply.as_ref().err().cloned();
+        target.clear_loading(state);
+        if let Err(error) = &reply {
+            state.status_message = Some(error.clone());
+        }
         match (target, reply) {
             (Destination::Forum { .. }, Ok(Panel::Document(page))) => {
                 state.set_forum_page(Some(page))
@@ -229,7 +249,9 @@ impl TerminalReads {
             (Destination::Forum { .. }, _) => state.set_forum_page(None),
             (Destination::Catalog(_), Ok(Panel::Catalog(pages, plugins))) => {
                 state.plugins = plugins;
-                state.status_message = pages.as_ref().err().cloned();
+                if let Err(error) = &pages {
+                    state.status_message = Some(error.clone());
+                }
                 let pages = pages.unwrap_or_default();
                 state.page_selection = state.page_selection.min(pages.len().saturating_sub(1));
                 state.workspace_pages = pages;
@@ -251,9 +273,9 @@ impl TerminalReads {
         state: &mut TuiState,
         client: &VaporClient,
         handle: &Handle,
-        allowed: bool,
+        status: FeedStatus,
     ) -> bool {
-        if !allowed {
+        if status == FeedStatus::Denied {
             *self = Self::default();
             return false;
         }
@@ -294,7 +316,11 @@ impl TerminalReads {
         let probing = state.status_message.as_deref() == Some(PROBING_POOL);
         match self.probe.take() {
             Some(Ok(snapshot)) => {
-                state.update_snapshot(snapshot);
+                // The feed may have applied events after the probe sampled
+                // the pool. Refresh through it without replacing those events.
+                if status == FeedStatus::Unavailable && !self.probe_on_feed {
+                    state.update_snapshot(snapshot);
+                }
                 if probing {
                     state.status_message = Some("Pool probe complete.".into());
                 }
@@ -422,6 +448,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_fallback_list_cannot_retire_a_just_launched_session() {
+        let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        let mut state = state();
+        let mut reads = TerminalReads {
+            tasks: completed(Ok(vec![])),
+            snapshot: completed(Ok(PoolSnapshot::default())),
+            ..Default::default()
+        };
+        state.accept_task(
+            serde_json::from_value(serde_json::json!({
+                "id":"new", "title":"Review", "state":"working", "provider":"codex",
+                "prompt":"Review.", "project":"App", "cwd":"/sample", "rex_session":"first",
+                "headline":"Reading files", "created_at_secs":10, "updated_at_secs":10
+            }))
+            .unwrap(),
+        );
+        state.update_snapshot(PoolSnapshot {
+            generated_at_secs: 10,
+            ..Default::default()
+        });
+        reads.after_launch();
+        reads.collect(
+            &mut state,
+            &client,
+            &Handle::current(),
+            FeedStatus::Unavailable,
+        );
+        assert_eq!(state.selected_task().map(|t| t.id.as_str()), Some("new"));
+        assert_eq!(state.snapshot.generated_at_secs, 10);
+    }
+
+    #[tokio::test]
+    async fn a_slow_probe_never_replaces_a_live_pool() {
+        let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        for (started_live, status, expected) in [
+            (true, FeedStatus::Active, 42),
+            (true, FeedStatus::Unavailable, 42),
+            (false, FeedStatus::Unavailable, 41),
+        ] {
+            let mut state = state();
+            let mut reads = TerminalReads {
+                probe: completed(Ok(PoolSnapshot {
+                    generated_at_secs: 41,
+                    ..Default::default()
+                })),
+                probe_on_feed: started_live,
+                ..Default::default()
+            };
+            state.update_snapshot(PoolSnapshot {
+                generated_at_secs: 42,
+                ..Default::default()
+            });
+            assert!(reads.collect(&mut state, &client, &Handle::current(), status));
+            assert_eq!(state.snapshot.generated_at_secs, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn a_pending_probe_runs_once_and_cannot_overwrite_a_newer_message() {
         let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
         let handle = Handle::current();
@@ -430,10 +514,10 @@ mod tests {
             probe: completed(Ok(PoolSnapshot::default())),
             ..Default::default()
         };
-        reads.probe(&state, &client, &handle);
+        reads.probe(&state, &client, &handle, FeedStatus::Unavailable);
         state.status_message = Some("Draft saved".into());
-        assert!(reads.collect(&mut state, &client, &handle, true));
-        assert!(!reads.collect(&mut state, &client, &handle, true));
+        assert!(reads.collect(&mut state, &client, &handle, FeedStatus::Unavailable));
+        assert!(!reads.collect(&mut state, &client, &handle, FeedStatus::Unavailable));
         assert_eq!(state.status_message.as_deref(), Some("Draft saved"));
     }
 
@@ -447,8 +531,8 @@ mod tests {
             probe: completed(Ok(PoolSnapshot::default())),
             ..Default::default()
         };
-        assert!(!reads.collect(&mut state, &client, &handle, false));
-        assert!(!reads.collect(&mut state, &client, &handle, true));
+        assert!(!reads.collect(&mut state, &client, &handle, FeedStatus::Denied));
+        assert!(!reads.collect(&mut state, &client, &handle, FeedStatus::Unavailable));
         assert!(state.status_message.is_none());
     }
 }

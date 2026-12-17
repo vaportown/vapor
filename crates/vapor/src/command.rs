@@ -1704,7 +1704,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 .borrow_mut()
                                 .start(action, state, &client, &handle);
                         }
-                        Some(TuiAction::ProbeNow) => reads.borrow_mut().probe(state, &client, &handle),
+                        Some(TuiAction::ProbeNow) => reads.borrow_mut().probe(state, &client, &handle, status.get()),
                         Some(TuiAction::OpenResetUrl(url)) => match open_url_via_rex(&url) {
                             Ok(()) => {
                                 state.status_message =
@@ -1797,7 +1797,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         {
                             status.set(session.drain(state, &client));
                         }
-                        if reads.borrow_mut().collect(state, &client, &handle, status.get() != FeedStatus::Denied)
+                        if reads.borrow_mut().collect(state, &client, &handle, status.get())
                             && let Some(session) = &mut *feed.borrow_mut()
                         {
                             session.after_mutation();
@@ -1813,9 +1813,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         if rex_panel
                             .borrow_mut()
                             .collect(state, status.get() != FeedStatus::Denied)
-                            && let Some(session) = &mut *feed.borrow_mut()
                         {
-                            session.after_mutation();
+                            let mut reads = reads.borrow_mut();
+                            reads.after_launch();
+                            if status.get() == FeedStatus::Unavailable {
+                                reads.refresh(state, &client, &handle, false);
+                            } else if let Some(session) = &mut *feed.borrow_mut() {
+                                session.after_mutation();
+                            }
                         }
                         summary_panel
                             .borrow_mut()

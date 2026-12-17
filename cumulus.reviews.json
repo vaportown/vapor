@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Vapor base 9aa74f59 with the terminal reads change. vlint 0.10.0 walk read-forum and steer-mission passed. Checked the source and return screenshots, the 3, Enter, bracket, Esc and Tab handlers, Destination::forum, forum_page_at and the matching project, thread and cursor on completion. Vapor for Mac and iPhone 0.14.61 (b0f4c1b9) both connect the shared question composer to the answer action on the selected host in MainWindowView and IOSForumPage.",
-    "fingerprint": "8e2560b11380c0e1f17f3cd8c668656254eac0da272e4c58d785a986c12776bb"
+    "evidence": "Vapor b1c2cf00 with asynchronous terminal reads. vlint 0.10.0 read-forum and steer-mission passed, including the source and return checkpoints. Checked 3, Enter, bracket paging, Esc and Tab through workspace_keys, the TUI handler, Destination::forum, forum_page_at and the current project, thread and cursor guards. Shared question composer and active-host answer controls in MainWindowView and IOSForumPage verified at Vapor for Mac and iPhone 0.14.61 (b0f4c1b9).",
+    "fingerprint": "1cb43c25ae09061432e55a689c50dd612a0e90396fd66d15775de2232823b70e"
   },
   "forum.overlap": {
     "assessment": "supported",

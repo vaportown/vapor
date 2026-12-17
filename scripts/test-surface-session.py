@@ -89,7 +89,6 @@ def exercise_pending_read(root):
 
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
         worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
-        worker.start()
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 35, 135, 0, 0))
         env = dict(HOME=str(root), PATH=os.defpath, TERM='xterm-256color',
@@ -97,6 +96,8 @@ def exercise_pending_read(root):
         terminal = subprocess.Popen([binary, 'tui', '--no-graphics'], cwd=root, env=env,
                                     stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal)
         os.close(slave)
+        # The socket already listens. Fork before starting any Python worker.
+        worker.start()
         try:
             read_until(master, b'PENDINGTITLE')
             os.write(master, b'3')

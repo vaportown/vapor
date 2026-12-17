@@ -18,6 +18,20 @@ pub enum Destination {
 }
 
 impl Destination {
+    const FORUM_LOADING: &str = "Loading Forum…";
+    const CATALOG_LOADING: &str = "Loading workspace pages…";
+
+    pub fn clear_loading(&self, state: &mut TuiState) {
+        let loading = match self {
+            Self::Forum { .. } => Self::FORUM_LOADING,
+            Self::Catalog(_) => Self::CATALOG_LOADING,
+            Self::Page(..) => return,
+        };
+        if state.status_message.as_deref() == Some(loading) {
+            state.status_message = None;
+        }
+    }
+
     pub fn forum(state: &mut TuiState) -> Self {
         // Keep scroll position for a refresh of this exact page. An outgoing
         // page must no longer accept a buffered click or page-down.
@@ -36,7 +50,7 @@ impl Destination {
             state.forum_view = None;
             state.forum = None;
             state.forum_index = Default::default();
-            state.status_message = Some("Loading Forum…".into());
+            state.status_message = Some(Self::FORUM_LOADING.into());
         }
         Self::Forum {
             project: state.forum_project().to_owned(),
@@ -52,7 +66,7 @@ impl Destination {
         state.plugins.clear();
         state.workspace_page = None;
         state.page_link = None;
-        state.status_message = Some("Loading workspace pages…".into());
+        state.status_message = Some(Self::CATALOG_LOADING.into());
         Self::Catalog(host)
     }
 
@@ -116,6 +130,24 @@ mod tests {
         );
         state.handle_key(KeyCode::Char(tab));
         state
+    }
+
+    #[test]
+    fn finishing_navigation_only_clears_its_own_notice() {
+        let mut state = state('3');
+        let forum = Destination::forum(&mut state);
+        assert!(state.status_message.is_some());
+        forum.clear_loading(&mut state);
+        assert!(state.status_message.is_none());
+        let catalog = Destination::catalog(&mut state, None);
+        forum.clear_loading(&mut state);
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some(Destination::CATALOG_LOADING)
+        );
+        state.status_message = Some("Launch rejected".into());
+        catalog.clear_loading(&mut state);
+        assert_eq!(state.status_message.as_deref(), Some("Launch rejected"));
     }
 
     #[test]
