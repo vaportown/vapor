@@ -2092,16 +2092,10 @@ impl TuiState {
                 KeyIntent::CyclePane
                     if self.workspace == WorkspaceTab::Plugins
                         && self.workspace_page.is_none()
+                        && !self.workspace_pages.is_empty()
                         && !self.plugins.is_empty() =>
                 {
                     self.lifecycle_focused = !self.lifecycle_focused;
-                }
-                KeyIntent::Confirm
-                    if self.workspace == WorkspaceTab::Plugins
-                        && self.lifecycle_focused
-                        && !self.plugins.is_empty() =>
-                {
-                    return None;
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Missions => {
                     if self.mission_detail {
@@ -2126,7 +2120,9 @@ impl TuiState {
                     self.page_scroll.set(0);
                 }
                 KeyIntent::Confirm
-                    if self.workspace == WorkspaceTab::Plugins && self.workspace_page.is_none() =>
+                    if self.workspace == WorkspaceTab::Plugins
+                        && self.workspace_page.is_none()
+                        && !self.lifecycle_active() =>
                 {
                     return self
                         .workspace_pages
