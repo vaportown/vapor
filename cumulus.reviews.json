@@ -139,9 +139,9 @@
   },
   "forum.claim": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Ran both examples with a generated work item ID on the temporary host during a Mission pass. After renewal, replay returned the original receipt at fence 1 and a fresh lookup returned fence 2. The placeholder, another host or project, a stale fence, a changed request, and a personal write on a separate daemon address failed. Dropping the holder in the response reopened review.",
-    "fingerprint": "a4c83ac0248444352d103e7845de92b1ef10e5b25e1e7fc4dcc6bf6857f92782"
+    "date": "2026-12-16",
+    "evidence": "Replayed the claim examples during an active synthetic Mission pass. After renewal the original receipt retained fence 1 and lookup showed the same holder at fence 2. A changed body, stale fence, other project and other host failed. A paused pass and a person using a separate daemon address were refused. The Windows profile lookup keeps the same local endpoint check.",
+    "fingerprint": "44a57394a397f048c6a435c9766e40bcb8f9a01ae821abccd2b836345d6f4786"
   },
   "forum.navigation": {
     "assessment": "supported",
@@ -170,7 +170,7 @@
   "health.approval-retention": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On 9377817b plus the 0.7.46 patch, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
+    "evidence": "In the 0.7.46 tree, the SQLite tests crossed all three reserves and checked the newest 1,024 approvals, 512 switches and 512 recoveries within 8,192 rows. Earlier writers can still insert. The tests also covered an updated attempt, an old row evicted on arrival, unused slots, expiry and stale writes after opt-out.",
     "fingerprint": "2626d28ae6ce617b34c18bb55343ececd96f52411987cf2775ef669da2ccf107"
   },
   "health.approval-route": {
@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree, a cleared editor left delivery unconfirmed. A matching response confirmed it later without another paste. The service replays counted the first signal, request and answer presence, and one follow-up after a reviewer outage. A pending form stopped before review. Health tests retained elapsed time and harness, excluded open and withheld attempts from the rate, and flagged a regression at 21 matches per build.",
-    "fingerprint": "89ac7cf5c6e9809bb652a8b5c9ffb318efead93e6308fba8b0f817c2b4fabd68"
+    "evidence": "In the 0.7.46 tree a cleared editor stayed unconfirmed. A later matching response closed the same attempt with no second paste. Service replays checked the first limit signal, saved context and one follow-up after a reviewer outage. A pending panel and an unresolved form outside the log window stopped input. The latter recorded a withheld recap review. Health tests retained confirmation time and harness, excluded open and withheld attempts from the rate, and flagged a regression with 21 matches per build.",
+    "fingerprint": "55b84745fc99df3272ac9c4425ff6b847f15cee594965d415a3720c488200c90"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -218,8 +218,8 @@
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Trail 0.6.11 import refused a mismatched checksum, version and caller. The 65 escaped prompts split into 32, 32 and one. The interrupted import left 33 for retry and repeating it changed zero. The packaged History request byte, mode, duplicate and ordering tests passed again. Only a Notes save receives the extra JSON allowance.",
-    "fingerprint": "4e5de67211c19e54bad63a48f96588bd452e7d90affc7d1527c372466301a776"
+    "evidence": "Trail 0.6.11 and the packaged history CLI accepted only the human prompt in an isolated conversation and refused a session import. The importer tests covered plan and apply, order, duplicates, 65 prompts and JSON escaping beyond 5 MiB. The client resolves one local profile before import. The release checksum, version checks, changed-source selection and interrupted retry code are unchanged.",
+    "fingerprint": "fdf2e24bfb592c61e4246156efdedd3c05133e5acd2fad03d418f0ca26843a81"
   },
   "history.original": {
     "assessment": "supported",
@@ -326,7 +326,7 @@
   "mission.checkpoint": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On 9377817b plus the 0.7.46 patch, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
+    "evidence": "In the 0.7.46 tree, state.rs still requires explicit opt-in. I compared the Mission manual and guide with checkpoint_reminder.rs, swap.rs and mission_receipts.rs. Expiry, a changed draft, revoked approval and a second claim all blocked input in the tests. A pending reminder keeps the composer. A claim shows delivery_unconfirmed until the wrapper records submitted. Recording a checkpoint is separate.",
     "fingerprint": "3303732d2580ecb03e81370391fa9c992ef7a9bd5872de6f90442149a6ad94de"
   },
   "mission.commands": {
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "CI 49904247531 measured all four release archives. I replayed each target with vapor and vapord hard-linked, a separate plugin host and Trail 0.6.11. Exact image, executable and Trail limits passed. One byte over each individual limit failed. The release_limits integration tests passed.",
-    "fingerprint": "b2364e7d496df5fc3a5a61132a76976afe78d810c4622fc62bee81bf2d58b2fa"
+    "evidence": "I checked all four releaseTargets rows and the separate Trail cap against the guide. Both archive modes call runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed exactly at every limit. One extra byte in the image, total or Trail failed on all four targets. The release_limits tests passed. The changed limits use the bytes reported by CI 49931928325.",
+    "fingerprint": "1a387e809ae8d45eaa13067139d59a256445c7f88fec301d48cfeec773e9f539"
   },
   "release.shares": {
     "assessment": "supported",
@@ -529,15 +529,15 @@
   },
   "rex.recovery": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Reviewed crates/vapor/src/rex/recovery/recorder.rs after tagging ready-channel observations with a follow generation and draining stale pre-follow observations inside Recorder::follow. Checkpoint format, OSC 7577 reporting, idle vs working continuation, and recovery opt-in behavior remain unchanged. Verified via cargo test --workspace (including rex::recovery unit tests) and bash scripts/long-tests.sh pty daemon_api; full Rex server crash/upgrade replay remains unchanged since abccabee.",
-    "fingerprint": "a5431e6aa8cb307711be7d8ee505a79cc2a62d10bdfeaf36663bcaf2cd70cff4"
+    "date": "2026-12-17",
+    "evidence": "I checked the recorder and launch gate. On an isolated Rex server, working and idle synthetic clients restored with a delayed service. Only working clients got a prompt. A lost wrapper opened a background tab and retained the old draft and focus. After losing the layout, the test recovered each conversation once. Normal exits, closed panes and opt-out stayed closed. An upgrade from the 0.7.35 service restored all three conversations without an automatic prompt.",
+    "fingerprint": "42d61cc5991319f64f00b21a60fcbb5005ee81fa7a6625385bd7a245b8d74aa7"
   },
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On 9377817b plus the 0.7.46 patch, swap.rs takes 80 screen lines. The Claude Code and Codex readers retain up to 20 public messages. Text attached to a tool result cannot become a request. The oversized rollout test skips a record over 2 MiB and keeps the next turn. I checked the source watermark, the staged copies and the Antigravity screen path against the table. Line length tests keep the full JSON. All 106 live terminal cases passed, including the four Antigravity handoffs that keep the work above a quota notice in a bounded, quoted preview.",
-    "fingerprint": "956ec5477802c5a53f865a3c8bcf5becd2831bcc09f4a348a217a9238fded2f9"
+    "evidence": "In the 0.7.46 tree swap.rs keeps 80 terminal lines and the Codex and Claude Code readers retain 20 public messages. I checked the source watermark and staged files. The oversized rollout test skips a record over 2 MiB and keeps the next request. The Claude Code tests retain a stop sequence and reject a null stop reason. The long terminal tests cover an Antigravity quota footer and a stale editor repaint. Long paths shorten the typed line while preserving the JSON.",
+    "fingerprint": "adbff15b72ca4da1fe082936b746c9914c5d2fd7e206115a5429af6ed008ead5"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -548,7 +548,7 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "On 9377817b plus the 0.7.46 patch, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
+    "evidence": "In the 0.7.46 tree, swap.rs admits a private replacement, drains its output and checks the original again before committing. The original-progress PTY and rotation property tests passed. New work kept the original, a late writer could cancel the switch and a changed replacement draft received no handoff.",
     "fingerprint": "a21cc48e7ac90bf82ae254e10346470952ad0293bd22a7dcd5bf2dba8b73c95b"
   },
   "rotation.pane": {
@@ -578,7 +578,7 @@
   "session.continuation": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "In the 0.7.46 tree the interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and PTY tests covered the opt-out, a usage limit, a changed request, a question and an edit before Enter. I compared the guide, client flags, trigger settings and retry prompt. The wrapper rechecks the failure before submitting.",
+    "evidence": "In the 0.7.46 tree interruption tests verified the first 15 seconds, the 30-minute cap and the thirteenth failure in six hours. Autopilot and terminal tests covered the opt-out, a usage limit, a changed request, an unresolved question, an incomplete turn and an edit before Enter. The wrapper rechecks the failure before submitting. I compared the guide, client flags, trigger settings and retry prompt.",
     "fingerprint": "04f02156aa15630e669f9afe7ffd066acf2b06b2b4fca734744ddf695580a13d"
   },
   "spaces.terminal": {

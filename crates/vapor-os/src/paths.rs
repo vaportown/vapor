@@ -159,6 +159,23 @@ impl Folders {
     }
 }
 
+/// Home used by the local client to find the installation identity and its history.
+pub fn local_client_home() -> Option<PathBuf> {
+    client_home(Platform::current(), |key| std::env::var_os(key))
+}
+
+fn client_home(platform: Platform, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = var("HOME");
+    if platform != Platform::Windows {
+        return home.map(PathBuf::from);
+    }
+    // Match vapord's installation identity even when both variables exist.
+    // Never retry a different profile after an invalid HOME or a missing file.
+    home.or_else(|| var("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
 /// The home folder of the user this process runs as, from the account database
 /// (`getpwuid_r` for the real user id), never from `HOME`. `None` where it cannot be
 /// learned or is not an absolute path, and on platforms with no such database here.
@@ -253,6 +270,43 @@ mod tests {
 
     fn nothing_exists(_: &Path) -> bool {
         false
+    }
+
+    // spec[verify ui.terminal.parity]
+    #[test]
+    fn local_client_uses_one_profile_for_the_host_and_history() {
+        let root = std::env::current_dir().unwrap();
+        let profile = root.join("Other");
+        let home = root.to_str().unwrap();
+        let other = profile.to_str().unwrap();
+        let only_profile = [("USERPROFILE", other)];
+        assert_eq!(
+            client_home(Platform::Windows, env(&only_profile)),
+            Some(profile.clone())
+        );
+        for platform in [Platform::MacOs, Platform::Linux] {
+            assert_eq!(client_home(platform, env(&only_profile)), None);
+        }
+        assert_eq!(
+            client_home(
+                Platform::Windows,
+                env(&[("HOME", home), ("USERPROFILE", other)])
+            ),
+            Some(root.clone())
+        );
+        for invalid in ["", "relative"] {
+            assert_eq!(
+                client_home(Platform::Windows, env(&[("USERPROFILE", invalid)])),
+                None
+            );
+            assert_eq!(
+                client_home(
+                    Platform::Windows,
+                    env(&[("HOME", invalid), ("USERPROFILE", other)])
+                ),
+                None
+            );
+        }
     }
 
     #[test]
