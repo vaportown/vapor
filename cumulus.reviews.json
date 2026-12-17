@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed the confirmed-input path and its synthetic session tests. Waiting for a fresh prompt leaves queued follow-ups out of Links. Only a submitted receipt with consent at both enqueue and settlement can capture its own URLs. Checking status, cancelling and a duplicate settlement cannot repeat the capture. Link edits, PDF search and fallback search are unchanged.",
-    "fingerprint": "379dab43c66615722cb744d5c6bb4a1bf231bdec75b05871956377714eb4d4b1"
+    "evidence": "Compared the private phone queue and the terminal follow-ups. A phone grant keeps the queued text in memory. Each route captures URLs only after the same wrapper confirms submission and the host still permits saving. The host session-input test passed with interrupted and duplicate deliveries, revocation and a later opt-in. The private phone replay confirmed a queued follow-up, correction, reply and withdrawal before a second delivery. This change leaves the PDF and revision checks unchanged.",
+    "fingerprint": "952cef172e467ca1a9f345875e8ad3c9ffd88f28fada96aa3aea317e248ba998"
   },
   "messaging.fallback": {
     "assessment": "supported",

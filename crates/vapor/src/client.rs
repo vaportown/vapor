@@ -4330,6 +4330,50 @@ exit 1
     }
 
     #[tokio::test]
+    async fn paired_management_does_not_replay_a_post_after_losing_its_reply() {
+        for path in [
+            "/v2/paired-session-input/approve",
+            "/v2/session-views/admit",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None)
+                    .unwrap();
+            let body = br#"{"receipt":"fixture"}"#;
+            let serve = async {
+                let mut stream = accept_tcp_bounded(&listener).await;
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                assert!(headers.starts_with(format!("POST {path} HTTP/1.1").as_bytes()));
+                let mut bytes = vec![0; body.len()];
+                stream.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(bytes, body);
+                // Close after receiving the entire request, without a reply.
+            };
+            let call = client.actor_response(
+                "POST",
+                path,
+                Some(body),
+                None,
+                None,
+                Box::new(|| Ok("fixture-person".into())),
+            );
+            let (_, result) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(serve, call) })
+                    .await
+                    .unwrap();
+            assert!(result.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn actor_request_preserves_the_issuer_and_body_on_credential_refresh() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client =

@@ -414,6 +414,51 @@ mod tests {
     }
 
     #[test]
+    fn a_private_placeholder_neither_discloses_the_draft_nor_grants_a_local_replay() {
+        let db = VaporStore::open_in_memory("host").unwrap();
+        let send = input();
+        let grant = format!("i-{}", "1".repeat(32));
+        let other = format!("i-{}", "2".repeat(32));
+        let (queued, first) = db.reserve_paired_input(&send, &grant, 10, false).unwrap();
+        assert_eq!(queued.phase, Phase::Queued);
+        assert!(first.is_some());
+        assert!(
+            db.reserve_paired_input(&send, &grant, 11, false)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert!(db.reserve_paired_input(&send, &other, 11, false).is_err());
+        assert!(db.queue_input(&send, 11).is_err());
+        {
+            let guard = db.inner.lock().unwrap();
+            let rows = guard
+                .conn
+                .query("SELECT body FROM _vapor_session_input", &[])
+                .unwrap();
+            assert_eq!(rows[0].get_string(0), "");
+        }
+        assert!(
+            db.claim_input(&send.target, &receiver(), 12, &|_| Ok(true))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.input_status(
+                &InputKey {
+                    subject: send.target.subject,
+                    request_id: send.request_id
+                },
+                12,
+                false
+            )
+            .unwrap()
+            .phase,
+            Phase::Refused
+        );
+    }
+
+    #[test]
     fn withdrawn_quote_does_not_strand_the_next_queued_turn() {
         let db = VaporStore::open_in_memory("host").unwrap();
         let first = input();
