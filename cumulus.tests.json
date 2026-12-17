@@ -1,6 +1,26 @@
 {
   "version": 1,
   "cases": {
+    "notification.permission-refusal": {
+      "path": "crates/vapor/src/notification_cli/permission.rs",
+      "before": "Some(\"reject_once\") => Ok(6),",
+      "after": "Some(\"reject_once\") => Ok(0),",
+      "expect": ["notification.permission"],
+      "expectBroken": ["notification.permission"]
+    },
+    "notification.permission-control": {
+      "path": "crates/vapor/src/notification_cli/permission.rs",
+      "before": "fn one_action_one_scope_and_one_bounded_deadline()",
+      "after": "fn one_declaration()",
+      "expect": []
+    },
+    "notification.permission-qualifier": {
+      "kind": "document",
+      "path": "crates/vapor/src/guide.md",
+      "before": "Only **Allow once** exits 0.",
+      "after": "Either answer exits 0.",
+      "expect": ["notification.permission"]
+    },
     "mission.idle-threshold": {
       "path": "crates/vapor/src/autopilot.rs",
       "before": "since(started) >= Duration::from_secs(2 * 3600)",

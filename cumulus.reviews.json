@@ -380,8 +380,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reviewed pass_prompt and both mailbox paths against 2e44e386. The daemon test withheld the answer from the shared prompt, excluded previews on a private wait and omitted the summary request on resumption. Store tests exercised withdrawal, forgotten text, late expiry, unrelated signals and exactly one eligible successor.",
-    "fingerprint": "540a5d5cf4fbd936529896a2564c3b66d87598b9d1bf90be0f656f8c34279fce"
+    "evidence": "At 10165c3d the same six passages cover private delivery, with both guide phrases required. The daemon and store checks recorded at 2e44e386 cover redaction, withdrawal, expiry, forgotten text, and one eligible successor. Both private approval tests and the prewarm guard passed. The one-time permission command excludes Mission run identities.",
+    "fingerprint": "121b56b1deb1b11cd15e53f98fcea6de4c438c348976e067a764907f17e0f1ed"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -448,6 +448,12 @@
     "date": "2026-12-17",
     "evidence": "On the combined 0.7.52 tree, two store tests and six host tests covered replaying and removing a 32000-line transcript, metadata-only lists and wrong subjects. Personal writing captured only on first save. A mixed transcript and body failed. Meeting links stayed private. A session could neither list nor read the private link. Local authorization gates list, read and save. The 30-column journey kept the draft through a lost receipt and ignored F2 in a personal note. Opening a Links chip and returning preserved the turn, scroll position and draft. An address mismatch withheld content.",
     "fingerprint": "03ee7a8dc5d9db01695b0f2a967dd4ebb5cdb3df9ad48a6723e2124de0d3cece"
+  },
+  "notification.permission": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "For permission.rs blob fa9f17b3, scripts/test-session-approval.py verified a scoped one-time answer, rejection, expiry, stale and repeated answers, and a late approval after an interruption. The synthetic wrapper received no input and kept its approval settings. The old host refused without opening a request. The CLI tests rejected altered content, identity, deadline, and actions.",
+    "fingerprint": "13cdb62aa052df0b6f1a1a5f70d99449bb9de0537a08c8bffabbe163c142e74c"
   },
   "panel.tabs": {
     "assessment": "supported",
