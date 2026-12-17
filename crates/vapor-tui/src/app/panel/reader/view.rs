@@ -331,12 +331,26 @@ impl Reader {
             (&self.rows, self.selected)
         };
         if let Some(p) = &self.page {
+            if let Some(details) = &p.note
+                && details.draw(state, frame, body)
+            {
+                return;
+            }
             if let Some(review) = &p.review {
                 review.draw(self, p, state, frame, body);
                 return;
             }
-            let title = if self.all_notes() {
-                Line::styled(format!("All notes · {}", p.title), accent)
+            let title = if let Some(details) = &p.note {
+                let mut text = if self.all_notes() {
+                    format!("All notes · {}", p.title)
+                } else {
+                    p.title.clone()
+                };
+                if text.width() + 3 + details.summary.width() <= usize::from(body.width) {
+                    text.push_str(" · ");
+                    text.push_str(&details.summary);
+                }
+                Line::styled(text, accent)
             } else {
                 Line::styled(p.title.as_str(), accent)
             };
@@ -352,7 +366,13 @@ impl Reader {
                 Key::Esc,
                 state.panel_hint("‹ Esc list", "‹ List"),
             );
-            if p.pages > 1 && body.width >= 22 {
+            if let Some(details) = &p.note {
+                details.button(
+                    state,
+                    frame,
+                    Rect::new(back.right(), back.y, body.width - back.width, 1),
+                );
+            } else if p.pages > 1 && body.width >= 22 {
                 let mut prev = back;
                 prev.x += 11;
                 prev.width = 3;
@@ -389,6 +409,34 @@ impl Reader {
                 }
                 _ => notice,
             };
+            if app == App::Notes && self.retry.is_some() && body.height > 1 {
+                frame.render_widget(Line::styled(status, muted), line(body.y));
+                let mut retry = line(body.y + 1);
+                retry.width = retry.width.min(7);
+                button(
+                    frame,
+                    retry,
+                    Key::Char('r'),
+                    state.panel_hint("r retry", "Retry"),
+                );
+                let back = if matches!(self.scope, super::NotesScope::Library) {
+                    state.panel_hint("Esc session", "Session")
+                } else {
+                    state.panel_hint("Esc list", "List")
+                };
+                button(
+                    frame,
+                    Rect::new(
+                        retry.right() + 2,
+                        retry.y,
+                        body.width.saturating_sub(9).min(back.width() as u16),
+                        1,
+                    ),
+                    Key::Esc,
+                    back,
+                );
+                return;
+            }
             frame.render_widget(Line::styled(state.panel_hint(notice, status), muted), body);
             if matches!(self.retry, Some(super::Action::Saving(None))) && body.height > 1 {
                 let mut check = line(body.y + 1);
@@ -574,7 +622,12 @@ impl Reader {
             }
             body.y += 1;
             if i == selected && show_excerpt {
-                frame.render_widget(Line::styled(row.info.as_str(), muted), line(body.y));
+                let info = if app == App::Notes && row.info.width() > usize::from(body.width) {
+                    row.info.split(" · ").next().unwrap_or_default()
+                } else {
+                    &row.info
+                };
+                frame.render_widget(Line::styled(info, muted), line(body.y));
                 body.y += 1;
             }
         }

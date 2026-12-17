@@ -84,6 +84,7 @@ pub(crate) enum Control {
     Docs,
     Custom,
     ReadKey(Key),
+    NoteDetails,
     ReadRow(usize),
     File(String),
     SaveFile,
@@ -377,7 +378,9 @@ impl Shared {
     }
 
     fn expanded_height(&self) -> u16 {
-        if self.reader.reviewing() {
+        if self.reader.showing_note_details() {
+            self.height.unwrap_or(10).max(5)
+        } else if self.reader.reviewing() {
             self.height.unwrap_or(9).max(5)
         } else {
             // Keep a line of text between a reader's title and actions.
@@ -725,6 +728,10 @@ impl TuiState {
         if self.panel.title.is_some() {
             return None;
         }
+        if control == Control::NoteDetails {
+            self.toggle_note_details();
+            return None;
+        }
         if matches!(control, Control::Rename(..)) {
             self.begin_title(control);
             return None;
@@ -894,6 +901,10 @@ impl TuiState {
             self.panel.picker = None;
             self.panel.focused = !self.panel.focused;
             self.panel.collapsed = false;
+            return None;
+        }
+        if key == Key::Char('d') && self.panel.active().is_some_and(|tab| tab.app == App::Notes) {
+            self.toggle_note_details();
             return None;
         }
         let panel = &mut self.panel;

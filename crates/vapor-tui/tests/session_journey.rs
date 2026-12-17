@@ -10,6 +10,8 @@ mod generated_summary;
 mod keyboard;
 #[path = "documents/mission_sessions.rs"]
 mod mission_sessions;
+#[path = "documents/note_details.rs"]
+mod note_details;
 #[path = "documents/reading_chips.rs"]
 mod reading_chips;
 #[path = "documents/scrolling.rs"]

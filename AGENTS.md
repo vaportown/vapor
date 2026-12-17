@@ -208,6 +208,8 @@ The session replay uses the shipping key handler and renderer. It saves SVG cell
 
 In the headless `find-session` replay, open the last diagram with m. At 30 columns, check the retry after a lost preview, the Kitty pixels, and the Unicode fallback. Esc returns to the same reply at 110 columns. Withdrawing the reply clears the diagram.
 
+Use the headless `vlint walk find-session` replay to compare same-name meetings in All notes at 30 columns. Press d for Details, widen to 128 columns, then press Esc to return to the same passage. Check the original session, times in UTC and recovery after the host returns another session’s note. The synthetic fixture uses no microphone.
+
 Replay `find-session` and `steer-mission` headlessly to rename tabs with v and F2. At 30 columns, paste and correct a title. At 128 columns, review a concurrent rename and confirm that a lost response leads to a read before another save. On a Mission, collapse the renamed tab, reopen it, and close the last tab to check that + Apps remains available.
 
 In `vlint walk steer-mission`, press s to open the session from the newest pass, then b to return to the same place in the Mission. Press c for the separate discussion. Use Esc to keep a draft before switching. The 30- and 128-column fixtures share IDs across hosts, replace a wrapper before a click, then recover with r and a fresh selection. This replay runs headlessly with synthetic records. Use `cargo test -p vapor --lib mission_panel::tests::pass_pages` to check how the terminal reads the first pass ID.
