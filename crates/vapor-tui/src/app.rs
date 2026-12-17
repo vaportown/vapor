@@ -1757,8 +1757,8 @@ impl TuiState {
                         | KeyCode::End
                         | KeyCode::PageUp
                         | KeyCode::PageDown
-                        | KeyCode::Char('[' | ']' | 's' | 'm' | 'f')
-                        | KeyCode::F(6)
+                        | KeyCode::Char('[' | ']' | 's' | 'm' | 'f' | 'l')
+                        | KeyCode::F(6 | 7)
                 )
             {
                 return self.original_key(key);

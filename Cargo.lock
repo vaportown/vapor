@@ -4754,6 +4754,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "vapor-app-core",
  "vapor-core",
+ "vapor-library",
  "vapor-os",
  "vapor-proto",
  "zune-jpeg",

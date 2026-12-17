@@ -125,6 +125,8 @@ pub(crate) struct Original {
     index: usize,
     files: Vec<String>,
     file_index: usize,
+    readings: Vec<vapor_library::references::Chip>,
+    reading_index: usize,
     media: Option<Arc<AttachmentQuery>>,
     preview: Option<Arc<Preview>>,
 }
@@ -284,12 +286,14 @@ impl TuiState {
 
     pub(super) fn recheck_original(&mut self) {
         if self.original.is_some() && self.current_original().is_none() {
+            self.panel.restore_turn();
             self.original = None;
         }
     }
 
     pub(super) fn toggle_original(&mut self) -> Option<TuiAction> {
         if self.original.take().is_some() {
+            self.panel.restore_turn();
             self.frame.borrow_mut().clear();
             return None;
         }
@@ -311,15 +315,31 @@ impl TuiState {
             index: 0,
             files: Vec::new(),
             file_index: 0,
+            readings: Vec::new(),
+            reading_index: 0,
             media: None,
             preview: None,
         });
         Some(TuiAction::ReadOriginal(query))
     }
 
+    pub(crate) fn click_reading_chip(
+        &mut self,
+        key: Key,
+        query: &Arc<TurnQuery>,
+        index: usize,
+    ) -> Option<TuiAction> {
+        let open = self.current_original()?;
+        if !Arc::ptr_eq(&open.query, query) || open.reading_index != index {
+            return None;
+        }
+        self.handle_key(key)
+    }
+
     pub(crate) fn original_key(&mut self, key: Key) -> Option<TuiAction> {
         self.recheck_original();
         if key == Key::Esc {
+            self.panel.restore_turn();
             self.original = None;
             return None;
         }
@@ -332,6 +352,17 @@ impl TuiState {
             }
             if key == Key::F(6) {
                 original.file_index = (original.file_index + 1) % original.files.len();
+                return None;
+            }
+        }
+        if let Some(chip) = original.readings.get(original.reading_index) {
+            if key == Key::Char('l') {
+                let target = chip.target.clone();
+                self.open_reading_chip(target);
+                return None;
+            }
+            if key == Key::F(7) {
+                original.reading_index = (original.reading_index + 1) % original.readings.len();
                 return None;
             }
         }
@@ -379,6 +410,7 @@ impl TuiState {
         if let Some(report) = report.filter(|r| query.accepts(r)) {
             if self.chapters.is_none() {
                 reading.files = referenced_files(&report.response);
+                reading.readings = vapor_library::references::readings(&report.response);
             }
             reading.body = Some(Arc::new(Document::read(&report.response)));
             reading.report = Some(Arc::new(report));
@@ -567,6 +599,40 @@ impl TuiState {
                     chip,
                 );
                 self.record(chip, WidgetId::DetailPage(Key::F(6)));
+            }
+            area.y += 1;
+            area.height -= 1;
+        }
+        // spec[impl library.reader.chip]
+        if area.height >= 2
+            && area.width >= 12
+            && self.can_open_reading_chip()
+            && let Some(chip) = reading.readings.get(reading.reading_index)
+        {
+            let next = if reading.readings.len() > 1 {
+                format!(
+                    "F7 {}/{}",
+                    reading.reading_index + 1,
+                    reading.readings.len()
+                )
+            } else {
+                String::new()
+            };
+            let w = next.len() as u16;
+            let rect = Rect::new(area.x, area.y, area.width - w, 1);
+            let label = crate::forum_panel::clean(&chip.label, false);
+            frame.render_widget(Line::styled(format!("l ↗ {label}"), accent), rect);
+            self.record(
+                rect,
+                WidgetId::ReadingChip(Key::Char('l'), reading.query.clone(), reading.reading_index),
+            );
+            if w != 0 {
+                let rect = Rect::new(rect.right(), area.y, w, 1);
+                frame.render_widget(Line::styled(next, accent), rect);
+                self.record(
+                    rect,
+                    WidgetId::ReadingChip(Key::F(7), reading.query.clone(), reading.reading_index),
+                );
             }
             area.y += 1;
             area.height -= 1;

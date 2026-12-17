@@ -4,6 +4,7 @@
 //! Session and mission reading tabs. Save a transcript only on an explicit
 //! confirmation. No note contents or private URLs belong in shared tab titles.
 
+mod chip;
 mod microphone;
 mod review;
 mod view;
@@ -39,6 +40,8 @@ enum Action {
     RefreshLinks(Filter),
     Library(usize),
     Open(App, String, usize),
+    FindAddress(String),
+    ReadAddress { id: String, url: String },
     Choices,
     // spec[ref library.capture.prompt-links+2]
     // None reads the host's current setting. A write carries exactly the
@@ -93,6 +96,11 @@ impl Query {
                 },
                 json!({"subject":s,"semantic":f.meaning && !f.q.is_empty(),"filter":{"q":f.q,"format":f.format,"kept":f.kept,"offset":f.offset,"limit":LINK_LIMIT}}),
             ),
+            Action::FindAddress(url) => (
+                "/v1/links/search",
+                json!({"subject":s,"semantic":false,"filter":{"limit":100,"q":url.chars().take(512).collect::<String>()}}),
+            ),
+            Action::ReadAddress { id, .. } => ("/v1/links/read", json!({"subject":s,"id":id})),
             Action::Open(App::Notes, id, _) => ("/v1/notes/read", json!({"subject":s,"id":id})),
             Action::Open(App::Links, id, _) => ("/v1/links/read", json!({"subject":s,"id":id})),
             Action::Choices => ("/v1/links/choices", json!({"subject":s})),
@@ -257,6 +265,8 @@ impl Query {
                     .collect::<Option<_>>()?;
                 return Some(Data::Rows(rows));
             }
+            Action::FindAddress(url) => return chip::match_address(v, url),
+            Action::ReadAddress { id, url } if v["url"] == *url => (App::Links, Some(id), 0),
             Action::Open(app, asked, page) => (*app, Some(asked), *page),
             Action::Review(change) => match change.answer(v)? {
                 review::Reply::Original(page) => return Some(Data::Page(page)),
@@ -375,6 +385,7 @@ fn id(row: &Value) -> Option<String> {
 
 pub struct Answer(Data, bool);
 enum Data {
+    Address(String, String),
     Rows(Vec<Row>),
     Page(Page),
     Removed,
@@ -678,6 +689,9 @@ impl Shared {
             r.semantic = *semantic;
         }
         match answer.map(|a| a.0) {
+            Some(Data::Address(id, url)) => {
+                self.fetch(Action::ReadAddress { id, url });
+            }
             Some(Data::Saving(before)) => {
                 if matches!(q.action, Action::Saving(None)) {
                     r.editing = Some(Edit::Saving {

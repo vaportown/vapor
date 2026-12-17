@@ -38,6 +38,11 @@ pub(crate) enum WidgetId {
     Attachment(KeyCode, String),
     Panel(crate::app::panel::Control),
     DetailPage(KeyCode),
+    ReadingChip(
+        KeyCode,
+        std::sync::Arc<vapor_proto::chapters::TurnQuery>,
+        usize,
+    ),
     Page(String, String),
     NewPrompt,
     Search,
@@ -423,6 +428,9 @@ impl TuiState {
             (WidgetId::Reply, _) if left => self.begin_reply(),
             (WidgetId::Chapter, _) if left => self.open_chapters(),
             (WidgetId::ChapterTurn(index), _) if left => self.open_chapter_turn(*index),
+            (WidgetId::ReadingChip(key, query, index), _) if left => {
+                self.click_reading_chip(*key, query, *index)
+            }
             (WidgetId::DetailPage(key), _) if left => self.handle_key(*key),
             (
                 WidgetId::Session(host, id),

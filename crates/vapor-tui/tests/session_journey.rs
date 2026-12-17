@@ -6,6 +6,8 @@ use crossterm::event::KeyCode;
 use ratatui::{Terminal, backend::TestBackend};
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/reading_chips.rs"]
+mod reading_chips;
 #[path = "documents/scrolling.rs"]
 mod scrolling;
 #[path = "documents/session_list.rs"]

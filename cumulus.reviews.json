@@ -440,8 +440,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Against base 15b6787e, the host tests denied an agent caller and a mismatched host. The store tests replayed a long transcript, kept the personal list free of transcript text and removed the scoped meeting. The terminal retried the same note, rejected a mismatched subject, and pinned the generic Notes title and original note ID. The reply refresh path accepts only a Links list.",
-    "fingerprint": "9ccd5ddd656fbea4701f79bc1e3af1e1477e78fc82a85116a0d8c23e601afb45"
+    "evidence": "Against host base 9a593e89, temporary Links previews preserve the existing editor, session and subject. The reader uses only Links search and read requests for a confirmed original turn. Its new query variants cannot read Notes. The synthetic session tests retained a reply through a failed PDF lookup and rejected an incorrect URL or a late reply from another host.",
+    "fingerprint": "d86d53bce8b03d4c59953b5ae3913005513f80e171cde5eb33e85b36ac75c9cb"
   },
   "panel.tabs": {
     "assessment": "supported",
