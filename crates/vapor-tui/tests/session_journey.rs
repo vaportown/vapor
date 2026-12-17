@@ -315,6 +315,7 @@ fn find_session_then_recover_from_empty_search() {
 
 // spec[verify session.summary.generated+2] spec[verify summary.pending.original]
 // spec[verify session.grid.activity] spec[verify session.live.freshness]
+// spec[verify session.timeline.live-history]
 #[test]
 fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     let mut state = TuiState::new(
@@ -2992,6 +2993,168 @@ fn chapter_batch() -> vapor_proto::chapters::SessionSummaries {
     .unwrap()
 }
 
+fn earlier_chapter() -> (TuiState, vapor_tui::app::SummaryRead, serde_json::Value) {
+    let (mut state, read) = chapter_session();
+    let request = start_chapters(&mut state);
+    assert!(state.finish_chapters(&request, Some(chapter_response())));
+    assert!(state.apply_session_summaries(&read, Some(chapter_batch())));
+    state.handle_key(KeyCode::Left);
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::ReadChapters)
+    );
+    let mut history = chapter_response();
+    history["chapters"][0]["turns"] = serde_json::json!([
+        {"turn":1,"exchange_id":"e_000000000000000000000001","summary":concat!(
+            "Kept the search field above the list. Moving focus to the sidebar no longer hides the selected result. ",
+            "At larger text sizes the field takes a full row and the actions move below it. ",
+            "The spacing holds after rotating the phone."
+        )},
+        {"turn":2,"exchange_id":"e_000000000000000000000002","summary":"Kept the controls in reach."}
+    ]);
+    let request = state.pending_chapters().unwrap().clone();
+    assert!(state.finish_chapters(&request, Some(history.clone())));
+    assert!(chapter_frame(&state).contains("Chapter 1 of 2"));
+    state.handle_key(KeyCode::Tab);
+    state.handle_key(KeyCode::End);
+    assert!(chapter_frame(&state).contains("Kept the controls"));
+    (state, read, history)
+}
+
+fn later_chapter(history: &mut serde_json::Value) -> vapor_proto::chapters::SessionSummaries {
+    let mut next = chapter_batch();
+    let row = &mut next.sessions[0];
+    row.chapter.last_turn = 5;
+    row.chapter.summary = "Compared the wider layout.".into();
+    row.latest_turn.turn = 5;
+    row.latest_turn.exchange_id = "e".into();
+    row.latest_turn.summary = "Verified a third size.".into();
+    history["chapters"][1] = serde_json::json!(row.chapter);
+    history["latest_turn"] = serde_json::json!(row.latest_turn);
+    next
+}
+
+// spec[verify session.timeline.live-history]
+#[test]
+fn an_earlier_chapter_keeps_position_and_turn_on_a_confirmed_advance() {
+    let (mut state, read, mut history) = earlier_chapter();
+    let before = chapter_frame(&state);
+    let next = later_chapter(&mut history);
+    assert!(state.apply_session_summaries(&read, Some(next)));
+    assert_eq!(chapter_frame(&state), before);
+    let check = state.pending_chapters().unwrap().clone();
+    assert_eq!(check.expand, Some(1));
+    assert!(state.finish_chapters(&check, Some(history)));
+    let kept = support::sized_surface(32, 10, "chapter-kept.svg", |f| ui::draw_frame(f, &state));
+    assert!(kept.contains("Kept the controls"), "{kept}");
+    assert_eq!(chapter_frame(&state), before);
+    let Some(TuiAction::ReadOriginal(query)) = state.handle_key(KeyCode::Char('x')) else {
+        panic!("Lost the selected turn");
+    };
+    assert_eq!(query.turn, 2);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Right);
+    let newer = checkpoint(&state, 54, "chapter-advanced.svg");
+    assert!(newer.contains("Verified a third size."));
+    assert!(!newer.contains("The columns fit."));
+}
+
+#[test]
+fn later_turns_coalesce_and_a_late_reply_cannot_dismiss_an_open_original() {
+    let (mut state, read, mut history) = earlier_chapter();
+    let Some(TuiAction::ReadOriginal(original)) = state.handle_key(KeyCode::Char('x')) else {
+        panic!("No historical turn");
+    };
+    let report = serde_json::from_value(serde_json::json!({
+        "state":"ready","host_id":"desk","task_id":"a","session_id":"wrap",
+        "trail_session_id":"codex:22635b11502532f4bbc60355","turn":2,
+        "exchange_id":original.exchange_id, "source_revision":"b".repeat(64),
+        "response":format!("{}Last paragraph.", "Original text. ".repeat(40)),"attachments":[]
+    }))
+    .unwrap();
+    state.finish_original(&original, Some(report));
+    chapter_frame(&state);
+    state.handle_key(KeyCode::End);
+    let before = chapter_frame(&state);
+    assert!(before.contains("Last paragraph."), "{before}");
+    let mut rows = later_chapter(&mut history);
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+    let first = state.pending_chapters().unwrap().clone();
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        state.pending_chapters().unwrap()
+    ));
+    let row = &mut rows.sessions[0];
+    row.latest_turn.turn = 6;
+    row.latest_turn.exchange_id = "f".into();
+    row.chapter.first_turn = 6;
+    row.chapter.last_turn = 6;
+    row.chapter.title = Some("Next chapter".into());
+    history["chapters"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(row.chapter));
+    history["latest_turn"] = serde_json::json!(row.latest_turn);
+    assert!(state.apply_session_summaries(&read, Some(rows)));
+    let current = state.pending_chapters().unwrap().clone();
+    assert!(!std::sync::Arc::ptr_eq(&first, &current));
+    assert!(!state.finish_chapters(&first, None));
+    assert!(state.finish_chapters(&current, Some(history)));
+    assert_eq!(chapter_frame(&state), before);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Home);
+    assert!(chapter_frame(&state).contains("Chapter 1 of 3"));
+}
+
+#[test]
+fn chapter_continuity_requires_the_same_authorized_turns_and_latest_result() {
+    for change in [
+        "offline",
+        "denied",
+        "trail",
+        "revision",
+        "latest",
+        "withdrawn",
+    ] {
+        let (mut state, read, mut history) = earlier_chapter();
+        let mut next = later_chapter(&mut history);
+        assert!(state.apply_session_summaries(&read, Some(next.clone())));
+        let check = state.pending_chapters().unwrap().clone();
+        match change {
+            "offline" => {}
+            "denied" => history = serde_json::json!({"state":"unavailable"}),
+            "trail" => history["trail_session_id"] = "codex:be091036101ef54cb90cfb22".into(),
+            "revision" => history["chapters"][0]["turns"][1]["summary"] = "Changed text.".into(),
+            "latest" => history["latest_turn"]["exchange_id"] = "replaced".into(),
+            _ => {
+                next.sessions.clear();
+                assert!(state.apply_session_summaries(&read, Some(next)));
+            }
+        }
+        assert!(!state.finish_chapters(&check, (change != "offline").then_some(history)));
+        let view = chapter_frame(&state);
+        assert!(
+            !view.contains("Kept the controls") && !view.contains("Changed text"),
+            "{change}: {view}"
+        );
+        assert!(state.pending_chapters().is_none());
+    }
+}
+
+#[test]
+fn legacy_chapter_check_preserves_the_same_earlier_turns_on_advance() {
+    let (mut state, read, mut history) = earlier_chapter();
+    let before = chapter_frame(&state);
+    let mut receipts = later_chapter(&mut history);
+    receipts.sessions.clear();
+    let query = state.native_chapter_query().unwrap();
+    assert!(state.apply_receipt_summaries(&read, receipts, Some((query, history))));
+    assert_eq!(chapter_frame(&state), before);
+    state.handle_key(KeyCode::Right);
+    assert!(chapter_frame_at(&state, 54).contains("Verified a third size."));
+}
+
 // spec[verify session.timeline.chapter-reader]
 #[test]
 fn compact_chapters_must_match_the_observed_conversation() {
@@ -3039,6 +3202,26 @@ fn mission_chapter_session() -> (TuiState, serde_json::Value) {
     let mut reply = chapter_response();
     reply["session_id"] = wrapper.into();
     (state, reply)
+}
+
+#[test]
+fn a_new_mission_binding_retires_both_the_reader_and_its_late_confirmation() {
+    let (mut state, mut history) = mission_chapter_session();
+    let read = state.summary_query("desk", &["a".into()]).unwrap();
+    let request = start_chapters(&mut state);
+    assert!(state.finish_chapters(&request, Some(history.clone())));
+    state.handle_key(KeyCode::Left);
+    let mut rows = later_chapter(&mut history);
+    rows.sessions[0].session_id = Some(history["session_id"].as_str().unwrap().into());
+    rows.sessions[0].trail_session_id = None;
+    assert!(state.apply_session_summaries(&read, Some(rows.clone())));
+    let pending = state.pending_chapters().unwrap().clone();
+    assert!(chapter_frame(&state).contains("Phone layout"));
+    rows.sessions[0].trail_session_id = Some("codex:be091036101ef54cb90cfb22".into());
+    assert!(!state.apply_session_summaries(&read, Some(rows)));
+    assert!(!state.finish_chapters(&pending, Some(history)));
+    assert!(!chapter_frame(&state).contains("Phone layout"));
+    assert!(state.pending_chapters().is_none());
 }
 
 #[test]

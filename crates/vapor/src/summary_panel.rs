@@ -262,13 +262,16 @@ impl SummaryPanel {
         Some(tx)
     }
 
-    pub(crate) fn collect(&mut self, state: &mut TuiState, allowed: bool) {
+    pub(crate) fn collect(&mut self, state: &mut TuiState, allowed: bool, handle: &Handle) {
         if !allowed || !state.showing_sessions() {
             self.clear(state);
             return;
         }
         self.collect_at(state, Instant::now());
         self.collect_chapters(state);
+        if self.chapters.is_none() && state.pending_chapters().is_some() {
+            self.read_chapters(state, handle);
+        }
     }
 
     fn collect_at(&mut self, state: &mut TuiState, now: Instant) {

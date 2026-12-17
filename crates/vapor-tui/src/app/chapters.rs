@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Read one selected conversation. The list's automatic refresh never requests its history.
+//! Read one selected conversation. Only an open reader can request its history.
 
 use super::{SessionSource, TuiAction, TuiState};
 use crate::{
@@ -20,7 +20,9 @@ use ratatui::{
 use serde::Deserialize;
 use std::{cell::RefCell, sync::Arc};
 use vapor_proto::{
-    chapters::{ChapterQuery, ChapterSummary, SessionSummaries, TurnQuery, TurnSummary},
+    chapters::{
+        ChapterQuery, ChapterSummary, SessionSummaries, SessionSummary, TurnQuery, TurnSummary,
+    },
     surface,
 };
 
@@ -113,14 +115,29 @@ impl History {
         history.accepts(query).then_some(history)
     }
 
+    // A receipt-only host can omit the compact Trail binding. An explicit
+    // identity must agree even when the two conversations have identical text.
+    fn same_source(&self, row: &SessionSummary) -> bool {
+        row.task_id == self.task_id
+            && row.session_id == self.session_id
+            && row.source == self.source
+            && row
+                .trail_session_id
+                .as_ref()
+                .is_none_or(|id| id == &self.trail_session_id)
+    }
+
     /// A compact refresh omits ordinary indexed activity. Pending previews expire
     /// independently and cannot change the identity of a completed chapter.
     fn matches(&self, batch: &SessionSummaries) -> bool {
+        if batch.host_id != self.host_id {
+            return false;
+        }
         let Some(row) = batch.sessions.iter().find(|r| r.task_id == self.task_id) else {
             return self.source == "indexed_activity" || self.chapters.is_empty();
         };
         self.chapters.last().is_some_and(|current| {
-            row.source == self.source
+            self.same_source(row)
                 && row.chapter == current.info
                 && Some(&row.latest_turn)
                     == current
@@ -200,6 +217,7 @@ struct TurnLink {
 pub(crate) struct Reader {
     selected: SessionSource,
     pending: Option<Arc<ChapterQuery>>,
+    recheck: Option<Arc<ChapterQuery>>,
     confirmed: Option<Arc<ChapterQuery>>,
     // A failed expansion discards the page. Keep the Mission's first verified
     // Trail ID until the reader closes so a retry cannot switch conversations.
@@ -243,6 +261,7 @@ impl TuiState {
         self.chapters = Some(Box::new(Reader {
             selected,
             pending: None,
+            recheck: None,
             confirmed: None,
             confirmed_trail: None,
             saw_batch: false,
@@ -300,32 +319,36 @@ impl TuiState {
             return false;
         }
         if let Some((query, value)) = check
-            && let Some(open) = &self.chapters
+            && let Some(open) = &mut self.chapters
             && open.pending.is_none()
             && open
                 .confirmed
                 .as_ref()
                 .is_some_and(|id| Arc::ptr_eq(id, &query))
-            && !open.agrees(&query, value)
+            && !open.confirm(&query, value, None)
         {
             self.close_chapters();
         }
         self.apply_batch(read, Some(rows), false)
     }
 
+    // spec[impl session.timeline.live-history]
     pub(super) fn refresh_chapters(&mut self, next: &SessionSummaries, covers_native: bool) {
         if let Some(open) = self.chapters.as_mut()
             && (covers_native || open.selected.native.is_none())
         {
             open.saw_batch = true;
-            if open.history.as_ref().is_some_and(|h| !h.matches(next)) {
+            if open.history.as_ref().is_some_and(|h| !h.matches(next))
+                && !open.check_advance(next, self.summaries.as_ref())
+            {
                 self.close_chapters();
             }
         }
     }
 
     pub fn pending_chapters(&self) -> Option<&Arc<ChapterQuery>> {
-        self.chapters.as_ref()?.pending.as_ref()
+        let open = self.chapters.as_ref()?;
+        open.pending.as_ref().or(open.recheck.as_ref())
     }
 
     pub fn finish_chapters(
@@ -337,6 +360,22 @@ impl TuiState {
         let Some(open) = self.chapters.as_mut() else {
             return false;
         };
+        if open
+            .recheck
+            .as_ref()
+            .is_some_and(|q| Arc::ptr_eq(q, request))
+        {
+            open.recheck = None;
+            if let (Some(value), Some(rows)) = (reply, &self.summaries)
+                && open.confirm(request, value, Some(rows))
+            {
+                open.confirmed = Some(Arc::clone(request));
+                self.frame.borrow_mut().clear();
+                return true;
+            }
+            self.clear_session_summaries();
+            return false;
+        }
         let Some(pending) = &open.pending else {
             return false;
         };
@@ -456,7 +495,58 @@ impl Reader {
         self.history.as_ref().map_or(0, |h| h.chapters.len())
     }
 
-    fn agrees(&self, query: &ChapterQuery, value: serde_json::Value) -> bool {
+    // A later compact result says nothing about the earlier turns. Recheck
+    // only the chapter the person opened, without moving its cursor.
+    fn check_advance(
+        &mut self,
+        next: &SessionSummaries,
+        previous: Option<&SessionSummaries>,
+    ) -> bool {
+        let Some(history) = &self.history else {
+            return false;
+        };
+        let Some(row) = next.sessions.iter().find(|r| r.task_id == history.task_id) else {
+            return false;
+        };
+        let Some(last) = history.chapters.last() else {
+            return false;
+        };
+        if self.pending.is_some()
+            || self.index + 1 >= self.count()
+            || next.host_id != history.host_id
+            || !history.same_source(row)
+            || row.latest_turn.turn <= last.info.last_turn
+        {
+            return false;
+        }
+        // Keep one read for identical refreshes. A further advance replaces
+        // the request so a late reply cannot close the new page.
+        if self.recheck.is_some()
+            && let Some(prior) =
+                previous.and_then(|p| p.sessions.iter().find(|r| r.task_id == row.task_id))
+            && prior.latest_turn.turn >= row.latest_turn.turn
+        {
+            return prior.latest_turn == row.latest_turn && prior.chapter == row.chapter;
+        }
+        let Some(query) = self.confirmed.as_deref() else {
+            return false;
+        };
+        let mut query = query.clone();
+        query.expand = history
+            .chapters
+            .iter()
+            .find(|c| c.turns.is_some())
+            .map(|c| c.info.first_turn);
+        self.recheck = Some(Arc::new(query));
+        true
+    }
+
+    fn confirm(
+        &mut self,
+        query: &ChapterQuery,
+        value: serde_json::Value,
+        rows: Option<&SessionSummaries>,
+    ) -> bool {
         let Some(old) = self.history.as_ref() else {
             return false;
         };
@@ -473,7 +563,27 @@ impl Reader {
         {
             next.collapse(n);
         }
-        &next == old
+        if rows.is_some_and(|rows| !next.matches(rows)) {
+            return false;
+        }
+        if &next == old {
+            return rows.is_none();
+        }
+        // Keep the exact displayed prefix and require a strictly later tail.
+        // A correction, denial, withdrawal, or different source closes it.
+        if self.index + 1 >= old.chapters.len()
+            || next.source != old.source
+            || next.chapters.get(..=self.index) != old.chapters.get(..=self.index)
+            || next.chapters.last().map(|c| c.info.last_turn)
+                <= old.chapters.last().map(|c| c.info.last_turn)
+        {
+            return false;
+        }
+        self.history = Some(next);
+        let cursor = self.cursor;
+        self.layout();
+        self.cursor = cursor;
+        true
     }
 
     fn toggle(&mut self) {
@@ -485,6 +595,7 @@ impl Reader {
             expand = h.chapters.get(self.index).map(|c| c.info.first_turn);
         }
         let s = &self.selected;
+        self.recheck = None;
         self.saw_batch = false;
         self.pending = Some(Arc::new(ChapterQuery {
             host_id: s.host.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
@@ -649,6 +760,31 @@ impl Reader {
             state.record(region, target);
         }
     }
+}
+
+#[test]
+fn matching_text_does_not_bind_a_different_mission_conversation() {
+    let mut rows: SessionSummaries = serde_json::from_value(serde_json::json!({
+        "host_id":"desk","sessions":[{
+            "task_id":"a","session_id":"mission-0123456789abcdef0123456789abcdef",
+            "source":"supplied_digests",
+            "chapter":{"first_turn":1,"last_turn":1,"summary":"Checked."},
+            "latest_turn":{"turn":1,"exchange_id":"a","summary":"Fits."}
+        }]
+    }))
+    .unwrap();
+    let receipt = &rows.sessions[0];
+    let mut value = serde_json::json!(receipt);
+    value["host_id"] = "desk".into();
+    value["state"] = "ready".into();
+    value["trail_session_id"] = "codex:22635b11502532f4bbc60355".into();
+    value["chapters"] = serde_json::json!([receipt.chapter]);
+    let history: History = serde_json::from_value(value).unwrap();
+    assert!(history.matches(&rows));
+    rows.sessions[0].trail_session_id = Some(history.trail_session_id.clone());
+    assert!(history.matches(&rows));
+    rows.sessions[0].trail_session_id = Some("codex:be091036101ef54cb90cfb22".into());
+    assert!(!history.matches(&rows));
 }
 
 // spec[verify summary.reader.disclosure]
