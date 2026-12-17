@@ -47,13 +47,14 @@ enum Action {
     // None reads the host's current setting. A write carries exactly the
     // setting shown before the person chose its opposite.
     Saving(Option<Saving>),
-    SaveLink(String),
+    SaveLink(String, bool),
     Review(review::Command),
     SaveNote(Arc<Note>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Saving {
+    replies_only: bool,
     enabled: bool,
     revision: u64,
 }
@@ -69,6 +70,7 @@ struct Filter {
 
 #[derive(Clone, PartialEq, Eq, Default)]
 struct Note {
+    personal: bool,
     id: String,
     title: String,
     transcript: String,
@@ -104,17 +106,28 @@ impl Query {
             Action::Open(App::Notes, id, _) => ("/v1/notes/read", json!({"subject":s,"id":id})),
             Action::Open(App::Links, id, _) => ("/v1/links/read", json!({"subject":s,"id":id})),
             Action::Choices => ("/v1/links/choices", json!({"subject":s})),
-            Action::Saving(None) => ("/v1/links/status", json!({"host_id":s.host_id})),
+            Action::Saving(None) => (
+                "/v1/links/status",
+                json!({"host_id":s.host_id,"scope":"writing"}),
+            ),
             Action::Saving(Some(before)) => (
                 if before.enabled {
                     "/v1/links/off"
                 } else {
                     "/v1/links/on"
                 },
-                json!({"host_id":s.host_id,"revision":before.revision}),
+                json!({"host_id":s.host_id,"revision":before.revision,"scope":"writing"}),
             ),
-            Action::SaveLink(url) => ("/v1/links/save", json!({"subject":s,"url":url})),
+            Action::SaveLink(url, true) => (
+                "/v1/links/save",
+                json!({"subject":s,"url":url,"private":true}),
+            ),
+            Action::SaveLink(url, false) => ("/v1/links/save", json!({"subject":s,"url":url})),
             Action::Review(change) => change.post(s)?,
+            Action::SaveNote(note) if note.personal => (
+                "/v1/notes/save",
+                json!({"subject":s,"id":note.id,"title":note.title,"source":"terminal","body":note.transcript}),
+            ),
             Action::SaveNote(note) => (
                 "/v1/notes/save",
                 json!({"subject":s,"id":note.id,"title":note.title,"source":"terminal","started_at":note.started_at,"duration_secs":note.duration_secs,"transcript":note.transcript}),
@@ -156,7 +169,11 @@ impl Query {
             }
             None
         };
-        let mut info = clean(row["source"].as_str()?, false);
+        let mut info = if row["personal"] == true {
+            "Personal note".into()
+        } else {
+            clean(row["source"].as_str()?, false)
+        };
         if let Some(seconds) = row["duration_secs"].as_u64() {
             info.push_str(&format!(" · {}m {:02}s", seconds / 60, seconds % 60));
         }
@@ -176,6 +193,7 @@ impl Query {
         };
         info.push_str(&format!(" · {age}"));
         Some(Row {
+            private: false,
             origin,
             id: id(row)?,
             title: clean(row["title"].as_str()?, false),
@@ -188,6 +206,11 @@ impl Query {
         let (app, asked, page) = match &self.action {
             Action::Saving(previous) => {
                 let enabled = v["enabled"].as_bool()?;
+                let replies_only = match (enabled, v["scope"].as_str()?) {
+                    (true, "replies") if previous.is_none() => true,
+                    (true, "writing") | (false, "off") => false,
+                    _ => return None,
+                };
                 let revision = v["revision"].as_u64()?;
                 if v["host_id"] != self.subject.host_id
                     || enabled && revision == 0
@@ -197,14 +220,24 @@ impl Query {
                 {
                     return None;
                 }
-                return Some(Data::Saving(Saving { enabled, revision }));
+                return Some(Data::Saving(Saving {
+                    enabled,
+                    revision,
+                    replies_only,
+                }));
             }
             Action::Choices => {
+                let private_urls = v
+                    .get("private_urls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten();
                 let rows = v["urls"]
                     .as_array()?
                     .iter()
-                    .take(256)
-                    .map(|s| {
+                    .map(|s| (s, false))
+                    .chain(private_urls.map(|s| (s, true)))
+                    .map(|(s, private)| {
                         let url = s.as_str()?;
                         if !(url.starts_with("https://") || url.starts_with("http://"))
                             || url.len() > 8192
@@ -215,8 +248,13 @@ impl Query {
                         Some(Row {
                             origin: None,
                             id: url.into(),
+                            private,
                             title: url.into(),
-                            info: String::new(),
+                            info: if private {
+                                "Only you".into()
+                            } else {
+                                String::new()
+                            },
                             page: 0,
                         })
                     })
@@ -256,6 +294,7 @@ impl Query {
                             .or_else(|| item["url"].as_str())?;
                         Some(Row {
                             origin: None,
+                            private: false,
                             id: id(item)?,
                             title: format!("{fmt} · {title}"),
                             info: clean(excerpt, false),
@@ -277,6 +316,7 @@ impl Query {
                 if v["title"] != note.title
                     || v["transcript"] != note.transcript
                     || v["source"] != "terminal"
+                    || (v["personal"] == true) != note.personal
                     || v["started_at"] != json!(note.started_at)
                     || v["duration_secs"] != json!(note.duration_secs)
                     || v["created_at"]
@@ -287,7 +327,7 @@ impl Query {
                 }
                 (App::Notes, Some(&note.id), 0)
             }
-            Action::SaveLink(_) => {
+            Action::SaveLink(..) => {
                 if v["kept"] != true {
                     return None;
                 }
@@ -394,6 +434,7 @@ enum Data {
 
 #[derive(Clone)]
 struct Row {
+    private: bool,
     origin: Option<Subject>,
     id: String,
     title: String,
@@ -475,6 +516,7 @@ enum Edit {
     },
     Confirm {
         url: String,
+        private: bool,
         token: Arc<()>,
     },
     Saving {
@@ -547,7 +589,7 @@ impl Shared {
         }
         if matches!(
             action,
-            Action::SaveNote(_) | Action::SaveLink(_) | Action::Review(_) | Action::Saving(_)
+            Action::SaveNote(_) | Action::SaveLink(..) | Action::Review(_) | Action::Saving(_)
         ) && self.reader.busy
         {
             return;
@@ -765,7 +807,7 @@ impl Shared {
                     self.complete_review(q, Some(id));
                     return;
                 }
-                if matches!(q.action, Action::SaveNote(_) | Action::SaveLink(_)) {
+                if matches!(q.action, Action::SaveNote(_) | Action::SaveLink(..)) {
                     self.edit(|panel, i| {
                         if let Some(tab) = panel.tabs.get_mut(i) {
                             tab.target = Some(id);
@@ -797,7 +839,7 @@ impl Shared {
                         r.retry = Some(q.action.clone());
                         "Unavailable · Esc session · r retry"
                     }
-                    Action::SaveLink(_) => "Save unconfirmed · Enter retries",
+                    Action::SaveLink(..) => "Save unconfirmed · Enter retries",
                     _ => {
                         r.retry = Some(q.action.clone());
                         "Unavailable · Esc list · r retry"
@@ -821,6 +863,7 @@ impl Shared {
         if self.reader.choices {
             self.reader.editing = Some(Edit::Confirm {
                 url: row.id.clone(),
+                private: row.private,
                 token: Arc::new(()),
             })
         } else {
@@ -851,7 +894,7 @@ impl Shared {
             return false;
         }
         let r = &mut self.reader;
-        if r.all_notes() && matches!(key, Key::Char('n' | 'p')) {
+        if r.all_notes() && matches!(key, Key::Char('n' | 'w' | 'p')) {
             return true;
         }
         if notes
@@ -898,7 +941,7 @@ impl Shared {
         if r.busy {
             return matches!(
                 key,
-                Key::Enter | Key::Char('n' | '/' | 'f' | 'k' | 'c' | 'a')
+                Key::Enter | Key::Char('n' | 'w' | '/' | 'f' | 'k' | 'c' | 'a')
             );
         }
         let at_edge = r.list.at_edge(key, wheel, r.selected, r.rows.len());
@@ -907,7 +950,7 @@ impl Shared {
                 let index = r.selected;
                 self.activate_row(app, index)
             }
-            Key::Char('n') if notes => {
+            Key::Char('n' | 'w') if notes => {
                 let Some(id) = fresh_id() else {
                     r.notice = Some("Cannot create a note ID");
                     return true;
@@ -917,6 +960,7 @@ impl Shared {
                 r.editing = Some(Edit::Meeting {
                     note: Arc::new(Note {
                         id,
+                        personal: key == Key::Char('w'),
                         ..Note::default()
                     }),
                     body: false,
@@ -1064,15 +1108,19 @@ impl Shared {
                 r.editing = None;
                 self.list(App::Links)
             }
-            Some(Edit::Confirm { url, .. }) if key == Key::Enter && mods.is_empty() => {
-                let url = url.clone();
-                self.fetch(Action::SaveLink(url))
+            Some(Edit::Confirm { url, private, .. }) if key == Key::Enter && mods.is_empty() => {
+                let action = Action::SaveLink(url.clone(), *private);
+                self.fetch(action)
             }
             Some(Edit::Meeting { note, frozen, .. })
                 if key == Key::Char('s') && mods == Mods::CONTROL =>
             {
                 if note.title.trim().is_empty() || note.transcript.trim().is_empty() {
-                    r.notice = Some("Enter a title and transcript");
+                    r.notice = Some(if note.personal {
+                        "Enter a title and note"
+                    } else {
+                        "Enter a title and transcript"
+                    });
                     return;
                 }
                 if !*frozen {

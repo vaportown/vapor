@@ -17,7 +17,7 @@
       "maxAgeDays": 120,
       "statement": "With local opt-in, Rex can reopen a saved conversation. Vapor uses a background tab after a wrapper crash and prompts only interrupted work when the person enables continuation.",
       "sources": [
-        {"path": "crates/vapor/src/command.rs", "contains": "fn parse_rex_args<I>"},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "fn parse_rex_args<I>(mut iter: I) -> Result<Command, String>", "end": "fn parse_dispatch_args<I>(mut iter: I) -> Result<Command, String>"}},
         {"path": "crates/vapor/src/rex/recovery.rs"},
         {"path": "crates/vapor/src/rex/recovery/options.rs"},
         {"path": "crates/vapor/src/rex/recovery/recorder.rs"},
@@ -379,8 +379,15 @@
     },
     "links.saved": {
       "maxAgeDays": 120,
-      "statement": "A confirmed session reply can add eligible URLs when automatic saving is on. Agents propose revisions to kept readings and only the person can accept an edit.",
+      "statement": "New confirmed prompts, submitted replies and saved personal notes can add eligible URLs under the matching host preference. Agents propose revisions to kept readings and only the person can accept an edit.",
       "sources": [
+        {
+          "path": "crates/vapord/src/writing_links.rs"
+        },
+        {
+          "path": "crates/vapor/src/client.rs",
+          "range": {"start": "pub(crate) async fn dispatch_composed(", "end": "self.dispatch_from_panel(&req, panel).await"}
+        },
         {
           "path": "crates/vapor-library/src/capture.rs"
         },
@@ -458,7 +465,7 @@
       "targets": [
         {
           "path": "crates/vapor/src/guide.md",
-          "quote": "A Notes tab points to a private transcript."
+          "quote": "A Notes tab points to a private transcript or personal note."
         },
         {
           "path": "crates/vapor/src/guide.md",
@@ -766,6 +773,22 @@
         {"path": "crates/vapor-providers/src/mission_routing.rs", "quote": "//! Select a harness and a released model."}
       ],
       "review": "Run the vapor-providers mission_routing tests and the vapor routing setup prompt test. Compare Astra and Sol with persistent and max available, then Astra with only medium and ultra. Trace the preview class and request. Run the routed PTY test and follow the requested effort from route selection to the launch arguments. Check what setup asks the agent to say when no route is available."
+    },
+    "mission.idle": {
+      "statement": "An idle Mission pass can alert the host after two hours, or earlier with a saved checkpoint. Reporting the warning leaves the client's idle state and normal checkpoint exit intact.",
+      "review": "Check both idle thresholds with a supplied clock. Confirm a working session, a capacity wait, and a pending approval take precedence. Run the mock Mission across a handoff. Check that a question and a draft both prevent exit before the empty editor.",
+      "sources": [
+        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "pub(crate) fn observe_mission_idle(", "end": "self.sent = Some(desired.clone());"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "let first_start = active.started;"},
+        {"path": "crates/vapor/src/swap.rs", "line": "let verifying_handoff = handoff_verification_pending(pending_handoff.as_ref());"},
+        {"path": "crates/vapor/src/swap/delivery.rs", "line": "pending.is_some_and(|handoff| handoff.check.is_some())"},
+        {"path": "crates/vapor/src/swap/delivery.rs", "line": "if let Some(mut check) = self.check.take() {"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "tracker.observe_mission_idle(", "end": "if let Some(event) = tracker.poll("}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let at_empty_prompt = view.at_empty_prompt", "end": ".send_turn(b\"\\x04\", &router, input_at_detection)"}},
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {", "end": "struct Editor {"}}
+      ],
+      "targets": [],
+      "maxAgeDays": 180
     },
     "mission.checkpoint": {
       "statement": "Checkpoint reminders start disabled. For an opted-in Mission pass, the wrapper needs Vapor Approve, automatic continuation, a fresh host response, and an idle prompt to send the reminder. A pass gets at most one reminder. Pass history distinguishes submission from unconfirmed delivery.",
@@ -1276,7 +1299,7 @@
         {"path": "crates/vapor-providers/src/codex.rs", "line": ".save(handoff_dir, bundle)"},
         {"path": "crates/vapor-providers/src/claude.rs", "line": ".save(handoff_dir, bundle)"},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub fn build_session_handoff(", "end": "source.action,"}},
-        {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);"},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);", "end": "let bundle = HandoffBundle {"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),", "end": ".save(handoff_dir, bundle)"}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "enum AgyStep<'a> {", "end": "Some(AgyStep::Answer) | None => return false,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let mut prompt = action.prompt(cwd, handoff_path, &[]);"},
@@ -1446,7 +1469,7 @@
       "sources": [
         {"path": "crates/vapor/src/command.rs", "range": {"start": "\"--provider\" if provider.is_none() => {", "end": "host_id = Some(HostId(dispatch_value(&mut iter, \"--host\")?));"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "Ok(Command::Dispatch {", "end": "/// Strips `--session <id>` (or `--session=<id>`) from provider args, returning"}},
-        {"path": "crates/vapor/src/command.rs", "range": {"start": "crate::client::dispatch_with_route(&request, json).await", "end": "Command::SessionResume { ids, all } => {"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "crate::client::dispatch_with_route(&request, json, person_prompt).await", "end": "Command::SessionResume { ids, all } => {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "pub fn matches(", "end": "pub fn to_route_override(&self) -> RouteOverride {"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "\"default_provider\" => {", "end": "config.default_provider = Some(parse_provider(&s, &key, line)?);"}},
         {"path": "crates/vapor-core/src/routing_config.rs", "range": {"start": "if name == \"rules\" {", "end": "section = Section::Rule;"}},
@@ -1546,7 +1569,7 @@
         {"path": "crates/vapor-tui/src/app.rs", "line": "return self.open_in_rex();"},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn host_supports_panel(&self) -> bool {", "end": "fn open_in_rex(&mut self) -> Option<TuiAction> {"}},
         {"path": "crates/vapord/src/state.rs", "line": ".insert(panel::SNAPSHOT_KEY.into(), \"1\".into());"},
-        {"path": "crates/vapor/src/rex_panel.rs", "range": {"start": "let panel = crate::rex::RexEnv::detect().block;", "end": ".dispatch_from_panel(&req, panel.as_deref())"}},
+        {"path": "crates/vapor/src/rex_panel.rs", "range": {"start": "let panel = crate::rex::RexEnv::detect().block;", "end": ".dispatch_composed(req, panel.as_deref())"}},
         {"path": "crates/vapor/src/client.rs", "range": {"start": "pub(crate) async fn focus_in_rex(&self, target: &TaskRecord) -> Result<bool, ()> {", "end": "Ok(focus.needs_app_activate)"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "if resp.pins_placement() {", "end": "let base_intent = resolved.intent.clone();"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));", "end": "let _ = panel::place(&mut plan, &rex_sessions, block, overflow);"}},
@@ -2042,7 +2065,7 @@
         {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
         {"path": "crates/vapord/src/slot_switch.rs", "range": {"start": "pub(crate) fn drain_strategy_from_env() -> DrainStrategy {", "end": "drain_strategy_from_env()"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {", "end": "horizon.pressure,"}},
-        {"path": "crates/vapord/src/state.rs", "contains": "PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
+        {"path": "crates/vapord/src/state.rs", "line": "const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());", "end": "let mut native_resume = false;"}},
         {"path": "crates/vapor/src/swap.rs", "line": "&& !self.config.pin_initial_provider,"},
@@ -2271,8 +2294,8 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 29.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 24.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 15.75},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 16.0},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.5},
         {"path": "budgets.json", "pointer": "/trailExecutableMiB", "equals": 6.25},
         {"path": "crates/vapor/tests/release_limits.rs"},
         {"path": "scripts/runtime-sizes.py", "line": "if not cli.samefile(daemon) or cli.samefile(helper):"},
@@ -2292,7 +2315,7 @@
       "maxAgeDays": 365,
       "statement": "Linux CI subtracts half the net link savings from each standalone size, rounding each share up to a byte. The CLI and daemon have separate limits.",
       "sources": [
-        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 8.75},
+        {"path": "budgets.json", "pointer": "/budgets/vapor_bin_mb/max", "equals": 9.0},
         {"path": "budgets.json", "pointer": "/budgets/vapord_bin_mb/max", "equals": 12.0},
         {"path": "scripts/runtime-sizes.py", "range": {"start": "def measure(build, stage):", "end": "print(f\"PERF_METRIC {metric}={size / (1024 * 1024):.9f}\")"}},
         {"path": "scripts/check-budgets.sh", "line": "SIZES=\"$(python3 \"$ROOT_DIR/scripts/runtime-sizes.py\" \"$ROOT_DIR/target/release\" \"$release\")\""},

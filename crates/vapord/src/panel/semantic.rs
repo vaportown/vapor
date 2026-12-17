@@ -69,7 +69,7 @@ async fn snapshot(
     let db = state.vapor_store().map_err(|_| "storage")?;
     let scope = scope.clone();
     let filter = filter.clone();
-    blocking::run(move || db.reading_passages(&scope, &filter))
+    blocking::run(move || db.personal_reading_passages(&scope, &filter))
         .await
         .map_err(|_| "storage")?
 }
@@ -165,7 +165,10 @@ mod tests {
             q: "example".into(),
             ..Filter::default()
         };
-        let mut rows = store.reading_passages(&scope, &filter).unwrap().unwrap();
+        let mut rows = store
+            .personal_reading_passages(&scope, &filter)
+            .unwrap()
+            .unwrap();
         let mut query = ([0_i8; 256], [0_u8; 32]);
         query.0[1] = 2;
         let mut near = query;

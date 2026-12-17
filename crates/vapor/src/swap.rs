@@ -18,7 +18,9 @@ mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
 pub(crate) mod health;
-use delivery::{DeliveryCheck, Notice as HandoffNotice, RolloutValidation};
+use delivery::{
+    DeliveryCheck, Notice as HandoffNotice, RolloutValidation, handoff_verification_pending,
+};
 mod program_status;
 mod recap;
 use program_status::ReportedStatuses;
@@ -2204,9 +2206,12 @@ impl LivePty {
     /// Recheck the private replacement before the last look at the original.
     /// A busy report, a later dialog or an exit can invalidate an empty frame.
     fn ready_for_swap(&mut self) -> Result<bool, String> {
-        Ok(self.drain_before_key(&mut io::sink(), true)?
-            && ScreenView::read(self).at_empty_prompt
-            && self.delivery_refusal(false, false).is_none())
+        let ready = |pty: &Self| {
+            ScreenView::read(pty).at_empty_prompt && pty.delivery_refusal(false, false).is_none()
+        };
+        Ok(self.drain_while(&mut io::sink(), true, |pty| {
+            !pty.screen.frame_complete() || ready(pty)
+        })? && self.screen.frame_complete())
     }
 
     /// Types `line` into the client and sends it.
@@ -3606,6 +3611,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.pace,
         );
         let mut refresh_work = false;
+        let first_start = active.started;
         let mut tracker = StatusTracker::new(
             self.config.session_id.clone(),
             Instant::now(),
@@ -5137,7 +5143,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
-            let verifying_handoff = pending_handoff.as_ref().is_some_and(|p| p.check.is_some());
+            let verifying_handoff = handoff_verification_pending(pending_handoff.as_ref());
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
                 self.health.refresh_activity(&tracker);
@@ -5776,6 +5782,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let checking_limit = screen_limit.is_some()
                 && writer_recheck
                     .is_some_and(|retry| retry.misses <= 6 && now_for_limit < retry.next);
+            if let Some(run) = self.config.mission_run_id.as_deref() {
+                tracker.observe_mission_idle(
+                    seen,
+                    first_start,
+                    fresh_status
+                        && park.is_none()
+                        && !checking_limit
+                        && !answering
+                        && view.approval.is_none()
+                        && !reminder_owns_frame
+                        && !continuation.typing()
+                        && !followup.typing()
+                        && !inbox.holding()
+                        && !router.has_draft()
+                        && router.input_current(input_at_detection)
+                        && active.output_current()
+                        && typed_ago.is_none_or(|ago| ago >= Duration::from_secs(2)),
+                    || crate::trail::mission_checkpointed(run),
+                );
+            }
             if let Some(event) = tracker.poll(
                 now,
                 now_secs(),
@@ -5906,6 +5932,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
+        let mut replacement_rechecks = 0;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         let reads_at_refusal = active.absorbed_reads;
         let progress = active.native_progress;
@@ -6077,6 +6104,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
+                    replacement_rechecks = 0;
                     staged = Some(handoff);
                     let mut rep = match self.spawn_for_lease(&lease, false) {
                         Ok(pty) => pty,
@@ -6248,16 +6276,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // No further PTY I/O between these observations and the
                     // routing decision. A read may have finished before its
                     // bytes are available in either client's event channel.
-                    let replacement_ready = replacement_ready
-                        && pending_pty.as_ref().is_some_and(LivePty::output_current);
+                    let replacement_current =
+                        pending_pty.as_ref().is_some_and(LivePty::output_current);
                     let still_limited = still_limited
                         && pending_pty.is_some()
                         && router.input_current(evidence.input_at_detection)
                         && (failed_exit || active.output_current());
                     // Recovery or a person's input takes priority over trying another
                     // harness. Otherwise retire only this unavailable replacement.
-                    if still_limited && !transcript_advanced && !replacement_ready {
+                    if still_limited
+                        && !transcript_advanced
+                        && !(replacement_ready && replacement_current)
+                    {
                         drop(destination);
+                        // A title update can race the transcript read. Re-run both
+                        // checks outside the lock, but never wait out a changed
+                        // editor or let a continuously noisy client spin the walk.
+                        if replacement_ready && replacement_rechecks < 3 {
+                            replacement_rechecks += 1;
+                            queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                            continue;
+                        }
                         if let Some(rep) = pending_pty.as_ref() {
                             self.switch_misses
                                 .borrow_mut()
@@ -13918,7 +13957,15 @@ mod tests {
         ] {
             let (mut pty, tx, output, _) = idle_handoff_client();
             assert!(pty.ready_for_swap().unwrap());
+            tx.send(PtyEvent::Output(b"\x1b]0;waiting 1\x07".to_vec()))
+                .unwrap();
+            assert!(!pty.output_current());
+            assert!(pty.ready_for_swap().unwrap() && pty.output_current());
             tx.send(late).unwrap();
+            tx.send(PtyEvent::Output(
+                vapor_vt::samples::CLAUDE_IDLE.as_bytes().to_vec(),
+            ))
+            .unwrap();
             assert!(!pty.ready_for_swap().unwrap());
             assert!(output.0.lock().unwrap().is_empty());
         }

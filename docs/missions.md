@@ -125,6 +125,9 @@ VAPOR_HOST_ID="$host_id" vapor routing preview taste --project synth --cwd "$pro
 
 ## Change a Mission in progress
 
+<!-- claim[mission.idle] -->
+**A pass appears in Needs You as idle.** Check the session for a pending review, a running command, or a question before resuming it. After two hours, Vapor flags a pass whose client has been idle for at least five minutes. A saved checkpoint can trigger the warning after 30 minutes of idle time. The warning leaves the session running. Work can resume and a checkpoint can finish in the same session.
+
 **Why is the Mission quiet?** Run `vapor mission show guide --json` and read `brief.wake` for the wake condition. Run `vapor mission passes guide` for the latest pass. A Mission can wait indefinitely for a question, event, or manual wake. Pending work can also be waiting for fuel, Rex, a routable harness, or confirmed launch evidence. Its execution host needs to be online to start work.
 
 **What happens if I pause in the middle?** Run `vapor mission pause guide`. An unlaunched reservation returns to the balance. A pass that has claimed its launch can reach its checkpoint. Use `vapor mission resume guide` to permit future work, or `vapor mission end guide` to close the Mission permanently.
