@@ -48,6 +48,18 @@ fn pass_history_scrolls_both_ways_and_retries_only_on_request() {
         edge.contains("Pass 32") && edge.contains("] Older passes"),
         "{edge}"
     );
+    let mut chat = state.clone();
+    chat.enable_session_input(true);
+    chat.handle_key(Key::Char('i'));
+    assert_eq!(chat.handle_key(Key::Char(']')), None);
+    let typing = super::screen(&chat, 30).0;
+    assert!(
+        !typing.contains("] Older passes") && typing.lines().any(|l| l.trim() == "]"),
+        "{typing}"
+    );
+    assert!(chat.pass_request().is_none());
+    chat.handle_key(Key::Esc);
+    assert!(super::screen(&chat, 30).0.contains("] Older passes"));
     let down = mouse(Mouse::ScrollDown, 7);
     let up = mouse(Mouse::ScrollUp, 7);
     let action = state.handle_mouse(down);

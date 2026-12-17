@@ -18,6 +18,7 @@ use crate::{
     graphics::{
         GraphicsMode, KittyImage, Overlay, render_capacity_gauge_pixmap, usage_gradient_rgb,
     },
+    pointer::KeyboardOwner,
 };
 
 use vapor_proto::surface;
@@ -25,6 +26,16 @@ use vapor_proto::surface;
 pub(crate) const fn color(token: surface::Swatch) -> Color {
     let [r, g, b] = token.rgb;
     Color::Rgb(r, g, b)
+}
+
+/// A displayed date must be exact. Timestamp clamps clocks outside its range.
+pub(crate) fn utc(seconds: u64) -> Option<String> {
+    let stamp = vapor_events::Timestamp::from_secs(seconds);
+    if stamp.millis() / 1_000 != seconds {
+        return None;
+    }
+    let time = stamp.to_string();
+    Some(format!("{} {}", &time[..10], &time[11..19]))
 }
 
 const BG_SURFACE: Color = color(surface::FOOTER);
@@ -156,9 +167,19 @@ pub(crate) fn finish_frame(frame: &mut Frame, no_color: bool) {
 
 fn draw_surface(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
-    state.frame.borrow_mut().clear();
+    let keyboard = state.keyboard_owner();
+    {
+        let mut ctx = state.frame.borrow_mut();
+        ctx.clear();
+        ctx.keyboard = Some(keyboard);
+    }
     state.returning_to_prompt.set(false);
     state.returning_from_guide.set(false);
+    state.reset_kept_key();
+    if let Some(review) = &state.kept.review {
+        review.draw(frame, state);
+        return;
+    }
     if let Some(guide) = &state.guide {
         guide.draw(frame, state);
         return;
@@ -189,7 +210,7 @@ fn draw_surface(frame: &mut Frame, state: &TuiState) {
     }
 
     let root = workspace_areas(state, area);
-    draw_header(frame, root[0], state);
+    draw_header(frame, root[0], state, keyboard);
     let mut can_reset = false;
     if state.workspace == WorkspaceTab::Pool {
         let ranked = state.ranked_accounts();
@@ -269,26 +290,51 @@ fn pool_gauge(state: &TuiState, area: Rect, out: &mut Overlay) {
 }
 
 // spec[impl ui.action.gesture]
-fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn session_shortcuts(
+    frame: &mut Frame,
+    area: Rect,
+    state: &TuiState,
+    used: usize,
+    keyboard: KeyboardOwner,
+) {
     use crate::pointer::WidgetId;
-    if state.editor != InputMode::Normal
-        || state.sessions.total_matching == 0
-        || area.height < 3
-        || state.editing_tabs()
-    {
+    if state.editor != InputMode::Normal || state.sessions.total_matching == 0 || area.height < 3 {
         return;
     }
     let row = Rect::new(area.x + 1, area.y + 1, area.width.saturating_sub(2), 1);
     let prompt = state.prompt_shortcut();
+    let (prompt, rex, search) = match keyboard {
+        KeyboardOwner::Workspace => (prompt, "o Open in Rex", "/ search"),
+        KeyboardOwner::Panel => {
+            // Clicking an action releases the panel. A keyboard shortcut at
+            // this point would instead belong to the app above the session.
+            if used + SESSION_RETURN.len() + 2 <= usize::from(area.width) {
+                let hit = Rect::new(
+                    area.right() - SESSION_RETURN.len() as u16 - 1,
+                    area.y,
+                    SESSION_RETURN.len() as u16,
+                    1,
+                );
+                state.record(hit, WidgetId::FocusSession);
+                frame.render_widget(shortcuts(hit.width, &[SESSION_RETURN]), hit);
+            }
+            (
+                prompt.trim_start_matches("n "),
+                "Open in Rex",
+                "Find sessions",
+            )
+        }
+        _ => return,
+    };
     let actions = if state.rex_target().is_some() {
-        &[prompt, "o Open in Rex", "/ search"][..]
+        &[prompt, rex, search][..]
     } else {
-        &[prompt, "/ search"][..]
+        &[prompt, search][..]
     };
     let lines = shortcut_rows_with_targets(row.width, 1, actions, |index, hit| {
         let target = match actions[index] {
             label if label == prompt => WidgetId::NewPrompt,
-            "o Open in Rex" => WidgetId::RexPane,
+            label if label == rex => WidgetId::RexPane,
             _ => WidgetId::Search,
         };
         state.record(Rect::new(row.x + hit.x, row.y, hit.width, 1), target);
@@ -296,7 +342,9 @@ fn session_shortcuts(frame: &mut Frame, area: Rect, state: &TuiState) {
     frame.render_widget(Paragraph::new(lines), row);
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
+const SESSION_RETURN: &str = "v Session";
+
+fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, keyboard: KeyboardOwner) {
     if state.workspace != WorkspaceTab::Pool {
         let mut text = format!(" VAPOR   {}", state.workspace.label());
         if state.workspace == WorkspaceTab::Forum {
@@ -314,7 +362,12 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
             } else {
                 format!(" ({} of {total})", state.sessions.total_matching)
             };
-            if text.len() + count.len() <= usize::from(area.width) {
+            let reserve = if keyboard == KeyboardOwner::Panel {
+                SESSION_RETURN.len() + 2
+            } else {
+                0
+            };
+            if text.len() + count.len() + reserve <= usize::from(area.width) {
                 text.push_str(&count);
             }
         }
@@ -331,7 +384,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
             area,
         );
         if state.workspace == WorkspaceTab::Sessions {
-            session_shortcuts(frame, area, state);
+            session_shortcuts(frame, area, state, used, keyboard);
         }
         state.draw_keys_trigger(frame, area, used);
         return;
@@ -819,6 +872,9 @@ fn pool_table(
 }
 
 const MANUAL_MISSION: &str = "Ctrl+N Mission";
+const KEPT_MISSION: &str = "F8 Kept Mission";
+const REVIEW_KEPT: &str = "F8 Review send";
+const KEEP_SESSION: &str = "F8 Keep Mission";
 
 const SEPARATOR: &str = " · ";
 
@@ -826,16 +882,40 @@ fn composer_controls(state: &TuiState) -> &'static [&'static str] {
     match state.voice.phase {
         crate::voice::VoicePhase::Finishing => &[],
         crate::voice::VoicePhase::Arming => &["F2 cancel"],
-        crate::voice::VoicePhase::Listening if state.sending() || state.needs_dispatch_review() => {
+        crate::voice::VoicePhase::Listening
+            if state.sending() || state.needs_dispatch_review() || state.unresolved_prompt() =>
+        {
             &["Esc pause"]
         }
         _ if state.needs_dispatch_review() => &["Ctrl+R retry", "Esc close", "Ctrl+G edit"],
         crate::voice::VoicePhase::Listening => &["Esc pause", "Enter send"],
-        _ if state.sending() => &["Esc close", "Ctrl+G edit"],
+        _ if state.sending() || state.withdrawn_prompt() => &["Esc close", "Ctrl+G edit"],
         _ if state.draft.trim().is_empty() && state.voice.host.is_ok() => {
             &["F2 dictate", "Esc close", "Ctrl+G edit"]
         }
         _ if state.draft.trim().is_empty() => &["Esc close", "Ctrl+G edit"],
+        _ if state.show_kept_key() => {
+            if state.unresolved_prompt() {
+                &[REVIEW_KEPT, "Esc close"]
+            } else if state.voice.host.is_err() {
+                &[
+                    "Enter send",
+                    MANUAL_MISSION,
+                    "Esc close",
+                    KEPT_MISSION,
+                    "Ctrl+G edit",
+                ]
+            } else {
+                &[
+                    "Enter send",
+                    MANUAL_MISSION,
+                    "Esc close",
+                    KEPT_MISSION,
+                    "F2 dictate",
+                    "Ctrl+G edit",
+                ]
+            }
+        }
         _ if state.manual_missions && state.voice.host.is_err() => {
             &["Enter send", MANUAL_MISSION, "Esc close", "Ctrl+G edit"]
         }
@@ -861,10 +941,16 @@ fn wrap_composer_controls(state: &TuiState, width: u16) -> bool {
     {
         return false;
     }
-    let [send, MANUAL_MISSION, close, ..] = composer_controls(state) else {
+    let controls = composer_controls(state);
+    let [send, MANUAL_MISSION, close, ..] = controls else {
         return false;
     };
-    send.width() + MANUAL_MISSION.width() + close.width() + 2 * SEPARATOR.width()
+    let extra = if controls.contains(&KEPT_MISSION) {
+        KEPT_MISSION.width() + SEPARATOR.width()
+    } else {
+        0
+    };
+    send.width() + MANUAL_MISSION.width() + close.width() + 2 * SEPARATOR.width() + extra
         > usize::from(width)
 }
 
@@ -896,17 +982,20 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         if let Some(actions) = state
             .tab_shortcuts()
             .or_else(|| state.temporary_reader_shortcuts())
+            .or_else(|| state.reader_edit_shortcuts())
         {
             frame.render_widget(shortcuts(area.width, actions), area);
             return;
         }
+        let area = state.panel_keys_trigger(frame, area);
+        let compact = area.width < 29;
         frame.render_widget(
             shortcuts(
                 area.width,
                 &[
                     "Esc back",
-                    "←→ tab",
-                    "↑↓ select",
+                    if compact { "←→" } else { "←→ tab" },
+                    if compact { "↑↓" } else { "↑↓ select" },
                     "Enter open",
                     if state.viewing_note_library() {
                         "Read only"
@@ -965,13 +1054,15 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             InputMode::Composer => composer_controls(state),
             InputMode::Normal => &[],
         };
-        if let Some(message) = &state.status_message {
+        if state.withdrawn_prompt() {
+            frame.render_widget(Paragraph::new("Check Mission. Edit to send."), rows[0]);
+        } else if let Some(message) = &state.status_message {
             frame.render_widget(
                 Paragraph::new(crate::forum_panel::clean(message, false)),
                 rows[0],
             );
         }
-        if controls.contains(&MANUAL_MISSION) {
+        if controls.contains(&MANUAL_MISSION) || controls.contains(&REVIEW_KEPT) {
             let slots = if state.status_message.is_some() {
                 rows[1]
             } else {
@@ -979,15 +1070,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
             };
             let help =
                 shortcut_rows_with_targets(slots.width, slots.height, controls, |i, mut rect| {
-                    if controls[i] == MANUAL_MISSION {
-                        rect.y += slots.y;
-                        state.record(
-                            rect,
-                            crate::pointer::WidgetId::MissionKey(crossterm::event::KeyCode::Char(
-                                'n',
-                            )),
-                        );
-                    }
+                    let key = match controls[i] {
+                        MANUAL_MISSION => crossterm::event::KeyCode::Char('n'),
+                        KEPT_MISSION | REVIEW_KEPT => crossterm::event::KeyCode::F(8),
+                        _ => return,
+                    };
+                    rect.y += slots.y;
+                    state.record(rect, crate::pointer::WidgetId::MissionKey(key));
                 });
             frame.render_widget(Paragraph::new(help), slots);
         } else {
@@ -1015,6 +1104,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool)
         let area = rows[0];
         let help = shortcut_rows_with_targets(area.width, 1, &actions, |i, mut rect| {
             let target = match actions[i] {
+                KEEP_SESSION => {
+                    crate::pointer::WidgetId::MissionKey(crossterm::event::KeyCode::F(8))
+                }
                 FOCUS_THREAD => crate::pointer::WidgetId::FocusThread,
                 "Esc threads" | "Esc list" => crate::pointer::WidgetId::Back,
                 _ => return,
@@ -1132,6 +1224,9 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                 }
             }
             if state.sessions.selected_task_id.is_some() {
+                if state.show_kept_key() {
+                    keys.push(KEEP_SESSION);
+                }
                 keys.push(". actions");
                 if state.rex_target().is_some() && width < 41 {
                     keys.push(if width < 35 { "/" } else { "/ search" });

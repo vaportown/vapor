@@ -48,7 +48,7 @@ def executable(path, contents):
     path.chmod(0o700)
 
 
-def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None):
+def replay(directory, spare=False, digest=False, automatic=False, grouped_prompts=None, keep=False):
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix="vm-") as temporary:
         home = Path(temporary).resolve()
@@ -130,8 +130,12 @@ elif "stream-json" in args:
     model=(home/"fixture-model").read_text() if (home/"fixture-model").exists() else "claude-fable-5"
     message=json.loads(sys.stdin.readline())
     print(json.dumps({"type":"control_response","response":{"request_id":message["request_id"],"response":{
-          "models":[{"value":"sonnet" if model.startswith("claude-sonnet") else "fable","resolvedModel":model,"supportedEffortLevels":["low","max"]}]}}}))
+          "models":[{"value":model.split("-")[1],"resolvedModel":model,"supportedEffortLevels":["low","max"]}]}}}))
 else:
+    if (home/"keep-case").is_file():
+        import runpy
+        runpy.run_path((home/"keep-case").read_text())["harness"](args, home)
+        sys.exit(0)
     assert args[args.index("--model")+1]=="claude-fable-5"
     assert args[args.index("--effort")+1]=="max"
     assert "Repair the sample project" in args[args.index("--")+1]
@@ -181,9 +185,11 @@ else:
             "VAPOR_DAEMON_URL": "unix://" + str(sock),
             "TERM": "xterm",
         }
-        if digest:
+        if digest or keep:
             env["VAPOR_KERNEL"] = "on"
-        daemon_args = [directory / "vapord", "--socket", sock, "--state", home / "pool.json", "--probe-interval-secs", "0"]
+        state = home / ".local/share/vapor" if keep else home
+        state.mkdir(parents=True, exist_ok=True)
+        daemon_args = [directory / "vapord", "--socket", sock, "--state", state / "pool.json", "--probe-interval-secs", "0"]
         with (home / "daemon.log").open("w+") as log:
             daemon = subprocess.Popen(daemon_args, env=env, stdout=log, stderr=log)
             try:
@@ -200,6 +206,17 @@ else:
                     return request(sock, "GET", "/v1/missions/sample")
                 def history():
                     return request(sock, "GET", "/v1/missions/sample/passes")["passes"]
+                if keep:
+                    check = Path(__file__).with_name("test-mission-keep.py").resolve()
+                    (home/"keep-case").write_text(str(check))
+                    recover = runpy.run_path(str(check))["replay"](
+                        directory, home, env, sock, host, profile, eventually, request)
+                    daemon.terminate()
+                    assert daemon.wait(timeout=10) == 0
+                    daemon = subprocess.Popen(daemon_args, env=env, stdout=log, stderr=log)
+                    eventually(sock.exists, "Mission host did not restart")
+                    recover()
+                    return
                 if digest or automatic:
                     runpy.run_path(str(Path(__file__).with_name("test-turn-system-mission.py")))["replay"](
                         directory, home, env, sock, host, profile, seed_calibration, eventually, http["UnixHTTP"],
@@ -447,7 +464,7 @@ def replay_spare(directory, home, env, sock, host, brief, profile):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, nargs="?", default=Path("target/debug"))
-    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "all"), default="all")
+    parser.add_argument("--case", choices=("lifecycle", "spare", "digest", "automatic", "keep", "all"), default="all")
     parser.add_argument("--grouped-prompts", type=int, choices=(33, 2048),
                         help="Exercise many prompts in one Codex turn with --case automatic. Requires Trail with grouped status support.")
     options = parser.parse_args()
@@ -461,3 +478,5 @@ if __name__ == "__main__":
         replay(options.directory, digest=True)
     if options.case in ("automatic", "all"):
         replay(options.directory, automatic=True, grouped_prompts=options.grouped_prompts)
+    if options.case in ("keep", "all"):
+        replay(options.directory, keep=True)

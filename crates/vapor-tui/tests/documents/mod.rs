@@ -185,7 +185,7 @@ fn mission_keeps_goals_ahead_of_the_brief_and_never_executes_its_text() {
     let mut state = mission(state_body);
     let (text, style) = screen(&state, 66);
     let brief = text.find("Checklist").unwrap();
-    for fact in ["Status", "Fuel", "Return", "Review examples"] {
+    for fact in ["Status", "Fuel", "Schedule", "Review examples"] {
         assert!(text.find(fact).unwrap() < brief, "{text}");
     }
     assert!(style("Checklist").contains(Modifier::BOLD));

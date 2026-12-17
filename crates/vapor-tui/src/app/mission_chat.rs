@@ -352,7 +352,7 @@ impl TuiState {
 
     // spec[impl mission.reader.composer]
     pub(crate) fn chat_area(&self, frame: &mut Frame, area: Rect) -> Rect {
-        if self.editing_tabs() {
+        if self.panel_blocks_detail() {
             return area;
         }
         let Some(m) = self.chat_target() else {
@@ -393,8 +393,12 @@ impl TuiState {
         } else if !focused && question.is_some_and(|q| !q.prompt.is_empty()) {
             "i Edit Mission question"
         } else if !focused {
-            if area.width < 49 {
+            if m.status == MissionStatus::Ended {
+                "i Ask · ended, read only"
+            } else if area.width < 28 {
                 "i Ask about this Mission"
+            } else if area.width < 51 {
+                "i Ask about schedule or fuel"
             } else {
                 "i Ask about this Mission or change schedule or fuel"
             }
@@ -408,6 +412,8 @@ impl TuiState {
             notice
         } else if m.status == MissionStatus::Ended {
             "Enter ask · ended, read only"
+        } else if area.width < 34 {
+            "Enter chat · Esc keep"
         } else {
             "Enter open Mission chat · Esc keep"
         };

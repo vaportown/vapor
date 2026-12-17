@@ -188,7 +188,10 @@ async fn a_session_or_its_wrapper_cannot_grant_control() {
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::time::timeout;
-use vapor_proto::session_views::{CreateSessionView, PAIRED_AUDIENCE, PAIRED_ISSUER};
+use vapor_proto::session_views::{
+    PAIRED_AUDIENCE, PAIRED_ISSUER, SessionViewLocator, SessionViewQuery, SessionViewRequest,
+    SessionViewResult,
+};
 
 fn audience() -> PairedSessionAudience {
     PairedSessionAudience {
@@ -203,6 +206,7 @@ fn audience() -> PairedSessionAudience {
 
 async fn fixture(
     actions: &[Timing],
+    while_shared: bool,
 ) -> (Host, Locator, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -210,7 +214,7 @@ async fn fixture(
     let available = Arc::new(AtomicBool::new(true));
     let live = available.clone();
     let server = tokio::spawn(async move {
-        for _ in 0..16 {
+        for index in 0..17 {
             let (mut stream, _) = timeout(Duration::from_secs(8), listener.accept())
                 .await
                 .unwrap()
@@ -224,9 +228,14 @@ async fn fixture(
                     n+=count;
                 }
                 let request=std::str::from_utf8(&bytes[..n]).unwrap();
-                assert!(request.starts_with("GET /api/relay/v2/paired-session-input/recipient?host_id=mac1&device_id=phone-token HTTP/1.1\r\n"));
                 assert!(request.to_ascii_lowercase().contains("authorization: bearer host-token\r\n"));
                 let mut who=audience();
+                if index==0 {
+                    assert!(request.starts_with("GET /api/relay/v2/session-views/recipient?device_id=phone-token HTTP/1.1\r\n"));
+                    who.audience=PAIRED_AUDIENCE.into();
+                } else {
+                    assert!(request.starts_with("GET /api/relay/v2/paired-session-input/recipient?host_id=mac1&device_id=phone-token HTTP/1.1\r\n"));
+                }
                 if !live.load(Ordering::SeqCst){who.account_id="revoked".into();}
                 let body=json!(who).to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
@@ -239,17 +248,18 @@ async fn fixture(
         audience: PAIRED_AUDIENCE.into(),
         ..audience()
     };
-    let view = db
-        .create_paired_session_view(
-            &CreateSessionView {
-                host_id: "mac1".into(),
-                project: "books".into(),
-                instance_id: "sessions".into(),
-            },
-            &reader,
-        )
-        .unwrap()
-        .unwrap();
+    let create = json!({"host_id":"mac1","project":"books","instance_id":"sessions","device_id":"phone-token"});
+    let request = if while_shared {
+        json!({"while_shared":create})
+    } else {
+        create
+    };
+    let route = "session-views/create-paired";
+    assert_eq!(
+        host.call(route, &host.wrapper, request.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let view: SessionViewLocator = serde_json::from_value(host.post(route, request).await).unwrap();
     let prep=host.post("session-views/prepare",json!({"host_id":"mac1","grant_id":view.grant_id,"task_id":host.subject.task_id,"mode":"live","name":"Reviewed example"})).await;
     let details = json!({"subject":host.subject,"device_id":"phone-token","view_id":view.grant_id,"row_id":prep["row"]["id"],"actions":actions});
     assert!(
@@ -309,8 +319,15 @@ async fn pending_turns_refuse_changed_authority_without_blocking_a_local_reply()
     if vapor_os::peer::process_birth(std::process::id()).is_none() {
         return;
     }
-    for case in ["revoke", "expire", "forget", "replacement", "pair"] {
-        let (mut host, loc, live, server) = fixture(&[Timing::Queue]).await;
+    for case in [
+        "revoke",
+        "expire",
+        "forget",
+        "while_shared",
+        "replacement",
+        "pair",
+    ] {
+        let (mut host, loc, live, server) = fixture(&[Timing::Queue], case == "while_shared").await;
         let Operation::Send(mut disallowed) = queue("d") else {
             unreachable!()
         };
@@ -344,12 +361,40 @@ async fn pending_turns_refuse_changed_authority_without_blocking_a_local_reply()
                     .unwrap()
                     .expires_at = 1;
             }
-            "forget" => {
+            "forget" | "while_shared" => {
                 host.post(
                     "session-views/forget",
                     json!({"host_id":"mac1","grant_id":loc.view_id,"row_id":loc.row_id}),
                 )
                 .await;
+                let result = host
+                    .state
+                    .vapor_store()
+                    .unwrap()
+                    .read_paired_session_view(
+                        &SessionViewRequest {
+                            query: SessionViewQuery::SessionsList,
+                            host_id: "mac1".into(),
+                            grant_id: loc.view_id.clone(),
+                            offset: 0,
+                            cursor: None,
+                            locate: None,
+                        },
+                        &PairedSessionAudience {
+                            audience: PAIRED_AUDIENCE.into(),
+                            ..audience()
+                        },
+                        &|_| Ok(true),
+                    )
+                    .unwrap();
+                if case == "while_shared" {
+                    assert_eq!(result, SessionViewResult::Unavailable);
+                } else {
+                    assert!(matches!(
+                        result,
+                        SessionViewResult::Snapshot { total: 0, .. }
+                    ));
+                }
             }
             "replacement" => {
                 host.task.session_id = Some(SessionId("another-wrapper".into()));
@@ -386,7 +431,7 @@ async fn a_late_phone_send_waits_for_its_own_delivery_check() {
     if vapor_os::peer::process_birth(std::process::id()).is_none() {
         return;
     }
-    let (mut host, loc, _, server) = fixture(&[Timing::Queue]).await;
+    let (mut host, loc, _, server) = fixture(&[Timing::Queue], false).await;
     let first = host.remote(&loc, queue("e")).await.unwrap();
     assert_eq!(first["phase"], "queued");
     let state = host.state.clone();
@@ -435,7 +480,7 @@ async fn a_phone_cannot_answer_a_permission_that_appears_before_delivery() {
     if vapor_os::peer::process_birth(std::process::id()).is_none() {
         return;
     }
-    let (mut host, loc, _, server) = fixture(&[Timing::Steer, Timing::Reply]).await;
+    let (mut host, loc, _, server) = fixture(&[Timing::Steer, Timing::Reply], false).await;
     let permission = vapor_proto::TaskAttention {
         kind: vapor_proto::AttentionKind::Permission,
         message: "Allow this action?".into(),

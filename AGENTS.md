@@ -206,6 +206,8 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session terminal-pointer steer-mission` to check the compact view, grid reflow, pointer selection, and Mission reader. The runner executes a shared command once and checks each requested goal against its own steps.
 
+Use the headless `vlint walk keyboard-focus find-session read-forum steer-mission` replay to switch between a session and Notes with v. Compare the buttons and keyboard shortcuts at 30, 54 and 128 columns. Try a click queued before a reply or note editor appears. Type x and s in a reply, then press Esc to restore the attachment controls. Open Links from a focused Forum and check that i leaves Back available. These tests use synthetic sessions and require no display or microphone.
+
 In the headless `find-session` replay, open the last diagram with m. At 30 columns, check the retry after a lost preview, the Kitty pixels, and the Unicode fallback. Esc returns to the same reply at 110 columns. Withdrawing the reply clears the diagram.
 
 Use the headless `vlint walk find-session` replay to compare same-name meetings in All notes at 30 columns. Press d for Details, widen to 128 columns, then press Esc to return to the same passage. Check the original session, times in UTC and recovery after the host returns another session’s note. The synthetic fixture uses no microphone.
@@ -227,6 +229,9 @@ Build `vapor` and `vapord` on macOS or Linux and run `vlint walk nearby-file-sou
 Build `vapor` and `vapord` on macOS or Linux and run `python3 scripts/test-session-steering.py target/debug`. A private host, a real wrapper and a scripted Codex client check the selected turn, a lost receipt, replacement and an approval. The fixture uses a temporary home and Unix sockets. No login or model is needed.
 
 For the local tool count in `find-session`, run `cargo test -p vapor --lib --no-run` and use the printed test executable in `python3 scripts/test-session-steering.py target/debug --activity-probe <executable>`. The synthetic terminal checks tied tool starts, a missing turn and a replacement without sending input. Only a selected local Codex client that writes its own private rollout can show a count. Other sessions keep their activity label.
+
+<!-- watch[mission.keep] -->
+Replay `vlint walk keep-session` with the debug binaries and staged Trail on macOS or Linux. A temporary home, local socket, scripted harness and wrapper cover Keep, a stale selection, one queued prompt and receipt recovery after a daemon restart. The journey runs headlessly without a provider login.
 
 The `find-session` and `steer-mission` replays cover opening earlier turns, saving attachments, and switching Mission drafts after a lost reply. Both run headlessly with synthetic data.
 

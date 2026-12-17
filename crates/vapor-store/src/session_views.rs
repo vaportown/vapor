@@ -541,8 +541,24 @@ impl VaporStore {
 
     pub fn forget_session_view_row(&self, request: &ForgetSessionViewRow) -> Result<bool, String> {
         let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        db.conn.with_tx(|tx| Ok(checked_epoch(tx)? && tx.execute_cached("DELETE FROM _vapor_view_members WHERE id=?1 AND grant_id=?2 AND EXISTS(SELECT 1 FROM _vapor_view_grants WHERE id=?2 AND host=?3)",
-            &[request.row_id.as_str().into(),request.grant_id.as_str().into(),request.host_id.as_str().into()])?==1))
+        db.conn.with_tx(|tx| {
+            if !checked_epoch(tx)? || tx.execute_cached(
+                "DELETE FROM _vapor_view_members WHERE id=?1 AND grant_id=?2 AND EXISTS(SELECT 1 FROM _vapor_view_grants WHERE id=?2 AND host=?3)",
+                &[request.row_id.as_str().into(), request.grant_id.as_str().into(), request.host_id.as_str().into()],
+            )? != 1 {
+                return Ok(false);
+            }
+            // A preview awaiting consent also owns a row. Only a successful
+            // forget can retire the marked view, never a failed or stale request.
+            tx.execute_cached(
+                "DELETE FROM _vapor_view_grants WHERE id=?1 AND host=?2 AND credential_hash IS NULL
+                 AND EXISTS (SELECT 1 FROM _vapor_view_while_shared WHERE grant_id=?1)
+                 AND EXISTS (SELECT 1 FROM _vapor_view_paired WHERE grant_id=?1)
+                 AND NOT EXISTS (SELECT 1 FROM _vapor_view_members WHERE grant_id=?1)",
+                &[request.grant_id.as_str().into(), request.host_id.as_str().into()],
+            )?;
+            Ok(true)
+        })
     }
     pub fn revoke_session_view(&self, request: &RevokeSessionView) -> Result<bool, String> {
         let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());

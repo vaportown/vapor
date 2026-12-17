@@ -5,11 +5,10 @@
 //! The library can contain notes from a session that no longer exists.
 
 use super::{App, Control, Document, Key, Reading, Subject, TuiState};
-use crate::ui::color;
+use crate::ui::{color, utc};
 use ratatui::{Frame, layout::Rect, style::Style, text::Line};
 use serde_json::Value;
 use std::{cell::RefCell, sync::Arc};
-use vapor_events::Timestamp;
 use vapor_proto::surface;
 
 pub(super) struct Info {
@@ -18,15 +17,6 @@ pub(super) struct Info {
     started: Option<String>,
     saved: String,
     duration: Option<u64>,
-}
-
-fn utc(seconds: u64) -> Option<String> {
-    // Timestamp clamps out-of-range clocks. A note must report the exact time.
-    if seconds >= 253_402_300_800 {
-        return None;
-    }
-    let time = Timestamp::from_secs(seconds).to_string();
-    Some(format!("{} {}", &time[..10], &time[11..19]))
 }
 
 impl Info {

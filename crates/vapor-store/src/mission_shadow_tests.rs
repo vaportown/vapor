@@ -1009,3 +1009,371 @@ fn deleting_the_last_session_from_an_upgraded_journal_preserves_its_live_receipt
     let owner=worker.conn.query("SELECT c.status FROM mission_children c JOIN mission_actors a ON a.id=c.mission WHERE a.id=?1", &[mission.into()]).unwrap();
     assert_eq!(owner[0].get_string(0), "lost");
 }
+
+#[test]
+// spec[verify mission.keep.no-copy]
+fn keep_session_requires_the_same_current_stay_and_commits_only_with_its_receipt() {
+    use crate::mission_effects::CommandWriter;
+    use vapor_proto::session_approval::Subject;
+
+    let file = Fixture::new();
+    let db = file.store();
+    let worker = file.worker();
+    let mut task = sample_task("task", "synthetic", 10);
+    task.host_id = Some(HostId(HOST.into()));
+    task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    task.pid = Some(81);
+    let subject = Subject {
+        host_id: HOST.into(),
+        task_id: task.id.clone(),
+        created_at_secs: task.created_at_secs,
+        session_id: "wrapper".into(),
+    };
+    let keep = |subject: &Subject, pid| {
+        db.keep_session_mission(CommandWriter::Person, "keep", subject, pid, 20)
+    };
+    assert_eq!(keep(&subject, task.pid).unwrap().status, 404);
+    db.enable_mission_shadow(HOST).unwrap();
+    db.upsert_task(&task).unwrap();
+    drain(&worker);
+    assert_eq!(keep(&subject, task.pid).unwrap().status, 404);
+    db.enable_mission_effects().unwrap();
+    let conn = &worker.conn;
+    let original = member(conn, "task");
+    assert_eq!(keep(&subject, None).unwrap().status, 409);
+    assert_eq!(keep(&subject, Some(98)).unwrap().status, 409);
+    for wrong in [
+        Subject {
+            task_id: "other".into(),
+            ..subject.clone()
+        },
+        Subject {
+            created_at_secs: 1,
+            ..subject.clone()
+        },
+        Subject {
+            session_id: "replacement".into(),
+            ..subject.clone()
+        },
+    ] {
+        assert_eq!(keep(&wrong, task.pid).unwrap().status, 409);
+    }
+    assert_eq!(
+        keep(
+            &Subject {
+                host_id: "remote".into(),
+                ..subject.clone()
+            },
+            task.pid
+        )
+        .unwrap()
+        .status,
+        404
+    );
+    for (change, restore) in [
+        (
+            "UPDATE mission_actors SET claim_state='lost'",
+            "UPDATE mission_actors SET claim_state='held'",
+        ),
+        (
+            "UPDATE mission_actors SET status='ended'",
+            "UPDATE mission_actors SET status='active'",
+        ),
+        (
+            "UPDATE mission_child_stays SET generation=2",
+            "UPDATE mission_child_stays SET generation=1",
+        ),
+        (
+            "UPDATE mission_child_stays SET joined_by='adopt'",
+            "UPDATE mission_child_stays SET joined_by='launch'",
+        ),
+        (
+            "UPDATE mission_child_stays SET to_log_seq=1",
+            "UPDATE mission_child_stays SET to_log_seq=NULL",
+        ),
+        (
+            "UPDATE core_tasks SET deleted=1",
+            "UPDATE core_tasks SET deleted=0",
+        ),
+    ] {
+        conn.exec_batch(change).unwrap();
+        let before = db.pending_outbox_ops(20).unwrap();
+        assert_eq!(keep(&subject, task.pid).unwrap().status, 409, "{change}");
+        assert_eq!(db.pending_outbox_ops(20).unwrap(), before);
+        conn.exec_batch(restore).unwrap();
+    }
+    // Deleting and restoring the fixture record each advance its sync sequence.
+    let prior = db.pending_outbox_ops(20).unwrap();
+    conn.exec_batch("CREATE TRIGGER abort_keep BEFORE INSERT ON mission_requests BEGIN SELECT RAISE(ABORT,'lost receipt'); END;").unwrap();
+    assert!(keep(&subject, task.pid).is_err());
+    conn.exec_batch("DROP TRIGGER abort_keep").unwrap();
+    assert_eq!(count(conn, "mission_requests"), 0);
+    assert_eq!(count(conn, "mission_steps"), 1);
+    assert_eq!(count(conn, "mission_mailbox"), 1);
+    assert_eq!(
+        conn.query("SELECT kept FROM mission_actors", &[]).unwrap()[0].get_u64(0),
+        0
+    );
+    let answer = keep(&subject, task.pid).unwrap();
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body["mission"], original.0);
+    assert_eq!(db.get_task("task").unwrap(), Some(task.clone()));
+    assert_eq!(member(conn, "task"), original);
+    assert_eq!(count(conn, "mission_child_stays"), 1);
+    assert_eq!(count(conn, "mission_actors"), 1);
+    assert_eq!(count(conn, "mission_steps"), 2);
+    assert_eq!(count(conn, "mission_effects"), 0);
+    assert_eq!(count(conn, "session_inbox"), 0);
+    assert_eq!(db.pending_outbox_ops(20).unwrap(), prior);
+    drop(db);
+
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    db.enable_mission_effects().unwrap();
+    assert_eq!(
+        db.keep_session_mission(CommandWriter::Person, "keep", &subject, None, 30)
+            .unwrap(),
+        answer
+    );
+    assert_eq!(
+        db.keep_session_mission(
+            CommandWriter::Session("wrapper"),
+            "keep",
+            &subject,
+            task.pid,
+            30
+        )
+        .unwrap()
+        .status,
+        403
+    );
+    assert_eq!(
+        db.keep_session_mission(CommandWriter::Person, "again", &subject, task.pid, 30)
+            .unwrap()
+            .status,
+        409
+    );
+    assert_eq!(
+        db.keep_session_mission(
+            CommandWriter::Person,
+            "keep",
+            &Subject {
+                session_id: "different".into(),
+                ..subject
+            },
+            None,
+            30
+        )
+        .unwrap()
+        .body["reason"],
+        "request_reused"
+    );
+    assert_eq!(count(conn, "mission_steps"), 2);
+    assert_eq!(count(conn, "mission_requests"), 1);
+}
+
+#[test]
+// spec[verify mission.domain.prompt-into]
+fn kept_mission_pages_and_prompt_admission_use_the_same_host_and_revision() {
+    use crate::mission_effects::CommandWriter::{Person, Session};
+    use vapor_proto::missions::local::{KeptPage, PAGE_SIZE, Prompt, Queued};
+
+    let file = Fixture::new();
+    let db = file.store();
+    db.enable_mission_shadow(HOST).unwrap();
+    db.enable_mission_effects().unwrap();
+    let worker = file.worker();
+    let conn = &worker.conn;
+    let mut task = sample_task("task", "Title", 10);
+    task.host_id = Some(HostId(HOST.into()));
+    task.session_id = Some(vapor_proto::SessionId("wrapper".into()));
+    db.upsert_task(&task).unwrap();
+    drain(&worker);
+    let (id, _) = member(conn, "task");
+    let page = |after: Option<&str>| -> KeptPage {
+        let answer = db.kept_missions(Person, HOST, after).unwrap();
+        assert_eq!(answer.status, 200);
+        serde_json::from_value(answer.body).unwrap()
+    };
+    let mut prompt = Prompt {
+        request_id: "first".into(),
+        host_id: HOST.into(),
+        expected_revision: 1,
+        prompt: "Compare the samples".into(),
+    };
+    let post = |body: &Prompt| db.prompt_kept_mission(&id, Person, body, 12).unwrap();
+    assert_eq!(post(&prompt).status, 409);
+    assert!(page(None).missions.is_empty());
+    assert_eq!(
+        db.kept_missions(Person, HOST, Some("root")).unwrap().status,
+        422
+    );
+    assert_eq!(
+        db.kept_missions(Person, "elsewhere", None).unwrap().status,
+        404
+    );
+    assert_eq!(
+        db.kept_missions(Session("task"), HOST, None)
+            .unwrap()
+            .status,
+        403
+    );
+    conn.exec_batch("UPDATE mission_actors SET kept=1,revision=7")
+        .unwrap();
+    let first = page(None);
+    assert_eq!(first.host_id, HOST);
+    assert_eq!(first.next, None);
+    let [row] = first.missions.as_slice() else {
+        panic!("one kept Mission");
+    };
+    assert_eq!(row.id, id);
+    assert_eq!(row.title, task.title);
+    assert_eq!(row.project.as_ref(), Some(&task.project));
+    assert_eq!(row.revision, 7);
+    assert_eq!(row.subject.as_ref().unwrap().session_id, "wrapper");
+    assert!(row.can_prompt);
+    assert_eq!(post(&prompt).status, 409);
+    prompt.expected_revision = row.revision;
+    assert_eq!(
+        post(&Prompt {
+            host_id: "another-host".into(),
+            ..prompt.clone()
+        })
+        .status,
+        404
+    );
+    for invalid in [
+        "  ".to_string(),
+        "\0".to_string(),
+        "é".repeat(4097),
+        "\u{1}".repeat(3000),
+    ] {
+        assert_eq!(
+            post(&Prompt {
+                prompt: invalid,
+                ..prompt.clone()
+            })
+            .status,
+            422
+        );
+    }
+    for change in ["status='paused'", "status='ended'", "claim_state='lost'"] {
+        conn.exec_batch(&format!("UPDATE mission_actors SET {change}"))
+            .unwrap();
+        assert!(!page(None).missions[0].can_prompt);
+        assert_eq!(post(&prompt).status, 409);
+        conn.exec_batch("UPDATE mission_actors SET status='active',claim_state='held'")
+            .unwrap();
+    }
+    conn.exec_batch("UPDATE mission_child_stays SET generation=4")
+        .unwrap();
+    assert!(page(None).missions[0].subject.is_none());
+    conn.exec_batch("UPDATE mission_child_stays SET generation=1;
+        INSERT INTO mission_children(mission,name,child,kind,rule,generation,status,role)
+        SELECT id,'extra','session/other','session','adopted',1,'starting','other' FROM mission_actors;").unwrap();
+    assert!(page(None).missions[0].subject.is_none());
+    assert_eq!(count(conn, "mission_requests"), 0);
+    let admitted = post(&prompt);
+    assert_eq!(admitted.status, 202);
+    let queued: Queued = serde_json::from_value(admitted.body.clone()).unwrap();
+    assert_eq!(queued.mission, id);
+    assert_eq!(queued.entry, "req/first");
+    assert_eq!(queued.state, "queued");
+    assert_eq!(
+        db.prompt_kept_mission(&id, Session("task"), &prompt, 20)
+            .unwrap()
+            .status,
+        403
+    );
+    conn.exec_batch("UPDATE mission_actors SET revision=8,status='paused'")
+        .unwrap();
+    assert_eq!(post(&prompt), admitted);
+    assert_eq!(
+        post(&Prompt {
+            expected_revision: 8,
+            ..prompt.clone()
+        })
+        .body["reason"],
+        "request_reused"
+    );
+    assert_eq!(
+        post(&Prompt {
+            prompt: "Changed".into(),
+            ..prompt.clone()
+        })
+        .body["reason"],
+        "request_reused"
+    );
+    assert_eq!(count(conn, "mission_requests"), 1);
+    assert_eq!(count(conn, "mission_mailbox"), 2);
+
+    for i in 0..PAGE_SIZE {
+        let start = serde_json::from_value(json!({"request_id":format!("sample-{i}"),"kept":true}))
+            .unwrap();
+        assert_eq!(
+            db.create_actor_mission(Person, &start, 40).unwrap().status,
+            201
+        );
+    }
+    let first = page(None);
+    assert_eq!(first.missions.len(), PAGE_SIZE);
+    assert_eq!(
+        first.next.as_ref(),
+        Some(&first.missions.last().unwrap().id)
+    );
+    let second = page(first.next.as_deref());
+    assert_eq!(second.next, None);
+    assert_eq!(second.missions.len(), 1);
+    assert!(second.missions[0].id > first.next.unwrap());
+}
+
+#[test]
+fn a_resumed_child_cannot_end_or_reopen_a_kept_mission() {
+    for (before, child_state) in [
+        ("active", TaskState::Exited),
+        ("paused", TaskState::Working),
+        ("ended", TaskState::Working),
+    ] {
+        let file = Fixture::new();
+        let db = file.store();
+        db.enable_mission_shadow(HOST).unwrap();
+        let worker = file.worker();
+        let conn = &worker.conn;
+        db.upsert_task(&sample_task("initial", "Sample", 10))
+            .unwrap();
+        drain(&worker);
+        let (id, generation) = member(conn, "initial");
+        conn.execute(
+            "UPDATE mission_actors SET kept=1,status=?1,revision=4,updated=24,
+              outcome=CASE WHEN ?1='ended' THEN 'finished' END,
+              ended_at=CASE WHEN ?1='ended' THEN 24 END",
+            &[before.into()],
+        )
+        .unwrap();
+        // A restored continuation can already have exited when first observed.
+        let mut resumed = sample_task("continued", "Sample", 20);
+        resumed.state = child_state;
+        resumed
+            .facets
+            .insert(vapor_proto::RESUME_FACET.into(), json!({"from":"initial"}));
+        db.upsert_task(&resumed).unwrap();
+        assert_eq!(member(conn, "continued"), (id, generation + 1));
+        let rows = conn
+            .query(
+                "SELECT revision,status,outcome,ended_at,updated FROM mission_actors",
+                &[],
+            )
+            .unwrap();
+        let [actor] = rows.as_slice() else {
+            panic!("expected the original Mission");
+        };
+        assert_eq!(actor.get_u64(0), 5);
+        assert_eq!(actor.text(1), before);
+        assert_eq!(
+            actor.get_opt_string(2).as_deref(),
+            (before == "ended").then_some("finished")
+        );
+        assert_eq!(actor.get_u64(3), if before == "ended" { 24 } else { 0 });
+        assert_eq!(actor.get_u64(4), 24);
+    }
+}

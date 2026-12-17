@@ -2230,13 +2230,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18 | 24.5 |",
+      "before": "| Linux ARM64 (musl) | 18.25 | 24.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 18.0",
+      "before": "\"imageMiB\": 18.25",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -3621,7 +3621,7 @@
     },
     "release.arm-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 24.5",
+      "before": "\"executablesMiB\": 24.75",
       "after": "\"executablesMiB\": 21.0",
       "expect": [
         "release.archive"
@@ -8736,7 +8736,7 @@
     },
     "release.gnu-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 21.0",
+      "before": "\"imageMiB\": 21.25",
       "after": "\"imageMiB\": 17.25",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8750,7 +8750,7 @@
     },
     "release.musl-runtime": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 22.25",
+      "before": "\"imageMiB\": 22.5",
       "after": "\"imageMiB\": 19.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8785,7 +8785,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 18 | 24.5 |",
+      "before": "| Linux ARM64 (musl) | 18.25 | 24.75 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"
@@ -10731,6 +10731,19 @@
       "expect": ["mission.start"],
       "expectBroken": ["mission.start"]
     },
+    "mission.draft-kept-key": {
+      "path": "crates/vapor-tui/src/ui.rs",
+      "before": "F8 Kept Mission",
+      "after": "F6 Kept Mission",
+      "expect": ["mission.draft"],
+      "expectBroken": ["mission.draft"]
+    },
+    "mission.draft-key-separator": {
+      "path": "crates/vapor-tui/src/ui.rs",
+      "before": "const SEPARATOR: &str = \" · \";",
+      "after": "const SEPARATOR: &str = \" | \";",
+      "expect": []
+    },
     "mission.draft-shortcut": {
       "path": "crates/vapor-tui/src/app.rs",
       "before": "if key == KeyCode::Char('n') && modifiers == KeyModifiers::CONTROL",
@@ -11631,14 +11644,14 @@
       "path": "crates/vapor/src/command.rs",
       "before": "\"mission\" | \"missions\" => Ok(Command::Mission(iter.collect())),",
       "after": "\"missions\" => Ok(Command::Mission(iter.collect())),",
-      "expect": ["forum.claim", "mission.admission", "mission.answers", "mission.commands", "mission.controls", "mission.draft", "mission.fuel", "mission.history", "mission.private", "mission.result", "mission.retry", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
+      "expect": ["forum.claim", "mission.admission", "mission.answers", "mission.commands", "mission.controls", "mission.draft", "mission.fuel", "mission.history", "mission.keep", "mission.private", "mission.result", "mission.retry", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
       "expectBroken": ["mission.commands"]
     },
     "mission.run-entry": {
       "path": "crates/vapor/src/command.rs",
       "before": "Command::Mission(args) => crate::mission::run(&args).await,",
       "after": "Command::Mission(_) => Ok(0),",
-      "expect": ["forum.claim", "mission.admission", "mission.answers", "mission.commands", "mission.controls", "mission.draft", "mission.fuel", "mission.history", "mission.private", "mission.result", "mission.retry", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
+      "expect": ["forum.claim", "mission.admission", "mission.answers", "mission.commands", "mission.controls", "mission.draft", "mission.fuel", "mission.history", "mission.keep", "mission.private", "mission.result", "mission.retry", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
       "expectBroken": ["mission.commands"]
     },
     "mission.ask-entry": {
@@ -11743,7 +11756,7 @@
       "path": "crates/vapord/src/http.rs",
       "before": "crate::events_v2::routes(state.clone(), rule, auth_token.clone()),",
       "after": "Router::new(),",
-      "expect": ["mission.admission", "mission.private"],
+      "expect": ["mission.admission", "mission.keep", "mission.private"],
       "expectBroken": ["mission.admission", "mission.private"]
     },
     "mission.private-request-writer": {
@@ -11757,7 +11770,7 @@
       "path": "crates/vapord/src/http.rs",
       "before": ".merge(crate::missions::routes(local))",
       "after": ".merge(Router::new())",
-      "expect": ["forum.claim", "mission.admission", "mission.answers", "mission.commands", "mission.controls", "mission.draft", "mission.fuel", "mission.history", "mission.private", "mission.result", "mission.retry", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
+      "expect": ["forum.claim", "mission.admission", "mission.answers", "mission.commands", "mission.controls", "mission.draft", "mission.fuel", "mission.history", "mission.keep", "mission.private", "mission.result", "mission.retry", "mission.shares", "mission.spare", "mission.start", "mission.wakes"],
       "expectBroken": ["mission.commands"]
     },
     "mission.control-command": {
@@ -12341,81 +12354,122 @@
       "after": "### Retry after a lost reply",
       "expect": []
     },
+    "mission.keep-case": {
+      "path": "vlint.journeys.json",
+      "before": "\"--case\",\"keep\",\"target/debug\"",
+      "after": "\"--case\",\"lifecycle\",\"target/debug\"",
+      "expect": ["mission.keep"],
+      "expectBroken": ["mission.keep"]
+    },
+    "mission.keep-selection": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": "actor.get_u64(2) != revision",
+      "after": "actor.get_u64(2) > revision",
+      "expect": ["mission.keep"]
+    },
+    "mission.keep-reject": {
+      "path": "crates/vapor-store/src/mission_effects/admission.rs",
+      "before": "if let Some((_, revision)) = kept",
+      "after": "if let Some((_, revision)) = None",
+      "expect": ["mission.keep"],
+      "expectBroken": ["mission.keep"]
+    },
+    "mission.keep-project": {
+      "path": "crates/vapord/src/mission_executor.rs",
+      "before": ".or(effect.project.as_deref())",
+      "after": ".or(None)",
+      "expect": ["mission.keep"],
+      "expectBroken": ["mission.keep"]
+    },
+    "mission.keep-reader": {
+      "kind": "document",
+      "path": "docs/mission-actor.md",
+      "before": "The first wrapper receives no input.",
+      "after": "The first wrapper receives the prompt.",
+      "expect": ["mission.keep"]
+    },
+    "mission.keep-unchanged": {
+      "kind": "document",
+      "path": "docs/mission-actor.md",
+      "before": "## Keep a running session",
+      "after": "## Keep a live session",
+      "expect": []
+    },
     "mission.actor-example": {
       "kind": "document",
       "path": "docs/missions.md",
       "before": "returns the original admission on replay",
       "after": "applies the effect again on replay",
-      "expect": ["mission.admission"]
+      "expect": ["mission.admission", "mission.keep"]
     },
     "mission.actor-cli-example": {
       "kind": "document",
       "path": "docs/mission-actor.md",
       "before": "vapor mission command ID --json-stdin",
       "after": "vapor mission command --json-stdin",
-      "expect": ["mission.admission"]
+      "expect": ["mission.admission", "mission.keep"]
     },
     "mission.actor-record": {
       "kind": "document",
       "path": "docs/mission-actor.md",
       "before": "Replay queued",
       "after": "Replay done",
-      "expect": ["mission.admission"]
+      "expect": ["mission.admission", "mission.keep"]
     },
     "mission.actor-flag": {
       "kind": "document",
       "path": "crates/vapor/src/mission.rs",
       "before": "vapor mission request <mission-id|root> <request-id>",
       "after": "vapor mission request <request-id>",
-      "expect": ["mission.admission"]
+      "expect": ["mission.admission", "mission.keep"]
     },
     "mission.actor-command-route": {
       "path": "crates/vapord/src/mission_commands.rs",
       "before": "\"/missions/{mission}/commands\", post(command)",
       "after": "\"/missions/{mission}/commands\", post(receipt)",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-issuer": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "WHERE mission=?1 AND issuer=?2 AND request_id=?3\",\n        &[mission.into(), issuer.into(), key.into()]",
       "after": "WHERE mission=?1 AND request_id=?3\",\n        &[mission.into(), issuer.into(), key.into()]",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-admission": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "return Ok(first);",
       "after": "return Ok(AdmissionAnswer::refused(409, \"request_reused\"));",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": ["mission.admission"]
     },
     "mission.actor-conflict": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "if row.get_string(0) != digest {",
       "after": "if false {",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-effect": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "\"state\":r.get_string(2),\"reason\":r.get_opt_string(3)",
       "after": "\"state\":\"ok\",\"reason\":r.get_opt_string(3)",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-start-read": {
       "path": "examples/mission-receipt.py",
       "before": "mission(\"list\", \"--json\", timeout=2)",
       "after": "mission(\"start\", \"--json-stdin\", timeout=2)",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-compare": {
       "path": "examples/mission-receipt.py",
       "before": "if mission(*command, body=change) != first:",
       "after": "if False:",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-reading-control": {
@@ -12758,70 +12812,70 @@
       "path": "examples/mission-receipt.py",
       "before": "\"VAPOR_KERNEL\": \"on\"",
       "after": "\"VAPOR_KERNEL\": \"off\"",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-payload": {
       "path": "examples/mission-receipt.py",
       "before": "input=json.dumps(body) if body is not None else \"\"",
       "after": "input=\"\"",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-detect-conflict": {
       "path": "examples/mission-receipt.py",
       "before": "\"HTTP 409\" not in result.stderr",
       "after": "\"HTTP 410\" not in result.stderr",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-start-command": {
       "path": "crates/vapor/src/mission.rs",
       "before": "(\"start\", [flag]) if flag == \"--json-stdin\"",
       "after": "(\"new\", [flag]) if flag == \"--json-stdin\"",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": ["mission.admission"]
     },
     "mission.actor-start-route": {
       "path": "crates/vapord/src/mission_commands.rs",
       "before": ".route(\"/missions\", post(create))",
       "after": ".route(\"/goals\", post(create))",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": ["mission.admission"]
     },
     "mission.actor-session": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "Self::Person => \"person\".into(),",
       "after": "Self::Person => \"session/0\".into(),",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-writer": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "Self::Session(id) => format!(\"session/{id}\")",
       "after": "Self::Session(_) => \"person\".into()",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": ["mission.admission"]
     },
     "mission.actor-preset": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "| \"state.set\"",
       "after": "| \"state.put\"",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": ["mission.admission"]
     },
     "mission.actor-version": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": ".strip_suffix(\"@1\")",
       "after": ".strip_suffix(\"@2\")",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": []
     },
     "mission.actor-create-replay": {
       "path": "crates/vapor-store/src/mission_effects/admission.rs",
       "before": "first_answer(conn, \"root\",",
       "after": "first_answer(conn, \"new\",",
-      "expect": ["mission.admission"],
+      "expect": ["mission.admission", "mission.keep"],
       "expectBroken": ["mission.admission"]
     },
     "mission.actor-command-control": {

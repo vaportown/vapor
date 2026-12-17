@@ -250,7 +250,7 @@ pub(crate) fn draw(
         if visible > 0 {
             let rect = Rect::new(area.x, y, area.width, visible);
             part.paragraph.draw(frame, rect, skip);
-            if idx != 0 && state.editor == InputMode::Normal {
+            if idx != 0 && state.detail_buttons() {
                 if idx + 1 == count && state.current_turn().is_some() {
                     state.record(rect, WidgetId::DetailPage(KeyCode::Char('x')));
                 } else if idx == 1
@@ -264,14 +264,19 @@ pub(crate) fn draw(
         }
         skip = 0;
     }
-    if last == 0 || state.editor != InputMode::Normal {
+    if last == 0 || !state.detail_buttons() {
         return;
     }
     let mut x = area.x;
-    for (enabled, key, hint) in [
-        (offset > 0, KeyCode::PageUp, "PgUp previous"),
-        (offset < last, KeyCode::PageDown, "PgDn more"),
+    for (enabled, key, shortcut, button) in [
+        (offset > 0, KeyCode::PageUp, "PgUp previous", "Previous"),
+        (offset < last, KeyCode::PageDown, "PgDn more", "More"),
     ] {
+        let hint = if state.detail_shortcuts() {
+            shortcut
+        } else {
+            button
+        };
         if !enabled || x.saturating_add(hint.len() as u16) > area.right() {
             continue;
         }

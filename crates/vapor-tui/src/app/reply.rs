@@ -212,6 +212,7 @@ impl TuiState {
     pub fn enable_session_input(&mut self, allowed: bool) {
         self.allow_session_input = allowed;
         if !allowed {
+            self.kept_host(None);
             self.prune_chats();
             self.reply = Reply::default();
             self.other_replies.clear();
@@ -219,6 +220,13 @@ impl TuiState {
     }
 
     fn reply_target(&self) -> Option<Subject> {
+        if !self.detail_open && self.sessions.viewport != vapor_proto::ViewportClass::Regular {
+            return None;
+        }
+        self.selected_subject()
+    }
+
+    pub(super) fn selected_subject(&self) -> Option<Subject> {
         let task = self.selected_task()?;
         if !self.allow_session_input
             || self.workspace != WorkspaceTab::Sessions
@@ -227,7 +235,6 @@ impl TuiState {
                 task.state,
                 vapor_proto::TaskState::Failed | vapor_proto::TaskState::Exited
             )
-            || !(self.detail_open || self.sessions.viewport == vapor_proto::ViewportClass::Regular)
         {
             return None;
         }
@@ -556,7 +563,7 @@ impl TuiState {
 
     pub(crate) fn reply_area(&self, frame: &mut Frame, area: Rect) -> Rect {
         self.reply.painted.set(false);
-        if self.editing_tabs()
+        if self.panel_blocks_detail()
             || self.reply_target().is_none()
             || area.height < 3
             || area.width == 0

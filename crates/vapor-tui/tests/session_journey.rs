@@ -8,8 +8,12 @@ use ratatui::{Terminal, backend::TestBackend};
 mod forum_full;
 #[path = "documents/generated_summary.rs"]
 mod generated_summary;
+#[path = "documents/kept_mission.rs"]
+mod kept_mission;
 #[path = "documents/keyboard.rs"]
 mod keyboard;
+#[path = "documents/mission_overview.rs"]
+mod mission_overview;
 #[path = "documents/mission_sessions.rs"]
 mod mission_sessions;
 #[path = "documents/note_details.rs"]
@@ -1821,7 +1825,7 @@ fn steer_mission_and_recover_on_a_compact_terminal() {
         "Care for the guides",
         "Forum question q-release",
         "Try the installer",
-        "-1.00 available",
+        "1.00 owed",
     ] {
         assert!(detail.contains(label), "{label} missing from {detail}");
     }
@@ -4326,6 +4330,23 @@ fn launch_mission_result_folds_and_survives_a_resize_or_replacement() {
         assert!(preview.contains(text), "{text} missing from {preview}");
     }
     assert!(!preview.contains("Detail."));
+    {
+        let mut chat = state.clone();
+        chat.enable_session_input(true);
+        chat.handle_key(KeyCode::Char('i'));
+        click_label(&mut chat, &preview, "Show result");
+        chat.handle_key(KeyCode::Char('x'));
+        let draft = checkpoint(&chat, 30, "result-question.svg");
+        assert!(
+            draft.lines().any(|line| line.trim() == "x")
+                && draft.contains("Enter chat · Esc keep")
+                && !draft.contains("Show result")
+                && !draft.contains("x Collapse"),
+            "{draft}"
+        );
+        chat.handle_key(KeyCode::Esc);
+        assert!(chapter_frame_at(&chat, 30).contains("x Show result"));
+    }
     state.missions[0].last_summary = Some("Sources verified. Which source should we keep?".into());
     let concise = checkpoint(&state, 62, "result-summary.svg");
     assert!(
@@ -4680,6 +4701,13 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
         "{refused}"
     );
     assert!(refused.contains("r Retry"));
+    let mut replying = state.clone();
+    replying.handle_key(KeyCode::Char('i'));
+    let unavailable = chapter_frame_at(&replying, 54);
+    assert!(
+        unavailable.contains("unavailable") && !unavailable.contains("r Retry"),
+        "{unavailable}"
+    );
     // A later turn may arrive between the failure and the explicit retry.
     {
         let mut late = state.clone();
@@ -4777,13 +4805,37 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
         );
         wide.handle_key(KeyCode::Up);
         wide.handle_key(KeyCode::Tab);
-        assert!(checkpoint(&wide, 118, "keys-restored.svg").contains("Which alternative?"));
+        let restored = checkpoint(&wide, 118, "keys-restored.svg");
+        assert!(
+            restored.contains("Which alternative?") && !restored.contains("x Original"),
+            "{restored}"
+        );
     }
     // spec[verify files.preview.panel]
     {
         use vapor_proto::panel::{App, Panel};
         use vapor_tui::app::panel::{Answer, Request, files};
         let mut pin = state.clone();
+        let mut focused = state.clone();
+        let tick = pin_reading_tab(&mut focused, App::Notes, "Notes");
+        reading_reply(&mut focused, tick, "/v1/notes/list", |_| {
+            Some(serde_json::json!({"notes":[]}))
+        });
+        focused.handle_key(KeyCode::Char('v'));
+        let panel = checkpoint(&focused, 54, "original-panel-controls.svg");
+        assert!(
+            panel.contains("Preview")
+                && panel.contains("Save copy")
+                && panel.contains("Pin file")
+                && !panel.contains("m Preview")
+                && !panel.contains("s Save")
+                && !panel.contains("f Pin file"),
+            "{panel}"
+        );
+        assert!(matches!(
+            activate_label(&mut focused, &panel, "Preview"),
+            Some(TuiAction::ReadAttachment { save: false, .. })
+        ));
         let now = Instant::now();
         let read = pin.panel_request(now, true).unwrap();
         let Request::Read(subject) = &*read else {
@@ -4800,6 +4852,52 @@ fn launch_original_scrolls_in_place_and_expires_with_the_bound_summary() {
         );
         let before = checkpoint(&pin, 54, "original-file.svg");
         assert!(before.contains("Pin file"), "{before}");
+        let mut typing = pin.clone();
+        assert!(matches!(
+            typing.handle_key(KeyCode::Char('i')),
+            Some(TuiAction::SessionInput(_))
+        ));
+        click_label(&mut typing, &before, "m Preview");
+        for c in "xms[]f".chars() {
+            assert_eq!(typing.handle_key(KeyCode::Char(c)), None);
+        }
+        let draft = checkpoint(&typing, 30, "original-typing.svg");
+        assert!(
+            draft.contains("xms[]f")
+                && draft.contains("First alternative")
+                && !draft.contains("x Collapse")
+                && !draft.contains("m View")
+                && !draft.contains("s Save")
+                && !draft.contains("Pin file"),
+            "{draft}"
+        );
+        typing.set_terminal_width(128);
+        let wide = checkpoint(&typing, 128, "original-typing-wide.svg");
+        assert!(
+            wide.contains("xms[]f")
+                && wide.contains("Evidence.")
+                && !wide.contains("x Collapse")
+                && !wide.contains("m Preview")
+                && !wide.contains("s Save")
+                && !wide.contains("Pin file"),
+            "{wide}"
+        );
+        assert!(typing.panel_request(now, true).is_none());
+        typing.handle_key(KeyCode::Esc);
+        // A key queued behind Escape must wait for the attachment to reappear.
+        assert_eq!(typing.handle_key(KeyCode::Char('s')), None);
+        let back = checkpoint(&typing, 128, "original-buttons-back.svg");
+        assert!(
+            back.contains("x Collapse")
+                && back.contains("m Preview")
+                && back.contains("s Save")
+                && back.contains("Pin file"),
+            "{back}"
+        );
+        assert!(matches!(
+            activate_label(&mut typing, &back, "m Preview"),
+            Some(TuiAction::ReadAttachment { save: false, .. })
+        ));
         assert!(pin.panel_request(now, true).is_none());
         click_label(&mut pin, &before, "Pin file");
         let pending = pin.panel_request(now, true).unwrap();
@@ -5633,6 +5731,13 @@ fn recover_a_meeting_from_a_removed_session_without_rebinding_it() {
             && !list.contains("Add transcript"),
         "{list}"
     );
+    let mut library_keys = state.clone();
+    library_keys.handle_key(KeyCode::F(1));
+    let keys = session_frame(&library_keys);
+    assert!(
+        keys.contains("Shared panel") && !keys.contains("p pin") && !keys.contains("F2 rename"),
+        "{keys}"
+    );
     state.handle_key(KeyCode::Char('n'));
     click_label(&mut state, &list, "Site walk");
     let mut saved = meeting.clone();
@@ -5838,7 +5943,11 @@ fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
     });
     let empty = checkpoint(&state, 54, "notes-empty.svg");
     assert!(
-        empty.contains("Add transcript") && empty.contains("No notes"),
+        empty.contains("n Add transcript")
+            && empty.contains("No notes")
+            && empty.contains("New prompt")
+            && !empty.contains("n New prompt")
+            && !empty.contains("/ search"),
         "{empty}"
     );
     click_label(&mut state, &empty, "Add transcript");
@@ -5871,7 +5980,11 @@ fn a_meeting_save_retries_one_note_without_touching_the_prompt() {
     click_label(&mut state, &confirm, "Esc keep");
     let shown = checkpoint(&state, 54, "notes-compose.svg");
     assert!(
-        shown.contains("Design review") && shown.contains("Ctrl-S save"),
+        shown.contains("Design review")
+            && shown.contains("Ctrl-S save")
+            && !shown.contains("New prompt")
+            && !shown.contains("i Reply")
+            && !shown.contains("p pin"),
         "{shown}"
     );
     assert!(state.panel_request(now, true).is_none());
@@ -7218,9 +7331,11 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     });
     let failed = checkpoint(&state, 54, "forum-citation-lost.svg");
     assert!(
-        failed.contains("Unavailable") && failed.contains("b Back"),
+        failed.contains("Unavailable") && failed.contains("b Back") && !failed.contains("i Reply"),
         "{failed}"
     );
+    assert_eq!(state.handle_key(KeyCode::Char('i')), None);
+    assert!(session_frame(&state).contains("b Back"));
     state.handle_key(KeyCode::Char('b'));
     assert_eq!(checkpoint(&state, 54, "forum-citation-return.svg"), chosen);
     state.handle_key(KeyCode::F(7));
@@ -7228,7 +7343,14 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
     state.paste_reading("quiet cove");
     let edit = checkpoint(&state, 54, "forum-panel-search.svg");
     assert!(
-        edit.contains("Tab Text") && edit.contains("quiet cove"),
+        edit.contains("Tab Text")
+            && edit.contains("quiet cove")
+            && !edit.contains("New prompt")
+            && !edit.contains("i Reply")
+            && edit.contains("Esc cancel")
+            && !edit.contains("Apps")
+            && !edit.contains("Collapse")
+            && !edit.contains("Enter open"),
         "{edit}"
     );
     assert!(state.panel_request(now, true).is_none());

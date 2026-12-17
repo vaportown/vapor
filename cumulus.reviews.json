@@ -313,9 +313,9 @@
   },
   "mission.admission": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Six runs of examples/mission-receipt.py agreed. Admission and replay returned queued. The receipt reported done and fx=1:2.0 ok across restart. Changing the arguments returned HTTP 409 and left the receipt intact. The daemon and store tests confirmed issuer isolation. A delayed read retried. A failed write ran once. Changing the command version, issuer mapping, or example input reopened review.",
-    "fingerprint": "44c61937a669e2da029ba18db5d3f413a0422c806c6a7601a980bd641ec9584f"
+    "date": "2026-12-17",
+    "evidence": "On tree d798b4650109, python3 examples/mission-receipt.py against the staged runtime returned queued, then done fx=1:2.0 ok, then queued after restart. A changed request returned HTTP 409 and left the receipt intact. The daemon test mission_routes_keep_the_recorded_issuer_on_commands_replays_and_reads passed. The keep-session replay also recovered both admissions and isolated the person from the wrapped session.",
+    "fingerprint": "6f7229a8913052060d03689667115f7a047da56d3bc060b306ce6a2108c2a4f2"
   },
   "mission.answers": {
     "assessment": "supported",
@@ -343,9 +343,9 @@
   },
   "mission.draft": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "MainSidebarView, MainWindowView, MissionWorkspaceModel, and the 30 passing MissionRecoveryTests match Vapor for Mac 0.14.53 (97446145). The grid offers New Mission. Only a complete unchanged text draft can seed the brief. The CLI reads the source session project and path. On f0b06fde with this change, the terminal kept the title and prompt at 30, 54, and 110 columns. In Rex a moved folder before and during submission required a fresh choice. Reloading an empty list recovered the draft. Losing the reply and retrying produced one manual Mission and zero workers.",
-    "fingerprint": "cfd9980d84ad2524a8d90415e9c05e1f92aea94684a83f5535a389aaf482999f"
+    "date": "2026-12-17",
+    "evidence": "Compared MainSidebarView, MainWindowView, and MissionWorkspaceModel with Mac 0.14.75 (3dac6829). New Mission, the unchanged draft guard and project selection remain. All 39 MissionRecoveryTests passed, including compact and wide views, empty, attached, submitted and unsent text. At 30 and 128 columns the terminal tests exercised separate F8 and Ctrl+N reviews, cancel, stale host, project and directory checks, retry with the same body and request ID, mismatched replies, and authority loss. The 30 by 8 receipt remains readable. The isolated 0.7.57 host preserved the original project, recovered both receipts after restart, and launched one new child.",
+    "fingerprint": "218d08cad6967374a2633a3d340bd44a51d2b83bc0e277d78916d263df0cee7a"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -376,6 +376,12 @@
     "date": "2026-12-17",
     "evidence": "Compared the Mission manual to the observer, current prompt and delivery state after integrating 066d32a4. The regression reproduced the missing alert after a confirmed switch. The corrected check permits a saved bundle and blocks a pending receipt. Supplied-clock tests cover both thresholds, stale idle status, redraw, reset, permission, capacity wait, and resumption. The long terminal test switched an Antigravity Mission to Codex, waited for a question and draft, and exited at the empty prompt. All four terminal parser proofs passed.",
     "fingerprint": "ab04e28a799439887e21c6ba3273e327d82ccad0dd718828d6757a71834af6e1"
+  },
+  "mission.keep": {
+    "assessment": "supported",
+    "date": "2026-12-17",
+    "evidence": "On 43ed67de4a06 the paired vapord tests rejected missing and unknown callers and duplicate credentials on all six Mission routes. The synthetic Keep journey preserved the wrapper, native conversation, Mission, journal and Trail exchange. All six requests from the running wrapper using the fixture person credential returned 403, including the old command and receipt paths. Person receipts still worked. A second prompt waited for capacity and kept the selected project. Both replies survived restart without another launch.",
+    "fingerprint": "74c6cc88cd37bc1ccdc14716bf9622585f258fc324fd53b0e39718aaf8beff3c"
   },
   "mission.private": {
     "assessment": "supported",
@@ -446,8 +452,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The isolated 0.7.56 host and CLI with pinned Trail passed test-mission-lifecycle.py including test-panel-readers.py. A 7300-second transcript survived an exact retry. Metadata omitted the transcript and the tab used Meeting plus the note ID. A wrong host or session failed, and reading after removal returned 404. In a disposable home VAPOR_SESSION_ID blocked all five notes commands before transport. Checked the terminal Notes detail and library paths in the combined replay.",
-    "fingerprint": "49631ff2ee95016d617b5576a7e48dc80a9cd1c169be96766b6708bba79d4c01"
+    "evidence": "The isolated 0.7.57 CLI and daemon with checksum-pinned Trail 0.6.12 passed the full Mission lifecycle and test-panel-readers. The 7,300-second synthetic meeting survived the exact retry. The library omitted transcript text. The meeting tab kept the note ID. Wrong host and subject failed, deletion returned 404 on read, and the wrapped caller was refused all five Notes commands. The terminal reader still anchors the selected note to the current host and session.",
+    "fingerprint": "28b918630665f0c795c693727ffb58867d88c19fbd98683f518ce854af1e7185"
   },
   "notification.permission": {
     "assessment": "supported",
@@ -506,8 +512,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50142787449 measured 28,646,072 installed bytes on x86_64 GNU, 31,244,672 on x86_64 musl, and a 16,778,608-byte arm64 Mac image. Both release-build modes call test-release-archive.py and runtime-sizes.py --archive. Both release_limits tests passed. With hard-linked command names, a distinct helper and Trail, all four targets accepted the table limits and each rejected one byte over the respective runtime, installed and Trail limit.",
-    "fingerprint": "38ae6c441771771868d1f2485fbb629a33770e5a2e59121b9006e7105df8ab34"
+    "evidence": "Run 50162068371 measured 21.120682 MiB in Fast. Archive runtime and installed bytes were 22,134,040 and 28,793,152 on GNU, 23,450,688 and 31,400,320 on x86-64 musl, 18,907,480 and 25,820,080 on ARM64 musl, and 16,878,320 and 22,625,744 on Apple silicon. Both release_limits tests and all seven sync tests passed. Both release-build modes call test-release-archive.py with the archive size check. Checked each table row with hard-linked commands and a distinct helper. Exact limits passed. One byte over the runtime, combined installation or 6.25 MiB Trail limit failed separately on all four targets. The individual CLI and daemon shares are unchanged.",
+    "fingerprint": "8905974a98b562c7bbe480a713a26f535ff9779674fa5f67aab4bd07ab6db055"
   },
   "release.shares": {
     "assessment": "supported",

@@ -7,6 +7,14 @@ use super::{
 };
 use vapor_proto::session_views::{paired::*, *};
 
+/// Only the local person creating a paired view can choose to retire it
+/// when the final row is forgotten. Never infer this from a label or row count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PairedViewLifetime {
+    Reusable,
+    WhileShared,
+}
+
 /// Resolve both the current host grant and the precise device audience in the same snapshot.
 fn grant(
     conn: &SqliteConn,
@@ -156,6 +164,15 @@ impl VaporStore {
         data: &CreateSessionView,
         target: &PairedSessionAudience,
     ) -> Result<Option<SessionViewLocator>, String> {
+        self.create_paired_session_view_with_lifetime(data, target, PairedViewLifetime::Reusable)
+    }
+
+    pub fn create_paired_session_view_with_lifetime(
+        &self,
+        data: &CreateSessionView,
+        target: &PairedSessionAudience,
+        lifetime: PairedViewLifetime,
+    ) -> Result<Option<SessionViewLocator>, String> {
         if !target.valid()
             || target.host_id != data.host_id
             || !text_key(&data.project, 1024)
@@ -173,6 +190,9 @@ impl VaporStore {
             let Some(grant_id)=insert_grant(tx,data,None)? else {return Ok(None)};
             tx.execute_cached("INSERT INTO _vapor_view_paired(grant_id,issuer,audience,account_id,host_device_id,device_id) VALUES(?1,?2,?3,?4,?5,?6)",
                 &[grant_id.as_str().into(),target.issuer.as_str().into(),target.audience.as_str().into(),target.account_id.as_str().into(),target.host_device_id.as_str().into(),target.device_id.as_str().into()])?;
+            if lifetime == PairedViewLifetime::WhileShared {
+                tx.execute_cached("INSERT INTO _vapor_view_while_shared(grant_id) VALUES(?1)", &[grant_id.as_str().into()])?;
+            }
             Ok(Some(SessionViewLocator { version:1,issuer:PAIRED_ISSUER.into(),audience:PAIRED_AUDIENCE.into(),host_id:data.host_id.clone(),grant_id }))
         })
     }
