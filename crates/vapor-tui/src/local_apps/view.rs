@@ -158,11 +158,11 @@ impl AppsPage {
                 ]);
                 "History"
             }
-            Screen::RemoveApp => {
+            Screen::RemoveApp(_) => {
                 keys.push(("y Remove app", Key::Char('y')));
                 "Remove app?"
             }
-            Screen::RemoveItem => {
+            Screen::RemoveItem(_) => {
                 keys.push(("y Remove item", Key::Char('y')));
                 "Remove item?"
             }
@@ -175,17 +175,6 @@ impl AppsPage {
         if area.is_empty() {
             return;
         }
-        let (title, actions) = self.header();
-        let labels: Vec<_> = actions.iter().map(|(label, _)| *label).collect();
-        let mut targets = Vec::new();
-        let hints = shortcut_rows_with_targets(
-            area.width,
-            (area.height / 3).clamp(1, 6),
-            &labels,
-            |index, rect| {
-                targets.push((rect, actions[index].1));
-            },
-        );
         let message = self.notice.as_ref().map(|result| {
             let (message, tone) = match result {
                 Ok(message) => (message, surface::OK),
@@ -198,6 +187,35 @@ impl AppsPage {
         let rows = message
             .as_ref()
             .map_or(0, |text| text.line_count(area.width).min(3)) as u16;
+        let question = match self.screen {
+            Screen::RemoveApp(_) => {
+                let name = clean(&self.current().view.name, false);
+                Some(format!("Remove {name} and all its items from this device?"))
+            }
+            Screen::RemoveItem(_) => {
+                let title = clean(&self.current().items[self.item].values.title, false);
+                Some(format!("Remove {title} from this app?"))
+            }
+            _ => None,
+        }
+        .map(|text| Wrapped::new(Text::from(text), area.width));
+        let (title, mut actions) = self.header();
+        // Reserve the heading and confirmation key before offering a scroll shortcut.
+        if let Some(text) = &question
+            && text.rows > usize::from(area.height.saturating_sub(2 + rows))
+        {
+            actions.push(("↑↓ Scroll", Key::Down));
+        }
+        let labels: Vec<_> = actions.iter().map(|(label, _)| *label).collect();
+        let mut targets = Vec::new();
+        let hints = shortcut_rows_with_targets(
+            area.width,
+            (area.height / 3).clamp(1, 6),
+            &labels,
+            |index, rect| {
+                targets.push((rect, actions[index].1));
+            },
+        );
         let [heading, body, notice, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
@@ -307,17 +325,10 @@ impl AppsPage {
                     },
                 );
             }
-            Screen::RemoveApp => {
-                let name = clean(&self.current().view.name, false);
-                paragraph(
-                    frame,
-                    body,
-                    format!("Remove {name} and all its items from this device?"),
-                );
-            }
-            Screen::RemoveItem => {
-                let title = clean(&self.current().items[self.item].values.title, false);
-                paragraph(frame, body, format!("Remove {title} from this app?"));
+            Screen::RemoveApp(scroll) | Screen::RemoveItem(scroll) => {
+                let text = question.expect("removal question");
+                let first = scroll.measure(text.rows, body.height);
+                text.draw(frame, body, first);
             }
         }
     }
@@ -565,9 +576,7 @@ impl Preview {
             )));
         }
         let view = Wrapped::new(Text::from(lines), area.width);
-        self.last
-            .set(view.rows.saturating_sub(usize::from(area.height)));
-        let scroll = self.scroll.min(self.last.get());
+        let scroll = self.scroll.measure(view.rows, area.height);
         for (offset, width, key) in targets {
             if let Some(row) = offset.checked_sub(scroll)
                 && row < usize::from(area.height)

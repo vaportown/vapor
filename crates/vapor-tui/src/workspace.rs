@@ -251,14 +251,20 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
         draw_scrolled(frame, rect, state, Text::from(text));
         return;
     }
+    let lifecycle_active = state.lifecycle_active();
     let lifecycle = if state.plugins.is_empty() {
         0
     } else {
+        let available = if state.workspace_pages.is_empty() {
+            area.height.saturating_sub(3)
+        } else {
+            area.height / 3
+        };
         (state
             .plugins
             .len()
             .saturating_add(2)
-            .min(usize::from((area.height / 3).max(3)))) as u16
+            .min(usize::from(available.max(3)))) as u16
     };
     let sections =
         Layout::vertical([Constraint::Min(1), Constraint::Length(lifecycle)]).split(area);
@@ -297,7 +303,7 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
             List::new(entries)
                 .block(block("Workspace pages"))
                 .highlight_symbol("› ")
-                .highlight_style(Style::default().fg(if state.lifecycle_focused {
+                .highlight_style(Style::default().fg(if lifecycle_active {
                     MUTED
                 } else {
                     ACCENT
@@ -343,16 +349,8 @@ fn plugins(frame: &mut Frame, area: Rect, state: &TuiState) {
         frame.render_stateful_widget(
             List::new(hooks)
                 .block(border)
-                .highlight_symbol(if state.lifecycle_focused {
-                    "› "
-                } else {
-                    "  "
-                })
-                .highlight_style(Style::default().fg(if state.lifecycle_focused {
-                    ACCENT
-                } else {
-                    INK
-                })),
+                .highlight_symbol(if lifecycle_active { "› " } else { "  " })
+                .highlight_style(Style::default().fg(if lifecycle_active { ACCENT } else { INK })),
             sections[1],
             &mut cursor,
         );

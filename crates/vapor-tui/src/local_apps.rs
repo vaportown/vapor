@@ -34,10 +34,29 @@ enum Screen {
     Spaces,
     Items,
     Form(Box<Form>),
-    RemoveApp,
-    RemoveItem,
+    RemoveApp(ReviewScroll),
+    RemoveItem(ReviewScroll),
     History(usize),
     Review,
+}
+
+#[derive(Clone, Default)]
+struct ReviewScroll {
+    offset: ListOffset,
+    rows: Cell<usize>,
+}
+
+impl ReviewScroll {
+    fn key(&self, key: Key, visible: usize) {
+        self.offset.step(key, self.rows.get(), visible);
+    }
+
+    fn measure(&self, rows: usize, height: u16) -> usize {
+        self.rows.set(rows);
+        let first = self.offset.get().min(rows.saturating_sub(height.into()));
+        self.offset.set(first);
+        first
+    }
 }
 
 #[derive(Clone)]
@@ -51,8 +70,7 @@ struct Preview {
     available: Vec<AppProperty>,
     original: bool,
     source: bool,
-    scroll: usize,
-    last: Cell<usize>,
+    scroll: ReviewScroll,
 }
 
 #[derive(Clone)]
@@ -310,8 +328,7 @@ impl AppsPage {
             selection,
             original,
             source: false,
-            scroll: 0,
-            last: Cell::new(0),
+            scroll: ReviewScroll::default(),
         });
         self.screen = Screen::Review;
         Ok(())
@@ -358,7 +375,7 @@ impl AppsPage {
         match key {
             Key::Tab => {
                 preview.source = !preview.source;
-                preview.scroll = 0;
+                preview.scroll = ReviewScroll::default();
             }
             Key::Enter if preview.incoming.is_none() => {
                 self.screen = Screen::Form(Box::new(Form::new(Purpose::Save, None)));
@@ -392,14 +409,7 @@ impl AppsPage {
                     return Ok(Some(Operation::ReviewShare(Some(selection))));
                 }
             }
-            _ => {
-                let last = preview.last.get();
-                if let Some(to) =
-                    crate::scroll::position(key, preview.scroll.min(last), last, self.visible.get())
-                {
-                    preview.scroll = to;
-                }
-            }
+            _ => preview.scroll.key(key, self.visible.get()),
         }
         Ok(None)
     }
@@ -410,7 +420,7 @@ impl AppsPage {
             Screen::Pending(_) | Screen::Library => return true,
             Screen::Spaces if self.spaces.back() => Screen::Spaces,
             Screen::Spaces => Screen::Library,
-            Screen::Items | Screen::RemoveApp => Screen::Library,
+            Screen::Items | Screen::RemoveApp(_) => Screen::Library,
             Screen::Form(form) => match form.purpose {
                 Purpose::Create | Purpose::Open => Screen::Library,
                 Purpose::Save => Screen::Review,
@@ -502,7 +512,9 @@ impl AppsPage {
                     self.item = 0;
                     self.screen = Screen::Items;
                 }
-                Key::Char('d') if count != 0 => self.screen = Screen::RemoveApp,
+                Key::Char('d') if count != 0 => {
+                    self.screen = Screen::RemoveApp(ReviewScroll::default())
+                }
                 _ => navigate(
                     &mut self.app,
                     &self.library_offset,
@@ -526,7 +538,9 @@ impl AppsPage {
                 match key {
                     Key::Char('n') => self.form(Purpose::Add),
                     Key::Enter if item.is_some() => self.form(Purpose::EditItem),
-                    Key::Char('d') if item.is_some() => self.screen = Screen::RemoveItem,
+                    Key::Char('d') if item.is_some() => {
+                        self.screen = Screen::RemoveItem(ReviewScroll::default())
+                    }
                     Key::Char('f') if item.is_some() => {
                         let item = &app.items[self.item];
                         return Ok(Some(Operation::Run(Command::Favorite {
@@ -568,17 +582,20 @@ impl AppsPage {
                     );
                 }
             }
-            Screen::RemoveApp if key == Key::Char('y') => {
+            Screen::RemoveApp(_) if key == Key::Char('y') => {
                 return Ok(Some(Operation::Run(Command::DeleteApp {
                     app: self.current().id.clone(),
                 })));
             }
-            Screen::RemoveItem if key == Key::Char('y') => {
+            Screen::RemoveItem(_) if key == Key::Char('y') => {
                 let app = self.current();
                 return Ok(Some(Operation::Run(Command::DeleteItem {
                     app: app.id.clone(),
                     id: app.items[self.item].id.clone(),
                 })));
+            }
+            Screen::RemoveApp(scroll) | Screen::RemoveItem(scroll) => {
+                scroll.key(key, self.visible.get());
             }
             _ => {}
         }

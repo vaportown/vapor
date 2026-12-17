@@ -2,8 +2,8 @@
   "apps.terminal": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed native-apps with vlint 0.10.0 against the 0.7.47 workspace. The preview and the second installation kept the private title out of the signed file. The tests verified signature rejection, copying selected properties only, retaining items and favorites, and wheel and page movement in the library, cards and history. The new viewport controls choose a row without accepting a design or writing a file.",
-    "fingerprint": "1b3b6f5e30ac70ba39ba4793eab1d2e6fc9a25a48c2f30382bfcdfbd1793c3b2"
+    "evidence": "Ran native-apps between two disposable libraries, all 24 local Apps tests and the pinned conversation workflow. The sender previews the signed design before saving a new file. The file omits the private title and the other device starts empty. The round trip retains private items and local choices and sends only the reviewed design edits. A five-row prompt scrolls to the survey number before cancellation, and Enter leaves the item intact.",
+    "fingerprint": "b093b9aa326b0ca16357959409789a0a8db104148fe65d7ce051173cfd4851bc"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed read-forum, steer-mission and scroll-terminal on c05d61e6 with this change. Checked 3, Enter, brackets, Tab and Esc. The focused row and the return image match byte for byte. The insertion test keeps the same title in place through two updates. LoadForum uses Destination::forum and forum_page_at with the active project, thread and page. Checked onAnswerQuestion and onPostReply in the shipped Mac and iPhone views at 9b55dc31.",
-    "fingerprint": "f1732970f5dbaeaa4262cdfbfbf28b00bbeaf1dc0cd4e3d61be420ba01d8af12"
+    "evidence": "Ran the Forum cases and the read-forum and scroll-terminal journeys, including the first and second page, Tab for source and Escape back to the same thread title. Traced Enter and the bracket keys to the selected thread and the host cursor. The Plugins focus change leaves those actions in Forum. Confirmed the source toggle for complete Mission briefs and the answer callbacks in the Mac and iPhone views at Vapor 0.14.65.",
+    "fingerprint": "9745fbf4a0d2674a6b90e45e0798b5517f1a067aa49cddfdc63967170e82a337"
   },
   "forum.overlap": {
     "assessment": "supported",
