@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed six and eight concurrent clients, a 94 second receipt, correction of the original attempt, capture off and migration. The 0.7.35 and 0.7.49 readers opened the new stores. Checked 20 missed 94 second receipts on 0.7.49. Traced exit, cancellation and rewrite counts separately across three layouts, including a changed request between attempts. The health record contains the decision and timing without the request, answer or digest. Checked the recorded review and delivery counts after old messages on both sides of a valid completion.",
-    "fingerprint": "3b82130987bf2a9351823bc25fcf0a4729aa212638a29151c6ffa2f1eb786374"
+    "evidence": "Compared delivery.rs and the Health manual on the branch integrating 066d32a4. The new predicate reads only the open delivery check. The terminal replays kept a cleared editor unconfirmed and accepted a late receipt without a second paste. The health tests held an unanswered panel apart from work, attributed retries to the original review, and compared 21 matching attempts per build. The fixture reports 27 attempts, 21 retries, a 21/21 problem rate, and a previous p95 of 125 ms.",
+    "fingerprint": "2727b9d42aa9862114074a394391dcc5be18eaaffd330bf3ee03b436920a3837"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Against base 15b6787e, the synthetic HTTP test listed both links immediately after a confirmed reply. Duplicates, unsent drafts and changes to consent produced no extra saves. The terminal journeys kept the selected article through an insertion, preserved the search draft and text fallback on a second page, and protected a different host from late receipts. They also covered stale edit approvals and PDF page search.",
-    "fingerprint": "2a2b8d433d9a6fe5271a39ca7bd893628be439ea84289e8e024d54ac53877878"
+    "evidence": "Reviewed dee38f4f against 9a593e89 and the four guide passages. The session_input test covers duplicate settlements, an interrupted reply, and revocation. I traced each path through the host. Only submitted receipts consume the matching candidate. A correction must retain its original consent epoch at both claim and capture. The store tests for competing edits, PDF page and heading search, and lexical fallback are unchanged.",
+    "fingerprint": "11b1c1e49744c256922c821de711f0821960ca757b5641f23ca0e3863a6897bc"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -374,8 +374,8 @@
   "mission.idle": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the manual to the idle observer, swap conditions, and Codex footer. Two failing regressions passed after requiring a current empty prompt and retiring the wrapper’s own warning on a terminal reset. The supplied-clock cases cover both thresholds, contradictory work, an unreadable editor, capacity wait, permissions, and resumption. The long terminal test switched a disposable Mission from Antigravity to Codex, waited for a question and draft, and exited at the empty prompt. Four vapor-vt Kani proofs passed.",
-    "fingerprint": "6aff723fc9c09d2ba213a82246889a2c6411e702db5a436a44500a3d5a58a4cb"
+    "evidence": "Compared the Mission manual to the observer, current prompt and delivery state after integrating 066d32a4. The regression reproduced the missing alert after a confirmed switch. The corrected check permits a saved bundle and blocks a pending receipt. Supplied-clock tests cover both thresholds, stale idle status, redraw, reset, permission, capacity wait, and resumption. The long terminal test switched an Antigravity Mission to Codex, waited for a question and draft, and exited at the empty prompt. All four terminal parser proofs passed.",
+    "fingerprint": "ab04e28a799439887e21c6ba3273e327d82ccad0dd718828d6757a71834af6e1"
   },
   "mission.private": {
     "assessment": "supported",

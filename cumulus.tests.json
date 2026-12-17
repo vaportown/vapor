@@ -7,6 +7,20 @@
       "after": "since(started) >= Duration::from_secs(90)",
       "expect": ["mission.idle"]
     },
+    "mission.idle-confirmed": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "pending.is_some_and(|handoff| handoff.check.is_some())",
+      "after": "pending.is_some()",
+      "expect": ["health.recovery", "mission.idle"],
+      "expectBroken": ["mission.idle"]
+    },
+    "mission.idle-verification": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "if let Some(mut check) = self.check.take() {",
+      "after": "if let Some(check) = self.check.as_mut() {",
+      "expect": ["health.recovery", "mission.idle"],
+      "expectBroken": ["mission.idle"]
+    },
     "mission.idle-control": {
       "path": "crates/vapor/src/autopilot.rs",
       "before": "fn a_late_checkpoint_is_observed_without_reading_a_file_on_every_tick()",
