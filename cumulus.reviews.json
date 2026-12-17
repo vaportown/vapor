@@ -500,8 +500,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "CI 50070402591 measured 28,344,376 GNU and 30,941,568 musl bytes on x86-64. CI 50074737268 after Links measured 25,492,400 musl bytes on ARM64. The guide agrees with the four current targets. With a hard-linked runtime and separate plugin host, I checked each exact limit and a rejection one byte above each runtime, installed total and Trail limit.",
-    "fingerprint": "ca6d4acc8d2b90d112a46879e33877e2261e795668fb3a192c9f3c8235f415fc"
+    "evidence": "CI 50076695530 measured 21,768,824 GNU runtime bytes and 23,082,048 musl runtime bytes on Linux x86-64 with input controls. Checked the new table against all four targets. For each target the exact caps passed, and one extra byte above each runtime, installed and Trail limit was individually refused.",
+    "fingerprint": "878218c1b577251da70302b21959046edb6232eeae8c3fd4894acb361743cc36"
   },
   "release.shares": {
     "assessment": "supported",
