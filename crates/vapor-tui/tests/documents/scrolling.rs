@@ -1004,13 +1004,12 @@ fn scroll_meeting_draft_keeps_the_insert_point_and_saves_the_original_text() {
     assert_eq!(sent["transcript"], format!("{text} Last."));
 }
 
-// spec[verify summary.media.render] spec[verify ui.terminal.reflow]
-#[test]
-fn original_attachment_requires_painted_controls_and_survives_a_short_window() {
-    use vapor_tui::app::{
-        original::file_png,
-        panel::{Answer, Request},
-    };
+fn open_attachment_turn() -> (
+    TuiState,
+    std::sync::Arc<vapor_proto::chapters::TurnQuery>,
+    serde_json::Value,
+) {
+    use vapor_tui::app::panel::{Answer, Request};
     let mut row = super::host_session("studio");
     super::bind_summary(&mut row);
     let mut s = super::compact_sessions(vec![row]);
@@ -1047,6 +1046,76 @@ fn original_attachment_requires_painted_controls_and_survives_a_short_window() {
         "Start here.\n\n{}Finish here.",
         "Line.\n".repeat(64)
     ));
+    (s, turn, report)
+}
+
+// spec[verify summary.media.render] spec[verify ui.terminal.reflow]
+#[test]
+fn diagram_source_scrolls_separately_and_escape_restores_the_same_passage() {
+    use base64::Engine;
+    use vapor_tui::app::original::preview_attachment;
+    let (mut s, turn, mut report) = open_attachment_turn();
+    report["attachments"] = json!([{"id":"c".repeat(64), "kind":"diagram", "label":"Layout"}]);
+    s.finish_original(&turn, Some(serde_json::from_value(report).unwrap()));
+    assert!(screen(&s, 30, 15).contains("Start here."));
+    s.handle_key(Key::End);
+    let last = screen(&s, 30, 15);
+    assert!(last.contains("Finish here."), "{last}");
+    let Some(TuiAction::ReadAttachment {
+        request,
+        save: false,
+    }) = s.handle_key(Key::Char('m'))
+    else {
+        panic!()
+    };
+    let mut media = serde_json::to_value(&*turn).unwrap();
+    for (name, value) in [
+        ("state", json!("ready")),
+        ("source_revision", json!(request.expected_revision)),
+        ("id", json!(request.attachment_id)),
+        ("kind", json!("diagram")),
+        ("media_type", json!("image/svg+xml")),
+        (
+            "base64",
+            json!(base64::engine::general_purpose::STANDARD.encode(format!(
+                "<svg>\n{}<text>End of chart</text>\n</svg>",
+                "<path/>\n".repeat(42)
+            ))),
+        ),
+    ] {
+        media[name] = value;
+    }
+    let view = preview_attachment(&request, &serde_json::from_value(media).unwrap()).unwrap();
+    s.finish_attachment(&request, view);
+    let first = screen(&s, 30, 15);
+    assert!(
+        first.contains("SVG source")
+            && !first.contains("End of chart")
+            && !first.contains("Finish here."),
+        "{first}"
+    );
+    s.handle_key(Key::End);
+    s.set_terminal_width(110);
+    let chart = screen(&s, 110, 22);
+    assert!(chart.contains("End of chart"), "{chart}");
+    s.handle_key(Key::F(1));
+    let guide = screen(&s, 110, 22);
+    assert!(
+        guide.contains("Esc back to original") && !guide.contains("Esc collapse original"),
+        "{guide}"
+    );
+    s.handle_key(Key::Esc);
+    assert_eq!(screen(&s, 110, 22), chart);
+    s.handle_key(Key::Esc);
+    s.set_terminal_width(30);
+    assert_eq!(screen(&s, 30, 15), last);
+}
+
+// spec[verify summary.media.render] spec[verify ui.terminal.reflow]
+#[test]
+fn original_attachment_requires_painted_controls_and_survives_a_short_window() {
+    use vapor_tui::app::original::file_png;
+    let (mut s, turn, mut report) = open_attachment_turn();
     report["attachments"] = json!([
         {"id":"a".repeat(64), "kind":"image", "label":"North"},
         {"id":"b".repeat(64), "kind":"image", "label":"South"}

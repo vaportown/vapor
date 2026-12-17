@@ -118,7 +118,10 @@ impl Guide {
             }
         }
         if state.workspace == WorkspaceTab::Sessions {
-            if state.original.is_some() {
+            if state.viewing_diagram() {
+                guide.action("Esc back to original");
+                guide.action("x collapse original");
+            } else if state.original.is_some() {
                 guide.action("Esc collapse original");
             } else if state.current_turn().is_some() {
                 guide.action("x original turn");

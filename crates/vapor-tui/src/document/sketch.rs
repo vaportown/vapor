@@ -340,6 +340,30 @@ impl Sketch {
     }
 }
 
+impl Document {
+    /// Standalone attachments use the same bounded sketch profile as Forum.
+    /// Do not wrap arbitrary source in a Markdown fence.
+    pub(crate) fn attached_sketch(source: &str) -> Option<Self> {
+        if source.len() > 32_768 {
+            return None;
+        }
+        let sketch: Sketch = serde_json::from_str(source).ok()?;
+        if !sketch.valid() {
+            return None;
+        }
+        let mut compact = Self::default();
+        compact.push("Drawing · ", Style::default().fg(color(surface::MUTED)));
+        compact.push(&sketch.aria_label, Style::default());
+        let grid = sketch.grid().filter(|grid| !grid.is_empty())?;
+        let mut wide = Self::default();
+        wide.push(&grid, Style::default().fg(color(surface::ACCENT)));
+        wide.push("\n", Style::default());
+        wide.push(compact.text(), Style::default());
+        wide.narrow = Some((WIDTH, Box::new(compact)));
+        Some(wide)
+    }
+}
+
 pub(super) fn draw(
     doc: &mut Document,
     block: &MarkdownBlock,
@@ -400,6 +424,20 @@ mod tests {
 {"kind":"label","x":356,"y":58,"size":26,"text":"Review"},
 {"kind":"pill","x":462,"y":54,"width":245,"height":90,"color":"purple","text":"Notes"}]}
 ```"#;
+
+    #[test]
+    fn standalone_diagrams_use_the_same_validated_geometry_and_description() {
+        let source = DRAFT
+            .strip_prefix("```vapor-sketch\n")
+            .unwrap()
+            .strip_suffix("\n```")
+            .unwrap();
+        let doc = Document::attached_sketch(source).unwrap();
+        assert!(doc.for_width(80).text().contains("→"));
+        assert!(doc.for_width(30).text().contains("Review the draft"));
+        assert!(!doc.for_width(30).text().contains("╭"));
+        assert!(Document::attached_sketch(&source.replace("Draft", "Draft\\u001b")).is_none());
+    }
 
     #[test]
     fn inline_drawing_retains_its_relationship_on_resize() {
