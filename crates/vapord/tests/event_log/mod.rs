@@ -316,6 +316,9 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     if std::env::var("VAPOR_MISSION_CHECKPOINT_REMINDERS").as_deref() == Ok("1") {
         expected.push(vapor_proto::session_approval::CHECKPOINT_FEATURE);
     }
+    if cfg!(feature = "paired-session-input") {
+        expected.push(vapor_proto::session_input::paired::FEATURE);
+    }
     let mut actual: Vec<_> = meta.features.iter().map(|f| f.name.as_str()).collect();
     actual.sort_unstable();
     expected.sort_unstable();

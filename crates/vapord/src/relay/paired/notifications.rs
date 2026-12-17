@@ -169,7 +169,7 @@ pub(crate) struct Incoming {
     submission: Option<Submission>,
     request_id: Option<String>,
 }
-fn exchange_id(s: &str) -> bool {
+pub(super) fn exchange_id(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {

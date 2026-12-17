@@ -28,7 +28,7 @@ use vapor_proto::{
 
 mod checkpoint;
 mod enrollment;
-mod input;
+pub(crate) mod input;
 
 const WATCH: Duration = Duration::from_secs(10);
 const FRESH: Duration = Duration::from_secs(30);

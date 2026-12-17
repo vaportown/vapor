@@ -235,7 +235,14 @@ check status. An unknown outcome may mean the client received the turn.
 Steering requires a local Codex app server on macOS or Linux. In /statusline, choose
 Model with reasoning and Session ID in that order. Keep the full ID visible below
 the working prompt. In the Vapor terminal, F7 check refreshes availability without
-sending. Press F7 when you see F7 steer to correct the running turn. Enter queues.";
+sending. Press F7 when you see F7 steer to correct the running turn. Enter queues.
+
+A local person can manage an explicitly shared live row with
+vapor sessions input view create-paired|prepare|admit|forget|revoke --stdin
+On hosts with paired-session-input-v1, review a separate five-minute grant with
+vapor sessions input paired selection|prepare|approve|revoke --stdin
+Revoking input leaves read access in place. Forget removes one row. Revoking
+the view removes every shared row in that view. Check selection after a lost reply.";
 
 fn checked_input(operation: &str, body: &[u8], reply: &[u8]) -> Result<String, String> {
     use vapor_proto::{selection_effects::request_id, session_approval::Subject, session_input::*};
@@ -285,12 +292,18 @@ pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
         println!("{INPUT_HELP}");
         return Ok(0);
     }
-    let [operation, stdin] = args else {
-        return Err(INPUT_HELP.into());
+    let (scope, operation) = match args {
+        [op, flag]
+            if flag == "--stdin"
+                && matches!(op.as_str(), "read" | "send" | "status" | "cancel") =>
+        {
+            ("session-input", op)
+        }
+        [group, op, flag] if flag == "--stdin" => {
+            (management_scope(group, op).ok_or(INPUT_HELP)?, op)
+        }
+        _ => return Err(INPUT_HELP.into()),
     };
-    if stdin != "--stdin" || !matches!(operation.as_str(), "read" | "send" | "status" | "cancel") {
-        return Err(INPUT_HELP.into());
-    }
     let mut body = Vec::new();
     std::io::stdin()
         .lock()
@@ -301,10 +314,53 @@ pub(crate) async fn input(args: &[String]) -> Result<i32, String> {
         return Err("The session request exceeds 4096 bytes".into());
     }
     let reply =
-        crate::sessions_view::person_view_bytes(&format!("/v2/session-input/{operation}"), &body)
-            .await?;
-    println!("{}", checked_input(operation, &body, &reply)?);
+        crate::sessions_view::person_view_bytes(&format!("/v2/{scope}/{operation}"), &body).await?;
+    if scope == "session-input" {
+        println!("{}", checked_input(operation, &body, &reply)?);
+    } else {
+        if reply.len() > 512 * 1024
+            || !serde_json::from_slice::<serde_json::Value>(&reply).is_ok_and(|v| v.is_object())
+        {
+            return Err("Invalid host access response".into());
+        }
+        // Keep the original JSON so typed clients still detect duplicate fields.
+        println!(
+            "{}",
+            std::str::from_utf8(&reply).map_err(|_| "Invalid access response")?
+        );
+    }
     Ok(0)
+}
+
+// Bind both path segments here. The bridge never accepts a caller-provided
+// path, arbitrary RPC, delivery operation or a remote endpoint.
+fn management_scope(group: &str, op: &str) -> Option<&'static str> {
+    match (group, op) {
+        ("paired", "selection" | "prepare" | "approve" | "revoke") => Some("paired-session-input"),
+        ("view", "create-paired" | "prepare" | "admit" | "forget" | "revoke") => {
+            Some("session-views")
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn paired_grants_and_read_management_have_closed_command_lists() {
+    assert_eq!(
+        management_scope("paired", "selection"),
+        Some("paired-session-input")
+    );
+    assert_eq!(management_scope("view", "forget"), Some("session-views"));
+    for (group, op) in [
+        ("paired", "admit"),
+        ("view", "approve"),
+        ("paired", "send"),
+        ("paired", "approve/../receive"),
+        ("view", "create"),
+        ("input", "read"),
+    ] {
+        assert_eq!(management_scope(group, op), None);
+    }
 }
 
 #[cfg(test)]

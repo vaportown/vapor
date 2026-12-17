@@ -22,7 +22,135 @@ fn grant(
         .map(|row| (row.get_string(0), row.get_string(1))))
 }
 
+/// A host-local index for removing one sharing decision while the phone
+/// or the issuer is offline. No task text or other rows are exposed.
+#[derive(serde::Serialize)]
+pub struct SharedSessionRow {
+    pub device_id: String,
+    pub view_id: String,
+    pub row_id: String,
+    pub has_other_rows: bool,
+}
+
 impl VaporStore {
+    /// This is for access management only. Never use a listing as authority.
+    pub fn shared_session_rows(
+        &self,
+        subject: &vapor_proto::session_approval::Subject,
+    ) -> Result<Vec<SharedSessionRow>, String> {
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !subject.valid() || normalize_device_hex16(&subject.host_id) != db.clock.device_hex16() {
+            return Err("Invalid session".into());
+        }
+        let _snapshot = db.conn.read_snapshot()?;
+        if !checked_epoch(&db.conn)? {
+            return Err("Unavailable".into());
+        }
+        // At most one row per grant, with at most 1024 grants on this host.
+        let rows = db.conn.query_cached(
+            "SELECT p.device_id,g.id,m.id,
+                 EXISTS(SELECT 1 FROM _vapor_view_members m2 WHERE m2.grant_id=g.id AND m2.id<>m.id)
+             FROM _vapor_view_members m
+             JOIN _vapor_view_grants g ON g.id=m.grant_id
+             JOIN _vapor_view_paired p ON p.grant_id=g.id
+             JOIN _vapor_view_sources s ON s.task=m.task AND s.incarnation=m.incarnation
+             JOIN core_tasks t ON t.id=s.task
+             WHERE m.task=?1 AND g.host=?2 AND s.origin='h:'||?2
+             AND m.mode='live' AND m.receipt IS NULL AND g.project=s.project
+             AND g.credential_hash IS NULL AND p.issuer=?3 AND p.audience=?4
+             AND t.deleted=0 AND json_extract(t.record_json,'$.session_id')=?5
+             AND json_extract(t.record_json,'$.created_at_secs')=?6
+             ORDER BY p.device_id,g.id LIMIT 1024",
+            &[
+                subject.task_id.as_str().into(),
+                subject.host_id.as_str().into(),
+                PAIRED_ISSUER.into(),
+                PAIRED_AUDIENCE.into(),
+                subject.session_id.as_str().into(),
+                subject.created_at_secs.into(),
+            ],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|r| SharedSessionRow {
+                device_id: r.get_string(0),
+                view_id: r.get_string(1),
+                row_id: r.get_string(2),
+                has_other_rows: r.get_i64(3) != 0,
+            })
+            .collect())
+    }
+
+    /// Resolve a single approved live row on this host. Never disclose a saved
+    /// snapshot, a pending admission or a task imported from another machine.
+    /// The read audience identifies the row and cannot itself authorize input.
+    pub fn paired_input_row(
+        &self,
+        subject: &vapor_proto::session_approval::Subject,
+        phone: &str,
+        expected: Option<(&str, &str)>,
+        check: &crate::forum_quotes::TextCheck<'_>,
+    ) -> Result<Option<(String, String, PairedSessionAudience)>, String> {
+        if !subject.valid() || !device_identifier(phone) {
+            return Ok(None);
+        }
+        let host = subject.host_id.as_str();
+        let db = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if normalize_device_hex16(host) != db.clock.device_hex16() {
+            return Ok(None);
+        }
+        let _snapshot = db.conn.read_snapshot()?;
+        if !checked_epoch(&db.conn)? {
+            return Ok(None);
+        }
+        let (view, row) = expected.unwrap_or(("", ""));
+        let rows = db.conn.query_cached(
+            "SELECT g.id,m.id,p.account_id,p.host_device_id,m.name,m.project_label
+             FROM _vapor_view_members m
+             JOIN _vapor_view_grants g ON g.id=m.grant_id
+             JOIN _vapor_view_paired p ON p.grant_id=g.id
+             JOIN _vapor_view_sources s ON s.task=m.task AND s.incarnation=m.incarnation
+             JOIN core_tasks t ON t.id=s.task
+             JOIN task_history_origins o ON o.task_rowid=t.rowid AND o.origin=s.origin
+             WHERE m.task=?1 AND g.host=?2 AND s.origin='h:'||?2 AND p.device_id=?3
+             AND m.mode='live' AND m.receipt IS NULL AND s.live=1 AND g.project=s.project
+             AND g.credential_hash IS NULL AND p.issuer=?4 AND p.audience=?5
+             AND t.deleted=0 AND json_extract(t.record_json,'$.session_id')=?6
+             AND json_extract(t.record_json,'$.created_at_secs')=?7
+             AND s.state IN ('working','waiting','idle')
+             AND (?8='' OR (m.id=?8 AND g.id=?9)) LIMIT 2",
+            &[
+                subject.task_id.as_str().into(),
+                host.into(),
+                phone.into(),
+                PAIRED_ISSUER.into(),
+                PAIRED_AUDIENCE.into(),
+                subject.session_id.as_str().into(),
+                subject.created_at_secs.into(),
+                row.into(),
+                view.into(),
+            ],
+        )?;
+        let [one] = rows.as_slice() else {
+            return Ok(None);
+        };
+        let who = PairedSessionAudience {
+            issuer: PAIRED_ISSUER.into(),
+            audience: PAIRED_AUDIENCE.into(),
+            account_id: one.get_string(2),
+            host_id: host.into(),
+            host_device_id: one.get_string(3),
+            device_id: phone.into(),
+        };
+        if !who.valid()
+            || !super::displayable(&one.get_string(4), check)?
+            || !super::displayable(one.get_opt_string(5).as_deref().unwrap_or(""), check)?
+        {
+            return Ok(None);
+        }
+        Ok(Some((one.get_string(0), one.get_string(1), who)))
+    }
+
     pub fn create_paired_session_view(
         &self,
         data: &CreateSessionView,

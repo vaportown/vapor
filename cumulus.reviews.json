@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion did not restore it. Existing grants skip new prompts. Six private note addresses required a local choice. Reviewed the integrated queue guard from #609. Accepted replies and steers require unchanged consent at enqueue and settlement. Pending, cancelled and duplicate operations do not capture.",
-    "fingerprint": "88585fb67a83c9cabf2b8a558b3905db758c308cb8810f4b07ce2bd7ee61980a"
+    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links.",
+    "fingerprint": "1f8038902fd2dc8081a3fda485e1b81ea0e9fe06ecb305800a396c1e81b6087a"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -500,14 +500,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Run 50063825369 measured 16545808 image bytes and 22293168 installed bytes on Apple silicon. Matched the guide and the other three targets against the release table test. Verified four archive rows, both Linux shares and the separate Trail limit in preflight. Linux measured 27.006165 MiB installed and now allows 27.25 MiB.",
-    "fingerprint": "396f543096c588348b68239bf43939ae9555490aa6239249d89234606996f664"
+    "evidence": "CI 50070402591 measured 28,344,376 GNU and 30,941,568 musl bytes on x86-64. CI 50074737268 after Links measured 25,492,400 musl bytes on ARM64. The guide agrees with the four current targets. With a hard-linked runtime and separate plugin host, I checked each exact limit and a rejection one byte above each runtime, installed total and Trail limit.",
+    "fingerprint": "ca6d4acc8d2b90d112a46879e33877e2261e795668fb3a192c9f3c8235f415fc"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Fast on Linux in CI run 49969829358 measured CLI 8.531628 MiB and daemon 11.839725 MiB. The guide and release check use the synchronized CLI limit of 8.75 MiB and unchanged daemon limit of 12 MiB. I traced the check to runtime-sizes.py and tested standalone sizes 900 and 1100 bytes with 100 and 101 bytes saved. Both yielded shares of 850 and 1050 bytes.",
-    "fingerprint": "6d718eb10cb0ea0b97c2fc28956dc4eb425508e7ac46c46cdb8a3d45ef408c99"
+    "evidence": "Linux Fast CI 50074737268 measured 8.735008 MiB for the CLI and 12.009758 MiB for the daemon on top of Links. I checked the guide against the two limits and traced check-budgets.sh to runtime-sizes.py. With 180-byte and 220-byte standalone sizes and a 300-byte or 299-byte image, the metrics round each share up to 130 and 170 bytes.",
+    "fingerprint": "8cf7e89a77e94900bb632361c73abc247bd148c102c2398b22fb421c6039d0af"
   },
   "reset.background": {
     "assessment": "supported",
