@@ -68,17 +68,7 @@ impl TranscriptRevision {
 
     fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
         use std::io::Read;
-        let path = &self.path;
-        #[cfg(unix)]
-        let file = vapor_os::private_file::open_regular_below(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-            Path::new(path.file_name()?),
-        )
-        .ok()?;
-        #[cfg(not(unix))]
-        let file = File::open(path).ok()?;
+        let file = vapor_os::private_file::open_regular(&self.path).ok()?;
         let mut digest = Sha256::new();
         let read = io::copy(&mut file.take(len), &mut digest).ok()?;
         (read == len && self.unchanged()).then(|| digest.finalize().into())
@@ -214,7 +204,7 @@ pub fn stage_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
 
     let (tmp_path, mut tmp_file) = create_private_temp_file(parent, ".vapor-stage")?;
     let copy_result = (|| -> io::Result<()> {
-        let mut reader = File::open(src)?;
+        let mut reader = vapor_os::private_file::open_regular(src)?;
         io::copy(&mut reader, &mut tmp_file)?;
         tmp_file.sync_all()?;
         Ok(())

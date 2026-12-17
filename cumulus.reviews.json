@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared switch, retry and receipt totals for six and eight concurrent clients, migration, mismatch, late correction, capture off and privacy. Older readers at 0.7.49 and 0.7.35 still read the store. Verified original exit and rewrite counts separately on three layouts. A 94 second receipt led to one review and follow-up. Compared 20 missed receipts on 0.7.49 in isolated clients. Checked cancellation and delayed errors and all 12 combinations of four transcript edits on three terminal layouts.",
-    "fingerprint": "ce959b2e7485ed957794ddb90bdaa79928c0ad142dd8586a6f2adf21295ea78a"
+    "evidence": "Compared switch, retry and receipt totals for six and eight concurrent clients, migration, mismatch, late correction, capture off and privacy. Older readers at 0.7.49 and 0.7.35 still read the store. Verified original exit and rewrite counts separately on three layouts. A 94 second receipt led to one review and follow-up. Compared 20 missed receipts on 0.7.49 in isolated clients. Checked cancellation and delayed errors and all 12 combinations of four transcript edits on three terminal layouts. Checked that the reader refuses a link and a directory while digesting a regular log.",
+    "fingerprint": "e9045e5ccdae0e3489368a8cf1f9655a1642769a63b67e771b4c366ee9b25cb0"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -548,8 +548,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Reproduced a canceled request sent by six delayed error variants and three altered requests sent on a second walk. Verified live terminal and exit decisions for both error formats and delivery to exactly one replacement after a genuine append. Twelve rewrites on three layouts stopped without input. Preserving the first bytes is checked by digest when the log grows. Verified the same-size edit with restored mtime, truncation and file replacement. Confirmed rechecks of both clients, a failed exit, typing and progress.",
-    "fingerprint": "709131b6e66f04b8f8f6f87d0dc469e62b4d169f883fe81e20cb578cad654a08"
+    "evidence": "Verified 19 live terminal histories with delayed or conflicting error IDs, cancellations and duplicate records. All left the original alone. A new request and a genuine append still delivered once. Twelve edits across three layouts sent no input. The reader verifies regular files before staging and compares the original prefix when a transcript grows. The link and directory checks passed. Replayed a confirmed failed exit, clean exit, typing and progress before retargeting.",
+    "fingerprint": "0485fe05082c333146a06fafa8174f0653e1338f9bf295349b36abd4a635c5ad"
   },
   "rotation.pane": {
     "assessment": "supported",

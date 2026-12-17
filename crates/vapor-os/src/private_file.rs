@@ -223,6 +223,31 @@ pub fn owned_private_regular(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Open a regular file read-only, refusing a link at its name. On Unix
+/// check the name at open and never wait for a writer on a substituted pipe.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        open_regular_below(parent, Path::new(name))
+    }
+    #[cfg(not(unix))]
+    {
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    }
+}
+
 /// Opens a regular file below a configured directory, refusing links in every
 /// descendant name. The configured root can itself be an operator-supplied alias.
 pub fn open_regular_below(root: &Path, relative: &Path) -> io::Result<File> {
@@ -392,6 +417,23 @@ mod tests {
         assert_eq!(id(&source), Some(first));
         assert_ne!(id(&copy).unwrap(), first);
         assert_eq!(id(&root.0), None);
+    }
+
+    #[test]
+    fn regular_reader_checks_the_last_name_and_type() {
+        let root = temp("read-regular");
+        let log = root.0.join("log");
+        let link = root.0.join("link");
+        std::fs::write(&log, b"original").unwrap();
+        std::os::unix::fs::symlink(&log, &link).unwrap();
+        let mut text = String::new();
+        super::open_regular(&log)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "original");
+        assert!(super::open_regular(&root.0).is_err());
+        assert!(super::open_regular(&link).is_err());
     }
 
     #[test]
