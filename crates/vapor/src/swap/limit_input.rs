@@ -54,3 +54,55 @@ impl ScreenView {
                 || shows_draft(to_vt_provider(active.provider), &active.screen))
     }
 }
+
+impl LivePty {
+    /// The reader can finish another chunk after the final drain but
+    /// before the writer lock. Only that refusal proves no bytes went
+    /// out. Consume the chunk and recheck the same editor, including
+    /// split window titles. Never repeat a write or follow a new frame.
+    pub(super) fn write_handoff_part<W: Write>(
+        &mut self,
+        bytes: &[u8],
+        host: &mut W,
+        answer_query: bool,
+        grace: Duration,
+        allowed: impl Fn(&Self) -> bool,
+    ) -> Result<bool, String> {
+        let state = |pty: &Self| {
+            (
+                pty.screen.screen_epoch(),
+                pty.report_epoch,
+                pty.screen.cursor(),
+                pty.modes.alt_screen,
+                pty.modes.bracketed_paste,
+            )
+        };
+        let before = state(self);
+        let deadline = Instant::now() + grace.max(POLL_INTERVAL * 2);
+        for _ in 0..8 {
+            let mut unread = false;
+            let sent = self
+                .send_keys_or_defer(bytes, || allowed(self), || unread = true)
+                .map_err(|e| format!("failed to write handoff to PTY: {e}"))?;
+            if sent {
+                if bytes == b"\r" {
+                    self.enters_written.set(self.enters_written.get() + 1);
+                }
+                return Ok(true);
+            }
+            if !unread || Instant::now() >= deadline {
+                return Ok(false);
+            }
+            self.pump(
+                host,
+                answer_query,
+                deadline.saturating_duration_since(Instant::now()),
+                |pty| state(pty) != before || (pty.output_current() && pty.screen.frame_complete()),
+            )?;
+            if state(self) != before || !self.output_current() || !self.screen.frame_complete() {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+}

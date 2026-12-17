@@ -895,15 +895,27 @@ mod unix_e2e {
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_claude_rechecks_a_limit_after_the_notice_disappears() {
-        check_cleared_limit(false);
+        check_cleared_limit(false, ClaudeQuestion::None);
     }
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session() {
-        check_cleared_limit(true);
+        check_cleared_limit(true, ClaudeQuestion::None);
     }
 
-    fn check_cleared_limit(unnamed: bool) {
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_claude_recaps_a_limit_until_the_person_answers_every_question() {
+        check_cleared_limit(false, ClaudeQuestion::Partial);
+        check_cleared_limit(false, ClaudeQuestion::Answered);
+    }
+
+    enum ClaudeQuestion {
+        None,
+        Partial,
+        Answered,
+    }
+
+    fn check_cleared_limit(unnamed: bool, question: ClaudeQuestion) {
         let dir = unique_temp_dir("claude-cleared");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
@@ -921,6 +933,21 @@ mod unix_e2e {
         } else {
             "[ \"$1\" = \"--session-id\" ]\nid=$2"
         };
+        let mut exchange = String::new();
+        if !matches!(question, ClaudeQuestion::None) {
+            let ask = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{
+                "type":"tool_use","id":"ask","name":"AskUserQuestion","input":{"questions":[{"question":"Format?"},{"question":"Location?"}]}
+            }]}});
+            let mut answers = serde_json::json!({"Format?":"CSV"});
+            if matches!(question, ClaudeQuestion::Answered) {
+                answers["Location?"] = serde_json::json!("Local");
+            }
+            let reply = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ask","content":"tool details"}]},"toolUseResult":{"answers":answers}});
+            exchange = format!(
+                r#"echo '{ask}' >> "$project/$id.jsonl"
+echo '{reply}' >> "$project/$id.jsonl""#
+            );
+        }
         // Two conversations in one project. An idle redraw erases the inline
         // notice. No switch is safe until the client's own id matches again.
         write_executable_script(
@@ -934,6 +961,7 @@ project="$CLAUDE_CONFIG_DIR/projects/{slug}"
 session="$CLAUDE_CONFIG_DIR/sessions/$$.json"
 now=$({STAMP})
 echo '{{"type":"user","message":{{"role":"user","content":"Finish the export."}}}}' > "$project/$id.jsonl"
+{exchange}
 echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$project/$id.jsonl"
 echo '{{"type":"user","message":{{"role":"user","content":"Different session."}}}}' > "$project/other.jsonl"
 echo '{{"pid":'$$',"sessionId":"wrong","cwd":"{cwd}","status":"idle"}}' > "$session"
@@ -968,11 +996,15 @@ exit 8
         let outcome = result.unwrap();
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
         assert_eq!(outcome.exit_code, 0, "{output}");
-        assert!(
-            fs::read_to_string(dir.join("received"))
-                .unwrap()
-                .contains("Resume only")
-        );
+        let received = fs::read_to_string(dir.join("received")).unwrap();
+        if matches!(question, ClaudeQuestion::Partial) {
+            assert!(
+                vapor_providers::stage::is_recap_prompt(&received),
+                "{received}"
+            );
+        } else {
+            assert!(received.contains("Resume only"), "{received}");
+        }
         let saved = fs::read_dir(dir.join("handoffs"))
             .unwrap()
             .flatten()
@@ -982,7 +1014,16 @@ exit 8
         let bundle: vapor_proto::HandoffBundle =
             serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
         assert_eq!(bundle.active_prompt.as_deref(), Some("Finish the export."));
-        assert_eq!(bundle.recent_turns.len(), 1);
+        if matches!(question, ClaudeQuestion::None) {
+            assert_eq!(bundle.recent_turns.len(), 1);
+        } else {
+            let context = serde_json::to_string(&bundle.recent_turns).unwrap();
+            assert!(context.contains("CSV") && !context.contains("tool details"));
+            assert_eq!(
+                context.contains("Local"),
+                matches!(question, ClaudeQuestion::Answered)
+            );
+        }
     }
 
     // spec[verify session.rotation.at-limit]
@@ -2589,7 +2630,11 @@ printf x >> attempts"#,
         let captured = host_out.as_string();
 
         assert_eq!(outcome.exit_code, 0, "captured output:\n{captured}");
-        assert_eq!(outcome.active_account_id, AccountId("claude:b".to_string()));
+        assert_eq!(
+            outcome.active_account_id,
+            AccountId("claude:b".to_string()),
+            "client did not switch. Captured terminal output:\n{captured}"
+        );
         let sent = captured
             .lines()
             .find(|line| line.contains("SENT_HANDOFF"))
@@ -5595,17 +5640,22 @@ printf x >> attempts"#,
     }
 
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
-        check_new_capacity("No harness has capacity");
+        check_new_capacity(Some("No harness has capacity"));
     }
 
     /// The failed lease and the wait notice are separate. A new harness
     /// in that gap was never considered by the failed search.
     fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
-        check_new_capacity("No other harness is available");
+        check_new_capacity(Some("No other harness is available"));
+    }
+
+    // spec[verify session.rotation.none-left]
+    fn real_pty_moves_to_a_new_harness_after_a_single_startup_exit() {
+        check_new_capacity(None);
     }
 
     /// There is no known reset and the fallback delay exceeds the watchdog.
-    fn check_new_capacity(trigger: &'static str) {
+    fn check_new_capacity(add_after: Option<&'static str>) {
         let dir = unique_temp_dir("park-added");
         let store = LocalPoolStore::in_memory();
         let account = |id: &str| {
@@ -5614,13 +5664,19 @@ printf x >> attempts"#,
             a
         };
         store.upsert_account(account("codex:a")).unwrap();
+        let spare = if add_after.is_none() {
+            store.upsert_account(account("codex:b")).unwrap();
+            None
+        } else {
+            Some(account("codex:b"))
+        };
         let client = vapor::client::VaporClient::standalone(store);
         let screen = SharedBuf::default();
         let output = AddAfterNotice {
-            trigger,
+            trigger: add_after.unwrap_or_default(),
             screen: screen.clone(),
             client: client.clone(),
-            spare: Some(account("codex:b")),
+            spare,
         };
         let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
@@ -5630,10 +5686,20 @@ printf x >> attempts"#,
             &first,
             &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
         );
+        // Launch the existing candidate twice without changing the pool.
+        // The first process exits before any editor or input is available.
+        let startup = if add_after.is_none() {
+            format!(
+                "if mkdir '{}/first-try' 2>/dev/null; then printf 'Starting'; exit 18; fi",
+                dir.display()
+            )
+        } else {
+            String::new()
+        };
         write_executable_script(
             &second,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                "#!/bin/sh\n{startup}\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
                  IFS= read -r line || exit 3\n\
                  printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
             ),
@@ -5660,7 +5726,13 @@ printf x >> attempts"#,
         let captured = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{captured}");
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
-        assert_eq!(captured.matches("No harness has capacity").count(), 1);
+        let notice = if add_after.is_none() {
+            "A replacement failed to start"
+        } else {
+            "No harness has capacity"
+        };
+        assert_eq!(captured.matches(notice).count(), 1, "{captured}");
+        assert_eq!(outcome.handoff_receipts.len(), 1, "{captured}");
         assert_eq!(captured.matches("RECEIVED_HANDOFF").count(), 1);
         assert_eq!(
             events
@@ -5913,6 +5985,91 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission() {
+        check_rollout_limit(RolloutLimit::FailedExit);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission() {
+        check_rollout_limit(RolloutLimit::MessageExit);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_a_clean_exit_during_admission_cancels_the_switch() {
+        check_rollout_limit(RolloutLimit::CleanExit);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_request_during_startup_retry() {
+        check_rollout_limit(RolloutLimit::RetryRewrite);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_a_clipped_abort() {
+        check_rollout_limit(RolloutLimit::ClippedAbort);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_rejects_a_clipped_foreign_error_without_a_screen() {
+        check_rollout_limit(RolloutLimit::ClippedWrong);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_matches_a_clipped_current_error_after_a_delayed_request() {
+        check_rollout_limit(RolloutLimit::ClippedUser);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_accepts_a_bare_current_error_before_a_closed_turn_echo() {
+        check_rollout_limit(RolloutLimit::ClosedSuffix);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_accepts_a_bare_current_error_after_a_closed_turn_echo() {
+        check_rollout_limit(RolloutLimit::ClosedEcho);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_keeps_the_current_request_after_a_delayed_user_row() {
+        check_rollout_limit(RolloutLimit::ForeignUser);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events() {
+        check_rollout_limit(RolloutLimit::Aborted);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_cannot_revive_a_request_after_wrong_turn_events() {
+        check_rollout_limit(RolloutLimit::WrongTurn);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_longer_rewrite_during_admission() {
+        check_rollout_limit(RolloutLimit::Grown);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_shorter_rewrite_during_admission() {
+        check_rollout_limit(RolloutLimit::Truncated);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_replacement_file_during_admission() {
+        check_rollout_limit(RolloutLimit::Replaced);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_genuine_append_during_admission() {
+        check_rollout_limit(RolloutLimit::Append);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_a_rewrite_with_the_same_size_and_mtime_cancels_the_switch() {
+        check_rollout_limit(RolloutLimit::Rewritten);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens() {
         check_rollout_limit(RolloutLimit::Reopens);
     }
@@ -5953,12 +6110,34 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request() {
+        check_rollout_limit(RolloutLimit::LargeTool);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer() {
         check_rollout_limit(RolloutLimit::Person);
     }
 
-    #[derive(PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum RolloutLimit {
+        FailedExit,
+        MessageExit,
+        Aborted,
+        WrongTurn,
+        RetryRewrite,
+        ClippedAbort,
+        ClippedWrong,
+        ForeignUser,
+        ClippedUser,
+        ClosedEcho,
+        ClosedSuffix,
+        CleanExit,
+        Rewritten,
+        Grown,
+        Truncated,
+        Replaced,
+        Append,
         UnknownScreen,
         Question,
         Resumed,
@@ -5970,6 +6149,7 @@ printf x >> attempts"#,
         Command,
         ResumedWhileWaiting,
         MessageOnly,
+        LargeTool,
         Person,
     }
 
@@ -6001,6 +6181,25 @@ printf x >> attempts"#,
     }
 
     fn check_rollout_limit(case: RolloutLimit) {
+        let exiting = matches!(
+            case,
+            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit
+        );
+        let retry_edit = case == RolloutLimit::RetryRewrite;
+        let rewritten = matches!(
+            case,
+            RolloutLimit::Rewritten
+                | RolloutLimit::RetryRewrite
+                | RolloutLimit::Grown
+                | RolloutLimit::Truncated
+                | RolloutLimit::Replaced
+        );
+        let appended = case == RolloutLimit::Append;
+        let clipped = matches!(
+            case,
+            RolloutLimit::ClippedAbort | RolloutLimit::ClippedWrong
+        );
+        let stale = clipped || matches!(case, RolloutLimit::Aborted | RolloutLimit::WrongTurn);
         let resumed = case == RolloutLimit::Resumed;
         let warning = matches!(
             case,
@@ -6053,13 +6252,39 @@ printf x >> attempts"#,
         // before the first frame. Only the fallback cases start with a live
         // writer. Publish a closed file for cases that start in the gap.
         let pending = root_rollout.with_extension("pending");
-        let live = matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
+        let closed_echo = matches!(case, RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix);
+        let delayed_user =
+            closed_echo || matches!(case, RolloutLimit::ForeignUser | RolloutLimit::ClippedUser);
+        let live = exiting
+            || delayed_user
+            || stale
+            || appended
+            || rewritten
+            || matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
         let publish = format!(
             "exec 3>&-\nmv '{}' '{}'",
             pending.display(),
             root_rollout.display()
         );
         let screen = match case {
+            RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho | RolloutLimit::ClosedSuffix => "printf 'Unrecognized layout\\r\\n'\nsleep 3\nexit 9".into(),
+            RolloutLimit::ClippedWrong => "printf 'Unrecognized layout\\r\\n'\nsleep 1.8\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3".into(),
+            RolloutLimit::ClippedAbort | RolloutLimit::Aborted | RolloutLimit::WrongTurn => format!(
+                "cat '{}'\nsleep 1.2\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3",
+                frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
+            ),
+            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit => {
+                drop(signal_fifo(&dir.join("original.fifo")));
+                format!(
+                    "cat '{}'\nIFS= read -r ack < retired.fifo || exit 8\nexit {}",
+                    frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                    if case == RolloutLimit::CleanExit { 0 } else { 3 }
+                )
+            }
+            RolloutLimit::ForeignUser | RolloutLimit::RetryRewrite | RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append => format!(
+                "cat '{}'",
+                frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
+            ),
             RolloutLimit::DuringAdmission | RolloutLimit::ResumedDuringAdmission
             | RolloutLimit::MessageOnly | RolloutLimit::WarningResumed
             | RolloutLimit::WarningCompleted | RolloutLimit::Command => {
@@ -6123,7 +6348,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 root_rollout.display(),
                 refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
-            RolloutLimit::Reopens => format!(
+            RolloutLimit::Reopens | RolloutLimit::LargeTool => format!(
                 "{publish}\ncat '{}'\nsleep 0.22\nexec 3>>'{}'",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
@@ -6133,10 +6358,64 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let child_client = dir.join("mock_codex_child.sh");
         let result = if warning {
             r#""last_agent_message":"Ready to publish.""#
-        } else if case == RolloutLimit::MessageOnly {
+        } else if matches!(
+            case,
+            RolloutLimit::MessageOnly | RolloutLimit::MessageExit | RolloutLimit::Aborted
+        ) {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit."}"#
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
+        };
+        let begin = if closed_echo {
+            format!(
+                r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed."}}}}\n' "$now" >&3
+{start_turn}
+printf '%s\n' "$new_turn" >&3"#
+            )
+        } else if stale || delayed_user {
+            format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3")
+        } else {
+            String::new()
+        };
+        let large_result = r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#;
+        let last_row = if stale {
+            let cancel = if matches!(case, RolloutLimit::Aborted | RolloutLimit::ClippedAbort) {
+                r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"new"}}\n' "$now" >&3"#
+            } else {
+                ""
+            };
+            let padding = if clipped { large_result } else { "" };
+            format!(
+                r#"{cancel}
+{padding}
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old",{result}}}}}\n' "$now" >&3"#
+            )
+        } else if closed_echo {
+            let echo = r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"old"}}\n' "$now" >&3
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"user_message","turn_id":"old","message":"Start a different build."}}\n' "$now" >&3"#;
+            let error = r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"error","turn_id":"new","codex_error_info":"usage_limit_exceeded"}}\n' "$now" >&3"#;
+            if case == RolloutLimit::ClosedSuffix {
+                format!("{large_result}\n{error}\n{echo}")
+            } else {
+                format!("{large_result}\n{echo}\n{error}")
+            }
+        } else if case == RolloutLimit::ClippedUser {
+            format!(
+                r#"{large_result}
+printf '{{"timestamp":"%s","type":"response_item","payload":{{"type":"message","role":"user","turn_id":"old","content":[{{"type":"input_text","text":"Use a different build."}}]}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"new",{result}}}}}\n' "$now" >&3"#
+            )
+        } else if case == RolloutLimit::ForeignUser {
+            format!(
+                r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"user_message","turn_id":"old","message":"Start a different build."}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"new",{result}}}}}\n' "$now" >&3"#
+            )
+        } else if case == RolloutLimit::LargeTool {
+            large_result.to_owned()
+        } else {
+            format!(
+                "printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
+            )
         };
         write_executable_script(
             &child_client,
@@ -6146,14 +6425,24 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  now=$({STAMP})\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
+                 {begin}\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
-                 printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3\n\
+                 {last_row}\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000003\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"11111111-2222-4333-8444-000000000001\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&5\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
                  {screen}\n\
                  IFS= read -r ack < retired.fifo || exit 8\n\
-                 printf 'ORIGINAL_FINISHED\\r\\n'\n",
+                 {after_release}printf 'ORIGINAL_FINISHED\\r\\n'\n",
+                // Leave the original on its refusal through another walk. An
+                // edited request must never inherit that refusal on a retry.
+                after_release = if retry_edit {
+                    "sleep 6\n"
+                } else if rewritten || appended {
+                    "sleep 1.5\n"
+                } else {
+                    ""
+                },
                 root = if live { &root_rollout } else { &pending }.display(),
                 sub = subagent_rollout.display(),
                 side = side_chat_rollout.display(),
@@ -6161,7 +6450,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             ),
         );
         let launcher_a = dir.join("mock_profile_launcher.sh");
-        let launch = if person || case == RolloutLimit::Question {
+        let launch = if exiting {
+            // Only B can tell A to exit. Keep this descriptor until the
+            // launcher itself exits so B can wait for EOF before admission.
+            format!(
+                "#!/bin/sh\n{WATCHDOG}\nexec 8<>original.fifo\n'{}'\nexit $?\n",
+                child_client.display()
+            )
+        } else if person || case == RolloutLimit::Question {
             format!("#!/bin/sh\n{WATCHDOG}\n'{}'\n", child_client.display())
         } else {
             format!(
@@ -6173,12 +6469,22 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
 
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         let script_b = dir.join("mock_codex_b.sh");
+        let first_try = if retry_edit {
+            "if mkdir first-try 2>/dev/null; then printf Starting; exit 18; fi"
+        } else {
+            ""
+        };
         // A long staged path can put the prompt across several PTY reads.
         // Capture through Enter and check the entire line against the JSON.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
+                 {first_try}\n\
+                 if test -p original.fifo; then\n\
+                    exec 8<original.fifo\nprintf 'stop\\n' > retired.fifo\n\
+                    IFS= read -r ack <&8 && exit 6\n\
+                 fi\n\
                  if test -p open.fifo && test ! -e opened; then\n\
                     printf 'open\\n' > open.fifo\nIFS= read -r ack < ready.fifo || exit 7\n: > opened\n\
                  fi\ncat '{idle}'\n\
@@ -6228,7 +6534,47 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
                 } else {
-                    starts.fetch_add(1, Ordering::SeqCst);
+                    let first = starts.fetch_add(1, Ordering::SeqCst) == 0;
+                    if first && rewritten {
+                        let modified = fs::metadata(&root_rollout).unwrap().modified().unwrap();
+                        let before = fs::read_to_string(&root_rollout).unwrap();
+                        let replacement = match case {
+                            RolloutLimit::Grown | RolloutLimit::RetryRewrite => {
+                                "cancel the release and start another build"
+                            }
+                            RolloutLimit::Truncated => "stop",
+                            _ => "cancel release budgets",
+                        };
+                        let after = before.replace("verify release budgets", replacement);
+                        assert_ne!(before, after);
+                        if case == RolloutLimit::Replaced {
+                            let temp = root_rollout.with_extension("new");
+                            fs::write(&temp, after).unwrap();
+                            fs::rename(temp, &root_rollout).unwrap();
+                        } else {
+                            fs::write(&root_rollout, after).unwrap();
+                        }
+                        fs::File::options()
+                            .write(true)
+                            .open(&root_rollout)
+                            .unwrap()
+                            .set_modified(modified)
+                            .unwrap();
+                    }
+                    if first && appended {
+                        let mut original = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&root_rollout)
+                            .unwrap();
+                        writeln!(
+                            original,
+                            "{}",
+                            serde_json::json!({
+                                "type":"event_msg","payload":{"type":"token_count"}
+                            })
+                        )
+                        .unwrap();
+                    }
                     if resumed {
                         let mut original = fs::OpenOptions::new()
                             .append(true)
@@ -6251,7 +6597,11 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             typing.join().unwrap();
             assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
         }
-        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(
+            outcome.exit_code,
+            if stale { 3 } else { 0 },
+            "captured:\n{captured}"
+        );
         let question = case == RolloutLimit::Question;
         if question {
             assert!(fs::read(dir.join("unexpected-input")).unwrap().is_empty());
@@ -6268,10 +6618,10 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 }
             )));
         }
-        let attempted = !person && !resumed_early && !question;
+        let attempted = !person && !resumed_early && !question && !stale;
         let starts = replacement_starts.load(Ordering::SeqCst);
         assert_eq!(starts > 0, attempted, "captured:\n{captured}");
-        if case == RolloutLimit::WarningCompleted {
+        if appended || case == RolloutLimit::WarningCompleted {
             assert_eq!(
                 starts, 2,
                 "the provisional client must retire before the recap is staged again:\n{captured}"
@@ -6286,10 +6636,29 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
         assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
-        if resumed || new_turn || person || resumed_early || question {
+        if resumed
+            || new_turn
+            || person
+            || resumed_early
+            || question
+            || stale
+            || rewritten
+            || case == RolloutLimit::CleanExit
+        {
+            if rewritten {
+                assert!(
+                    captured.contains("The conversation changed during the switch"),
+                    "{captured}"
+                );
+            }
+            if exiting || rewritten {
+                assert_eq!(starts, 1, "{captured}");
+            }
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
-            assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
+            if !exiting {
+                assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
+            }
             assert!(!captured.contains("CODEX_RECEIVED_HANDOFF"));
             assert!(!captured.contains("No harness has capacity"));
             assert!(
@@ -6399,6 +6768,31 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_attaches_a_clipped_replay_to_a_newer_request() {
+        check_warning_recap(Replacement::OldTurn);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_reviews_a_replayed_question_with_matching_text() {
+        check_warning_recap(Replacement::IdenticalTurn);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_first_answer_at_a_hard_limit_after_a_disputed_replay() {
+        check_warning_recap(Replacement::Disputed);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_choices_after_a_large_output_and_replayed_markers() {
+        check_warning_recap(Replacement::WideForm);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_native_answers_across_long_progress() {
+        check_warning_recap(Replacement::NativeForm);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff() {
         check_warning_recap(Replacement::Refuses);
     }
@@ -6443,6 +6837,21 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         check_warning_recap(Replacement::PartialReply);
         check_warning_recap(Replacement::DatedCommentary);
         check_warning_recap(Replacement::CommentaryAfterTool);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_progress_after_a_second_limit_on_a_large_result() {
+        check_warning_recap(Replacement::LargeLastResult);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_revives_a_recap_across_an_open_question() {
+        check_warning_recap(Replacement::EchoAfterQuestion);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_revives_a_recap_across_an_intervening_tool() {
+        check_warning_recap(Replacement::EchoAfterTool);
     }
 
     // spec[verify session.rotation.at-limit]
@@ -6534,6 +6943,11 @@ exit 0
     enum Replacement {
         Ready,
         AnsweredForm,
+        NativeForm,
+        WideForm,
+        Disputed,
+        OldTurn,
+        IdenticalTurn,
         InstantAnswer,
         FirstResponseRefused,
         LateReceipt,
@@ -6554,6 +6968,9 @@ exit 0
         PartialReply,
         DatedCommentary,
         CommentaryAfterTool,
+        LargeLastResult,
+        EchoAfterQuestion,
+        EchoAfterTool,
     }
 
     fn check_warning_recap(replacement: Replacement) {
@@ -6566,10 +6983,23 @@ exit 0
         let logged = deferred || matches!(replacement, Replacement::RepaintAfterReceipt);
         let silent = logged || matches!(replacement, Replacement::SilentClear);
         let title = matches!(replacement, Replacement::Title);
+        let identical = matches!(replacement, Replacement::IdenticalTurn);
+        let old_turn = identical || matches!(replacement, Replacement::OldTurn);
+        let request = if old_turn && !identical {
+            "Hold the release."
+        } else {
+            "Check both builds."
+        };
+        let disputed = old_turn || matches!(replacement, Replacement::Disputed);
         let chain = !matches!(
             replacement,
             Replacement::Ready
                 | Replacement::AnsweredForm
+                | Replacement::NativeForm
+                | Replacement::WideForm
+                | Replacement::Disputed
+                | Replacement::OldTurn
+                | Replacement::IdenticalTurn
                 | Replacement::Repainting
                 | Replacement::PartialRecord
         ) && !instant
@@ -6585,13 +7015,33 @@ exit 0
                 | Replacement::SpinnerWithoutLog
         );
         let dated = matches!(replacement, Replacement::DatedCommentary);
-        let tool = matches!(replacement, Replacement::CommentaryAfterTool);
+        let large_last = matches!(replacement, Replacement::LargeLastResult);
+        let question = matches!(replacement, Replacement::EchoAfterQuestion);
+        let echo = question || matches!(replacement, Replacement::EchoAfterTool);
+        let tool = large_last || echo || matches!(replacement, Replacement::CommentaryAfterTool);
         let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
         let recap_only = answered || unverified || (partial && !dated) || early_refusal;
-        let answered_form = matches!(replacement, Replacement::AnsweredForm);
-        let answers = if answered_form {
+        let wide = matches!(replacement, Replacement::WideForm);
+        let native = wide || matches!(replacement, Replacement::NativeForm);
+        let answered_form = native || matches!(replacement, Replacement::AnsweredForm);
+        let output_bytes = if wide { 2_120_000 } else { 600_000 };
+        let start = if wide {
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"earlier"}}
+{"type":"event_msg","payload":{"type":"task_started","turn_id":"source"}}"#
+        } else if native {
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"source"}}"#
+        } else {
+            ""
+        };
+        let answers = if native {
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask-a","arguments":{"questions":[{"id":"a","question":"Which target?"},{"id":"b","question":"Which test group?"}]}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"ask-a","output":{"answers":{"a":{"answers":["Desktop"]},"b":{"answers":["Smoke"]},"unrelated":{"answers":["PRIVATE_MARKER"]}}}}}"#
+        } else if answered_form {
             r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask-a","arguments":{"questions":[{"title":"Which target?"},{"title":"Which test group?"}]}}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<send_user_message_question_reply>\n[{\"question\":\"Which target?\",\"answer\":\"Desktop\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",0]\"}]\n</send_user_message_question_reply>"}]}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"question","last_agent_message":"Waiting for the second choice."}}
+{"type":"event_msg","payload":{"type":"turn_started","turn_id":"source"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>\n[{\"question\":\"Which target?\",\"answer\":\"Desktop\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",0]\"}]\n</send_user_message_question_reply>"}}
 {"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>\n[{\"question\":\"Which test group?\",\"answer\":\"Smoke\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",1]\"}]\n</send_user_message_question_reply>"}}"#
         } else {
             ""
@@ -6606,7 +7056,12 @@ exit 0
         fs::create_dir_all(&project).unwrap();
         let rollout =
             day.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
-        let warning = frame_file(&dir, "warning", samples::CODEX_RATE_WARNING);
+        let frame = if disputed {
+            samples::CODEX_USAGE_LIMIT
+        } else {
+            samples::CODEX_RATE_WARNING
+        };
+        let warning = frame_file(&dir, "warning", frame);
         let a = dir.join("mock-codex");
         write_executable_script(
             &a,
@@ -6619,20 +7074,63 @@ cat '{working}'
 now=$({STAMP})
 cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
-{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
+{start}
 EOF
-if {answered_form}; then
-    cat >&3 <<'ANSWERS'
-{answers}
-ANSWERS
+if {identical}; then
+    echo '{{"type":"event_msg","payload":{{"type":"user_message","message":"Check both builds."}}}}' >&3
 fi
-if {chain}; then
-    # A large tool result moves the request outside the completion reader's tail.
+if {old_turn}; then
+    echo '{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed. Second build pending."}}}}' >&3
     perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
 fi
 cat >&3 <<EOF
+{{"type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Check both builds."}}]}}}}
+EOF
+if {answered_form}; then
+    # The second async reply arrives with only a completion and the
+    # next start in the short read. Its original question is earlier.
+    perl -pe 'if (/"task_complete"/) {{print qq({{"type":"response_item","payload":{{"type":"function_call_output","call_id":"build","output":") . ("x" x 600000) . qq("}}}}\n)}}' >&3 <<'ANSWERS'
+{answers}
+ANSWERS
+    for i in $(seq 1 28); do
+        printf '{{"type":"event_msg","payload":{{"type":"agent_message","phase":"commentary","message":"Progress %s"}}}}\n' "$i" >&3
+    done
+fi
+if {chain} || {native}; then
+    # A large tool result moves the request outside the completion reader's tail.
+    perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x {output_bytes}) . qq("}}}}\n)' >&3
+fi
+if {wide}; then
+    echo '{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"earlier"}}}}' >&3
+fi
+if {native}; then
+    echo '{{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"source"}}}}' >&3
+fi
+if {wide}; then
+    echo '{{"type":"event_msg","payload":{{"type":"user_message","message":"Check both builds."}}}}' >&3
+fi
+if {identical}; then
+    echo '{{"type":"response_item","payload":{{"type":"function_call","name":"request_user_input","call_id":"open","arguments":{{"questions":[{{"id":"a","question":"Which target?"}}]}}}}}}' >&3
+fi
+if {old_turn}; then
+cat >&3 <<EOF
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
+{{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"old"}}}}
+{{"type":"event_msg","payload":{{"type":"user_message","message":"{request}"}}}}
+{{"type":"event_msg","payload":{{"type":"agent_message","phase":"final_answer","message":"First build passed. Second build pending."}}}}
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed. Second build pending."}}}}
+EOF
+elif {disputed}; then
+cat >&3 <<EOF
+{{"type":"response_item","payload":{{"type":"message","role":"assistant","phase":"final_answer","content":"First build passed. Second build pending."}}}}
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":null}}}}
+{{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"Both builds failed."}}}}
+EOF
+else
+cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
 EOF
+fi
 if {partial_record}; then printf '{{"type":"event_msg","payload":{{"type":"token_count"}}}}' >&3; fi
 cat '{warning}'
 if {partial_record}; then
@@ -6651,8 +7149,8 @@ if {repaint}; then
     done
     [ -e admitted ] || exit 8
 fi
-if ! {chain}; then
-    # Redraw the title without changing the choices.
+if ! {chain} && ! {disputed}; then
+    # Only the picker has a title. Keep the inline refusal intact.
     for i in $(seq 1 99); do
         printf '\033[1;18H%02d' "$i"
         sleep 0.08
@@ -6690,6 +7188,9 @@ exit 8
                 | Replacement::SpinnerWithoutLog
                 | Replacement::PartialReply
                 | Replacement::DatedCommentary
+                | Replacement::LargeLastResult
+                | Replacement::EchoAfterQuestion
+                | Replacement::EchoAfterTool
                 | Replacement::CommentaryAfterTool
         ) {
             format!(
@@ -6723,14 +7224,27 @@ exit 8
                 let request = request
                     .replace("payload=>", "timestamp=>$ARGV[1],payload=>")
                     .replace("\"$line\" >&3", "\"$line\" \"$now\" >&3");
-                let call = if tool {
-                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","name":"run"}}\n' "$now" >&3"#
+                let call = if question {
+                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","name":"request_user_input","call_id":"open","arguments":{"questions":[{"id":"deploy","question":"Which build?"}]}}}\n' "$now" >&3"#
+                } else if tool {
+                    r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"function_call","call_id":"build","name":"run"}}\n' "$now" >&3"#
                 } else {
                     ""
                 };
                 format!("{stamp}\n{request}\n{call}")
             } else {
                 request.to_owned()
+            };
+            let result = r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#;
+            // A late second copy cannot make new activity look like a
+            // simple text recap. Put the first copy outside both windows.
+            let repeat = if echo {
+                format!(
+                    r#"{result}
+perl -MJSON::PP -e 'print encode_json({{type=>"event_msg",timestamp=>$ARGV[1],payload=>{{type=>"user_message",message=>$ARGV[0]}}}}),"\n"' "$line" "$now" >&3"#
+                )
+            } else {
+                String::new()
             };
             let partial_reply = if partial {
                 r#"printf '{"type":"response_item","timestamp":"%s","payload":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Read the build report."}]}}\n' "$now" >&3"#
@@ -6739,7 +7253,9 @@ exit 8
             };
             // Reopen the writer well after the first quiet interval. A single
             // retry can read an empty process tree and lose the partial reply.
-            let finish = if unverified {
+            let finish = if large_last {
+                format!("{result}\ncat '{refusal}'")
+            } else if unverified {
                 format!("cat '{refusal}'")
             } else if answered {
                 format!(
@@ -6762,6 +7278,7 @@ echo '{{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-00000000
 {request}
 {work}
 now=$({STAMP})
+{repeat}
 {partial_reply}
 {finish}"#,
                 log.display()
@@ -6834,12 +7351,18 @@ if {late}; then
     sleep 2.15
     # The reader need not see a new screen to discover the answer.
 fi
-if {recap_only}; then exit 0; fi
+# Even a recap-only client must finish its answer and leave the
+# editor idle long enough for a mistaken follow-up to arrive.
 now=$({STAMP})
 perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
 stty raw -echo min 0 time 60
 if ! {late}; then cat '{idle}'; fi
+if {disputed} || {recap_only}; then
+    stty raw -echo min 0 time 25
+    dd bs=65536 count=1 of=unexpected 2>/dev/null
+    exit 0
+fi
 line=$(dd bs=1 count={size} 2>/dev/null)
 [ -n "$line" ] || exit 3
 cat '{draft}'
@@ -6877,6 +7400,11 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
         config.pace = fast_pace();
+        if late || (silent && !logged) {
+            // Let the normal verification window close before the receipt.
+            config.pace.answer_grace = Duration::from_millis(400);
+            config.pace.idle_recheck = Duration::from_millis(120);
+        }
         config.handoff_dir = dir.join("handoffs");
         config.primer = false;
         let host = SharedBuf::default();
@@ -6885,8 +7413,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         let started = AtomicBool::new(false);
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
-            .with_claim_reset_callback(|account| {
-                assert_eq!(account.id.0, "codex:b", "A warning must not spend a reset");
+            .with_claim_reset_callback(move |account| {
+                assert_eq!(
+                    account.id.0,
+                    if disputed { "codex:a" } else { "codex:b" },
+                    "A warning must not spend a reset"
+                );
                 None
             })
             .with_spawn_customizer(move |account, mut spec| {
@@ -6946,6 +7478,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
                         .is_empty()
                 );
                 vec!["claude:b"]
+            } else if disputed {
+                vec!["codex:a"]
             } else if chain && !answered {
                 vec!["codex:b"]
             } else {
@@ -6968,6 +7502,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             })
             .find(|bundle| bundle.target_account.0 == "claude:c")
             .unwrap();
+        if recap_only {
+            assert!(
+                fs::read(dir.join("unexpected")).unwrap().is_empty(),
+                "received input after a recap-only switch"
+            );
+        }
         if answered {
             assert_eq!(
                 bundle.recent_turns[bundle.last_final_answer_index.unwrap()].text,
@@ -6976,13 +7516,37 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             assert!(rx.try_iter().next().is_none());
             return;
         }
-        assert_eq!(bundle.active_prompt.as_deref(), Some("Check both builds."));
-        let answer_index = if answered_form { 3 } else { 1 };
+        assert_eq!(bundle.active_prompt.as_deref(), Some(request));
+        let answer_index = if answered_form {
+            19
+        } else if identical {
+            3
+        } else if old_turn {
+            2
+        } else {
+            1
+        };
         assert_eq!(bundle.last_final_answer_index, Some(answer_index));
         assert!(bundle.staged_transcript_path.is_none());
         if answered_form {
-            assert!(bundle.recent_turns[1].text.contains("Desktop"));
-            assert!(bundle.recent_turns[2].text.contains("Smoke"));
+            assert_eq!(bundle.recent_turns.len(), 20);
+            for label in ["Which target?", "Desktop", "Which test group?", "Smoke"] {
+                assert_eq!(
+                    bundle
+                        .recent_turns
+                        .iter()
+                        .filter(|t| t.text.contains(label))
+                        .count(),
+                    1,
+                    "{label}"
+                );
+            }
+            assert!(
+                !bundle
+                    .recent_turns
+                    .iter()
+                    .any(|t| t.text.contains("PRIVATE_MARKER"))
+            );
         }
         assert_eq!(
             bundle.recent_turns[answer_index].text,
@@ -6993,6 +7557,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
         );
         let prompts: Vec<_> = rx.try_iter().collect();
+        if disputed {
+            assert!(prompts.is_empty());
+            assert!(received.contains("Stop after the recap."));
+            assert!(fs::read(dir.join("unexpected")).unwrap().is_empty());
+            return;
+        }
         if silent {
             assert!(prompts.is_empty());
             let extra = fs::read(dir.join("unexpected")).unwrap();
@@ -7042,8 +7612,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
             let task: serde_json::Value = serde_json::from_str(data).unwrap();
             assert_eq!(task["user_prompt"], "Check both builds.");
-            assert!(task["recent_turns"].to_string().contains("Desktop"));
-            assert!(task["recent_turns"].to_string().contains("Smoke"));
+            for choice in ["Desktop", "Smoke"] {
+                assert_eq!(task["recent_turns"].to_string().matches(choice).count(), 1);
+            }
+            assert!(!prompts[0].contains("PRIVATE_MARKER"));
         }
         assert!(
             prompts[0].contains("Check both builds.")
@@ -7280,6 +7852,9 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged,
         real_pty_codex_warning_keeps_the_answer_after_a_spinner_without_a_log,
         real_pty_codex_warning_keeps_both_the_answer_and_the_replacements_progress,
+        real_pty_codex_warning_keeps_progress_after_a_second_limit_on_a_large_result,
+        real_pty_codex_warning_never_revives_a_recap_across_an_open_question,
+        real_pty_codex_warning_never_revives_a_recap_across_an_intervening_tool,
         real_pty_codex_warning_yields_to_navigation_during_redraw,
         real_pty_codex_warning_yields_to_a_numeric_choice_during_redraw,
         real_pty_codex_warning_recovers_across_repeated_split_frames,
@@ -7292,6 +7867,11 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_recaps_a_request_with_two_answered_questions,
+        real_pty_codex_warning_keeps_native_answers_across_long_progress,
+        real_pty_codex_warning_keeps_choices_after_a_large_output_and_replayed_markers,
+        real_pty_codex_warning_keeps_the_first_answer_at_a_hard_limit_after_a_disputed_replay,
+        real_pty_codex_warning_never_attaches_a_clipped_replay_to_a_newer_request,
+        real_pty_codex_warning_never_reviews_a_replayed_question_with_matching_text,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
         real_pty_failed_client_returns_mouse_and_keys_to_the_shell,
@@ -7308,6 +7888,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_refusal_yields_to_a_command_in_the_reopened_log,
         real_pty_codex_refusal_yields_to_new_work_while_waiting_for_the_writer,
         real_pty_codex_refusal_still_counts_when_the_reopened_log_has_no_error_code,
+        real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request,
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
@@ -7327,6 +7908,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
+        real_pty_moves_to_a_new_harness_after_a_single_startup_exit,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
         real_pty_limit_menu_yields_to_input_with_an_available_replacement,
@@ -7353,6 +7935,23 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
+        real_pty_rechecks_a_request_during_startup_retry,
+        real_pty_codex_refusal_yields_to_a_clipped_abort,
+        real_pty_codex_refusal_rejects_a_clipped_foreign_error_without_a_screen,
+        real_pty_codex_refusal_matches_a_clipped_current_error_after_a_delayed_request,
+        real_pty_codex_refusal_accepts_a_bare_current_error_after_a_closed_turn_echo,
+        real_pty_codex_refusal_accepts_a_bare_current_error_before_a_closed_turn_echo,
+        real_pty_codex_refusal_keeps_the_current_request_after_a_delayed_user_row,
+        real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events,
+        real_pty_codex_refusal_cannot_revive_a_request_after_wrong_turn_events,
+        real_pty_rechecks_a_longer_rewrite_during_admission,
+        real_pty_rechecks_a_shorter_rewrite_during_admission,
+        real_pty_rechecks_a_replacement_file_during_admission,
+        real_pty_rechecks_a_genuine_append_during_admission,
+        real_pty_a_rewrite_with_the_same_size_and_mtime_cancels_the_switch,
+        real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission,
+        real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission,
+        real_pty_a_clean_exit_during_admission_cancels_the_switch,
         real_pty_rotation_sends_no_more_keys_into_a_different_draft,
         real_pty_rotation_keeps_an_unknown_response_unconfirmed,
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
@@ -7392,6 +7991,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_gemini_limit_respects_disabled_model_fallback,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
+        real_pty_claude_recaps_a_limit_until_the_person_answers_every_question,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
     ];
 }

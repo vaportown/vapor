@@ -8,6 +8,8 @@ use ratatui::{Terminal, backend::TestBackend};
 mod keyboard;
 #[path = "documents/scrolling.rs"]
 mod scrolling;
+#[path = "documents/session_list.rs"]
+mod session_list;
 mod support;
 use std::time::{Duration, Instant};
 use support::checkpoint;
@@ -248,69 +250,6 @@ fn composer_keeps_markdown_edges_and_scrolls_with_the_caret() {
     let top = checkpoint(&state, 54, "composer-start.svg");
     assert!(top.contains("    change"));
     assert!(!top.contains("row 24"));
-}
-
-#[test]
-fn find_session_then_recover_from_empty_search() {
-    let mut state = TuiState::new(
-        PoolSnapshot::default(),
-        GraphicsMode::UnicodeTruecolor,
-        "Rex",
-        "Local",
-    );
-    let mut waiting = task("b", "Search receipts", "waiting");
-    waiting.attention = Some(TaskAttention {
-        kind: AttentionKind::Permission,
-        message: "Approve the search".into(),
-        since_secs: 19,
-    });
-    state.update_tasks(vec![task("a", "Review sidebar", "working"), waiting]);
-    state.handle_key(KeyCode::Char('1'));
-    let regular = checkpoint(&state, 110, "regular.svg");
-    assert!(regular.contains("Session detail"));
-    // A missing heading must fail. Restrict the search to the list so text
-    // in the selected session's detail cannot satisfy the ordering check.
-    let list_row = |label: &str| {
-        regular
-            .lines()
-            .filter_map(|line| line.split('│').nth(1))
-            .position(|row| row.contains(label))
-            .unwrap_or_else(|| panic!("missing {label} in the session list"))
-    };
-    assert!(list_row("Needs you") < list_row("Search receipts"));
-    assert!(list_row("Search receipts") < list_row("Working"));
-    assert!(list_row("Working") < list_row("Review sidebar"));
-    state.handle_key(KeyCode::Char('/'));
-    for c in "terminal receipts".chars() {
-        state.handle_key(KeyCode::Char(c));
-    }
-    state.handle_key(KeyCode::Enter);
-    assert_eq!(state.selected_task().unwrap().id, "b");
-    state.set_terminal_width(54);
-    state.handle_key(KeyCode::Enter);
-    let compact = checkpoint(&state, 54, "compact.svg");
-    assert!(compact.contains("Read the search results"));
-    assert!(compact.contains("Check the session browser on two screens."));
-    state.handle_key(KeyCode::Esc);
-    state.handle_key(KeyCode::Char('/'));
-    state.handle_key(KeyCode::Char('z'));
-    state.handle_key(KeyCode::Enter);
-    assert!(checkpoint(&state, 54, "empty.svg").contains("No matching sessions"));
-    state.handle_key(KeyCode::Esc);
-    let recovered = checkpoint(&state, 54, "recovered.svg");
-    assert!(recovered.contains("Review sidebar"));
-    assert!(recovered.contains("Search receipts"));
-    state.handle_key(KeyCode::Char('n'));
-    for c in "Build".chars() {
-        state.handle_key(KeyCode::Char(c));
-    }
-    assert_eq!(
-        state.handle_key(KeyCode::Enter),
-        Some(TuiAction::Dispatch("Build".into()))
-    );
-    // A failed dispatch retains the editable prompt and never retries on a refresh.
-    assert_eq!(state.draft, "Build");
-    state.handle_key(KeyCode::Esc);
 }
 
 // spec[verify session.summary.generated+2] spec[verify summary.pending.original]
@@ -3698,6 +3637,9 @@ fn side_panel_reads_only_bound_local_replies_and_withdraws_them() {
     }
     assert!(!pane.contains("Counted two turns."));
     state.set_terminal_width(30);
+    let narrow = checkpoint(&state, 30, "preview-reply.svg");
+    assert!(narrow.contains("Reply · Both screen size…"), "{narrow}");
+    assert!(narrow.contains("Reading files    terminal"), "{narrow}");
     state.handle_key(KeyCode::Enter);
     let detail = checkpoint(&state, 30, "side-detail.svg");
     assert!(

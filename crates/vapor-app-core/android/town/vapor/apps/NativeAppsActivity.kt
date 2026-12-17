@@ -429,7 +429,10 @@ class NativeAppsActivity : Activity() {
         }
     }
 
-    internal fun screen(title: String, previous: (() -> Unit)?) {
+    internal fun screen(title: String, previous: (() -> Unit)?) = screen(title, previous, keepOffset = false)
+
+    internal fun screen(title: String, previous: (() -> Unit)?, keepOffset: Boolean) {
+        val offset = if (keepOffset) (page.parent as? ScrollView)?.scrollY else null
         viewport.leave()
         spaces.screenChanged()
         back = previous
@@ -438,7 +441,9 @@ class NativeAppsActivity : Activity() {
             val margin = dp(maxOf(22, (resources.configuration.screenWidthDp - 580) / 2))
             setPadding(margin, dp(if (previous == null) 30 else 8), margin, dp(32))
         }
-        showScrollable(ScrollView(this).apply { addView(page) })
+        val scroller = ScrollView(this).apply { addView(page) }
+        showScrollable(scroller)
+        if (offset != null && offset > 0) scroller.restoreAfterLayout { offset }
         if (previous != null) {
             button("Back", Style.Back, action = previous).apply {
                 setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.back, 0, 0, 0)

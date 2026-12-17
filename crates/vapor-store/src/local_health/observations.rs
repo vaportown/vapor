@@ -48,6 +48,22 @@ pub enum SwitchOutcome {
     Unconfirmed,
 }
 
+/// Extra facts about an attempt. Keep the v1 timing payload readable
+/// during an upgrade, including after a rollback.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchDetails {
+    pub startup_retry: bool,
+    pub original: Option<OriginalChange>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalChange {
+    FailedAtLimit,
+    Rewritten,
+}
+
 /// First actionable signal, before any retries or later corroboration.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +124,7 @@ pub enum RecoveryOutcome {
     Unavailable,
     TimedOut,
     Failed,
+    AnswersTooLong,
 }
 
 impl RecoveryOutcome {
@@ -123,6 +140,7 @@ impl RecoveryOutcome {
             | Self::Cleared
             | Self::Withdrawn
             | Self::Withheld
+            | Self::AnswersTooLong
             | Self::Limited
             | Self::Capped => None,
         }
@@ -133,7 +151,10 @@ impl RecoveryOutcome {
             Self::Waiting => 1,
             Self::Retrying => 2,
             Self::Submitted => 3,
-            _ => 4,
+            // An exact response can arrive after a provisional miss. Keep
+            // final outcomes above the miss so a replay cannot reverse it.
+            Self::Unconfirmed => 4,
+            _ => 5,
         }
     }
 }
@@ -146,6 +167,10 @@ pub struct Recovery {
     pub evidence: Option<RecoveryEvidence>,
     pub outcome: RecoveryOutcome,
     pub retried: bool,
+    /// The same submission was once unconfirmed. No additional Enter
+    /// or retry is implied. Older samples have no such field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed_late: bool,
     pub elapsed_ms: u64,
 }
 
@@ -363,6 +388,8 @@ pub enum Sample {
         preparation_ms: Option<u64>,
         admission_ms: Option<u64>,
         attempts: u64,
+        #[serde(skip)]
+        details: SwitchDetails,
     },
     Approval {
         outcome: ReviewOutcome,

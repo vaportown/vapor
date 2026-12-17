@@ -931,6 +931,7 @@ impl AssistantMessage {
 fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
     let mut turns = HandoffHistory::new(max_turns);
     let mut partial = AssistantMessage::default();
+    let mut forms = ClaudeForms::default();
     let mut id = None;
     for line in jsonl.lines() {
         if line.trim().is_empty() {
@@ -947,6 +948,7 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
                 .filter(|_| val["type"] == "assistant")
                 .map(str::to_owned);
         }
+        turns.add_replies(forms.observe(&val));
         if val["type"] == "assistant" {
             partial.append(&val);
         } else if let Some(turn) = parse_claude_turn(&val) {
@@ -954,62 +956,153 @@ fn public_history(jsonl: &str, max_turns: usize) -> HandoffHistory {
         }
     }
     partial.flush(&mut turns);
+    turns.add_replies(forms.replies.take());
     turns
 }
 
-/// A client question can still be open after a tool interruption. Treat
-/// only a matching successful result in the main conversation as settled.
-/// This observes that the exchange ended. It never infers a choice.
+/// A legacy exchange may only say that the dialog closed. A structured
+/// question requires each answer before the next automatic review.
 // spec[impl session.rotation.at-limit]
-pub(crate) fn question_pending(jsonl: &str) -> bool {
-    if !jsonl.contains("AskUserQuestion") && !jsonl.contains("ExitPlanMode") {
-        return false;
-    }
-    let mut pending = std::collections::HashSet::new();
-    let mut unknown = false;
-    for line in jsonl.lines() {
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if !main_record(&row) {
-            continue;
-        }
-        let content = &row["message"]["content"];
-        let blocks = content.as_array().map(Vec::as_slice).unwrap_or_default();
+#[derive(Default)]
+struct ClaudeForms {
+    calls: std::collections::HashMap<(Option<String>, String), Option<crate::questions::Form>>,
+    replies: crate::questions::Replies<(Option<String>, String)>,
+    unknown: bool,
+}
+
+impl ClaudeForms {
+    fn observe(&mut self, row: &Value) -> Vec<PublicTurn> {
+        let blocks = row["message"]["content"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let key = |id: &str| (row["sessionId"].as_str().map(str::to_owned), id.to_owned());
         if row["type"] == "assistant" {
             for block in blocks {
-                if block["type"] == "tool_use"
-                    && matches!(
+                if block["type"] != "tool_use"
+                    || !matches!(
                         block["name"].as_str(),
                         Some("AskUserQuestion" | "ExitPlanMode")
                     )
                 {
-                    if let Some(id) = block["id"].as_str().filter(|s| !s.is_empty()) {
-                        pending.insert(key(id));
-                    } else {
-                        unknown = true;
+                    continue;
+                }
+                let Some(id) = block["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    self.unknown = true;
+                    continue;
+                };
+                let input = &block["input"];
+                if ![row, &row["message"], block, input]
+                    .into_iter()
+                    .all(crate::questions::available)
+                {
+                    self.replies.withhold(key(id));
+                    continue;
+                }
+                let form = if let Some(items) = input.get("questions") {
+                    let Some(form) = crate::questions::Form::read(items, "question") else {
+                        self.replies.withhold(key(id));
+                        continue;
+                    };
+                    Some(form)
+                } else {
+                    None
+                };
+                match self.calls.entry(key(id)) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(form);
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let same = match (e.get(), &form) {
+                            (Some(old), Some(new)) => old.same_questions(new),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same {
+                            self.replies.withhold(e.key().clone());
+                        }
                     }
                 }
             }
-        } else if row["type"] == "user" && (unknown || !pending.is_empty()) {
-            for block in blocks.iter().filter(|b| b["type"] == "tool_result") {
-                if matches!(block.get("is_error"), None | Some(Value::Bool(false)))
-                    && let Some(id) = block["tool_use_id"].as_str()
-                    && extract_text_content(&block["content"]).is_some_and(|s| !s.trim().is_empty())
-                {
-                    pending.remove(&key(id));
-                }
-            }
-            if request_text(&row)
+        } else if row["type"] == "user"
+            && (self.unknown || !self.calls.is_empty() || self.replies.blocked())
+        {
+            if request_text(row)
                 .is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text))
             {
-                pending.clear();
-                unknown = false;
+                return std::mem::take(self).replies.take();
+            }
+            let results = blocks.iter().filter(|b| b["type"] == "tool_result");
+            let single = results.clone().take(2).count() == 1;
+            for block in results {
+                let Some(id) = block["tool_use_id"].as_str() else {
+                    continue;
+                };
+                let key = key(id);
+                let result = &row["toolUseResult"];
+                if !self.calls.contains_key(&key) {
+                    continue;
+                }
+                if ![row, &row["message"], block, result]
+                    .into_iter()
+                    .all(crate::questions::successful)
+                {
+                    self.replies.withhold(key);
+                    continue;
+                }
+                match self.calls.get_mut(&key) {
+                    Some(Some(form)) => {
+                        // The structured result lives on the row. It cannot be
+                        // attributed to any one of several result blocks.
+                        if single {
+                            self.replies.answer(
+                                key,
+                                form,
+                                result,
+                                crate::questions::Format::Claude,
+                            );
+                        }
+                    }
+                    Some(None)
+                        if extract_text_content(&block["content"])
+                            .is_some_and(|s| !s.trim().is_empty()) =>
+                    {
+                        self.calls.remove(&key);
+                    }
+                    _ => {}
+                }
             }
         }
+        Vec::new()
     }
-    unknown || !pending.is_empty()
+
+    fn pending(&self) -> bool {
+        self.unknown
+            || self.replies.blocked()
+            || self
+                .calls
+                .values()
+                .any(|f| f.as_ref().is_none_or(crate::questions::Form::pending))
+    }
+}
+
+pub(crate) fn question_context(jsonl: &str) -> (bool, Vec<PublicTurn>) {
+    if !jsonl.contains("AskUserQuestion") && !jsonl.contains("ExitPlanMode") {
+        return (false, Vec::new());
+    }
+    let mut forms = ClaudeForms::default();
+    for line in jsonl.lines() {
+        if let Ok(row) = serde_json::from_str::<Value>(line)
+            && main_record(&row)
+        {
+            forms.observe(&row);
+        }
+    }
+    (forms.pending(), forms.replies.take())
+}
+
+pub(crate) fn question_pending(jsonl: &str) -> bool {
+    question_context(jsonl).0
 }
 
 pub(crate) fn request_text(row: &Value) -> Option<String> {

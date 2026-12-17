@@ -25,6 +25,14 @@ Suppose three sessions continued, one switch failed, and two attempts exhausted 
 
 The [calculation](../crates/vapor-store/src/local_health/report.rs) divides `failed` by `failed + continued`. Vapor counts `exhausted`, `withdrawn`, and `unconfirmed` separately. The same distinction applies to other figures in the report. A fraction with no denominator has a null percentage. An empty distribution has a count of zero and null statistics.
 
+<!-- claim[health.recovery] -->
+A replacement can exit before its editor appears. Vapor can check the pool again after three seconds if the original session is still waiting at the same limit. It makes at most one quick retry. Vapor skips this retry if the client showed work, a choice or a draft, or if a redraw could have hidden one. Typing in the original session can cancel the wait. Under `switches`, `startup_retries` counts retries that actually began. `continued_after_startup_retry` counts how many led to confirmed work. A successful retry leaves the first failure in `failed`. A single limit can therefore produce two checks and two switch attempts.
+
+<!-- claim[health.recovery] -->
+If the original client exits with an error while its replacement starts, Vapor can finish a switch already in progress. It needs a saved request, a hard limit on screen and a matching error in the same conversation. A clean exit, a signal or new input cancels the switch. Under `switches`, compare `continued_after_original_exit` with `original_exits` to see how many of these transfers started work. A canceled turn or an error from a different Codex turn cannot authorize a continuation.
+
+If a conversation log grows during a switch or while Vapor waits to try another client, Vapor checks that the original bytes are intact before reading it again. If the client edits, truncates or replaces that log, Vapor stops the transfer and asks you to check the original pane. Look for `stopped_on_rewrite`. The check keeps a temporary digest in memory. Health records only the outcome.
+
 ## Did the new client pick up the request?
 
 <!-- claim[health.recovery] -->
@@ -38,16 +46,25 @@ vapor health --session "$SESSION_ID" --json | jq '.development.current.recovery'
 Start with `limit_check`. This counts limits Vapor could act on. `detected_by` shows what started each check. Look for `picker` for a rate limit choice, `screen` for a limit on screen or `transcript` for a limit in the client’s log. A retry keeps the first signal. `retrying` means Vapor checked again while waiting for the client to finish writing. `verified` means Vapor had enough evidence to decide what to do. It can still run out of harnesses. Check `switches` to see whether one took over. A screen Vapor never recognized leaves no observation.
 
 <!-- claim[health.recovery] -->
-Look at `resume` for interrupted work and `recap` for a finished answer. `saved` counts handoffs that identify the request, the last final answer, both or neither. A first request might have no answer yet. Terminal lines can still help when both fields are missing. A submission stays at `submitted` until Vapor sees work begin or finds the matching answer in the new conversation. If the editor clears and neither signal arrives in time, the attempt counts as `unconfirmed`. Check the terminal and the saved handoff before repeating any work.
+Look at `resume` for interrupted work and `recap` for a finished answer. Under `saved`, check whether Vapor found the request, the last final answer, both, or neither. A first request might have no answer yet. Terminal lines can still help when both fields are missing.
 
 <!-- claim[health.recovery] -->
-When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. For example, `done` means the reviewer found no work to continue and `needs_person` means the decision belongs to you. Both leave the editor alone. A `withheld` review can mean the start of the original turn was missing, so Vapor could not rule out an open question. Vapor can still move the session and recap the saved answer. `followup` covers ordinary reviews. `transient` covers retries after temporary errors. Under `question`, a cleared panel means it left the screen. Vapor cannot tell which answer you gave from that change.
+A handoff stays at `submitted` until Vapor sees work begin or finds the matching answer in the new conversation. If the editor clears and neither signal arrives in time, the attempt counts as `unconfirmed`. Vapor keeps checking without sending more input. An answer to the exact handoff can still change that attempt to `started` and the original switch to `continued`. A new limit or your own input ends the check.
+
+<!-- claim[health.recovery] -->
+When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. A `done` decision means the reviewer found no work to continue. With `needs_person`, the decision belongs to you. Both leave the editor alone. A `withheld` review can mean the log is missing the start of a turn, a question is still open or a repeated result belongs to an earlier turn. Vapor can still switch and recap the saved answer.
+
+<!-- claim[health.recovery] -->
+Check `followup` for ordinary reviews. If a client takes longer than expected to record a follow-up, Vapor releases the editor. A later reply to that exact line can still confirm the attempt. Vapor never sends another Enter for that submission. Starting with 0.7.50, `confirmed_late` counts starts that replaced an unconfirmed attempt. They count once in `started`. Waiting longer adds no retry.
+
+<!-- claim[health.recovery] -->
+If you see `answers_too_long`, the matching form replies together exceeded the review budget. Vapor skips the follow-up to avoid dropping one of your choices. Under `question`, a cleared panel means it left the screen. Vapor cannot tell which answer you gave from that change. Check `transient` for retries after temporary errors.
 
 <!-- claim[health.recovery] -->
 If Codex hits another limit while recapping, check `recap_review` after the next switch. Vapor can still review the original answer when the log shows the exact recap request followed only by dated progress messages before the refusal. A missing request time or a tool call during that progress leaves the review on hold.
 
 <!-- claim[health.recovery] -->
-Each attempt keeps its latest outcome. Trying another reviewer or checking the same answer again updates the attempt. Compare `retried` with `recovered_after_retry`. Under `problem`, the numerator counts failed, timed out, unavailable and unconfirmed attempts. The denominator adds verified limit checks, confirmed starts and decisions for the group you’re reading. It excludes open attempts, withdrawals, withheld input, new limits, caps and question panels. This differs from the switch failure rate above. A missing group means Vapor has no matching observations for it.
+Each attempt keeps its latest outcome. Trying another reviewer or checking the same answer again updates the attempt. Compare `retried` with `recovered_after_retry`. Under `problem`, the numerator counts failed, timed out, unavailable and unconfirmed attempts. The denominator adds verified limit checks, confirmed starts and decisions for the group you’re reading. It excludes open attempts, withdrawals, withheld input, oversized answers, new limits, caps and question panels. This differs from the switch failure rate above. A missing group means Vapor has no matching observations for it.
 
 ## Capture an example
 

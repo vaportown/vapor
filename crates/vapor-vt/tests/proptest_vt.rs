@@ -159,6 +159,11 @@ proptest! {
     ) {
         let mut whole = VtScreen::new(rows, cols, max_scrollback);
         whole.feed(&stream);
+        let mut single = VtScreen::new(rows, cols, max_scrollback);
+        for &byte in &stream {
+            single.feed_byte(byte);
+        }
+        prop_assert_eq!(&whole, &single);
 
         let mut chunked = VtScreen::new(rows, cols, max_scrollback);
         feed_in_chunks(&mut chunked, &stream, &chunk_sizes);
@@ -204,6 +209,11 @@ proptest! {
     ) {
         let mut whole = VtScreen::new(rows, cols, max_scrollback);
         whole.feed(&stream);
+        let mut single = VtScreen::new(rows, cols, max_scrollback);
+        for &byte in &stream {
+            single.feed_byte(byte);
+        }
+        prop_assert_eq!(&whole, &single);
 
         let mut chunked = VtScreen::new(rows, cols, max_scrollback);
         feed_in_chunks(&mut chunked, &stream, &chunk_sizes);
@@ -214,6 +224,30 @@ proptest! {
         prop_assert_eq!(chunked.grid(), whole.grid());
         prop_assert_eq!(chunked.visible_lines(), whole.visible_lines());
         prop_assert_eq!(chunked, whole);
+    }
+
+    #[test]
+    fn status_reports_and_controls_have_the_same_byte_boundaries(
+        cols in 1usize..=44,
+        stream in vt_stream_strategy(),
+    ) {
+        let mut batched = VtScreen::new(3, cols, 4);
+        let mut single = batched.clone();
+        let mut bytes = stream.as_slice();
+        while !bytes.is_empty() {
+            let before = bytes;
+            let event = batched.feed_next(&mut bytes);
+            let consumed = &before[..before.len() - bytes.len()];
+            let (&last, run) = consumed.split_last().expect("parser must advance");
+            if !run.is_empty() {
+                prop_assert!(consumed.iter().all(|b| (0x20..=0x7e).contains(b)));
+            }
+            for &b in run {
+                prop_assert_eq!(single.feed_byte_with_status(b), None);
+            }
+            prop_assert_eq!(single.feed_byte_with_status(last), event);
+            prop_assert_eq!(&batched, &single);
+        }
     }
 
     #[test]

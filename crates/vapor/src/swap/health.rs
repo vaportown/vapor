@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vapor_proto::{ApprovalState, LiveActivity, PoolEvent, SessionActivity};
 use vapor_store::local_health::{
-    LimitSignal, Observer, Recovery, RecoveryEvidence, RecoveryKind, RecoveryOutcome, ReviewCause,
-    ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming, Sample, SavedContext,
-    Scope, SwitchOutcome, UnreadableReason, WithdrawalEvent,
+    LimitSignal, Observer, OriginalChange, Recovery, RecoveryEvidence, RecoveryKind,
+    RecoveryOutcome, ReviewCause, ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource,
+    ReviewTiming, Sample, SavedContext, Scope, SwitchDetails, SwitchOutcome, UnreadableReason,
+    WithdrawalEvent,
 };
 
 fn ms(duration: Duration) -> u64 {
@@ -189,7 +190,7 @@ impl Health {
         }
     }
 
-    pub(super) fn switching(&self, input: u64) -> Switch<'_> {
+    pub(super) fn switching(&self, input: u64, startup_retry: bool) -> Switch<'_> {
         let mut origin = None;
         self.with(|state| {
             state.activity(None, Instant::now());
@@ -200,7 +201,13 @@ impl Health {
             origin,
             health: self,
             input,
-            time: SwitchTime::new(Instant::now()),
+            time: SwitchTime {
+                details: SwitchDetails {
+                    startup_retry,
+                    original: None,
+                },
+                ..SwitchTime::new(Instant::now())
+            },
             complete: false,
         }
     }
@@ -258,12 +265,35 @@ impl RecoveryWatch {
     }
 
     pub(crate) fn note(&mut self, outcome: RecoveryOutcome, now: Instant) {
+        // A provisional miss can only improve on positive evidence.
+        // Drop, cancellation or another limit must not erase the miss.
+        if self.last() != Some(RecoveryOutcome::Unconfirmed) || outcome == RecoveryOutcome::Started
+        {
+            self.record(outcome, now);
+        }
+        if !matches!(
+            outcome,
+            RecoveryOutcome::Waiting | RecoveryOutcome::Retrying | RecoveryOutcome::Submitted
+        ) {
+            self.active = None;
+        }
+    }
+
+    /// Publish the miss now. The read-only delivery check can still
+    /// replace it with a late receipt under this same key.
+    pub(crate) fn overdue(&mut self, now: Instant) {
+        self.record(RecoveryOutcome::Unconfirmed, now);
+    }
+
+    fn record(&mut self, outcome: RecoveryOutcome, now: Instant) {
         let Some(attempt) = &mut self.active else {
             return;
         };
         if outcome == RecoveryOutcome::Retrying {
             attempt.retried.store(true, Ordering::Relaxed);
         }
+        let confirmed_late =
+            attempt.last == RecoveryOutcome::Unconfirmed && outcome == RecoveryOutcome::Started;
         attempt.last = outcome;
         self.health.with(|s| {
             let from = &attempt.origin;
@@ -273,6 +303,7 @@ impl RecoveryWatch {
                     evidence: attempt.evidence,
                     outcome,
                     retried: attempt.retried.load(Ordering::Relaxed),
+                    confirmed_late,
                     elapsed_ms: ms(now.saturating_duration_since(attempt.since)),
                 }),
                 Some(&from.key),
@@ -280,12 +311,6 @@ impl RecoveryWatch {
                 from.model.as_deref(),
             );
         });
-        if !matches!(
-            outcome,
-            RecoveryOutcome::Waiting | RecoveryOutcome::Retrying | RecoveryOutcome::Submitted
-        ) {
-            self.active = None;
-        }
     }
 
     /// A single review can try multiple harnesses. The worker only has
@@ -558,10 +583,39 @@ struct Session {
     pending: Option<Continuation>,
 }
 
+#[derive(Clone)]
 struct SwitchOrigin {
     key: String,
     harness: Option<String>,
     model: Option<String>,
+}
+
+/// A single submitted handoff has an independent observer. It may see the
+/// transcript after the first idle status. Only that observer can confirm it.
+pub(super) struct SwitchReceipt {
+    health: Health,
+    origin: SwitchOrigin,
+    timing: SwitchTime,
+}
+
+impl SwitchReceipt {
+    pub(super) fn confirm(self, now: Instant) {
+        self.health.with(|session| {
+            self.origin
+                .send(session, self.timing.sample(SwitchOutcome::Continued, now));
+        });
+    }
+}
+
+impl SwitchOrigin {
+    fn send(&self, session: &Session, sample: Sample) {
+        session.send(
+            sample,
+            Some(&self.key),
+            self.harness.as_deref(),
+            self.model.as_deref(),
+        );
+    }
 }
 
 struct Continuation {
@@ -638,24 +692,10 @@ impl Session {
                     && detail.as_deref() != Some(crate::autopilot::AWAITING_CLIENT);
                 // A wait or an idle editor ends the confirmation window. A later
                 // turn must never convert that unresolved switch into a success.
-                if let Some(Continuation {
-                    timing,
-                    origin:
-                        SwitchOrigin {
-                            key,
-                            harness,
-                            model,
-                        },
-                    ..
-                }) = self.pending.take()
+                if let Some(Continuation { timing, origin, .. }) = self.pending.take()
                     && working
                 {
-                    self.send(
-                        timing.sample(SwitchOutcome::Continued, now),
-                        Some(&key),
-                        harness.as_deref(),
-                        model.as_deref(),
-                    );
+                    origin.send(self, timing.sample(SwitchOutcome::Continued, now));
                 }
                 self.activity(working.then(|| Activity::observed(detail.as_deref())), now);
             }
@@ -722,9 +762,10 @@ struct SwitchTime {
     preparation: Option<Duration>,
     admission: Option<Duration>,
     attempts: u64,
+    details: SwitchDetails,
     failed: bool,
     delivered: bool,
-    interrupted: Option<SwitchOutcome>,
+    result: Option<SwitchOutcome>,
 }
 
 impl SwitchTime {
@@ -737,9 +778,10 @@ impl SwitchTime {
             preparation: None,
             admission: None,
             attempts: 0,
+            details: SwitchDetails::default(),
             failed: false,
             delivered: false,
-            interrupted: None,
+            result: None,
         }
     }
 
@@ -757,7 +799,7 @@ impl SwitchTime {
     }
 
     fn delivery(&mut self, delivery: PromptDelivery) {
-        self.interrupted = match delivery {
+        self.result = match delivery {
             PromptDelivery::Sent { .. } => {
                 self.delivered = true;
                 None
@@ -780,8 +822,8 @@ impl SwitchTime {
             WalkOutcome::Exhausted => (SwitchOutcome::Exhausted, false),
             WalkOutcome::Withdrawn => (SwitchOutcome::Withdrawn, false),
             WalkOutcome::Committed => (
-                self.interrupted.unwrap_or(SwitchOutcome::Unconfirmed),
-                self.delivered && self.interrupted.is_none(),
+                self.result.unwrap_or(SwitchOutcome::Unconfirmed),
+                self.delivered && self.result.is_none(),
             ),
         }
     }
@@ -794,6 +836,7 @@ impl SwitchTime {
             preparation_ms: self.preparation.map(ms),
             admission_ms: self.admission.map(ms),
             attempts: self.attempts,
+            details: self.details,
         }
     }
 }
@@ -817,12 +860,36 @@ impl Switch<'_> {
     pub(super) fn admitting(&mut self) {
         self.time.change(Stage::Admission, Instant::now());
     }
+    pub(super) fn original_failed(&mut self) {
+        self.time.details.original = Some(OriginalChange::FailedAtLimit);
+    }
+    pub(super) fn rewritten(&mut self) {
+        self.time.details.original = Some(OriginalChange::Rewritten);
+    }
     pub(super) fn admitted_or_declined(&mut self) {
         self.time.change(Stage::Other, Instant::now());
     }
     pub(super) fn delivery(&mut self, delivery: PromptDelivery) {
         self.time.delivery(delivery);
     }
+    pub(super) fn observed(&mut self, outcome: RecoveryOutcome) {
+        self.time.result = Some(if outcome == RecoveryOutcome::Started {
+            SwitchOutcome::Continued
+        } else {
+            SwitchOutcome::Unconfirmed
+        });
+    }
+
+    pub(super) fn await_receipt(&mut self) -> Option<SwitchReceipt> {
+        // Never let a later, unrelated Working status settle this switch.
+        self.time.result = Some(SwitchOutcome::Unconfirmed);
+        Some(SwitchReceipt {
+            health: self.health.clone(),
+            origin: self.origin.clone()?,
+            timing: self.time,
+        })
+    }
+
     pub(super) fn failed(&mut self) {
         self.time.failed = true;
     }
@@ -839,12 +906,7 @@ impl Switch<'_> {
             return;
         };
         self.health.with(|session| {
-            session.send(
-                self.time.sample(outcome, now),
-                Some(&origin.key),
-                origin.harness.as_deref(),
-                origin.model.as_deref(),
-            );
+            origin.send(session, self.time.sample(outcome, now));
             if pending {
                 session.pending = Some(Continuation {
                     input: self.input,
@@ -1010,6 +1072,76 @@ mod tests {
         );
     }
 
+    // spec[verify health.sample.evidence]
+    #[test]
+    fn only_a_matching_receipt_can_correct_both_overdue_samples() {
+        use vapor_store::local_health::Development;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Development::in_state(directory.path());
+        store.configure(true).unwrap();
+        for (case, delivery) in [
+            ("sent", PromptDelivery::Sent { enters: 1 }),
+            ("cleared", PromptDelivery::Unconfirmed),
+            ("withdrawn", PromptDelivery::Sent { enters: 1 }),
+            ("closed", PromptDelivery::Unconfirmed),
+        ] {
+            let health = client(&store, case);
+            let now = Instant::now();
+            let mut watch = health.watch();
+            watch.handoff(RecoveryKind::Recap, now, true, true);
+            let mut switch = health.switching(7, matches!(case, "cleared" | "withdrawn"));
+            if case == "cleared" {
+                switch.original_failed();
+            }
+            switch.delivery(delivery);
+            let receipt = switch.await_receipt().unwrap();
+            switch.finish(&WalkOutcome::Committed);
+            health.with(|s| s.harness = Some("replacement".into()));
+            watch.note(RecoveryOutcome::Submitted, now);
+            watch.overdue(now + Duration::from_secs(86));
+            for activity in [SessionActivity::NeedsYou, SessionActivity::Working] {
+                health.event(&PoolEvent::SessionStatus {
+                    session_id: vapor_proto::SessionId("synthetic".into()),
+                    activity,
+                    attention: None,
+                    detail: None,
+                });
+            }
+            let later = now + Duration::from_secs(96);
+            match case {
+                "withdrawn" => watch.note(RecoveryOutcome::Withdrawn, later),
+                "closed" => {}
+                _ => {
+                    receipt.confirm(later);
+                    watch.note(RecoveryOutcome::Started, later);
+                }
+            }
+        }
+        let window = store
+            .report(Scope {
+                harness: Some("from"),
+                model: Some("original"),
+                ..Scope::default()
+            })
+            .unwrap()
+            .current;
+        let row = &window.recovery[&RecoveryKind::Recap];
+        assert_eq!(row.attempts, 4);
+        assert_eq!(row.count(RecoveryOutcome::Started), 2);
+        assert_eq!((row.confirmed_late, row.retried), (2, 0));
+        assert_eq!((row.problem.numerator, row.problem.denominator), (2, 4));
+        assert_eq!(row.count(RecoveryOutcome::Unconfirmed), 2);
+        assert_eq!(
+            (window.switches.continued, window.switches.unconfirmed),
+            (2, 2)
+        );
+        // The later receipt changes the same retry; it cannot add another.
+        assert_eq!(window.switches.startup_retries, 2);
+        assert_eq!(window.switches.continued_after_startup_retry, 1);
+        assert_eq!(window.switches.original_exits, 1);
+        assert_eq!(window.switches.continued_after_original_exit, 1);
+    }
+
     fn observe_delivery(
         input: u64,
         events: &[SessionActivity],
@@ -1020,7 +1152,7 @@ mod tests {
         let store = Development::in_state(directory.path());
         store.configure(true).unwrap();
         let health = client(&store, "synthetic");
-        let mut switching = health.switching(7);
+        let mut switching = health.switching(7, false);
         // The committed lease is visible by the time delivery returns.
         health.with(|session| {
             session.harness = Some("to".into());

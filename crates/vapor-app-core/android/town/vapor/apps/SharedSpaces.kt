@@ -266,7 +266,7 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
                 previous.data.put("nowMs", detail.getLong("nowMs"))
                 previous.watch(post)
             } else if (post == null) room.list(design)
-            else room.read(post)
+            else room.read(post, previous)
         }
     }
 
@@ -331,15 +331,22 @@ internal class SharedSpaces(private val ui: NativeAppsActivity, private val api:
             watch()
         }
 
-        fun read(post: String): Unit = with(ui) {
+        fun read(post: String, previous: Room? = null): Unit = with(ui) {
             val item = posts.find { it.getString("id") == post } ?: return problem(404)
-            screen(item.getString("title"), ::refreshList)
+            // Refresh the controls and their review data. Carry only the scroll
+            // offset across an unrelated update in the same membership.
+            val samePost = previous != null && previous.key == key && previous.me == me &&
+                previous.name == name && previous.archived == archived &&
+                previous.data.getString("role") == data.getString("role") &&
+                previous.data.getLong("audience") == data.getLong("audience") &&
+                previous.posts.find { it.getString("id") == post }?.toString() == item.toString()
+            screen(item.getString("title"), ::refreshList, keepOffset = samePost)
             text(name + " · " + item.getString("authorLabel"))
             contribution(item, includeTitle = false)
             val saved = favorite(item)
             button(if (saved) "Remove favorite" else "Favorite") {
                 personal.edit().putBoolean(key + post, !saved).apply()
-                read(post)
+                read(post, this@Room)
             }
             button("Post address") {
                 screen("Post address", { load(reader, id, post) })
