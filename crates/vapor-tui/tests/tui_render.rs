@@ -642,6 +642,105 @@ fn reviewed_sessions_page_only_within_the_authorized_list() {
 }
 
 #[test]
+fn monochrome_respects_no_color_and_manual_graphics() {
+    let mode = |flag, value: &str| {
+        detect_graphics_mode_from(flag, |key| match key {
+            "TERM" => Some("xterm-kitty".into()),
+            "NO_COLOR" => Some(value.into()),
+            _ => None,
+        })
+    };
+    assert_eq!(mode(None, ""), GraphicsMode::KittyGraphics);
+    for value in ["1", "0", " ", "false"] {
+        assert_eq!(mode(None, value), GraphicsMode::UnicodeTruecolor);
+        assert_eq!(mode(Some(false), value), GraphicsMode::UnicodeTruecolor);
+        assert_eq!(mode(Some(true), value), GraphicsMode::KittyGraphics);
+    }
+}
+
+// spec[verify ui.focus.navigation]
+#[test]
+fn monochrome_preserves_pool_selection_gauges_and_modal_scroll() {
+    use ratatui::style::{Color, Modifier};
+    let mut state = TuiState::new(
+        sample_snapshot(),
+        GraphicsMode::UnicodeTruecolor,
+        "Desk",
+        "Local",
+    );
+    state.no_color = true;
+    let capture = |state: &TuiState, width, height, name: &str| {
+        support::sized_surface(width, height, name, |frame| {
+            draw_frame(frame, state);
+            let buffer = frame.buffer_mut();
+            let cells = &buffer.content;
+            assert!(
+                cells
+                    .iter()
+                    .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+            );
+            if name == "mono-pool.svg" {
+                for (label, required) in [
+                    ("claude-alpha", Modifier::REVERSED | Modifier::BOLD),
+                    ("2 Pool", Modifier::REVERSED | Modifier::BOLD),
+                    ("Harnesses", Modifier::UNDERLINED | Modifier::BOLD),
+                ] {
+                    assert!(
+                        cells.windows(label.len()).any(|run| {
+                            run.iter().all(|c| c.modifier.contains(required))
+                                && run.iter().map(|c| c.symbol()).collect::<String>() == label
+                        }),
+                        "{label}"
+                    );
+                }
+            } else {
+                let (edge, opposite) = if name == "mono-guide.svg" {
+                    (1, height - 2)
+                } else {
+                    (height - 2, 1)
+                };
+                let thumb = &buffer[(width - 1, edge)];
+                assert_eq!(thumb.symbol(), "┃");
+                assert!(thumb.modifier.contains(Modifier::REVERSED));
+                assert_ne!(buffer[(width - 1, opposite)].symbol(), "┃");
+            }
+        })
+    };
+    let pool = capture(&state, 76, 17, "mono-pool.svg");
+    assert!(
+        pool.contains("████░░░░") && pool.contains("claude-alpha"),
+        "{pool}"
+    );
+    assert!(render_kitty_overlay(&state, Rect::new(0, 0, 76, 17)).is_none());
+    state.handle_key(KeyCode::Char('?'));
+    let guide = capture(&state, 30, 12, "mono-guide.svg");
+    assert!(
+        guide.contains("Esc back") && guide.contains("PgUp/PgDn"),
+        "{guide}"
+    );
+    state.handle_key(KeyCode::End);
+    let end = capture(&state, 30, 12, "mono-guide-end.svg");
+    assert!(end.contains("--no-graphics") && end != guide, "{end}");
+    state.handle_key(KeyCode::Esc);
+    // The dismissed guide owns buffered keys until the next painted frame.
+    let mut term = Terminal::new(TestBackend::new(76, 17)).unwrap();
+    term.draw(|f| draw_frame(f, &state)).unwrap();
+    assert_eq!(buffer_to_string(&term), pool);
+    state.handle_key(KeyCode::Char('g'));
+    assert_eq!(state.graphics_mode, GraphicsMode::KittyGraphics);
+    term.draw(|f| draw_frame(f, &state)).unwrap();
+    assert!(buffer_to_string(&term).contains("KITTY-GFX"));
+    assert!(
+        term.backend()
+            .buffer()
+            .content
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+    );
+    assert!(render_kitty_overlay(&state, Rect::new(0, 0, 76, 17)).is_some());
+}
+
+#[test]
 fn kitty_detection_respects_the_terminal_that_receives_the_output() {
     let detect = |term: &str, key: &str, value: &str| {
         detect_graphics_mode_from(None, |k| match k {

@@ -3959,7 +3959,7 @@
       "expect": ["development.checks", "terminal.replay"]
     },
     "terminal.wide-checkpoint": {
-      "path": "crates/vapor-tui/tests/session_journey.rs",
+      "path": "crates/vapor-tui/tests/documents/session_list.rs",
       "before": "110, \"regular.svg\"",
       "after": "110, \"wide.svg\"",
       "expect": ["development.checks", "terminal.replay"]
@@ -4056,14 +4056,14 @@
       "expect": []
     },
     "terminal.pending": {
-      "path": "crates/vapor-tui/tests/session_journey.rs",
+      "path": "crates/vapor-tui/tests/documents/session_list.rs",
       "before": "waiting.attention = Some(TaskAttention {",
       "after": "let _ = Some(TaskAttention {",
       "expect": ["development.checks", "terminal.replay"],
       "expectBroken": []
     },
     "terminal.order": {
-      "path": "crates/vapor-tui/tests/session_journey.rs",
+      "path": "crates/vapor-tui/tests/documents/session_list.rs",
       "before": "list_row(\"Search receipts\") < list_row(\"Working\")",
       "after": "list_row(\"Search receipts\") > list_row(\"Working\")",
       "expect": ["development.checks", "terminal.replay"],

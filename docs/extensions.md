@@ -244,6 +244,8 @@ In `vapor tui`, press **4** for Plugins, select a page with **j/k**, open it wit
 
 When only a few shortcuts fit, press **?** or **F1** in the workspace. Scroll the guide with the wheel or **PgUp** and **PgDn**. Press **Esc** to return to the same page. The last section shows whether the terminal uses Kitty graphics or Unicode.
 
+Run `NO_COLOR=1 vapor tui` to use your terminal’s default colors. The selected Pool row and scroll thumb use reverse video. Canvas previews use shaded characters. Press **g** in the workspace to toggle Kitty images. Use `vapor tui --no-graphics` to keep colored text and Unicode previews on a terminal without Kitty support.
+
 Native clients discover pages with `GET /v1/ui/pages`. Each entry has an `id`, `title`, and `plugin_id` and requires a local `workspace.pages` grant. To render one, clients use `GET /v1/ui/pages/{id}`. The plugin receives `{"page_id":"<id>"}` and returns a `ViewNode`. Cloud Relay exposes these routes under `/api/relay` with `host_id`.
 
 The reserved `forum` page can render a private snapshot for the bundled Forum or a signed personal fork with the local `@vapor/forum` read grant.

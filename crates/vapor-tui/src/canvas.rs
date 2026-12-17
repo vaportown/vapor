@@ -100,7 +100,7 @@ pub(crate) fn draw(frame: &mut Frame, state: &TuiState, area: Rect, node: &ViewN
     if state.graphics_mode == GraphicsMode::KittyGraphics && raster.kitty.is_none() {
         raster.kitty = KittyImage::new(2, &raster.pixels);
     }
-    draw_pixels(frame, target, &raster.pixels);
+    draw_pixels(frame, target, &raster.pixels, state.no_color);
     cache.placement = Some(target);
     true
 }
@@ -117,9 +117,27 @@ pub(crate) fn fit(area: Rect, width: u32, height: u32) -> Rect {
     Rect::new(area.x, area.y, cols as u16, rows as u16)
 }
 
-/// Keep a full-color underlay even on Kitty. Terminal multiplexers and
-/// remote sessions can silently ignore a graphics command.
-pub(crate) fn draw_pixels(frame: &mut Frame, area: Rect, pixels: &Pixmap) {
+// Map only pixels to shade glyphs. A block in a title, code sample, or draft
+// is text and must survive the final styling pass unchanged.
+fn shade(upper: [u8; 3], lower: [u8; 3]) -> &'static str {
+    let luma =
+        |[r, g, b]: [u8; 3]| (54 * u16::from(r) + 183 * u16::from(g) + 19 * u16::from(b)) >> 8;
+    let (a, b) = (luma(upper), luma(lower));
+    if a.abs_diff(b) >= 64 {
+        return if a > b { "▀" } else { "▄" };
+    }
+    match (a + b) / 2 {
+        0..32 => " ",
+        32..96 => "░",
+        96..160 => "▒",
+        160..224 => "▓",
+        _ => "█",
+    }
+}
+
+/// Keep a cell preview even on Kitty. Multiplexers and remote sessions can
+/// silently ignore a graphics command.
+pub(crate) fn draw_pixels(frame: &mut Frame, area: Rect, pixels: &Pixmap, no_color: bool) {
     if area.is_empty() {
         return;
     }
@@ -130,18 +148,26 @@ pub(crate) fn draw_pixels(frame: &mut Frame, area: Rect, pixels: &Pixmap) {
         let p = pixels.pixel(px, py).expect("point inside raster");
         let a = 255 - u16::from(p.alpha());
         let blend = |v: u8, b: u8| v.saturating_add(((u16::from(b) * a + 127) / 255) as u8);
-        Color::Rgb(
+        [
             blend(p.red(), bg[0]),
             blend(p.green(), bg[1]),
             blend(p.blue(), bg[2]),
-        )
+        ]
     };
     for y in 0..area.height {
         for x in 0..area.width {
-            frame.buffer_mut()[(area.x + x, area.y + y)]
-                .set_symbol("▀")
-                .set_fg(rgb(x, 2 * y))
-                .set_bg(rgb(x, 2 * y + 1));
+            let cell = &mut frame.buffer_mut()[(area.x + x, area.y + y)];
+            let upper = rgb(x, 2 * y);
+            let lower = rgb(x, 2 * y + 1);
+            if no_color {
+                cell.reset();
+                cell.set_symbol(shade(upper, lower));
+            } else {
+                let color = |[r, g, b]: [u8; 3]| Color::Rgb(r, g, b);
+                cell.set_symbol("▀")
+                    .set_fg(color(upper))
+                    .set_bg(color(lower));
+            }
         }
     }
 }

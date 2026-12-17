@@ -361,7 +361,7 @@ impl Files {
             self.reading.borrow_mut().draw(frame, body, text);
         } else if let Some(Preview::Image { pixels, .. }) = self.image.as_deref() {
             let target = crate::canvas::fit(body, pixels.width(), pixels.height());
-            crate::canvas::draw_pixels(frame, target, pixels);
+            crate::canvas::draw_pixels(frame, target, pixels, state.no_color);
             state.frame.borrow_mut().file = Some(target);
         } else {
             frame.render_widget(Line::styled("No inline preview", muted), body);

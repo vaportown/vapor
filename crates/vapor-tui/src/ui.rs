@@ -125,6 +125,36 @@ pub(crate) fn workspace_areas(state: &TuiState, area: Rect) -> [Rect; 3] {
 
 /// Renders a complete Ratatui frame for the current [`TuiState`].
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
+    draw_surface(frame, state);
+    finish_frame(frame, state.no_color);
+}
+
+// spec[impl ui.focus.navigation]
+// Resolve the palette once on the finished viewport, including modal screens.
+// Ratatui then diffs the attributes actually sent to the terminal, so a moved
+// selection or a retired OSC 8 link repaints correctly without color support.
+pub(crate) fn finish_frame(frame: &mut Frame, no_color: bool) {
+    if !no_color {
+        return;
+    }
+    for cell in &mut frame.buffer_mut().content {
+        if matches!(cell.bg, BG_SELECTED | ACCENT | WARN) {
+            cell.modifier.insert(Modifier::REVERSED);
+        }
+        match cell.fg {
+            ACCENT if cell.modifier.contains(Modifier::BOLD) => {
+                cell.modifier.insert(Modifier::UNDERLINED);
+            }
+            ACCENT | LIMITED | WARN => cell.modifier.insert(Modifier::BOLD),
+            BORDER_DIM | Color::DarkGray => cell.modifier.insert(Modifier::DIM),
+            _ => {}
+        }
+        cell.fg = Color::Reset;
+        cell.bg = Color::Reset;
+    }
+}
+
+fn draw_surface(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
     state.frame.borrow_mut().clear();
     state.returning_to_prompt.set(false);
@@ -1400,8 +1430,7 @@ mod native_page_links {
     use super::*;
     use vapor_proto::{PoolSnapshot, ViewNode, WorkspacePage};
 
-    #[test]
-    fn only_confirmed_page_owns_the_terminal_link() {
+    fn plugin_page() -> TuiState {
         let mut state = TuiState::new(
             PoolSnapshot::default(),
             GraphicsMode::UnicodeTruecolor,
@@ -1419,10 +1448,50 @@ mod native_page_links {
             html: "<a href='https://untrusted.invalid'>x</a>".into(),
             height_pt: 64,
         };
-        let area = Rect::new(0, 0, 64, 20);
         state.workspace = WorkspaceTab::Plugins;
         state.workspace_page = Some((page, node));
         state.terminal_links = true;
+        state
+    }
+
+    #[test]
+    fn monochrome_repaints_the_retired_link_with_native_modifiers() {
+        use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend};
+        let mut state = plugin_page();
+        state.no_color = true;
+        state.page_link = Some("vapor://workspace/page?id=chart".into());
+        let mut bytes = Vec::new();
+        let mut overlay = Overlay::default();
+        let mut link = None;
+        let mut term = Terminal::with_options(
+            CrosstermBackend::new(&mut bytes),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 30, 20)),
+            },
+        )
+        .unwrap();
+        crate::render_synchronized_frame(&mut term, &mut state, &mut overlay, &mut link).unwrap();
+        assert_eq!(link, Some((0, 17)));
+        // The first cells in the new footer have identical glyphs. Even a
+        // visually unchanged link must be repainted without OSC 8.
+        state.status_message = Some(PAGE_LINK_LABEL.into());
+        crate::render_synchronized_frame(&mut term, &mut state, &mut overlay, &mut link).unwrap();
+        assert_eq!(link, None);
+        drop(term);
+        let output = String::from_utf8(bytes).unwrap();
+        let (with_link, retired) = output.split_once(crate::graphics::SYNC_END).unwrap();
+        assert!(with_link.contains("\x1b[4m\x1b]8;;vapor://"));
+        assert!(retired.contains(PAGE_LINK_LABEL) && !retired.contains("\x1b]8;"));
+        assert!(output.contains("\x1b[7m"));
+        for forbidden in ["\x1b[38;", "\x1b[48;", "\x1b_G"] {
+            assert!(!output.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn only_confirmed_page_owns_the_terminal_link() {
+        let mut state = plugin_page();
+        let area = Rect::new(0, 0, 64, 20);
         assert!(page_hyperlink(&state, area).is_none());
         let url = "vapor://workspace/page?id=chart&plugin_id=example%2Fdata&host_id=host-1";
         state.page_link = Some(url.into());

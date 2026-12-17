@@ -490,7 +490,7 @@ impl TuiState {
                         ..area
                     };
                     let target = crate::canvas::fit(room, pixels.width(), pixels.height());
-                    crate::canvas::draw_pixels(frame, target, pixels);
+                    crate::canvas::draw_pixels(frame, target, pixels, self.no_color);
                     self.frame.borrow_mut().attachment = Some(target);
                     area.y += target.height;
                     area.height -= target.height;
