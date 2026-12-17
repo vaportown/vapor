@@ -150,6 +150,8 @@ Claude Code, Codex, and Antigravity follow the same delivery workflow for change
 3. Mark the reviewed pull request ready and run `vapor land <number>` from its Vapor session. Vapor watches the required checks and queues the squash merge. Fix a reported failure and push to the same branch so Vapor follows the new commit. Keep the pull request in draft while an updated commit needs review. If Vapor cannot watch the pull request, use `gh pr checks <number> --watch` and queue the squash merge with `gh pr merge <number> --auto --squash --match-head-commit <reviewed-sha>` after review.
 4. Confirm the merge before reporting the change as landed. If a review, required check, or external prerequisite blocks the merge, report the pull request link and the blocker.
 
+If GitHub rate limits GraphQL and neither watcher can read the checks, run `python3 scripts/watch-landing-checks.py --pr <number> --head <full-sha> --run <ci-run-id>`. Use the run ID from this pull request's CI workflow URL. This read-only REST fallback waits up to one hour for the exact commit's reported checks and statuses. Confirm review, required checks, and merge eligibility on the forge before landing.
+
 ---
 
 ## Review documentation with Cumulus
