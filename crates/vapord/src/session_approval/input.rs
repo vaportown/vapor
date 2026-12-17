@@ -48,6 +48,9 @@ impl Sessions {
 }
 
 pub(super) struct Offer {
+    // Only IDs accepted under an active consent epoch. Abandoned offers
+    // drop this memory, and a new wrapper cannot inherit their queue.
+    link_epochs: Vec<(String, u64)>,
     candidate: Option<Candidate>,
     choices: Option<(u64, Vec<String>)>,
     target: Target,
@@ -255,6 +258,7 @@ async fn handle(
                         };
                         db.register_input_target(&target, now).map_err(storage)?;
                         live.input = Some(Offer {
+                            link_epochs: Vec::new(),
                             candidate: None,
                             choices: None,
                             target,
@@ -348,16 +352,26 @@ impl Offer {
                 {
                     return Err(Error::CONFLICT);
                 }
-                let receipt = state
+                let epoch = db
+                    .reading_enabled(&self.target.subject.host_id)
+                    .ok()
+                    .flatten();
+                let (receipt, previous) = state
                     .with_forum_quote_check(|check| {
                         if !check(&send.text)? {
                             return Ok(Err(Refusal::Unavailable));
                         }
-                        Ok(db.queue_input(&send, now))
+                        Ok(db.queue_input_with_predecessors(&send, now))
                     })
                     .map_err(|_| Error::SERVICE_UNAVAILABLE)?
                     .map_err(storage)?;
                 if receipt.phase == Phase::Queued {
+                    if let Some(previous) = previous {
+                        self.link_epochs.retain(|(id, _)| previous.contains(id));
+                        if let Some(epoch) = epoch {
+                            self.link_epochs.push((send.request_id.clone(), epoch));
+                        }
+                    }
                     self.waiting = true;
                     if send.timing == Timing::Reply {
                         self.reply = Some(send.request_id);
@@ -384,10 +398,17 @@ impl Offer {
                 self.reply = None;
                 if let Some(turn) = &claim {
                     use vapor_library::capture::{self, Source};
-                    self.candidate = db
-                        .reading_enabled(&self.target.subject.host_id)
-                        .ok()
-                        .flatten()
+                    self.candidate = self
+                        .link_epochs
+                        .iter()
+                        .position(|(id, _)| *id == turn.request_id)
+                        .map(|i| self.link_epochs.swap_remove(i).1)
+                        .filter(|epoch| {
+                            db.reading_enabled(&self.target.subject.host_id)
+                                .ok()
+                                .flatten()
+                                == Some(*epoch)
+                        })
                         .and_then(|epoch| {
                             let selection = capture::select(&turn.text, Source::SentByPerson, true);
                             (!selection.items.is_empty()).then(|| Candidate {
@@ -530,7 +551,12 @@ mod tests {
         let call = |op: &str, actor: &str, data: &Value| {
             let app = router.clone();
             let pointer = if actor == person { 1 } else { pid };
-            let request = Request::post(format!("/v2/session-input/{op}"))
+            let path = if op.starts_with("/v1/links/") {
+                op.to_owned()
+            } else {
+                format!("/v2/session-input/{op}")
+            };
+            let request = Request::post(path)
                 .extension(ConnectInfo(Peer::Process(pointer)))
                 .header("host", "127.0.0.1:7845")
                 .header("authorization", format!("Bearer {actor}"))
@@ -575,7 +601,20 @@ mod tests {
             kind: "session".into(),
             id: subject["task_id"].as_str().unwrap().into(),
         };
-        db.set_reading_enabled(&scope.host, true).unwrap();
+        let policy = |revision: u64| json!({"host_id":scope.host,"revision":revision});
+        let on = "/v1/links/on";
+        let off = "/v1/links/off";
+        assert_eq!(call(on, &second, &policy(0)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call("/v1/links/status", person, &json!({"host_id":scope.host}))
+                .await
+                .1,
+            json!({"host_id":scope.host,"enabled":false,"revision":0})
+        );
+        assert_eq!(
+            call(on, person, &policy(0)).await.1,
+            json!({"host_id":scope.host,"enabled":true,"revision":1})
+        );
         let links = || db.reading_list(&scope, &Filter::default()).unwrap().len();
         let mut send = json!({"request_id":id,"target":offered["target"],
             "prompt_revision":offered["prompt_revision"],"text":"Keep  both examples https://example.org/a https://example.org/b","timing":"reply"});
@@ -632,7 +671,14 @@ mod tests {
         assert_eq!(links(), 2);
         assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
         assert_eq!(links(), 2);
-        db.set_reading_enabled(&scope.host, false).unwrap();
+        assert_eq!(
+            call(off, person, &policy(1)).await.1,
+            json!({"host_id":scope.host,"enabled":false,"revision":2})
+        );
+        assert_eq!(call(on, person, &policy(0)).await.0, StatusCode::CONFLICT);
+        let article = "https://example.org/seaside";
+        assert!(vapor_library::capture::eligible(article).is_some());
+        send["text"] = json!(article);
         let mut revision = 4;
         assert_eq!(
             call("receive", &second, &frame(true, revision)).await,
@@ -658,6 +704,15 @@ mod tests {
             send["prompt_revision"] = json!(1);
             send["request_id"] = json!(queued.repeat(32));
             assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+            // Newly enabling saving must not reach back into the queue.
+            // A duplicate request ID only reads the previous receipt.
+            if interruption == "busy" {
+                assert_eq!(call(on, person, &policy(2)).await.0, StatusCode::OK);
+                assert_eq!(call("send", person, &send).await.1["phase"], "queued");
+            } else if interruption == "stale" {
+                assert_eq!(call(off, person, &policy(3)).await.0, StatusCode::OK);
+                assert_eq!(call(on, person, &policy(4)).await.0, StatusCode::OK);
+            }
             match interruption {
                 "busy" => assert_eq!(
                     call("receive", &second, &frame(false, revision)).await,
@@ -692,10 +747,18 @@ mod tests {
             assert_eq!(code, StatusCode::OK);
             assert_eq!(claim["request_id"], send["request_id"], "{interruption}");
             assert_eq!(call("status", person, &reply).await.1["phase"], "refused");
+            if interruption == "between polls" {
+                assert_eq!(call(off, person, &policy(5)).await.0, StatusCode::OK);
+            }
             let settled = json!({"request_id":send["request_id"],"observation":"submitted"});
             assert_eq!(
                 call("settle", &second, &settled).await.1["phase"],
                 "submitted"
+            );
+            assert_eq!(
+                links(),
+                2,
+                "{interruption} must respect consent at both send and settlement"
             );
             revision += 2;
             assert_eq!(

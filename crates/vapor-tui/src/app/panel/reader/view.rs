@@ -195,6 +195,37 @@ impl Reader {
                     rows.push(String::new());
                     (Key::Enter, "Enter save", " · Esc cancel")
                 }
+                Edit::Saving { before, token } => {
+                    if body.height < 4 || body.width < 28 {
+                        frame.render_widget(
+                            Line::styled("Esc cancel · Enlarge panel", muted),
+                            line(body.y),
+                        );
+                        return;
+                    }
+                    if !self.busy {
+                        state.frame.borrow_mut().reader_confirmation = Arc::downgrade(token);
+                    }
+                    rows.push(
+                        if before.enabled {
+                            "Auto-save on"
+                        } else {
+                            "Auto-save off"
+                        }
+                        .into(),
+                    );
+                    rows.push("Links from your sent replies".into());
+                    rows.push("All sessions on this host".into());
+                    (
+                        Key::Enter,
+                        if before.enabled {
+                            "Enter Turn off"
+                        } else {
+                            "Enter Turn on"
+                        },
+                        " · Esc cancel",
+                    )
+                }
             };
             if self.busy {
                 rows.push("Saving…".into())
@@ -307,6 +338,15 @@ impl Reader {
         }
         if let Some(notice) = self.notice {
             frame.render_widget(Line::styled(notice, muted), body);
+            if matches!(self.retry, Some(super::Action::Saving(None))) && body.height > 1 {
+                let mut check = line(body.y + 1);
+                check.width = check.width.min(8);
+                button(frame, check, Key::Char('r'), "r check");
+                let mut back = line(body.y + 1);
+                back.x += check.width;
+                back.width -= check.width;
+                button(frame, back, Key::Esc, "Esc list");
+            }
             return;
         }
         if self.choices {
@@ -368,6 +408,7 @@ impl Reader {
                     }
                     .into(),
                 ),
+                ('a', "a Auto-save".into()),
             ] {
                 let width = (label.len() + 1) as u16;
                 if remaining < width && body.height >= 3 {

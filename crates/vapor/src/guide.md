@@ -115,7 +115,7 @@ When saving an article or PDF, omit `summary` for a local excerpt of up to two c
 
 Run `vapor links search --json-stdin` with `subject` and `"filter":{"q":"spring","format":"article"}`. Use `vapor links read --json-stdin` with `subject` and the item `id` to get the source and Markdown. To propose a change to a kept item, pass `subject`, `id`, its current `revision` and `"edit":{"markdown":"…","summary":"…"}` to `vapor links edit --json-stdin`. The person reviews the proposed revision before it replaces their copy.
 
-The person controls automatic saving with `vapor links status`, `vapor links on` and `vapor links off` on the host. This setting starts off. Confirmed replies through the session input control can contribute links. Over five distinct eligible readings in one message require a choice. Use `vapor links choices --json-stdin` with `subject` on the local personal client while the session is active. A meeting transcript never feeds this list.
+The person controls automatic saving with `vapor links status`, `vapor links on` and `vapor links off` on the host. In the terminal, open the Links list and press **a** to check the setting for this host. Enter confirms a change. Escape cancels. Saving starts off and applies to confirmed session replies sent while it stays on. Turning it on skips earlier messages, including queued replies. Over five distinct eligible readings in one message require a choice. Use `vapor links choices --json-stdin` with `subject` on the local personal client while the session is active. A meeting transcript never feeds this list.
 
 ## Meeting notes
 

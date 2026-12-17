@@ -157,17 +157,35 @@ fn safe_error(reason: String) -> String {
     }
 }
 
-fn enabled(db: &SqliteConn, host: &str) -> Result<Option<u64>, String> {
+/// A disabled host retains its revision so a panel opened before a later
+/// opt-out cannot silently turn saving back on.
+#[derive(Clone, Copy, Default)]
+pub struct ReadingPolicy {
+    pub enabled: bool,
+    pub revision: u64,
+}
+
+impl ReadingPolicy {
+    fn active_epoch(self) -> Option<u64> {
+        self.enabled.then_some(self.revision)
+    }
+}
+
+fn policy(db: &SqliteConn, host: &str) -> Result<ReadingPolicy, String> {
     if !bounded_id(host) {
         return Err("invalid".into());
     }
     Ok(db
         .query(
-            "SELECT epoch FROM reading_policy WHERE host=?1 AND enabled=1",
+            "SELECT enabled,epoch FROM reading_policy WHERE host=?1",
             &[host.into()],
         )?
         .first()
-        .map(|r| r.get_u64(0)))
+        .map(|r| ReadingPolicy {
+            enabled: r.get_i64(0) == 1,
+            revision: r.get_u64(1),
+        })
+        .unwrap_or_default())
 }
 
 fn validate_filter(filter: &Filter) -> Result<(), String> {
@@ -449,24 +467,45 @@ impl VaporStore {
     }
 
     pub fn reading_enabled(&self, host: &str) -> Result<Option<u64>, String> {
+        Ok(self.reading_policy(host)?.active_epoch())
+    }
+
+    pub fn reading_policy(&self, host: &str) -> Result<ReadingPolicy, String> {
         if !bounded_id(host) {
             return Err("invalid".into());
         }
-        self.reading_lookup(|db| enabled(db, host))
+        self.reading_lookup(|db| policy(db, host))
     }
 
     pub fn set_reading_enabled(&self, host: &str, on: bool) -> Result<Option<u64>, String> {
+        Ok(self.change_reading_policy(host, on, None)?.active_epoch())
+    }
+
+    /// A panel sends the revision it showed. Existing direct commands
+    /// explicitly request a state without reading a previous value.
+    pub fn change_reading_policy(
+        &self,
+        host: &str,
+        on: bool,
+        expected: Option<u64>,
+    ) -> Result<ReadingPolicy, String> {
         if !bounded_id(host) {
             return Err("invalid".into());
         }
         self.reading_tx(|db| {
+            if let Some(revision) = expected {
+                let before = policy(db, host)?;
+                if before.revision != revision || before.enabled == on {
+                    return Err("changed".into());
+                }
+            }
             db.execute(
                 "INSERT INTO reading_policy(host,enabled,epoch) VALUES(?1,?2,1)
                  ON CONFLICT(host) DO UPDATE SET enabled=excluded.enabled,epoch=reading_policy.epoch+1
                  WHERE reading_policy.enabled!=excluded.enabled",
                 &[host.into(), on.into()],
             )?;
-            enabled(db, host)
+            policy(db, host)
         })
     }
 
@@ -485,7 +524,7 @@ impl VaporStore {
             return Err("limit".into());
         }
         self.reading_tx(|db| {
-            if enabled(db, &scope.host)? != Some(epoch) {
+            if policy(db, &scope.host)?.active_epoch() != Some(epoch) {
                 return Err("changed".into());
             }
             let mut seen = std::collections::HashSet::new();
