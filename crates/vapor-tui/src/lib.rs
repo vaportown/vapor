@@ -177,8 +177,29 @@ where
     F: FnMut(Option<TuiAction>, &mut TuiState),
     U: FnMut(&mut TuiState),
 {
+    run_tui_with_feed(config, on_tick_or_action, apply_updates, || None)
+}
+
+/// Check for queued host events between draws while sessions run. The
+/// callback must only inspect the local queue. Return None without a feed.
+pub fn run_tui_with_feed<F, U>(
+    config: TuiConfig,
+    on_tick_or_action: F,
+    apply_updates: U,
+    feed_ready: impl Fn() -> Option<bool>,
+) -> io::Result<()>
+where
+    F: FnMut(Option<TuiAction>, &mut TuiState),
+    U: FnMut(&mut TuiState),
+{
     let signals = ExitSignals::watch()?;
-    let result = run_loop(config, on_tick_or_action, apply_updates, &signals);
+    let result = run_loop(
+        config,
+        on_tick_or_action,
+        apply_updates,
+        &signals,
+        feed_ready,
+    );
     // Everything the loop owned, the recorder's helper included, is gone by now.
     if let Some(signal) = signals.received() {
         drop(signals);
@@ -260,6 +281,7 @@ fn run_loop<F, U>(
     mut on_tick_or_action: F,
     mut apply_updates: U,
     signals: &ExitSignals,
+    feed_ready: impl Fn() -> Option<bool>,
 ) -> io::Result<()>
 where
     F: FnMut(Option<TuiAction>, &mut TuiState),
@@ -364,7 +386,7 @@ where
         } else {
             wait
         };
-        let mut ready = state.replies.poll(wait)?;
+        let mut ready = state.poll_input(wait, &feed_ready)?;
         let started = Instant::now();
         while ready && !state.should_quit {
             let event = event::read()?;

@@ -1238,12 +1238,15 @@ impl TuiState {
     }
 
     pub fn selected_task(&self) -> Option<&TaskRecord> {
+        self.selected_session_row().map(|row| &row.task)
+    }
+
+    pub(crate) fn selected_session_row(&self) -> Option<&vapor_app_core::PresentedSessionRow> {
         self.sessions
             .sections
             .iter()
             .flat_map(|s| &s.rows)
             .find(|row| row.selected)
-            .map(|row| &row.task)
     }
 
     fn host_supports_panel(&self) -> bool {

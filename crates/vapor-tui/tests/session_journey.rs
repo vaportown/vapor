@@ -314,7 +314,7 @@ fn find_session_then_recover_from_empty_search() {
 }
 
 // spec[verify session.summary.generated+2] spec[verify summary.pending.original]
-// spec[verify session.grid.activity]
+// spec[verify session.grid.activity] spec[verify session.live.freshness]
 #[test]
 fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     let mut state = TuiState::new(
@@ -355,12 +355,24 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     stale.sessions[0].session_id = None;
     assert!(!read.query.accepts(&stale));
     state.apply_session_summaries(&read, Some(rows.clone()));
+    let mut feed = vapor_tui::surface_feed::SurfaceProjection::default();
+    let mut update = |state: &mut TuiState, sequence: u64, task: &TaskRecord| {
+        let event = serde_json::json!({
+            "kind":"event", "sequence":sequence,
+            "body":vapor_proto::PoolEvent::TaskUpdated(task.clone())
+        });
+        feed.receive(state, &serde_json::to_vec(&event).unwrap())
+            .unwrap();
+    };
+    sample.headline = "Thinking".into();
+    update(&mut state, 1, &sample);
     let pending = checkpoint(&state, 110, "summary-pending.svg");
     assert!(pending.contains("Try portrait."));
     assert!(pending.contains("Portrait preview fits."));
     assert!(pending.contains("Summarizing"));
     assert_eq!(pending.matches("Width verified.").count(), 2);
-    assert!(pending.contains("Reading files"));
+    assert!(pending.contains("Thinking"));
+    assert!(!pending.contains("Reading files"));
     assert!(pending.contains("Check both screen sizes."));
     assert!(pending.find("Check both screen sizes.") < pending.rfind("Width verified."));
     assert!(pending.rfind("Width verified.") < pending.find("Try portrait."));
@@ -379,11 +391,16 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     assert!(short.contains("Try portrait."));
     assert!(short.contains("Portrait preview fits."));
     state.handle_key(KeyCode::Esc);
+    let mut waiting = sample.clone();
+    waiting.state = vapor_proto::TaskState::Waiting;
+    update(&mut state, 2, &waiting);
     rows.sessions[0].pending_turn = None;
     rows.sessions[0].pending_from = None;
     state.apply_session_summaries(&read, Some(rows.clone()));
     state.set_terminal_width(110);
     let ready = checkpoint(&state, 110, "summary-ready.svg");
+    assert_eq!(ready.matches("Waiting").count(), 2);
+    assert!(!ready.contains("Thinking"));
     assert!(ready.contains("Tablet preset"));
     assert!(ready.contains("Check both screen sizes."));
     assert_eq!(ready.matches("Width verified.").count(), 2);
@@ -418,6 +435,7 @@ fn find_session_then_recover_the_current_chapter_after_a_wrapper_change() {
     assert!(next.contains("Check the preset"));
     assert!(next.contains("Editing files"));
     assert!(!next.contains("Reading files"));
+    assert!(!next.contains("Waiting"));
     assert!(!next.contains("Tablet preset"));
     assert!(!next.contains("Width verified."));
 }

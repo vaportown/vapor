@@ -204,6 +204,10 @@ impl SurfaceFeed {
         self.projection.after_mutation(request);
     }
 
+    pub fn ready(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     pub fn drain(
         &mut self,
         state: &mut vapor_tui::TuiState,
