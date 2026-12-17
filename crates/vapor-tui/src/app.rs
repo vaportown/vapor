@@ -138,6 +138,8 @@ pub struct TuiState {
     forum_cursors: Vec<ForumPageCursor>,
     forum_return_end: bool,
     forum_return_id: Option<String>,
+    // Only the title's row survives while the index is unloaded.
+    forum_return_row: Option<usize>,
     pub forum_selection: usize,
     pub(crate) forum_index: crate::workspace::ForumIndexScroll,
     pub(crate) manual_missions: bool,
@@ -204,6 +206,8 @@ pub struct SessionSlotRead {
     sources: Vec<SessionSource>,
     visible: VisibleSessions,
 }
+
+const SESSION_ICON_CAPACITY: usize = 128;
 
 /// The daemon bytes never reach the terminal. Verify the address, bound
 /// dimensions, and re-encode the pixels before returning to the input loop.
@@ -444,6 +448,7 @@ impl TuiState {
             forum_cursors: Vec::new(),
             forum_return_end: false,
             forum_return_id: None,
+            forum_return_row: None,
             forum_selection: 0,
             forum_index: Default::default(),
             manual_missions: false,
@@ -1166,7 +1171,7 @@ impl TuiState {
         if self.icons.contains_key(&sha) {
             return;
         }
-        if self.icons.len() >= 128 {
+        if self.icons.len() >= SESSION_ICON_CAPACITY {
             self.icons.clear();
         }
         let slot = 11 + self.icons.len() as u8;
@@ -1196,7 +1201,8 @@ impl TuiState {
                     && !self.icons.contains_key(*sha)
                     && seen.insert(*sha)
             })
-            .take(8)
+            // The reader rotates smaller batches across the visible cache window.
+            .take(SESSION_ICON_CAPACITY)
             .map(str::to_owned)
             .collect()
     }
@@ -1466,12 +1472,20 @@ impl TuiState {
                 .map_or(&[][..], |s| s.items.as_slice());
             let same_thread =
                 selected.and_then(|id| threads.iter().position(|item| &item.id == id));
+            let row = self
+                .forum_return_row
+                .take()
+                .or_else(|| self.forum_index.title_row(self.forum_selection));
+            self.forum_index.restore.set(same_thread.zip(row));
             self.forum_selection = same_thread.unwrap_or_else(|| {
                 self.forum_index.can_open.set(false);
                 self.forum_selection.min(threads.len().saturating_sub(1))
             });
             self.forum_thread = None;
             self.forum_cursors.clear();
+        } else if !matches!(&page, Some(ViewNode::ThreadView { thread_id, .. }) if self.forum_thread.as_ref() == Some(thread_id))
+        {
+            self.forum_return_row = None;
         }
         let previous = self.forum_view.take();
         self.forum_view = match &page {
@@ -2054,6 +2068,14 @@ impl TuiState {
             // keypresses. Apply the reading guard to modified keys too.
             match intent {
                 KeyIntent::Confirm | KeyIntent::SelectNext | KeyIntent::SelectPrev => return None,
+                KeyIntent::CyclePane if modifiers.is_empty() => {
+                    let page = self.viewport(Pane::Threads)?;
+                    self.forum_selection = self.forum_index.visible_title(page)?;
+                    self.forum_index.reading.set(false);
+                    // Enter must see the newly highlighted title first.
+                    self.forum_index.can_open.set(false);
+                    return None;
+                }
                 KeyIntent::Dismiss => {
                     self.forum_index.reading.set(false);
                     return None;
@@ -2130,6 +2152,7 @@ impl TuiState {
                 {
                     self.forum_thread =
                         Some(self.forum_threads().get(self.forum_selection)?.id.clone());
+                    self.forum_return_row = self.forum_index.title_row(self.forum_selection);
                     self.forum_cursors.clear();
                     return Some(TuiAction::LoadForum);
                 }
@@ -2291,6 +2314,61 @@ mod side_panel {
         let area = Rect::new(0, 0, 52, 24);
         state.set_terminal_width(area.width);
         (state, area)
+    }
+
+    // spec[verify summary.media.render]
+    #[test]
+    fn visible_icons_include_a_valid_ninth_candidate_on_idle_refresh() {
+        use sha2::{Digest, Sha256};
+        let (mut state, mut area) = working_list();
+        area.height = 60;
+        state.graphics_mode = GraphicsMode::KittyGraphics;
+        let png = tiny_skia::Pixmap::new(128, 128)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        let valid = format!("{:x}", Sha256::digest(&png));
+        let rows = (1..=9)
+            .map(|n| {
+                let mut task = working_row(&n.to_string(), 10 - n);
+                let sha = if n == 9 {
+                    valid.clone()
+                } else {
+                    format!("{n:064x}")
+                };
+                task.facets.insert(
+                    "session-art".into(),
+                    serde_json::json!({"icon_sha256":sha, "fallback_glyph":"R"}),
+                );
+                task
+            })
+            .collect();
+        state.update_tasks(rows);
+        state.visual_update(area, false);
+        let Some(TuiAction::LoadIcons(visible)) = state.icon_update(area) else {
+            panic!()
+        };
+        assert_eq!(visible.last(), Some(&valid));
+        assert_eq!(visible.len(), 9);
+        for sha in &visible[..8] {
+            state.cache_icon(sha.clone(), &png); // Wrong digest, keep the glyph.
+        }
+        state.visual_update(area, false);
+        assert_eq!(state.icon_update(area), None);
+        state.visual_update(area, true);
+        assert_eq!(
+            state.icon_update(area),
+            Some(TuiAction::LoadIcons(visible.clone()))
+        );
+        let short = Rect { height: 18, ..area };
+        assert!(!state.missing_icons(short).contains(&valid));
+        state.handle_key(KeyCode::End);
+        let after = state.missing_icons(short);
+        assert!(after.contains(&valid) && !after.contains(&visible[0]));
+        state.cache_icon(valid, &png);
+        assert_eq!(state.missing_icons(area), visible[..8]);
+        state.graphics_mode = GraphicsMode::UnicodeTruecolor;
+        assert!(state.missing_icons(area).is_empty());
     }
 
     #[test]

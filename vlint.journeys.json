@@ -558,6 +558,9 @@
         {"action":"Open a thread in the session panel and scroll past its first page.","expect":"The panel loads later replies without leaving the session.","image":"scroll-tab-replies.svg"},
         {"action":"Scroll up past the first line and narrow the window.","expect":"The end of the preceding page comes back into view.","image":"scroll-tab-return.svg"},
         {"action":"Scroll the Forum index and click a visible thread after the host replaces the list.","expect":"Only a thread that matches the painted row can open."},
+        {"action":"Press PgDn in a long list of threads.","expect":"The list shows later threads. Tab focus and Esc threads are available. Enter leaves the list alone.","image":"scroll-index-read.svg"},
+        {"action":"Press Tab to focus the first visible thread title.","expect":"The thread is highlighted without opening it. Enter now opens that thread. An update or scroll before the next frame cancels a stale choice.","image":"scroll-index-focus.svg"},
+        {"action":"Open the focused thread and press Esc to go back.","expect":"The same thread returns to the same row of the list.","image":"scroll-index-return.svg"},
         {"action":"Scroll Sessions down one notch in a narrow terminal.","expect":"Route 01 replaces Route 00 as the first card. No extra scroll is needed.","image":"scroll-first-wheel.svg"},
         {"action":"Scroll up once, then press PgDn.","expect":"The previous page’s last card is still visible with the next page of sessions.","image":"scroll-first-page.svg"},
         {"action":"Repeat the first wheel gesture in a two-column grid.","expect":"Both cards in the first row move off screen together.","image":"scroll-grid-wheel.svg"},
@@ -578,7 +581,7 @@
         {"action":"Scroll to the last workspace page and switch to lifecycle plugins with Tab.","expect":"Each list keeps its position. Enter on a plugin cannot open a workspace page.","image":"scroll-plugins.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/tests/documents/reader_pages.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor/src/command/conversation.rs"]
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/app/passes.rs","crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/compose.rs","crates/vapor-tui/src/scroll.rs","crates/vapor-tui/tests/documents/scrolling.rs","crates/vapor-tui/tests/documents/keyboard.rs","crates/vapor-tui/tests/documents/mission_passes.rs","crates/vapor/src/mission_panel.rs","crates/vapor/src/terminal_reads.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/tests/documents/reader_pages.rs","crates/vapor-tui/src/app/panel/thread.rs","crates/vapor-tui/src/app/panel/find.rs","crates/vapor/src/command/conversation.rs"]
     }
   }
 }

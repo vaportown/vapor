@@ -8,6 +8,115 @@ use super::{
 };
 use std::time::Instant;
 
+// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
+#[test]
+fn tab_focuses_a_visible_forum_thread_without_opening_it() {
+    use KeyCode as Key;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use serde_json::json;
+    let mut state = compact_sessions(vec![]);
+    state.handle_key(Key::Char('3'));
+    let list = |prefix: &str| {
+        let items: Vec<_> = (1..=40)
+            .map(|i| json!({"id":format!("{prefix}-{i}"),"title":format!("Thread {i:02}"),"subtitle":"One reply"}))
+            .collect();
+        serde_json::from_value(json!({
+            "kind":"section_list","sections":[{"id":"threads","title":"Threads","items":items}]
+        }))
+        .unwrap()
+    };
+    state.set_forum_page(Some(list("trip")));
+    assert!(session_frame(&state).contains("Thread 01"));
+    state.handle_key(Key::PageDown);
+    let reading = checkpoint(&state, 54, "scroll-index-read.svg");
+    assert!(
+        reading.contains("Tab focus") && !reading.contains("Thread 01"),
+        "{reading}"
+    );
+    let (row, line) = reading
+        .lines()
+        .enumerate()
+        .find(|(_, s)| s.contains("Tab focus"))
+        .unwrap();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: line.split_once("Tab focus").unwrap().0.chars().count() as u16,
+        row: row as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    let first = reading
+        .lines()
+        .find_map(|s| s.split_once("Thread "))
+        .unwrap()
+        .1;
+    let number = first[..2].parse::<usize>().unwrap();
+    assert!(number > 1);
+    assert_eq!(state.handle_key(Key::Enter), None);
+    assert_eq!(state.forum_selection, 0);
+    let mut refreshed = state.clone();
+    refreshed.set_forum_page(Some(list("replacement")));
+    refreshed.handle_key(Key::Tab);
+    assert_eq!(refreshed.handle_mouse(click), None);
+    assert_eq!(refreshed.forum_selection, 0);
+    assert_eq!(refreshed.handle_key(Key::Enter), None);
+    let mut moved = state.clone();
+    moved.handle_key(Key::PageDown);
+    moved.handle_key(Key::Tab);
+    assert_eq!(moved.forum_selection, 0);
+    assert_eq!(moved.handle_key(Key::Enter), None);
+    let mut pointer = state.clone();
+    assert_eq!(pointer.handle_mouse(click), None);
+    assert_eq!(pointer.forum_selection, number - 1);
+    assert_eq!(state.handle_key(Key::Tab), None);
+    assert_eq!(state.forum_selection, number - 1);
+    // Buffered Enter must wait until the new highlight has actually appeared.
+    assert_eq!(state.handle_key(Key::Enter), None);
+    let focused = checkpoint(&state, 54, "scroll-index-focus.svg");
+    assert!(
+        focused.contains("Enter open") && !focused.contains("Tab focus"),
+        "{focused}"
+    );
+    assert_eq!(state.handle_key(Key::Enter), Some(TuiAction::LoadForum));
+    assert_eq!(state.forum_thread, Some(format!("trip-{number}")));
+    use vapor_tui::app::workspace_read::Destination;
+    let detail = Destination::forum(&mut state);
+    detail.clear_loading(&mut state);
+    state.set_forum_page(Some(serde_json::from_value(json!({
+        "kind":"thread_view","title":"Trip notes","thread_id":format!("trip-{number}"),
+        "status":"open","posts":[{"id":"post","author":"Studio","created_at_secs":1,"body":"Ready."}]
+    })).unwrap()));
+    assert!(session_frame(&state).contains("Ready."));
+    assert_eq!(state.handle_key(Key::Esc), Some(TuiAction::LoadForum));
+    let back = Destination::forum(&mut state);
+    back.clear_loading(&mut state);
+    let mut reordered = state.clone();
+    state.set_forum_page(Some(list("trip")));
+    assert_eq!(state.handle_key(Key::Enter), None);
+    let restored = checkpoint(&state, 54, "scroll-index-return.svg");
+    assert_eq!(restored, focused);
+
+    let mut updated = list("trip");
+    let vapor_proto::ViewNode::SectionList { sections } = &mut updated else {
+        unreachable!()
+    };
+    let items = &mut sections[0].items;
+    let last = items.pop().unwrap();
+    items.insert(0, last);
+    reordered.set_forum_page(Some(updated.clone()));
+    assert_eq!(reordered.forum_selection, number);
+    // A second update before paint must keep the pending row.
+    reordered.set_forum_page(Some(updated));
+    // The numeric range in the header advances, the visible rows stay put.
+    let returned = session_frame(&reordered);
+    let original = session_frame(&state);
+    let body = |text: &str| text.chars().skip(54 * 4).collect::<String>();
+    assert_ne!(returned, original);
+    assert_eq!(body(&returned), body(&original));
+    reordered.set_forum_page(Some(list("other")));
+    assert_eq!(reordered.handle_key(Key::Enter), None);
+    assert!(reordered.forum_thread.is_none());
+}
+
 // spec[verify ui.terminal.responsive] spec[verify ui.navigation.compact-detail]
 // spec[verify ui.focus.navigation] spec[verify ui.focus.prompt]
 #[test]
