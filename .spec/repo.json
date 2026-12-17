@@ -7,6 +7,11 @@
     "claim.one-holder": [{"kind": "model", "file": "specs/MissionClaimLease.tla"}],
     "onboarding.first-run.cli": [{"kind": "journey", "file": "vlint.journeys.json", "key": "first-run"}],
     "onboarding.harness.first": [{"kind": "journey", "file": "vlint.journeys.json", "key": "first-run"}],
+    "session.timeline.composer": [{"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"}],
+    "ui.focus.prompt": [
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},
+      {"kind": "journey", "file": "vlint.journeys.json", "key": "keyboard-focus"}
+    ],
     "ui.navigation.compact-detail": [
       {"kind": "journey", "file": "vlint.journeys.json", "key": "find-session"},
       {"kind": "journey", "file": "vlint.journeys.json", "key": "start-session"},
