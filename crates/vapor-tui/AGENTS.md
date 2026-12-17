@@ -27,6 +27,7 @@
 | `src/sessions_view.rs` | Standalone read-only Sessions reader mode | `SessionsPanel`, `SessionsNavigation`, `run` |
 | `src/forum_panel.rs` | Read-only Forum profile of `ViewNode` and text sanitization | `clean` |
 | `src/forum_thread.rs` | Width-indexed Forum thread view so idle repaints visit only visible rows | `ThreadView`, `Role` |
+| `src/app/panel/thread.rs` | Session and search readers that load a thread in either direction | `ThreadPages`, `Step` |
 | `src/workflow_view.rs` | Offline linked workflow explorer overlay (`W` from Forum or Mission detail) | `WorkflowPanel`, `LinkedWorkflows`, `run` |
 | `src/surface_feed.rs` | Incremental transport frame reducer for the input loop | `SurfaceProjection`, `SurfaceUpdate` |
 | `src/keep_awake.rs` | Process-local idle inhibition status and `F12` toggle controller | `Controller`, `Status` |
@@ -94,7 +95,7 @@ With `just` 1.29 or later, run every journey that names `vapor-tui` in its repla
 just vlint-walks
 just vlint-walks keyboard-focus
 just vlint-walks find-session inspect-pool read-forum
-just vlint-walks find-session terminal-pointer steer-mission scroll-terminal
+just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
 ```
 
 The last command checks grid reflow, replies, attachments, shared tabs and Mission conversations. Use `just vlint-walks scroll-terminal` to replay wheel input, page keys, resizing and returning from a later Forum page. These journeys use synthetic data with the terminal renderer and run headlessly on a regular machine. Rebuild `session_journey` after editing `vlint.journeys.json` because the tests embed the map.

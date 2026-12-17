@@ -68,11 +68,7 @@ impl Shared {
 
     pub(super) fn music_action(&mut self, action: Action) {
         let Some(q) = self.pair(action) else { return };
-        if self.music.pending
-            || self.picker.is_some()
-            || matches!(self.pending.as_deref(), Some(super::Request::Set(_)))
-            || matches!(self.next, Some(super::Request::Set(_)))
-        {
+        if self.music.pending || self.picker.is_some() || self.changing_tabs() {
             return;
         }
         if action != Action::Preview {

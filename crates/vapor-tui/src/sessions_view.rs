@@ -146,15 +146,7 @@ impl SessionsPanel {
             return false;
         }
         if let Some(key) = crate::scroll::wheel(event) {
-            let visible = usize::from(self.viewport.height);
-            if visible > 0 && self.rows.len() > visible {
-                // Before the first selection, wheel from the top painted row.
-                if self.table.selected().is_none() {
-                    self.select(self.table.offset());
-                }
-                self.first.step(key, self.rows.len(), visible);
-            }
-            self.key(key, navigate);
+            self.move_in_list(key, true, navigate);
             return true;
         }
         if event.kind == MouseEventKind::Down(MouseButton::Left)
@@ -211,6 +203,50 @@ impl SessionsPanel {
         usize::from(self.offset) + PAGE_SIZE < usize::from(self.total)
     }
 
+    fn move_in_list(
+        &mut self,
+        key: KeyCode,
+        wheel: bool,
+        mut navigate: impl FnMut(SessionsNavigation) -> bool,
+    ) {
+        if !self.ready || self.rows.is_empty() {
+            return;
+        }
+        let visible = usize::from(self.viewport.height);
+        let selected = self.table.selected();
+        let anchor = selected.unwrap_or(self.first.get());
+        let paging = matches!(key, KeyCode::PageDown | KeyCode::PageUp);
+        // An arrow without a selection starts at the first or last row.
+        // A wheel or page gesture starts at the painted viewport.
+        if (wheel || paging || selected.is_some())
+            && self
+                .first
+                .at_edge(key, wheel, anchor, self.rows.len(), visible)
+        {
+            let target = match key {
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown if self.can_page_down() => {
+                    Some(self.offset + PAGE_SIZE as u16)
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp if self.offset > 0 => {
+                    Some(self.offset.saturating_sub(PAGE_SIZE as u16))
+                }
+                _ => None,
+            };
+            if let Some(offset) = target {
+                self.navigate(SessionsNavigation::Page(offset), &mut navigate);
+                return;
+            }
+        }
+        if wheel || paging {
+            if let Some(next) = crate::scroll::position(key, anchor, self.rows.len() - 1, visible) {
+                self.first.step(key, self.rows.len(), visible);
+                self.select(next);
+            }
+        } else {
+            self.step(matches!(key, KeyCode::Down | KeyCode::Char('j')));
+        }
+    }
+
     /// Apply one reader command. Navigation requests carry only a page or an exact saved revision.
     pub fn key(
         &mut self,
@@ -221,28 +257,13 @@ impl SessionsPanel {
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Home => self.select(0),
             KeyCode::End => self.select(self.rows.len().saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j')
-                if self.can_page_down()
-                    && self
-                        .table
-                        .selected()
-                        .is_some_and(|i| i + 1 == self.rows.len()) =>
-            {
-                self.navigate(
-                    SessionsNavigation::Page(self.offset + PAGE_SIZE as u16),
-                    &mut navigate,
-                );
+            KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::Char('j' | 'k')
+            | KeyCode::PageUp
+            | KeyCode::PageDown => {
+                self.move_in_list(key, false, navigate);
             }
-            KeyCode::Up | KeyCode::Char('k')
-                if self.offset > 0 && self.table.selected() == Some(0) =>
-            {
-                self.navigate(
-                    SessionsNavigation::Page(self.offset.saturating_sub(PAGE_SIZE as u16)),
-                    &mut navigate,
-                );
-            }
-            KeyCode::Down | KeyCode::Char('j') => self.step(true),
-            KeyCode::Up | KeyCode::Char('k') => self.step(false),
             KeyCode::Char('s') => self.save(),
             KeyCode::Char('r') if self.ready => {
                 if let Some((id, revision)) = self.saved.clone() {
@@ -250,30 +271,6 @@ impl SessionsPanel {
                         SessionsNavigation::Locate(SessionViewTarget { id, revision }),
                         &mut navigate,
                     );
-                }
-            }
-            KeyCode::PageDown if self.can_page_down() => {
-                self.navigate(
-                    SessionsNavigation::Page(self.offset + PAGE_SIZE as u16),
-                    &mut navigate,
-                );
-            }
-            KeyCode::PageUp if self.offset > 0 => {
-                self.navigate(
-                    SessionsNavigation::Page(self.offset.saturating_sub(PAGE_SIZE as u16)),
-                    &mut navigate,
-                );
-            }
-            KeyCode::PageUp | KeyCode::PageDown if self.ready && !self.viewport.is_empty() => {
-                let visible = usize::from(self.viewport.height);
-                if let Some(next) = crate::scroll::position(
-                    key,
-                    self.table.selected().unwrap_or(self.table.offset()),
-                    self.rows.len().saturating_sub(1),
-                    visible,
-                ) {
-                    self.first.step(key, self.rows.len(), visible);
-                    self.select(next);
                 }
             }
             _ => {}

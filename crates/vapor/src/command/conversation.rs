@@ -223,21 +223,21 @@ async fn tabs(request: &Request, client: &VaporClient) -> Option<Answer> {
         Request::Post {
             project,
             thread,
-            post,
+            start,
         } => {
-            let start = vapor_proto::ForumPageCursor {
-                post: post.clone(),
-                offset: 0,
-            };
             return client
-                .forum_page_at(project, Some(thread), Some(&start))
+                .forum_page_at(project, Some(thread), Some(start))
                 .await
                 .ok()
                 .map(Answer::Forum);
         }
-        Request::Forum { project, thread } => {
+        Request::Forum {
+            project,
+            thread,
+            start,
+        } => {
             return client
-                .forum_page(project, thread.as_deref())
+                .forum_page_at(project, thread.as_deref(), start.as_ref())
                 .await
                 .ok()
                 .map(Answer::Forum);
