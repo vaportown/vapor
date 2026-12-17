@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "I compared all four releaseTargets and Trail with the guide and runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed at each cap and failed at one byte over for each image, total and Trail. Both release_limits tests passed. CI 49937595510 measured 30,409,088 bytes for the x86-64 musl total. After #570, CI 49944228448 measured GNU, Apple and musl images of 21,249,192, 16,262,960 and 22,557,760 bytes. The repository script updated only exceeded caps.",
-    "fingerprint": "61482167889700b69fd8830f25fb0ffa23447e422b1dd44633032e504f48a819"
+    "evidence": "I compared all four releaseTargets and Trail with the guide and runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed at each cap and failed at one byte over for each image, total and Trail. Both release_limits tests passed. CI 49937595510 measured 30,409,088 bytes for the x86-64 musl total. After #570, CI 49944228448 measured GNU, Apple and musl images of 21,249,192, 16,262,960 and 22,557,760 bytes. CI 49953036345 measured 22,027,024 bytes for the Apple silicon native total. The repository script updated only exceeded caps.",
+    "fingerprint": "5df8f74c603c8ab9bd6c0e75ff29d4e3e619b9bbc56950e4fb8fb2fec83cd005"
   },
   "release.shares": {
     "assessment": "supported",
@@ -554,8 +554,8 @@
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On 0.7.47 the spawn tests used the session directory for each provider. The terminal replay kept the original client after a repeated offer. The parked session moved once at reset and once in a separate test when a harness joined before the timer. In isolated CLI replays, a new harness took over after 22.2 seconds. A harness with restored capacity took over after 23.9 seconds. Each run sent one recap and one follow-up. A failed lookup kept the previous snapshot. A keypress left the original in place when capacity returned.",
-    "fingerprint": "9f22c55ff8e640315acd2c85901a6021939cb8994ca58e597923038e51e2ad19"
+    "evidence": "For 0.7.47 I compared the three spawn directories and replayed a repeated lease, a reset and a new harness. A harness added between the failed lease and the wait notice used to be missed. Capturing the pool before selection made that case and an arrival after the notice switch once, keeping the pane. An unchanged pool and a failed lookup preserved the last sample. A 23-second test socket outage left the original running. After restoration and new capacity the session sent one recap and one follow-up.",
+    "fingerprint": "cf2377989a884f6b2956ebb23961d540637552d7e98e84bd4c6c7c7bb099ed07"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -566,14 +566,14 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "In the 0.7.47 recovery patch I compared the screen and log parsers with the guide and replayed the quota cases. The wrapped Antigravity refusal with an empty editor switched. A draft, a quote and a log without the screen were insufficient. The Claude Code limit menu and the complete Codex picker switched. A live question blocked an otherwise verified refusal.",
-    "fingerprint": "3307b1606203c9b5b5ddc5a9c03bfd3a2340606860ea494f9084fff310ce2de0"
+    "evidence": "In the 0.7.47 recovery patch I compared the screen and log parsers with the guide. The wrapped Antigravity refusal with an empty editor switched. A draft, a quote and a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup banner, an immediate limit after Enter and a partially drawn menu. A submitted request switched. Down kept the original client with a replacement already ready or added later.",
+    "fingerprint": "e75214ddf74d729e5ba90df4835347a5c20464f9f34231feacd093fbb813fa08"
   },
   "routing.threshold": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "crates/vapor-core/src/ranking.rs, proofs/VaporProofs/Ranking.lean; cargo test -p vapor --lib readme_claude_launch (passed), cargo test -p vapor-core (326 passed), proofs/check.sh (passed): 90% 5-hour demotion and 80% weekly Frontier thresholds are unchanged.",
-    "fingerprint": "5e0d01dd135455d9b2412b5cf55eecf122700dd4c557917c7f1d6faadbbf84ce"
+    "date": "2026-12-17",
+    "evidence": "I traced the 0.7.47 lease request to default and Mission routing. The readme_claude_launch test and ranking and lease properties passed. At 89% A won and at 90% B won on both strategies. With a 10-fuel reserve B took Frontier at 79% weekly use and A took it at 80%. With the default reserve the latter case chose B on Standard.",
+    "fingerprint": "0806d51605603739b38ebd939216079400ad3ea433c0f6218beeefeb9856883b"
   },
   "session.continuation": {
     "assessment": "supported",

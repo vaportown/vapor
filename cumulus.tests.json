@@ -3922,6 +3922,20 @@
       "expect": ["rotation.pane"],
       "expectBroken": ["rotation.pane"]
     },
+    "rotation.pane-before-lease": {
+      "path": "crates/vapor/src/swap/availability.rs",
+      "before": "Ok(accounts) => *before = Snapshot { accounts, at },",
+      "after": "Ok(_) => (),",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.signals-split-input": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "ProviderKind::Claude => limit_input.map(|first| first.selection),",
+      "after": "ProviderKind::Claude => None,",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
     "rotation.pane-wake": {
       "path": "crates/vapor/src/swap.rs",
       "before": "|| waiting.watch.changed(now, &self, &active.account)",

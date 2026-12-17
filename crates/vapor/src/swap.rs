@@ -366,6 +366,9 @@ struct InputProgress {
     /// Replies from the terminal cannot change the person's menu selection.
     selections_read: AtomicU64,
     selections_flushed: AtomicU64,
+    /// An actual submitted draft starts a new turn even if the client
+    /// refuses it without showing a spinner.
+    submitted_selection: AtomicU64,
 }
 
 struct HostInput {
@@ -631,6 +634,16 @@ impl MenuSelection<'_> {
         self.router.input.selections_read.load(Ordering::SeqCst) == self.generation
     }
 
+    /// A startup banner can precede an immediate refusal. The client's
+    /// menu can only own keys after the request that triggered it. Never
+    /// credit a submit that raced the display of this frame.
+    fn limit_start(self, menu_start: Option<u64>) -> u64 {
+        let submitted = self.router.input.submitted_selection.load(Ordering::SeqCst);
+        menu_start
+            .unwrap_or(self.generation)
+            .max(submitted.min(self.generation))
+    }
+
     /// The worker may outlive the child. Keep only its input counters.
     fn while_current<P: Fn() -> bool>(self, pending: P) -> impl Fn() -> bool + use<P> {
         let input = Arc::clone(&self.router.input);
@@ -710,11 +723,13 @@ impl InputRouter {
         if bytes.is_empty() {
             return;
         }
+        let mut submitted = false;
         if input.from_person {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
             if let Ok(mut keys) = self.keys.lock() {
                 let read = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
+                submitted = read.submits > 0 && matches!(bytes.last(), Some(b'\r' | b'\n'));
                 self.enters.fetch_add(read.submits, Ordering::Relaxed);
                 if read.new_resets > 0 {
                     self.new_resets
@@ -734,6 +749,12 @@ impl InputRouter {
             && writer.flush().is_ok()
         {
             if input.from_person {
+                // The single input writer publishes the submission first.
+                // Readers clamp it to the generation they saw before display.
+                if submitted {
+                    let next = self.input.selections_flushed.load(Ordering::SeqCst) + 1;
+                    self.input.submitted_selection.store(next, Ordering::SeqCst);
+                }
                 self.input.selections_flushed.fetch_add(1, Ordering::SeqCst);
             }
             self.input.flushed.fetch_add(1, Ordering::SeqCst);
@@ -3210,51 +3231,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .collect()
     }
 
-    /// Keep the earliest known reset as a fallback while looking for newly
-    /// available capacity. Use the same snapshot for both decisions.
-    fn park_at_limit(
-        &self,
-        active: &AccountRecord,
-        images: bool,
-        generation: u64,
-    ) -> (Park, Duration) {
-        let current = &active.id;
-        let now = now_secs();
-        let pace = self.config.pace;
-        let mut soonest: Option<u64> = None;
-        let mut consider = |at: u64| {
-            if at > now {
-                soonest = Some(soonest.map_or(at, |s| s.min(at)));
-            }
-        };
-        for (id, until) in self.limited.borrow().iter() {
-            if id != current {
-                consider(*until);
-            }
-        }
-        let accounts = self.transport.list_accounts().unwrap_or_default();
-        for account in accounts.iter().filter(|a| &a.id != current) {
-            if account.provider != active.provider && !self.config.allow_cross_provider {
-                continue;
-            }
-            match &account.readiness {
-                AccountReadiness::Limited {
-                    resets_at_secs: Some(at),
-                    ..
-                } => consider(*at),
-                AccountReadiness::Ready => {
-                    if let Some(at) = limit_lifts_at(account, now) {
-                        consider(at);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let wait = rewalk_delay(soonest.map(|at| Duration::from_secs(at - now)), pace);
-        let watch = availability::Watch::new(self, active, images, &accounts);
-        (Park::new(Instant::now() + wait, generation, watch), wait)
-    }
-
     /// Attaches a source the session polls to follow host terminal resizes.
     pub fn with_size_source<F>(mut self, f: F) -> Self
     where
@@ -3584,7 +3560,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .filter(|id| id != &item.account)
                 .collect();
         }
-        let initial_lease = self.acquire(initial_req, true)?.ok_or_else(|| {
+        let initial_lease = self.acquire(initial_req, None)?.ok_or_else(|| {
             let mut accounts = self.transport.list_accounts().unwrap_or_default();
             let signed_out = self.signed_out_claude.borrow();
             for account in &mut accounts {
@@ -3922,7 +3898,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if limit_reason.is_some() {
                         // The first part of a split menu may already accept input before
                         // it is recognized. Fence from the last complete working frame.
-                        limit_input.get_or_insert(last_work_input);
+                        limit_input.get_or_insert(LimitInput {
+                            keys: last_work_input,
+                            selection: before_selection.limit_start(approver.menu_input_start()),
+                        });
                     }
                     // A complete quota screen replaces any permission request, even
                     // when Vapor cannot switch to another client.
@@ -4073,10 +4052,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 });
                 limit.enters_at = router.enters() + active.enters_written.get();
             }
-            let untouched = limit.codex_limit.is_none_or(|first| {
-                first.generation == selection.generation
-                    && selection.current()
-                    && !router.has_draft()
+            // A person may already have pressed Down on a split Claude
+            // menu. Its first selection predates both the lease and the
+            // final redraw. Preserve it even if the choice is repainted.
+            let first_choice = match active.provider {
+                ProviderKind::Claude => limit_input.map(|first| first.selection),
+                ProviderKind::Codex => limit.codex_limit.map(|first| first.generation),
+                ProviderKind::Antigravity => None,
+            };
+            let untouched = first_choice.is_none_or(|first| {
+                first == selection.generation && selection.current() && !router.has_draft()
             });
             // If newer work invalidated a refusal, a fresh structured
             // failure can still confirm another limit on the same screen.
@@ -4105,9 +4090,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // Track input from the first partial menu through clears, not
             // just from the frame that finally shows all choices.
-            let first = approver
-                .menu_input_start()
-                .unwrap_or(before_selection.generation);
+            let first = before_selection.limit_start(approver.menu_input_start());
             let warning_settled = match WarningSelection::observe(
                 &mut warning_selection,
                 &view,
@@ -4510,6 +4493,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.note_limited(&active.account);
                 }
 
+                // A limit callback can itself give the person time to respond.
+                if !selection.current() {
+                    continue;
+                }
+
                 // Ensure OSC 7501 blocked is emitted before transitioning to rotation.
                 emit_osc_force(
                     &mut host_out,
@@ -4532,7 +4520,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 let enters_before = router.enters() + active.enters_written.get();
                 let input_before_walk = input_at_detection;
-                let (outcome, delivery) = self.drive_rotation_effects(
+                let (outcome, delivery, before_lease) = self.drive_rotation_effects(
                     effects,
                     &mut rotation,
                     &mut active,
@@ -4702,8 +4690,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         suppressed_limit_epoch = None;
                     } else if still_at_limit {
                         let images = rotation.queued_prompts().iter().any(|p| p.has_images);
-                        let (waiting, wait) =
-                            self.park_at_limit(&active.account, images, selection.generation);
+                        let (waiting, wait) = self.park_at_limit(
+                            &active.account,
+                            images,
+                            selection.generation,
+                            &before_lease,
+                        );
                         park = Some(waiting);
                         let notice = rotation_wait_notice(wait, &self.switch_misses.borrow());
                         host_out
@@ -4809,7 +4801,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if let Some(p) = park.as_mut()
                 && !p.answered
                 && active.provider == ProviderKind::Claude
-                && let Some(input_generation) = limit_input
+                && let Some(LimitInput {
+                    keys: input_generation,
+                    ..
+                }) = limit_input
             {
                 let pace = self.config.pace;
                 if !router.input_current(input_generation) || p.keys >= PARK_KEYS {
@@ -5887,7 +5882,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         handoff_receipts: &mut Vec<HandoffReceipt>,
         router: &InputRouter,
         evidence: WalkEvidence<'_>,
-    ) -> Result<(WalkOutcome, SwitchDelivery), String> {
+    ) -> Result<(WalkOutcome, SwitchDelivery, availability::Snapshot), String> {
+        let mut before_lease = availability::Snapshot::default();
         let mut delivered = SwitchDelivery::Other;
         let mut staged = None;
         let mut timing = self.health.switching(evidence.input_at_detection);
@@ -5959,7 +5955,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
 
                     self.signed_out_claude.borrow_mut().clear();
-                    let leased = self.acquire(req, false);
+                    let leased = self.acquire(req, Some(&mut before_lease));
                     for id in self.signed_out_claude.borrow_mut().drain(..) {
                         if !walk_signed_out.contains(&id) {
                             walk_signed_out.push(id);
@@ -6514,7 +6510,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             timing.failed();
         }
         timing.finish(&outcome);
-        Ok((outcome, delivered))
+        Ok((outcome, delivered, before_lease))
     }
 
     fn is_claude_signed_out(&self, account: &AccountRecord, initial: bool) -> bool {
@@ -6569,12 +6565,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn acquire(
         &self,
         mut req: AcquireLeaseRequest,
-        initial: bool,
+        replacement: Option<&mut availability::Snapshot>,
     ) -> Result<Option<vapor_proto::Lease>, String> {
+        let initial = replacement.is_none();
+        let mut launch = availability::Snapshot::default();
+        let before = replacement.unwrap_or(&mut launch);
         let mut checked: Vec<AccountId> = Vec::new();
         loop {
+            self.sample_for_lease(&req, initial, before)?;
             let prior_route = self.mission_route.borrow().clone();
-            let Some(lease) = self.acquire_once(req.clone())? else {
+            let Some(lease) = self.acquire_once(req.clone(), &before.accounts)? else {
                 return Ok(None);
             };
             if lease.provider != ProviderKind::Claude {
@@ -6609,9 +6609,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    fn acquire_once(&self, req: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
+    fn acquire_once(
+        &self,
+        req: AcquireLeaseRequest,
+        accounts: &[AccountRecord],
+    ) -> Result<Option<vapor_proto::Lease>, String> {
         let Some(class) = self.config.mission_class else {
-            return self.acquire_provider_default(req);
+            return self.acquire_provider_default(req, accounts);
         };
         if !self.config.extra_args.is_empty() {
             return Err(
@@ -6621,7 +6625,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or("Cannot locate Mission routing preferences")?;
-        let accounts = self.transport.list_accounts()?;
         let install = vapor_providers::host_identity::load_host_id(&home);
         let hostname = vapor_providers::host_identity::local_hostname();
         let now = now_secs();
@@ -6715,6 +6718,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn acquire_provider_default(
         &self,
         mut req: AcquireLeaseRequest,
+        accounts: &[AccountRecord],
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
 
@@ -6728,16 +6732,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let client_picks_model = req.provider != ProviderKind::Claude
                 || (self.config.model.is_none() && !claude::picks_model(&self.config.extra_args));
             let mut capped_family = Vec::new();
-            for account in self.transport.list_accounts()? {
+            for account in accounts {
                 if account.provider != ProviderKind::Claude
                     || req.exclude_accounts.contains(&account.id)
                 {
                     continue;
                 }
-                if account_limit(&account, now) {
-                    req.exclude_accounts.push(account.id);
-                } else if client_picks_model && model_limit(&account, None, now) {
-                    capped_family.push(account.id);
+                if account_limit(account, now) {
+                    req.exclude_accounts.push(account.id.clone());
+                } else if client_picks_model && model_limit(account, None, now) {
+                    capped_family.push(account.id.clone());
                 }
             }
             if !capped_family.is_empty() {
@@ -8919,6 +8923,14 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+/// The pre-menu input fences have different units. Terminal reports
+/// invalidate an automatic keystroke but cannot change a menu choice.
+#[derive(Clone, Copy)]
+struct LimitInput {
+    keys: u64,
+    selection: u64,
 }
 
 /// Remember when the refusal or picker first appeared across writer
@@ -13604,7 +13616,7 @@ mod tests {
             let before = active.account.id.clone();
             let mut host = Vec::new();
             let mut last_status = None;
-            let (outcome, _) = runner
+            let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
                     &mut rotation,
@@ -13819,7 +13831,7 @@ mod tests {
             let mut receipts = Vec::new();
             let mut host = Vec::new();
             let mut last_status = None;
-            let (outcome, _) = runner
+            let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
                     &mut rotation,
@@ -14018,7 +14030,7 @@ mod tests {
             let mut receipts = Vec::new();
             let mut host = Vec::new();
             let mut last_status = None;
-            let (outcome, _) = runner
+            let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
                     &mut rotation,
@@ -15240,7 +15252,7 @@ mod tests {
                 observed_cb.lock().unwrap().push(id.clone());
             });
 
-        let lease = runner.acquire(req, true).unwrap().unwrap();
+        let lease = runner.acquire(req, None).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:third".into()));
         let reported = observed.lock().unwrap().clone();
         assert!(reported.contains(&AccountId("claude:first".into())));
@@ -15334,7 +15346,7 @@ mod tests {
             ttl_secs: 60,
         };
         let runner = PtySessionRunner::new(config, make_store()).with_claude_auth_check(|_| None);
-        let lease = runner.acquire(req.clone(), true).unwrap().unwrap();
+        let lease = runner.acquire(req.clone(), None).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:only".into()));
         runner.transport.release_lease(lease.token).unwrap();
 
@@ -15343,7 +15355,7 @@ mod tests {
         auth_cfg.extra_args = vec!["auth".into(), "login".into()];
         let auth_runner =
             PtySessionRunner::new(auth_cfg, make_store()).with_claude_auth_check(|_| Some(false));
-        let lease = auth_runner.acquire(req, true).unwrap().unwrap();
+        let lease = auth_runner.acquire(req, None).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:only".into()));
     }
 
@@ -15371,7 +15383,10 @@ mod tests {
         };
         let runner = PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(false));
 
-        let lease = runner.acquire(req, false).unwrap().unwrap();
+        let lease = runner
+            .acquire(req, Some(&mut Default::default()))
+            .unwrap()
+            .unwrap();
         assert_eq!(lease.account_id, AccountId("codex:backup".into()));
         assert_eq!(lease.provider, ProviderKind::Codex);
         assert_eq!(runner.transport.snapshot().unwrap().leases.len(), 1);
@@ -15432,7 +15447,7 @@ mod tests {
         };
         let runner =
             PtySessionRunner::new(config, transport).with_claude_auth_check(|_| Some(false));
-        assert!(runner.acquire(req, true).unwrap().is_none());
+        assert!(runner.acquire(req, None).unwrap().is_none());
         assert_eq!(
             runner.transport.released.lock().unwrap().as_slice(),
             &[LeaseToken(7), LeaseToken(7)]
@@ -15538,7 +15553,7 @@ exit 1
         let runner = PtySessionRunner::new(config, store);
 
         // Initial routed acquire selects claude:first and records mission_route.
-        let initial = runner.acquire(initial_req.clone(), true).unwrap().unwrap();
+        let initial = runner.acquire(initial_req.clone(), None).unwrap().unwrap();
         assert_eq!(initial.account_id, AccountId("claude:first".into()));
         let initial_route = runner.mission_route.borrow().clone().unwrap();
 
@@ -15554,14 +15569,24 @@ exit 1
         rotate_req
             .exclude_accounts
             .push(AccountId("claude:first".into()));
-        assert!(runner.acquire(rotate_req.clone(), false).unwrap().is_none());
+        assert!(
+            runner
+                .acquire(rotate_req.clone(), Some(&mut Default::default()))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             runner.mission_route.borrow().as_ref(),
             Some(&initial_route),
             "exhausted rotation must not clear mission_route"
         );
         // A follow-up rewalk with allow_cross_provider=false must still stay off agy:other.
-        assert!(runner.acquire(rotate_req, false).unwrap().is_none());
+        assert!(
+            runner
+                .acquire(rotate_req, Some(&mut Default::default()))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(runner.mission_route.borrow().as_ref(), Some(&initial_route));
     }
 
@@ -15721,7 +15746,7 @@ exit 1
         };
         let runner = PtySessionRunner::new(config, store);
         let acquire = |request| {
-            runner.acquire(request, true).unwrap().map(|lease| {
+            runner.acquire(request, None).unwrap().map(|lease| {
                 runner.transport.release_lease(lease.token).unwrap();
                 lease.account_id
             })
@@ -17236,10 +17261,7 @@ esac
             has_queued_images: false,
             ttl_secs: 60,
         };
-        let lease = runner
-            .acquire_provider_default(req.clone())
-            .unwrap()
-            .unwrap();
+        let lease = runner.acquire(req.clone(), None).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:c".into()));
         // A session that picks its model is still kept off the full all-model meter.
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
@@ -17252,7 +17274,7 @@ esac
             .upsert_account(metered("claude:b", &dir.join("b"), full(5_100, 10_000)))
             .unwrap();
         let runner = PtySessionRunner::new(config, store);
-        let lease = runner.acquire_provider_default(req).unwrap().unwrap();
+        let lease = runner.acquire(req, None).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:b".into()));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -17310,7 +17332,7 @@ esac
             has_queued_images: false,
             ttl_secs: 60,
         };
-        let lease = runner.acquire_provider_default(req).unwrap().unwrap();
+        let lease = runner.acquire(req, None).unwrap().unwrap();
         assert_eq!(lease.account_id, AccountId("claude:room".into()));
         let _ = fs::remove_dir_all(&dir);
     }

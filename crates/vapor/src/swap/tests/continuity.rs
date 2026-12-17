@@ -7,6 +7,49 @@ use super::*;
 
 // spec[verify session.rotation.at-limit]
 #[test]
+fn only_a_flushed_submission_advances_the_limit_menu_boundary() {
+    let router = InputRouter::new(Arc::new(Mutex::new(Box::new(std::io::sink()))));
+    let old = router.selection();
+    router.forward(b"run checks");
+    assert_eq!(router.selection().limit_start(Some(0)), 0);
+    router.forward(b"\r");
+    let sent = router.selection();
+    assert_eq!(sent.limit_start(Some(0)), 2);
+    assert_eq!(old.limit_start(Some(0)), 0);
+    assert!(!old.current());
+    router.forward(b"\x1b[B");
+    assert_eq!(router.selection().limit_start(Some(0)), 2);
+    assert!(!sent.current());
+    router.set_at_limit(true);
+    router.forward(b"2\r");
+    assert_eq!(router.selection().limit_start(Some(0)), 2);
+    router.set_at_limit(false);
+    router.forward(b"fix\r\x1b[B");
+    assert_eq!(router.selection().limit_start(Some(0)), 2);
+    router.forward(b"one more\r");
+    assert_eq!(router.selection().limit_start(Some(0)), 6);
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_failed_write_never_counts_as_a_submission_for_limit_navigation() {
+    struct Refuse;
+    impl Write for Refuse {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let router = InputRouter::new(Arc::new(Mutex::new(Box::new(Refuse))));
+    router.forward(b"run checks\r");
+    assert_eq!(router.selection().limit_start(Some(0)), 0);
+    assert!(!router.selection().current());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
 fn picker_settle_excludes_gaps_and_preserves_navigation_through_a_split_frame() {
     let start = Instant::now();
     let mut pending = None;

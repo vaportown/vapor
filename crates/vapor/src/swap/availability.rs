@@ -9,6 +9,84 @@ use super::*;
 
 type Ready = BTreeMap<AccountId, (u32, u32)>;
 
+/// The last list consulted before a lease request. The time matters if
+/// a meter resets while a replacement is still starting.
+#[derive(Default)]
+pub(super) struct Snapshot {
+    pub(super) accounts: Vec<AccountRecord>,
+    pub(super) at: u64,
+}
+
+impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    pub(super) fn sample_for_lease(
+        &self,
+        req: &AcquireLeaseRequest,
+        initial: bool,
+        before: &mut Snapshot,
+    ) -> Result<(), String> {
+        // Sample before asking for a lease. An arrival between a failed
+        // request and the wait notice must be new to the next check.
+        // Reuse the same list for Mission and Claude routing.
+        let needs_list = self.config.mission_class.is_some()
+            || req.provider == ProviderKind::Claude
+            || req.allow_cross_provider;
+        if needs_list || !initial {
+            let at = now_secs();
+            match self.transport.list_accounts() {
+                Ok(accounts) => *before = Snapshot { accounts, at },
+                Err(err) if needs_list => return Err(err),
+                Err(_) => {} // Only the availability check needed this list.
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the earliest known reset as a fallback while looking for newly
+    /// available capacity. Use the same snapshot for both decisions.
+    pub(super) fn park_at_limit(
+        &self,
+        active: &AccountRecord,
+        images: bool,
+        generation: u64,
+        before: &Snapshot,
+    ) -> (Park, Duration) {
+        let current = &active.id;
+        let now = now_secs();
+        let pace = self.config.pace;
+        let mut soonest: Option<u64> = None;
+        let mut consider = |at: u64| {
+            if at > now {
+                soonest = Some(soonest.map_or(at, |s| s.min(at)));
+            }
+        };
+        for (id, until) in self.limited.borrow().iter() {
+            if id != current {
+                consider(*until);
+            }
+        }
+        for account in before.accounts.iter().filter(|a| &a.id != current) {
+            if account.provider != active.provider && !self.config.allow_cross_provider {
+                continue;
+            }
+            match &account.readiness {
+                AccountReadiness::Limited {
+                    resets_at_secs: Some(at),
+                    ..
+                } => consider(*at),
+                AccountReadiness::Ready => {
+                    if let Some(at) = limit_lifts_at(account, now) {
+                        consider(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let wait = rewalk_delay(soonest.map(|at| Duration::from_secs(at - now)), pace);
+        let watch = Watch::new(self, active, images, before);
+        (Park::new(Instant::now() + wait, generation, watch), wait)
+    }
+}
+
 pub(super) struct Watch {
     ready: Ready,
     next: Instant,
@@ -21,10 +99,10 @@ impl Watch {
         runner: &PtySessionRunner<T>,
         current: &AccountRecord,
         images: bool,
-        accounts: &[AccountRecord],
+        before: &Snapshot,
     ) -> Self {
         Self {
-            ready: eligible(runner, current, images, accounts),
+            ready: eligible(runner, current, images, &before.accounts, before.at),
             next: Instant::now() + interval(runner.config.pace),
             pending: None,
             images,
@@ -49,7 +127,13 @@ impl Watch {
             // A failed read must not manufacture an empty pool followed by
             // a recovery. Keep the last successful snapshot until the next one.
             return result.is_ok_and(|accounts| {
-                self.update(eligible(runner, current, self.images, &accounts))
+                self.update(eligible(
+                    runner,
+                    current,
+                    self.images,
+                    &accounts,
+                    now_secs(),
+                ))
             });
         }
         if now >= self.next {
@@ -91,8 +175,8 @@ fn eligible<T: PoolTransport + 'static>(
     current: &AccountRecord,
     images: bool,
     accounts: &[AccountRecord],
+    now: u64,
 ) -> Ready {
-    let now = now_secs();
     let excluded = runner.still_limited(now);
     accounts
         .iter()
@@ -116,7 +200,7 @@ fn eligible<T: PoolTransport + 'static>(
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::LocalPoolStore;
@@ -157,14 +241,14 @@ mod tests {
             signed_out,
             refused,
         ];
-        assert!(eligible(&runner, &current, true, &pool).is_empty());
+        assert!(eligible(&runner, &current, true, &pool, now_secs()).is_empty());
         assert_eq!(
-            eligible(&runner, &current, false, &pool),
+            eligible(&runner, &current, false, &pool, now_secs()),
             Ready::from([(AccountId("d".into()), (0, 0))])
         );
         runner.config.allow_cross_provider = true;
         assert_eq!(
-            eligible(&runner, &current, true, &pool),
+            eligible(&runner, &current, true, &pool, now_secs()),
             Ready::from([(AccountId("b".into()), (0, 0))])
         );
     }
@@ -173,7 +257,7 @@ mod tests {
     fn unchanged_or_busier_accounts_do_not_cause_repeated_launches() {
         let runner = runner();
         let a = account("a");
-        let mut watch = Watch::new(&runner, &a, false, &[]);
+        let mut watch = Watch::new(&runner, &a, false, &Snapshot::default());
         let ready = |n, f| Ready::from([(AccountId("b".into()), (n, f))]);
         assert!(watch.update(ready(1, 0)));
         assert!(!watch.update(ready(1, 0)));
@@ -189,8 +273,11 @@ mod tests {
         let runner = runner();
         let a = account("a");
         let b = account("b");
-        runner.transport.upsert_account(b.clone()).unwrap();
-        let (mut park, wait) = runner.park_at_limit(&a, false, 7);
+        let before = Snapshot {
+            accounts: vec![b.clone()],
+            at: now_secs(),
+        };
+        let (mut park, wait) = runner.park_at_limit(&a, false, 7, &before);
         assert_eq!(wait, runner.config.pace.rewalk_unknown);
         let deadline = park.rewalk_at;
         let now = park.watch.next;

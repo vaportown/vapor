@@ -5215,14 +5215,44 @@ printf x >> attempts"#,
     }
 
     fn real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried() {
-        limit_menu_yields_to_input(false);
+        limit_menu_yields_to_input(false, false);
     }
 
     fn real_pty_limit_menu_yields_to_input_during_a_split_redraw() {
-        limit_menu_yields_to_input(true);
+        limit_menu_yields_to_input(true, false);
     }
 
-    fn limit_menu_yields_to_input(split: bool) {
+    fn real_pty_limit_menu_yields_to_input_with_an_available_replacement() {
+        limit_menu_yields_to_input(true, true);
+    }
+
+    struct AddAfterNotice {
+        trigger: &'static str,
+        screen: SharedBuf,
+        client: vapor::client::VaporClient,
+        spare: Option<AccountRecord>,
+    }
+    impl Write for AddAfterNotice {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let written = self.screen.write(bytes)?;
+            if self.spare.is_some()
+                && self.screen.as_string().contains(self.trigger)
+                && let Some(spare) = self.spare.take()
+            {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(self.client.upsert_account(&spare))
+                    .unwrap();
+            }
+            Ok(written)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn limit_menu_yields_to_input(split: bool, ready: bool) {
         let dir = unique_temp_dir("limit-input");
         let menu = weekly_limit_menu(2);
         let (first, rest) = if split {
@@ -5245,7 +5275,7 @@ printf x >> attempts"#,
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 5\ncat '{menu}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 30\ncat '{menu}'\n\
                  key=$(dd bs=3 count=1 2>/dev/null)\n\
                  [ \"$key\" = \"$(printf '\\033[B')\" ] || exit 2\n\
                  : > '{received}'\ncat '{rest}'\n\
@@ -5258,9 +5288,24 @@ printf x >> attempts"#,
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &dir))
             .unwrap();
+        let spare = make_claude_account("claude:b", "B", &dir.join("b"));
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let second = dir.join("spare.sh");
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nexit 0\n"
+            ),
+        );
+        if ready {
+            store.upsert_account(spare.clone()).unwrap();
+        }
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-limit-input".into());
         config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
         config.handoff_dir = dir.join("handoffs");
         let (host_tx, host_rx) = std::sync::mpsc::channel();
         let host = SharedBuf::default();
@@ -5276,9 +5321,21 @@ printf x >> attempts"#,
                 host_tx.send(b"\x1b[B".to_vec()).unwrap();
             })
         });
-        let result = PtySessionRunner::new(config, store)
-            .with_spawn_customizer(move |_, mut spec| {
-                spec.program = script.to_string_lossy().into_owned();
+        let client = vapor::client::VaporClient::standalone(store);
+        let output = AddAfterNotice {
+            trigger: "No harness has capacity",
+            screen: host.clone(),
+            client: client.clone(),
+            spare: (!ready).then_some(spare),
+        };
+        let result = PtySessionRunner::new(config, client)
+            .with_spawn_customizer(move |account, mut spec| {
+                let path = if account.id.0 == "claude:a" {
+                    &script
+                } else {
+                    &second
+                };
+                spec.program = path.to_string_lossy().into_owned();
                 spec
             })
             .with_event_callback(move |event| {
@@ -5294,11 +5351,13 @@ printf x >> attempts"#,
                     }
                 }
             })
-            .run_with_writer(host.clone(), Some(host_rx))
+            .run_with_writer(output, Some(host_rx))
             .unwrap();
         if let Some(input) = input {
             input.join().unwrap();
         }
+        assert_eq!(result.active_account_id, AccountId("claude:a".into()));
+        assert!(result.handoff_receipts.is_empty());
         assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
     }
 
@@ -5387,33 +5446,99 @@ printf x >> attempts"#,
         );
     }
 
-    /// Add a harness only after the terminal announces it is waiting.
-    /// There is no known reset and the fallback delay exceeds the watchdog.
-    fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
-        struct AddAfterNotice {
-            screen: SharedBuf,
-            client: vapor::client::VaporClient,
-            spare: Option<AccountRecord>,
+    /// A startup message may look like the beginning of a menu. The next
+    /// drafted turn can reach a limit before the first working frame.
+    fn real_pty_codex_warning_after_a_submitted_turn_without_a_spinner() {
+        immediate_limit(
+            ProviderKind::Codex,
+            samples::CODEX_IDLE,
+            samples::CODEX_RATE_WARNING,
+        );
+    }
+
+    fn real_pty_claude_menu_after_a_submitted_turn_without_a_spinner() {
+        immediate_limit(
+            ProviderKind::Claude,
+            samples::CLAUDE_IDLE,
+            samples::CLAUDE_LIMIT_MENU,
+        );
+    }
+
+    fn immediate_limit(provider: ProviderKind, prompt: &str, refusal: &str) {
+        let dir = unique_temp_dir("immediate-limit");
+        let store = LocalPoolStore::in_memory();
+        for id in ["a", "b"] {
+            let mut harness = make_claude_account(id, id, &dir.join(id));
+            harness.provider = provider;
+            store.upsert_account(harness).unwrap();
         }
-        impl Write for AddAfterNotice {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                let written = self.screen.write(bytes)?;
-                if self.spare.is_some()
-                    && self.screen.as_string().contains("No harness has capacity")
-                    && let Some(spare) = self.spare.take()
-                {
-                    tokio::runtime::Builder::new_current_thread()
-                        .build()
-                        .unwrap()
-                        .block_on(self.client.upsert_account(&spare))
-                        .unwrap();
+        let idle = frame_file(&dir, "idle", prompt);
+        let limit = frame_file(&dir, "limit", refusal);
+        let a = dir.join("limited");
+        let b = dir.join("ready");
+        write_executable_script(
+            &a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\nprintf '\\033[2J\\033[HStarting\\033]0;STARTUP\\007'\n\
+             n=0\nwhile [ ! -f 'start.ok' ]; do n=$((n+1)); [ $n -lt 500 ] || exit 2; sleep 0.01; done\ncat '{idle}'\n\
+             printf '\\033]0;ENTER_PROMPT\\007'\nIFS= read -r line || exit 3\n\
+             [ \"$line\" = 'Check both builds' ] || exit 4\ncat '{limit}'\nsleep 12\nexit 5\n"
+            ),
+        );
+        write_executable_script(
+            &b,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\nIFS= read -r line || exit 3\n\
+             printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
+            ),
+        );
+        let start = dir.join("start.ok");
+        let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        let host = SharedBuf::default();
+        let screen = host.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            let wait = |marker| {
+                while !screen.as_string().contains(marker) {
+                    assert!(std::time::Instant::now() < deadline, "missing {marker}");
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                Ok(written)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
+            };
+            wait("STARTUP");
+            fs::write(start, b"go\n").unwrap();
+            wait("ENTER_PROMPT");
+            tx.send(b"Check both builds\r".to_vec()).unwrap();
+        });
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |harness, mut spec| {
+                let path = if harness.id.0 == "a" { &a } else { &b };
+                spec.program = path.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host.clone(), Some(rx))
+            .unwrap();
+        input.join().unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", host.as_string());
+        assert_eq!(outcome.active_account_id, AccountId("b".into()));
+        assert_eq!(outcome.handoff_receipts.len(), 1);
+        assert_eq!(host.as_string().matches("RECEIVED_HANDOFF").count(), 1);
+    }
+
+    fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
+        check_new_capacity("No harness has capacity");
+    }
+
+    /// The failed lease and the wait notice are separate. A new harness
+    /// in that gap was never considered by the failed search.
+    fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
+        check_new_capacity("No other harness is available");
+    }
+
+    /// There is no known reset and the fallback delay exceeds the watchdog.
+    fn check_new_capacity(trigger: &'static str) {
         let dir = unique_temp_dir("park-added");
         let store = LocalPoolStore::in_memory();
         let account = |id: &str| {
@@ -5425,6 +5550,7 @@ printf x >> attempts"#,
         let client = vapor::client::VaporClient::standalone(store);
         let screen = SharedBuf::default();
         let output = AddAfterNotice {
+            trigger,
             screen: screen.clone(),
             client: client.clone(),
             spare: Some(account("codex:b")),
@@ -7054,9 +7180,13 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
+        real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
+        real_pty_claude_menu_after_a_submitted_turn_without_a_spinner,
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
+        real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
+        real_pty_limit_menu_yields_to_input_with_an_available_replacement,
         // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:
         // each holds a slot through several settle windows or a full rotation.
         real_pty_rotation_passes_over_a_replacement_that_never_reaches_its_prompt,
