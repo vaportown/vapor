@@ -1466,8 +1466,8 @@
     },
     "links.saved-shortcut": {
       "path": "crates/vapor-tui/src/app/panel/reader/view.rs",
-      "before": "('a', \"a Auto-save\".into())",
-      "after": "('b', \"b Auto-save\".into())",
+      "before": "('a', \"Auto-save\")",
+      "after": "('b', \"Auto-save\")",
       "expect": ["links.saved"],
       "expectBroken": ["links.saved"]
     },

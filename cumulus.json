@@ -423,7 +423,7 @@
         },
         {
           "path": "crates/vapor-tui/src/app/panel/reader/view.rs",
-          "line": "('a', \"a Auto-save\".into()),"
+          "line": "('a', \"Auto-save\"),"
         }
       ],
       "targets": [
