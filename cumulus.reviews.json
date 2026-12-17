@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked four targets against the guide and the separate 6.25 MiB Trail limit. Linux ARM64 musl measured 18383192 runtime bytes in run 50001210317. Linux x86-64 measured 21507640 GNU and 22807616 musl runtime bytes in run 50008107584. The corresponding image limits are 17.75, 20.75 and 22 MiB. The 29.5 MiB x86-64 musl installation limit matches main. Four exact fits passed and twelve independent one-byte excesses failed.",
-    "fingerprint": "90978cf37fb74efc9bd20a4d954c002e560173a938f877bfc98dae7a1545e3a3"
+    "evidence": "Run 50063825369 measured 16545808 image bytes and 22293168 installed bytes on Apple silicon. Set limits of 16 and 21.5 MiB using the repository script. The other three archive targets and the separate Trail limit remain unchanged. Linux measured 27.006165 MiB installed and now allows 27.25 MiB.",
+    "fingerprint": "276973fe19cbd24c7842a03dbd20a136f1585cd7cff941c9f4f4c6923a5cddb6"
   },
   "release.shares": {
     "assessment": "supported",
@@ -548,8 +548,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified 19 delayed or conflicting errors and cancellations. A genuine append delivered once. Twelve edits during admission and twelve around failed launches sent no prompt. The original prefix survives the retry. A different file or request cannot inherit the refusal. Confirmed the cache detects a replacement with the same length and mtime. Checked both sides of a clipped log with a large ordinary tool result. A conflicting or cancelled refusal is inert. A current refusal after a closed turn echo can still switch. Replayed twelve transcript-only errors with old records before the refusal and twelve after. Verified that current or anonymous cancellations and genuine work still withdraw the switch.",
-    "fingerprint": "9f0120dfbf5f9f35b316805746cb5fc921fa56b4663095baa767b5554082bd4a"
+    "evidence": "Replayed the real PTY warning with a live terminal title and the changed editor handoff. Title updates trigger at most three fresh checks per replacement. Each pass rechecks the transcript, input and both terminals. A conflicting complete frame rejects the handoff even if an idle editor follows it.",
+    "fingerprint": "a7f0942a37f41ebef143fda300c16db42bec0fe17f69d4999acb92b0010dcfb7"
   },
   "rotation.pane": {
     "assessment": "supported",
