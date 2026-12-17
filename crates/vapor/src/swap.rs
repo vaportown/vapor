@@ -2415,6 +2415,28 @@ impl LivePty {
             |pty| before_key(pty, true),
         )?;
 
+        // Keep the longest matching prefix across the wait and the final
+        // drain. A clipped first echo is valid, but never after a longer one.
+        let matched = Cell::new(0);
+        let saw_our_draft = Cell::new(false);
+        let echo_current = |pty: &Self, require_echo: bool| {
+            let Some(draft) =
+                vapor_vt::classify::prompt_progress(provider, &pty.screen, &collapsed)
+            else {
+                return !require_echo
+                    && matched.get() == 0
+                    && !saw_our_draft.get()
+                    && !shows_draft(provider, &pty.screen);
+            };
+            if draft.visible < matched.get() {
+                return false;
+            }
+            matched.set(draft.visible);
+            if draft.echo.is_some() {
+                saw_our_draft.set(true);
+            }
+            !require_echo || draft.echo.is_some()
+        };
         let mut status_at_enter = self.report_epoch;
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
             if person_typed() {
@@ -2424,9 +2446,7 @@ impl LivePty {
                 // A retry requires the original echo to stay visible through
                 // every completed frame, including output queued after the wait.
                 before_key(pty, true)
-                    && (attempt == 1
-                        || !pty.screen.frame_complete()
-                        || pty.shows_prompt(&collapsed))
+                    && (attempt == 1 || !pty.screen.frame_complete() || echo_current(pty, true))
             })?;
             if let Some(refusal) = self.delivery_refusal(true, attempt > 1) {
                 return Ok(refusal);
@@ -2463,23 +2483,7 @@ impl LivePty {
                 });
             }
             let before_enter = self.screen.screen_epoch();
-            let saw_our_draft = Cell::new(self.shows_prompt(&collapsed));
-            let matched = Cell::new(0);
-            let echo_current = |pty: &Self| {
-                // A short prefix can still grow into the first echo. Once it
-                // shrinks, changes or clears the original retry is gone.
-                let Some(draft) =
-                    vapor_vt::classify::prompt_progress(provider, &pty.screen, &collapsed)
-                else {
-                    return matched.get() == 0
-                        && !saw_our_draft.get()
-                        && !shows_draft(provider, &pty.screen);
-                };
-                if draft.echo.is_some() {
-                    saw_our_draft.set(true);
-                }
-                draft.visible >= matched.replace(draft.visible)
-            };
+            saw_our_draft.set(self.shows_prompt(&collapsed));
             let working = |pty: &Self, state| {
                 pty.native_activity() == SessionActivity::Working
                     || osc_status_for_screen(state) == Some(ProgramStatus::Working)
@@ -2505,14 +2509,14 @@ impl LivePty {
                     // old editor is visible. It had to be idle before that Enter.
                     accepted =
                         working(pty, state) || (saw_our_draft.get() && is_admitted_state(state));
-                    accepted || !echo_current(pty)
+                    accepted || !echo_current(pty, false)
                 },
                 |pty| {
                     // A delayed draft cannot authorize another Enter if an earlier
                     // frame in this read already showed work or a question.
                     pty.delivery_refusal(true, true).is_none()
                         && !at_work(classify(provider, &pty.screen))
-                        && echo_current(pty)
+                        && echo_current(pty, false)
                 },
             )?;
             if let Some(refusal) = self.delivery_refusal(true, true) {
@@ -2534,10 +2538,13 @@ impl LivePty {
             // A repaint, including a full clear, can arrive after an accepted
             // request. Only a previously empty editor's first echo can justify
             // retrying, and any new log or status vetoes that key.
-            if response == PromptWait::Changed
+            // Only a timeout leaves the retry open. Ready without an
+            // acknowledgement includes a draft that stopped matching.
+            if response != PromptWait::Incomplete
+                || self.eof_seen
                 || self.report_epoch != status_at_enter
                 || self.screen.screen_epoch() == before_enter
-                || !self.shows_prompt(&collapsed)
+                || !echo_current(self, true)
                 || !self.may_retry_first_echo()
                 || (attempt == 1 && !unchanged_editor)
             {

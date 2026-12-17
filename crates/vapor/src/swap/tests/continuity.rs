@@ -518,7 +518,28 @@ fn only_a_delayed_first_echo_can_retry_enter() {
             1,
         ),
     ];
-    for (frames, before_retry, expected) in standard.chain(split) {
+    let clipped = idle.replace("❯ ", "❯ You are continuing an active coding session");
+    let full = clipped.replace(
+        "coding session",
+        "coding session\r\n  and should not publish",
+    );
+    let long_line = "You are continuing an active coding session and should not publish";
+    let long = [
+        (vec![clipped.as_bytes().to_vec()], None, 2),
+        (
+            vec![full.as_bytes().to_vec(), clipped.as_bytes().to_vec()],
+            None,
+            1,
+        ),
+        (vec![full.as_bytes().to_vec()], Some(clipped.as_str()), 1),
+    ];
+    let short = standard
+        .chain(split)
+        .map(|case| ("Resume the guide check", draft.as_str(), case));
+    let long = long
+        .into_iter()
+        .map(|case| (long_line, full.as_str(), case));
+    for (index, (line, echo, (frames, before_retry, expected))) in short.chain(long).enumerate() {
         let (mut pty, tx, _, pace) = idle_handoff_client();
         assert!(pty.may_retry_first_echo());
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -529,7 +550,7 @@ fn only_a_delayed_first_echo_can_retry_enter() {
         })));
         let outcome = pty
             .deliver_prompt(
-                "Resume the guide check",
+                line,
                 &mut Vec::new(),
                 &pace,
                 false,
@@ -538,7 +559,7 @@ fn only_a_delayed_first_echo_can_retry_enter() {
                     if let Some(frame) = before_retry
                         && entered.swap(false, Ordering::AcqRel)
                     {
-                        for text in [frame, draft.as_str()] {
+                        for text in [frame, echo] {
                             tx.send(PtyEvent::Output(text.as_bytes().to_vec())).unwrap();
                         }
                     }
@@ -546,7 +567,11 @@ fn only_a_delayed_first_echo_can_retry_enter() {
                 },
             )
             .unwrap();
-        assert_eq!(pty.enters_written.get(), expected, "{outcome:?}");
+        assert_eq!(
+            pty.enters_written.get(),
+            expected,
+            "case {index}: {outcome:?}"
+        );
     }
 }
 
