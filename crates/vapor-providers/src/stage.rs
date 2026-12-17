@@ -43,6 +43,71 @@ impl TranscriptRevision {
     }
 }
 
+/// Evidence for one switch only. A length change cannot distinguish a
+/// normal append from a request edited in place. Seal the original bytes
+/// once, after leasing a replacement, never on the idle input loop.
+pub struct SwitchCheckpoint<'a> {
+    original: &'a TranscriptRevision,
+    prefix: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptChange {
+    Unchanged,
+    Appended,
+    Rewritten,
+}
+
+impl TranscriptRevision {
+    pub fn for_switch(&self) -> SwitchCheckpoint<'_> {
+        SwitchCheckpoint {
+            original: self,
+            prefix: self.digest_prefix(self.watermark.byte_len),
+        }
+    }
+
+    fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
+        use std::io::Read;
+        let path = &self.path;
+        #[cfg(unix)]
+        let file = vapor_os::private_file::open_regular_below(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+            Path::new(path.file_name()?),
+        )
+        .ok()?;
+        #[cfg(not(unix))]
+        let file = File::open(path).ok()?;
+        let mut digest = Sha256::new();
+        let read = io::copy(&mut file.take(len), &mut digest).ok()?;
+        (read == len && self.unchanged()).then(|| digest.finalize().into())
+    }
+}
+
+impl SwitchCheckpoint<'_> {
+    /// Verify both sides of a possible append. A concurrent change during
+    /// either read, replacement, truncation or an unavailable prefix cannot
+    /// carry the previous refusal into another walk.
+    pub fn change(&self) -> TranscriptChange {
+        let Ok(current) = TranscriptRevision::read(&self.original.path) else {
+            return TranscriptChange::Rewritten;
+        };
+        if current == *self.original {
+            return TranscriptChange::Unchanged;
+        }
+        let before = &self.original.watermark;
+        if current.watermark.inode == before.inode
+            && current.watermark.byte_len > before.byte_len
+            && self.prefix.is_some()
+            && current.digest_prefix(before.byte_len) == self.prefix
+        {
+            return TranscriptChange::Appended;
+        }
+        TranscriptChange::Rewritten
+    }
+}
+
 /// Captures an inode + byte-length watermark for a regular file.
 ///
 /// Refuses symlinks so callers never track or stage a symlinked transcript.

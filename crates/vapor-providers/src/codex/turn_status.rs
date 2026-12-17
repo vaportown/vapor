@@ -478,6 +478,15 @@ impl ClosedTurns {
     }
 }
 
+/// An older client can split an error and its end into separate records.
+#[derive(Default)]
+enum ErrorOwner {
+    #[default]
+    Unknown,
+    Conflict,
+    Known(Fingerprint),
+}
+
 /// A completion can be replayed under a later timestamp. A new request
 /// or any work between copies invalidates the replay, even in older logs
 /// without a start marker. Keep the same rule for history and automation.
@@ -485,6 +494,9 @@ impl ClosedTurns {
 pub(super) struct Completions {
     closed: ClosedTurns,
     current: ClosedTurn,
+    expected: Option<Fingerprint>,
+    aborted: bool,
+    bare_error: ErrorOwner,
     replay: Option<Replay>,
     id: Option<String>,
     answer: Option<String>,
@@ -502,10 +514,40 @@ impl Completions {
         let item = &row["payload"];
         let kind = item["type"].as_str();
         let event = row["type"] == "event_msg";
+        let id = item["turn_id"].as_str().filter(|id| !id.trim().is_empty());
+        // Older rollouts can have a context without a start. It cannot
+        // relabel a turn that already has a known owner.
+        if row["type"] == "turn_context" {
+            self.expected = self.expected.or_else(|| id.map(fingerprint));
+            return true;
+        }
+        if (event && matches!(kind, Some("task_aborted" | "turn_aborted")))
+            || Self::abort_message(row)
+        {
+            if let Some(closed) = id.or(open) {
+                self.closed.insert(closed, self.current);
+            }
+            self.aborted = true;
+            self.disputed = true;
+            self.pending_answer = None;
+            return true;
+        }
+        // A delayed refusal can be the last, freshest record in the log.
+        // It cannot complete a different request or undo a cancellation.
+        if event
+            && matches!(kind, Some("error" | "task_complete" | "turn_complete"))
+            && !self.accepts_result(item, id)
+        {
+            self.disputed = true;
+            self.pending_answer = None;
+            return false;
+        }
         if event && matches!(kind, Some("task_complete" | "turn_complete")) {
             self.replay = None;
             let accepted = self.complete(item);
-            if !accepted {
+            if accepted {
+                self.expected = None;
+            } else {
                 self.pending_answer = None;
             }
             return accepted;
@@ -523,9 +565,24 @@ impl Completions {
             if super::repeated_start(open, item) {
                 return false;
             }
+            self.expected = id.map(fingerprint);
+            self.bare_error = ErrorOwner::Unknown;
+            self.aborted = false;
+            self.disputed = false;
             self.current = ClosedTurn::default();
         }
         let request = request_text(row).map(|text| fingerprint(&text));
+        if request.is_some() {
+            // The event and response representations of one submission
+            // can straddle the abort. Neither is permission to replay it.
+            if self.aborted
+                && (self.current.request == request
+                    || id.is_some_and(|id| self.closed.get(id).is_some()))
+            {
+                return false;
+            }
+            self.bare_error = ErrorOwner::Unknown;
+        }
         let activity =
             crate::interrupted::codex_turn_activity(row) || (event && kind == Some("error"));
         if (self.id.is_some() || self.replay.is_some()) && activity {
@@ -543,17 +600,87 @@ impl Completions {
             }
         }
         if request.is_some() {
+            if self.aborted && self.replay.is_none() {
+                // A legacy client can start the next request without a marker.
+                self.aborted = false;
+                self.disputed = false;
+                self.expected = None;
+            }
+            self.expected = self.expected.or_else(|| id.map(fingerprint));
             self.current.request = request;
         }
-        if start
-            || request.is_some()
-            || (event && matches!(kind, Some("error" | "task_aborted" | "turn_aborted")))
-        {
+        if start || request.is_some() || (event && kind == Some("error")) {
             self.pending_answer = None;
         } else if let Some(answer) = super::final_message(row) {
             self.pending_answer = Some(answer);
         }
         true
+    }
+
+    fn accepts_result(&mut self, item: &Value, id: Option<&str>) -> bool {
+        if self.aborted {
+            return false;
+        }
+        let error = &item["error"];
+        let nested = error["turn_id"].as_str().filter(|id| !id.trim().is_empty());
+        let owner = id.or(nested);
+        let mismatch = id.zip(nested).is_some_and(|(outer, inner)| outer != inner)
+            || self
+                .expected
+                .zip(owner)
+                .is_some_and(|(want, got)| want != fingerprint(got));
+        if item["type"] == "error" {
+            if mismatch || owner.is_some_and(|id| self.closed.get(id).is_some()) {
+                self.bare_error = ErrorOwner::Conflict;
+                return false;
+            }
+            self.bare_error =
+                owner.map_or(ErrorOwner::Unknown, |id| ErrorOwner::Known(fingerprint(id)));
+            return true;
+        }
+        // An empty completion cannot adopt a different turn's error,
+        // even if one of the two rows has no turn ID.
+        let empty = error.is_null()
+            && item["last_agent_message"]
+                .as_str()
+                .is_none_or(str::is_empty);
+        if mismatch
+            || (empty
+                && match self.bare_error {
+                    ErrorOwner::Conflict => true,
+                    ErrorOwner::Known(expected) => {
+                        owner.is_some_and(|id| fingerprint(id) != expected)
+                    }
+                    ErrorOwner::Unknown => false,
+                })
+        {
+            return false;
+        }
+        self.bare_error = ErrorOwner::Unknown;
+        true
+    }
+
+    /// The client also writes an interruption as a synthetic user message.
+    /// Match only the whole envelope in the native record, never a quotation.
+    fn abort_message(row: &Value) -> bool {
+        let item = &row["payload"];
+        if row["type"] != "response_item" || item["type"] != "message" || item["role"] != "user" {
+            return false;
+        }
+        let content = &item["content"];
+        let text = content.as_str().or_else(|| {
+            let [part] = content.as_array()?.as_slice() else {
+                return None;
+            };
+            if !matches!(part["type"].as_str(), Some("input_text" | "text")) {
+                return None;
+            }
+            part["text"].as_str()
+        });
+        text.is_some_and(|s| {
+            let s = s.trim();
+            s.starts_with("<turn_aborted>") && s.ends_with("</turn_aborted>")
+        })
     }
 
     fn complete(&mut self, item: &Value) -> bool {
@@ -640,6 +767,8 @@ pub(super) fn new_request(row: &Value) -> bool {
 
 pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<String>, bool) {
     if !tail.contains("\"turn_id\"")
+        && !tail.contains("turn_aborted")
+        && !tail.contains("task_aborted")
         && !tail.contains("request_user_input")
         && !tail.contains("RequestUserInput")
         && !tail.contains("send_user_message_question_reply")

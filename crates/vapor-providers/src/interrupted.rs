@@ -574,6 +574,9 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
             } else {
                 return None;
             };
+            if crate::codex::turn_status(rollout_tail).disputed_completion {
+                return None;
+            }
             let failure = TurnFailure {
                 id: failure_id("codex", &row["timestamp"], &[], line),
                 kind,
@@ -630,6 +633,7 @@ pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
                     | "You hit your usage limit."
             )
         )
+        && !crate::codex::turn_status(tail).disputed_completion
 }
 
 /// May an independently recognized Codex limit still describe the current turn?
@@ -638,7 +642,9 @@ pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
 /// Check record order as well as time. The next turn can start in the
 /// same millisecond as that completion. This check never infers a limit from text.
 pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>) -> bool {
-    if !tail.is_empty() && !tail.ends_with('\n') {
+    if (!tail.is_empty() && !tail.ends_with('\n'))
+        || crate::codex::turn_status(tail).disputed_completion
+    {
         return false;
     }
     let mut undated_request = false;

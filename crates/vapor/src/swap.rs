@@ -5944,6 +5944,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
+        let mut checkpoint = None;
         let reads_at_refusal = active.absorbed_reads;
         let progress = active.native_progress;
         let dialog_progress = active.native_dialog_progress;
@@ -6043,6 +6044,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 }
                             };
 
+                            if let Some(revision) = evidence.revision {
+                                checkpoint.get_or_insert_with(|| revision.for_switch());
+                            }
                             let screen_tail = active.screen.tail_text(80);
                             let built_handoff = if let Some(prior) = evidence.forward {
                                 evidence.source.action.forward(
@@ -6263,13 +6267,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         ProviderKind::Codex => false,
                     };
-                    let moved = conversation_changed
+                    let change = checkpoint.as_ref().map(stage::SwitchCheckpoint::change);
+                    let rewritten = change == Some(stage::TranscriptChange::Rewritten);
+                    let transcript_advanced = conversation_changed
                         || writer_appeared
-                        || rotation
-                            .watermark()
-                            .is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false));
-                    let rewritten = !moved && evidence.revision.is_some_and(|r| !r.unchanged());
-                    let transcript_advanced = moved || rewritten;
+                        || match change {
+                            Some(change) => change != stage::TranscriptChange::Unchanged,
+                            None => rotation
+                                .watermark()
+                                .is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false)),
+                        };
 
                     // Serialize the last input check and the target change. A key
                     // racing this transition stays on A and cancels the walk, or

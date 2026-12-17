@@ -214,28 +214,28 @@
       "path": "crates/vapor-providers/src/codex/turn_status.rs",
       "before": "request.is_some_and(|key| self.closed.repeats(old, key))",
       "after": "request.is_some()",
-      "expect": ["health.recovery", "rotation.handoff"],
+      "expect": ["health.recovery", "rotation.handoff", "rotation.order"],
       "expectBroken": []
     },
     "rotation.replay-reported-early": {
       "path": "crates/vapor-providers/src/codex/turn_status.rs",
       "before": "self.disputed |= !super::same_turn(self.id.as_deref(), item);",
       "after": "self.disputed = false;",
-      "expect": ["health.recovery", "rotation.handoff"],
+      "expect": ["health.recovery", "rotation.handoff", "rotation.order"],
       "expectBroken": []
     },
     "rotation.replay-after-another-turn": {
       "path": "crates/vapor-providers/src/codex/turn_status.rs",
       "before": "if id.is_some_and(|id| !self.closed.insert(id, self.current)) {",
       "after": "if false {",
-      "expect": ["health.recovery", "rotation.handoff"],
+      "expect": ["health.recovery", "rotation.handoff", "rotation.order"],
       "expectBroken": []
     },
     "rotation.replay-of-separate-answer": {
       "path": "crates/vapor-providers/src/codex/turn_status.rs",
       "before": "self.answer = text.map(str::to_owned).or(self.pending_answer.take());",
       "after": "self.answer = text.map(str::to_owned);",
-      "expect": ["health.recovery", "rotation.handoff"],
+      "expect": ["health.recovery", "rotation.handoff", "rotation.order"],
       "expectBroken": []
     },
     "health.recovery-expire-choice": {
@@ -4363,6 +4363,27 @@
       "before": "changed: vapor_os::private_file::file_change_time(&meta),",
       "after": "changed: None,",
       "expect": ["health.recovery", "rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.preserve-original-request": {
+      "path": "crates/vapor-providers/src/stage.rs",
+      "before": "&& current.digest_prefix(before.byte_len) == self.prefix",
+      "after": "&& true",
+      "expect": ["health.recovery", "rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.refuse-after-abort": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.aborted = true;",
+      "after": "self.aborted = false;",
+      "expect": ["health.recovery", "rotation.handoff", "rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.verify-refusal-owner": {
+      "path": "crates/vapor-providers/src/interrupted.rs",
+      "before": "if crate::codex::turn_status(rollout_tail).disputed_completion {",
+      "after": "if false {",
+      "expect": ["rotation.order"],
       "expectBroken": []
     },
     "rotation.file-growth": {

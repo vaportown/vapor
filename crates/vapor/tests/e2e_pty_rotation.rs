@@ -6000,6 +6000,36 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events() {
+        check_rollout_limit(RolloutLimit::Aborted);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_cannot_revive_a_request_after_wrong_turn_events() {
+        check_rollout_limit(RolloutLimit::WrongTurn);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_longer_rewrite_during_admission() {
+        check_rollout_limit(RolloutLimit::Grown);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_shorter_rewrite_during_admission() {
+        check_rollout_limit(RolloutLimit::Truncated);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_replacement_file_during_admission() {
+        check_rollout_limit(RolloutLimit::Replaced);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_genuine_append_during_admission() {
+        check_rollout_limit(RolloutLimit::Append);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_a_rewrite_with_the_same_size_and_mtime_cancels_the_switch() {
         check_rollout_limit(RolloutLimit::Rewritten);
     }
@@ -6054,12 +6084,18 @@ printf x >> attempts"#,
         check_rollout_limit(RolloutLimit::Person);
     }
 
-    #[derive(PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum RolloutLimit {
         FailedExit,
         MessageExit,
+        Aborted,
+        WrongTurn,
         CleanExit,
         Rewritten,
+        Grown,
+        Truncated,
+        Replaced,
+        Append,
         UnknownScreen,
         Question,
         Resumed,
@@ -6107,7 +6143,15 @@ printf x >> attempts"#,
             case,
             RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit
         );
-        let rewritten = case == RolloutLimit::Rewritten;
+        let rewritten = matches!(
+            case,
+            RolloutLimit::Rewritten
+                | RolloutLimit::Grown
+                | RolloutLimit::Truncated
+                | RolloutLimit::Replaced
+        );
+        let appended = case == RolloutLimit::Append;
+        let stale = matches!(case, RolloutLimit::Aborted | RolloutLimit::WrongTurn);
         let resumed = case == RolloutLimit::Resumed;
         let warning = matches!(
             case,
@@ -6161,6 +6205,8 @@ printf x >> attempts"#,
         // writer. Publish a closed file for cases that start in the gap.
         let pending = root_rollout.with_extension("pending");
         let live = exiting
+            || stale
+            || appended
             || rewritten
             || matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
         let publish = format!(
@@ -6169,6 +6215,10 @@ printf x >> attempts"#,
             root_rollout.display()
         );
         let screen = match case {
+            RolloutLimit::Aborted | RolloutLimit::WrongTurn => format!(
+                "cat '{}'\nsleep 1.2\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3",
+                frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
+            ),
             RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit => {
                 drop(signal_fifo(&dir.join("original.fifo")));
                 format!(
@@ -6177,7 +6227,7 @@ printf x >> attempts"#,
                     if case == RolloutLimit::CleanExit { 0 } else { 3 }
                 )
             }
-            RolloutLimit::Rewritten => format!(
+            RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append => format!(
                 "cat '{}'",
                 frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
             ),
@@ -6254,12 +6304,30 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let child_client = dir.join("mock_codex_child.sh");
         let result = if warning {
             r#""last_agent_message":"Ready to publish.""#
-        } else if matches!(case, RolloutLimit::MessageOnly | RolloutLimit::MessageExit) {
+        } else if matches!(
+            case,
+            RolloutLimit::MessageOnly | RolloutLimit::MessageExit | RolloutLimit::Aborted
+        ) {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit."}"#
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
         };
-        let last_row = if case == RolloutLimit::LargeTool {
+        let begin = if stale {
+            format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3")
+        } else {
+            String::new()
+        };
+        let last_row = if stale {
+            let cancel = if case == RolloutLimit::Aborted {
+                r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"new"}}\n' "$now" >&3"#
+            } else {
+                ""
+            };
+            format!(
+                r#"{cancel}
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old",{result}}}}}\n' "$now" >&3"#
+            )
+        } else if case == RolloutLimit::LargeTool {
             // Screen-only refusal just after a complete result larger than
             // either tail. Preserve the activity time and the open request.
             r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#.to_string()
@@ -6276,6 +6344,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  now=$({STAMP})\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd}\",\"source\":\"cli\",\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&3\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{{\"type\":\"output_text\",\"text\":\"First build passed.\"}}]}}}}\\n' \"$now\" >&3\n\
+                 {begin}\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"verify release budgets\"}}]}}}}\\n' \"$now\" >&3\n\
                  {last_row}\n\
                  printf '{{\"timestamp\":\"%s\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000002\",\"cwd\":\"{cwd}\",\"source\":{{\"subagent\":{{\"thread_spawn\":{{\"parent_thread_id\":\"11111111-2222-4333-8444-000000000001\"}}}}}},\"model_provider\":\"openai\"}}}}\\n' \"$now\" >&4\n\
@@ -6283,7 +6352,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  printf '{{\"timestamp\":\"%s\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"sentinel from side chat\"}}]}}}}\\n' \"$now\" >&5\n\
                  {screen}\n\
                  IFS= read -r ack < retired.fifo || exit 8\n\
-                 printf 'ORIGINAL_FINISHED\\r\\n'\n",
+                 {after_release}printf 'ORIGINAL_FINISHED\\r\\n'\n",
+                // Leave the original on its refusal through another walk. An
+                // edited request must never inherit that refusal on a retry.
+                after_release = if rewritten || appended {
+                    "sleep 1.5\n"
+                } else {
+                    ""
+                },
                 root = if live { &root_rollout } else { &pending }.display(),
                 sub = subagent_rollout.display(),
                 side = side_chat_rollout.display(),
@@ -6369,21 +6445,44 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
                 } else {
-                    starts.fetch_add(1, Ordering::SeqCst);
-                    if rewritten {
+                    let first = starts.fetch_add(1, Ordering::SeqCst) == 0;
+                    if first && rewritten {
                         let modified = fs::metadata(&root_rollout).unwrap().modified().unwrap();
                         let before = fs::read_to_string(&root_rollout).unwrap();
-                        let after =
-                            before.replace("verify release budgets", "cancel release budgets");
+                        let replacement = match case {
+                            RolloutLimit::Grown => "cancel the release and start another build",
+                            RolloutLimit::Truncated => "stop",
+                            _ => "cancel release budgets",
+                        };
+                        let after = before.replace("verify release budgets", replacement);
                         assert_ne!(before, after);
-                        assert_eq!(before.len(), after.len());
-                        fs::write(&root_rollout, after).unwrap();
+                        if case == RolloutLimit::Replaced {
+                            let temp = root_rollout.with_extension("new");
+                            fs::write(&temp, after).unwrap();
+                            fs::rename(temp, &root_rollout).unwrap();
+                        } else {
+                            fs::write(&root_rollout, after).unwrap();
+                        }
                         fs::File::options()
                             .write(true)
                             .open(&root_rollout)
                             .unwrap()
                             .set_modified(modified)
                             .unwrap();
+                    }
+                    if first && appended {
+                        let mut original = fs::OpenOptions::new()
+                            .append(true)
+                            .open(&root_rollout)
+                            .unwrap();
+                        writeln!(
+                            original,
+                            "{}",
+                            serde_json::json!({
+                                "type":"event_msg","payload":{"type":"token_count"}
+                            })
+                        )
+                        .unwrap();
                     }
                     if resumed {
                         let mut original = fs::OpenOptions::new()
@@ -6407,7 +6506,11 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             typing.join().unwrap();
             assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
         }
-        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(
+            outcome.exit_code,
+            if stale { 3 } else { 0 },
+            "captured:\n{captured}"
+        );
         let question = case == RolloutLimit::Question;
         if question {
             assert!(fs::read(dir.join("unexpected-input")).unwrap().is_empty());
@@ -6424,10 +6527,10 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 }
             )));
         }
-        let attempted = !person && !resumed_early && !question;
+        let attempted = !person && !resumed_early && !question && !stale;
         let starts = replacement_starts.load(Ordering::SeqCst);
         assert_eq!(starts > 0, attempted, "captured:\n{captured}");
-        if case == RolloutLimit::WarningCompleted {
+        if appended || case == RolloutLimit::WarningCompleted {
             assert_eq!(
                 starts, 2,
                 "the provisional client must retire before the recap is staged again:\n{captured}"
@@ -6447,9 +6550,16 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             || person
             || resumed_early
             || question
+            || stale
             || rewritten
             || case == RolloutLimit::CleanExit
         {
+            if rewritten {
+                assert!(
+                    captured.contains("The conversation changed during the switch"),
+                    "{captured}"
+                );
+            }
             if exiting || rewritten {
                 assert_eq!(starts, 1, "{captured}");
             }
@@ -7734,6 +7844,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
+        real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events,
+        real_pty_codex_refusal_cannot_revive_a_request_after_wrong_turn_events,
+        real_pty_rechecks_a_longer_rewrite_during_admission,
+        real_pty_rechecks_a_shorter_rewrite_during_admission,
+        real_pty_rechecks_a_replacement_file_during_admission,
+        real_pty_rechecks_a_genuine_append_during_admission,
         real_pty_a_rewrite_with_the_same_size_and_mtime_cancels_the_switch,
         real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission,
         real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission,

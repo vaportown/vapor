@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified distinct counts in two shared-pool replays with six and eight clients. The older 0.7.49 and 0.7.35 reports failed on a startup retry and now read the same test stores after upgrade. A failed launch, retry and continuation counted once each. Tested migration, late correction, mismatch, privacy and capture off. A confirmed error exit and an in-place rewrite gave different switch counts on three layouts. One late receipt at 94 seconds led to one review and follow-up. A question, new work, a different editor or typing stopped further input. Compared status and screen positions on 25000 streams.",
-    "fingerprint": "d41805745cc0066c48651f48a6734a5798f45e36ed14c4e075eb9eb3198f8ad9"
+    "evidence": "Compared switch, retry and receipt totals for six and eight concurrent clients, migration, mismatch, late correction, capture off and privacy. Older readers at 0.7.49 and 0.7.35 still read the store. Verified original exit and rewrite counts separately on three layouts. A 94 second receipt led to one review and follow-up. Compared 20 missed receipts on 0.7.49 in isolated clients. Checked cancellation and delayed errors and all 12 combinations of four transcript edits on three terminal layouts.",
+    "fingerprint": "ce959b2e7485ed957794ddb90bdaa79928c0ad142dd8586a6f2adf21295ea78a"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the staging code, guide, caption and limits. Replayed native and asynchronous forms, marked or conflicting replies, 24 choices in 20 entries and repeated answers. A last result over 2 MiB permitted a switch only after it was complete. Short and clipped logs kept a later hold instruction when a rejected end arrived with three copies of an old answer. After 32768 completions a replay still left a later request intact. A new instruction survived. Verified the Codex watermark, no staged copy for Claude Code and the Antigravity limit of 80 rows without the log.",
-    "fingerprint": "01fe6e9806410d5deb0c58afa22c31c8925f32dd50e4ea36a6f455fbc0f61801"
+    "evidence": "Both failure paths now check native starts, contexts, aborts, split errors, duplicate user records and mismatched turn IDs. Verified that a genuine new request can proceed. Replayed native and asynchronous forms, marked or conflicting replies, 24 choices in 20 entries and repeated answers. Checked clipped logs, the large ordinary result, 32768 later completions, identity of the staged Codex copy and public-only Claude Code and Antigravity transfers.",
+    "fingerprint": "9d2cfe3479a25dab760909bda4696c72d196c377a1bed0a96e20cd6a2ecdf5af"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -548,8 +548,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Traced input, both client screens, ownership, the transcript revision and final commit. A same-size rewrite with restored mtime used to send a stale request on three layouts. All three now stopped. The original failure, clean exit, in-place rewrite and new work tests passed nine times. Only a hard refusal backed by a fresh error and a staged request survived an error exit. Signals, user input and missing evidence withdrew the switch. Probed work and idle combined in one read and work followed by a clear. Neither granted a retry.",
-    "fingerprint": "b51e0dee268f604b8169e11eeefed1ba8c97c0f89b6f71bc47b84e6ba0fbb22b"
+    "evidence": "Reproduced a canceled request sent by six delayed error variants and three altered requests sent on a second walk. Verified live terminal and exit decisions for both error formats and delivery to exactly one replacement after a genuine append. Twelve rewrites on three layouts stopped without input. Preserving the first bytes is checked by digest when the log grows. Verified the same-size edit with restored mtime, truncation and file replacement. Confirmed rechecks of both clients, a failed exit, typing and progress.",
+    "fingerprint": "709131b6e66f04b8f8f6f87d0dc469e62b4d169f883fe81e20cb578cad654a08"
   },
   "rotation.pane": {
     "assessment": "supported",

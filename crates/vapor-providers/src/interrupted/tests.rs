@@ -70,6 +70,231 @@ fn only_a_fresh_terminal_error_can_corroborate_the_final_screen_on_exit() {
     }
 }
 
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
+    let event =
+        |payload: Value| json!({"timestamp":stamp(NOW_MS),"type":"event_msg","payload":payload});
+    let start = event(json!({"type":"task_started","turn_id":"current"}));
+    let user = event(json!({"type":"user_message","message":"verify release budgets"}));
+    let cancel = event(json!({"type":"turn_aborted","turn_id":"current"}));
+    let error = json!({"message":"You've hit your usage limit."});
+    for (name, mut rows, id, allowed) in [
+        ("unlabelled", vec![user.clone()], None, true),
+        (
+            "matching",
+            vec![start.clone(), user.clone()],
+            Some("current"),
+            true,
+        ),
+        (
+            "wrong id",
+            vec![start.clone(), user.clone()],
+            Some("old"),
+            false,
+        ),
+        (
+            "delayed",
+            vec![start.clone(), user.clone(), cancel.clone()],
+            Some("old"),
+            false,
+        ),
+        (
+            "same id after abort",
+            vec![start.clone(), user.clone(), cancel.clone()],
+            Some("current"),
+            false,
+        ),
+        (
+            "unlabelled after abort",
+            vec![start.clone(), user.clone(), cancel.clone()],
+            None,
+            false,
+        ),
+        (
+            "repeated start",
+            vec![start.clone(), user.clone(), cancel.clone(), start.clone()],
+            Some("current"),
+            false,
+        ),
+        (
+            "new turn",
+            vec![
+                start.clone(),
+                user.clone(),
+                cancel.clone(),
+                event(json!({"type":"turn_started","turn_id":"next"})),
+                user.clone(),
+            ],
+            Some("next"),
+            true,
+        ),
+        (
+            "new request",
+            vec![
+                start.clone(),
+                user.clone(),
+                cancel.clone(),
+                event(json!({"type":"user_message","message":"check the latest changes"})),
+            ],
+            None,
+            true,
+        ),
+    ] {
+        let mut end = event(json!({"type":"task_complete","error":error}));
+        if let Some(id) = id {
+            end["payload"]["turn_id"] = json!(id);
+        }
+        rows.push(end.clone());
+        let tail = lines(&rows);
+        assert_eq!(
+            codex_exit_matches_notice(&tail, NOW_MS - 1),
+            allowed,
+            "{name}"
+        );
+        assert_eq!(
+            codex_limit_still_current(&tail, NOW_MS, None),
+            allowed,
+            "{name}"
+        );
+        assert_eq!(codex_turn_failure(&tail), None, "{name}");
+        rows.pop();
+        end["payload"]["error"]["codex_error_info"] = json!("usage_limit_exceeded");
+        let mut bare = event(end["payload"]["error"].clone());
+        bare["payload"]["type"] = json!("error");
+        bare["payload"]["turn_id"] = end["payload"]["turn_id"].clone();
+        for refusal in [end, bare] {
+            rows.push(refusal);
+            let tail = lines(&rows);
+            assert_eq!(
+                kind(codex_turn_failure(&tail)),
+                allowed.then_some(FailureKind::UsageLimit),
+                "{name}"
+            );
+            assert_eq!(
+                codex_limit_still_current(&tail, NOW_MS, None),
+                allowed,
+                "{name}"
+            );
+            rows.pop();
+        }
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_late_error_stays_rejected_through_empty_completions_and_request_echoes() {
+    let context = json!({"type":"turn_context","payload":{"turn_id":"current"}});
+    let start = codex(7, json!({"type":"turn_started","turn_id":"current"}));
+    let user = codex(
+        6,
+        json!({"type":"user_message","message":"Finish the tests."}),
+    );
+    let abort = codex(5, json!({"type":"task_aborted","turn_id":"current"}));
+    let echo = json!({"type":"response_item","payload":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"Finish the tests."}]}});
+    let error = json!({"codex_error_info":"usage_limit_exceeded"});
+    let mut nested = error.clone();
+    nested["turn_id"] = json!("old");
+    let failed = codex(
+        2,
+        json!({"type":"task_complete","turn_id":"old","error":error}),
+    );
+    let unnamed = codex(2, json!({"type":"task_complete","error":error}));
+    let bare = codex(
+        2,
+        json!({"type":"error","turn_id":"old","codex_error_info":"usage_limit_exceeded"}),
+    );
+    let check = |rows: &[Value], expected: bool| {
+        let tail = lines(rows);
+        assert_eq!(
+            kind(codex_turn_failure(&tail)),
+            expected.then_some(FailureKind::UsageLimit),
+            "{tail}"
+        );
+        assert_eq!(
+            codex_limit_still_current(&tail, NOW_MS, None),
+            expected,
+            "{tail}"
+        );
+    };
+    for id in [json!("current"), Value::Null] {
+        let end = codex(1, json!({"type":"turn_complete","turn_id":id}));
+        check(
+            &[start.clone(), user.clone(), bare.clone(), end.clone()],
+            false,
+        );
+        let mut current = bare.clone();
+        current["payload"]["turn_id"] = json!("current");
+        check(&[start.clone(), user.clone(), current, end], true);
+    }
+    check(
+        &[
+            start.clone(),
+            user.clone(),
+            abort.clone(),
+            echo.clone(),
+            unnamed.clone(),
+        ],
+        false,
+    );
+    check(&[context.clone(), user.clone(), failed.clone()], false);
+    check(&[user.clone(), context.clone(), failed.clone()], false);
+    check(&[context.clone(), user.clone(), unnamed.clone()], true);
+    check(
+        &[
+            start.clone(),
+            user.clone(),
+            codex(
+                1,
+                json!({"type":"turn_complete","turn_id":"current","error":nested}),
+            ),
+        ],
+        false,
+    );
+    let next = codex(4, json!({"type":"task_started","turn_id":"next"}));
+    check(&[start, user, abort, next, echo, unnamed], true);
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn the_native_abort_message_and_conflicting_error_ids_block_refusal_replay() {
+    let request = codex(
+        5,
+        json!({"type":"user_message","message":"Finish the tests."}),
+    );
+    let bare = codex(
+        3,
+        json!({"type":"error","turn_id":"old","codex_error_info":"usage_limit_exceeded"}),
+    );
+    let end = |id| codex(2, json!({"type":"turn_complete","turn_id":id}));
+    let check = |rows: &[Value], allowed: bool| {
+        let tail = lines(rows);
+        assert_eq!(
+            kind(codex_turn_failure(&tail)),
+            allowed.then_some(FailureKind::UsageLimit),
+            "{tail}"
+        );
+        assert_eq!(
+            codex_limit_still_current(&tail, NOW_MS, None),
+            allowed,
+            "{tail}"
+        );
+    };
+    check(&[request.clone(), bare.clone(), end("current")], false);
+    check(&[request.clone(), bare.clone(), end("old")], true);
+    let marker = "<turn_aborted>\nThe person interrupted this turn.\n</turn_aborted>";
+    for (role, content, allowed) in [
+        ("user", json!(marker), false),
+        ("user", json!([{"type":"input_text","text":marker}]), false),
+        ("assistant", json!(marker), true),
+        ("user", json!(format!("Explain this line: {marker}")), true),
+    ] {
+        let message = json!({"type":"response_item","payload":{"type":"message","role":role,"content":content}});
+        check(&[request.clone(), message, bare.clone()], allowed);
+    }
+}
+
 /// The count of a transient failure, and nothing for any other outcome.
 fn transient(failure: Option<TurnFailure>) -> Option<u32> {
     failure
