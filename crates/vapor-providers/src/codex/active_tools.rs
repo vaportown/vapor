@@ -65,6 +65,7 @@ pub fn active_tool_run(rollout: &[u8], thread: &str, turn: &str) -> Option<(Tool
     }
     let mut open = false;
     let mut starts = Vec::<Start<'_>>::new();
+    let mut since_response = 0;
     for (i, line) in rollout
         .strip_suffix(b"\n")?
         .split(|&b| b == b'\n')
@@ -136,9 +137,16 @@ pub fn active_tool_run(rollout: &[u8], thread: &str, turn: &str) -> Option<(Tool
                     | "custom_tool_call_output"),
                 ),
             ) => kind,
-            ("response_item", Some("message" | "reasoning"))
-            | ("event_msg", Some(_))
-            | ("turn_context", _) => continue,
+            ("response_item", Some("message"))
+            | ("event_msg", Some("agent_message" | "user_message")) => {
+                // Keep earlier identities for late results and redelivery. A
+                // response starts a new group even when the next tool matches.
+                since_response = starts.len();
+                continue;
+            }
+            ("response_item", Some("reasoning")) | ("event_msg", Some(_)) | ("turn_context", _) => {
+                continue;
+            }
             _ => return None,
         };
         let id = p.call_id.filter(|s| crate::codex_timing::identifier(s))?;
@@ -163,6 +171,7 @@ pub fn active_tool_run(rollout: &[u8], thread: &str, turn: &str) -> Option<(Tool
             });
         }
     }
+    let starts = &starts[since_response..];
     let latest = starts.last()?;
     if latest.returned {
         return None;
@@ -250,6 +259,28 @@ mod tests {
         text += &result("four");
         text += &call("four", "read_file");
         assert_eq!(run(&text), None);
+    }
+
+    // spec[verify session.activity.tools-summarized]
+    #[test]
+    fn a_reply_resets_the_group_but_not_the_record_of_previous_calls() {
+        for response in [
+            record(
+                "response_item",
+                json!({"type":"message","role":"assistant"}),
+            ),
+            record("event_msg", json!({"type":"agent_message"})),
+            record("event_msg", json!({"type":"user_message"})),
+        ] {
+            let before = call("first", "exec_command");
+            let mut text = header() + &before + &response + &before;
+            assert_eq!(run(&text), None);
+            text += &call("second", "exec_command");
+            text += &result("first");
+            assert_eq!(run(&text), Some((ToolKind::Execute, 1)));
+            text += &call("third", "exec_command");
+            assert_eq!(run(&text), Some((ToolKind::Execute, 2)));
+        }
     }
 
     #[test]
