@@ -167,7 +167,7 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
 }
 
 pub(crate) fn kitty_overlay(state: &TuiState, area: Rect) -> Overlay {
-    let mut out = Overlay::default();
+    let mut out = Overlay::for_viewport(area);
     if state.graphics_mode != GraphicsMode::KittyGraphics
         || state.editor != InputMode::Normal
         || state.reviewing_mission()
