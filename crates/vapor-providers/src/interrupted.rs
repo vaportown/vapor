@@ -519,6 +519,16 @@ pub(crate) fn codex_turn_activity(row: &Value) -> bool {
 /// when its bare `error` event is the last word so far. `rollout_tail` may begin mid-file;
 /// a last line that is still being written means nothing is reported.
 pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
+    let failure = codex_failure_candidate(rollout_tail)?;
+    if crate::codex::turn_status(rollout_tail).disputed_completion {
+        return None;
+    }
+    Some(failure)
+}
+
+/// A cheap filter for deciding when to validate a clipped log. This
+/// result alone cannot authorize a switch or retry.
+pub(crate) fn codex_failure_candidate(rollout_tail: &str) -> Option<TurnFailure> {
     let mut latest: Option<TurnFailure> = None;
     // An older Codex records the error first and then completes the turn without one.
     let mut bare_completion = false;
@@ -574,9 +584,6 @@ pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
             } else {
                 return None;
             };
-            if crate::codex::turn_status(rollout_tail).disputed_completion {
-                return None;
-            }
             let failure = TurnFailure {
                 id: failure_id("codex", &row["timestamp"], &[], line),
                 kind,

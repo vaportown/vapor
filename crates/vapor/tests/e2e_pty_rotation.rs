@@ -6000,6 +6000,36 @@ printf x >> attempts"#,
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_rechecks_a_request_during_startup_retry() {
+        check_rollout_limit(RolloutLimit::RetryRewrite);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_yields_to_a_clipped_abort() {
+        check_rollout_limit(RolloutLimit::ClippedAbort);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_rejects_a_clipped_foreign_error_without_a_screen() {
+        check_rollout_limit(RolloutLimit::ClippedWrong);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_matches_a_clipped_current_error_after_a_delayed_request() {
+        check_rollout_limit(RolloutLimit::ClippedUser);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_accepts_a_bare_current_error_after_a_closed_turn_echo() {
+        check_rollout_limit(RolloutLimit::ClosedEcho);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_refusal_keeps_the_current_request_after_a_delayed_user_row() {
+        check_rollout_limit(RolloutLimit::ForeignUser);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events() {
         check_rollout_limit(RolloutLimit::Aborted);
     }
@@ -6090,6 +6120,12 @@ printf x >> attempts"#,
         MessageExit,
         Aborted,
         WrongTurn,
+        RetryRewrite,
+        ClippedAbort,
+        ClippedWrong,
+        ForeignUser,
+        ClippedUser,
+        ClosedEcho,
         CleanExit,
         Rewritten,
         Grown,
@@ -6143,15 +6179,21 @@ printf x >> attempts"#,
             case,
             RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit
         );
+        let retry_edit = case == RolloutLimit::RetryRewrite;
         let rewritten = matches!(
             case,
             RolloutLimit::Rewritten
+                | RolloutLimit::RetryRewrite
                 | RolloutLimit::Grown
                 | RolloutLimit::Truncated
                 | RolloutLimit::Replaced
         );
         let appended = case == RolloutLimit::Append;
-        let stale = matches!(case, RolloutLimit::Aborted | RolloutLimit::WrongTurn);
+        let clipped = matches!(
+            case,
+            RolloutLimit::ClippedAbort | RolloutLimit::ClippedWrong
+        );
+        let stale = clipped || matches!(case, RolloutLimit::Aborted | RolloutLimit::WrongTurn);
         let resumed = case == RolloutLimit::Resumed;
         let warning = matches!(
             case,
@@ -6204,7 +6246,12 @@ printf x >> attempts"#,
         // before the first frame. Only the fallback cases start with a live
         // writer. Publish a closed file for cases that start in the gap.
         let pending = root_rollout.with_extension("pending");
+        let delayed_user = matches!(
+            case,
+            RolloutLimit::ForeignUser | RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho
+        );
         let live = exiting
+            || delayed_user
             || stale
             || appended
             || rewritten
@@ -6215,7 +6262,9 @@ printf x >> attempts"#,
             root_rollout.display()
         );
         let screen = match case {
-            RolloutLimit::Aborted | RolloutLimit::WrongTurn => format!(
+            RolloutLimit::ClippedUser | RolloutLimit::ClosedEcho => "printf 'Unrecognized layout\\r\\n'\nsleep 3\nexit 9".into(),
+            RolloutLimit::ClippedWrong => "printf 'Unrecognized layout\\r\\n'\nsleep 1.8\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3".into(),
+            RolloutLimit::ClippedAbort | RolloutLimit::Aborted | RolloutLimit::WrongTurn => format!(
                 "cat '{}'\nsleep 1.2\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3",
                 frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
             ),
@@ -6227,7 +6276,7 @@ printf x >> attempts"#,
                     if case == RolloutLimit::CleanExit { 0 } else { 3 }
                 )
             }
-            RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append => format!(
+            RolloutLimit::ForeignUser | RolloutLimit::RetryRewrite | RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append => format!(
                 "cat '{}'",
                 frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
             ),
@@ -6312,25 +6361,50 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
         };
-        let begin = if stale {
+        let begin = if case == RolloutLimit::ClosedEcho {
+            format!(
+                r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed."}}}}\n' "$now" >&3
+{start_turn}
+printf '%s\n' "$new_turn" >&3"#
+            )
+        } else if stale || delayed_user {
             format!("{start_turn}\nprintf '%s\\n' \"$new_turn\" >&3")
         } else {
             String::new()
         };
+        let large_result = r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#;
         let last_row = if stale {
-            let cancel = if case == RolloutLimit::Aborted {
+            let cancel = if matches!(case, RolloutLimit::Aborted | RolloutLimit::ClippedAbort) {
                 r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"new"}}\n' "$now" >&3"#
             } else {
                 ""
             };
+            let padding = if clipped { large_result } else { "" };
             format!(
                 r#"{cancel}
+{padding}
 printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old",{result}}}}}\n' "$now" >&3"#
             )
+        } else if case == RolloutLimit::ClosedEcho {
+            format!(
+                r#"{large_result}
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"old"}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"user_message","turn_id":"old","message":"Start a different build."}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"error","turn_id":"new","codex_error_info":"usage_limit_exceeded"}}}}\n' "$now" >&3"#
+            )
+        } else if case == RolloutLimit::ClippedUser {
+            format!(
+                r#"{large_result}
+printf '{{"timestamp":"%s","type":"response_item","payload":{{"type":"message","role":"user","turn_id":"old","content":[{{"type":"input_text","text":"Use a different build."}}]}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"new",{result}}}}}\n' "$now" >&3"#
+            )
+        } else if case == RolloutLimit::ForeignUser {
+            format!(
+                r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"user_message","turn_id":"old","message":"Start a different build."}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"new",{result}}}}}\n' "$now" >&3"#
+            )
         } else if case == RolloutLimit::LargeTool {
-            // Screen-only refusal just after a complete result larger than
-            // either tail. Preserve the activity time and the open request.
-            r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#.to_string()
+            large_result.to_owned()
         } else {
             format!(
                 "printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",{result}}}}}\\n' \"$now\" >&3"
@@ -6355,7 +6429,9 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  {after_release}printf 'ORIGINAL_FINISHED\\r\\n'\n",
                 // Leave the original on its refusal through another walk. An
                 // edited request must never inherit that refusal on a retry.
-                after_release = if rewritten || appended {
+                after_release = if retry_edit {
+                    "sleep 6\n"
+                } else if rewritten || appended {
                     "sleep 1.5\n"
                 } else {
                     ""
@@ -6386,12 +6462,18 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
 
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         let script_b = dir.join("mock_codex_b.sh");
+        let first_try = if retry_edit {
+            "if mkdir first-try 2>/dev/null; then printf Starting; exit 18; fi"
+        } else {
+            ""
+        };
         // A long staged path can put the prompt across several PTY reads.
         // Capture through Enter and check the entire line against the JSON.
         write_executable_script(
             &script_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n\
+                 {first_try}\n\
                  if test -p original.fifo; then\n\
                     exec 8<original.fifo\nprintf 'stop\\n' > retired.fifo\n\
                     IFS= read -r ack <&8 && exit 6\n\
@@ -6450,7 +6532,9 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                         let modified = fs::metadata(&root_rollout).unwrap().modified().unwrap();
                         let before = fs::read_to_string(&root_rollout).unwrap();
                         let replacement = match case {
-                            RolloutLimit::Grown => "cancel the release and start another build",
+                            RolloutLimit::Grown | RolloutLimit::RetryRewrite => {
+                                "cancel the release and start another build"
+                            }
                             RolloutLimit::Truncated => "stop",
                             _ => "cancel release budgets",
                         };
@@ -7844,6 +7928,12 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
+        real_pty_rechecks_a_request_during_startup_retry,
+        real_pty_codex_refusal_yields_to_a_clipped_abort,
+        real_pty_codex_refusal_rejects_a_clipped_foreign_error_without_a_screen,
+        real_pty_codex_refusal_matches_a_clipped_current_error_after_a_delayed_request,
+        real_pty_codex_refusal_accepts_a_bare_current_error_after_a_closed_turn_echo,
+        real_pty_codex_refusal_keeps_the_current_request_after_a_delayed_user_row,
         real_pty_codex_refusal_cannot_revive_a_request_after_aborted_events,
         real_pty_codex_refusal_cannot_revive_a_request_after_wrong_turn_events,
         real_pty_rechecks_a_longer_rewrite_during_admission,

@@ -524,6 +524,11 @@ impl Completions {
         if (event && matches!(kind, Some("task_aborted" | "turn_aborted")))
             || Self::abort_message(row)
         {
+            // A delayed cancellation of a closed turn cannot cancel the
+            // known new one. Without both IDs keep the conservative hold.
+            if id.is_some_and(|id| self.earlier_turn(id)) {
+                return false;
+            }
             if let Some(closed) = id.or(open) {
                 self.closed.insert(closed, self.current);
             }
@@ -540,6 +545,9 @@ impl Completions {
         {
             self.disputed = true;
             self.pending_answer = None;
+            if !item["error"].is_null() {
+                self.bare_error = ErrorOwner::Conflict;
+            }
             return false;
         }
         if event && matches!(kind, Some("task_complete" | "turn_complete")) {
@@ -548,6 +556,9 @@ impl Completions {
             if accepted {
                 self.expected = None;
             } else {
+                if !item["error"].is_null() {
+                    self.bare_error = ErrorOwner::Conflict;
+                }
                 self.pending_answer = None;
             }
             return accepted;
@@ -573,12 +584,27 @@ impl Completions {
         }
         let request = request_text(row).map(|text| fingerprint(&text));
         if request.is_some() {
+            // An echo can arrive without its original start marker. Never
+            // attach another turn's explicit user record to this request.
+            // Ignore a known closed turn entirely. A matching bare
+            // refusal for the active turn may have no later completion.
+            if id.is_some_and(|id| self.earlier_turn(id)) {
+                return false;
+            }
+            let owner = id.map(fingerprint);
+            let different_turn = self.expected.zip(owner).is_some_and(|(a, b)| a != b);
+            if id.is_some_and(|id| self.closed.get(id).is_some())
+                || (!self.aborted && different_turn)
+                || (self.aborted && owner.is_some() && owner == self.expected)
+            {
+                self.disputed = true;
+                return false;
+            }
             // The event and response representations of one submission
             // can straddle the abort. Neither is permission to replay it.
-            if self.aborted
-                && (self.current.request == request
-                    || id.is_some_and(|id| self.closed.get(id).is_some()))
-            {
+            // A distinct, explicit turn ID proves a new submission even
+            // when the person repeats the cancelled request verbatim.
+            if self.aborted && self.current.request == request && !different_turn {
                 return false;
             }
             self.bare_error = ErrorOwner::Unknown;
@@ -615,6 +641,14 @@ impl Completions {
             self.pending_answer = Some(answer);
         }
         true
+    }
+
+    fn earlier_turn(&self, id: &str) -> bool {
+        self.expected.is_some_and(|owner| owner != fingerprint(id)) && self.closed.get(id).is_some()
+    }
+
+    pub(super) fn rejects_refusal(&self) -> bool {
+        self.aborted || matches!(self.bare_error, ErrorOwner::Conflict)
     }
 
     fn accepts_result(&mut self, item: &Value, id: Option<&str>) -> bool {

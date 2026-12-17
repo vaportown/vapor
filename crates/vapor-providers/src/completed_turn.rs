@@ -627,7 +627,36 @@ impl TurnTail {
     /// A complete turn start is necessary for a retry or follow-up. Readers
     /// still check the last line and the client's completion marker.
     pub fn for_automation(&self) -> Option<&str> {
-        let check = self.local.get_or_init(|| {
+        match self.checked(self.local_check()) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// An incomplete window can still establish a limit. A cancellation
+    /// or an error for a different turn in the checked file rules it out.
+    pub fn rejects_refusal(&self) -> bool {
+        self.clipped_codex
+            .as_ref()
+            .is_some_and(|revision| self.local_check().rejects_refusal(revision))
+    }
+
+    /// A clipped tail can contain a user record replayed by a different
+    /// turn. Prefer the checked exchange, which still knows its owner.
+    /// Only open the full log for a possible failure.
+    pub fn for_failure(&self) -> Option<&str> {
+        if self.clipped_codex.is_none() {
+            return Some(self.records());
+        }
+        crate::interrupted::codex_failure_candidate(self.records())?;
+        if self.rejects_refusal() {
+            return None;
+        }
+        Some(self.for_automation().unwrap_or_else(|| self.records()))
+    }
+
+    fn local_check(&self) -> &crate::codex::RolloutCheck {
+        self.local.get_or_init(|| {
             let mut check = crate::codex::RolloutCheck::default();
             if let Some(revision) = &self.clipped_codex {
                 // A failed read leaves an empty check. This snapshot
@@ -635,11 +664,7 @@ impl TurnTail {
                 let _ = check.refresh(&revision.path);
             }
             check
-        });
-        match self.checked(check) {
-            std::task::Poll::Ready(result) => result,
-            std::task::Poll::Pending => None,
-        }
+        })
     }
 
     /// The terminal reader can perform the first scan off its input loop.

@@ -88,6 +88,30 @@ fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
             true,
         ),
         (
+            "a delayed cancellation of a closed turn",
+            vec![
+                event(json!({"type":"task_complete","turn_id":"old","last_agent_message":"Done."})),
+                start.clone(),
+                user.clone(),
+                event(json!({"type":"turn_aborted","turn_id":"old"})),
+            ],
+            Some("current"),
+            true,
+        ),
+        (
+            "a delayed user record of a closed turn",
+            vec![
+                event(json!({"type":"task_complete","turn_id":"old","last_agent_message":"Done."})),
+                start.clone(),
+                user.clone(),
+                event(
+                    json!({"type":"user_message","turn_id":"old","message":"A previous request."}),
+                ),
+            ],
+            Some("current"),
+            true,
+        ),
+        (
             "wrong id",
             vec![start.clone(), user.clone()],
             Some("old"),
@@ -125,6 +149,32 @@ fn a_refusal_cannot_reopen_an_aborted_or_different_codex_turn() {
                 cancel.clone(),
                 event(json!({"type":"turn_started","turn_id":"next"})),
                 user.clone(),
+            ],
+            Some("next"),
+            true,
+        ),
+        (
+            "new tagged request after abort",
+            vec![
+                start.clone(),
+                user.clone(),
+                cancel.clone(),
+                event(
+                    json!({"type":"user_message","message":"Use the latest build.","turn_id":"next"}),
+                ),
+            ],
+            Some("next"),
+            true,
+        ),
+        (
+            "same request explicitly resubmitted in another turn",
+            vec![
+                start.clone(),
+                user.clone(),
+                cancel.clone(),
+                event(
+                    json!({"type":"user_message","message":"verify release budgets","turn_id":"next"}),
+                ),
             ],
             Some("next"),
             true,

@@ -307,6 +307,14 @@ struct CheckedRollout {
 }
 
 impl RolloutCheck {
+    /// A rejected error or cancellation can precede the bounded window.
+    /// Keep that fact even when there is no complete turn to automate.
+    pub(crate) fn rejects_refusal(&self, revision: &Revision) -> bool {
+        self.checked.as_ref().is_some_and(|checked| {
+            checked.revision == *revision && checked.history.completions.rejects_refusal()
+        })
+    }
+
     pub(crate) fn current(&self, revision: &Revision) -> std::task::Poll<Option<&str>> {
         use std::task::Poll;
         let Some(checked) = self
@@ -464,6 +472,7 @@ impl CodexHistory {
             // Disputed rows do not belong to the active turn. An
             // immediate repeated start still fences an idle receipt.
             if !self.completions.disputed
+                && matches!(kind, Some("task_started" | "turn_started"))
                 && let Some(window) = &mut self.review
             {
                 window.append(line, false);

@@ -510,6 +510,31 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
 
 // spec[verify session.rotation.at-limit]
 #[test]
+fn a_same_length_replacement_with_the_same_timestamp_invalidates_failure_cache() {
+    let dir = unique_temp_dir("refusal-cache");
+    let log=dir.join("rollout.jsonl");
+    let update=dir.join("new.jsonl");
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider=ProviderKind::Codex;
+    let mut reader=FailureReader::new(&pty,"/tmp/example");
+    let output=Instant::now();
+    reader.started_at=UNIX_EPOCH;
+    reader.child_pid=Some(42);
+    reader.probed_output=Some(output);
+    reader.tree_path=Some(log.clone());
+    let original = r#"{"type":"event_msg","timestamp":"2026-12-12T01:00:12.000Z","payload":{"type":"task_complete","error":{"codex_error_info":"usage_limit_exceeded"}}}"#;
+    let other = original.replace("usage_limit_exceeded","other_error_reported");
+    assert_eq!(original.len(),other.len());
+    for (row, limited) in [(&other[..],false),(original,true),(&other[..],false)] {
+        fs::write(&update,format!("{row}\n")).unwrap();
+        fs::File::options().write(true).open(&update).unwrap().set_modified(UNIX_EPOCH+Duration::from_secs(1_700_000_000)).unwrap();
+        fs::rename(&update,&log).unwrap();
+        assert_eq!(reader.read_fresh_usage_limit(output).is_some(),limited);
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
 fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     let (mut pty, _tx, _, _) = idle_handoff_client();
     pty.provider = ProviderKind::Codex;
@@ -522,7 +547,10 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     reader.probed_output = Some(output);
     reader.probe = Some(ConversationProbe { output, result });
     reader.probe_finished = Some(output);
-    reader.last = Some(("previous.jsonl".into(), 3, UNIX_EPOCH, None));
+    let dir = unique_temp_dir("previous-conversation");
+    let previous = dir.join("previous.jsonl");
+    fs::write(&previous, "{}\n").unwrap();
+    reader.last = Some((stage::TranscriptRevision::read(&previous).unwrap(), None));
     reader.set_native_id(Some("first"));
     assert!(reader.probe.is_some());
     reader.set_native_id(Some("second"));

@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared switch, retry and receipt totals for six and eight concurrent clients, migration, mismatch, late correction, capture off and privacy. Older readers at 0.7.49 and 0.7.35 still read the store. Verified original exit and rewrite counts separately on three layouts. A 94 second receipt led to one review and follow-up. Compared 20 missed receipts on 0.7.49 in isolated clients. Checked cancellation and delayed errors and all 12 combinations of four transcript edits on three terminal layouts. Checked that the reader refuses a link and a directory while digesting a regular log. Traced the separate outcomes for an aborted request and a disputed answer at a confirmed limit.",
-    "fingerprint": "8bf663631e75a0ad3e971a3f619fd714d200ca35ea5ffafca448fb001743496f"
+    "evidence": "Replayed six and eight concurrent clients, a 94 second receipt, correction of the original attempt, capture off and migration. The 0.7.35 and 0.7.49 readers opened the new stores. Checked 20 missed 94 second receipts on 0.7.49. Traced exit, cancellation and rewrite counts separately across three layouts, including a changed request between attempts. The health record contains the decision and timing without the request, answer or digest.",
+    "fingerprint": "8b0f496d0b088d26e7facf7dd11e3592d6e09f78734a0ddd14a099b86361ed50"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Both failure paths now check native starts, contexts, aborts, split errors, duplicate user records and mismatched turn IDs. Verified that a genuine new request can proceed. Replayed native and asynchronous forms, marked or conflicting replies, 24 choices in 20 entries and repeated answers. Checked clipped logs, the large ordinary result, 32768 later completions, identity of the staged Codex copy and public-only Claude Code and Antigravity transfers.",
-    "fingerprint": "9d2cfe3479a25dab760909bda4696c72d196c377a1bed0a96e20cd6a2ecdf5af"
+    "evidence": "Verified native and asynchronous forms, 24 choices, conflicting answers and delayed messages. Replayed 32768 later completions. A cancelled turn remains closed. Explicit resubmission under a new ID can proceed, even with identical text. An old tagged request cannot replace the current one. Checked the staged Codex copy and public-only Claude Code and Antigravity transfers.",
+    "fingerprint": "482d16113a24f862674562bb589914d133ada8078c36902395ebbbf10496a560"
   },
   "rotation.opus": {
     "assessment": "supported",
@@ -548,14 +548,14 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Verified 19 live terminal histories with delayed or conflicting error IDs, cancellations and duplicate records. All left the original alone. A new request and a genuine append still delivered once. Twelve edits across three layouts sent no input. The reader verifies regular files before staging and compares the original prefix when a transcript grows. The link and directory checks passed. Replayed a confirmed failed exit, clean exit, typing and progress before retargeting. A conflicting earlier answer can still be recapped at a separate visible limit. A disputed refusal cannot authorize moving the session.",
-    "fingerprint": "9ff47aa241127ee01638610f1f77c769a0b23a43c7182103c2288d9e1bb917ca"
+    "evidence": "Verified 19 delayed or conflicting errors and cancellations. A genuine append delivered once. Twelve edits during admission and twelve around failed launches sent no prompt. The original prefix survives the retry. A different file or request cannot inherit the refusal. Confirmed the cache detects a replacement with the same length and mtime. Checked both sides of a clipped log with a large ordinary tool result. A conflicting or cancelled refusal is inert. A current refusal after a closed turn echo can still switch.",
+    "fingerprint": "56984cf0d440844076824fe79108ed6839cb61a04bdfc9c16cdc49417e2534e5"
   },
   "rotation.pane": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Each of eight simultaneous sessions in one pool transferred its own request and previous answer once. Four resumed and four recapped. Hard refusals and pickers each recovered from one failed launch instead of announcing a 30-minute wait. A second crash kept the regular wait. Work, typed input, choices, drafts and refusals stopped a quick retry, even after a redraw. Checked working directories for all three providers and capacity arriving before and after the wait notice.",
-    "fingerprint": "ca29afd11ab098ddf4f78a0dcedcfff9702e037bf31f9b2ec4881e10fa122dcc"
+    "evidence": "Each of eight simultaneous sessions in one pool transferred its own request and previous answer once. Four resumed and four recapped. Hard refusals and pickers each recovered from one failed launch instead of announcing a 30-minute wait. A second crash kept the regular wait. Work, typed input, choices, drafts and refusals stopped a quick retry, even after a redraw. Checked working directories for all three providers and capacity arriving before and after the wait notice. Twelve edits around a failed replacement on three limit screens sent no prompt and displayed a request to check the original.",
+    "fingerprint": "5a1a71e36c7c05e210be4f3e5c3f27066cefa347e67fb79cbd1021894c79bb89"
   },
   "rotation.reset": {
     "assessment": "supported",
@@ -566,8 +566,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The 0.7.48 screen and log parsers agreed with the guide on Antigravity. A wrapped refusal at an empty prompt switched. A draft, a quote or a log alone did not. A live question held a verified refusal. I replayed Claude Code and Codex with a startup message, an immediate refusal and split menus. Down and a numeric menu choice left the client in place. After Escape the same digit submitted at the editor could start a fresh switch without a spinner.",
-    "fingerprint": "2a7005de5f42ecccc0b51dc3a714ce57decce5965a15d879d423931ebde29d34"
+    "evidence": "Traced the refusal and warning state through redraws, user input, resumed work, and a move from the advisory to a hard limit. Screen and log replays covered a fresh native failure after a delayed user message and a cancellation behind a large tool result. Replacing a cached file with the same length and mtime exposed the new error. The verified path, inode, change time and modification time now fence the cache.",
+    "fingerprint": "8f35e943295e942e50e41732b56cd0802386f5a615fcffb55b16312f12ab2b14"
   },
   "routing.threshold": {
     "assessment": "supported",

@@ -8,6 +8,8 @@ mod admission;
 use admission::{AdmissionResult, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
+mod limit;
+use limit::{CodexLimit, LimitHold, LimitLatch};
 mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
@@ -4291,6 +4293,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         active.provider != ProviderKind::Antigravity || pending_handoff.is_some()
                     })
                     .and_then(|path| read_limit_tail(active.provider, path).ok());
+                if window.as_ref().is_some_and(|w| w.rejects_refusal()) {
+                    limit_check.note(RecoveryOutcome::Withdrawn, Instant::now());
+                    suppressed_limit_epoch = Some(screen_epoch);
+                    continue;
+                }
                 let turn = window.as_ref().and_then(|w| w.for_automation());
                 let unknown_start = active.provider != ProviderKind::Antigravity
                     && active_conversation.is_some()
@@ -4298,9 +4305,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let codex_tail = window
                     .as_ref()
                     .filter(|_| active.provider == ProviderKind::Codex)
-                    .map(|w| w.records());
+                    .map(|w| turn.unwrap_or_else(|| w.records()));
                 let mut completed = match active.provider {
-                    ProviderKind::Codex => turn.or(codex_tail).and_then(codex_completed_turn),
+                    ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),
                     ProviderKind::Claude => {
                         turn.and_then(vapor_providers::completed_turn::claude_completed_turn)
                     }
@@ -4354,6 +4361,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         })
                         .is_none();
                 if !router.input_current(input_at_detection) {
+                    continue;
+                }
+                if !limit.check_request(source_revision.as_ref()) {
+                    let mut timing = self
+                        .health
+                        .switching(input_at_detection, limit.startup_retry.take());
+                    timing.rewritten();
+                    timing.finish(&WalkOutcome::Withdrawn);
+                    limit_check.note(RecoveryOutcome::Withdrawn, Instant::now());
+                    limit.stop_on_rewrite(
+                        router.enters() + active.enters_written.get(),
+                        advisory_only,
+                        &mut tracker,
+                        &mut host_out,
+                    )?;
                     continue;
                 }
                 limit_check.note(RecoveryOutcome::Verified, Instant::now());
@@ -4562,7 +4584,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &router,
                     WalkEvidence {
                         forward: prior,
-                        revision: source_revision.as_ref(),
+                        checkpoint: limit.checkpoint.as_ref(),
                         source: stage::HandoffSource {
                             path: active_conversation.as_deref(),
                             action,
@@ -4606,12 +4628,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         // Retire this refusal as well as its staged handoff.
                         // A re-read could otherwise apply an old failure to
                         // the edited request. A new turn releases the hold.
-                        limit.set_walked(enters_before, advisory_only);
-                        let notice = "The conversation changed during the switch. Check the original request before continuing.";
-                        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
-                        write!(host_out, "\r\n[vapor] {notice}\r\n")
-                            .and_then(|()| host_out.flush())
-                            .map_err(|e| format!("failed to write wait notice: {e}"))?;
+                        limit.stop_on_rewrite(
+                            enters_before,
+                            advisory_only,
+                            &mut tracker,
+                            &mut host_out,
+                        )?;
                     }
                     if matches!(delivery, SwitchDelivery::RecheckLog)
                         && let Some(observed) = &mut limit.codex_limit
@@ -5944,7 +5966,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
-        let mut checkpoint = None;
         let reads_at_refusal = active.absorbed_reads;
         let progress = active.native_progress;
         let dialog_progress = active.native_dialog_progress;
@@ -6044,9 +6065,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 }
                             };
 
-                            if let Some(revision) = evidence.revision {
-                                checkpoint.get_or_insert_with(|| revision.for_switch());
-                            }
                             let screen_tail = active.screen.tail_text(80);
                             let built_handoff = if let Some(prior) = evidence.forward {
                                 evidence.source.action.forward(
@@ -6267,7 +6285,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         ProviderKind::Codex => false,
                     };
-                    let change = checkpoint.as_ref().map(stage::SwitchCheckpoint::change);
+                    let change = evidence.checkpoint.map(stage::SwitchCheckpoint::change);
                     let rewritten = change == Some(stage::TranscriptChange::Rewritten);
                     let transcript_advanced = conversation_changed
                         || writer_appeared
@@ -7874,7 +7892,7 @@ struct PendingHandoff {
 
 struct WalkEvidence<'a> {
     forward: Option<&'a HandoffBundle>,
-    revision: Option<&'a stage::TranscriptRevision>,
+    checkpoint: Option<&'a stage::SwitchCheckpoint>,
     source: stage::HandoffSource<'a>,
     warning: bool,
     failure_id: Option<&'a str>,
@@ -7959,8 +7977,8 @@ struct FailureReader {
     tree_path: Option<PathBuf>,
     last_verified_codex: Option<PathBuf>,
     validation: RolloutValidation,
-    /// The file last parsed, its size and time, and what it held.
-    last: Option<(PathBuf, u64, SystemTime, Option<TurnFailure>)>,
+    /// The checked revision and the failure, if any, at its end.
+    last: Option<(stage::TranscriptRevision, Option<TurnFailure>)>,
 }
 
 impl FailureReader {
@@ -8008,18 +8026,18 @@ impl FailureReader {
             return self.antigravity_conversation().ok().flatten();
         }
         let path = if self.provider == ProviderKind::Codex {
-            self.tree_path.as_ref()
+            self.tree_path.as_deref()
         } else {
             self.last
                 .as_ref()
-                .map(|(path, _, _, _)| path)
-                .or(self.tree_path.as_ref())
+                .map(|(revision, _)| revision.path())
+                .or(self.tree_path.as_deref())
         }?;
         std::fs::symlink_metadata(path)
             .ok()?
             .file_type()
             .is_file()
-            .then(|| path.clone())
+            .then(|| path.to_path_buf())
     }
 
     fn current_writer(&self) -> Option<PathBuf> {
@@ -8114,44 +8132,6 @@ impl FailureReader {
             self.tree_path = self.active_path();
         }
         self.tree_path.clone().filter(|path| path.is_file())
-    }
-
-    fn read_with_len(&mut self, last_output: Instant) -> Option<(TurnFailure, u64)> {
-        let path = self.resolve_path(last_output)?;
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.file_type().is_file() {
-            return None;
-        }
-        let len = meta.len();
-        let modified = meta.modified().ok()?;
-        if let Some((last_path, last_len, at, failure)) = &self.last
-            && *last_path == path
-            && *last_len == len
-            && *at == modified
-        {
-            return failure.clone().map(|f| (f, len));
-        }
-        let tail = read_turn_tail(self.provider, &path).ok()?;
-        let failure = self.parse_failure(tail.records()).filter(|failure| {
-            failure.kind == FailureKind::UsageLimit || tail.for_automation().is_some()
-        });
-        self.last = Some((path, len, modified, failure.clone()));
-        failure.map(|f| (f, len))
-    }
-
-    fn parse_failure(&self, tail: &str) -> Option<TurnFailure> {
-        if self.provider == ProviderKind::Claude {
-            let (id, _) = self.claude_session()?;
-            return claude_session_failure(tail, &id);
-        }
-        let failure = parse_provider_failure(self.provider, tail)?;
-        if self.provider == ProviderKind::Codex
-            && failure.kind == FailureKind::Transient
-            && vapor_providers::codex::turn_status(tail).waiting()
-        {
-            return None;
-        }
-        Some(failure)
     }
 
     fn read(&mut self, last_output: Instant) -> Option<TurnFailure> {
@@ -8366,8 +8346,8 @@ impl FailureReader {
         read_turn_tail(self.provider, path)
             .ok()
             .and_then(|tail| {
-                let raw = tail.records();
-                self.fresh_limit(self.parse_failure(raw)?, raw.len() as u64)
+                let records = tail.for_failure()?;
+                self.fresh_limit(self.parse_failure(records)?, records.len() as u64)
             })
             .is_some_and(|failure| failure.id == expected_id)
     }
@@ -8874,36 +8854,6 @@ struct LimitInput {
     editor_returned: bool,
 }
 
-/// Remember when the refusal or picker first appeared across writer
-/// retries and redraws. Later input and work belong to the original.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CodexLimit {
-    generation: u64,
-    seen_ms: u64,
-    writer_seen: bool,
-}
-
-/// What a session remembers about the limit on its screen until a new turn begins. A
-/// redraw of the same limit (the client's own repaint, a resize) is not a new limit, and a
-/// redraw can pass through screens that read as no state or even as a prompt.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct LimitLatch {
-    startup_retry: StartupRetry,
-    /// A person who takes over a limit screen keeps the original editor.
-    codex_limit: Option<CodexLimit>,
-    /// Staging again for the same refusal must not report or claim twice.
-    reported: bool,
-    /// A walk of the pool found no harness to take over. Another walk would retry every
-    /// harness and hold the terminal again.
-    walked: bool,
-    /// An advisory can be dismissed without starting another turn.
-    warning_only: bool,
-    /// An earned reset was redeemed for this limit. Another claim could spend another.
-    redeemed: bool,
-    /// The Enters sent to the client when the latch was set.
-    enters_at: u64,
-}
-
 /// A session that found no harness to take over at its limit, waiting to walk the pool
 /// again.
 struct Park {
@@ -8992,57 +8942,6 @@ fn reset_not_redeemed_notice(resp: &ClaimResetResponse, account: &AccountRecord)
             account.label, account.id.0
         )
     })
-}
-
-/// What a read of the screen does to the hold that tells the person a walk found no
-/// harness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LimitHold {
-    /// No walk is remembered: a Limit hold ends.
-    Release,
-    /// The limit a walk was made for is on screen: the hold stands, or is set again.
-    Keep(&'static str),
-    /// Nothing to change.
-    Leave,
-}
-
-impl LimitLatch {
-    fn set_walked(&mut self, enters: u64, warning_only: bool) {
-        self.walked = true;
-        self.warning_only = warning_only;
-        self.enters_at = enters;
-    }
-
-    fn set_redeemed(&mut self, enters: u64) {
-        self.redeemed = true;
-        self.enters_at = enters;
-    }
-
-    /// Takes in one read of the screen and the count of Enters sent to the client so far.
-    /// A refusal lasts until a new turn. An advisory also ends at an empty
-    /// composer or a hard refusal. A partial redraw ends neither.
-    fn read(&mut self, cls: ScreenClassification, enters: u64) -> LimitHold {
-        if self.warning_only
-            && matches!(
-                cls,
-                ScreenClassification::Codex(
-                    CodexState::EmptyInputBox | CodexState::UsageLimitRefusal
-                )
-            )
-        {
-            *self = Self::default();
-            return LimitHold::Release;
-        }
-        if at_work(cls) || enters != self.enters_at {
-            *self = Self::default();
-        }
-        match is_limit_state(cls) {
-            Some(reason) if self.walked => LimitHold::Keep(reason),
-            _ if self.walked => LimitHold::Leave,
-            Some(_) => LimitHold::Leave,
-            None => LimitHold::Release,
-        }
-    }
 }
 
 /// Whether the screen shows a turn at work. No part of a limit screen reads as one.
@@ -9933,6 +9832,7 @@ mod tests {
     ];
 
     const SET: LimitLatch = LimitLatch {
+        checkpoint: None,
         startup_retry: StartupRetry::Available,
         codex_limit: Some(CodexLimit {
             generation: 1,
@@ -9972,7 +9872,7 @@ mod tests {
             }
             // A turn at work ends it.
             for work in AT_WORK {
-                let mut after = latch;
+                let mut after = latch.clone();
                 after.read(work, 3);
                 assert_eq!(after, LimitLatch::default(), "{run:?} then {work:?}");
             }
@@ -11029,7 +10929,7 @@ mod tests {
         let stale = dir.path().join("old.jsonl");
         fs::write(&stale, "{}\n").unwrap();
         reader.tree_path = Some(stale.clone());
-        reader.last = Some((stale, 3, UNIX_EPOCH, None));
+        reader.last = Some((stage::TranscriptRevision::read(&stale).unwrap(), None));
         reader.set_native_id(None);
         assert!(reader.active_path().is_none());
         reader.set_native_id(Some(current));
@@ -13577,7 +13477,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         forward: None,
-                        revision: None,
+                        checkpoint: None,
                         source: stage::HandoffSource {
                             path: source_path.as_deref(),
                             action: stage::HandoffAction::Resume,
@@ -13794,7 +13694,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         forward: None,
-                        revision: None,
+                        checkpoint: None,
                         source: stage::HandoffSource {
                             path: None,
                             action: stage::HandoffAction::Resume,
@@ -13995,7 +13895,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         forward: None,
-                        revision: None,
+                        checkpoint: None,
                         source: stage::HandoffSource {
                             path: None, action: stage::HandoffAction::Resume, previous: None,
                         },
@@ -14314,6 +14214,13 @@ mod tests {
         fs::write(&path, frame).unwrap();
         path.to_string_lossy().into_owned()
     }
+
+    // Both halves of these exchanges read until the other client wins
+    // or exits. A missed handoff must fail the test with the terminal
+    // evidence instead of leaving the entire workspace waiting on read.
+    const MOCK_CLIENT_TIMEOUT: &str = "( sleep 20; kill -KILL $$ ) </dev/null >/dev/null 2>&1 &\n\
+        watchdog=$!\n\
+        trap 'kill $watchdog 2>/dev/null' EXIT";
 
     fn write_script(path: &Path, body: &str) {
         vapor_test_support::write_executable(path, body, 0o755);
@@ -16283,7 +16190,7 @@ esac
         write_script(
             &script_a,
             &format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  cat '{limit}'\n\
                  while IFS= read -r line; do :; done\n",
                 limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
@@ -16296,7 +16203,7 @@ esac
         write_script(
             &script_b,
             &format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  stty -echo\n\
                  printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
                  cat '{idle}'\n\
@@ -16361,7 +16268,7 @@ esac
             .run_with_writer(out.clone(), None)
             .expect("runner should complete handoff");
 
-        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.exit_code, 0, "terminal output: {}", out.text());
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
         assert!(
@@ -16497,7 +16404,7 @@ esac
         write_script(
             &script_a,
             &format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  printf '\\033[?1049h\\033[?1000h'\n\
                  cat '{limit}'\n\
                  while IFS= read -r line; do :; done\n",
@@ -16508,7 +16415,7 @@ esac
         write_script(
             &script_b,
             &format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  stty -echo\n\
                  printf '\\033[>7u\\033[?1049h\\033[?1000h\\033[?1006h\\033[>7u'\n\
                  cat '{idle}'\n\
@@ -16569,7 +16476,7 @@ esac
             .run_with_writer(out.clone(), None)
             .expect("runner should complete handoff without replaying CLI prompt");
 
-        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.exit_code, 0, "terminal output: {}", out.text());
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
         let output = out.text();
@@ -16811,7 +16718,7 @@ esac
         write_script(
             &script_a,
             &format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  cat '{limit}'\n\
                  while IFS= read -r line; do :; done\n",
                 limit = frame_file(&dir, "limit", vapor_vt::samples::CODEX_USAGE_LIMIT)
@@ -16821,7 +16728,7 @@ esac
         write_script(
             &script_b,
             &format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
@@ -16834,7 +16741,7 @@ esac
         write_script(
             &script_c,
             &format!(
-                "#!/bin/sh\n\
+                "#!/bin/sh\n{MOCK_CLIENT_TIMEOUT}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
                  IFS= read -r line || exit 1\n\
@@ -16893,9 +16800,14 @@ esac
             .run_with_writer(out.clone(), None)
             .expect("resumed Codex session should rotate to another Codex harness");
 
-        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.exit_code, 0, "terminal output: {}", out.text());
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
-        assert_eq!(outcome.active_provider, ProviderKind::Codex);
+        assert_eq!(
+            outcome.active_provider,
+            ProviderKind::Codex,
+            "terminal output: {}",
+            out.text()
+        );
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
         assert!(out.text().contains("RECEIVED_HANDOFF: "));
 

@@ -4386,6 +4386,41 @@
       "expect": ["rotation.order"],
       "expectBroken": []
     },
+    "rotation.check-between-walks": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "if !limit.check_request(source_revision.as_ref()) {",
+      "after": "if false {",
+      "expect": ["rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.keep-checked-append": {
+      "path": "crates/vapor/src/swap/limit.rs",
+      "before": "stage::TranscriptChange::Rewritten => return false,",
+      "after": "stage::TranscriptChange::Rewritten => return true,",
+      "expect": ["rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.check-cached-revision": {
+      "path": "crates/vapor/src/swap/limit.rs",
+      "before": "&& *cached == revision",
+      "after": "&& true",
+      "expect": ["rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.resolve-clipped-refusal": {
+      "path": "crates/vapor-providers/src/completed_turn.rs",
+      "before": "if self.rejects_refusal() {",
+      "after": "if false {",
+      "expect": ["health.recovery", "rotation.order"],
+      "expectBroken": []
+    },
+    "rotation.match-current-request": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.aborted && self.current.request == request",
+      "after": "self.aborted && false",
+      "expect": ["health.recovery", "rotation.handoff", "rotation.order"],
+      "expectBroken": []
+    },
     "rotation.file-growth": {
       "path": "crates/vapor-providers/src/stage.rs",
       "before": "inode == wm.inode && meta.len() == wm.byte_len",

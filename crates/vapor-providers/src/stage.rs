@@ -38,6 +38,10 @@ impl TranscriptRevision {
         })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn unchanged(&self) -> bool {
         Self::read(&self.path).is_ok_and(|current| current == *self)
     }
@@ -45,9 +49,10 @@ impl TranscriptRevision {
 
 /// Evidence for one switch only. A length change cannot distinguish a
 /// normal append from a request edited in place. Seal the original bytes
-/// once, after leasing a replacement, never on the idle input loop.
-pub struct SwitchCheckpoint<'a> {
-    original: &'a TranscriptRevision,
+/// once per refusal, including the time spent waiting for a retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchCheckpoint {
+    original: TranscriptRevision,
     prefix: Option<[u8; 32]>,
 }
 
@@ -59,9 +64,9 @@ pub enum TranscriptChange {
 }
 
 impl TranscriptRevision {
-    pub fn for_switch(&self) -> SwitchCheckpoint<'_> {
+    pub fn for_switch(&self) -> SwitchCheckpoint {
         SwitchCheckpoint {
-            original: self,
+            original: self.clone(),
             prefix: self.digest_prefix(self.watermark.byte_len),
         }
     }
@@ -75,7 +80,7 @@ impl TranscriptRevision {
     }
 }
 
-impl SwitchCheckpoint<'_> {
+impl SwitchCheckpoint {
     /// Verify both sides of a possible append. A concurrent change during
     /// either read, replacement, truncation or an unavailable prefix cannot
     /// carry the previous refusal into another walk.
@@ -83,11 +88,16 @@ impl SwitchCheckpoint<'_> {
         let Ok(current) = TranscriptRevision::read(&self.original.path) else {
             return TranscriptChange::Rewritten;
         };
-        if current == *self.original {
+        self.compare(&current)
+    }
+
+    pub fn compare(&self, current: &TranscriptRevision) -> TranscriptChange {
+        if *current == self.original {
             return TranscriptChange::Unchanged;
         }
         let before = &self.original.watermark;
-        if current.watermark.inode == before.inode
+        if current.path == self.original.path
+            && current.watermark.inode == before.inode
             && current.watermark.byte_len > before.byte_len
             && self.prefix.is_some()
             && current.digest_prefix(before.byte_len) == self.prefix

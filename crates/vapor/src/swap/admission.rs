@@ -149,7 +149,7 @@ impl WalkEvidence<'_> {
             || active.reads.load(Ordering::Acquire) != reads_at_refusal.wrapping_add(1)
             || self.warning
             || self.failure_id.is_some()
-            || self.revision.is_none()
+            || self.checkpoint.is_none()
             || !matches!(active.provider, ProviderKind::Codex | ProviderKind::Claude)
             || staged
                 .and_then(|b| b.active_prompt.as_deref())

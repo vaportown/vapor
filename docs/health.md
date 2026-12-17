@@ -31,7 +31,7 @@ A replacement can exit before its editor appears. Vapor can check the pool again
 <!-- claim[health.recovery] -->
 If the original client exits with an error while its replacement starts, Vapor can finish a switch already in progress. It needs a saved request, a hard limit on screen and a matching error in the same conversation. A clean exit, a signal or new input cancels the switch. Under `switches`, compare `continued_after_original_exit` with `original_exits` to see how many of these transfers started work. A canceled turn or an error from a different Codex turn cannot authorize a continuation.
 
-If a conversation log grows during a switch, Vapor checks that the original bytes are intact before reading it again. If the client edits, truncates or replaces that log, Vapor stops the transfer and asks you to check the original pane. Look for `stopped_on_rewrite`. The check keeps a temporary digest in memory. Health records only the outcome.
+If a conversation log grows during a switch or while Vapor waits to try another client, Vapor checks that the original bytes are intact before reading it again. If the client edits, truncates or replaces that log, Vapor stops the transfer and asks you to check the original pane. Look for `stopped_on_rewrite`. The check keeps a temporary digest in memory. Health records only the outcome.
 
 ## Did the new client pick up the request?
 
