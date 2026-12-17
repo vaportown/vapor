@@ -500,8 +500,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "CI 50071976871 reported 18,514,264 runtime and 25,492,400 installed native bytes for ARM Linux musl. Both archive paths use the same runtime, host and Trail check. With hard-linked command names and a distinct host, all four targets passed at the three caps and rejected one extra byte on each. Both release_limits tests passed, including the guide and the separate 6.25 MiB Trail limit.",
-    "fingerprint": "8af0727b92e050d1ef9b11c82547c4fe6b274ca2c5ed91eca39eb598a86cc0c1"
+    "evidence": "Installed native bytes were 28,334,352 GNU and 30,933,376 musl on x86-64 (run 50077501354), and 25,492,400 musl on ARM (run 50071976871). Both archive paths call the same check. Using hard-linked commands and a separate host on every target, the exact runtime, combined and Trail limits passed and one byte over each failed. Both release_limits tests passed, including the guide and the separate 6.25 MiB Trail limit.",
+    "fingerprint": "ca6d4acc8d2b90d112a46879e33877e2261e795668fb3a192c9f3c8235f415fc"
   },
   "release.shares": {
     "assessment": "supported",
