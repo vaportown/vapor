@@ -206,8 +206,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Exercised both digest and automatic cases on 34efbab1 with the sign-in retry change and Trail 0.6.11. Revocation cleared both waiting sessions before either consumed fuel. After sign-in, three eligible turns produced two chapters with one call per turn and 1.35 fuel total. Pre-consent work stayed excluded. An interrupted turn stayed local. Late usage settled without publishing withdrawn text. The provider was synthetic.",
-    "fingerprint": "a48004712f9047c2c540c74599889963b6ddd4678e3275e4949997482f26f63b"
+    "evidence": "Replayed automatic and digest on d13c5287 with the sign-in retry changes and Trail 0.6.11. Two waiting sessions were revoked before spending fuel. After sign-in three turns produced two chapters with one synthetic call per turn and 1.35 fuel total. Pre-consent work stayed excluded. An interruption stayed local. Late usage settled without publishing withdrawn text. The admission test changed login and quota after the first check and preserved manual behavior and explicit holds.",
+    "fingerprint": "e53d200d91594317d290e2d33213ca28b5fd8549a5bc90bcdb92b6cdbe14fd7a"
   },
   "history.import": {
     "assessment": "supported",

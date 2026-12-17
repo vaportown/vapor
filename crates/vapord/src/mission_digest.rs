@@ -260,11 +260,17 @@ async fn qualified(
     db: &VaporStore,
     grant: &Request,
     session_id: SessionId,
+    automatic: bool,
 ) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
     if !grant.vendors.contains(&ProviderKind::Claude) {
         return Err("unqualified");
     }
     let accounts = state.accounts().await;
+    // The last usable login can disappear while Trail is reading the turn.
+    // Classify the same pool snapshot that supplies the route candidates.
+    if automatic && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
+        return Err("capacity");
+    }
     let candidates: Vec<_> = accounts
         .iter()
         .filter(|a| a.provider == ProviderKind::Claude)
@@ -510,7 +516,8 @@ impl Job<'_> {
         };
         // Wait using metadata only. Re-read the pool at admission after opening
         // the turn, so a login change during the read cannot authorize a call.
-        if matches!(self.authority, Authority::Automatic(_))
+        let automatic = matches!(self.authority, Authority::Automatic(_));
+        if automatic
             && waiting_for_claude(
                 &self.state.accounts().await,
                 self.state.host_id(),
@@ -538,8 +545,14 @@ impl Job<'_> {
                 self.grant.exchange_id, self.grant.source_revision
             ),
         };
-        let (route, account, lease, quote) =
-            qualified(self.state, self.db, &self.grant, SessionId(session_id)).await?;
+        let (route, account, lease, quote) = qualified(
+            self.state,
+            self.db,
+            &self.grant,
+            SessionId(session_id),
+            automatic,
+        )
+        .await?;
         let input = Input {
             turn: meta.turn,
             previous_chapter: &old,
@@ -993,10 +1006,9 @@ fn long_replies_preserve_the_ask_and_captions() {
     );
 }
 
-// spec[verify summary.turn.automatic]
-#[test]
-fn only_a_login_or_quota_gap_defers_admission() {
-    let account = |readiness: AccountReadiness| AccountRecord {
+#[cfg(test)]
+fn account(readiness: AccountReadiness) -> AccountRecord {
+    AccountRecord {
         facets: Default::default(),
         id: vapor_proto::AccountId("claude:fixture".into()),
         provider: ProviderKind::Claude,
@@ -1009,7 +1021,12 @@ fn only_a_login_or_quota_gap_defers_admission() {
         active_sessions: 0,
         active_frontier_sessions: 0,
         supports_images: false,
-    };
+    }
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn only_a_login_or_quota_gap_defers_admission() {
     let held = account(vapor_core::ranking::hold_readiness("Paused".into(), None));
     let timed = account(vapor_core::ranking::hold_readiness(
         "Paused".into(),
@@ -1038,4 +1055,56 @@ fn only_a_login_or_quota_gap_defers_admission() {
         limited,
         account(AccountReadiness::Ready)
     ]));
+}
+
+// spec[verify summary.turn.automatic]
+#[tokio::test]
+async fn admission_rechecks_login_after_reading_the_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let db = state.vapor_store().unwrap();
+    let grant = digest::request(&json!({
+        "session_id": format!("claude:{}", "a".repeat(24)),
+        "exchange_id": format!("e_{}", "b".repeat(24)),
+        "source_revision": "c".repeat(64),
+        "vendors": ["claude"],
+        "retain": "local_summaries",
+        "context": "session_chapter_summaries",
+        "max_microfuel": 1_000_000,
+    }))
+    .unwrap();
+    let admit = |automatic| qualified(&state, &db, &grant, SessionId("fixture".into()), automatic);
+    let until = Some(DaemonState::now_secs() + 3600);
+    for (after_read, expected) in [
+        (AccountReadiness::SignedOut, "capacity"),
+        (
+            AccountReadiness::Limited {
+                resets_at_secs: until,
+                reason: "Limit".into(),
+            },
+            "capacity",
+        ),
+        (
+            vapor_core::ranking::hold_readiness("Paused".into(), None),
+            "unqualified",
+        ),
+        (
+            vapor_core::ranking::hold_readiness("Paused".into(), until),
+            "unqualified",
+        ),
+    ] {
+        state
+            .upsert_account(account(AccountReadiness::Ready))
+            .await
+            .unwrap();
+        assert!(!waiting_for_claude(
+            &state.accounts().await,
+            state.host_id(),
+            DaemonState::now_secs()
+        ));
+        state.upsert_account(account(after_read)).await.unwrap();
+        assert_eq!(admit(true).await.err(), Some(expected));
+        assert_eq!(admit(false).await.err(), Some("unqualified"));
+    }
 }
