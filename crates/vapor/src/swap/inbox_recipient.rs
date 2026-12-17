@@ -199,3 +199,55 @@ impl InboxWatch {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec[verify session.live.steer]
+    #[test]
+    fn session_input_withholds_a_correction_across_unread_output_or_a_menu() {
+        let watch = InboxWatch::default();
+        let input = Arc::new(InputProgress::default());
+        let reads = Arc::new(AtomicU64::new(3));
+        let frame = || SteeringFrame {
+            input: input.clone(),
+            reads: reads.clone(),
+            input_at_detection: 0,
+            absorbed: 3,
+        };
+        *watch.steering_frame.lock().unwrap() = Some(frame());
+        let (home, thread, cwd) = (
+            PathBuf::from("/fixture"),
+            "one".to_owned(),
+            "/work".to_owned(),
+        );
+        let observe = |clear: bool| {
+            watch.recipient.lock().unwrap().observe_input(
+                42,
+                ProviderKind::Codex,
+                "payer",
+                false,
+                clear.then_some((&home, &thread, &cwd)),
+            )
+        };
+        observe(true);
+        let offered = watch.snapshot();
+        assert!(watch.steering_current(&offered));
+        reads.store(4, Ordering::Release);
+        assert!(!watch.steering_current(&offered));
+        observe(false);
+        observe(true);
+        *watch.steering_frame.lock().unwrap() = Some(SteeringFrame {
+            absorbed: 4,
+            ..frame()
+        });
+        assert!(!watch.steering_current(&offered));
+        let fresh = watch.snapshot();
+        assert!(watch.steering_current(&fresh));
+        input.read.store(1, Ordering::SeqCst);
+        assert!(!watch.steering_current(&fresh));
+        watch.request_reset();
+        assert!(watch.snapshot().steering.is_none());
+    }
+}
