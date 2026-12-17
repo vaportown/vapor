@@ -4637,7 +4637,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     answerer = FolderAnswerer::finished(Instant::now());
                     question_watch.note(RecoveryOutcome::Withdrawn, Instant::now());
                     continuation.client_replaced(unix_ms(active.started_at));
-                    followup.client_replaced(unix_ms(active.started_at));
+                    followup.client_replaced(unix_ms(active.started_at), selection.generation);
                     if let Some(mut old) = pending_handoff.take() {
                         old.finish_check(RecoveryOutcome::Limited);
                     }
@@ -6397,9 +6397,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             &mut watch,
                             || !router.input_current(evidence.input_at_detection),
                         )?;
-                        timing.delivery(delivery);
                         let check = DeliveryCheck::after(
                             watch,
+                            &mut timing,
                             delivery,
                             active,
                             self.config.pace,

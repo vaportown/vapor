@@ -357,6 +357,7 @@ fn recovery_text(text: &mut String, report: &Report) {
                 RecoveryOutcome::Cleared => "cleared",
                 RecoveryOutcome::Withdrawn => "withdrawn",
                 RecoveryOutcome::Withheld => "withheld",
+                RecoveryOutcome::AnswersTooLong => "held for long answers",
                 RecoveryOutcome::Limited => "limited again",
                 RecoveryOutcome::Capped => "at cap",
                 RecoveryOutcome::Unconfirmed => "unconfirmed",
@@ -1180,9 +1181,10 @@ mod tests {
             .recovery
             .entry(RecoveryKind::RecapReview)
             .or_default();
-        row.attempts = 5;
+        row.attempts = 6;
         row.outcomes.extend([
             (RecoveryOutcome::Done, 1),
+            (RecoveryOutcome::AnswersTooLong, 1),
             (RecoveryOutcome::NeedsPerson, 1),
             (RecoveryOutcome::Submitted, 1),
             (RecoveryOutcome::Unconfirmed, 1),
@@ -1201,6 +1203,7 @@ mod tests {
         question.outcomes.insert(RecoveryOutcome::Cleared, 1);
         let output = report.text();
         assert!(output.contains("Review after recap  1 submitted, awaiting confirmation, 1 started, 1 finished, 1 need you, 1 unconfirmed"));
+        assert!(output.contains("1 held for long answers"));
         assert!(output.contains("First detected by  picker 1, transcript 2"));
         assert!(output.contains("Saved in handoff  request and answer 1, neither 1"));
         assert!(output.contains("Confirmed after retry  1 of 2"));

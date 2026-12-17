@@ -108,6 +108,7 @@ pub enum RecoveryOutcome {
     Unavailable,
     TimedOut,
     Failed,
+    AnswersTooLong,
 }
 
 impl RecoveryOutcome {
@@ -123,6 +124,7 @@ impl RecoveryOutcome {
             | Self::Cleared
             | Self::Withdrawn
             | Self::Withheld
+            | Self::AnswersTooLong
             | Self::Limited
             | Self::Capped => None,
         }
@@ -408,6 +410,13 @@ impl Sample {
     /// must never overwrite a decision or increase the denominator.
     pub(super) fn stage(&self) -> (&'static str, i64) {
         match self {
+            // A handoff can acquire an exact receipt after its normal
+            // observation window. Replace that miss under the same key.
+            Self::Recovery(Recovery {
+                kind: RecoveryKind::Recap | RecoveryKind::Resume,
+                outcome: RecoveryOutcome::Started,
+                ..
+            }) => ("recovery", 5),
             Self::Recovery(progress) => ("recovery", progress.outcome.stage()),
             Self::AccountChange { .. } => ("account", 1),
             Self::ClientTurn { .. } => ("client_turn", 1),

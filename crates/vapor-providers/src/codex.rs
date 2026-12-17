@@ -4,7 +4,7 @@
 //! OpenAI Codex CLI provider adapter (`codex` CLI + `CODEX_HOME` isolation).
 
 mod turn_status;
-pub(crate) use turn_status::question_reply_body;
+pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
 
 use crate::stage::{
@@ -191,6 +191,7 @@ struct CodexHistory {
     turn_id: Option<String>,
     interrupted: bool,
     unlabelled: Option<PublicTurn>,
+    forms: turn_status::Forms,
 }
 
 impl CodexHistory {
@@ -203,10 +204,14 @@ impl CodexHistory {
             turn_id: None,
             interrupted: false,
             unlabelled: None,
+            forms: turn_status::Forms::default(),
         }
     }
 
     fn record(&mut self, record: &Value) {
+        if let Some(answer) = self.forms.observe(record) {
+            self.public.push(answer, false);
+        }
         let item = record.get("payload").unwrap_or(record);
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
@@ -259,6 +264,16 @@ impl CodexHistory {
             self.unlabelled = Some(turn.clone());
         }
         if turn.role == "user" {
+            if vapor_core::followup::is_question_reply(&turn.text) {
+                // Forms already kept the matched items. A replayed envelope
+                // must not duplicate them or become the new task.
+                self.last_user_was_item = None;
+                if self.completed {
+                    self.active_prompt = None;
+                }
+                self.completed = false;
+                return;
+            }
             let response_item = record["type"] == "response_item";
             // Some clients record both representations of one request.
             if self.last_user_was_item == Some(!response_item) && self.public.last_is(&turn) {
@@ -266,11 +281,7 @@ impl CodexHistory {
                 return;
             }
             self.last_user_was_item = Some(response_item);
-            if question_reply_body(&turn.text).is_none() {
-                self.active_prompt = Some(turn.text.clone());
-            } else if self.completed {
-                self.active_prompt = None;
-            }
+            self.active_prompt = Some(turn.text.clone());
             self.completed = false;
         } else {
             self.last_user_was_item = None;
@@ -905,6 +916,15 @@ mod tests {
                     history.public.last_request().as_deref(),
                     Some("Check both builds.")
                 );
+                if !answer.trim().is_empty() {
+                    let (turns, index) = history.public.finish();
+                    assert_eq!(turns[index.unwrap()].text, "First build complete.");
+                    assert_eq!(turns.iter().filter(|t| t.text == answer_row).count(), 1);
+                    history = CodexHistory::new(20);
+                    for row in &rows {
+                        history.record(row);
+                    }
+                }
                 history.record(&message("Hold the release."));
                 assert_eq!(history.active_prompt.as_deref(), Some("Hold the release."));
             }

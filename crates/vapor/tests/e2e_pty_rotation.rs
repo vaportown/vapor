@@ -6399,6 +6399,11 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_native_answers_across_long_progress() {
+        check_warning_recap(Replacement::NativeForm);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff() {
         check_warning_recap(Replacement::Refuses);
     }
@@ -6534,6 +6539,7 @@ exit 0
     enum Replacement {
         Ready,
         AnsweredForm,
+        NativeForm,
         InstantAnswer,
         FirstResponseRefused,
         LateReceipt,
@@ -6570,6 +6576,7 @@ exit 0
             replacement,
             Replacement::Ready
                 | Replacement::AnsweredForm
+                | Replacement::NativeForm
                 | Replacement::Repainting
                 | Replacement::PartialRecord
         ) && !instant
@@ -6588,8 +6595,15 @@ exit 0
         let tool = matches!(replacement, Replacement::CommentaryAfterTool);
         let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
         let recap_only = answered || unverified || (partial && !dated) || early_refusal;
-        let answered_form = matches!(replacement, Replacement::AnsweredForm);
-        let answers = if answered_form {
+        let native = matches!(replacement, Replacement::NativeForm);
+        let answered_form = matches!(
+            replacement,
+            Replacement::AnsweredForm | Replacement::NativeForm
+        );
+        let answers = if native {
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"ask-a","arguments":{"questions":[{"id":"a","question":"Which target?"},{"id":"b","question":"Which test group?"}]}}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"ask-a","output":{"answers":{"a":{"answers":["Desktop"]},"b":{"answers":["Smoke"]},"unrelated":{"answers":["PRIVATE_MARKER"]}}}}}"#
+        } else if answered_form {
             r#"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask-a","arguments":{"questions":[{"title":"Which target?"},{"title":"Which test group?"}]}}}
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<send_user_message_question_reply>\n[{\"question\":\"Which target?\",\"answer\":\"Desktop\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",0]\"}]\n</send_user_message_question_reply>"}]}}
 {"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>\n[{\"question\":\"Which test group?\",\"answer\":\"Smoke\",\"questionItemId\":\"[\\\"request_user_input_async\\\",\\\"ask-a\\\",1]\"}]\n</send_user_message_question_reply>"}}"#
@@ -6625,6 +6639,9 @@ if {answered_form}; then
     cat >&3 <<'ANSWERS'
 {answers}
 ANSWERS
+    for i in $(seq 1 28); do
+        printf '{{"type":"event_msg","payload":{{"type":"agent_message","phase":"commentary","message":"Progress %s"}}}}\n' "$i" >&3
+    done
 fi
 if {chain}; then
     # A large tool result moves the request outside the completion reader's tail.
@@ -6877,6 +6894,11 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
         config.pace = fast_pace();
+        if late || (silent && !logged) {
+            // Let the normal verification window close before the receipt.
+            config.pace.answer_grace = Duration::from_millis(400);
+            config.pace.idle_recheck = Duration::from_millis(120);
+        }
         config.handoff_dir = dir.join("handoffs");
         config.primer = false;
         let host = SharedBuf::default();
@@ -6977,12 +6999,28 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             return;
         }
         assert_eq!(bundle.active_prompt.as_deref(), Some("Check both builds."));
-        let answer_index = if answered_form { 3 } else { 1 };
+        let answer_index = if answered_form { 19 } else { 1 };
         assert_eq!(bundle.last_final_answer_index, Some(answer_index));
         assert!(bundle.staged_transcript_path.is_none());
         if answered_form {
-            assert!(bundle.recent_turns[1].text.contains("Desktop"));
-            assert!(bundle.recent_turns[2].text.contains("Smoke"));
+            assert_eq!(bundle.recent_turns.len(), 20);
+            for label in ["Which target?", "Desktop", "Which test group?", "Smoke"] {
+                assert_eq!(
+                    bundle
+                        .recent_turns
+                        .iter()
+                        .filter(|t| t.text.contains(label))
+                        .count(),
+                    1,
+                    "{label}"
+                );
+            }
+            assert!(
+                !bundle
+                    .recent_turns
+                    .iter()
+                    .any(|t| t.text.contains("PRIVATE_MARKER"))
+            );
         }
         assert_eq!(
             bundle.recent_turns[answer_index].text,
@@ -7044,6 +7082,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             assert_eq!(task["user_prompt"], "Check both builds.");
             assert!(task["recent_turns"].to_string().contains("Desktop"));
             assert!(task["recent_turns"].to_string().contains("Smoke"));
+            assert!(!prompts[0].contains("PRIVATE_MARKER"));
         }
         assert!(
             prompts[0].contains("Check both builds.")
@@ -7292,6 +7331,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_recaps_a_request_with_two_answered_questions,
+        real_pty_codex_warning_keeps_native_answers_across_long_progress,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
         real_pty_failed_client_returns_mouse_and_keys_to_the_shell,

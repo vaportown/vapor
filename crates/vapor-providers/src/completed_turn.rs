@@ -38,7 +38,7 @@ pub struct CompletedTurn {
     pub user_prompt: Option<String>,
     /// The assistant's final text response.
     pub assistant_response: String,
-    /// Prior public turns before this exchange, oldest first.
+    /// Prior turns, followed by matched answers from this exchange in receipt order.
     pub recent_turns: Vec<PublicTurn>,
     /// Whether the transcript records active background subagents or shells still running.
     pub has_active_background: bool,
@@ -186,6 +186,8 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         }
     }
     prior_rev.reverse();
+    let (has_pending_question, answers) = crate::claude::question_context(transcript_tail);
+    prior_rev.extend(answers);
 
     Some(CompletedTurn {
         id,
@@ -194,7 +196,7 @@ pub fn claude_completed_turn(transcript_tail: &str) -> Option<CompletedTurn> {
         assistant_response,
         recent_turns: prior_rev,
         has_active_background: !crate::claude::interrupted_background(transcript_tail).is_empty(),
-        has_pending_question: crate::claude::question_pending(transcript_tail),
+        has_pending_question,
     })
 }
 
@@ -307,12 +309,11 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 else {
                     continue;
                 };
-                // Keep form answers in the review context. A reply can
-                // appear twice, once as an event and once as a response.
-                if user_prompt.is_none()
-                    && in_current_turn
-                    && crate::codex::question_reply_body(text).is_none()
-                {
+                // Add only matched form answers below, in delivery order.
+                if vapor_core::followup::is_question_reply(text) {
+                    continue;
+                }
+                if user_prompt.is_none() && in_current_turn {
                     user_prompt = Some(text.to_owned());
                 } else if user_prompt.as_deref() != Some(text)
                     && prior_rev.len() < MAX_PRIOR_TURNS
@@ -360,7 +361,8 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
         (None, None) => String::new(),
     };
     let id = turn_id("codex", &key, complete_line);
-    let status = crate::codex::turn_status(rollout_tail);
+    let (status, answers) = crate::codex::turn_context(rollout_tail);
+    prior_rev.extend(answers);
 
     Some(CompletedTurn {
         id,
@@ -670,6 +672,118 @@ mod tests {
         out
     }
 
+    fn assert_form_context(turns: &[PublicTurn]) {
+        let texts = turns
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in ["Which target?", "Desktop", "Which tests?", "Smoke"] {
+            assert_eq!(
+                texts.matches(text).count(),
+                1,
+                "missing or repeated {text}: {texts}"
+            );
+        }
+        assert!(!texts.contains("not public"), "{texts}");
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn native_form_context_binds_visible_answers_only_once() {
+        let q = json!([{"id":"first","question":"Which target?"},{"id":"second","question":"Which tests?"}]);
+        let prompt = json!({"type":"event_msg","payload":{"type":"user_message","message":"Check both builds."}});
+        let ask = json!({"type":"event_msg","payload":{"type":"request_user_input","call_id":"c","questions":q}});
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c","arguments":json!({"questions":q}).to_string()}});
+        let answers = json!({"first":{"answers":["Desktop"]},"second":{"answers":["Smoke"]},"unknown":{"answers":["not public"]}});
+        let reply = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":json!({"answers":answers,"debug":"not public"}).to_string()}});
+        let item = |kind: &str| json!({"type":"event_msg","payload":{"type":kind,"item":{"type":"RequestUserInput","id":"c","questions":q,"answers":answers}}});
+        let finish = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Ready."}});
+        for exchange in [
+            vec![call.clone(), reply.clone()],
+            vec![item("item_started"), item("item_completed")],
+            vec![ask, call, item("item_completed"), reply],
+        ] {
+            let mut events = vec![prompt.clone()];
+            events.extend(exchange);
+            for n in 0..30 {
+                events.push(json!({"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":format!("Progress {n}")}}));
+            }
+            events.push(finish.clone());
+            let log = lines(&events);
+            let turn = codex_completed_turn(&log).unwrap();
+            assert!(!turn.has_pending_question);
+            assert_eq!(turn.user_prompt.as_deref(), Some("Check both builds."));
+            assert_form_context(&turn.recent_turns);
+            let history = crate::codex::extract_public_turns(&log, 20);
+            assert_eq!(history.len(), 20);
+            assert_eq!(history.first().unwrap().text, "Check both builds.");
+            assert_eq!(history.last().unwrap().text, "Ready.");
+            assert_form_context(&history);
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn native_form_context_never_accepts_a_failed_or_ambiguous_result() {
+        let ask = |q: Value| json!({"type":"event_msg","payload":{"type":"request_user_input","call_id":"c","questions":q}});
+        let first = json!({"id":"first","question":"Which target?"});
+        let other = json!({"id":"first","question":"Which tests?"});
+        let answers = json!({"first":{"answers":["Desktop"]}});
+        let ok = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":{"answers":answers}}});
+        let finish = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Ready."}});
+        for (q, field, value) in [
+            (json!([first.clone()]), "error", json!("interrupted")),
+            (json!([first.clone()]), "is_error", json!("true")),
+            (json!([first.clone()]), "status", json!("failed")),
+            (json!([first.clone(), other]), "is_error", json!(false)),
+        ] {
+            let mut reply = ok.clone();
+            reply["payload"][field] = value;
+            let log = lines(&[ask(q), reply, finish.clone()]);
+            let turn = codex_completed_turn(&log).unwrap();
+            assert!(turn.has_pending_question, "{log}");
+            assert!(!turn.recent_turns.iter().any(|t| t.text.contains("Desktop")));
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn claude_form_context_requires_answers_to_all_declared_questions() {
+        let start =
+            json!({"type":"user","sessionId":"a","message":{"content":"Check both builds."}});
+        let ask = json!({"type":"assistant","sessionId":"a","message":{"id":"tool","stop_reason":"tool_use","content":[{
+            "type":"tool_use","name":"AskUserQuestion","id":"ask","input":{"questions":[{"question":"Which target?"},{"question":"Which tests?"}]}
+        }]}});
+        let result = |id: &str, answers: Value| {
+            json!({"type":"user","sessionId":"a","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"not public"}]},
+            "toolUseResult":{"answers":answers,"debug":"not public"}})
+        };
+        let answers =
+            json!({"Which target?":"Desktop","Which tests?":"Smoke","Unrelated":"not public"});
+        let finish = json!({"type":"assistant","sessionId":"a","message":{"id":"done","stop_reason":"end_turn","content":"Ready."}});
+        for (reply, waiting) in [
+            (result("ask", json!({"Which target?":"Desktop"})), true),
+            (
+                result("ask", json!({"Which target?":"Desktop","Which tests?":" "})),
+                true,
+            ),
+            (result("wrong", answers.clone()), true),
+            (result("ask", answers), false),
+        ] {
+            let log = lines(&[start.clone(), ask.clone(), reply, finish.clone()]);
+            let turn = claude_completed_turn(&log).unwrap();
+            assert_eq!(turn.has_pending_question, waiting, "{log}");
+            assert_eq!(turn.user_prompt.as_deref(), Some("Check both builds."));
+            let history = crate::claude::extract_public_turns(&log, 20);
+            assert!(history.iter().all(|t| !t.text.contains("not public")));
+            if !waiting {
+                assert_form_context(&turn.recent_turns);
+                assert_form_context(&history);
+            }
+        }
+    }
+
     // spec[verify session.rotation.at-limit]
     #[test]
     fn native_questions_need_answers_for_the_same_call_and_every_item() {
@@ -694,6 +808,57 @@ mod tests {
             assert!(waiting(answer("c", " ")));
             assert!(!waiting(answer("c", "two")));
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn recovery_keeps_only_matched_choices_across_replayed_messages() {
+        let mut rows = vec![
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the builds."}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{
+                "questions":(0..7).map(|i|json!({"title":format!("Which target {i}?")})).collect::<Vec<_>>()
+            }}}),
+        ];
+        let message = |index: usize, value: &str| {
+            let answer = |call: &str, answer: &str| {
+                json!({"question":format!("Which target {index}?"),"answer":answer,
+                "questionItemId":json!(["request_user_input_async",call,index]).to_string(),"ignored":"not public"})
+            };
+            let text = format!(
+                "<send_user_message_question_reply>\n{}\n</send_user_message_question_reply>",
+                json!([answer("stale", "not public"), answer("ask", value)])
+            );
+            json!({"type":"event_msg","payload":{"type":"user_message","message":text}})
+        };
+        for i in (0..7).rev() {
+            rows.push(message(i, &format!("Build {i}.")));
+        }
+        rows.push(message(6, "Build 6."));
+        let finish = json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"a","last_agent_message":"Ready."}});
+        rows.push(finish.clone());
+        let log = lines(&rows);
+        let turn = codex_completed_turn(&log).unwrap();
+        assert!(!turn.has_pending_question);
+        assert_eq!(turn.user_prompt.as_deref(), Some("Check the builds."));
+        for context in [
+            turn.recent_turns,
+            crate::codex::extract_public_turns(&log, 20),
+        ] {
+            let text = context.iter().map(|t| t.text.as_str()).collect::<String>();
+            assert!(!text.contains("not public"));
+            for i in 0..7 {
+                assert_eq!(text.matches(&format!("Build {i}.")).count(), 1);
+            }
+        }
+        rows.pop();
+        rows.push(message(6, "A different choice."));
+        rows.push(finish);
+        assert!(
+            codex_completed_turn(&lines(&rows))
+                .unwrap()
+                .has_pending_question
+        );
     }
 
     #[test]

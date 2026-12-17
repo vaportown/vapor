@@ -375,11 +375,12 @@
       "start": "A temporary pool launches synthetic clients in local terminal processes. Each client has its own profile.",
       "steps": [
         {"action":"Show the Codex picker after the first of two builds.","expect":"The new client recaps the result. Vapor reviews the request and asks once for the second build."},
-        {"action":"Answer two questions before the picker appears.","expect":"The handoff and review keep both answers with the request. The second build runs once."},
+        {"action":"Answer two questions separately. Let progress scroll both replies off screen.","expect":"The handoff and review keep both answers with the request. The second build runs once."},
+        {"action":"Submit both choices on a single Codex form.","expect":"The next client and reviewer get the matching choices. Unrelated tool data stays out."},
         {"action":"Cover a delivery warning with a question. Close it.","expect":"The warning returns until delivery is confirmed. Vapor sends nothing."},
         {"action":"Redraw the picker in pieces. Leave a log record open.","expect":"Vapor switches once when the menu and record settle."},
         {"action":"Cover a logged refusal with a question.","expect":"Vapor waits and checks again when the panel closes."},
-        {"action":"Change the title. Finish the recap between frames or log it late.","expect":"A matching reply clears the warning and permits review without a second paste."},
+        {"action":"Change the title. Finish the recap between frames or log it after the warning and normal checks end.","expect":"A matching reply clears the warning and permits review without a second paste."},
         {"action":"Clear the handoff without starting work.","expect":"Vapor shows the saved path, asks you to check delivery and sends nothing else."},
         {"action":"Repaint the draft after a logged reply. Try its first paint after Enter.","expect":"Vapor recognizes the reply without a second Enter or a request to resubmit."},
         {"action":"Keep the draft visible, then edit and submit it.","expect":"Vapor sends one Enter and warns before showing idle. Your work clears the warning."},
@@ -408,7 +409,7 @@
         {"action":"Replace the admitted editor with a draft.","expect":"Vapor preserves it and shows the saved handoff path."}
       ],
       "run":["cargo","test","--locked","-p","vapor","--test","e2e_pty_rotation","--","--include-ignored","moves_to_a_new_harness","waits_at_the_limit","limit_menu_yields_to_input","claude_menu_after_a_submitted_turn","claude_menu_allows_a_fresh_submission","codex_warning","codex_question","continuation_enter","replaced_continuation","continues_a_turn","follows_up_after","welcome_redraw","codex_welcome","first_refusal_keeps","rebuilds_a_handoff","codex_refusal_","original_progress_during_admission","redeems_one_reset","limit_dialog_with_native","claude_rechecks","antigravity_quota","retains_an_untyped_handoff","reports_an_unsent_handoff","sends_the_handoff_with_an_enter","gemini_limit_leaves_a_changed_draft"],
-      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/swap/availability.rs","crates/vapor/src/swap/limit_input.rs","crates/vapor/src/swap/delivery.rs","crates/vapor/src/followup.rs","crates/vapor/src/autopilot.rs","crates/vapor-vt/src/dialog.rs","crates/vapor-providers/src/completed_turn.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/codex.rs","crates/vapor-providers/src/codex/turn_status.rs","crates/vapor-providers/src/claude.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
+      "sources":["crates/vapor/src/swap.rs","crates/vapor/src/swap/availability.rs","crates/vapor/src/swap/limit_input.rs","crates/vapor/src/swap/delivery.rs","crates/vapor/src/swap/health.rs","crates/vapor-core/src/followup.rs","crates/vapor/src/followup.rs","crates/vapor/src/autopilot.rs","crates/vapor-vt/src/dialog.rs","crates/vapor-providers/src/completed_turn.rs","crates/vapor-providers/src/questions.rs","crates/vapor-providers/src/interrupted.rs","crates/vapor-providers/src/stage.rs","crates/vapor-providers/src/codex.rs","crates/vapor-providers/src/codex/turn_status.rs","crates/vapor-providers/src/claude.rs","crates/vapor-providers/src/antigravity.rs","crates/vapor-vt/src/codex_screen.rs","crates/vapor-vt/src/claude_screen.rs","crates/vapor-vt/src/antigravity_screen.rs","crates/vapor/tests/e2e_pty_rotation.rs"]
     },
     "inspect-pool": {
       "title": "Check harness readiness and the active session",

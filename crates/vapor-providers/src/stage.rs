@@ -217,9 +217,17 @@ impl HandoffHistory {
         if self.turns.len() > self.limit {
             let request = self.request_index();
             let answer = self.answer_index();
-            let oldest = (0..self.turns.len())
-                .find(|i| self.limit < 2 || (Some(*i) != request && Some(*i) != answer))
-                .unwrap_or(0);
+            // Drop progress before an answer to the current request.
+            // Keep the request and final answer when even the form cannot fit.
+            let oldest = self
+                .turns
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.limit < 2 || (Some(*i) != request && Some(*i) != answer))
+                .min_by_key(|(i, (turn, _))| {
+                    self.limit >= 2 && request.is_some_and(|r| *i > r) && turn.role == "user"
+                })
+                .map_or(0, |(i, _)| i);
             self.turns.remove(oldest);
         }
     }
@@ -245,7 +253,7 @@ impl HandoffHistory {
 
     fn request_index(&self) -> Option<usize> {
         self.turns.iter().rposition(|(turn, _)| {
-            turn.role == "user" && crate::codex::question_reply_body(&turn.text).is_none()
+            turn.role == "user" && !vapor_core::followup::is_question_reply(&turn.text)
         })
     }
 

@@ -8,11 +8,12 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use vapor_proto::PublicTurn;
 
 const ASK: &str = "request_user_input_async";
 
 #[derive(Deserialize)]
-struct Form {
+struct AsyncForm {
     questions: Vec<Question>,
 }
 
@@ -20,7 +21,7 @@ struct Form {
 struct Question {
     title: String,
     #[serde(skip)]
-    answered: bool,
+    answer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -31,53 +32,104 @@ struct Reply {
     answer: String,
 }
 
-// Both log representations use a user message for an answer. It is still
-// activity, but it supplies context for the task instead of replacing it.
-// Keep malformed answers out of the request slot too. Only apply_reply can
-// establish that all items were answered.
-pub(crate) fn question_reply_body(text: &str) -> Option<&str> {
-    text.trim()
-        .strip_prefix("<send_user_message_question_reply>")?
-        .strip_suffix("</send_user_message_question_reply>")
-}
-
-fn apply_reply(forms: &mut HashMap<String, Form>, text: &str) {
-    let Some(body) = question_reply_body(text) else {
-        return;
-    };
-    let Ok(replies) = serde_json::from_str::<Vec<Reply>>(body) else {
-        return;
-    };
-    for reply in replies {
-        let Ok((name, id, index)) = serde_json::from_str::<(String, String, usize)>(&reply.id)
-        else {
-            continue;
-        };
-        if name == ASK
-            && !reply.answer.trim().is_empty()
-            && let Some(item) = forms.get_mut(&id).and_then(|f| f.questions.get_mut(index))
-            && item.title == reply.question
-        {
-            item.answered = true;
-        }
-    }
-}
-
-// Older synchronous forms also appear as native events. They use question
-// identifiers instead of positions. A matching tool reply needs an actual
-// answer for every question. Completion of the panel alone isn't a reply.
 #[derive(Default)]
-struct NativeForms {
-    open: HashMap<String, HashSet<String>>,
+pub(super) struct Forms {
+    asynchronous: HashMap<String, AsyncForm>,
+    calls: HashMap<String, crate::questions::Form>,
     unknown: bool,
 }
 
-impl NativeForms {
-    fn start(&mut self, id: &Value, data: &Value) {
-        let Some(id) = id.as_str().filter(|s| !s.is_empty()) else {
+// Both log representations use a user message for an answer. Retain
+// just matching replies and coalesce duplicates from the two streams.
+impl Forms {
+    fn apply_reply(&mut self, text: &str) -> Option<PublicTurn> {
+        if !vapor_core::followup::is_question_reply(text) {
+            return None;
+        }
+        let replies = text
+            .trim()
+            .strip_prefix("<send_user_message_question_reply>")
+            .and_then(|s| s.strip_suffix("</send_user_message_question_reply>"))
+            .and_then(|s| serde_json::from_str::<Vec<Reply>>(s).ok());
+        let Some(replies) = replies else {
+            self.unknown = true;
+            return None;
+        };
+        let mut public = Vec::new();
+        for reply in replies {
+            let Ok((name, id, index)) = serde_json::from_str::<(String, String, usize)>(&reply.id)
+            else {
+                continue;
+            };
+            let Some(item) = self
+                .asynchronous
+                .get_mut(&id)
+                .and_then(|f| f.questions.get_mut(index))
+            else {
+                continue;
+            };
+            if name != ASK || item.title != reply.question {
+                continue;
+            }
+            if let Some(prior) = &item.answer {
+                if prior == &reply.answer {
+                    continue;
+                }
+                if !prior.trim().is_empty() {
+                    self.unknown = true;
+                    continue;
+                }
+            }
+            public.push(serde_json::json!({"questionItemId":reply.id,"question":item.title,"answer":reply.answer}));
+            item.answer = Some(reply.answer);
+        }
+        crate::questions::public_reply(public)
+    }
+
+    fn open_async(&mut self, item: &Value) {
+        let Some(id) = item["call_id"].as_str().filter(|s| !s.trim().is_empty()) else {
             self.unknown = true;
             return;
         };
+        let form = match &item["arguments"] {
+            Value::String(args) => serde_json::from_str::<AsyncForm>(args),
+            args => AsyncForm::deserialize(args),
+        };
+        match form {
+            Ok(form)
+                if !form.questions.is_empty()
+                    && !self.asynchronous.contains_key(id)
+                    && !self.calls.contains_key(id)
+                    && form.questions.iter().all(|q| !q.title.trim().is_empty()) =>
+            {
+                self.asynchronous.insert(id.to_owned(), form);
+            }
+            _ => self.unknown = true,
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.unknown
+            || self.calls.values().any(crate::questions::Form::pending)
+            || self.asynchronous.values().any(|f| {
+                f.questions
+                    .iter()
+                    .any(|q| q.answer.as_ref().is_none_or(|a| a.trim().is_empty()))
+            })
+    }
+
+    // Synchronous forms use identifiers instead of positions. Closing
+    // the panel alone supplies no answers.
+    fn start(&mut self, id: &Value, data: &Value) {
+        use std::collections::hash_map::Entry;
+        let Some(id) = id.as_str().filter(|s| !s.trim().is_empty()) else {
+            self.unknown = true;
+            return;
+        };
+        if self.asynchronous.contains_key(id) {
+            self.unknown = true;
+            return;
+        }
         let parsed;
         let data = if let Some(raw) = data.as_str() {
             parsed = serde_json::from_str(raw).unwrap_or(Value::Null);
@@ -85,52 +137,75 @@ impl NativeForms {
         } else {
             data
         };
-        let Some(questions) = data["questions"].as_array().filter(|q| !q.is_empty()) else {
+        let Some(form) = crate::questions::Form::read(&data["questions"], "id") else {
+            self.calls.remove(id);
             self.unknown = true;
             return;
         };
-        let ids = self.open.entry(id.to_owned()).or_default();
-        for question in questions {
-            if let Some(key) = question["id"].as_str().filter(|s| !s.is_empty()) {
-                ids.insert(key.to_owned());
-            } else {
+        match self.calls.entry(id.to_owned()) {
+            Entry::Vacant(v) => {
+                v.insert(form);
+            }
+            Entry::Occupied(o) if !o.get().same_questions(&form) => {
+                o.remove();
                 self.unknown = true;
             }
+            Entry::Occupied(_) => {}
         }
     }
 
-    fn answer(&mut self, id: &Value, data: &Value) {
-        let Some(id) = id.as_str() else { return };
-        let Some(pending) = self.open.get_mut(id) else {
-            return;
-        };
+    fn answer(&mut self, id: &Value, data: &Value) -> Option<PublicTurn> {
+        let form = self.calls.get_mut(id.as_str()?)?;
         let parsed;
         let data = if let Some(raw) = data.as_str() {
-            let Ok(value) = serde_json::from_str::<Value>(raw) else {
-                return;
-            };
-            parsed = value;
+            parsed = serde_json::from_str(raw).ok()?;
             &parsed
         } else {
             data
         };
-        if data["is_error"] == true || !data["error"].is_null() {
-            return;
+        form.answer(data, crate::questions::Format::Codex)
+    }
+
+    pub(super) fn observe(&mut self, row: &Value) -> Option<PublicTurn> {
+        let item = &row["payload"];
+        match (row["type"].as_str(), item["type"].as_str()) {
+            (Some("event_msg"), Some("turn_started" | "task_started")) => *self = Self::default(),
+            (Some("response_item"), Some("function_call")) if item["name"] == ASK => {
+                self.open_async(item);
+            }
+            (Some("event_msg"), Some("user_message")) => {
+                return self.apply_reply(item["message"].as_str()?);
+            }
+            (Some("response_item"), Some("message")) if item["role"] == "user" => {
+                return self.apply_reply(&super::response_request(row)?);
+            }
+            (Some("event_msg"), Some("request_user_input")) => {
+                self.start(&item["call_id"], item);
+            }
+            (Some("event_msg"), Some("item_started" | "item_completed"))
+                if item["item"]["type"] == "RequestUserInput" =>
+            {
+                let record = &item["item"];
+                let id = &record["id"];
+                if item["type"] == "item_started" {
+                    self.start(id, record);
+                } else if crate::questions::successful(item) {
+                    return self.answer(id, record);
+                }
+            }
+            (Some("response_item"), Some("function_call"))
+                if item["name"] == "request_user_input" =>
+            {
+                self.start(&item["call_id"], &item["arguments"]);
+            }
+            (Some("response_item"), Some("function_call_output"))
+                if !self.calls.is_empty() && crate::questions::successful(item) =>
+            {
+                return self.answer(&item["call_id"], &item["output"]);
+            }
+            _ => {}
         }
-        if let Some(answers) = data["answers"].as_object() {
-            pending.retain(|key| {
-                !answers
-                    .get(key)
-                    .and_then(|a| a["answers"].as_array())
-                    .is_some_and(|list| {
-                        list.iter()
-                            .any(|a| a.as_str().is_some_and(|s| !s.trim().is_empty()))
-                    })
-            });
-        }
-        if pending.is_empty() {
-            self.open.remove(id);
-        }
+        None
     }
 }
 
@@ -153,52 +228,34 @@ impl TurnStatus {
 /// tool has to return the corresponding answers, not just an acknowledgement.
 #[must_use]
 pub fn turn_status(tail: &str) -> TurnStatus {
+    turn_context(tail).0
+}
+
+pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>) {
     if !tail.contains("request_user_input")
         && !tail.contains("RequestUserInput")
         && !tail.contains("SubAgentActivity")
         && !tail.contains("CollabAgentToolCall")
     {
-        return TurnStatus::default();
+        return (TurnStatus::default(), Vec::new());
     }
     let mut calls = HashSet::new();
     let mut running = HashSet::new();
-    let mut forms = HashMap::new();
-    let mut native = NativeForms::default();
-    let mut unknown = false;
+    let mut forms = Forms::default();
+    let mut answers = Vec::new();
     for line in tail.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        if let Some(reply) = forms.observe(&row) {
+            answers.push(reply);
+        }
         let item = &row["payload"];
         match (row["type"].as_str(), item["type"].as_str()) {
             (Some("event_msg"), Some("turn_started" | "task_started")) => {
-                forms.clear();
-                native = NativeForms::default();
+                answers.clear();
                 calls.clear();
                 running.clear();
-                unknown = false;
-            }
-            (Some("event_msg"), Some("request_user_input")) => {
-                native.start(&item["call_id"], item);
-            }
-            (Some("event_msg"), Some("item_started" | "item_completed"))
-                if item["item"]["type"] == "RequestUserInput" =>
-            {
-                let record = &item["item"];
-                let id = &record["id"];
-                if item["type"] == "item_started" {
-                    native.start(id, record);
-                } else {
-                    native.answer(id, record);
-                }
-            }
-            (Some("response_item"), Some("function_call"))
-                if item["name"] == "request_user_input" =>
-            {
-                native.start(&item["call_id"], &item["arguments"]);
-            }
-            (Some("response_item"), Some("function_call_output")) if item["is_error"] != true => {
-                native.answer(&item["call_id"], &item["output"]);
             }
             // A side message also emits "interacted". Only a call that
             // started work can put a thread in the running set.
@@ -243,44 +300,14 @@ pub fn turn_status(tail: &str) -> TurnStatus {
                     }
                 }
             }
-            (Some("response_item"), Some("function_call")) if item["name"] == ASK => {
-                let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) else {
-                    unknown = true;
-                    continue;
-                };
-                let form = match &item["arguments"] {
-                    Value::String(args) => serde_json::from_str::<Form>(args),
-                    args => Form::deserialize(args),
-                };
-                match form {
-                    Ok(form) if !form.questions.is_empty() && !forms.contains_key(id) => {
-                        forms.insert(id.to_owned(), form);
-                    }
-                    _ => unknown = true,
-                }
-            }
-            (Some("event_msg"), Some("user_message")) if !forms.is_empty() => {
-                if let Some(text) = item["message"].as_str() {
-                    apply_reply(&mut forms, text);
-                }
-            }
-            (Some("response_item"), Some("message"))
-                if !forms.is_empty() && item["role"] == "user" =>
-            {
-                if let Some(text) = super::response_request(&row) {
-                    apply_reply(&mut forms, &text);
-                }
-            }
             _ => {}
         }
     }
-    TurnStatus {
-        has_pending_question: unknown
-            || native.unknown
-            || !native.open.is_empty()
-            || forms
-                .values()
-                .any(|f| f.questions.iter().any(|q| !q.answered)),
-        has_active_background: !running.is_empty(),
-    }
+    (
+        TurnStatus {
+            has_pending_question: forms.pending(),
+            has_active_background: !running.is_empty(),
+        },
+        answers,
+    )
 }

@@ -264,7 +264,10 @@ impl AutoFollowup {
     /// A new client replaced the previous one (harness switch). Cancels in-flight work and
     /// requires a fresh turn on the new client, while preserving the consecutive follow-up
     /// cap and already-evaluated turn IDs.
-    pub(crate) fn client_replaced(&mut self, client_started_ms: u64) {
+    pub(crate) fn client_replaced(&mut self, client_started_ms: u64, selection_generation: u64) {
+        // The original prompt can fail before the next supervision tick. Anchor
+        // intervention to the selection that actually admitted this replacement.
+        self.last_selection_generation = Some(selection_generation);
         self.watch.note(RecoveryOutcome::Withdrawn, Instant::now());
         self.recap = None;
         self.review_evidence = None;
@@ -840,7 +843,7 @@ impl AutoFollowup {
                 text: t.text.as_str(),
             })
             .collect();
-        let prompt = followup_prompt(&FollowupContext {
+        let Some(prompt) = followup_prompt(&FollowupContext {
             client: provider.as_str(),
             cwd,
             task,
@@ -850,7 +853,13 @@ impl AutoFollowup {
             from_screen_tail: turn.from_screen_tail,
             auto_followups_so_far: self.consecutive,
             max_auto_followups: self.max_consecutive,
-        });
+        }) else {
+            self.watch.begin(kind, seen.now);
+            self.watch.note(RecoveryOutcome::AnswersTooLong, seen.now);
+            self.clear_review();
+            self.remember_evaluated(turn.id);
+            return FollowupAction::Nothing;
+        };
         if self.retry.is_some() {
             self.watch.note(RecoveryOutcome::Retrying, seen.now);
         } else {
@@ -960,6 +969,57 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn recap_observes_only_input_after_admission() {
+        for (previous_tick, later_input) in
+            [(true, false), (false, true), (false, false), (true, true)]
+        {
+            let mut af = AutoFollowup::new(true, 2, 9_000, fast_pace());
+            let mut frame = base_frame(Instant::now(), 12_000);
+            let prompt = "You are continuing an active coding session in the saved project after Vapor switched this session to another harness. Recap the last final answer for the person, including results, links, pending work, and any question.";
+            let turn = sample_turn("summary", 12_000, Some(prompt), "Recapped.");
+            let tick = |af: &mut AutoFollowup, frame| {
+                tick_turn(
+                    af,
+                    frame,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    TurnRead::Ready(turn.clone()),
+                    &mut |_| false,
+                )
+            };
+            if previous_tick {
+                assert_eq!(tick(&mut af, frame), FollowupAction::Nothing);
+            }
+            // The person submitted a request, and the refusal and switch
+            // arrived before another ordinary supervision tick.
+            frame.selection_generation = 3;
+            af.client_replaced(10_000, frame.selection_generation);
+            af.expect_recap(
+                prompt.to_owned(),
+                Some(CompletedTurn {
+                    id: "original".into(),
+                    at_ms: 9_600,
+                    user_prompt: Some("Check both builds.".into()),
+                    assistant_response: "Checked one. The other remains.".into(),
+                    recent_turns: vec![],
+                    has_active_background: false,
+                    has_pending_question: false,
+                }),
+            );
+            frame.selection_generation += u64::from(later_input);
+            assert_eq!(tick(&mut af, frame), FollowupAction::Nothing);
+            frame.seen.now += Duration::from_millis(25);
+            let action = tick(&mut af, frame);
+            assert_eq!(
+                matches!(action, FollowupAction::StartJudge { .. }),
+                !later_input,
+                "previous tick {previous_tick}, later input {later_input}"
+            );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn a_recap_requires_the_same_handoff_and_a_reviewable_original() {
         let prompt = "You are continuing an active coding session in demo after Vapor switched this session to another harness. Recap the last final answer for the person, including results, links, pending work, and any question. Stop after the recap.";
         for case in [
@@ -970,6 +1030,7 @@ mod tests {
             "missing source",
             "missing request",
             "open question",
+            "over budget",
             "background",
             "already reviewed",
             "disabled",
@@ -983,7 +1044,17 @@ mod tests {
                 at_ms: 9_000,
                 user_prompt: (case != "missing request").then(|| "Check both builds.".into()),
                 assistant_response: "Builds passed.".into(),
-                recent_turns: vec![],
+                recent_turns: if case == "over budget" {
+                    vec![vapor_proto::PublicTurn {
+                        role: "user".into(),
+                        text: format!(
+                            "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+                            "?".repeat(6100)
+                        ),
+                    }]
+                } else {
+                    vec![]
+                },
                 has_active_background: case == "background",
                 has_pending_question: case == "open question",
             };
@@ -1884,7 +1955,7 @@ mod tests {
         f.idle_non_modal = false;
         f.selection_generation = 1;
         tick_turn(&mut af, f, &facts, &modes, TurnRead::None, &mut |_| false);
-        af.client_replaced(13_000);
+        af.client_replaced(13_000, f.selection_generation);
         assert_eq!(af.consecutive_sent(), 1);
 
         // Turn 2 started by Vapor follow-up is capped and does NOT trigger another judge.

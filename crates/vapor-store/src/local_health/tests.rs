@@ -656,7 +656,14 @@ fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
             assert!(!append(Started, true));
         }
     }
-    for outcome in [Withdrawn, Capped, Limited, Withheld, Submitted] {
+    for outcome in [
+        Withdrawn,
+        Capped,
+        Limited,
+        Withheld,
+        AnswersTooLong,
+        Submitted,
+    ] {
         writer
             .append(context(), &recovery(outcome, false), None, "new", 202)
             .unwrap();
@@ -669,7 +676,7 @@ fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
             record.retried,
             record.recovered_after_retry
         ),
-        (26, 21, 0)
+        (27, 21, 0)
     );
     assert_eq!(
         (record.problem.numerator, record.problem.denominator),
