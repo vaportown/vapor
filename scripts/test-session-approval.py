@@ -541,7 +541,9 @@ def exercise(binaries, home, parent_namespace, read_trail, steering=None, paired
         code, meta = request("/v2/meta")
         assert code == 200
         assert any(f["name"] == "local-session-input-v1" for f in meta["features"])
-        if paired_input_only or parent_namespace is not None:
+        # The namespace journey can also run on standalone developer binaries.
+        installed = (binaries / "vapor").samefile(binaries / "vapord")
+        if paired_input_only or (parent_namespace is not None and installed):
             assert any(f["name"] == "paired-session-input-v1" for f in meta["features"])
             # A packaged host can offer review. A device ID and invented row
             # cannot confer access without a signed-in recipient and approval.
