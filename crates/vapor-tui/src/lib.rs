@@ -297,10 +297,10 @@ where
         return Ok(());
     }
 
-    let graphics_mode = graphics::detect_graphics_mode(config.override_graphics);
+    let receiver = graphics::detect_terminal(config.override_graphics);
     let mut state = TuiState::new(
         config.initial_snapshot,
-        graphics_mode,
+        receiver.graphics,
         config.rex_summary,
         config.daemon_label,
     );
@@ -315,18 +315,9 @@ where
     } else {
         keep_awake::Status::WorkerUnavailable
     });
-    state.no_color = graphics::no_color();
-    let term = std::env::var("TERM").unwrap_or_default();
-    let raw_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
-    state.voice.terminal_app = voice::terminal_app(&raw_program).map(str::to_owned);
-    let program = raw_program.to_ascii_lowercase();
-    state.terminal_links = term != "dumb"
-        && (state.graphics_mode == GraphicsMode::KittyGraphics
-            || matches!(
-                program.as_str(),
-                "iterm.app" | "wezterm" | "ghostty" | "vscode" | "rex"
-            )
-            || term.contains("kitty"));
+    state.no_color = receiver.no_color;
+    state.voice.terminal_app = voice::terminal_app(&receiver.program).map(str::to_owned);
+    state.terminal_links = receiver.links;
     state.workspace = vapor_app_core::WorkspaceTab::Sessions;
     on_tick_or_action(None, &mut state);
     let mut last_refresh = Instant::now();
