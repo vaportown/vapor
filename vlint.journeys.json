@@ -135,8 +135,8 @@
         {"action":"Receive a permitted recent reply in the local session list.","expect":"The reply has an excerpt label and the activity stays visible.","image":"side-reply.svg"},
         {"action":"Open the session at 30 columns.","expect":"The excerpt is readable in the detail. Withdrawing access removes it.","image":"side-detail.svg"},
         {"action":"Watch a working session in a compact list.","expect":"Reading files appears under the automatic title.","image":"summary-working.svg"},
-        {"action":"Open the session while the helper runs.","expect":"The chapter and latest turn remain above the pending request and response.","image":"summary-pending.svg"},
-        {"action":"Read the completed chapter.","expect":"The chapter summary precedes the latest turn in detail. The list shows the latest turn and live activity.","image":"summary-ready.svg"},
+        {"action":"Widen the terminal as Reading files changes to Thinking while the summary runs.","expect":"Thinking replaces Reading files. The chapter and latest turn remain above the pending request and response.","image":"summary-pending.svg"},
+        {"action":"Read the completed chapter as the session starts waiting.","expect":"Waiting replaces Thinking. The chapter summary precedes the latest turn in detail.","image":"summary-ready.svg"},
         {"action":"Open the actions for a session on this host.","expect":"Read chapters appears below Open session.","image":"chapter-menu.svg"},
         {"action":"Read chapters in a narrow window.","expect":"The current chapter appears above the latest turn.","image":"chapter-current.svg"},
         {"action":"Move left and expand the earlier chapter.","expect":"Both phone layout turns appear in order.","image":"chapter-earlier.svg"},
@@ -146,7 +146,7 @@
         {"action":"Collapse, move right, and expand the current chapter.","expect":"The latest turn appears once.","image":"chapter-latest.svg"},
         {"action":"Open a Mission chapter, lose the reply while expanding it, and retry with a different Trail.","expect":"The reader offers a retry and hides both conversations.","image":"chapter-retry.svg"},
         {"action":"Retry when the original Trail returns.","expect":"The reader shows the original chapter again.","image":"chapter-recovered.svg"},
-        {"action":"Attach a new session to the same row.","expect":"Editing files replaces Reading files. A late reply cannot restore the previous summary.","image":"summary-rebound.svg"},
+        {"action":"Attach a new session to the same row.","expect":"Editing files replaces Waiting. A late reply cannot restore the previous summary.","image":"summary-rebound.svg"},
         {"action":"Scroll through working sessions in 54 columns.","expect":"The first visible activity stays with its session title.","image":"summary-scroll.svg"},
         {"action":"Open a working session with an unrecognized status.","expect":"The list and detail show Working without the original status text.","image":"summary-legacy.svg"},
         {"action":"Pause while searching for tablet.","expect":"Both generated titles remain visible after a refresh.","image":"search-titles.svg"},
@@ -248,7 +248,7 @@
         {"action":"Reopen the document but receive a different ID.","expect":"The panel withholds the file contents and offers refresh.","image":"file-gone.svg"}
       ],
       "run": ["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources": ["crates/vapor-tui/src/app/panel/music.rs","crates/vapor/src/file_cli/panel/music.rs","crates/vapor-tui/src/app/panel/reader/review.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/src/app/panel/reader/microphone.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor/src/file_cli/panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/original.rs", "crates/vapor-tui/src/app/original/raster.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources": ["crates/vapor-tui/src/surface_feed.rs","crates/vapor-tui/src/app/panel/music.rs","crates/vapor/src/file_cli/panel/music.rs","crates/vapor-tui/src/app/panel/reader/review.rs","crates/vapor-tui/src/app/panel/reader/view.rs","crates/vapor-tui/src/app/panel/reader/microphone.rs","crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/app/panel/reader.rs","crates/vapor-tui/src/app/panel/files.rs","crates/vapor/src/file_cli/panel.rs","crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/original.rs", "crates/vapor-tui/src/app/original/raster.rs","crates/vapor-tui/src/app/reply.rs","crates/vapor/src/command/conversation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/session_detail.rs","crates/vapor-tui/src/ui.rs","crates/vapor-tui/src/app/chapters.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "dictate-prompt": {
       "title": "Dictate, review, and send a terminal prompt",
