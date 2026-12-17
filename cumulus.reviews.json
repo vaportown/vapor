@@ -201,7 +201,7 @@
     "assessment": "supported",
     "date": "2026-12-17",
     "evidence": "Compared the wrapper, local Health and comparison rules. An exact receipt after 94 seconds corrected a single attempt. Unrelated work, a panel, input or a policy change prevented automatic follow-up. Verified one review and one follow-up after the late receipt. Tested an open question with identical request and answer text, an old worker after a file change, a partial row and a rewrite in the middle of a growing log. They withheld review. A fresh turn recovered. Checked both capture settings and the absence of conversation markers in Health.",
-    "fingerprint": "74774ae0e5d84ef9bf28fe12ce7ea1e204781b254274fd39464b3a8a725e8649"
+    "fingerprint": "6e3e903e7ef17195a1645d4559038db2d379c314bb96223ff99c8e3bdb62a9b2"
   },
   "health.screen-labels": {
     "assessment": "supported",

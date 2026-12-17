@@ -316,6 +316,21 @@ pub fn is_private(metadata: &Metadata) -> Option<bool> {
     }
 }
 
+/// The time of the last metadata change, where available. It can
+/// distinguish writes that preserve both byte count and modification time.
+pub fn file_change_time(metadata: &Metadata) -> Option<(i64, i64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((metadata.ctime(), metadata.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 /// The device and inode of a regular file, where the platform exposes both.
 /// Writes to that file keep its identity. Copying the bytes creates another file.
 pub fn file_identity(metadata: &Metadata) -> Option<(u64, u64)> {

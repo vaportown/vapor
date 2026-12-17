@@ -193,21 +193,17 @@ pub(crate) struct Revision {
     watermark: vapor_proto::TranscriptWatermark,
     pub(crate) path: PathBuf,
     modified: SystemTime,
-    #[cfg(unix)]
-    changed: (i64, i64),
+    changed: Option<(i64, i64)>,
 }
 
 impl Revision {
     pub(crate) fn read(path: &Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
         let (watermark, meta) = crate::stage::watermark_and_metadata(path)?;
         Ok(Self {
             watermark,
             path: path.to_owned(),
             modified: meta.modified()?,
-            #[cfg(unix)]
-            changed: (meta.ctime(), meta.ctime_nsec()),
+            changed: vapor_os::private_file::file_change_time(&meta),
         })
     }
 }
