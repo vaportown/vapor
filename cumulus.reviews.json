@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked local Health against handoff and review outcomes. An exact receipt at 94 seconds corrected one miss. One follow-up reached the terminal. A different reply did not confirm it. Exercised retry, person input, policy changes, a stale reader, a partial row, an in-place rewrite, oversized choices and a replay after 32768 later completions. At both the paste and Enter, a title could finish without repeating a write. A dialog or draft change stopped delivery. Confirmed the absence of conversation text in Health and tested capture off.",
-    "fingerprint": "106a941d482ab3bcc151a3b13708f77093b0febfc140a724c84674926494d0bd"
+    "evidence": "Checked local Health against handoff and review outcomes. An exact receipt at 94 seconds corrected one miss. One follow-up reached the terminal. A different reply did not confirm it. Verified retry, person input, policy changes, a stale reader, a partial row, an in-place rewrite and oversized choices. A moving title allowed the paste and Enter exactly once. A dialog or draft change stopped delivery. Verified that ordinary polls stayed bounded after a large tool result. Confirmed the absence of conversation text in Health and tested capture off.",
+    "fingerprint": "75a6559934005465dbf12fca52d2c807c4915615d63f884aee73c7376dda284c"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -494,7 +494,7 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked four targets against the guide and separate 6.25 MiB Trail limit. The size sync used 30675328 installed bytes for x86-64 musl in CI run 49997020353 and a 18383192-byte ARM64 musl image in run 50001210317. The two limits are 29.5 and 17.75 MiB. Verified the release table, the installed helpers and both archive modes. All four exact fits passed and twelve independent one-byte excesses failed.",
+    "evidence": "Checked four targets against the guide and separate 6.25 MiB Trail limit. CI run 50001210317 measured a 18383192-byte Linux ARM64 musl image. The size sync set 17.75 MiB. The 29.5 MiB x86-64 musl limit already matches main and covers the 30675328 installed bytes in run 49997020353. Verified the release table, installed helpers and both archive modes. Four exact fits passed and twelve independent one-byte excesses failed.",
     "fingerprint": "a66da423cc24ba56f0664b8ca17053dfd2459d71a4f85a983c6e8dedae910e38"
   },
   "release.shares": {
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the staging code, guide, caption and limits. Replayed native and asynchronous forms, marked or conflicting replies, 24 choices in 20 entries, a repeated first choice and a new second answer. After a single output over 2 MiB and multiple smaller results, the reviewer kept the request and choices once. An unanswered question or running worker still prevented follow-up. A replay after a newer request preserved the last supported answer. Confirmed the Codex watermark, no staged copy for Claude Code and the Antigravity limit of 80 rows without the log.",
-    "fingerprint": "1e86e328402660d3ad08de8d496d40ef2b1cbb5fe4168c9516003572fb30d661"
+    "evidence": "Compared the staging code, guide, caption and limits. Replayed native and asynchronous forms, marked or conflicting replies, 24 choices in 20 entries and repeated answers. A last result over 2 MiB permitted a switch only after it was complete. Short and clipped logs kept a later hold instruction when a rejected end arrived with three copies of an old answer. After 32768 completions a replay still left a later request intact. A new instruction survived. Verified the Codex watermark, no staged copy for Claude Code and the Antigravity limit of 80 rows without the log.",
+    "fingerprint": "01fe6e9806410d5deb0c58afa22c31c8925f32dd50e4ea36a6f455fbc0f61801"
   },
   "rotation.opus": {
     "assessment": "supported",
