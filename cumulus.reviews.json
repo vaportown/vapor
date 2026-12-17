@@ -343,9 +343,9 @@
   },
   "mission.draft": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "MainSidebarView, MainWindowView, MissionWorkspaceModel, and the 30 passing MissionRecoveryTests match Vapor for Mac 0.14.53 (97446145). The grid offers New Mission. Only a complete unchanged text draft can seed the brief. The CLI reads the source session project and path. On f0b06fde with this change, the terminal kept the title and prompt at 30, 54, and 110 columns. In Rex a moved folder before and during submission required a fresh choice. Reloading an empty list recovered the draft. Losing the reply and retrying produced one manual Mission and zero workers.",
-    "fingerprint": "cfd9980d84ad2524a8d90415e9c05e1f92aea94684a83f5535a389aaf482999f"
+    "date": "2026-12-17",
+    "evidence": "Compared MainSidebarView, MainWindowView, and MissionWorkspaceModel with Mac 0.14.75 (3dac6829). New Mission, the unchanged draft guard and project selection remain. All 39 MissionRecoveryTests passed, including compact and wide views, empty, attached, submitted and unsent text. At 30 and 128 columns the terminal tests exercised separate F8 and Ctrl+N reviews, cancel, stale host, project and directory checks, retry with the same body and request ID, mismatched replies, and authority loss. The 30 by 8 receipt remains readable. The isolated 0.7.57 host preserved the original project, recovered both receipts after restart, and launched one new child.",
+    "fingerprint": "218d08cad6967374a2633a3d340bd44a51d2b83bc0e277d78916d263df0cee7a"
   },
   "mission.effort": {
     "assessment": "supported",
@@ -452,8 +452,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The isolated 0.7.56 host and CLI with pinned Trail passed test-mission-lifecycle.py including test-panel-readers.py. A 7300-second transcript survived an exact retry. Metadata omitted the transcript and the tab used Meeting plus the note ID. A wrong host or session failed, and reading after removal returned 404. In a disposable home VAPOR_SESSION_ID blocked all five notes commands before transport. Checked the terminal Notes detail and library paths in the combined replay.",
-    "fingerprint": "49631ff2ee95016d617b5576a7e48dc80a9cd1c169be96766b6708bba79d4c01"
+    "evidence": "The isolated 0.7.57 CLI and daemon with checksum-pinned Trail 0.6.12 passed the full Mission lifecycle and test-panel-readers. The 7,300-second synthetic meeting survived the exact retry. The library omitted transcript text. The meeting tab kept the note ID. Wrong host and subject failed, deletion returned 404 on read, and the wrapped caller was refused all five Notes commands. The terminal reader still anchors the selected note to the current host and session.",
+    "fingerprint": "28b918630665f0c795c693727ffb58867d88c19fbd98683f518ce854af1e7185"
   },
   "notification.permission": {
     "assessment": "supported",
