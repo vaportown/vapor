@@ -404,22 +404,22 @@ fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow
     )
 }
 
-/// A limit seen in a Claude session that a fresh meter puts on some models alone: the
-/// harness returns to routing for its other models, and routing keeps skipping the models
-/// whose weekly allowance is used up. `fresh` carries this pass's native meter.
+/// Whether `current` carries an active session limit (`LIMIT_SEEN`, possibly underneath a
+/// timed hold) that `fresh`'s native meter (observed strictly after the limit was noted)
+/// puts on some Claude models alone. Routing keeps skipping the exhausted models while the
+/// harness's other models return to routing.
 pub(crate) fn claude_model_only_session_limit(
-    readiness: &vapor_proto::AccountReadiness,
+    current: &AccountRecord,
     fresh: &AccountRecord,
     now_secs: u64,
 ) -> bool {
-    matches!(
-        readiness,
-        vapor_proto::AccountReadiness::Limited { reason, resets_at_secs: Some(until) }
-            if reason == vapor_core::ranking::LIMIT_SEEN && *until > now_secs
-    ) && fresh
+    let Some(noted_at) = vapor_core::lease::session_limit_noted_at(current, now_secs) else {
+        return false;
+    };
+    fresh
         .usage
         .as_ref()
-        .is_some_and(|u| u.observed_at_secs <= now_secs)
+        .is_some_and(|u| noted_at.is_none_or(|noted| u.observed_at_secs > noted))
         && vapor_providers::claude_usage::only_model_limit(fresh, now_secs)
 }
 
@@ -2061,11 +2061,12 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         let _ = fs::remove_dir_all(&home);
     }
 
-    // Regression: harnesses already set `Limited` by a session that hit one Claude
-    // model's limit return to routing on the next native meter that shows room in the
-    // session and all-model weekly allowances.
+    // Regression: harnesses set `Limited` by a session that hit one Claude model's limit
+    // return to routing only on a native meter observed strictly after `limit_noted_at` that
+    // shows both all-model allowances open and at least one named model still available.
     #[test]
     fn a_claude_session_limit_on_one_model_lifts_on_a_fresh_meter() {
+        use vapor_core::lease::PoolLedger;
         use vapor_proto::QuotaGroup;
         let now = 1_797_264_777;
         let week = |used| QuotaWindow {
@@ -2073,12 +2074,15 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             resets_at_secs: Some(now + 4 * 86_400),
             window_secs: 604_800,
         };
-        let limit_seen = AccountReadiness::Limited {
-            resets_at_secs: Some(now + 4 * 86_400),
-            reason: vapor_core::ranking::LIMIT_SEEN.into(),
-        };
+        let mut ledger = PoolLedger::new();
+        let account = sample_account("claude:a", "a", ProviderKind::Claude);
+        let id = account.id.clone();
+        ledger.upsert_account(account);
+        let current = ledger
+            .note_account_limit(&id, now + 4 * 86_400, now - 10)
+            .unwrap();
+
         let mut fresh = sample_account("claude:a", "a", ProviderKind::Claude);
-        fresh.readiness = limit_seen.clone();
         fresh.usage = Some(UsageSnapshot {
             observed_at_secs: now,
             five_hour: Some(week(1_000)),
@@ -2091,23 +2095,63 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             }],
             earned_reset_available: false,
         });
-        assert!(claude_model_only_session_limit(&limit_seen, &fresh, now));
-        // An operator hold, a sign-out, or a meter-reported limit is not lifted here.
-        for other in [
+        assert!(claude_model_only_session_limit(&current, &fresh, now));
+
+        // Pre-limit and same-second meters (`observed_at_secs <= limit_noted_at`) never lift.
+        for obs in [now - 11, now - 10] {
+            fresh.usage.as_mut().unwrap().observed_at_secs = obs;
+            assert!(!claude_model_only_session_limit(&current, &fresh, now));
+        }
+        fresh.usage.as_mut().unwrap().observed_at_secs = now;
+
+        // A legacy `LIMIT_SEEN` without `limit_noted_at` still lifts on a fresh probe.
+        let mut legacy = sample_account("claude:legacy", "legacy", ProviderKind::Claude);
+        legacy.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 4 * 86_400),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        assert!(claude_model_only_session_limit(&legacy, &fresh, now));
+
+        // An operator hold, a timed hold without a session limit, a sign-out, or a
+        // meter-reported limit is never lifted here.
+        for mut other in [
             AccountReadiness::Held {
                 reason: "hold".into(),
             },
+            vapor_core::ranking::hold_readiness("maintenance".into(), Some(now + 600)),
             AccountReadiness::SignedOut,
             AccountReadiness::Limited {
                 resets_at_secs: Some(now + 60),
                 reason: vapor_core::ranking::METER_LIMIT.into(),
             },
         ] {
-            assert!(!claude_model_only_session_limit(&other, &fresh, now));
+            let mut row = sample_account("claude:other", "other", ProviderKind::Claude);
+            std::mem::swap(&mut row.readiness, &mut other);
+            assert!(!claude_model_only_session_limit(&row, &fresh, now));
         }
+
+        // A timed hold with an underlying `LIMIT_SEEN` qualifies so `confirm_account_quota_reset`
+        // can clear the underlying quota cooldown while keeping the timed hold active.
+        let held_id = AccountId("claude:held".into());
+        ledger.upsert_account(sample_account("claude:held", "held", ProviderKind::Claude));
+        ledger
+            .set_account_readiness(
+                &held_id,
+                vapor_core::ranking::hold_readiness("maintenance".into(), Some(now + 600)),
+            )
+            .unwrap();
+        let held_with_limit = ledger
+            .note_account_limit(&held_id, now + 4 * 86_400, now - 10)
+            .unwrap();
+        assert!(claude_model_only_session_limit(
+            &held_with_limit,
+            &fresh,
+            now
+        ));
+
         // With the all-model weekly allowance used up, the whole harness waits.
         fresh.usage.as_mut().unwrap().weekly = Some(week(10_000));
-        assert!(!claude_model_only_session_limit(&limit_seen, &fresh, now));
+        assert!(!claude_model_only_session_limit(&current, &fresh, now));
     }
 
     #[test]
@@ -2412,6 +2456,219 @@ done
                 .map(|w| (w.used, w.resets_at_secs)),
             Some((BasisPoints(9_700), Some(1_899_999_111)))
         );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold() {
+        let home = unique_temp_dir("claude-model-limit-probe");
+        let claude_bin = home.join("mock-claude");
+        vapor_test_support::write_executable(
+            &claude_bin,
+            r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+    printf '{"loggedIn":true}\n'
+    exit 0
+fi
+cat "$CLAUDE_CONFIG_DIR/usage.json"
+"#,
+            0o755,
+        );
+
+        let now = crate::state::DaemonState::now_secs();
+        let format_time = |ts: u64| {
+            let day_secs = ts % 86_400;
+            let hour24 = day_secs / 3_600;
+            let min = (day_secs % 3_600) / 60;
+            let hour12 = match hour24 % 12 {
+                0 => 12,
+                h => h,
+            };
+            let suffix = if hour24 < 12 { "am" } else { "pm" };
+            format!("{hour12}:{min:02}{suffix}")
+        };
+        let session_reset = format!("{} (UTC)", format_time(now + 3_600));
+        let week_ts = now + 4 * 86_400;
+        let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+            [((week_ts / 86_400) + 4).rem_euclid(7) as usize];
+        let week_reset = format!("{weekday} at {} (UTC)", format_time(week_ts));
+
+        let write_profile = |name: &str, body: &str| {
+            let dir = home.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let payload = serde_json::json!({
+                "type": "result",
+                "subtype": "success",
+                "num_turns": 0,
+                "total_cost_usd": 0,
+                "duration_api_ms": 0,
+                "modelUsage": {},
+                "usage": { "input_tokens": 0, "output_tokens": 0 },
+                "result": body,
+            });
+            fs::write(dir.join("usage.json"), payload.to_string()).unwrap();
+            dir.to_string_lossy().into_owned()
+        };
+
+        let fable_only_body = format!(
+            "Current session: 10% used · resets {session_reset}\n\
+             Current week (all models): 54% used · resets {week_reset}\n\
+             Current week (fable): 100% used · resets {week_reset}"
+        );
+        let weekly_full_body = format!(
+            "Current session: 10% used · resets {session_reset}\n\
+             Current week (all models): 100% used · resets {week_reset}\n\
+             Current week (fable): 100% used · resets {week_reset}"
+        );
+        let five_hour_full_body = format!(
+            "Current session: 100% used · resets {session_reset}\n\
+             Current week (all models): 54% used · resets {week_reset}\n\
+             Current week (fable): 100% used · resets {week_reset}"
+        );
+        let all_models_capped_body = format!(
+            "Current session: 10% used · resets {session_reset}\n\
+             Current week (all models): 54% used · resets {week_reset}\n\
+             Current week (fable): 100% used · resets {week_reset}\n\
+             Current week (opus): 100% used · resets {week_reset}\n\
+             Current week (sonnet): 100% used · resets {week_reset}"
+        );
+        let missing_five_hour_body = format!(
+            "Current week (all models): 54% used · resets {week_reset}\n\
+             Current week (fable): 100% used · resets {week_reset}"
+        );
+
+        let state = crate::state::DaemonState::new(Default::default(), None, None);
+        let add_account = |id: &str, profile: &str, body: &str| {
+            let mut acc = sample_account(id, id, ProviderKind::Claude);
+            acc.config_dir = Some(write_profile(profile, body));
+            acc
+        };
+        let specs = [
+            ("claude:fable", "p-fable", &fable_only_body),
+            ("claude:pre-limit", "p-pre-limit", &fable_only_body),
+            ("claude:held-limit", "p-held-limit", &fable_only_body),
+            ("claude:held-only", "p-held-only", &fable_only_body),
+            ("claude:weekly-full", "p-weekly-full", &weekly_full_body),
+            ("claude:five-full", "p-five-full", &five_hour_full_body),
+            ("claude:all-capped", "p-all-capped", &all_models_capped_body),
+            ("claude:no-5h", "p-no-5h", &missing_five_hour_body),
+        ];
+        for (id, profile, body) in specs {
+            state
+                .upsert_account(add_account(id, profile, body))
+                .await
+                .unwrap();
+        }
+
+        let hold_until = now + 600;
+        for held in ["claude:held-limit", "claude:held-only"] {
+            state
+                .hold_account_until(
+                    &AccountId(held.into()),
+                    "maintenance".into(),
+                    Some(hold_until),
+                )
+                .await
+                .unwrap();
+        }
+        {
+            let mut ledger = state.ledger().write().await;
+            for limited in [
+                "claude:fable",
+                "claude:held-limit",
+                "claude:weekly-full",
+                "claude:five-full",
+                "claude:all-capped",
+                "claude:no-5h",
+            ] {
+                ledger
+                    .note_account_limit(&AccountId(limited.into()), week_ts, now - 10)
+                    .unwrap();
+            }
+            // Observed before/at `limit_noted_at` (`now + 60` > probe time): must stay Limited.
+            ledger
+                .note_account_limit(&AccountId("claude:pre-limit".into()), week_ts, now + 60)
+                .unwrap();
+        }
+
+        let snap = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "missing-agy",
+                claude_bin.to_str().unwrap(),
+                "missing-codex",
+            )
+            .await
+            .unwrap();
+        let by_id = |id: &str| snap.accounts.iter().find(|a| a.id.0 == id).unwrap();
+
+        let fable = by_id("claude:fable");
+        assert_eq!(fable.readiness, AccountReadiness::Ready);
+        let fable_usage = fable.usage.as_ref().unwrap();
+        assert!(
+            fable_usage
+                .five_hour
+                .as_ref()
+                .unwrap()
+                .resets_at_secs
+                .is_some()
+        );
+        assert!(
+            fable_usage
+                .weekly
+                .as_ref()
+                .unwrap()
+                .resets_at_secs
+                .is_some()
+        );
+        assert!(vapor_providers::claude_usage::model_limit(
+            fable,
+            Some("fable"),
+            fable_usage.observed_at_secs
+        ));
+        assert!(!vapor_providers::claude_usage::model_limit(
+            fable,
+            Some("opus"),
+            fable_usage.observed_at_secs
+        ));
+
+        for held in ["claude:held-limit", "claude:held-only"] {
+            assert!(
+                vapor_core::ranking::timed_hold(&by_id(held).readiness),
+                "{held} should stay under its timed hold"
+            );
+        }
+        // When the timed hold expires, `claude:held-limit` restores `Ready` instead of
+        // re-entering the 4-day `LIMIT_SEEN` cooldown.
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.expire_limits(hold_until);
+            assert_eq!(
+                ledger
+                    .get_account(&AccountId("claude:held-limit".into()))
+                    .unwrap()
+                    .readiness,
+                AccountReadiness::Ready
+            );
+        }
+
+        for stayed in [
+            "claude:pre-limit",
+            "claude:weekly-full",
+            "claude:five-full",
+            "claude:all-capped",
+            "claude:no-5h",
+        ] {
+            assert!(
+                matches!(
+                    &by_id(stayed).readiness,
+                    AccountReadiness::Limited { reason, .. } if reason == vapor_core::ranking::LIMIT_SEEN
+                ),
+                "{stayed} should stay Limited, got {:?}",
+                by_id(stayed).readiness
+            );
+        }
 
         let _ = fs::remove_dir_all(&home);
     }

@@ -165,9 +165,12 @@ pub fn rank_accounts<'a>(accounts: &'a [AccountRecord], now_secs: u64) -> Vec<&'
     keyed.into_iter().map(|(_, acc)| acc).collect()
 }
 
+/// How long an undated usage reading counts as current (15 minutes, matching five
+/// default three-minute probe intervals).
+pub const FRESH_SECS: u64 = 15 * 60;
+
 /// Whether a quota window is full and its reset is still pending.
 pub fn window_limited(window: &QuotaWindow, observed: u64, now: u64) -> bool {
-    const FRESH_SECS: u64 = 15 * 60;
     window.used == BasisPoints::FULL
         && now.checked_sub(observed).is_some_and(|age| {
             window
@@ -201,11 +204,10 @@ pub const LIMIT_SEEN: &str = "Usage limit reached in a session";
 pub const METER_LIMIT: &str = "Usage limit reached";
 
 fn window_limit_until(window: &QuotaWindow, observed: u64, now: u64) -> Option<u64> {
-    const FALLBACK_SECS: u64 = 15 * 60;
     window_limited(window, observed, now).then(|| {
         window
             .resets_at_secs
-            .unwrap_or_else(|| observed.saturating_add(FALLBACK_SECS).saturating_add(1))
+            .unwrap_or_else(|| observed.saturating_add(FRESH_SECS).saturating_add(1))
     })
 }
 

@@ -75,6 +75,16 @@ pub fn account_quota_deadline(account: &AccountRecord, now_secs: u64) -> Option<
         .max(account_limit_until(account, now_secs))
 }
 
+/// When an active session-observed limit (`LIMIT_SEEN`, possibly underneath a timed hold)
+/// was noted: `Some(Some(ts))` when recorded, or `Some(None)` for a legacy record
+/// without a `limit_noted_at` timestamp. Returns `None` when no unexpired session limit
+/// is active.
+pub fn session_limit_noted_at(account: &AccountRecord, now_secs: u64) -> Option<Option<u64>> {
+    let saved = TemporaryReadiness::current(account)?;
+    (!saved.meter_derived && saved.limit_until.is_some_and(|until| until > now_secs))
+        .then_some(saved.limit_noted_at)
+}
+
 #[cfg(test)]
 fn quota_readiness(until: u64) -> AccountReadiness {
     quota_readiness_for(until, false)
@@ -1608,7 +1618,19 @@ mod tests {
             AccountReadiness::Ready
         );
         ledger.note_account_limit(&id, 8_000, 4_100).unwrap();
+        assert_eq!(
+            session_limit_noted_at(ledger.get_account(&id).unwrap(), 4_100),
+            Some(Some(4_100))
+        );
+        assert_eq!(
+            session_limit_noted_at(ledger.get_account(&id).unwrap(), 8_000),
+            None
+        );
         ledger.confirm_account_quota_reset(&id).unwrap();
+        assert_eq!(
+            session_limit_noted_at(ledger.get_account(&id).unwrap(), 4_100),
+            None
+        );
         assert_eq!(
             ledger.get_account(&id).unwrap().readiness,
             AccountReadiness::Ready
