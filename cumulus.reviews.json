@@ -134,7 +134,7 @@
   "files.session": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On f56d80b3 the private packaged-command fixture imported an exact Markdown copy, compared bytes and metadata, recovered after restart, and denied blank credentials, wrong task, other session and missing grant. Filtering launch markers in the enrolled shell preserved only its own link. The local folder visit required the person, host and opened directory identity. CLI and OS tests covered replaced roots, same-length file changes, links, depth and scan limits. The paired API list includes the local folder feature once on supported hosts. An isolated Swift pipe exercise also read two blocks and refused stale rows.",
+    "evidence": "On f56d80b3 the private packaged-command fixture imported an exact Markdown copy, compared bytes and metadata, recovered after restart, and denied blank credentials, a mismatched request, another session, and a missing grant. Filtering launch markers in the enrolled shell preserved only its own link. The local folder visit required the person, host and opened directory identity. CLI and OS tests covered replaced roots, same-length file changes, links, depth and scan limits. The paired API list includes the local folder feature once on supported hosts. An isolated Swift pipe exercise also read two blocks and refused stale rows.",
     "fingerprint": "f73920ebd649220b84bfa56889f5a479062e6a88f9d7145e6be609c7a168a1ad"
   },
   "forum.claim": {
