@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Ran the Forum cases and the read-forum and scroll-terminal journeys, including the first and second page, Tab for source and Escape back to the same thread title. Traced Enter and the bracket keys to the selected thread and the host cursor. The Plugins focus change leaves those actions in Forum. Confirmed the source toggle for complete Mission briefs and the answer callbacks in the Mac and iPhone views at Vapor 0.14.65.",
-    "fingerprint": "9745fbf4a0d2674a6b90e45e0798b5517f1a067aa49cddfdc63967170e82a337"
+    "evidence": "All 16 Forum scenarios in the terminal session suite passed with the new original close path. The path releases temporary session readers and hit targets on leaving a turn. Forum still enters the selected thread, pages with brackets, toggles its source, and returns to the same title. The wheel, project change, 70000-line post and stale thread targets passed. No change to the previously verified Mac and phone readers.",
+    "fingerprint": "493ec81eb6b690dad041c03a414cebae3c5bb5b39f64bd7e5acd95fc1c02292f"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -446,8 +446,8 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "On base 9a593e89, the synthetic host test saved personal text and replayed its receipt, rejected a mixed transcript and body, and omitted meeting links. A session could neither read the private link nor list it. The 30-column Notes journey opened a draft, ignored F2 in a personal note, and retried the same save after a lost receipt. Local authorization still applies before list, read and save.",
-    "fingerprint": "89db3f120fcf148a4b35d91f5e7943bdfaed8a7c73c7944a776582f6ec0532c8"
+    "evidence": "On the combined 0.7.52 tree, two store tests and six host tests covered replaying and removing a 32000-line transcript, metadata-only lists and wrong subjects. Personal writing captured only on first save. A mixed transcript and body failed. Meeting links stayed private. A session could neither list nor read the private link. Local authorization gates list, read and save. The 30-column journey kept the draft through a lost receipt and ignored F2 in a personal note. Opening a Links chip and returning preserved the turn, scroll position and draft. An address mismatch withheld content.",
+    "fingerprint": "03ee7a8dc5d9db01695b0f2a967dd4ebb5cdb3df9ad48a6723e2124de0d3cece"
   },
   "panel.tabs": {
     "assessment": "supported",
@@ -506,8 +506,8 @@
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Linux Fast CI 50074737268 measured 8.735008 MiB for the CLI and 12.009758 MiB for the daemon on top of Links. I checked the guide against the two limits and traced check-budgets.sh to runtime-sizes.py. With 180-byte and 220-byte standalone sizes and a 300-byte or 299-byte image, the metrics round each share up to 130 and 170 bytes.",
-    "fingerprint": "8cf7e89a77e94900bb632361c73abc247bd148c102c2398b22fb421c6039d0af"
+    "evidence": "Measured separately in Linux Fast CI 50065600038 and 50074737268, the CLI reached 8.824738 MiB and the daemon reached 12.009758 MiB. Applied the two script limits to the combined guide and checked the two source values and the edit fixtures. The combined package remains subject to the same measurements.",
+    "fingerprint": "738af870a135f1447f7b64113e6f796cd9fcc0089c16e739168c2bf37aa14e7a"
   },
   "reset.background": {
     "assessment": "supported",

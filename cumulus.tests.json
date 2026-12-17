@@ -8772,7 +8772,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.75",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 9.0",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]
