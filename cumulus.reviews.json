@@ -536,7 +536,7 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Read the staging and provider paths against the guide, caption and table. Replayed native and asynchronous forms in both log orders, with partial, conflicting and marked replies, and 24 choices in 20 entries. Only a newly answered question could restore the task. Replayed old starts, requests, separate final messages and completions beyond 512 KiB and 2 MiB. The new task and last supported answer survived without an extra review. Confirmed the separate Codex watermark, the switch to Claude Code without a staged copy and the Antigravity limit of 80 rows without its log.",
+    "evidence": "Read the staging and provider paths against the guide, caption and table. Replayed native and asynchronous forms in both log orders, with partial, conflicting and marked replies, and 24 choices in 20 entries. Only a newly answered question could restore the request. Replayed old starts, requests, separate final messages and completions beyond 512 KiB and 2 MiB. The new request and last supported answer survived without an extra review. Confirmed the separate Codex watermark, the switch to Claude Code without a staged copy and the Antigravity limit of 80 rows without its log.",
     "fingerprint": "7b5cf3b4e19e8b0d57dc0aaf720540242d6b57751bed240d14b84799b9147ea1"
   },
   "rotation.opus": {
