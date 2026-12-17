@@ -20,7 +20,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::swap::health::RecoveryWatch;
 use vapor_core::followup::{
@@ -249,10 +249,37 @@ impl AutoFollowup {
         self.pending_paste.is_some() && !self.awaiting_receipt()
     }
 
-    fn awaiting_receipt(&self) -> bool {
+    pub(crate) fn awaiting_receipt(&self) -> bool {
         self.pending_paste
             .as_ref()
             .is_some_and(|paste| matches!(paste.step, PasteStep::Started { until: None, .. }))
+    }
+
+    pub(crate) fn waiting_for_transcript(&self) -> bool {
+        self.awaiting_receipt()
+            || (self.next_check.is_some()
+                && self.pending_judge.is_none()
+                && self.pending_paste.is_none()
+                && self.retry.is_none())
+    }
+
+    /// A transcript write can shorten an idle read delay. It cannot
+    /// authorize input, change a retry deadline or revive a retired turn.
+    pub(crate) fn transcript_changed(&mut self, now: Instant) {
+        if let Some(PendingPaste {
+            step:
+                PasteStep::Started {
+                    until: None,
+                    check_at,
+                    ..
+                },
+            ..
+        }) = &mut self.pending_paste
+        {
+            *check_at = now;
+        } else if self.waiting_for_transcript() {
+            self.next_check = None;
+        }
     }
 
     /// True while a background follow-up judge is running for the current idle prompt.
@@ -796,10 +823,15 @@ impl AutoFollowup {
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         }
-        if self
-            .last_followup_ms
-            .is_some_and(|at| seen.now_ms.saturating_sub(at) < self.min_gap_ms)
+        if let Some(last) = self.last_followup_ms
+            && let Some(remaining) = self
+                .min_gap_ms
+                .checked_sub(seen.now_ms.saturating_sub(last))
+            && remaining > 0
         {
+            // A fast reply can finish inside the minimum gap. The log
+            // may never change again after it closes.
+            self.next_check = Some(seen.now + Duration::from_millis(remaining));
             return FollowupAction::Nothing;
         }
         // For own-PTY screen-tail snapshots, allow at most one evaluation per working -> idle
@@ -926,7 +958,6 @@ fn sample_judge() -> vapor_proto::ApprovalJudge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use vapor_core::approval::FloorFacts;
     use vapor_core::followup::followup_floor;
 
@@ -2289,6 +2320,125 @@ mod tests {
             FollowupAction::Nothing
         );
         assert!(!af.typing());
+    }
+
+    // spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
+    #[test]
+    fn a_silent_answer_wakes_the_review_and_obeys_the_remaining_wait() {
+        for gap in [0, 3_000] {
+            let pace = Pace::default();
+            let mut af = AutoFollowup::new(true, 3, 10_000, pace);
+            let t0 = Instant::now();
+            let mut f = base_frame(t0, 12_000);
+            af.turn_seen = true;
+            af.last_followup_ms = (gap != 0).then_some(12_000);
+            let reply = sample_turn(
+                "receipt",
+                13_900,
+                Some("Check both builds."),
+                "One remains.",
+            );
+            for ms in [0, 1_500, 2_000, 2_999, 3_000] {
+                f.seen.now = t0 + Duration::from_millis(ms);
+                f.seen.now_ms = 12_000 + ms;
+                let read = if ms < 2_000 {
+                    TurnRead::None
+                } else {
+                    TurnRead::Ready(reply.clone())
+                };
+                if ms == 2_000 {
+                    af.transcript_changed(f.seen.now);
+                }
+                let action = tick_turn(
+                    &mut af,
+                    f,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    read,
+                    &mut |_| false,
+                );
+                if ms >= 2_000 && ms >= gap {
+                    assert!(
+                        matches!(action, FollowupAction::StartJudge { .. }),
+                        "gap {gap} at {ms}"
+                    );
+                    break;
+                }
+                assert_eq!(action, FollowupAction::Nothing);
+            }
+        }
+    }
+
+    // spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
+    #[test]
+    fn a_silent_followup_receipt_wakes_only_its_own_submission() {
+        for case in ["exact", "foreign", "input", "policy", "question", "modal"] {
+            let (mut af, mut f, prior, line) = first_followup_enter();
+            af.pace.idle_recheck = Duration::from_secs(20);
+            f.seen.at_empty_prompt = true;
+            f.seen.now += Duration::from_millis(40);
+            f.seen.now_ms += 40;
+            let modes = &TermModes::default();
+            let facts = &sample_facts();
+            assert_eq!(
+                tick_turn(
+                    &mut af,
+                    f,
+                    facts,
+                    modes,
+                    TurnRead::Ready(prior),
+                    &mut |_| false
+                ),
+                FollowupAction::Nothing
+            );
+            assert!(af.awaiting_receipt());
+            f.seen.now += Duration::from_secs(1);
+            f.seen.now_ms += 1_000;
+            let mut reply =
+                sample_turn("receipt", f.seen.now_ms, Some(&line), "All checks passed.");
+            match case {
+                "foreign" => reply.user_prompt = Some("Other request.".into()),
+                "input" => f.selection_generation += 1,
+                "policy" => f.policy.revision += 1,
+                "question" => reply.has_pending_question = true,
+                "modal" => f.blocked = true,
+                _ => {}
+            }
+            af.transcript_changed(f.seen.now);
+            assert_eq!(
+                tick_turn(
+                    &mut af,
+                    f,
+                    facts,
+                    modes,
+                    TurnRead::Ready(reply.clone()),
+                    &mut |_| false
+                ),
+                FollowupAction::Nothing
+            );
+            assert_eq!(af.turn_seen, matches!(case, "exact" | "question"), "{case}");
+            assert_eq!(af.consecutive_sent(), 1);
+            assert!(!af.typing());
+            if case == "question" {
+                for _ in 0..3 {
+                    f.seen.now += Duration::from_secs(1);
+                    f.seen.now_ms += 1_000;
+                    af.transcript_changed(f.seen.now);
+                    assert_eq!(
+                        tick_turn(
+                            &mut af,
+                            f,
+                            facts,
+                            modes,
+                            TurnRead::Ready(reply.clone()),
+                            &mut |_| false
+                        ),
+                        FollowupAction::Nothing
+                    );
+                }
+                assert!(af.is_evaluated("receipt"));
+            }
+        }
     }
 
     #[test]

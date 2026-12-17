@@ -14,7 +14,7 @@ mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
 pub(crate) mod health;
-use delivery::{DeliveryCheck, Notice as HandoffNotice, RolloutValidation};
+use delivery::{DeliveryCheck, Notice as HandoffNotice, RolloutValidation, TranscriptWatch};
 mod program_status;
 mod recap;
 use program_status::ReportedStatuses;
@@ -43,7 +43,8 @@ use vapor_proto::{
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{
-    CompletedTurn, codex_completed_turn, read_completed_turn, read_limit_tail, read_turn_tail,
+    CompletedTurn, antigravity_answer_time, codex_completed_turn, read_completed_turn,
+    read_limit_tail, read_turn_tail,
 };
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
 use vapor_providers::interrupted::{
@@ -3738,6 +3739,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let mut followup_cancel = CancelOnDrop(None);
         let mut failures = FailureReader::new(&active, &self.config.cwd);
+        let mut idle_transcript = TranscriptWatch::default();
         let inbox_link = self
             .inbox
             .as_ref()
@@ -4111,6 +4113,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             {
                 pending.finish_check(RecoveryOutcome::Withdrawn);
             }
+            failures.watch_first_writer(
+                pending_handoff
+                    .as_ref()
+                    .is_some_and(|p| p.submission == Submission::Submitted)
+                    || followup.awaiting_receipt(),
+                now_for_limit,
+            );
             // Track input from the first partial menu through clears, not
             // just from the frame that finally shows all choices.
             let first = limit_turns.first(before_selection, approver.menu_input_start());
@@ -4306,14 +4315,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .as_ref()
                     .filter(|_| active.provider == ProviderKind::Codex)
                     .map(|w| turn.unwrap_or_else(|| w.records()));
+                // A shortened Antigravity answer can rule out a replay
+                // without supplying any private text to the reviewer.
+                let agy_answer = active.provider == ProviderKind::Antigravity
+                    && active_conversation
+                        .as_deref()
+                        .and_then(antigravity_answer_time)
+                        .is_some_and(|at| at >= unix_ms(active.started_at));
                 let mut completed = match active.provider {
                     ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),
                     ProviderKind::Claude => {
                         turn.and_then(vapor_providers::completed_turn::claude_completed_turn)
                     }
-                    ProviderKind::Antigravity => active_conversation
-                        .as_deref()
-                        .and_then(|path| read_completed_turn(active.provider, path)),
+                    ProviderKind::Antigravity => None,
                 }
                 .filter(|turn| turn.at_ms >= unix_ms(active.started_at));
                 if codex_limit
@@ -4388,7 +4402,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let fresh_codex = active.provider == ProviderKind::Codex && completed.is_some();
                 let pending = pending_handoff
                     .as_ref()
-                    .filter(|_| selection.current() && completed.is_none());
+                    .filter(|_| selection.current() && !agy_answer && completed.is_none());
                 // Decide the fate of a pending handoff from the same checked
                 // snapshot. A clipped tail can start with a delayed prompt
                 // echo, after a question or worker that still needs attention.
@@ -4413,6 +4427,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     completed = Some(source);
                     stage::HandoffAction::Recap
                 } else if advisory_only
+                    || agy_answer
                     || completed.is_some()
                     || !self.config.auto_continue
                     || (active.provider == ProviderKind::Antigravity
@@ -4422,11 +4437,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 } else {
                     stage::HandoffAction::Resume
                 };
-                if active.provider == ProviderKind::Antigravity && prior.is_none() {
-                    // Use completion to choose a recap locally. Never forward
-                    // private Antigravity log text to a follow-up reviewer.
-                    completed = None;
-                }
 
                 if active.provider == ProviderKind::Antigravity
                     && action == stage::HandoffAction::Resume
@@ -4725,6 +4735,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     check_conversation_retry_at = None;
                     reset_from_native_id = None;
                     failures = FailureReader::new(&active, &self.config.cwd);
+                    idle_transcript = TranscriptWatch::default();
                     tracker = StatusTracker::new(
                         self.config.session_id.clone(),
                         Instant::now(),
@@ -5307,6 +5318,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running,
             };
+            // An idle screen can outlive the write that proves the last
+            // turn finished or failed. Share one sample across both readers.
+            if at_empty_prompt
+                && seen.clear_to_submit
+                && !exit_requested
+                && active.output_current()
+                && (followup.waiting_for_transcript() || continuation.waiting_for_transcript())
+                && idle_transcript.changed(&mut failures, active.last_change, now, self.config.pace)
+            {
+                followup.transcript_changed(now);
+                continuation.transcript_changed();
+            }
             if !exit_requested
                 && at_empty_prompt
                 && tracker.hold_kind().is_none()
@@ -7974,6 +7997,7 @@ struct FailureReader {
     probed_output: Option<Instant>,
     probe: Option<ConversationProbe>,
     probe_finished: Option<Instant>,
+    waiting_for_writer: Option<Instant>,
     tree_path: Option<PathBuf>,
     last_verified_codex: Option<PathBuf>,
     validation: RolloutValidation,
@@ -7999,6 +8023,7 @@ impl FailureReader {
             probed_output: None,
             probe: None,
             probe_finished: None,
+            waiting_for_writer: None,
             tree_path: None,
             last_verified_codex: None,
             validation: RolloutValidation::default(),
@@ -8087,11 +8112,11 @@ impl FailureReader {
             if let Some(path) = self.active_path() {
                 return Some(path);
             }
-            // A client can open its log after drawing its final frame. Retry a
-            // missed probe at low frequency, without spawning a process per tick.
+            // A client can open its log after drawing its final frame.
+            let now = Instant::now();
             if self
                 .probe_finished
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+                .is_some_and(|at| now.saturating_duration_since(at) < self.writer_retry_after(now))
             {
                 return None;
             }
@@ -8127,11 +8152,27 @@ impl FailureReader {
         if self.provider == ProviderKind::Claude {
             return self.named_claude_path();
         }
-        if self.probed_output != Some(last_output) {
-            self.probed_output = Some(last_output);
-            self.tree_path = self.active_path();
+        // The first Antigravity scan can predate the log. A quiet
+        // terminal must not make that negative result permanent.
+        let cached = self.tree_path.as_ref().filter(|path| {
+            path.symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+        });
+        if self.probed_output == Some(last_output) {
+            if let Some(path) = cached {
+                return Some(path.clone());
+            }
+            if self
+                .probe_finished
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+            {
+                return None;
+            }
         }
-        self.tree_path.clone().filter(|path| path.is_file())
+        self.probed_output = Some(last_output);
+        self.tree_path = self.active_path();
+        self.probe_finished = Some(Instant::now());
+        self.tree_path.clone()
     }
 
     fn read(&mut self, last_output: Instant) -> Option<TurnFailure> {
@@ -17696,6 +17737,7 @@ esac
             probed_output: None,
             probe: None,
             probe_finished: None,
+            waiting_for_writer: None,
             tree_path: None,
             last_verified_codex: None,
             validation: RolloutValidation::default(),
@@ -17802,6 +17844,7 @@ esac
             probed_output: Some(output),
             probe: Some(ConversationProbe { output, result }),
             probe_finished: Some(output),
+            waiting_for_writer: None,
             tree_path: None,
             last_verified_codex: Some(PathBuf::from("/Users/dev/stale-rollout.jsonl")),
             validation: RolloutValidation::default(),

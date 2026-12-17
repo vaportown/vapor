@@ -1039,6 +1039,10 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::Completed, b"");
     }
 
+    fn real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it() {
+        antigravity_quota_to_codex(AgyTurn::ShortAnswer, b"");
+    }
+
     fn real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it() {
         antigravity_quota_to_codex(AgyTurn::InputAtNotice, b"draft");
     }
@@ -1100,6 +1104,7 @@ exit 8
         Interrupted,
         RecapOnly,
         Completed,
+        ShortAnswer,
         InputAtNotice,
         WrongProfile,
         Progress,
@@ -1152,7 +1157,10 @@ exit 8
         let writer = if late
             || matches!(
                 turn,
-                AgyTurn::Completed | AgyTurn::WrongProfile | AgyTurn::Progress
+                AgyTurn::Completed
+                    | AgyTurn::ShortAnswer
+                    | AgyTurn::WrongProfile
+                    | AgyTurn::Progress
             ) {
             let profile = if matches!(turn, AgyTurn::WrongProfile) {
                 dir.join("other/.gemini/antigravity-cli")
@@ -1166,12 +1174,17 @@ exit 8
         } else {
             String::new()
         };
+        let clipped = if matches!(turn, AgyTurn::ShortAnswer) {
+            r#","truncated_fields":["content"]"#
+        } else {
+            ""
+        };
         let log = if late || writer.is_empty() {
             String::new()
         } else {
             format!(
                 "{writer}\n\
-                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"}}\\n' \"$({STAMP})\" >&3"
+                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"{clipped}}}\\n' \"$({STAMP})\" >&3"
             )
         };
         // The first replacement asks the original to record progress and
@@ -6736,6 +6749,11 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_reviews_a_recap_written_silently_after_idle() {
+        check_warning_recap(Replacement::LateAfterSpinner);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged() {
         check_warning_recap(Replacement::FirstResponseRefused);
     }
@@ -6951,6 +6969,7 @@ exit 0
         InstantAnswer,
         FirstResponseRefused,
         LateReceipt,
+        LateAfterSpinner,
         SilentClear,
         RepaintAfterReceipt,
         FirstEchoAfterReceipt,
@@ -6977,6 +6996,7 @@ exit 0
         let repaint = matches!(replacement, Replacement::Repainting);
         let partial_record = matches!(replacement, Replacement::PartialRecord);
         let late = matches!(replacement, Replacement::LateReceipt);
+        let after_idle = matches!(replacement, Replacement::LateAfterSpinner);
         let instant = late || matches!(replacement, Replacement::InstantAnswer);
         let early_refusal = matches!(replacement, Replacement::FirstResponseRefused);
         let deferred = matches!(replacement, Replacement::FirstEchoAfterReceipt);
@@ -6994,6 +7014,7 @@ exit 0
         let chain = !matches!(
             replacement,
             Replacement::Ready
+                | Replacement::LateAfterSpinner
                 | Replacement::AnsweredForm
                 | Replacement::NativeForm
                 | Replacement::WideForm
@@ -7346,7 +7367,13 @@ fi
 IFS= read -r line || exit 2
 printf '%s' "$line" > received
 if ! {instant}; then cat '{working}'; fi
-if {late}; then
+if {after_idle}; then
+    # Leave time to confirm that work started. The idle reader sees no
+    # transcript until well after the editor settles.
+    sleep 0.45
+    cat '{idle}'
+    sleep 1.25
+elif {late}; then
     cat '{idle}'
     sleep 2.15
     # The reader need not see a new screen to discover the answer.
@@ -7357,7 +7384,7 @@ now=$({STAMP})
 perl -MJSON::PP -e 'print encode_json({{type=>"user",message=>{{role=>"user",content=>$ARGV[0]}}}}),"\n"' "$line" > "{project}/$2.jsonl"
 printf '{{"type":"assistant","timestamp":"%s","message":{{"id":"recap","role":"assistant","stop_reason":"end_turn","content":"Here are the results."}}}}\n' "$now" >> "{project}/$2.jsonl"
 stty raw -echo min 0 time 60
-if ! {late}; then cat '{idle}'; fi
+if ! {late} && ! {after_idle}; then cat '{idle}'; fi
 if {disputed} || {recap_only}; then
     stty raw -echo min 0 time 25
     dd bs=65536 count=1 of=unexpected 2>/dev/null
@@ -7400,7 +7427,10 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
         config.pace = fast_pace();
-        if late || (silent && !logged) {
+        if after_idle {
+            // Exercise the ordinary idle delay with a shorter client lifetime.
+            config.pace.idle_recheck = Duration::from_secs(20);
+        } else if late || (silent && !logged) {
             // Let the normal verification window close before the receipt.
             config.pace.answer_grace = Duration::from_millis(400);
             config.pace.idle_recheck = Duration::from_millis(120);
@@ -7862,6 +7892,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_question_holds_a_logged_limit_until_the_person_answers,
         real_pty_codex_warning_recovers_a_reply_between_screen_updates,
         real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice,
+        real_pty_codex_warning_reviews_a_recap_written_silently_after_idle,
         real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged,
         real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
         real_pty_codex_warning_settles_with_a_live_terminal_title,
@@ -7960,6 +7991,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
+        real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it,
         real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,
         real_pty_antigravity_quota_preserves_an_open_paste_before_the_first_character,
         real_pty_antigravity_quota_leaves_a_submitted_command_with_the_original,

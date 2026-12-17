@@ -453,7 +453,7 @@ fn agy_is_checkpoint(step: &Value) -> bool {
 
 pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
     for key in ["tool_calls", "function_calls"] {
-        if step[key].as_array().is_some_and(|arr| !arr.is_empty()) {
+        if !step[key].is_null() && step[key].as_array().is_none_or(|arr| !arr.is_empty()) {
             return true;
         }
     }
@@ -461,9 +461,10 @@ pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
 }
 
 pub(crate) fn agy_content_truncated(step: &Value) -> bool {
-    step["truncated_fields"]
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")))
+    step["truncated_fields"].as_array().is_some_and(|arr| {
+        arr.iter()
+            .any(|v| matches!(v.as_str(), Some("content" | "text")))
+    })
 }
 
 pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
@@ -474,30 +475,72 @@ pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn agy_full_content_for_step(full_steps_text: &str, target_index: u64) -> Option<String> {
-    for line in full_steps_text
-        .lines()
-        .rev()
-        .filter(|l| !l.trim().is_empty())
-    {
-        let Ok(step) = serde_json::from_str::<Value>(line) else {
+// A full reply can be flushed after the visible transcript. Match
+// both the step and its origin. Replayed rows must agree on the text.
+fn agy_complete_text(step: &Value, full: Option<&str>) -> Option<String> {
+    if !agy_content_truncated(step) {
+        return agy_step_text(step).map(str::to_owned);
+    }
+    let index = step["step_index"].as_u64()?;
+    let created = step["created_at"].as_str().filter(|s| !s.is_empty())?;
+    let mut found = None;
+    for line in full?.lines().rev().filter(|line| !line.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line).ok()?;
+        if row["step_index"].as_u64() != Some(index) {
             continue;
-        };
-        if step["step_index"].as_u64() == Some(target_index)
-            && step["type"] == "PLANNER_RESPONSE"
-            && let Some(text) = agy_step_text(&step)
-        {
-            return Some(text.to_owned());
         }
+        if row["type"] != step["type"]
+            || row["source"] != step["source"]
+            || row["created_at"] != created
+            || row["status"] != step["status"]
+            || !row["error"].is_null()
+            || agy_has_tool_calls(&row)
+            || agy_content_truncated(&row)
+        {
+            return None;
+        }
+        let text = agy_step_text(&row)?;
+        if found.as_deref().is_some_and(|prior| prior != text) {
+            return None;
+        }
+        found = Some(text.to_owned());
+    }
+    found
+}
+
+fn agy_final_step<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(&'a str, Value)> {
+    for line in lines.filter(|line| !line.trim().is_empty()) {
+        let step: Value = serde_json::from_str(line).ok()?;
+        if agy_is_checkpoint(&step) {
+            continue;
+        }
+        return (step["type"] == "PLANNER_RESPONSE"
+            && step["source"] == "MODEL"
+            && step["status"] == "DONE"
+            && step["error"].is_null()
+            && !agy_has_tool_calls(&step))
+        .then_some((line, step));
     }
     None
 }
 
-/// Extracts the latest completed assistant turn from an Antigravity `transcript.jsonl` tail.
-///
-/// When the final `PLANNER_RESPONSE` marks `"content"` in `truncated_fields` and
-/// `full_steps_text` (from sibling `transcript_full.jsonl`) is supplied, recovers the
-/// complete content for that exact `step_index`.
+/// The final marker is enough to prevent replay of a finished request at
+/// a limit. Never send private Antigravity content to a handoff reviewer.
+// spec[impl session.rotation.at-limit]
+#[must_use]
+pub fn antigravity_answer_time(path: &Path) -> Option<u64> {
+    let window = read_turn_tail(ProviderKind::Antigravity, path).ok()?;
+    let (_, step) = agy_final_step(window.for_automation()?.lines().rev())?;
+    if agy_step_text(&step).is_none() && !agy_content_truncated(&step) {
+        return None;
+    }
+    record_ms(&step["created_at"])
+}
+
+/// Extracts an Antigravity turn for automatic review. A shortened
+/// request or answer needs its matching full text before it can authorize
+/// a decision. A missing or disputed row can conceal a question.
+// spec[impl session.rotation.at-limit]
 #[must_use]
 pub fn antigravity_completed_turn(
     steps_text: &str,
@@ -510,34 +553,9 @@ pub fn antigravity_completed_turn(
         .lines()
         .rev()
         .filter(|line| !line.trim().is_empty());
-    let (final_line, final_step) = loop {
-        let line = lines.next()?;
-        let step: Value = serde_json::from_str(line).ok()?;
-        if !step.is_object() {
-            return None;
-        }
-        if agy_is_checkpoint(&step) {
-            continue;
-        }
-        break (line, step);
-    };
-    if final_step["type"] != "PLANNER_RESPONSE"
-        || final_step["source"] != "MODEL"
-        || final_step["status"] != "DONE"
-        || !final_step["error"].is_null()
-        || agy_has_tool_calls(&final_step)
-    {
-        return None;
-    }
+    let (final_line, final_step) = agy_final_step(&mut lines)?;
     let step_index = final_step["step_index"].as_u64();
-    let assistant_response = if agy_content_truncated(&final_step)
-        && let (Some(full), Some(index)) = (full_steps_text, step_index)
-        && let Some(untruncated) = agy_full_content_for_step(full, index)
-    {
-        untruncated
-    } else {
-        agy_step_text(&final_step)?.to_owned()
-    };
+    let assistant_response = agy_complete_text(&final_step, full_steps_text)?;
 
     let at_ms = record_ms(&final_step["created_at"]).unwrap_or(0);
     let key = match (
@@ -555,18 +573,24 @@ pub fn antigravity_completed_turn(
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
     for line in lines {
         let Ok(step) = serde_json::from_str::<Value>(line) else {
+            user_prompt.as_ref()?;
             break;
         };
         let is_user = step["type"] == "USER_INPUT"
-            && matches!(step["source"].as_str(), Some("USER_EXPLICIT" | "USER"))
-            && step["status"].as_str().is_none_or(|s| s == "DONE");
+            && matches!(step["source"].as_str(), Some("USER_EXPLICIT" | "USER"));
         if is_user {
-            let Some(text) = agy_step_text(&step) else {
-                continue;
-            };
+            if step["status"].as_str().is_some_and(|s| s != "DONE") || !step["error"].is_null() {
+                if user_prompt.is_none() {
+                    return None;
+                }
+                break;
+            }
             if user_prompt.is_none() {
-                user_prompt = Some(text.to_owned());
-            } else if prior_rev.len() < MAX_PRIOR_TURNS {
+                user_prompt = Some(agy_complete_text(&step, full_steps_text)?);
+            } else if prior_rev.len() < MAX_PRIOR_TURNS
+                && !agy_content_truncated(&step)
+                && let Some(text) = agy_step_text(&step)
+            {
                 prior_rev.push(PublicTurn {
                     role: "user".into(),
                     text: text.to_owned(),
@@ -577,6 +601,7 @@ pub fn antigravity_completed_turn(
             && step["source"] == "MODEL"
             && step["status"] == "DONE"
             && !agy_has_tool_calls(&step)
+            && !agy_content_truncated(&step)
             && prior_rev.len() < MAX_PRIOR_TURNS
             && let Some(text) = agy_step_text(&step)
         {
@@ -804,25 +829,15 @@ pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<Comple
         ProviderKind::Claude => claude_completed_turn(tail),
         ProviderKind::Codex => codex_completed_turn(tail),
         ProviderKind::Antigravity => {
-            let needs_full = tail
-                .lines()
-                .rev()
-                .filter(|l| !l.trim().is_empty())
-                .find_map(|line| {
-                    let step = serde_json::from_str::<Value>(line).ok()?;
-                    if agy_is_checkpoint(&step) {
-                        None
-                    } else {
-                        Some(agy_content_truncated(&step))
-                    }
-                })
-                .unwrap_or(false);
+            // The request can be clipped even when the answer fits.
+            let needs_full = tail.contains("\"truncated_fields\"");
             let full_tail = if needs_full {
                 let sibling = path.with_file_name("transcript_full.jsonl");
                 fs::symlink_metadata(&sibling)
                     .ok()
                     .filter(|m| m.file_type().is_file())
                     .and_then(|_| read_tail(&sibling, DEFAULT_TAIL_BYTES).ok())
+                    .filter(|text| text.ends_with('\n'))
             } else {
                 None
             };
@@ -2293,6 +2308,68 @@ mod tests {
         ]);
         let recovered = codex_completed_turn(&prior_error_then_ok).unwrap();
         assert_eq!(recovered.assistant_response, "Part 1 done. Continue?");
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
+        let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+            "step_index":3,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Wait for me before publishing."});
+        let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Build passed. May I publish?"});
+        let short = |row: &Value, preview: &str| {
+            let mut row = row.clone();
+            row["truncated_fields"] = json!(["content"]);
+            row["content"] = json!(preview);
+            row
+        };
+        let prompt = short(&user, "Build it.");
+        let result = short(&answer, "Build passed.");
+        for compact in [
+            lines(&[prompt.clone(), answer.clone()]),
+            lines(&[user.clone(), result.clone()]),
+            lines(&[prompt.clone(), result.clone()]),
+        ] {
+            assert!(antigravity_completed_turn(&compact, None).is_none());
+            let full = lines(&[user.clone(), answer.clone()]);
+            let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
+            assert_eq!(turn.user_prompt.as_deref(), user["content"].as_str());
+            assert_eq!(turn.assistant_response, answer["content"]);
+        }
+        let compact = lines(&[user.clone(), result]);
+        for (key, value) in [
+            ("step_index", json!(1)),
+            ("source", json!("USER")),
+            ("type", json!("OTHER")),
+            ("created_at", json!("2026-12-13T00:59:59Z")),
+            ("status", json!("RUNNING")),
+            ("error", json!("stopped")),
+            ("tool_calls", json!([{"name":"pending"}])),
+            ("function_calls", json!({"name":"tool"})),
+            ("truncated_fields", json!(["content"])),
+            ("content", json!(" ")),
+        ] {
+            let mut altered = answer.clone();
+            altered[key] = value;
+            assert!(
+                antigravity_completed_turn(&compact, Some(&lines(&[altered]))).is_none(),
+                "{key}"
+            );
+        }
+        let partial = format!("{answer}\n{{");
+        assert!(antigravity_completed_turn(&compact, Some(&partial)).is_none());
+        let mut conflict = answer.clone();
+        conflict["content"] = json!("Other result.");
+        for rows in [
+            [answer.clone(), conflict.clone()],
+            [conflict, answer.clone()],
+        ] {
+            assert!(antigravity_completed_turn(&compact, Some(&lines(&rows))).is_none());
+        }
+        let mut blank = user.clone();
+        blank["content"] = json!("");
+        let mixed = lines(&[user, blank, answer]);
+        assert!(antigravity_completed_turn(&mixed, None).is_none());
     }
 
     #[test]

@@ -364,6 +364,34 @@
       "expect": ["health.recovery"],
       "expectBroken": []
     },
+    "health.recovery-delayed-full-reply": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "self.full == full",
+      "after": "true",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-busy-start": {
+      "path": "crates/vapor-store/src/local_health/observer.rs",
+      "before": "WriteKind::SessionOpen => Duration::from_millis(15),",
+      "after": "WriteKind::SessionOpen => Duration::ZERO,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-silent-receipt": {
+      "path": "crates/vapor/src/swap/delivery.rs",
+      "before": "overdue && check.updates.changed(reader, active.last_change, now, pace)",
+      "after": "false",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-silent-review": {
+      "path": "crates/vapor/src/followup.rs",
+      "before": "*check_at = now;",
+      "after": "*check_at = now + self.pace.idle_recheck;",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-late-read": {
       "path": "crates/vapor/src/followup.rs",
       "before": "until.is_none() && !matches!(result, TurnRead::Pending)",

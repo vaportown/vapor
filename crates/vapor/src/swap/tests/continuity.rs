@@ -508,6 +508,221 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     }
 }
 
+// spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
+#[test]
+fn an_overdue_handoff_sees_the_receipt_before_the_next_idle_poll() {
+    for signal in ["silent", "redraw", "idle_reader"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("rollout.jsonl");
+        let (mut pty, _tx, written, pace) = idle_handoff_client();
+        let source = pty.account.clone();
+        pty.provider = ProviderKind::Codex;
+        pty.account.provider = ProviderKind::Codex;
+        pty.account.id = AccountId("codex:late".into());
+        pty.started_at = UNIX_EPOCH;
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        let action = stage::HandoffAction::Recap;
+        let mut bundle = claude::ClaudeAdapter::build_session_handoff(
+            &SessionId("fixture".into()),
+            &pty.cwd,
+            &source,
+            &pty.account,
+            "Check both builds.",
+            dir.path(),
+            stage::HandoffSource {
+                path: None,
+                action,
+                previous: None,
+            },
+        )
+        .unwrap();
+        bundle.continuation_prompt = "Read the saved answer.".into();
+        let health = health::Health::default();
+        let mut timing = health.switching(0, false);
+        let check = DeliveryCheck::after(
+            health.watch(),
+            &mut timing,
+            PromptDelivery::Sent { enters: 1 },
+            &pty,
+            pace,
+            true,
+        );
+        assert!(check.is_some());
+        let mut pending = PendingHandoff {
+            bundle: Box::new(bundle),
+            check,
+            action,
+            completed: None,
+            generation: 0,
+            submission: Submission::Submitted,
+        };
+        let mut reader = FailureReader::new(&pty, &pty.cwd);
+        reader.child_pid = Some(42);
+        reader.probed_output = Some(pty.last_change);
+        reader.tree_path = Some(log.clone());
+        let idle = ScreenView::read(&pty);
+        let now = Instant::now();
+        let write = |prompt: &str| {
+            let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":prompt}});
+            let end = serde_json::json!({"type":"event_msg","timestamp":"2026-12-12T01:00:12.000Z","payload":{"type":"task_complete","turn_id":"new","last_agent_message":"The first build passed."}});
+            fs::write(&log, format!("{user}\n{end}\n")).unwrap();
+        };
+        write("A different request.");
+        let due = now + Duration::from_secs(88);
+        assert!(matches!(
+            pending.verify(&pty, &idle, &mut reader, due, pace),
+            HandoffNotice::Show
+        ));
+        assert!(pending.check.is_some());
+        // Default pacing has switched from the first 86 seconds of watching
+        // to a 20 second idle delay. The client can finish during that gap.
+        write("Read the saved answer.");
+        let arrived = now + Duration::from_secs(94);
+        let probe = match signal {
+            "silent" => arrived,
+            "redraw" => {
+                pty.last_output = due + Duration::from_secs(1);
+                pty.last_output + pace.output_quiet
+            }
+            _ => {
+                assert!(reader.read_fresh_usage_limit(pty.last_change).is_none());
+                due + Duration::from_secs(1)
+            }
+        };
+        assert!(
+            matches!(
+                pending.verify(&pty, &idle, &mut reader, probe, pace),
+                HandoffNotice::Clear
+            ),
+            "{signal}"
+        );
+        assert!(pending.check.is_none());
+        assert!(written.text().is_empty());
+    }
+}
+
+// spec[verify session.rotation.at-limit] spec[verify health.sample.evidence]
+#[test]
+fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    let id = "11111111-2222-4333-8444-000000000003";
+    reader.child_pid = None;
+    reader.agy_brain = Some(dir.path().to_owned());
+    reader.set_native_id(Some(id));
+    let output = pty.last_change;
+    let now = Instant::now();
+    let mut watch = TranscriptWatch::default();
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NoTranscript
+    ));
+    assert!(!watch.changed(&mut reader, output, now, pace));
+
+    let logs = dir.path().join(id).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let primary = logs.join("transcript.jsonl");
+    let full = logs.join("transcript_full.jsonl");
+    let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":1,"content":"Check both builds."});
+    let mut reply = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":2,"created_at":"2026-12-13T01:00:02Z",
+        "content":"Passed.","truncated_fields":["content"]});
+    fs::write(&primary, format!("{request}\n{reply}\n")).unwrap();
+    reader.probe_finished = now.checked_sub(Duration::from_secs(6));
+    assert!(watch.changed(&mut reader, output, now + Duration::from_secs(6), pace));
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NotCompleted
+    ));
+    assert!(antigravity_answer_time(&primary).is_some());
+    reply["truncated_fields"] = serde_json::json!([]);
+    reply["content"] = serde_json::json!("Passed. Which target should I deploy?");
+    fs::write(&full, reply.to_string()).unwrap();
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::NotCompleted
+    ));
+    fs::write(&full, format!("{reply}\n")).unwrap();
+    assert!(watch.changed(&mut reader, output, now + Duration::from_secs(7), pace));
+    let CompletedTurnRead::Found(turn) = reader.read_completed_turn(output) else {
+        panic!("waiting despite the full reply")
+    };
+    assert_eq!(turn.assistant_response, reply["content"]);
+    assert!(!watch.changed(&mut reader, output, now + Duration::from_secs(8), pace));
+    assert!(written.text().is_empty());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn only_a_submission_can_shorten_a_missing_writer_retry() {
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    let now = Instant::now();
+    let idle = Duration::from_secs(5);
+    assert_eq!(reader.writer_retry_after(now), idle);
+    for (elapsed, delay_ms) in [(0, 200), (6, 200), (12, 1_000), (94, 1_000), (120, 5_000)] {
+        let at = now + Duration::from_secs(elapsed);
+        reader.watch_first_writer(true, at);
+        assert_eq!(
+            reader.writer_retry_after(at),
+            Duration::from_millis(delay_ms)
+        );
+    }
+    let at = now + Duration::from_secs(121);
+    reader.watch_first_writer(false, at);
+    reader.watch_first_writer(true, at);
+    assert_eq!(reader.writer_retry_after(at), Duration::from_millis(200));
+    reader.watch_first_writer(false, at);
+    assert_eq!(reader.writer_retry_after(at), idle);
+    reader.last_verified_codex = Some(PathBuf::from("known.jsonl"));
+    reader.watch_first_writer(true, at);
+    assert_eq!(reader.writer_retry_after(at), idle);
+    assert!(written.text().is_empty());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_late_write_to_a_verified_log_after_close_wakes_once_without_new_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("rollout.jsonl");
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    reader.child_pid = Some(42);
+    let now = Instant::now();
+    let output = pty.last_change;
+    reader.probed_output = Some(output);
+    reader.probe_finished = Some(now);
+    reader.last_verified_codex = Some(log.clone());
+    // A previous scan verified this file. The process no longer holds it
+    // open, so a failure lookup alone cannot report the new revision.
+    let mut watch = TranscriptWatch::default();
+    let step = Duration::from_secs(1);
+    fs::write(&log, "first\n").unwrap();
+    assert!(watch.changed(&mut reader, output, now, pace));
+    assert!(!watch.changed(&mut reader, output, now + step, pace));
+    fs::write(&log, "second\n").unwrap();
+    for ms in 1..1_000 {
+        assert!(!watch.changed(
+            &mut reader,
+            output,
+            now + step + Duration::from_millis(ms),
+            pace
+        ));
+    }
+    assert!(watch.changed(&mut reader, output, now + step * 2, pace));
+    assert!(!watch.changed(&mut reader, output, now + step * 3, pace));
+    reader.last_verified_codex = None;
+    fs::write(&log, "unowned\n").unwrap();
+    assert!(!watch.changed(&mut reader, output, now + step * 4, pace));
+    assert!(reader.last.is_none());
+    assert!(written.text().is_empty());
+}
+
 // spec[verify session.rotation.at-limit]
 #[test]
 fn a_same_length_replacement_with_the_same_timestamp_invalidates_failure_cache() {

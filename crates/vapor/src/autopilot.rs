@@ -1442,6 +1442,18 @@ impl Continuation {
         self.pending_enter.is_some()
     }
 
+    pub(crate) fn waiting_for_transcript(&self) -> bool {
+        self.next_read.is_some() && self.waiting.is_none() && !self.typing()
+    }
+
+    /// Only advance an idle read. A pending retry keeps its deadline
+    /// and must still match the failure that scheduled it.
+    pub(crate) fn transcript_changed(&mut self) {
+        if self.waiting_for_transcript() {
+            self.next_read = None;
+        }
+    }
+
     /// Discard the planned Enter if the text write failed or lost its permission.
     /// A partial write may have reached the editor. Keep the attempt charged.
     pub(crate) fn withheld(&mut self) {
@@ -3551,6 +3563,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    // spec[verify typed-prompt.one-line]
+    #[test]
+    fn a_late_failure_wakes_the_idle_reader_without_skipping_backoff() {
+        let start = Instant::now();
+        let mut c = Continuation::new(true, STARTED_MS).with_timing(
+            ContinuationPolicy {
+                first_wait_ms: 3_000,
+                ..ContinuationPolicy::default()
+            },
+            Pace::default(),
+        );
+        c.turn_seen = true;
+        let modes = TermModes::default();
+        let mut reads = Vec::new();
+        for ms in [0, 1_500, 2_000, 3_000, 4_999, 5_000] {
+            if ms == 2_000 || ms == 3_000 {
+                c.transcript_changed();
+            }
+            let action = tick(
+                &mut c,
+                start + Duration::from_millis(ms),
+                STARTED_MS + ms,
+                true,
+                false,
+                None,
+                &modes,
+                &mut || {
+                    reads.push(ms);
+                    (ms >= 2_000).then(|| failure("late", STARTED_MS + 2_000, 1))
+                },
+            );
+            if ms == 5_000 {
+                assert_eq!(
+                    action,
+                    ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec())
+                );
+            } else {
+                assert_eq!(action, ContinueAction::Nothing);
+            }
+        }
+        assert_eq!(reads, [1_500, 2_000, 5_000]);
     }
 
     #[test]

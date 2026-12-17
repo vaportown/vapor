@@ -49,7 +49,7 @@ Start with `limit_check`. This counts limits Vapor could act on. `detected_by` s
 Look at `resume` for interrupted work and `recap` for a finished answer. Under `saved`, check whether Vapor found the request, the last final answer, both, or neither. A first request might have no answer yet. Terminal lines can still help when both fields are missing.
 
 <!-- claim[health.recovery] -->
-A handoff stays at `submitted` until Vapor sees work begin or finds the matching answer in the new conversation. If the editor clears and neither signal arrives in time, the attempt counts as `unconfirmed`. Vapor keeps checking without sending more input. An answer to the exact handoff can still change that attempt to `started` and the original switch to `continued`. A new limit or your own input ends the check.
+A handoff stays at `submitted` until Vapor sees work begin or finds the matching answer in the new conversation. If the editor clears and neither signal arrives in time, the attempt counts as `unconfirmed`. Vapor keeps checking without sending more input. An answer to the exact handoff can still change that attempt to `started` and the original switch to `continued`. A new limit or your own input ends the check. Starting with 0.7.51, a change in the conversation log can bring the next check forward even when the terminal stays still.
 
 <!-- claim[health.recovery] -->
 When automatic follow-ups are on, `recap_review` shows what happened to the original answer after the recap. A `done` decision means the reviewer found no work to continue. With `needs_person`, the decision belongs to you. Both leave the editor alone. A `withheld` review can mean the log is missing the start of a turn, a question is still open or a repeated result belongs to an earlier turn. Vapor can still switch and recap the saved answer.
@@ -225,6 +225,9 @@ With fewer than 20 matched observations per build, Vapor reports too few samples
 
 <!-- claim[health.approval-retention] -->
 Within the 8,192 slots, Vapor protects up to 1,024 recent approvals, 512 switches and 512 automatic recovery attempts. Other observations can use any unfilled slots. Once the updated writer opens the database, the limit applies to older wrappers that keep writing during the update too.
+
+<!-- claim[health.recovery] -->
+Starting with 0.7.51, a session retries a busy Health database for up to 15 milliseconds at startup. If it still cannot open the database, the session runs without recording observations. A missing switch in Health alone cannot tell you whether a pane continued.
 
 Development capture starts off. Vapor stores at most 8,192 observations in a private database under the local state directory. The report covers seven days. Reads and writes expire older observations. Session, Mission, harness, model, and client filters use identifiers hashed with a value specific to this capture period. The observation payload contains counts, times, and fixed outcomes. It excludes prompt text, commands, paths, and replies. Observations stay out of sync and product analytics.
 
