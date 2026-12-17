@@ -204,6 +204,8 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session terminal-pointer steer-mission` to check the compact view, grid reflow, pointer selection, and Mission reader. The runner executes a shared command once and checks each requested goal against its own steps.
 
+Use the headless `find-session` replay to check F7 steering, a lost receipt, and a refused correction at 32 columns.
+
 The `find-session` and `steer-mission` replays cover opening earlier turns, saving attachments, and switching Mission drafts after a lost reply. Both run headlessly with synthetic data.
 
 - Use `cargo test -p vapor-tui --test session_journey <test>` or `cargo test -p vapor-tui --test tui_render <test>` for a focused edit. The terminal journeys share one Cargo invocation across both targets. The tests check capture names against `vlint.journeys.json`. They build SVGs only when `VLINT_WALK_DIR` or its fallback `RA_WALK_DIR` is set.

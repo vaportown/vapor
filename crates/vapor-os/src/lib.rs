@@ -51,6 +51,8 @@ pub fn sqlite_files_current(
 
 #[cfg(feature = "paired-browser")]
 pub mod browser_channel;
+#[cfg(feature = "local-reply")]
+pub mod codex;
 pub mod command_output;
 pub mod embedding_power;
 pub mod host;

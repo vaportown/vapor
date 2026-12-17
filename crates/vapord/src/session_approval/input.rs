@@ -47,7 +47,17 @@ impl Sessions {
     }
 }
 
+// A correction lives only in its current wrapper's handoff. One poll
+// consumes it, including a poll that reports a dialog or a different turn.
+struct Steering {
+    send: SendInput,
+    epoch: Option<u64>,
+    started: Instant,
+}
+
 pub(super) struct Offer {
+    steer_turn: Option<String>,
+    steering: Option<Steering>,
     // Only IDs accepted under an active consent epoch. Abandoned offers
     // drop this memory, and a new wrapper cannot inherit their queue.
     link_epochs: Vec<(String, u64)>,
@@ -157,7 +167,13 @@ async fn handle(
             }
             "send" => {
                 let send: SendInput = decode(&body)?;
-                if !valid_text(&send.text) || !request_id(&send.request_id) {
+                if !valid_text(&send.text)
+                    || !request_id(&send.request_id)
+                    || match send.timing {
+                        Timing::Steer => !send.steer_turn.as_deref().is_some_and(request_id),
+                        _ => send.steer_turn.is_some(),
+                    }
+                {
                     return Err(Error::BAD_REQUEST);
                 }
                 (send.target.subject.session_id.clone(), Action::Send(send))
@@ -236,6 +252,11 @@ async fn handle(
                     // Reject late polls before a stale child can change the registered
                     // recipient or spend a new turn.
                     if p.poll == 0
+                        || p.steer_turn.as_deref().is_some_and(|token| {
+                            p.idle
+                                || p.binding.provider != vapor_proto::ProviderKind::Codex
+                                || !request_id(token)
+                        })
                         || live.input.as_ref().is_some_and(|old| p.poll <= old.poll)
                         || p.instance != live.instance
                         || p.binding.pid != pid
@@ -271,6 +292,8 @@ async fn handle(
                         };
                         db.register_input_target(&target, now).map_err(storage)?;
                         live.input = Some(Offer {
+                            steer_turn: None,
+                            steering: None,
                             link_epochs: Vec::new(),
                             candidate: None,
                             choices: None,
@@ -302,7 +325,7 @@ async fn handle(
                 }
                 let enqueue = matches!(action, Action::Send(_));
                 let response = input.exchange(&state, &db, task, action, now)?;
-                if enqueue && input.waiting {
+                if enqueue && (input.waiting || input.steering.is_some()) {
                     live.wake.send_replace(());
                 }
                 Ok(response)
@@ -332,6 +355,10 @@ impl Offer {
             task.attention.is_none() && matches!(task.state, TaskState::Working | TaskState::Idle);
         let fresh = self.last.elapsed() < Duration::from_secs(10);
         let prompt = available && task.state == TaskState::Idle;
+        let working = available && task.state == TaskState::Working;
+        if !working || !fresh {
+            self.steer_turn = None;
+        }
         if !prompt
             || !fresh
             || matches!(&action, Action::Receive(p) if !p.idle || self.prompt_revision != p.prompt_revision)
@@ -354,7 +381,38 @@ impl Offer {
                     target: self.target.clone(),
                     prompt_revision: self.prompt_revision,
                     idle: self.idle,
+                    steer_turn: self.steer_turn.clone(),
                 }))
+            }
+            // spec[impl session.live.steer]
+            Action::Send(send) if send.timing == Timing::Steer => {
+                if send.target.subject != self.target.subject {
+                    return Err(Error::CONFLICT);
+                }
+                let current = self.steering.is_none()
+                    && send.target == self.target
+                    && self.steer_turn.is_some()
+                    && self.steer_turn == send.steer_turn
+                    && self.prompt_revision == send.prompt_revision;
+                let epoch = db
+                    .reading_enabled(&self.target.subject.host_id)
+                    .ok()
+                    .flatten();
+                let (receipt, fresh) = state
+                    .with_forum_quote_check(|check| {
+                        Ok(db.reserve_steer(&send, current && check(&send.text)?, now))
+                    })
+                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
+                    .map_err(storage)?;
+                if fresh {
+                    self.steering = Some(Steering {
+                        send,
+                        epoch,
+                        started: Instant::now(),
+                    });
+                    self.steer_turn = None;
+                }
+                Ok(answer(receipt))
             }
             Action::Send(send) => {
                 if !available
@@ -399,23 +457,65 @@ impl Offer {
                 self.poll = p.poll;
                 self.prompt_revision = p.prompt_revision;
                 self.idle = p.idle && prompt;
-                if !self.idle || !self.waiting {
-                    return Ok(answer(None::<ClaimedInput>));
-                }
-                let claim = state
-                    .with_forum_quote_check(|check| {
-                        Ok(db.claim_input(&self.target, &p.binding, now, check))
-                    })
-                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
-                    .map_err(storage)?;
-                self.reply = None;
+                self.steer_turn = p.steer_turn.filter(|_| working);
+                let (claim, epoch) = if let Some(Steering {
+                    send,
+                    epoch,
+                    started,
+                }) = self.steering.take()
+                {
+                    let permitted = fresh
+                        && started.elapsed() < Duration::from_secs(8)
+                        && self.steer_turn.is_some()
+                        && self.steer_turn == send.steer_turn
+                        && self.prompt_revision == send.prompt_revision
+                        && state
+                            .with_forum_quote_check(|check| check(&send.text))
+                            .unwrap_or(false);
+                    if !permitted {
+                        db.settle_input(
+                            &self.target,
+                            &SettleInput {
+                                request_id: send.request_id,
+                                observation:
+                                    vapor_proto::selection_effects::WrapperObservation::Untyped,
+                            },
+                        )
+                        .map_err(storage)?;
+                        return Ok(answer(None::<ClaimedInput>));
+                    }
+                    let correction = ClaimedInput {
+                        instance: self.target.instance.clone(),
+                        binding: p.binding,
+                        request_id: send.request_id,
+                        text: send.text,
+                        steer_turn: self.steer_turn.take(),
+                    };
+                    (Some(correction), epoch)
+                } else {
+                    if !self.idle || !self.waiting {
+                        return Ok(answer(None::<ClaimedInput>));
+                    }
+                    let claim = state
+                        .with_forum_quote_check(|check| {
+                            Ok(db.claim_input(&self.target, &p.binding, now, check))
+                        })
+                        .map_err(|_| Error::SERVICE_UNAVAILABLE)?
+                        .map_err(storage)?;
+                    self.reply = None;
+                    self.waiting = claim.is_some();
+                    self.idle = claim.is_none();
+                    let epoch = claim.as_ref().and_then(|turn| {
+                        self.link_epochs
+                            .iter()
+                            .position(|(id, _)| *id == turn.request_id)
+                            .map(|i| self.link_epochs.swap_remove(i).1)
+                    });
+                    (claim, epoch)
+                };
                 if let Some(turn) = &claim {
                     use vapor_library::capture::{self, Source};
-                    self.candidate = self
-                        .link_epochs
-                        .iter()
-                        .position(|(id, _)| *id == turn.request_id)
-                        .map(|i| self.link_epochs.swap_remove(i).1)
+                    self.candidate = epoch
                         .filter(|epoch| {
                             db.reading_enabled(&self.target.subject.host_id)
                                 .ok()
@@ -431,8 +531,6 @@ impl Offer {
                             })
                         });
                 }
-                self.waiting = claim.is_some();
-                self.idle = claim.is_none();
                 Ok(answer(claim))
             }
             Action::Settle(done) => {
@@ -606,6 +704,74 @@ mod tests {
         assert_eq!(offered["idle"], false);
         let id = "a".repeat(32);
         assert_eq!(offered["prompt_revision"], 1);
+        // spec[verify session.live.steer]
+        let turn = "7".repeat(32);
+        let advertised = |mut frame: Value| {
+            frame["steer_turn"] = json!(turn);
+            frame
+        };
+        task_b.state = TaskState::Working;
+        state.hold_tasks().upsert(task_b.clone());
+        let mut steer = json!({"request_id":"81".repeat(16), "target":offered["target"],
+            "prompt_revision":1, "timing":"steer", "text":"Use the second mirror","steer_turn":turn});
+        assert!(offered.get("steer_turn").is_none());
+        assert_eq!(call("send", person, &steer).await.1["phase"], "refused");
+        assert_eq!(
+            call("receive", &second, &advertised(frame(false, 1)))
+                .await
+                .1,
+            Value::Null
+        );
+        assert_eq!(call("read", person, &subject).await.1["steer_turn"], turn);
+        assert_eq!(call("send", &second, &steer).await.0, StatusCode::FORBIDDEN);
+        // Support appeared after the refusal. Replaying its ID grants nothing.
+        assert_eq!(call("send", person, &steer).await.1["phase"], "refused");
+        steer["request_id"] = json!("82".repeat(16));
+        assert_eq!(
+            call("send", person, &steer).await.1["phase"],
+            "outcome_unknown"
+        );
+        // A menu appeared before delivery. Refuse without putting it at the
+        // head of the next idle prompt.
+        assert_eq!(
+            call("receive", &second, &frame(false, 2)).await.1,
+            Value::Null
+        );
+        let key = json!({"subject":subject,"request_id":steer["request_id"]});
+        assert_eq!(call("status", person, &key).await.1["phase"], "refused");
+        assert_eq!(
+            call("receive", &second, &advertised(frame(false, 3)))
+                .await
+                .1,
+            Value::Null
+        );
+        steer["request_id"] = json!("83".repeat(16));
+        assert_eq!(call("send", person, &steer).await.1["phase"], "refused");
+        steer["request_id"] = json!("84".repeat(16));
+        steer["prompt_revision"] = json!(3);
+        assert_eq!(
+            call("send", person, &steer).await.1["phase"],
+            "outcome_unknown"
+        );
+        let correction = call("receive", &second, &advertised(frame(false, 3)))
+            .await
+            .1;
+        assert_eq!(correction["steer_turn"], turn);
+        assert_eq!(correction["text"], "Use the second mirror");
+        assert_eq!(correction["request_id"], steer["request_id"]);
+        let done = json!({"request_id":steer["request_id"],"observation":"submitted"});
+        assert_eq!(call("settle", &second, &done).await.1["phase"], "submitted");
+        assert_eq!(call("send", person, &steer).await.1["phase"], "submitted");
+        assert_eq!(
+            call("receive", &second, &advertised(frame(false, 3)))
+                .await
+                .1,
+            Value::Null
+        );
+        assert_eq!(
+            call("receive", &second, &frame(false, 1)).await.1,
+            Value::Null
+        );
         // spec[verify library.capture.prompt-links+2]
         use vapor_store::reading::{Filter, Scope};
         let db = state.vapor_store().unwrap();

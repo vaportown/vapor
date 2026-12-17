@@ -8,6 +8,10 @@ mod admission;
 use admission::{AdmissionResult, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
+mod inbox_recipient;
+#[cfg(test)]
+use inbox_recipient::InboxRecipient;
+pub(crate) use inbox_recipient::InboxWatch;
 mod limit;
 use limit::{CodexLimit, LimitHold, LimitLatch};
 mod limit_input;
@@ -2607,97 +2611,6 @@ struct CopyTakenBack {
     outcome: NativeSessionCopyOutcome,
     from_id: String,
     to_id: Option<String>,
-}
-
-#[derive(Default)]
-pub(crate) struct InboxWatch {
-    recipient: Mutex<InboxRecipient>,
-    pub(crate) wake: Arc<tokio::sync::Notify>,
-    reset_epoch: AtomicU64,
-    synced_reset: AtomicU64,
-}
-
-impl InboxWatch {
-    pub(crate) fn request_reset(&self) {
-        if let Ok(mut current) = self.recipient.lock() {
-            current.claim = None;
-            current.revision = current.revision.wrapping_add(1);
-        }
-        self.reset_epoch.fetch_add(1, Ordering::Release);
-        self.wake.notify_one();
-    }
-
-    pub(crate) fn current_reset_epoch(&self) -> u64 {
-        self.reset_epoch.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn pending_reset(&self) -> Option<u64> {
-        let desired = self.reset_epoch.load(Ordering::Acquire);
-        (desired > self.synced_reset.load(Ordering::Acquire)).then_some(desired)
-    }
-
-    pub(crate) fn complete_reset(&self, epoch: u64) {
-        self.synced_reset.fetch_max(epoch, Ordering::Release);
-    }
-
-    pub(crate) fn accept_claim(&self, seen: &InboxRecipient, id: &str) -> bool {
-        let mut current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
-        if !current.idle || *current != *seen || current.claim.is_some() {
-            return false;
-        }
-        current.claim = Some(id.to_owned());
-        true
-    }
-
-    fn take_claim(&self, id: &str) -> bool {
-        let mut current = self.recipient.lock().unwrap_or_else(|e| e.into_inner());
-        current
-            .claim
-            .take_if(|claim| claim.as_str() == id)
-            .is_some()
-    }
-
-    pub(crate) fn snapshot(&self) -> InboxRecipient {
-        self.recipient
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-}
-
-/// A claim can spend only the uninterrupted idle opportunity that requested it.
-/// A busy frame followed by the same empty prompt invalidates a late response.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct InboxRecipient {
-    pub(crate) binding: Option<vapor_proto::selection_effects::SelectionBinding>,
-    pub(crate) idle: bool,
-    pub(crate) revision: u64,
-    // The serial poller may have one reply in transit to the terminal.
-    claim: Option<String>,
-}
-
-impl InboxRecipient {
-    fn observe(&mut self, child: u32, provider: ProviderKind, payer: &str, idle: bool) -> bool {
-        let idle = idle && child != 0;
-        let changed = self.binding.as_ref().map_or(child != 0, |b| {
-            b.child_pid != child || b.provider != provider || b.payer != payer
-        });
-        if changed {
-            self.binding = (child != 0).then(|| vapor_proto::selection_effects::SelectionBinding {
-                pid: std::process::id(),
-                child_pid: child,
-                provider,
-                payer: payer.to_owned(),
-            });
-        }
-        if changed || idle != self.idle {
-            self.claim = None;
-            self.revision = self.revision.wrapping_add(1);
-            self.idle = idle;
-            return true;
-        }
-        false
-    }
 }
 
 enum InboxReceiver {
@@ -5854,11 +5767,39 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !router.has_draft()
                         && router.input_current(input_at_detection)
                         && active.output_current();
-                    let changed = slot
-                        .recipient
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .observe(inbox_child, active.provider, &active.account.id.0, idle);
+                    let clear = if view.working_session.is_some() {
+                        compute_inbox_readiness(
+                            seen,
+                            false,
+                            true,
+                            active.screen.frame_complete(),
+                            no_dialogs_or_block,
+                            false,
+                            tracker.is_working(),
+                            inbox.holding(),
+                            true,
+                        )
+                        .1
+                    } else {
+                        delivery_state
+                    };
+                    let can_steer = clear == SessionDeliveryState::ActivelyWorking
+                        && tracker.is_working()
+                        && !view.model_change
+                        && !router.has_draft()
+                        && !approver.engaged()
+                        && !answerer.answering(now)
+                        && router.input_current(input_at_detection)
+                        && active.output_current();
+                    let changed = slot.observe_frame(
+                        &active,
+                        &view,
+                        &router,
+                        input_at_detection,
+                        inbox_child,
+                        idle,
+                        can_steer,
+                    );
                     if changed && poll_ready && inbox_child != 0 {
                         slot.wake.notify_one();
                     }
@@ -7616,6 +7557,7 @@ struct ScreenView {
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
+    working_session: Option<String>,
 }
 
 impl Default for ScreenView {
@@ -7628,6 +7570,7 @@ impl Default for ScreenView {
             approval: None,
             account_copy: None,
             at_empty_prompt: false,
+            working_session: None,
             at_empty_working_composer: false,
         }
     }
@@ -7687,6 +7630,7 @@ impl ScreenView {
                 approval: None,
                 account_copy: None,
                 at_empty_prompt: false,
+                working_session: None,
                 at_empty_working_composer: false,
             }
         };
@@ -7712,6 +7656,9 @@ impl ScreenView {
                 .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
             at_empty_prompt: dialog.is_none() && is_admitted_state(classification),
+            working_session: (dialog.is_none() && pty.provider == ProviderKind::Codex)
+                .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
+                .flatten(),
             at_empty_working_composer: dialog.is_none()
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
         }

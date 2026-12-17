@@ -48,6 +48,7 @@ pub mod prs_cli;
 pub mod rex;
 pub mod session_approval;
 mod sessions_view;
+mod steering;
 pub mod surface_session;
 pub mod swap;
 mod sync_cli;

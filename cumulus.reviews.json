@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Against base 15b6787e, the synthetic HTTP test listed both links immediately after a confirmed reply. Duplicates, unsent drafts and changes to consent produced no extra saves. The terminal journeys kept the selected article through an insertion, preserved the search draft and text fallback on a second page, and protected a different host from late receipts. They also covered stale edit approvals and PDF page search.",
-    "fingerprint": "2a2b8d433d9a6fe5271a39ca7bd893628be439ea84289e8e024d54ac53877878"
+    "evidence": "Reviewed dee38f4f against 9a593e89 and the four guide passages. The session_input test covers duplicate settlements, an interrupted reply, and revocation. I traced each path through the host. Only submitted receipts consume the matching candidate. A correction must retain its original consent epoch at both claim and capture. The store tests for competing edits, PDF page and heading search, and lexical fallback are unchanged.",
+    "fingerprint": "11b1c1e49744c256922c821de711f0821960ca757b5641f23ca0e3863a6897bc"
   },
   "messaging.fallback": {
     "assessment": "supported",
