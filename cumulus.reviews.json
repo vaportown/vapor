@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "With the released Trail 0.6.12 and synthetic inputs, three calls produced three turn summaries and two chapters. Repeated activity and expansion added no calls. The helper received 32 diagram labels in order without source. Local statuses advanced during a blocked call. A queued turn resumed once. Withdrawal settled late usage without publication. With the Trail source from PR 73, single Codex turns of 33 and 2,048 prompts each showed a local limit status. Only the next turn reached the fake provider. Editing the last prompt hid that result. Withdrawing member 2,048 removed the later turn in the index test.",
-    "fingerprint": "a7f8c4f7d60c70fbd14c3847a260e1531a927c22763b5f2e992d113001699856"
+    "evidence": "With Trail 0.6.12 and a temporary daemon, reproduced the Codex render placeholder on the previous binary. Verified that the revised excerpt describes three attachments, that expansion keeps the original text and that withdrawal closes access. Checked the same caption fallback for local digest failures. Selection, helper input and automatic consent are unchanged.",
+    "fingerprint": "b9be67ae2f73230d84defc9eeadd74525d348eab57c29e3bdc252158a2951f04"
   },
   "history.import": {
     "assessment": "supported",
