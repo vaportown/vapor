@@ -6,6 +6,61 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+#[tokio::test]
+async fn only_the_current_bundled_presenter_can_omit_unchanged_icons() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{Duration, timeout};
+    async fn render(dir: &std::path::Path, input: &Value) -> Value {
+        timeout(Duration::from_secs(10), async {
+            let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_vapor-plugin-host"))
+                .env("VAPOR_LOCAL_PLUGIN_DIR", dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(&serde_json::to_vec(input).unwrap())
+                .await
+                .unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        })
+        .await
+        .expect("bounded session renderer")
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let visual = "session.row.leading_visual";
+    let mut input = json!({"plugins":[], "action":{
+        "kind":"session_slots", "slots":[visual, "composer.chips"],
+        "rows":[["a",{"id":"a"}],["b",{"id":"b"}],["",{"new_draft":true}]]
+    }});
+    let initial = render(dir.path(), &input).await;
+    assert_eq!(initial["a"][visual]["kind"], "icon_tile");
+    input["action"]["reuse"] = json!({"renderer":"an older build", "unchanged":[0,2]});
+    let first = render(dir.path(), &input).await;
+    assert_eq!(first[1], initial);
+    input["action"]["reuse"]["renderer"] = first[0].clone();
+    let next = render(dir.path(), &input).await;
+    assert_eq!(next[1], json!({"b":initial["b"],"":{}}));
+
+    let local = dir.path().join("bonsai-namer");
+    std::fs::create_dir(&local).unwrap();
+    let source = vapor_app_core::BONSAI_NAMER_TS.replace("size_pt: 18", "size_pt: 25");
+    std::fs::write(local.join("plugin.ts"), source).unwrap();
+    let edited = render(dir.path(), &input).await;
+    assert_eq!(edited["a"][visual]["size_pt"], 25);
+    assert_eq!(edited["b"][visual]["size_pt"], 25);
+}
+
 #[test]
 fn a_batch_preserves_row_identity_and_enforces_each_slot_grant() {
     let source = r##"export default definePlugin({id:"demo/lens", slots:{
