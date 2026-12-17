@@ -502,6 +502,7 @@ fn steer_only_the_advertised_turn_and_keep_the_correction_on_refusal() {
     offer.steer_turn = Some("d".repeat(32));
     offer.prompt_revision += 1;
     state.finish_session_input(&check, Some(InputResponse::Offer(offer.clone())));
+    assert_eq!(state.handle_key(KeyCode::F(7)), None);
     let restored = session_frame(&state);
     assert!(
         restored.contains("F7 steer") && restored.contains("Use the second mirror"),
@@ -601,6 +602,11 @@ fn follow_ups_keep_their_own_receipts_and_one_editable_draft() {
     state.paste_reply("Keep this draf.");
     state.handle_key(KeyCode::Left);
     state.handle_key(KeyCode::F(6));
+    assert_eq!(
+        state.handle_modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        None
+    );
+    assert!(session_frame(&state).contains("Then check"));
     let cancel = input(state.handle_modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
     assert!(matches!(&*cancel,InputRequest::Cancel(k) if k.request_id==second));
     state.finish_session_input(&cancel, None);

@@ -54,6 +54,9 @@ pub(crate) struct Reply {
     offer: Option<Availability>,
     pending: Option<Arc<InputRequest>>,
     active: FollowUp,
+    // Buffered keys must not cancel a new selection or steer a turn
+    // discovered by the preceding key until the change is visible.
+    painted: Cell<bool>,
     focused: bool,
     width: Cell<u16>,
 }
@@ -67,6 +70,7 @@ impl std::fmt::Debug for Reply {
 impl Reply {
     fn start(&mut self, operation: InputRequest) -> Option<TuiAction> {
         let operation = Arc::new(operation);
+        self.painted.set(false);
         self.pending = Some(Arc::clone(&operation));
         self.active.notice = None;
         Some(TuiAction::SessionInput(operation))
@@ -80,6 +84,7 @@ impl Reply {
         // Each composition requires a fresh read. Moving between receipts
         // never reuses an earlier reply or correction opportunity.
         self.offer = None;
+        self.painted.set(false);
         std::mem::replace(&mut self.active, other)
     }
 
@@ -159,6 +164,7 @@ impl Reply {
 
     fn leave(&mut self) {
         self.focused = false;
+        self.painted.set(false);
         self.offer = None;
         self.active.notice = None;
         if matches!(self.pending.as_deref(), Some(InputRequest::Read(_))) {
@@ -368,7 +374,9 @@ impl TuiState {
             }
             return match (key, mods) {
                 (Key::Enter, Mods::NONE) => reply.start(InputRequest::Status(receipt.clone())),
-                (Key::Char('x'), Mods::CONTROL) if *phase == Phase::Queued => {
+                (Key::Char('x'), Mods::CONTROL)
+                    if *phase == Phase::Queued && reply.painted.get() =>
+                {
                     reply.start(InputRequest::Cancel(receipt.clone()))
                 }
                 _ => None,
@@ -396,7 +404,7 @@ impl TuiState {
             reply.offer = None;
             return reply.start(InputRequest::Read(subject));
         }
-        if offer.target.subject != subject {
+        if offer.target.subject != subject || (steering && !reply.painted.get()) {
             return None;
         }
         if !valid_text(&reply.active.draft) {
@@ -523,7 +531,8 @@ impl TuiState {
     }
 
     pub(crate) fn reply_area(&self, frame: &mut Frame, area: Rect) -> Rect {
-        if self.reply_target().is_none() || area.height < 3 {
+        self.reply.painted.set(false);
+        if self.reply_target().is_none() || area.height < 3 || area.width == 0 {
             return area;
         }
         let reply = &self.reply;
@@ -547,6 +556,7 @@ impl TuiState {
         } else {
             reply.hint()
         };
+        reply.painted.set(reply.focused && reply.pending.is_none());
         self.prompt_area(frame, area, WidgetId::Reply, label, input)
     }
 
