@@ -5611,6 +5611,7 @@ printf x >> attempts"#,
     }
 
     struct AddAfterNotice {
+        input: Option<(std::sync::mpsc::Sender<Vec<u8>>, &'static [u8])>,
         trigger: &'static str,
         screen: SharedBuf,
         client: vapor::client::VaporClient,
@@ -5619,6 +5620,14 @@ printf x >> attempts"#,
     impl Write for AddAfterNotice {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let written = self.screen.write(bytes)?;
+            // Deliver the key when the first frame is actually exposed, even
+            // when process startup is slow on a busy runner.
+            if self.input.is_some()
+                && self.screen.as_string().contains("Add funds to continue")
+                && let Some((tx, keys)) = self.input.take()
+            {
+                tx.send(keys.to_vec()).unwrap();
+            }
             if self.spare.is_some()
                 && self.screen.as_string().contains(self.trigger)
                 && let Some(spare) = self.spare.take()
@@ -5664,7 +5673,7 @@ printf x >> attempts"#,
             &script,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 30\ncat '{menu}'\n\
-                 key=$(dd bs={n} count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 key=$(dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  [ \"$key\" = '{expected}' ] || exit 2\n\
                  : > '{received}'\ncat '{rest}'\n\
                  extra=$(dd bs=1 count=1 2>/dev/null | od -An -tx1)\n\
@@ -5698,20 +5707,9 @@ printf x >> attempts"#,
         config.handoff_dir = dir.join("handoffs");
         let (host_tx, host_rx) = std::sync::mpsc::channel();
         let host = SharedBuf::default();
-        let input = split.then(|| {
-            let host = host.clone();
-            let host_tx = host_tx.clone();
-            std::thread::spawn(move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                while !host.as_string().contains("Add funds to continue") {
-                    assert!(std::time::Instant::now() < deadline, "menu was not exposed");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                host_tx.send(keys.to_vec()).unwrap();
-            })
-        });
         let client = vapor::client::VaporClient::standalone(store);
         let output = AddAfterNotice {
+            input: split.then(|| (host_tx.clone(), keys)),
             trigger: "No harness has capacity",
             screen: host.clone(),
             client: client.clone(),
@@ -5742,9 +5740,6 @@ printf x >> attempts"#,
             })
             .run_with_writer(output, Some(host_rx))
             .unwrap();
-        if let Some(input) = input {
-            input.join().unwrap();
-        }
         assert_eq!(result.active_account_id, AccountId("claude:a".into()));
         assert!(result.handoff_receipts.is_empty());
         assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
@@ -6013,6 +6008,7 @@ printf x >> attempts"#,
         let client = vapor::client::VaporClient::standalone(store);
         let screen = SharedBuf::default();
         let output = AddAfterNotice {
+            input: None,
             trigger: add_after.unwrap_or_default(),
             screen: screen.clone(),
             client: client.clone(),

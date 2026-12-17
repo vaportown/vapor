@@ -554,12 +554,12 @@ fn only_a_delayed_first_echo_can_retry_enter() {
 fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     struct Reports {
         tx: ScriptedReader,
-        after_enter: &'static [u8],
+        after_enter: Vec<u8>,
     }
     impl Write for Reports {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             let output = if bytes == b"\r" {
-                self.after_enter
+                self.after_enter.as_slice()
             } else {
                 "\x1b[2J\x1b[H› Resume the guide check\r\n\r\n  GPT-6.2-Astra ultra · ~/src/demo\r\n".as_bytes()
             };
@@ -573,7 +573,9 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     let working = b"\x1b]7501;state=working:app=fixture\x07";
     let blocked = b"\x1b]7501;state=blocked:kind=question\x07";
     let done = b"\x1b]7501;state=working\x07\x1b]7501;state=done\x07";
+    let redraw = format!("\x1b[2J\x1b[Hsent\r\n{}", vapor_vt::samples::CODEX_WORKING);
     for (report, expected) in [
+        (redraw.as_bytes(), PromptDelivery::Sent { enters: 1 }),
         (working.as_slice(), PromptDelivery::Sent { enters: 1 }),
         (blocked.as_slice(), PromptDelivery::Unconfirmed),
         (done.as_slice(), PromptDelivery::Unconfirmed),
@@ -590,7 +592,7 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
         pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
         pty.writer = Arc::new(Mutex::new(Box::new(Reports {
             tx,
-            after_enter: report,
+            after_enter: report.to_vec(),
         })));
         let delivery = pty
             .deliver_prompt(

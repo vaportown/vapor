@@ -2415,10 +2415,6 @@ impl LivePty {
             |pty| before_key(pty, true),
         )?;
 
-        let complete_echo = |pty: &Self| {
-            vapor_vt::prompt_echo(provider, &pty.screen, &collapsed)
-                == Some(vapor_vt::PromptEcho::Complete)
-        };
         let mut status_at_enter = self.report_epoch;
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
             if person_typed() {
@@ -2428,7 +2424,9 @@ impl LivePty {
                 // A retry requires the original echo to stay visible through
                 // every completed frame, including output queued after the wait.
                 before_key(pty, true)
-                    && (attempt == 1 || !pty.screen.frame_complete() || complete_echo(pty))
+                    && (attempt == 1
+                        || !pty.screen.frame_complete()
+                        || pty.shows_prompt(&collapsed))
             })?;
             if let Some(refusal) = self.delivery_refusal(true, attempt > 1) {
                 return Ok(refusal);
@@ -2482,6 +2480,10 @@ impl LivePty {
                 }
                 draft.visible >= matched.replace(draft.visible)
             };
+            let working = |pty: &Self, state| {
+                pty.native_activity() == SessionActivity::Working
+                    || osc_status_for_screen(state) == Some(ProgramStatus::Working)
+            };
             let mut accepted = false;
             let response = self.pump_while(
                 host_out,
@@ -2501,9 +2503,8 @@ impl LivePty {
                     let state = classify(provider, &pty.screen);
                     // The native reporter can acknowledge a submission while the
                     // old editor is visible. It had to be idle before that Enter.
-                    accepted = pty.native_activity() == SessionActivity::Working
-                        || osc_status_for_screen(state) == Some(ProgramStatus::Working)
-                        || (saw_our_draft.get() && is_admitted_state(state));
+                    accepted =
+                        working(pty, state) || (saw_our_draft.get() && is_admitted_state(state));
                     accepted || !echo_current(pty)
                 },
                 |pty| {
@@ -2517,7 +2518,17 @@ impl LivePty {
             if let Some(refusal) = self.delivery_refusal(true, true) {
                 return Ok(refusal);
             }
-            if accepted {
+            // A single read can replace the draft with a working screen. The
+            // intervening clear rules out a retry, but the final frame can
+            // still acknowledge the Enter already sent.
+            if accepted
+                || (response == PromptWait::Changed
+                    && self.screen.frame_complete()
+                    && self.screen.drawn_since_resize()
+                    && (self.screen.screen_epoch() != before_enter
+                        || self.report_epoch != status_at_enter)
+                    && working(self, classify(provider, &self.screen)))
+            {
                 return Ok(PromptDelivery::Sent { enters: attempt });
             }
             // A repaint, including a full clear, can arrive after an accepted
@@ -2526,7 +2537,7 @@ impl LivePty {
             if response == PromptWait::Changed
                 || self.report_epoch != status_at_enter
                 || self.screen.screen_epoch() == before_enter
-                || !complete_echo(self)
+                || !self.shows_prompt(&collapsed)
                 || !self.may_retry_first_echo()
                 || (attempt == 1 && !unchanged_editor)
             {
