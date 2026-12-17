@@ -98,7 +98,7 @@ impl SqlRow {
         self.get_i64(idx).max(0) as u64
     }
 
-    fn text(&self, idx: usize) -> &str {
+    pub(crate) fn text(&self, idx: usize) -> &str {
         self.0.get(idx).and_then(SqlVal::as_str).unwrap_or_default()
     }
 

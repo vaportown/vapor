@@ -88,7 +88,50 @@ async fn approved_plugin_page_is_discoverable_over_host_rpc_and_renders_on_deman
     .await;
     assert_eq!(status, 200, "{prior}");
     assert_eq!(prior["invalid"]["child"], json!({"kind":"default_slot"}));
+    // Keep the same router and record IDs while the icon, requested slots
+    // and installed permissions change.
+    let visual = "session.row.leading_visual";
+    let batch = json!({"ids":["two","missing","one","one"],"slots":[visual,"composer.chips"]});
+    let endpoint = "/v1/ui/session-slots";
+    let read = || vapord::relay::execute_rpc(&app, "POST", endpoint, Some(batch.clone()));
+    let (status, initial) = read().await;
+    assert_eq!(status, 200, "{initial}");
+    assert_eq!(initial.as_object().unwrap().len(), 3);
+    assert_eq!(initial["one"][visual]["kind"], "icon_tile");
+    assert_eq!(initial[""], json!({}));
+    assert_eq!(read().await.1, initial);
+    let (before, revision) = db.get_task_with_revision("one").unwrap().unwrap();
+    let art = json!({"fallback_glyph":"test","accent_hex":"#af3301"});
+    db.merge_task_facets("one", &[("session-art".into(), art)].into(), 1)
+        .unwrap();
+    let (after, revised) = db.get_task_with_revision("one").unwrap().unwrap();
+    assert_eq!(before.updated_at_secs, after.updated_at_secs);
+    assert_ne!(revision, revised);
+    let (_, revised) = read().await;
+    assert_eq!(revised["one"][visual]["fallback_glyph"], "test");
+    assert_eq!(revised["two"], initial["two"]);
+    let narrow = json!({"ids":["one","two"], "slots":[visual]});
+    let (status, icons) = vapord::relay::execute_rpc(&app, "POST", endpoint, Some(narrow)).await;
+    assert_eq!(status, 200, "{icons}");
+    assert_eq!(icons, json!({"one":revised["one"],"two":revised["two"]}));
+    assert_eq!(read().await.1, revised);
+    assert_eq!(
+        vapord::relay::execute_rpc(
+            &app,
+            "POST",
+            "/v1/ui/session-slots?host_id=wrong",
+            Some(batch.clone())
+        )
+        .await
+        .0,
+        404
+    );
     install(true, "1.1.0");
+    let (status, active) = read().await;
+    assert_eq!(status, 200, "{active}");
+    assert_eq!(active["one"][visual]["kind"], "badge_pill");
+    assert_eq!(active["two"][visual]["label"], "two");
+    assert_eq!(read().await.1, active);
     let (_, catalog) = vapord::relay::execute_rpc(&app, "GET", "/v1/ui/pages", None).await;
     assert!(
         catalog
@@ -145,6 +188,10 @@ async fn approved_plugin_page_is_discoverable_over_host_rpc_and_renders_on_deman
             .0,
         404
     );
+    install(false, "1.2.0");
+    assert_eq!(read().await.1, revised);
+    db.remove_task("one", 4).unwrap();
+    assert_eq!(read().await.1, json!({"two":revised["two"],"":{}}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

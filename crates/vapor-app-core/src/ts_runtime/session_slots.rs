@@ -38,7 +38,9 @@ fn visuals(plugin: &Plugin, rows: &[(String, Value)]) -> Option<Vec<ViewNode>> {
 }
 
 impl TsPluginEngine {
-    pub(crate) fn uses_bundled_session_slots(&self) -> bool {
+    /// True only for the unmodified, stateless session renderer with its
+    /// original limits and no other active session slots.
+    pub fn uses_bundled_session_slots(&self) -> bool {
         self.bundled_visual().is_some()
             && UiSlotId::SESSION_SLOTS
                 .iter()
