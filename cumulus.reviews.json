@@ -145,9 +145,9 @@
   },
   "forum.navigation": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Against Vapor 402da9db, vlint 0.10.0 read-forum and scroll-terminal passed. Checked 3, Enter, brackets, Esc and Tab against workspace_keys.rs, app.rs and app/navigation.rs. LoadForum in command.rs passes the selected project, thread and cursor. Wheel paging returns to the preceding page at its last line. Verified the answer handlers in the full Forum in MainWindowView.swift and IOSForumPage.swift at vapor-mac v0.14.58.",
-    "fingerprint": "aa7456ed6a0ed978f080994e488dce62d2c97576b1cce06afe2ffe2c16f3ef32"
+    "date": "2026-12-17",
+    "evidence": "Vapor base 9aa74f59 with the terminal reads change. vlint 0.10.0 walk read-forum and steer-mission passed. Checked the source and return screenshots, the 3, Enter, bracket, Esc and Tab handlers, Destination::forum, forum_page_at and the matching project, thread and cursor on completion. Vapor for Mac and iPhone 0.14.61 (b0f4c1b9) both connect the shared question composer to the answer action on the selected host in MainWindowView and IOSForumPage.",
+    "fingerprint": "8e2560b11380c0e1f17f3cd8c668656254eac0da272e4c58d785a986c12776bb"
   },
   "forum.overlap": {
     "assessment": "supported",

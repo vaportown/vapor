@@ -1363,7 +1363,11 @@
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyCode::Char(']') => return self.forum_forward(),", "end": "KeyCode::Char('r') => return Some(TuiAction::LoadForum),"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "let source = &self.mission_reading.source;", "end": "view.offset.set(0);"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "if self.workspace == WorkspaceTab::Forum && self.forum_index.can_open.get() =>", "end": "KeyIntent::Confirm | KeyIntent::CyclePane"}},
-        {"path": "crates/vapor/src/command.rs", "range": {"start": "Some(TuiAction::LoadForum) => {", "end": "state.set_forum_page(Some(page));"}},
+        {"path": "crates/vapor/src/command.rs", "range": {"start": "Some(TuiAction::LoadForum) => {", "end": "Some(TuiAction::LoadPlugins) => {"}},
+        {"path": "crates/vapor-tui/src/app/workspace_read.rs", "range": {"start": "pub fn forum(state: &mut TuiState) -> Self {", "end": "cursor: state.forum_cursor().cloned(),"}},
+        {"path": "crates/vapor-tui/src/app/workspace_read.rs", "range": {"start": "state.workspace == WorkspaceTab::Forum", "end": "&& cursor.as_ref() == state.forum_cursor()"}},
+        {"path": "crates/vapor/src/terminal_reads.rs", "range": {"start": "Destination::Forum {", "end": ".forum_page_at(&project, thread.as_deref(), cursor.as_ref())"}},
+        {"path": "crates/vapor/src/terminal_reads.rs", "range": {"start": "fn collect_panel(&mut self, state: &mut TuiState, client: &VaporClient) {", "end": "state.set_forum_page(Some(page))"}},
         {"path": "crates/vapor-tui/src/app/navigation.rs", "range": {"start": "Tab::Forum => {", "end": "view.offset.set(next);"}},
         {"path": "crates/vapor-tui/src/app/navigation.rs", "range": {"start": "pub(super) fn forum_forward(&mut self) -> Option<TuiAction> {", "end": "Some(TuiAction::LoadForum)"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "if self.workspace == WorkspaceTab::Missions && self.mission_detail =>"}

@@ -18,6 +18,7 @@ pub mod onboarding;
 pub use local_apps::spaces::{SpaceRequest, SpaceTransport};
 mod pointer;
 mod provider_marks;
+mod replies;
 mod scroll;
 mod session_detail;
 pub mod sessions_view;
@@ -81,7 +82,7 @@ impl Default for TuiConfig {
 /// Panic-safe RAII guard that enters raw mode + alternate screen and restores
 /// terminal state (including Kitty Graphics cleanup) on drop.
 struct TerminalGuard {
-    key_releases: bool,
+    keyboard_flags_pushed: bool,
     overlay: graphics::Overlay,
 }
 
@@ -108,17 +109,19 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(err);
         }
-        let key_releases = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
-            && execute!(
-                stdout,
-                crossterm::event::PushKeyboardEnhancementFlags(
-                    crossterm::event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                        | crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                )
+        // A terminal without a device-attributes reply can stall the support
+        // query for two seconds on every entry. Ask for enhanced events in
+        // the same way we request focus events. Learn from actual input.
+        let keyboard_flags_pushed = execute!(
+            stdout,
+            crossterm::event::PushKeyboardEnhancementFlags(
+                crossterm::event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                    | crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
             )
-            .is_ok();
+        )
+        .is_ok();
         Ok(Self {
-            key_releases,
+            keyboard_flags_pushed,
             overlay: Default::default(),
         })
     }
@@ -127,7 +130,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        if self.key_releases {
+        if self.keyboard_flags_pushed {
             let _ = execute!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
         }
         let _ = stdout.write_all(
@@ -309,6 +312,7 @@ where
         && std::env::var_os("VAPOR_REDUCE_MOTION").is_none())
     .then(Instant::now);
     let mut previous_link = None;
+    let mut key_releases = false;
 
     while !state.should_quit && signals.received().is_none() {
         // Time the loop spends on other work is not time a held key could have repeated.
@@ -326,6 +330,7 @@ where
             drop(guard);
             let edited = external_editor::edit(&state.draft);
             guard = TerminalGuard::enter()?;
+            key_releases &= guard.keyboard_flags_pushed;
             previous_link = None;
             terminal.clear()?;
             match edited {
@@ -343,6 +348,9 @@ where
         if let Some(action) = state.visual_update(area, false) {
             on_tick_or_action(Some(action), &mut state);
         }
+        if let Some(action) = state.icon_update(area) {
+            on_tick_or_action(Some(action), &mut state);
+        }
 
         // Hold detection without release events needs to wake between ticks.
         let wait = state.voice.deadline().map_or(config.tick_rate, |at| {
@@ -356,10 +364,15 @@ where
         } else {
             wait
         };
-        let mut ready = event::poll(wait)?;
+        let mut ready = state.replies.poll(wait)?;
         let started = Instant::now();
         while ready && !state.should_quit {
             let event = event::read()?;
+            if guard.keyboard_flags_pushed
+                && matches!(&event, Event::Key(k) if k.kind != event::KeyEventKind::Press)
+            {
+                key_releases = true;
+            }
             let reflow = matches!(
                 event,
                 Event::Resize(..) | Event::FocusLost | Event::FocusGained
@@ -370,7 +383,7 @@ where
                 state.drag = None;
             }
             let busy = Instant::now();
-            for action in handle_event(&mut state, &mut recorder, event, guard.key_releases) {
+            for action in handle_event(&mut state, &mut recorder, event, key_releases) {
                 on_tick_or_action(Some(action), &mut state);
             }
             state.voice_stall(busy.elapsed());
@@ -391,7 +404,7 @@ where
         }
         state.voice_stall(busy.elapsed());
 
-        // The refresh blocks on the daemon, so it waits while a recording is open.
+        // Keep background refreshes out of an open recording.
         if !state.should_quit
             && state.apps.is_none()
             && !state.voice.recording()
@@ -405,10 +418,6 @@ where
             }
             if state.workspace == vapor_app_core::WorkspaceTab::Missions {
                 on_tick_or_action(Some(TuiAction::LoadMissions), &mut state);
-            }
-            let icons = state.missing_icons(area);
-            if !icons.is_empty() {
-                on_tick_or_action(Some(TuiAction::LoadIcons(icons)), &mut state);
             }
             last_refresh = Instant::now();
         }

@@ -587,6 +587,7 @@ impl TuiState {
         let v = &mut self.voice;
         if space && v.mode == VoiceMode::Hold {
             if releases {
+                v.run = None;
                 match key.kind {
                     KeyEventKind::Press => {
                         v.notice = None;
@@ -606,6 +607,8 @@ impl TuiState {
                     }
                 }
             } else if press {
+                // The first repeat can itself be evidence of release support.
+                v.pressed = true;
                 return self.voice_space_press(now);
             }
         }
@@ -1520,6 +1523,21 @@ mod tests {
         assert_eq!(held.draft, "a ");
         assert_eq!(held.voice.mode, VoiceMode::Off);
         assert_eq!(held.voice.phase, VoicePhase::Idle);
+    }
+
+    #[test]
+    fn first_repeat_can_reveal_release_support_during_the_hold() {
+        let t0 = Instant::now();
+        let mut state = composer(VoiceMode::Hold);
+        let space = |kind| ev(KeyCode::Char(' '), kind);
+        feed(&mut state, space(KeyEventKind::Press), t0, false);
+        assert_eq!(state.draft, " ");
+        let (out, _) = feed(&mut state, space(KeyEventKind::Repeat), ms(t0, 500), true);
+        assert_eq!(out, vec![VoiceOut::Start]);
+        assert!(state.draft.is_empty());
+        state.voice_event(SpeechEvent::Recording(String::new()), ms(t0, 550));
+        let (out, _) = feed(&mut state, space(KeyEventKind::Release), ms(t0, 600), true);
+        assert_eq!(out, vec![VoiceOut::Finish]);
     }
 
     #[test]

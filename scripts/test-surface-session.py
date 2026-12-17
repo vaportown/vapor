@@ -5,25 +5,28 @@
 import errno
 import fcntl
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 
 
 BINARIES = Path(sys.argv[1]).resolve()
 
 
-def read_until(master, marker):
-    deadline = time.monotonic() + 8
+def read_until(master, marker, timeout=8):
+    deadline = time.monotonic() + timeout
     received = bytearray()
     while marker not in received:
         left = deadline - time.monotonic()
@@ -36,6 +39,84 @@ def read_until(master, marker):
 def own_terminal():
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+
+def quit_terminal(master, terminal):
+    os.write(master, b'\x03')
+    deadline = time.monotonic() + 8
+    while terminal.poll() is None:
+        assert time.monotonic() < deadline, 'terminal did not shut down'
+        if select.select([master], [], [], .05)[0]:
+            try:
+                os.read(master, 16384)
+            except OSError as error:
+                # Linux PTYs signal EIO when the slave has closed.
+                if error.errno != errno.EIO:
+                    raise
+    assert terminal.returncode == 0, terminal.returncode
+
+
+def exercise_pending_read(root):
+    """A reply must not be necessary to leave Forum, type, or close the terminal."""
+    # Exercise the older transport without an installed session helper.
+    binary = shutil.copy2(BINARIES / 'vapor', root)
+    requested = threading.Event()
+    release = threading.Event()
+
+    class Fixture(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == '/v1/tasks':
+                body = [dict(id='sample', title='PENDINGTITLE', prompt='Example', project='sample',
+                             provider='codex', cwd='/sample', rex_session='demo', state='working',
+                             headline='Reading', created_at_secs=1, updated_at_secs=1)]
+            elif self.path == '/v1/snapshot':
+                body = dict(generated_at_secs=1, accounts=[], leases=[], metadata={})
+            elif self.path.startswith('/v1/forum?'):
+                requested.set()
+                release.wait(timeout=12)
+                return
+            else:
+                self.send_error(404)
+                return
+            encoded = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .05}, daemon=True)
+        worker.start()
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 35, 135, 0, 0))
+        env = dict(HOME=str(root), PATH=os.defpath, TERM='xterm-256color',
+                   VAPOR_DAEMON_URL=f'http://127.0.0.1:{server.server_port}')
+        terminal = subprocess.Popen([binary, 'tui', '--no-graphics'], cwd=root, env=env,
+                                    stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_terminal)
+        os.close(slave)
+        try:
+            read_until(master, b'PENDINGTITLE')
+            os.write(master, b'3')
+            deadline = time.monotonic() + 5
+            while not requested.wait(timeout=.01):
+                assert time.monotonic() < deadline, 'Forum read never started'
+                if select.select([master], [], [], 0)[0]:
+                    os.read(master, 65536)
+            os.write(master, b'nDRAFTMARKER')
+            read_until(master, b'DRAFTMARKER', timeout=3)
+            quit_terminal(master, terminal)
+        finally:
+            release.set()
+            os.close(master)
+            if terminal.poll() is None:
+                terminal.kill()
+                terminal.wait(timeout=5)
+            server.shutdown()
+            worker.join(timeout=5)
+            assert not worker.is_alive()
 
 
 def exercise_terminal(root, env, cli, endpoint):
@@ -64,18 +145,7 @@ def exercise_terminal(root, env, cli, endpoint):
         children = subprocess.run(['pgrep', '-P', str(terminal.pid)], capture_output=True, text=True, check=True)
         helpers = {int(pid) for pid in children.stdout.split()}
         assert helpers, 'live session helper exited before terminal closed'
-        os.write(master, b'\x03')
-        deadline = time.monotonic() + 8
-        while terminal.poll() is None:
-            assert time.monotonic() < deadline, 'terminal did not shut down'
-            if select.select([master], [], [], .05)[0]:
-                try:
-                    os.read(master, 16384)
-                except OSError as error:
-                    # Linux PTYs signal EIO when the slave has closed.
-                    if error.errno != errno.EIO:
-                        raise
-        assert terminal.returncode == 0, terminal.returncode
+        quit_terminal(master, terminal)
         for pid in helpers:
             try:
                 os.kill(pid, 0)
@@ -143,6 +213,8 @@ def qualify(root):
         daemon.wait(timeout=5)
 
 
+with tempfile.TemporaryDirectory(prefix='vapor-input-') as fixture:
+    exercise_pending_read(Path(fixture))
 with tempfile.TemporaryDirectory(prefix='vapor-session-') as fixture:
     qualify(Path(fixture))
 print('Packaged TCP and Unix reads, live terminal events, denied bearer, and helper cleanup passed.')

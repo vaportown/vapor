@@ -8,6 +8,7 @@ mod compat;
 mod mission_panel;
 mod rex_panel;
 mod summary_panel;
+mod terminal_reads;
 pub use command::run_from_env;
 
 pub mod approvals;

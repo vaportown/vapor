@@ -11,6 +11,9 @@ pub mod original;
 pub mod panel;
 pub mod passes;
 pub mod reply;
+pub mod workspace_read;
+
+pub const PROBING_POOL: &str = "Probing pool usage...";
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::collections::BTreeMap;
@@ -63,7 +66,7 @@ pub enum TuiAction {
     },
     LoadIcons(Vec<String>),
     LoadVisuals(VisibleSessions),
-    /// Read only the visible summaries without waiting on icon or plugin requests.
+    /// Update summaries immediately. Let visuals follow the settled viewport.
     LoadSummaries(VisibleSessions),
     OpenInRex(Box<TaskRecord>),
     LoadPlugins,
@@ -98,6 +101,7 @@ const CHECK_REX: &str = "May have started. Check Rex.";
 /// Complete state for the interactive Vapor TUI.
 #[derive(Debug, Clone)]
 pub struct TuiState {
+    pub(crate) replies: crate::replies::Replies,
     pub(crate) apps_directory: Option<std::path::PathBuf>,
     pub(crate) apps: Option<crate::local_apps::AppsPage>,
     pub(crate) apps_worker: crate::local_apps::Worker,
@@ -132,6 +136,7 @@ pub struct TuiState {
     pub forum_thread: Option<String>,
     forum_cursors: Vec<ForumPageCursor>,
     forum_return_end: bool,
+    forum_return_id: Option<String>,
     pub forum_selection: usize,
     pub(crate) forum_index: crate::workspace::ForumIndexScroll,
     pub(crate) manual_missions: bool,
@@ -162,6 +167,7 @@ pub struct TuiState {
     pub(crate) tasks: Vec<TaskRecord>,
     // Person-only text stays out of shared task records, slots, and plugin inputs.
     last_visible: VisibleSessions,
+    check_icons: bool,
     summaries: Option<SessionSummaries>,
     summary_sources: Vec<SessionSource>,
     requested_replies: [bool; MAX_SESSION_SUMMARIES],
@@ -190,12 +196,49 @@ pub struct TuiState {
 
 type SlotValues = BTreeMap<String, ViewNode>;
 
+/// A delayed visual must still belong to the session that requested it.
+#[derive(PartialEq, Eq)]
+pub struct SessionSlotRead {
+    host: Option<String>,
+    sources: Vec<SessionSource>,
+    visible: VisibleSessions,
+}
+
+/// The daemon bytes never reach the terminal. Verify the address, bound
+/// dimensions, and re-encode the pixels before returning to the input loop.
+pub struct SessionIcon(String, KittyImage);
+
+impl SessionIcon {
+    pub fn prepare(sha: String, png: &[u8]) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        if png.len() > 128 * 1024
+            || png.len() < 24
+            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+            || png[12..16] != *b"IHDR"
+            || png[16..24] != [0, 0, 0, 128, 0, 0, 0, 128]
+            || format!("{:x}", Sha256::digest(png)) != sha
+        {
+            return None;
+        }
+        let image = tiny_skia::Pixmap::decode_png(png).ok()?;
+        Some(Self(sha, KittyImage::new(0, &image)?))
+    }
+}
+
 /// Keep the issuing host until the caller chooses a destination. Slot
 /// batches and local history each accept IDs from one host.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VisibleSessions(Vec<(Option<HostId>, String)>);
 
 impl VisibleSessions {
+    // Navigation puts the selection first. The host looks up the same set of
+    // IDs regardless of that order, so moving within a page can share a read.
+    fn slot_rows(&self) -> Self {
+        let mut rows = self.clone();
+        rows.0.sort_unstable();
+        rows
+    }
+
     pub fn first_host(&self) -> Option<&str> {
         self.0.first()?.0.as_ref().map(|host| host.0.as_str())
     }
@@ -364,6 +407,7 @@ impl TuiState {
         daemon_label: impl Into<String>,
     ) -> Self {
         Self {
+            replies: Default::default(),
             apps_directory: None,
             apps: None,
             apps_worker: Default::default(),
@@ -397,6 +441,7 @@ impl TuiState {
             forum_thread: None,
             forum_cursors: Vec::new(),
             forum_return_end: false,
+            forum_return_id: None,
             forum_selection: 0,
             forum_index: Default::default(),
             manual_missions: false,
@@ -426,6 +471,7 @@ impl TuiState {
             page_scroll: std::cell::Cell::new(0),
             tasks: Vec::new(),
             last_visible: VisibleSessions::default(),
+            check_icons: false,
             summaries: None,
             summary_sources: Vec::new(),
             requested_replies: [false; MAX_SESSION_SUMMARIES],
@@ -750,6 +796,7 @@ impl TuiState {
         if !periodic && self.last_visible == visible {
             return None;
         }
+        self.check_icons = true;
         self.last_visible = visible.clone();
         if periodic {
             Some(TuiAction::LoadVisuals(visible))
@@ -788,29 +835,61 @@ impl TuiState {
         VisibleSessions(ids)
     }
 
-    /// A slot response has no host field. Bind it to its request here, on
-    /// the same UI turn, and ignore unsolicited rows. The reserved empty
-    /// ID belongs to the draft and survives task replacements.
+    /// The response only names IDs. Capture the host and conversation before
+    /// the request goes out, even when different hosts issue the same ID.
+    pub fn session_slot_read(&self, host: Option<&str>, ids: &[String]) -> SessionSlotRead {
+        let sources = ids
+            .iter()
+            .filter_map(|id| {
+                self.tasks
+                    .iter()
+                    .find(|task| {
+                        task.id == *id
+                            && task.host_id.as_ref().map(|owner| owner.0.as_str()) == host
+                    })
+                    .map(SessionSource::capture)
+            })
+            .collect();
+        SessionSlotRead {
+            host: host.map(str::to_owned),
+            sources,
+            visible: self.last_visible.slot_rows(),
+        }
+    }
+
+    /// Set visuals already available on this turn.
     pub fn set_session_slots(
         &mut self,
         host: Option<&str>,
         ids: &[String],
-        mut batch: BTreeMap<String, SlotValues>,
+        batch: BTreeMap<String, SlotValues>,
     ) {
+        self.finish_session_slots(&self.session_slot_read(host, ids), batch);
+    }
+
+    pub fn finish_session_slots(
+        &mut self,
+        read: &SessionSlotRead,
+        mut batch: BTreeMap<String, SlotValues>,
+    ) -> bool {
+        if read.visible != self.last_visible.slot_rows() {
+            return false;
+        }
+        self.check_icons = true;
         let menu = self.current_menu();
+        // The reserved empty ID belongs to the draft, independent of any row.
         self.draft_slots = batch.remove("").unwrap_or_default();
         self.slots.clear();
-        for id in ids {
-            if let Some(values) = batch.remove(id)
-                && let Some(task) = self.tasks.iter().find(|task| {
-                    task.id == *id && task.host_id.as_ref().map(|owner| owner.0.as_str()) == host
-                })
+        for source in &read.sources {
+            if let Some(values) = batch.remove(&source.task_id)
+                && self.tasks.iter().any(|task| source.matches(task))
             {
                 self.slots
-                    .insert(id.clone(), (SessionSource::capture(task), values));
+                    .insert(source.task_id.clone(), (source.clone(), values));
             }
         }
         self.close_replaced_menu(menu);
+        true
     }
 
     fn current_menu(&self) -> Option<Vec<(String, String)>> {
@@ -1074,26 +1153,31 @@ impl TuiState {
 
     /// Check the content address and dimensions before forwarding an icon to the terminal.
     pub fn cache_icon(&mut self, sha: String, png: &[u8]) {
-        use sha2::{Digest, Sha256};
-        if self.icons.contains_key(&sha)
-            || png.len() > 128 * 1024
-            || png.len() < 24
-            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
-            || png[12..16] != *b"IHDR"
-            || png[16..24] != [0, 0, 0, 128, 0, 0, 0, 128]
-            || format!("{:x}", Sha256::digest(png)) != sha
+        if !self.icons.contains_key(&sha)
+            && let Some(icon) = SessionIcon::prepare(sha, png)
         {
+            self.cache_prepared_icon(icon);
+        }
+    }
+
+    pub fn cache_prepared_icon(&mut self, SessionIcon(sha, image): SessionIcon) {
+        if self.icons.contains_key(&sha) {
             return;
         }
-        let Ok(image) = tiny_skia::Pixmap::decode_png(png) else {
-            return;
-        };
         if self.icons.len() >= 128 {
             self.icons.clear();
         }
-        if let Some(encoded) = KittyImage::new(11 + self.icons.len() as u8, &image) {
-            self.icons.insert(sha, encoded);
+        let slot = 11 + self.icons.len() as u8;
+        self.icons.insert(sha, image.at_slot(slot));
+    }
+
+    pub(crate) fn icon_update(&mut self, area: ratatui::layout::Rect) -> Option<TuiAction> {
+        if self.voice.recording() || !std::mem::take(&mut self.check_icons) {
+            return None;
         }
+        // An empty set cancels outstanding reads for the previous viewport.
+        (self.graphics_mode == GraphicsMode::KittyGraphics)
+            .then(|| TuiAction::LoadIcons(self.missing_icons(area)))
     }
 
     pub fn missing_icons(&self, area: ratatui::layout::Rect) -> Vec<String> {
@@ -1360,14 +1444,17 @@ impl TuiState {
                 Some(id) == self.forum_thread.as_deref() && start == self.forum_cursor()
             });
         self.frame.borrow_mut().clear();
+        // The outgoing document is retired before the replacement arrives.
+        // Keep the selected identity even when Esc interrupts a page fetch.
+        let returning = self.forum_return_id.take();
         if let Some(ViewNode::SectionList { sections }) = &page {
-            let selected = match self.forum.as_ref() {
+            let selected = returning.as_ref().or_else(|| match self.forum.as_ref() {
                 Some(ViewNode::ThreadView { thread_id, .. }) => Some(thread_id),
                 _ => self
                     .forum_threads()
                     .get(self.forum_selection)
                     .map(|item| &item.id),
-            };
+            });
             let threads = sections
                 .iter()
                 .find(|s| s.id == "threads")
@@ -2042,7 +2129,7 @@ impl TuiState {
                 KeyIntent::Dismiss
                     if self.workspace == WorkspaceTab::Forum && self.forum_thread.is_some() =>
                 {
-                    self.forum_thread = None;
+                    self.forum_return_id = self.forum_thread.take();
                     self.forum_cursors.clear();
                     return Some(TuiAction::LoadForum);
                 }
@@ -2109,7 +2196,7 @@ impl TuiState {
                 None
             }
             KeyCode::Char('p') => {
-                self.status_message = Some("Probing pool usage...".to_string());
+                self.status_message = Some(PROBING_POOL.into());
                 Some(TuiAction::ProbeNow)
             }
             // spec[impl ui.action.gesture]
@@ -2197,6 +2284,45 @@ mod side_panel {
         let area = Rect::new(0, 0, 52, 24);
         state.set_terminal_width(area.width);
         (state, area)
+    }
+
+    #[test]
+    fn reordering_visible_sessions_can_finish_the_same_slot_request() {
+        let (mut state, area) = working_list();
+        state.update_tasks(vec![working_row("a", 3), working_row("b", 2)]);
+        state.visual_update(area, false);
+        let ids = state.last_visible.ids_for(Some("studio"));
+        let request = state.session_slot_read(Some("studio"), &ids);
+        state.handle_key(KeyCode::Down);
+        state.visual_update(area, false);
+        assert_ne!(ids, state.last_visible.ids_for(Some("studio")));
+        assert!(state.finish_session_slots(&request, BTreeMap::new()));
+        assert!(request != state.session_slot_read(Some("other"), &ids));
+        state.handle_key(KeyCode::Enter);
+        state.visual_update(area, false);
+        assert!(!state.finish_session_slots(&request, BTreeMap::new()));
+    }
+
+    #[test]
+    fn delayed_visual_cannot_follow_a_reused_id_or_replace_another_viewport() {
+        let (mut state, area) = working_list();
+        let first = working_row("a", 1);
+        let values = || BTreeMap::from([("badge".into(), ViewNode::DefaultSlot)]);
+        let batch = || BTreeMap::from([("a".into(), values()), ("".into(), values())]);
+        state.update_tasks(vec![first.clone()]);
+        state.visual_update(area, true);
+        let request = state.session_slot_read(Some("studio"), &["a".into()]);
+        let mut replacement = first;
+        replacement.session_id = Some(vapor_proto::SessionId("replacement".into()));
+        state.update_tasks(vec![replacement.clone()]);
+        state.finish_session_slots(&request, batch());
+        assert!(state.slot(Some(&replacement), "badge").is_none());
+        assert!(state.slot(None, "badge").is_some());
+        let request = state.session_slot_read(Some("studio"), &["a".into()]);
+        state.workspace = WorkspaceTab::Forum;
+        state.visual_update(area, false);
+        state.finish_session_slots(&request, BTreeMap::new());
+        assert!(state.slot(None, "badge").is_some());
     }
 
     fn working_row(id: &str, updated: u64) -> TaskRecord {
