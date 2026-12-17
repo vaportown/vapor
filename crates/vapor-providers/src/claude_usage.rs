@@ -124,11 +124,13 @@ pub fn only_model_limit(account: &AccountRecord, now_secs: u64) -> bool {
     let Some(usage) = account.usage.as_ref() else {
         return false;
     };
-    // Require an observation within ranking::FRESH_SECS (15 min, five default 3-min probe
-    // intervals) so stale meters cannot pass as current headroom.
+    // Require an observation within 15 minutes (matching ranking::window_limited's
+    // FRESH_SECS and five default 3-minute probe intervals) so stale meters cannot pass as
+    // current headroom.
+    const FRESH_SECS: u64 = 15 * 60;
     if !now_secs
         .checked_sub(usage.observed_at_secs)
-        .is_some_and(|age| age <= vapor_core::ranking::FRESH_SECS)
+        .is_some_and(|age| age <= FRESH_SECS)
     {
         return false;
     }
