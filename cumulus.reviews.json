@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "I compared all four releaseTargets and Trail with the guide and runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed at each cap and failed at one byte over for each image, total and Trail. Both release_limits tests passed. CI 49937595510 measured 30,409,088 bytes for the x86-64 musl total. After #570, CI 49944228448 measured GNU, Apple and musl images of 21,249,192, 16,262,960 and 22,557,760 bytes. CI 49953036345 measured 22,027,024 bytes for the Apple silicon native total. The repository script updated only exceeded caps.",
-    "fingerprint": "5df8f74c603c8ab9bd6c0e75ff29d4e3e619b9bbc56950e4fb8fb2fec83cd005"
+    "evidence": "CI 49982721683 measured 25,230,256 bytes for ARM64 musl, so the combined cap is 24.25 MiB. Checked all four rows and the 6.25 MiB Trail limit against both archive test paths and runtime-sizes.py. On each target, a hard-linked CLI and daemon with a separate plugin host passed at all three caps and failed for an extra byte in the image, total or Trail. Both release_limits tests passed.",
+    "fingerprint": "a7db2c5c4ef54a82a3cc7aadff60e8468b7150d74e17f049a9077c5dba44e620"
   },
   "release.shares": {
     "assessment": "supported",
