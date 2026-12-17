@@ -51,6 +51,88 @@ fn mission(instructions: &str) -> TuiState {
     state
 }
 
+// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
+#[test]
+fn mission_guide_never_offers_a_draft_in_place_of_setup() {
+    use vapor_tui::TuiAction;
+    let mut state = mission("Test the build.");
+    state.handle_key(KeyCode::Char('1'));
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_draft("Saved prompt");
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('5'));
+    for detail in [false, true] {
+        state.mission_detail = detail;
+        let _ = screen(&state, 30);
+        state.handle_key(KeyCode::Char('?'));
+        let guide = if detail {
+            super::checkpoint(&state, 30, "keys-mission-guide.svg")
+        } else {
+            screen(&state, 30).0
+        };
+        assert_eq!(guide.matches("n setup interview").count(), 1, "{guide}");
+        assert!(
+            !guide.contains("Open draft") && !guide.contains("New prompt"),
+            "{guide}"
+        );
+        assert_eq!(state.handle_key(KeyCode::Char('n')), None);
+        state.handle_key(KeyCode::Esc);
+        let _ = screen(&state, 30);
+        assert_eq!(
+            state.handle_key(KeyCode::Char('n')),
+            Some(TuiAction::SetupMission)
+        );
+    }
+    state.handle_key(KeyCode::Char('1'));
+    state.handle_key(KeyCode::Char('n'));
+    assert_eq!(state.draft, "Saved prompt");
+}
+
+// spec[verify ui.focus.navigation] spec[verify ui.action.gesture]
+#[test]
+fn mission_guide_dismissal_waits_for_the_refreshed_controls_before_resuming_input() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use vapor_proto::missions::{MissionAction, MissionStatus};
+    use vapor_tui::TuiAction;
+    for click in [false, true] {
+        let mut state = mission("Test the build.");
+        let _ = screen(&state, 54);
+        state.handle_key(KeyCode::F(1));
+        let (guide, _) = screen(&state, 54);
+        assert!(guide.contains("p pause"));
+        let mut revised = state.missions[0].clone();
+        revised.revision += 1;
+        revised.status = MissionStatus::Paused;
+        state.replace_mission_page(vec![revised], vec![], false);
+        let (shown, _) = screen(&state, 54);
+        let mouse = |kind| MouseEvent {
+            kind,
+            column: shown.find("Esc back").unwrap() as u16,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        if click {
+            state.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left)));
+        } else {
+            state.handle_key(KeyCode::Esc);
+        }
+        assert_eq!(state.handle_key(KeyCode::Char('p')), None);
+        assert_eq!(state.handle_key(KeyCode::Char('n')), None);
+        assert_eq!(state.handle_mouse(mouse(MouseEventKind::ScrollDown)), None);
+        assert_eq!(state.page_scroll.get(), 0);
+        let (revealed, _) = screen(&state, 87);
+        assert!(revealed.contains("p resume"), "{revealed}");
+        assert!(matches!(
+            state.handle_key(KeyCode::Char('p')),
+            Some(TuiAction::MissionControl {
+                revision: 8,
+                action: MissionAction::Resume,
+                ..
+            })
+        ));
+    }
+}
+
 // spec[verify markdown.budget.degrade]
 #[test]
 fn mission_wraps_continuous_text_at_the_terminal_width_and_refreshes_the_last_row() {

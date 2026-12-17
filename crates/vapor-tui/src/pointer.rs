@@ -255,6 +255,9 @@ impl TuiState {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Option<TuiAction> {
+        if self.returning_from_guide.get() {
+            return None;
+        }
         if !matches!(event.kind, MouseEventKind::Drag(MouseButton::Left)) {
             self.drag = None;
         }

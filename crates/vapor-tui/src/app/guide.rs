@@ -38,11 +38,17 @@ impl TuiState {
 
     // spec[impl ui.focus.navigation]
     pub(super) fn guide_key(&mut self, key: Key, modifiers: Mods) -> bool {
+        // An action can change under the guide (for example pause becomes
+        // resume). Discard queued input until its target is on screen again.
+        if self.returning_from_guide.get() {
+            return true;
+        }
         let toggle = key == Key::Char('?') && (modifiers - Mods::SHIFT).is_empty()
             || key == Key::F(1) && modifiers.is_empty();
         if let Some(guide) = &self.guide {
             if toggle || modifiers.is_empty() && matches!(key, Key::Esc | Key::Char('q')) {
                 self.guide = None;
+                self.returning_from_guide.set(true);
             } else {
                 if modifiers.is_empty() {
                     guide.reading.borrow_mut().key(match key {
@@ -126,10 +132,14 @@ impl Guide {
         }
         if state.owns_panel() {
             guide.action("v focus tabs");
-            guide.action("+ choose an app");
+            if state.can_pin_reference() {
+                guide.action("+ choose an app");
+            }
         }
         guide.action("/ search sessions");
-        guide.action(state.prompt_shortcut());
+        if state.workspace != WorkspaceTab::Missions {
+            guide.action(state.prompt_shortcut());
+        }
 
         guide.section("Getting around");
         guide.action("PgUp/PgDn move one page");

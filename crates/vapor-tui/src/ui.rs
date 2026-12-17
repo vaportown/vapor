@@ -128,6 +128,7 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
     state.frame.borrow_mut().clear();
     state.returning_to_prompt.set(false);
+    state.returning_from_guide.set(false);
     if let Some(guide) = &state.guide {
         guide.draw(frame, state);
         return;
@@ -1126,8 +1127,8 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
                 if state.mission_has_next {
                     keys.push("] next");
                 }
-                keys.push("n setup interview");
             }
+            keys.push("n setup interview");
             keys.push("r refresh");
         }
         WorkspaceTab::Pool => {
