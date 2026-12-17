@@ -5,7 +5,6 @@
 //! later, including after the original wrapper exits.
 
 use super::*;
-use crate::http::Peer;
 use serde_json::value::RawValue;
 use vapor_proto::{
     missions::local::{Keep, Prompt},
@@ -58,13 +57,6 @@ fn parse_keep(raw: &RawValue) -> Option<Keep> {
         subject: object(&envelope.subject)?,
     })
 }
-
-type Caller = (
-    State<DaemonState>,
-    Extension<Arc<Guard>>,
-    HeaderMap,
-    Option<Extension<ConnectInfo<Peer>>>,
-);
 
 enum Action {
     Keep(Keep),
@@ -123,14 +115,12 @@ async fn local(
     target: Option<String>,
     action: Action,
 ) -> Response {
-    let Some(peer) = peer
-        .map(|p| p.0.0)
-        .filter(|p| !matches!(p, Peer::Unknown | Peer::Process(0)))
-    else {
+    let Some(peer) = identified(peer) else {
         return refused(StatusCode::FORBIDDEN, "grant");
     };
     let answer = crate::blocking::run(move || {
-        if headers.contains_key("vapor-acting-session")
+        if headers.get_all("authorization").iter().count() != 1
+            || headers.contains_key("vapor-acting-session")
             || crate::http::local_person_refusal(&state, &guard, &headers, Some(peer)).is_some()
         {
             return Ok(refused(StatusCode::FORBIDDEN, "grant"));

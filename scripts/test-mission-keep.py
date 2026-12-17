@@ -141,10 +141,15 @@ def replay(directory, home, env, sock, host, profile, eventually, request):
     prompt_path = f"/v2/missions/{mission}/prompt"
     checks = [["POST", "/v2/missions/keep", target], ["GET", "/v2/missions/kept", None],
               ["POST", prompt_path, {"request_id":"compare", "host_id":host, "expected_revision":1, "prompt":NEXT}]]
-    (home / "pending").write_text(json.dumps(checks))
-    (home / "pending").rename(attempt)
-    eventually((home / "agent-status").exists, "missing session refusal", 6)
-    assert json.loads((home / "agent-status").read_text()) == [403, 403, 403]
+    def assert_agent_refused(requests):
+        status = home / "agent-status"
+        status.unlink(missing_ok=True)
+        (home / "pending").write_text(json.dumps(requests))
+        (home / "pending").rename(attempt)
+        eventually(status.exists, "missing session refusal", 6)
+        assert json.loads(status.read_text()) == [403] * len(requests), status.read_text()
+
+    assert_agent_refused(checks)
     cli("kept", rejected=True, extra={"VAPOR_SESSION_ID":session})
     assert cli("kept") == {"host_id":host, "missions":[], "next":None}
     for changed, expected in [({"host_id":"elsewhere"},404), ({"session_id":"replacement"},409),
@@ -159,6 +164,13 @@ def replay(directory, home, env, sock, host, profile, eventually, request):
     assert result == target | {"mission":mission, "kept":True}
     assert result == cli("keep", "--json-stdin", body=target)
     assert cli("request", "root", target["request_id"])["entry"] == "done"
+    # The original actor routes must protect the same kept Mission and receipt.
+    assert_agent_refused([
+        ["GET", "/v2/missions/root/requests/" + target["request_id"], None],
+        ["POST", "/v2/missions", {"request_id":"new", "start":{"prompt":{"text":"Test"}}}],
+        ["POST", f"/v2/missions/{mission}/commands",
+         {"request_id":"attempt", "command":"state.set", "args":{"path":"count", "value":1}}],
+    ])
     cli("keep", "--json-stdin", body=target | {"subject":subject | {"session_id":"replaced"}}, rejected=True)
     assert read("SELECT id,kept FROM mission_actors") == [(mission, 1)]
     assert read("SELECT * FROM mission_child_stays") == stay
