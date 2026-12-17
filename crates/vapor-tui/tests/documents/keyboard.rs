@@ -578,6 +578,36 @@ fn follow_ups_keep_their_own_receipts_and_one_editable_draft() {
     let next = input(state.handle_key(KeyCode::Down));
     let second = queue(&mut state, &next, "Then check the second.");
     assert_ne!(first, second);
+
+    // A middle refusal becomes its own draft. F6 wraps through all
+    // three, including a draft that still needs another availability read.
+    let mut three = state.clone();
+    let next = input(three.handle_key(KeyCode::Down));
+    let third = queue(&mut three, &next, "Compare both sources.");
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+    three.handle_key(KeyCode::Up);
+    let middle = session_frame(&three);
+    assert!(middle.contains("2/3") && middle.contains("Then check the second."));
+    let status = input(three.handle_key(KeyCode::Enter));
+    assert!(matches!(&*status,InputRequest::Status(k) if k.request_id==second));
+    three.finish_session_input(&status, receipt(&second, Phase::Refused));
+    three.handle_key(KeyCode::F(6));
+    assert!(session_frame(&three).contains("Check the first source."));
+    three.handle_key(KeyCode::F(6));
+    assert!(session_frame(&three).contains("Compare both sources."));
+    let status = input(three.handle_key(KeyCode::Enter));
+    assert!(matches!(&*status,InputRequest::Status(k) if k.request_id==third));
+    three.finish_session_input(&status, receipt(&third, Phase::Queued));
+    let read_middle = input(three.handle_key(KeyCode::F(6)));
+    assert!(matches!(&*read_middle, InputRequest::Read(_)));
+    three.finish_session_input(&read_middle, offer());
+    let revived = session_frame(&three);
+    assert!(revived.contains("Then check the second.") && !revived.contains("Compare both"));
+    three.handle_key(KeyCode::F(6));
+    let status = input(three.handle_key(KeyCode::Enter));
+    assert!(matches!(&*status,InputRequest::Status(k) if k.request_id==first));
+
     assert_eq!(state.handle_key(KeyCode::Up), None);
     let back = checkpoint(&state, 32, "follow-up-check.svg");
     assert!(
