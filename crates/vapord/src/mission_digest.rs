@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_proto::{
-    AccountRecord, AcquireLeaseRequest, Lease, ModelTier, ProviderKind, SessionId,
-    missions::WorkClass,
+    AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ModelTier, ProviderKind,
+    SessionId, missions::WorkClass,
 };
 use vapor_providers::{
     digest::{Attempt, Input},
@@ -227,16 +227,50 @@ async fn cleaned(state: &DaemonState, text: &str) -> Result<String, &'static str
         .map_err(|_| "withheld")
 }
 
+// spec[impl summary.turn.automatic]
+// A login or quota reset can arrive after the last session event. Only defer
+// before admission. An explicit hold, rejected model or bad receipt is not a
+// reason to try a provider call again.
+fn waiting_for_claude(accounts: &[AccountRecord], host: &vapor_proto::HostId, now: u64) -> bool {
+    let mut local = false;
+    let mut waiting = false;
+    for account in accounts {
+        if account.provider != ProviderKind::Claude
+            || !crate::trail::local_enrollment(account, host)
+        {
+            continue;
+        }
+        local = true;
+        if vapor_core::ranking::operator_hold(&account.readiness) {
+            continue;
+        }
+        if account.readiness == AccountReadiness::Ready
+            && !vapor_core::ranking::account_limit(account, now)
+            && !vapor_providers::claude_usage::model_limit(account, Some("sonnet"), now)
+        {
+            return false;
+        }
+        waiting = true;
+    }
+    !local || waiting
+}
+
 async fn qualified(
     state: &DaemonState,
     db: &VaporStore,
     grant: &Request,
     session_id: SessionId,
+    automatic: bool,
 ) -> Result<(ModelRoute, AccountRecord, Lease, CapacityQuote), &'static str> {
     if !grant.vendors.contains(&ProviderKind::Claude) {
         return Err("unqualified");
     }
     let accounts = state.accounts().await;
+    // The last usable login can disappear while Trail is reading the turn.
+    // Classify the same pool snapshot that supplies the route candidates.
+    if automatic && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
+        return Err("capacity");
+    }
     let candidates: Vec<_> = accounts
         .iter()
         .filter(|a| a.provider == ProviderKind::Claude)
@@ -480,6 +514,18 @@ impl Job<'_> {
                 previous_chapter_summary.unwrap_or_default(),
             ),
         };
+        // Wait using metadata only. Re-read the pool at admission after opening
+        // the turn, so a login change during the read cannot authorize a call.
+        let automatic = matches!(self.authority, Authority::Automatic(_));
+        if automatic
+            && waiting_for_claude(
+                &self.state.accounts().await,
+                self.state.host_id(),
+                DaemonState::now_secs(),
+            )
+        {
+            return Err("capacity");
+        }
         let selected = source(&self.path, &self.history, &self.host, &self.grant, false).await?;
         let (prompt, answer, labels) = self.selection(selected).await?;
         let (model_request, model_answer) =
@@ -499,8 +545,14 @@ impl Job<'_> {
                 self.grant.exchange_id, self.grant.source_revision
             ),
         };
-        let (route, account, lease, quote) =
-            qualified(self.state, self.db, &self.grant, SessionId(session_id)).await?;
+        let (route, account, lease, quote) = qualified(
+            self.state,
+            self.db,
+            &self.grant,
+            SessionId(session_id),
+            automatic,
+        )
+        .await?;
         let input = Input {
             turn: meta.turn,
             previous_chapter: &old,
@@ -952,4 +1004,107 @@ fn long_replies_preserve_the_ask_and_captions() {
         model_text("Q", "A", "", 2_000_000),
         ("Q".into(), "A".into())
     );
+}
+
+#[cfg(test)]
+fn account(readiness: AccountReadiness) -> AccountRecord {
+    AccountRecord {
+        facets: Default::default(),
+        id: vapor_proto::AccountId("claude:fixture".into()),
+        provider: ProviderKind::Claude,
+        label: "Fixture".into(),
+        readiness,
+        usage: None,
+        host_id: None,
+        pinned_host: None,
+        config_dir: None,
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: false,
+    }
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn only_a_login_or_quota_gap_defers_admission() {
+    let held = account(vapor_core::ranking::hold_readiness("Paused".into(), None));
+    let timed = account(vapor_core::ranking::hold_readiness(
+        "Paused".into(),
+        Some(20),
+    ));
+    let limited = account(AccountReadiness::Limited {
+        resets_at_secs: Some(20),
+        reason: "Limit".into(),
+    });
+    let signed_out = account(AccountReadiness::SignedOut);
+    let host = vapor_proto::HostId("fixture".into());
+    let waits = |accounts: &[AccountRecord]| waiting_for_claude(accounts, &host, 10);
+    let mut remote = account(AccountReadiness::Ready);
+    remote.host_id = Some(vapor_proto::HostId("remote-fixture".into()));
+    assert!(waits(&[remote, signed_out.clone()]));
+    assert!(waits(&[]));
+    assert!(waits(std::slice::from_ref(&limited)));
+    assert!(waits(std::slice::from_ref(&signed_out)));
+    assert!(!waits(std::slice::from_ref(&held)));
+    assert!(!waits(std::slice::from_ref(&timed)));
+    assert!(!waits(&[held.clone(), timed.clone()]));
+    assert!(waits(&[held, signed_out.clone()]));
+    assert!(waits(&[timed, signed_out.clone()]));
+    assert!(!waits(&[
+        signed_out,
+        limited,
+        account(AccountReadiness::Ready)
+    ]));
+}
+
+// spec[verify summary.turn.automatic]
+#[tokio::test]
+async fn admission_rechecks_login_after_reading_the_turn() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let db = state.vapor_store().unwrap();
+    let grant = digest::request(&json!({
+        "session_id": format!("claude:{}", "a".repeat(24)),
+        "exchange_id": format!("e_{}", "b".repeat(24)),
+        "source_revision": "c".repeat(64),
+        "vendors": ["claude"],
+        "retain": "local_summaries",
+        "context": "session_chapter_summaries",
+        "max_microfuel": 1_000_000,
+    }))
+    .unwrap();
+    let admit = |automatic| qualified(&state, &db, &grant, SessionId("fixture".into()), automatic);
+    let until = Some(DaemonState::now_secs() + 3600);
+    for (after_read, expected) in [
+        (AccountReadiness::SignedOut, "capacity"),
+        (
+            AccountReadiness::Limited {
+                resets_at_secs: until,
+                reason: "Limit".into(),
+            },
+            "capacity",
+        ),
+        (
+            vapor_core::ranking::hold_readiness("Paused".into(), None),
+            "unqualified",
+        ),
+        (
+            vapor_core::ranking::hold_readiness("Paused".into(), until),
+            "unqualified",
+        ),
+    ] {
+        state
+            .upsert_account(account(AccountReadiness::Ready))
+            .await
+            .unwrap();
+        assert!(!waiting_for_claude(
+            &state.accounts().await,
+            state.host_id(),
+            DaemonState::now_secs()
+        ));
+        state.upsert_account(account(after_read)).await.unwrap();
+        assert_eq!(admit(true).await.err(), Some(expected));
+        assert_eq!(admit(false).await.err(), Some("unqualified"));
+    }
 }
