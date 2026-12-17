@@ -212,8 +212,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared Mission preview consent with the automatic and digest replays on 7ba67f81 and published Trail 0.6.12. Repeated saves keep the original policy and both signed-out jobs. Changed settings clear queued sessions and Mission previews. Turn two alone reached the synthetic helper after a 65,537-byte reply. A middle edit invalidated both. Also checked interrupted turns, sign-in recovery, two chapters, pre-consent exclusion and withdrawal after dispatch.",
-    "fingerprint": "a0ab13baa75b713ae90f92c11f83d456e4f50e3e04a51f61c5ccd58cad8f3038"
+    "evidence": "Replayed automatic and manual digests on the combined host with Trail 0.6.12 and a disposable Claude fixture. Three calls returned three turns and two complete chapters. Opening each chapter and repeating activity kept the call count at three. Pre-consent history stayed excluded and both pending sessions survived a repeat settings save. Withdrawal settled the in-flight cost without a title. Interrupted and oversized turns stayed local and the next complete turn used one call.",
+    "fingerprint": "6d20ef0b4963d7c0a39a13bb540d66d2a463b902adea201ccf1a1fec9374efdd"
   },
   "history.import": {
     "assessment": "supported",

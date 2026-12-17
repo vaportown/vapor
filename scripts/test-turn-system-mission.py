@@ -407,7 +407,17 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         return ready if (ready.get("latest_turn") or {}).get("summary") == "Drafted the news." else None
 
     ready = eventually(generated, "No automatic chapter boundary", 60)
-    assert [c["title"] for c in ready["chapters"]] == ["Sample verified", "Release announcement"], ready
+    # spec[verify summary.chapter.same-call] spec[verify summary.final.harness-model]
+    # Read the compact and expanded views before counting calls. Crossing a
+    # boundary must publish both chapter edits with the same third reply.
+    assert ready["chapters"] == [
+        {"first_turn":1, "last_turn":2, "title":"Sample verified", "summary":"The sample passed twice."},
+        {"first_turn":3, "last_turn":3, "title":"Release announcement", "summary":"The announcement is ready for editing."},
+    ], ready
+    first = api("GET", route + "&expand=1")["chapters"][0]
+    second = api("GET", route + "&expand=3")["chapters"][1]
+    assert [t["summary"] for t in first["turns"]] == ["Checked the sample.", "The second sample passed."]
+    assert second["turns"] == [ready["latest_turn"]]
     assert api("GET", path)["used_microfuel"] == 1_350_000
     report("automatic", "duplicate")
     assert calls.read_text().splitlines() == ["1", "2", "3"]
