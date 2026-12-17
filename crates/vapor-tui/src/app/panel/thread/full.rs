@@ -96,6 +96,12 @@ impl TuiState {
             self.should_quit = true;
             return;
         }
+        // Only the chip painted for the current reading can open the
+        // temporary Links tab. Switching to source clears those targets.
+        if matches!(key, Key::Char('l') | Key::F(7)) {
+            self.follow_citation(key, None);
+            return;
+        }
         let Some(page) = self.current_forum_page() else {
             return;
         };
@@ -169,6 +175,12 @@ impl TuiState {
             y: area.y + 1,
             height: area.height - 1,
             ..area
+        };
+        // spec[impl library.reader.open]
+        let body = if full.show_source {
+            body
+        } else {
+            self.draw_citations(frame, body)
         };
         full.height.set(body.height.into());
         let view = full.active();

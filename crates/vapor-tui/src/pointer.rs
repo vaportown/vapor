@@ -290,10 +290,13 @@ impl TuiState {
         }
         let left = event.kind == MouseEventKind::Down(MouseButton::Left);
         if self.reading_full_forum() {
-            if left
-                && let Some(WidgetId::Panel(crate::app::panel::Control::FullForum(key))) = target
-            {
-                return self.handle_key(key);
+            use crate::app::panel::Control;
+            if left && let Some(WidgetId::Panel(control)) = target {
+                return match control {
+                    Control::FullForum(key) => self.handle_key(key),
+                    Control::Citation(..) => self.panel_control(control),
+                    _ => None,
+                };
             }
             return scroll::wheel(event).and_then(|key| self.handle_key(key));
         }

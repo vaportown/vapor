@@ -7350,19 +7350,32 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
             && !full.contains("Reply to session"),
         "{full}"
     );
+    let read_map = |state: &mut TuiState| {
+        reading_reply(state, now, "/v1/links/read", |query| {
+            assert_eq!(query["id"], "33333333333333333333333333333333");
+            Some(serde_json::json!({
+                "id":query["id"],"url":"https://example.org/harbor.pdf","title":"Harbor",
+                "format":"pdf","summary":"","markdown":"Cover\u{c}Cove map","kept":true,"revision":1
+            }))
+        })
+    };
+    assert!(full.contains("l Links · p2 · Harbor"), "{full}");
+    state.handle_key(KeyCode::Char('l'));
+    read_map(&mut state);
+    let opened = checkpoint(&state, 54, "forum-match-pdf.svg");
+    assert!(
+        opened.contains("Cove map") && opened.contains("b Back") && !opened.contains("Cover"),
+        "{opened}"
+    );
+    state.handle_key(KeyCode::Char('b'));
+    assert_eq!(checkpoint(&state, 54, "forum-match-restored.svg"), full);
     state.handle_key(KeyCode::End);
     state.handle_key(KeyCode::PageDown);
     assert!(state.panel_request(now, true).is_none());
     click_label(&mut state, &full, "Esc Back");
     assert_eq!(checkpoint(&state, 54, "forum-match-back.svg"), detail);
     click_label(&mut state, &detail, "l Links");
-    reading_reply(&mut state, now, "/v1/links/read", |query| {
-        assert_eq!(query["id"], "33333333333333333333333333333333");
-        Some(serde_json::json!({
-            "id":query["id"],"url":"https://example.org/harbor.pdf","title":"Harbor",
-            "format":"pdf","summary":"","markdown":"Cover\u{c}Cove map","kept":true,"revision":1
-        }))
-    });
+    read_map(&mut state);
     let map = checkpoint(&state, 54, "forum-citation-pdf.svg");
     assert!(map.contains("Cove map") && !map.contains("Cover"), "{map}");
     state.set_terminal_width(30);
