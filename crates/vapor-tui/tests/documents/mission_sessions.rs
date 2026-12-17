@@ -69,6 +69,35 @@ fn check_recipient(action: Option<TuiAction>, expected: &TaskRecord) {
 
 // spec[verify mission.reader.target] spec[verify ui.focus.navigation]
 #[test]
+fn focusing_a_panel_retires_the_mission_link_before_the_next_frame() {
+    let (mut state, discussion, newest) = loaded();
+    super::pin_reading_tab(&mut state, vapor_proto::panel::App::Links, "Links");
+    state.set_terminal_width(30);
+    let ready = checkpoint(&state, 30, "mission-session-before-focus.svg");
+    assert!(ready.contains("s Latest session"), "{ready}");
+    state.handle_key(Key::Char('v'));
+    assert_eq!(activate_label(&mut state, &ready, "s Latest session"), None);
+    assert_eq!(state.workspace, WorkspaceTab::Missions);
+    let focused = checkpoint(&state, 30, "mission-session-panel-focus.svg");
+    assert!(
+        !focused.contains("s Latest session")
+            && !focused.contains("c Continue chat")
+            && focused.contains("Continue chat")
+            && focused.contains("i New chat"),
+        "{focused}"
+    );
+    check_recipient(
+        activate_label(&mut state.clone(), &focused, "Continue chat"),
+        &discussion,
+    );
+    state.handle_key(Key::Char('v'));
+    assert!(super::session_frame(&state).contains("s Latest session"));
+    state.handle_key(Key::Char('s'));
+    assert_eq!(state.selected_task(), Some(&newest));
+}
+
+// spec[verify mission.reader.target] spec[verify ui.focus.navigation]
+#[test]
 fn the_guide_keeps_the_latest_session_distinct_from_an_older_page_and_chat() {
     let (mut state, discussion) = returned_mission_chat();
     let newest = child("studio", "run-a", "Phone review");

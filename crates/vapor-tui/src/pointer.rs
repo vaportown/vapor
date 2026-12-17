@@ -365,6 +365,10 @@ impl TuiState {
         {
             return None;
         }
+        // Check the panel's current focus before an outside click can release it.
+        if left && let WidgetId::MissionJump(jump) = &target {
+            return self.follow_mission_jump(jump);
+        }
         if left && !matches!(target, WidgetId::Panel(_)) && self.panel_focused() {
             self.panel_key(KeyCode::Char('v'));
         }
@@ -429,7 +433,6 @@ impl TuiState {
             {
                 self.handle_key(*key)
             }
-            (WidgetId::MissionJump(jump), _) if left => self.follow_mission_jump(jump),
             (WidgetId::RetryOriginal(query), _) if left => self.retry_original(query),
             (WidgetId::Attachment(key, id), _) if left => self.attachment_click(*key, id),
             (WidgetId::Chat, _) if left => {

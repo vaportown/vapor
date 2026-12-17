@@ -134,6 +134,8 @@
         {"action":"In a fresh Mission, press ] to read an older page of passes.","expect":"The reader shows pass 29. Latest session still names the newest pass.","image":"mission-session-older.svg"},
         {"action":"Press F1 in the Mission.","expect":"The guide distinguishes s for the latest session from c for the discussion. It leaves out private titles.","image":"mission-session-keys.svg"},
         {"action":"Close the guide, wait for the Mission to redraw, press s and open F1 again.","expect":"The session guide shows b to return to the Mission.","image":"mission-session-back-keys.svg"},
+        {"action":"Open a Mission with a pinned Links tab at 30 columns.","expect":"The Mission still offers its latest session.","image":"mission-session-before-focus.svg"},
+        {"action":"Press v and click the old session link before the panel redraws.","expect":"The panel keeps focus. Leave it with v to use the session link again.","image":"mission-session-panel-focus.svg"},
         {"action":"Open another Mission at 128 columns.","expect":"The newest session is Phone review.","image":"mission-session-active.svg"},
         {"action":"Replace its wrapper before a click, receive duplicate records for this host and narrow to 30 columns.","expect":"The old click stays in the Mission. Retry replaces the ambiguous target.","image":"mission-session-ambiguous.svg"},
         {"action":"Click Retry and receive a newer pass.","expect":"Only Map review is offered as the latest session. It waits for a fresh selection.","image":"mission-session-recovered.svg"},

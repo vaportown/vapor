@@ -360,10 +360,13 @@ impl TuiState {
         };
         let chat = self.chat_for(m);
         if area.height >= 3 && self.chat_session(m).is_some() {
-            let controls = if area.width >= 29 {
-                ["c Continue chat", "i New chat"]
-            } else {
-                ["c Continue", "i New"]
+            // A focused app owns c. The chat remains clickable, and i
+            // always leaves the panel to start a new question.
+            let controls = match (area.width >= 29, self.panel_focused()) {
+                (true, true) => ["Continue chat", "i New chat"],
+                (true, false) => ["c Continue chat", "i New chat"],
+                (false, true) => ["Continue", "i New"],
+                (false, false) => ["c Continue", "i New"],
             };
             let bottom = area.bottom() - 1;
             let row = shortcut_rows_with_targets(area.width, 1, &controls, |index, mut target| {
