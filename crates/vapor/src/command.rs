@@ -26,7 +26,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
-use vapor_tui::{TuiAction, TuiConfig, run_tui_with_updates};
+use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_updates};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1677,6 +1677,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     FeedStatus::Unavailable
                 });
                 let feed = std::cell::RefCell::new(feed.take());
+                let reads = std::cell::RefCell::new(crate::terminal_reads::TerminalReads::default());
+                let mut have_snapshot = feed.borrow().is_none() && !first_run;
                 let mut refresh_after_setup = first_run;
                 let inputs = std::cell::RefCell::new(conversation::Requests::default());
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
@@ -1702,18 +1704,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 .borrow_mut()
                                 .start(action, state, &client, &handle);
                         }
-                        Some(TuiAction::ProbeNow) => match handle.block_on(client.probe()) {
-                            Ok(snap) => {
-                                state.update_snapshot(snap);
-                                if let Some(session) = &mut *feed.borrow_mut() {
-                                    session.after_mutation();
-                                }
-                                state.status_message = Some("Pool probe complete.".to_string());
-                            }
-                            Err(err) => {
-                                state.status_message = Some(format!("Probe failed: {err}"));
-                            }
-                        },
+                        Some(TuiAction::ProbeNow) => reads.borrow_mut().probe(state, &client, &handle, status.get()),
                         Some(TuiAction::OpenResetUrl(url)) => match open_url_via_rex(&url) {
                             Ok(()) => {
                                 state.status_message =
@@ -1726,15 +1717,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         Some(TuiAction::ReadChapters) => {
                             summary_panel.borrow_mut().read_chapters(state, &handle);
                         }
-                        Some(TuiAction::LoadSummaries(visible)) => {
-                            summary_panel.borrow_mut().start(state, &visible, &handle);
-                        }
                         Some(TuiAction::OpenInRex(task)) => {
                             rex_panel.borrow_mut().focus(task, &client, &handle);
                         }
-                        Some(TuiAction::LoadVisuals(visible)) => {
+                        Some(TuiAction::LoadVisuals(ref visible) | TuiAction::LoadSummaries(ref visible)) => {
                             let mut panel = summary_panel.borrow_mut();
-                            panel.start(state, &visible, &handle);
+                            panel.start(state, visible, &handle);
                             // One host per batch. Keep the draft transform request
                             // even when no sessions are visible in the composer.
                             let host = slot_host.as_deref().or_else(|| {
@@ -1742,83 +1730,25 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                     .first_host()
                                     .map(|first| panel.local_host().unwrap_or(first))
                             });
-                            let ids = visible.ids_for(host);
-                            let slots = handle
-                                .block_on(client.session_slots_for(host, &ids))
-                                .unwrap_or_default();
-                            state.set_session_slots(host, &ids, slots);
+                            let periodic = matches!(action, Some(TuiAction::LoadVisuals(_)));
+                            reads.borrow_mut().visuals(state, &client, &handle, host, visible.ids_for(host), periodic);
                         }
                         Some(TuiAction::LoadIcons(shas)) => {
-                            for sha in shas {
-                                if let Ok(png) = handle.block_on(client.session_icon(&sha)) {
-                                    state.cache_icon(sha, &png);
-                                }
-                            }
+                            reads.borrow_mut().icons(state, &client, &handle, shas);
                         }
                         Some(TuiAction::LoadForum) => {
-                            match handle.block_on(client.forum_page_at(
-                                state.forum_project(),
-                                state.forum_thread.as_deref(),
-                                state.forum_cursor(),
-                            )) {
-                                Ok(page) => {
-                                    state.set_forum_page(Some(page));
-                                    state.status_message = None;
-                                }
-                                Err(error) => {
-                                    state.set_forum_page(None);
-                                    state.status_message = Some(error);
-                                }
-                            }
+                            let target = Destination::forum(state);
+                            reads.borrow_mut().open(target, state, &client, &handle);
                         }
                         Some(TuiAction::LoadPlugins) => {
-                            // Bind this catalog and all subsequent page opens to one daemon identity.
-                            state.page_host = std::env::var("VAPOR_HOST_ID")
-                                .ok()
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    state
-                                        .selected_task()
-                                        .and_then(|task| task.host_id.as_ref().map(|h| h.0.clone()))
-                                });
-                            let (pages, hooks) = handle.block_on(async {
-                                tokio::join!(
-                                    client.workspace_pages(state.page_host.as_deref()),
-                                    client.list_plugins()
-                                )
-                            });
-                            state.plugins = hooks.unwrap_or_default();
-                            match pages {
-                                Ok(pages) => {
-                                    state.workspace_pages = pages;
-                                    state.page_selection = state
-                                        .page_selection
-                                        .min(state.workspace_pages.len().saturating_sub(1));
-                                    state.status_message = None;
-                                }
-                                Err(error) => {
-                                    state.workspace_pages.clear();
-                                    state.page_selection = 0;
-                                    state.status_message = Some(error);
-                                }
-                            }
+                            let host = slot_host.clone().or_else(|| state.selected_task()
+                                .and_then(|task| task.host_id.as_ref().map(|h| h.0.clone())));
+                            let target = Destination::catalog(state, host);
+                            reads.borrow_mut().open(target, state, &client, &handle);
                         }
                         Some(TuiAction::OpenWorkspacePage(page)) => {
-                            match handle
-                                .block_on(client.workspace_page(&page, state.page_host.as_deref()))
-                            {
-                                Ok(node) => {
-                                    state.page_link =
-                                        client.native_page_link(&page, state.page_host.as_deref());
-                                    state.workspace_page = Some((page, node));
-                                    state.page_scroll.set(0);
-                                    state.status_message = None;
-                                }
-                                Err(error) => {
-                                    state.workspace_page = None;
-                                    state.status_message = Some(error);
-                                }
-                            }
+                            let target = Destination::page(state, page);
+                            reads.borrow_mut().open(target, state, &client, &handle);
                         }
                         Some(TuiAction::ReadOriginal(request)) => {
                             inputs.borrow_mut().original(request, &handle);
@@ -1852,13 +1782,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             }
                         }
                         None => {
-                            match handle.block_on(client.list_tasks()) {
-                                Ok(tasks) => state.update_tasks(tasks),
-                                Err(error) => state.status_message = Some(error),
-                            }
-                            if let Ok(snap) = handle.block_on(client.snapshot()) {
-                                state.update_snapshot(snap);
-                            }
+                            reads.borrow_mut().refresh(state, &client, &handle, std::mem::take(&mut have_snapshot));
                         }
                     },
                     |state| {
@@ -1873,6 +1797,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         {
                             status.set(session.drain(state, &client));
                         }
+                        if reads.borrow_mut().collect(state, &client, &handle, status.get())
+                            && let Some(session) = &mut *feed.borrow_mut()
+                        {
+                            session.after_mutation();
+                        }
                         state.enable_session_input(
                             manual_missions && status.get() != FeedStatus::Denied,
                         );
@@ -1884,9 +1813,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         if rex_panel
                             .borrow_mut()
                             .collect(state, status.get() != FeedStatus::Denied)
-                            && let Some(session) = &mut *feed.borrow_mut()
                         {
-                            session.after_mutation();
+                            let mut reads = reads.borrow_mut();
+                            reads.after_launch();
+                            if status.get() == FeedStatus::Unavailable {
+                                reads.refresh(state, &client, &handle, false);
+                            } else if let Some(session) = &mut *feed.borrow_mut() {
+                                session.after_mutation();
+                            }
                         }
                         summary_panel
                             .borrow_mut()

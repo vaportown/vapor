@@ -2490,11 +2490,30 @@
       "expect": []
     },
     "forum.fetch": {
-      "path": "crates/vapor/src/command.rs",
-      "before": "state.forum_project(),",
-      "after": "\"\",",
+      "path": "crates/vapor-tui/src/app/workspace_read.rs",
+      "before": "project: state.forum_project().to_owned(),",
+      "after": "project: String::new(),",
       "expect": ["forum.navigation"],
       "expectBroken": []
+    },
+    "forum.read-cursor": {
+      "path": "crates/vapor/src/terminal_reads.rs",
+      "before": ".forum_page_at(&project, thread.as_deref(), cursor.as_ref())",
+      "after": ".forum_page_at(&project, thread.as_deref(), None)",
+      "expect": ["forum.navigation"],
+      "expectBroken": ["forum.navigation"]
+    },
+    "forum.ignore-thread": {
+      "path": "crates/vapor-tui/src/app/workspace_read.rs",
+      "before": "&& thread == &state.forum_thread",
+      "after": "&& true",
+      "expect": ["forum.navigation"]
+    },
+    "forum.other-read": {
+      "path": "crates/vapor/src/terminal_reads.rs",
+      "before": "client.workspace_pages(host.as_deref()),",
+      "after": "client.workspace_pages(None),",
+      "expect": []
     },
     "forum.thread-scope": {
       "path": "crates/vapor-tui/src/app.rs",
@@ -8318,7 +8337,7 @@
     },
     "release.cli-share": {
       "path": "budgets.json",
-      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.5",
+      "before": "\"vapor_bin_mb\": {\n      \"max\": 8.75",
       "after": "\"vapor_bin_mb\": {\n      \"max\": 7.0",
       "expect": ["release.shares"],
       "expectBroken": ["release.shares"]

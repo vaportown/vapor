@@ -5712,8 +5712,45 @@ printf x >> attempts"#,
         Erased,
     }
 
+    /// Start the welcome redraw after admission, before the prompt settle
+    /// timer starts. A fixed delay can accidentally exercise AfterPaste on
+    /// a busy runner, where a slow editor must not receive Enter.
+    struct RedrawOnSwap {
+        screen: SharedBuf,
+        start: Option<PathBuf>,
+    }
+
+    impl Write for RedrawOnSwap {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let n = self.screen.write(bytes)?;
+            if self.start.is_some()
+                && self.screen.as_string().contains("Continued on Codex B")
+                && let Some(start) = self.start.take()
+            {
+                fs::write(&start, [])?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let drawn = start.with_extension("drawn");
+                while !drawn.exists() {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "missing welcome redraw",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.screen.flush()
+        }
+    }
+
     fn check_cross_provider_rotation(pin_initial_provider: bool, startup: CodexStartup) {
         let dir = unique_temp_dir("cross-provider");
+        let start = dir.join("redraw");
         let store = LocalPoolStore::in_memory();
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
@@ -5747,16 +5784,19 @@ printf x >> attempts"#,
             } else {
                 "0.20"
             };
-            let welcome = format!(
-                "printf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'\n\
-                 sleep {pause}\ncat '{painted}'"
-            );
+            let logo = "printf '\\033[2J\\033[H>_ OpenAI Codex (v0.178.0)'";
+            let editor = format!("sleep {pause}\ncat '{painted}'");
+            let welcome = format!("{logo}\n{editor}");
             let echo = "printf '\\033[2J\\033[H› '\n\
                         printf '%s' \"$handoff\" | perl -pe 's/(.{68})/$1\\r\\n  /g'\n\
                         printf '\\r\\n\\r\\n  GPT-6.3-Astra persistent · ~/src/demo\\r\\n'";
             match startup {
                 CodexStartup::BeforePaste | CodexStartup::SlowEditor => {
-                    format!("sleep 0.05\n{welcome}\n{READ_HANDOFF}\n{echo}\n{READ_ENTER}")
+                    format!(
+                        "while [ ! -f '{marker}' ]; do sleep 0.01; done\n\
+                         {logo}\n: > '{marker}.drawn'\n{editor}\n{READ_HANDOFF}\n{echo}\n{READ_ENTER}",
+                        marker = start.display(),
+                    )
                 }
                 CodexStartup::AfterPaste => {
                     format!("{READ_HANDOFF}\n{welcome}\nsleep 0.10\n{echo}\n{READ_ENTER}")
@@ -5801,6 +5841,14 @@ printf x >> attempts"#,
         );
         let host_out = SharedBuf::default();
         let (report, registrations) = std::sync::mpsc::channel();
+        let terminal = RedrawOnSwap {
+            screen: host_out.clone(),
+            start: matches!(
+                startup,
+                CodexStartup::BeforePaste | CodexStartup::SlowEditor
+            )
+            .then_some(start),
+        };
         let outcome = PtySessionRunner::new(config, store)
             .with_active_spawn_callback(move |_, _, id, provider, _| {
                 report.send((id.clone(), provider)).unwrap();
@@ -5813,7 +5861,7 @@ printf x >> attempts"#,
                 };
                 spec
             })
-            .run_with_writer(host_out.clone(), None)
+            .run_with_writer(terminal, None)
             .expect("session should run");
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");

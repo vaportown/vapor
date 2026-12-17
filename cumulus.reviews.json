@@ -145,9 +145,9 @@
   },
   "forum.navigation": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Against Vapor 402da9db, vlint 0.10.0 read-forum and scroll-terminal passed. Checked 3, Enter, brackets, Esc and Tab against workspace_keys.rs, app.rs and app/navigation.rs. LoadForum in command.rs passes the selected project, thread and cursor. Wheel paging returns to the preceding page at its last line. Verified the answer handlers in the full Forum in MainWindowView.swift and IOSForumPage.swift at vapor-mac v0.14.58.",
-    "fingerprint": "aa7456ed6a0ed978f080994e488dce62d2c97576b1cce06afe2ffe2c16f3ef32"
+    "date": "2026-12-17",
+    "evidence": "Vapor b1c2cf00 with asynchronous terminal reads. vlint 0.10.0 read-forum and steer-mission passed, including the source and return checkpoints. Checked 3, Enter, bracket paging, Esc and Tab through workspace_keys, the TUI handler, Destination::forum, forum_page_at and the current project, thread and cursor guards. Shared question composer and active-host answer controls in MainWindowView and IOSForumPage verified at Vapor for Mac and iPhone 0.14.61 (b0f4c1b9).",
+    "fingerprint": "1cb43c25ae09061432e55a689c50dd612a0e90396fd66d15775de2232823b70e"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -499,9 +499,9 @@
   },
   "release.shares": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Linux Fast on CI 49904247531 measured the CLI share at 8.235542 MiB and the daemon at 11.827690 MiB. With 900 and 1100 byte standalone inputs I checked that each share was reduced by 50 bytes for both 100 and 101 bytes of savings. The shared runtime measured 20.063232 MiB and installed executables 26.415253 MiB.",
-    "fingerprint": "09c836226904a158cf95b4758b0692ba29db49e418d8b06c5dffdf5c8ad1cb35"
+    "date": "2026-12-17",
+    "evidence": "Fast on Linux in CI run 49969829358 measured CLI 8.531628 MiB and daemon 11.839725 MiB. The guide and release check use the synchronized CLI limit of 8.75 MiB and unchanged daemon limit of 12 MiB. I traced the check to runtime-sizes.py and tested standalone sizes 900 and 1100 bytes with 100 and 101 bytes saved. Both yielded shares of 850 and 1050 bytes.",
+    "fingerprint": "6d718eb10cb0ea0b97c2fc28956dc4eb425508e7ac46c46cdb8a3d45ef408c99"
   },
   "reset.background": {
     "assessment": "supported",

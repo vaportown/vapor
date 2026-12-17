@@ -409,11 +409,19 @@ impl std::fmt::Debug for KittyImage {
 }
 
 impl KittyImage {
+    fn slot_id(slot: u8) -> u32 {
+        0x4000_0000 | ((std::process::id() & 0x003f_ffff) << 8) | u32::from(slot)
+    }
+
+    pub(crate) fn at_slot(mut self, slot: u8) -> Self {
+        self.id = Self::slot_id(slot);
+        self
+    }
+
     /// Reserve disjoint slots for the gauge, canvas, six provider marks,
     /// attachment, file, and the bounded session icon cache.
     pub(crate) fn new(slot: u8, pixmap: &Pixmap) -> Option<Self> {
-        let id = 0x4000_0000 | ((std::process::id() & 0x003f_ffff) << 8) | u32::from(slot);
-        Self::encode(id, pixmap).ok()
+        Self::encode(Self::slot_id(slot), pixmap).ok()
     }
 
     fn encode(id: u32, pixmap: &Pixmap) -> Result<Self, String> {
