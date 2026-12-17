@@ -470,3 +470,150 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     assert!(reader.probe.is_none() && reader.probe_finished.is_none());
     assert!(reader.probed_output.is_none() && reader.last.is_none());
 }
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_title_at_the_writer_lock_does_not_strand_the_handoff() {
+    for typed in [false, true] {
+        for case in ["title", "burst", "editor", "dialog", "mode", "person"] {
+            let (mut pty, reader, written, pace) = idle_handoff_client();
+            let target = Arc::clone(&pty.writer);
+            let injected = Cell::new(0);
+            let line = "Resume the guide check";
+            let outcome = pty
+                .deliver_prompt(
+                    line,
+                    &mut Vec::new(),
+                    &pace,
+                    false,
+                    &mut health::RecoveryWatch::default(),
+                    || {
+                        if case == "person" && injected.get() > 0 {
+                            return true;
+                        }
+                        if written.text().is_empty() != typed
+                            && target.try_lock().is_err()
+                            && injected.get() < if case == "burst" { 3 } else { 1 }
+                        {
+                            injected.set(injected.get() + 1);
+                            let send = |bytes: &[u8]| {
+                                reader.send(PtyEvent::Output(bytes.to_vec())).unwrap()
+                            };
+                            // A title arrives after the last drain but before
+                            // the writer commits to a paste or an Enter.
+                            send(b"\x1b]0;waiting ");
+                            send(b"1\x07");
+                            match case {
+                                "editor" => send(b"\x1b[4;3Hnew text"),
+                                "dialog" => {
+                                    send(vapor_vt::samples::CLAUDE_FOLDER_QUESTION.as_bytes());
+                                    send(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+                                }
+                                "mode" => send(b"\x1b[?2004h"),
+                                _ => {}
+                            }
+                        }
+                        false
+                    },
+                )
+                .unwrap();
+            assert!(injected.get() > 0, "{typed} {case}");
+            let sent = matches!(case, "title" | "burst");
+            let text = written.text();
+            assert_eq!(
+                text.matches(line).count(),
+                usize::from(typed || sent),
+                "{case} {outcome:?}"
+            );
+            assert_eq!(
+                text.matches('\r').count(),
+                usize::from(sent),
+                "{case} {outcome:?}"
+            );
+            assert_eq!(
+                pty.enters_written.get(),
+                u64::from(sent),
+                "{case} {outcome:?}"
+            );
+        }
+    }
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_rollout_check_rejects_an_old_worker_after_changing_files_or_appending() {
+    use std::io::Write as _;
+    let dir = unique_temp_dir("rollout-validation");
+    let a = dir.join("first.jsonl");
+    let b = dir.join("second.jsonl");
+    let old = r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"old","last_agent_message":"Earlier."}}"#;
+    let history = |id: &str| {
+        format!(
+            "{old}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(DEFAULT_TAIL_BYTES)}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"latest","last_agent_message":"Earlier."}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Check it."}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Earlier."}}),
+        )
+    };
+    std::fs::write(&a, history("new")).unwrap();
+    std::fs::write(&b, history("old")).unwrap();
+    let (wake, receiver) = mpsc::channel();
+    let done = || {
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(PtyEvent::Wake)
+        ))
+    };
+    let mut validation = RolloutValidation::default();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    // The reader of B must reject an in-flight result from A,
+    // including a reply with the same text and timestamp.
+    assert!(matches!(
+        validation.completed(&b, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    assert!(matches!(
+        validation.completed(&b, &wake),
+        CompletedTurnRead::NotCompleted
+    ));
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Found(_)
+    ));
+    // No second scan for an unchanged file. Discard the previous
+    // decision as soon as another write starts, even mid-record.
+    let mut file = std::fs::OpenOptions::new().append(true).open(&a).unwrap();
+    writeln!(
+        file,
+        "{}",
+        serde_json::json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"old"}})
+    )
+    .unwrap();
+    file.write_all(old.as_bytes()).unwrap();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::NotCompleted
+    ));
+    file.write_all(b"\n").unwrap();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::Pending
+    ));
+    done();
+    assert!(matches!(
+        validation.completed(&a, &wake),
+        CompletedTurnRead::NotCompleted
+    ));
+}

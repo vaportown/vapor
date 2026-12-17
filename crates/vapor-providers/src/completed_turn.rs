@@ -601,6 +601,7 @@ pub struct TurnTail {
     records: String,
     start_known: bool,
     clipped_codex: Option<crate::codex::Revision>,
+    local: std::sync::OnceLock<crate::codex::RolloutCheck>,
 }
 
 impl TurnTail {
@@ -612,11 +613,16 @@ impl TurnTail {
     /// A complete turn start is necessary for a retry or follow-up. Readers
     /// still check the last line and the client's completion marker.
     pub fn for_automation(&self) -> Option<&str> {
-        let mut check = crate::codex::RolloutCheck::default();
-        if let Some(revision) = &self.clipped_codex {
-            check.refresh(&revision.path).ok()?;
-        }
-        match self.checked(&check) {
+        let check = self.local.get_or_init(|| {
+            let mut check = crate::codex::RolloutCheck::default();
+            if let Some(revision) = &self.clipped_codex {
+                // A failed read leaves an empty check. This snapshot
+                // cannot authorize work. The next read gets a new one.
+                let _ = check.refresh(&revision.path);
+            }
+            check
+        });
+        match self.checked(check) {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => None,
         }
@@ -624,16 +630,14 @@ impl TurnTail {
 
     /// The terminal reader can perform the first scan off its input loop.
     /// Pending evidence can never authorize a review, retry or receipt.
-    pub fn checked(&self, check: &crate::codex::RolloutCheck) -> std::task::Poll<Option<&str>> {
-        use std::task::Poll;
+    pub fn checked<'a>(
+        &'a self,
+        check: &'a crate::codex::RolloutCheck,
+    ) -> std::task::Poll<Option<&'a str>> {
         if let Some(revision) = &self.clipped_codex {
-            match check.current(revision, &self.records) {
-                None => return Poll::Pending,
-                Some(false) => return Poll::Ready(None),
-                Some(true) => {}
-            }
+            return check.current(revision);
         }
-        Poll::Ready(self.start_known.then_some(&self.records))
+        std::task::Poll::Ready(self.start_known.then_some(&self.records))
     }
 }
 
@@ -663,7 +667,8 @@ pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<Tu
         Ok(TurnTail {
             records,
             start_known,
-            clipped_codex: original.filter(|_| !from_start && start_known),
+            clipped_codex: original.filter(|_| !from_start),
+            local: std::sync::OnceLock::new(),
         })
     };
     let tail = read(DEFAULT_TAIL_BYTES)?;
@@ -1723,6 +1728,112 @@ mod tests {
         // take a newer request as its own.
         assert!(!known(&[end("a"), end("b")]));
         assert!(known(&[end("a"), start("b")]));
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn large_outputs_preserve_the_whole_exchange_for_review() {
+        let path =
+            std::env::temp_dir().join(format!("vapor-context-{}.jsonl", rand::random::<u64>()));
+        fs::File::create_new(&path).unwrap();
+        let start =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}});
+        let finish = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Ready."}});
+        let user = |text: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":"Which target?"}]}}});
+        let reply = user(&format!(
+            "<send_user_message_question_reply>{}</send_user_message_question_reply>",
+            json!([{"questionItemId":json!(["request_user_input_async","ask",0]).to_string(),"question":"Which target?","answer":"Desktop"}])
+        ));
+        let native = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c","arguments":{"questions":[{"id":"ok","question":"Publish?"}]}}});
+        let answer = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":{"answers":{"ok":{"answers":["Do not publish."]}}}}});
+        let work = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CollabAgentToolCall","agents_states":{"worker":{"status":"running"}}}}});
+        let request = user("Check both builds.");
+        for (size, count) in [
+            (DEFAULT_TAIL_BYTES, 1),
+            (EXPANDED_TAIL_BYTES, 1),
+            (DEFAULT_TAIL_BYTES, 6),
+        ] {
+            let filler = lines(&[json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"build","output":"x".repeat(size)}})]).repeat(count);
+            let read = |prefix: &[Value], suffix: &[Value]| {
+                let log = lines(prefix) + &filler + &lines(suffix);
+                fs::write(&path, &log).unwrap();
+                read_completed_turn(ProviderKind::Codex, &path)
+                    .unwrap_or_else(|| panic!("valid input lost after {count} × {size} bytes"))
+            };
+            let turn = read(
+                &[start("a"), request.clone(), ask.clone()],
+                &[finish("a"), start("b"), reply.clone(), finish("b")],
+            );
+            assert_eq!(turn.user_prompt.as_deref(), Some("Check both builds."));
+            assert!(!turn.has_pending_question);
+            assert_eq!(
+                turn.recent_turns
+                    .iter()
+                    .filter(|t| t.text.contains("Desktop"))
+                    .count(),
+                1
+            );
+
+            let prefix = [
+                finish("prev"),
+                start("a"),
+                request.clone(),
+                native.clone(),
+                answer.clone(),
+            ];
+            let suffix = [finish("prev"), start("a"), request.clone(), finish("a")];
+            let turn = read(&prefix, &suffix);
+            assert_eq!(turn.user_prompt.as_deref(), Some("Check both builds."));
+            assert_eq!(
+                turn.recent_turns
+                    .iter()
+                    .filter(|t| t.text.contains("Do not publish."))
+                    .count(),
+                1
+            );
+            let mut working = prefix.to_vec();
+            working.push(work.clone());
+            assert!(read(&working, &suffix).has_active_background);
+            let open = read(&prefix[..4], &suffix);
+            assert!(open.has_pending_question);
+
+            let valid = read(&[start("a"), request.clone()], &[finish("a")]);
+            assert_eq!(valid.user_prompt.as_deref(), Some("Check both builds."));
+            assert!(!valid.has_pending_question && !valid.has_active_background);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_long_rollout_cannot_make_an_evicted_completion_new_again() {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("vapor-old-id-{}.jsonl", rand::random::<u64>()));
+        let mut file = std::io::BufWriter::new(fs::File::create_new(&path).unwrap());
+        let finish = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Old."}});
+        let start =
+            |id: &str| json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":id}});
+        let user = json!({"type":"event_msg","payload":{"type":"user_message","message":"Check both builds."}});
+        writeln!(file, "{user}\n{}", finish("old")).unwrap();
+        for i in 0..32_768 {
+            writeln!(file, "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"{i}\"}}}}").unwrap();
+        }
+        writeln!(file, "{}\n{user}\n{}", start("old"), finish("old")).unwrap();
+        file.flush().unwrap();
+        assert!(read_completed_turn(ProviderKind::Codex, &path).is_none());
+        writeln!(file, "{}\n{user}\n{}", start("fresh"), finish("fresh")).unwrap();
+        file.flush().unwrap();
+        drop(file);
+        assert_eq!(
+            read_completed_turn(ProviderKind::Codex, &path)
+                .unwrap()
+                .user_prompt
+                .as_deref(),
+            Some("Check both builds.")
+        );
+        fs::remove_file(path).unwrap();
     }
 
     // spec[verify session.rotation.at-limit]

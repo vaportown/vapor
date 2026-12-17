@@ -5,11 +5,13 @@
 //! or a silent loss. This check has no write access to the replacement.
 
 use super::{
-    CompletedTurnRead, FailureReader, LivePty, Pace, PendingHandoff, PromptDelivery,
-    RecoveryOutcome, ScreenView, SessionActivity, at_work,
+    CompletedTurnRead, FailureReader, LivePty, Pace, PendingHandoff, PromptDelivery, ProviderKind,
+    PtyEvent, RecoveryOutcome, ScreenView, SessionActivity, at_work, codex, codex_completed_turn,
     health::{RecoveryWatch, Switch, SwitchReceipt},
-    is_limit_state, offers_paid_usage, typed_input, unix_ms,
+    is_limit_state, offers_paid_usage, read_turn_tail, typed_input, unix_ms,
 };
+use std::path::Path;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Changes to the notice owned by this check. No other hold can be cleared.
@@ -205,5 +207,66 @@ impl PendingHandoff {
             return Notice::Show;
         }
         Notice::Unchanged
+    }
+}
+
+/// Only one scan at a time. Keep reads of a long rollout off the PTY
+/// input loop. Recheck the active file and its current revision on wake,
+/// even if the client has not drawn another frame.
+#[derive(Default)]
+pub(super) struct RolloutValidation {
+    checked: codex::RolloutCheck,
+    pending: Option<mpsc::Receiver<std::io::Result<codex::RolloutCheck>>>,
+}
+
+impl RolloutValidation {
+    pub(super) fn completed(
+        &mut self,
+        path: &Path,
+        wake: &mpsc::Sender<PtyEvent>,
+    ) -> CompletedTurnRead {
+        use std::task::Poll;
+        let Ok(window) = read_turn_tail(ProviderKind::Codex, path) else {
+            return CompletedTurnRead::NotCompleted;
+        };
+        if !window.records().ends_with('\n') {
+            return CompletedTurnRead::NotCompleted;
+        }
+        if let Some(scan) = &self.pending {
+            match scan.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,
+                Ok(Ok(checked)) => self.checked = checked,
+                _ => {
+                    self.pending = None;
+                    return CompletedTurnRead::NotCompleted;
+                }
+            }
+            self.pending = None;
+        }
+        match window.checked(&self.checked) {
+            Poll::Ready(tail) => match tail.and_then(codex_completed_turn) {
+                Some(turn) => CompletedTurnRead::Found(turn),
+                None => CompletedTurnRead::NotCompleted,
+            },
+            Poll::Pending => {
+                let (tx, rx) = mpsc::sync_channel(1);
+                let path = path.to_owned();
+                let wake = wake.clone();
+                let mut checked = std::mem::take(&mut self.checked);
+                let scan = std::thread::Builder::new()
+                    .name("vapor-turn-history".into())
+                    .spawn(move || {
+                        let result = checked.refresh(&path).map(|()| checked);
+                        if tx.send(result).is_ok() {
+                            let _ = wake.send(PtyEvent::Wake);
+                        }
+                    });
+                if scan.is_err() {
+                    return CompletedTurnRead::NotCompleted;
+                }
+                self.pending = Some(rx);
+                CompletedTurnRead::Pending
+            }
+        }
     }
 }

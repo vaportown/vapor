@@ -275,9 +275,37 @@
     },
     "health.recovery-full-history": {
       "path": "crates/vapor-providers/src/codex.rs",
-      "before": "!checked.history.completions.disputed",
-      "after": "true",
+      "before": "if history.completions.disputed\n",
+      "after": "if false\n",
       "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-title-before-enter": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "if !unread || Instant::now() >= deadline {",
+      "after": "if true {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-output-row": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "!turns.forms.expects_output(&row[\"payload\"])",
+      "after": "true",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.remember-older-completions": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.older.remember(&oldest);",
+      "after": "let _ = oldest;",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.retain-carried-question": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "!self.forms.carrying_question()",
+      "after": "true",
+      "expect": ["rotation.handoff"],
       "expectBroken": []
     },
     "health.recovery-checked-prefix": {
@@ -288,7 +316,7 @@
       "expectBroken": []
     },
     "health.recovery-check-in-flight": {
-      "path": "crates/vapor/src/swap.rs",
+      "path": "crates/vapor/src/swap/delivery.rs",
       "before": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,",
       "after": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::NotCompleted,",
       "expect": ["health.recovery"],
@@ -2076,13 +2104,13 @@
     "release.arm-guide": {
       "kind": "document",
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.5 | 24.25 |",
+      "before": "| Linux ARM64 (musl) | 17.75 | 24.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 22.75 |",
       "expect": ["release.archive"]
     },
     "release.arm-budget": {
       "path": "budgets.json",
-      "before": "\"imageMiB\": 17.5",
+      "before": "\"imageMiB\": 17.75",
       "after": "\"imageMiB\": 15.5",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]
@@ -8512,7 +8540,7 @@
     },
     "release.runtime-table": {
       "path": "docs/mission-delivery.md",
-      "before": "| Linux ARM64 (musl) | 17.5 | 24.25 |",
+      "before": "| Linux ARM64 (musl) | 17.75 | 24.25 |",
       "after": "| Linux ARM64 (musl) | 15 | 21.5 |",
       "expect": ["release.archive"],
       "kind": "document"

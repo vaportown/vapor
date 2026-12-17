@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Compared the wrapper, local Health and comparison rules. An exact receipt after 94 seconds corrected a single attempt. Unrelated work, a panel, input or a policy change prevented automatic follow-up. Verified one review and one follow-up after the late receipt. Tested an open question with identical request and answer text, an old worker after a file change, a partial row and a rewrite in the middle of a growing log. They withheld review. A fresh turn recovered. Checked both capture settings and the absence of conversation markers in Health.",
-    "fingerprint": "6e3e903e7ef17195a1645d4559038db2d379c314bb96223ff99c8e3bdb62a9b2"
+    "evidence": "Checked local Health against handoff and review outcomes. An exact receipt at 94 seconds corrected one miss. One follow-up reached the terminal. A different reply did not confirm it. Exercised retry, person input, policy changes, a stale reader, a partial row, an in-place rewrite, oversized choices and a replay after 32768 later completions. At both the paste and Enter, a title could finish without repeating a write. A dialog or draft change stopped delivery. Confirmed the absence of conversation text in Health and tested capture off.",
+    "fingerprint": "106a941d482ab3bcc151a3b13708f77093b0febfc140a724c84674926494d0bd"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked all four releaseTargets against the guide and the separate 6.25 MiB Trail limit. CI run 49997020353 measured 30675328 bytes for the Linux x86-64 musl executables. The prescribed sync set their ceiling to 29.5 MiB. Main includes the GNU and ARM64 Linux adjustments. Ran cargo test -p vapor --test release_limits and traced package-only and full archive tests through runtime-sizes.py. All four exact fits passed and twelve independent one-byte excesses failed.",
-    "fingerprint": "8c6f663cabc2340a7c89f3a460a445578ef180a77096636ba648aed71b4514e8"
+    "evidence": "Checked four targets against the guide and separate 6.25 MiB Trail limit. The size sync used 30675328 installed bytes for x86-64 musl in CI run 49997020353 and a 18383192-byte ARM64 musl image in run 50001210317. The two limits are 29.5 and 17.75 MiB. Verified the release table, the installed helpers and both archive modes. All four exact fits passed and twelve independent one-byte excesses failed.",
+    "fingerprint": "a66da423cc24ba56f0664b8ca17053dfd2459d71a4f85a983c6e8dedae910e38"
   },
   "release.shares": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Read the staging and provider paths against the guide, caption and table. Replayed native and asynchronous forms in both log orders, with partial, conflicting and marked replies, and 24 choices in 20 entries. Only a newly answered question could restore the request. Replayed old starts, requests, separate final messages and completions beyond 512 KiB and 2 MiB. The new request and last supported answer survived without an extra review. Confirmed the separate Codex watermark, the switch to Claude Code without a staged copy and the Antigravity limit of 80 rows without its log.",
-    "fingerprint": "7b5cf3b4e19e8b0d57dc0aaf720540242d6b57751bed240d14b84799b9147ea1"
+    "evidence": "Compared the staging code, guide, caption and limits. Replayed native and asynchronous forms, marked or conflicting replies, 24 choices in 20 entries, a repeated first choice and a new second answer. After a single output over 2 MiB and multiple smaller results, the reviewer kept the request and choices once. An unanswered question or running worker still prevented follow-up. A replay after a newer request preserved the last supported answer. Confirmed the Codex watermark, no staged copy for Claude Code and the Antigravity limit of 80 rows without the log.",
+    "fingerprint": "1e86e328402660d3ad08de8d496d40ef2b1cbb5fe4168c9516003572fb30d661"
   },
   "rotation.opus": {
     "assessment": "supported",

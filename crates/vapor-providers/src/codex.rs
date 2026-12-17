@@ -160,30 +160,104 @@ fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
     Ok(turns)
 }
 
+// Keep a bounded sequence of whole records for decision readers. It
+// may start only at the beginning of the file or at a real, independent
+// exchange identified by the streaming reader. A replayed start or a
+// carried form cannot move this boundary.
+#[derive(Default)]
+struct ReviewWindow {
+    records: String,
+    boundary: usize,
+    incomplete: bool,
+}
+
+impl ReviewWindow {
+    fn invalidate(&mut self) {
+        self.records.clear();
+        self.boundary = 0;
+        self.incomplete = true;
+    }
+
+    fn append(&mut self, line: &str, independent: bool) {
+        if independent {
+            self.boundary = self.records.len();
+            self.incomplete = false;
+        }
+        if self.incomplete {
+            return;
+        }
+        if self.records.len() + line.len() > RECORD_LIMIT && self.boundary > 0 {
+            self.records.drain(..self.boundary);
+            self.boundary = 0;
+        }
+        if self.records.len() + line.len() > RECORD_LIMIT {
+            self.invalidate();
+            return;
+        }
+        self.records.push_str(line);
+    }
+}
+
+const RECORD_LIMIT: usize = 2 * 1024 * 1024;
+
 fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Read};
-    const RECORD_LIMIT: u64 = 2 * 1024 * 1024;
+    // An ordinary tool result can be much bigger than the decision
+    // window. Read one bounded row at a time and keep the activity and
+    // timestamp, never its bulk output. Question results stay intact.
+    let limit = if turns.review.is_some() {
+        8 * RECORD_LIMIT
+    } else {
+        RECORD_LIMIT
+    };
     let mut reader = BufReader::new(input);
     let mut line = Vec::new();
     loop {
         line.clear();
         if reader
             .by_ref()
-            .take(RECORD_LIMIT + 1)
+            .take(limit as u64 + 1)
             .read_until(b'\n', &mut line)?
             == 0
         {
             break;
         }
-        if line.len() as u64 > RECORD_LIMIT {
+        if line.len() > limit {
             if !line.ends_with(b"\n") {
                 reader.skip_until(b'\n')?;
             }
+            if let Some(window) = &mut turns.review {
+                window.invalidate();
+            }
             continue;
         }
-        if let Ok(record) = serde_json::from_slice(&line) {
-            turns.record(&record);
+        let Ok(mut row) = serde_json::from_slice::<Value>(&line) else {
+            if !line.iter().all(u8::is_ascii_whitespace)
+                && let Some(window) = &mut turns.review
+            {
+                window.invalidate();
+            }
+            continue;
+        };
+        let ordinary_output = turns.review.is_some()
+            && row["type"] == "response_item"
+            && row["payload"]["type"] == "function_call_output"
+            && !turns.forms.expects_output(&row["payload"]);
+        if ordinary_output {
+            row["payload"]["output"] = Value::Null;
+            line.clear();
+            serde_json::to_writer(&mut line, &row)?;
+            line.push(b'\n');
         }
+        if line.len() > RECORD_LIMIT {
+            if let Some(window) = &mut turns.review {
+                window.invalidate();
+            }
+            continue;
+        }
+        let text = std::str::from_utf8(&line)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        turns.record_line(&row, text);
     }
     Ok(())
 }
@@ -224,15 +298,26 @@ struct CheckedRollout {
 }
 
 impl RolloutCheck {
-    pub(crate) fn current(&self, revision: &Revision, tail: &str) -> Option<bool> {
-        let checked = self
+    pub(crate) fn current(&self, revision: &Revision) -> std::task::Poll<Option<&str>> {
+        use std::task::Poll;
+        let Some(checked) = self
             .checked
             .as_ref()
-            .filter(|old| old.revision == *revision)?;
-        Some(
-            !checked.history.completions.disputed
-                && (!checked.history.forms.pending() || turn_status(tail).has_pending_question),
-        )
+            .filter(|old| old.revision == *revision)
+        else {
+            return Poll::Pending;
+        };
+        let history = &checked.history;
+        let Some(window) = &history.review else {
+            return Poll::Ready(None);
+        };
+        if history.completions.disputed
+            || window.incomplete
+            || (history.forms.pending() && !turn_status(&window.records).has_pending_question)
+        {
+            return Poll::Ready(None);
+        }
+        Poll::Ready(Some(&window.records))
     }
 
     /// Reuse parsed history only if the entire previous prefix is
@@ -262,7 +347,9 @@ impl RolloutCheck {
             _ => {
                 file.rewind()?;
                 digest.reset();
-                (CodexHistory::new(0), 0)
+                let mut history = CodexHistory::new(0);
+                history.review = Some(ReviewWindow::default());
+                (history, 0)
             }
         };
         let mut input = CheckedInput {
@@ -323,6 +410,7 @@ struct CodexHistory {
     interrupted: bool,
     unlabelled: Option<PublicTurn>,
     provisional: Option<PublicTurn>,
+    review: Option<ReviewWindow>,
     forms: turn_status::Forms,
     completions: turn_status::Completions,
 }
@@ -338,6 +426,7 @@ impl CodexHistory {
             interrupted: false,
             unlabelled: None,
             provisional: None,
+            review: None,
             forms: turn_status::Forms::default(),
             completions: turn_status::Completions::default(),
         }
@@ -355,10 +444,21 @@ impl CodexHistory {
     }
 
     fn record(&mut self, record: &Value) {
+        self.record_line(record, "");
+    }
+
+    fn record_line(&mut self, record: &Value, line: &str) {
         let item = record.get("payload").unwrap_or(record);
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
         if !self.completions.observe(record, self.turn_id.as_deref()) {
+            // Disputed rows do not belong to the active turn. An
+            // immediate repeated start still fences an idle receipt.
+            if !self.completions.disputed
+                && let Some(window) = &mut self.review
+            {
+                window.append(line, false);
+            }
             if end {
                 self.provisional = None;
                 self.unlabelled = None;
@@ -377,6 +477,13 @@ impl CodexHistory {
         }
         self.public
             .add_replies(self.forms.observe(record, self.turn_id.as_deref()));
+        if let Some(window) = &mut self.review {
+            let start = record["type"] == "event_msg"
+                && matches!(kind, Some("task_started" | "turn_started"));
+            let independent =
+                (start && !self.forms.carrying_question()) || (self.completed && request);
+            window.append(line, independent);
+        }
         let repeated_end = end && same_turn(self.turn_id.as_deref(), item);
         if matches!(kind, Some("task_started" | "turn_started"))
             || (end && self.completed && !repeated_end)
@@ -1017,7 +1124,10 @@ mod tests {
                 .unwrap();
         };
         let mut check = RolloutCheck::default();
-        let current = |state: &RolloutCheck| state.current(&Revision::read(&path).unwrap(), "");
+        let current = |state: &RolloutCheck| match state.current(&Revision::read(&path).unwrap()) {
+            std::task::Poll::Ready(rows) => Some(rows.is_some()),
+            std::task::Poll::Pending => None,
+        };
         let start = |id: &str| {
             format!(
                 "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_started\",\"turn_id\":\"{id}\"}}}}\n"

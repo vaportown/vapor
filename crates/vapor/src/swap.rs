@@ -10,7 +10,7 @@ mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
 pub(crate) mod health;
-use delivery::{DeliveryCheck, Notice as HandoffNotice};
+use delivery::{DeliveryCheck, Notice as HandoffNotice, RolloutValidation};
 mod program_status;
 use program_status::ReportedStatuses;
 
@@ -2290,10 +2290,9 @@ impl LivePty {
                 && pty.report_epoch == status_before
                 && pty.modes.bracketed_paste == paste_before
         };
-        if !self
-            .send_keys_if(&typed, || !person_typed())
-            .map_err(|e| format!("failed to write prompt to PTY: {e}"))?
-        {
+        if !self.write_handoff_part(&typed, host_out, answer_query, step * 3, |_| {
+            !person_typed()
+        })? {
             if person_typed() {
                 return Ok(PromptDelivery::PersonTook { typed: false });
             }
@@ -2356,12 +2355,9 @@ impl LivePty {
             if !unchanged_editor && !self.shows_prompt(&collapsed) {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }
-            if !self
-                .send_turn_if(b"\r", || {
-                    (attempt == 1 || self.may_retry_first_echo()) && !person_typed()
-                })
-                .map_err(|e| format!("failed to send prompt to PTY: {e}"))?
-            {
+            if !self.write_handoff_part(b"\r", host_out, answer_query, step * 3, |pty| {
+                (attempt == 1 || pty.may_retry_first_echo()) && !person_typed()
+            })? {
                 if person_typed() {
                     return Ok(PromptDelivery::PersonTook { typed: true });
                 }
@@ -4296,7 +4292,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .filter(|_| active.provider == ProviderKind::Codex)
                     .map(|w| w.records());
                 let mut completed = match active.provider {
-                    ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),
+                    ProviderKind::Codex => turn.or(codex_tail).and_then(codex_completed_turn),
                     ProviderKind::Claude => {
                         turn.and_then(vapor_providers::completed_turn::claude_completed_turn)
                     }
@@ -4383,8 +4379,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     completed = Some(source);
                     stage::HandoffAction::Recap
                 } else if advisory_only
-                    || codex_tail
-                        .is_some_and(|tail| vapor_providers::codex::turn_status(tail).waiting())
+                    || (active.provider == ProviderKind::Codex
+                        && turn.is_some_and(|tail| {
+                            vapor_providers::codex::turn_status(tail).waiting()
+                        }))
                     || completed.is_some()
                     || !self.config.auto_continue
                     || (active.provider == ProviderKind::Antigravity
@@ -8009,63 +8007,6 @@ enum CompletedTurnRead {
     Pending,
     NotCompleted,
     NoTranscript,
-}
-
-/// Only one scan at a time. Keep reads of a long rollout off the PTY
-/// input loop. Recheck the active file and its current revision on wake,
-/// even if the client has not drawn another frame.
-#[derive(Default)]
-struct RolloutValidation {
-    checked: codex::RolloutCheck,
-    pending: Option<mpsc::Receiver<std::io::Result<codex::RolloutCheck>>>,
-}
-
-impl RolloutValidation {
-    fn completed(&mut self, path: &Path, wake: &mpsc::Sender<PtyEvent>) -> CompletedTurnRead {
-        use std::task::Poll;
-        let Ok(window) = read_turn_tail(ProviderKind::Codex, path) else {
-            return CompletedTurnRead::NotCompleted;
-        };
-        if !window.records().ends_with('\n') {
-            return CompletedTurnRead::NotCompleted;
-        }
-        if let Some(scan) = &self.pending {
-            match scan.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,
-                Ok(Ok(checked)) => self.checked = checked,
-                _ => {
-                    self.pending = None;
-                    return CompletedTurnRead::NotCompleted;
-                }
-            }
-            self.pending = None;
-        }
-        match window.checked(&self.checked) {
-            Poll::Ready(tail) => match tail.and_then(codex_completed_turn) {
-                Some(turn) => CompletedTurnRead::Found(turn),
-                None => CompletedTurnRead::NotCompleted,
-            },
-            Poll::Pending => {
-                let (tx, rx) = mpsc::sync_channel(1);
-                let path = path.to_owned();
-                let wake = wake.clone();
-                let mut checked = std::mem::take(&mut self.checked);
-                let scan = std::thread::Builder::new()
-                    .name("vapor-turn-history".into())
-                    .spawn(move || {
-                        let result = checked.refresh(&path).map(|()| checked);
-                        if tx.send(result).is_ok() {
-                            let _ = wake.send(PtyEvent::Wake);
-                        }
-                    });
-                if scan.is_err() {
-                    return CompletedTurnRead::NotCompleted;
-                }
-                self.pending = Some(rx);
-                CompletedTurnRead::Pending
-            }
-        }
-    }
 }
 
 fn screen_turn_id(screen_tail: &str) -> String {
@@ -18028,80 +17969,6 @@ esac
             agy_brain_dir(&standard),
             Some(PathBuf::from("/Users/dev/.gemini/antigravity-cli/brain"))
         );
-    }
-
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn a_rollout_check_rejects_an_old_worker_after_changing_files_or_appending() {
-        use std::io::Write as _;
-        let dir = unique_temp_dir("rollout-validation");
-        let a = dir.join("first.jsonl");
-        let b = dir.join("second.jsonl");
-        let old = r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"old","last_agent_message":"Earlier."}}"#;
-        let history = |id: &str| {
-            format!(
-                "{old}\n{}\n{}\n{}\n{}\n{}\n",
-                serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(DEFAULT_TAIL_BYTES)}}),
-                serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"latest","last_agent_message":"Earlier."}}),
-                serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}),
-                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Check it."}}),
-                serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Earlier."}}),
-            )
-        };
-        std::fs::write(&a, history("new")).unwrap();
-        std::fs::write(&b, history("old")).unwrap();
-        let (wake, receiver) = mpsc::channel();
-        let done = || {
-            assert!(matches!(
-                receiver.recv_timeout(Duration::from_secs(5)),
-                Ok(PtyEvent::Wake)
-            ))
-        };
-        let mut validation = RolloutValidation::default();
-        assert!(matches!(
-            validation.completed(&a, &wake),
-            CompletedTurnRead::Pending
-        ));
-        done();
-        // The reader of B must reject an in-flight result from A,
-        // including a reply with the same text and timestamp.
-        assert!(matches!(
-            validation.completed(&b, &wake),
-            CompletedTurnRead::Pending
-        ));
-        done();
-        assert!(matches!(
-            validation.completed(&b, &wake),
-            CompletedTurnRead::NotCompleted
-        ));
-        assert!(matches!(
-            validation.completed(&a, &wake),
-            CompletedTurnRead::Pending
-        ));
-        done();
-        assert!(matches!(
-            validation.completed(&a, &wake),
-            CompletedTurnRead::Found(_)
-        ));
-        // No second scan for an unchanged file. Discard the previous
-        // decision as soon as another write starts, even mid-record.
-        let mut file = std::fs::OpenOptions::new().append(true).open(&a).unwrap();
-        writeln!(file, "{}", serde_json::json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"old"}})).unwrap();
-        file.write_all(old.as_bytes()).unwrap();
-        assert!(matches!(
-            validation.completed(&a, &wake),
-            CompletedTurnRead::NotCompleted
-        ));
-        file.write_all(b"\n").unwrap();
-        assert!(matches!(
-            validation.completed(&a, &wake),
-            CompletedTurnRead::Pending
-        ));
-        done();
-        assert!(matches!(
-            validation.completed(&a, &wake),
-            CompletedTurnRead::NotCompleted
-        ));
     }
 
     #[test]

@@ -207,6 +207,16 @@ impl Forms {
         std::mem::take(self).take_replies()
     }
 
+    pub(super) fn carrying_question(&self) -> bool {
+        self.carry
+    }
+
+    pub(super) fn expects_output(&self, item: &Value) -> bool {
+        item["call_id"]
+            .as_str()
+            .is_some_and(|id| self.calls.contains_key(id))
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.carry
             || self.unknown
@@ -373,20 +383,58 @@ struct ClosedTurn {
     request: Option<Fingerprint>,
 }
 
+/// Once an ID leaves the exact window, keep a bounded Bloom filter
+/// of older IDs. A positive hit can withhold a review. A negative hit
+/// must never make a replay eligible again. Allocate only on eviction.
+#[derive(Default)]
+struct OlderIds(Vec<u64>);
+
+impl OlderIds {
+    const WORDS: usize = 1 << 17;
+
+    fn bits(key: &Fingerprint) -> impl Iterator<Item = (usize, u64)> {
+        key.chunks_exact(4).map(|b| {
+            let i = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            (i / 64 % Self::WORDS, 1u64 << (i % 64))
+        })
+    }
+
+    fn contains(&self, key: &Fingerprint) -> bool {
+        !self.0.is_empty() && Self::bits(key).all(|(word, bit)| self.0[word] & bit != 0)
+    }
+
+    fn remember(&mut self, key: &Fingerprint) {
+        if self.0.is_empty() {
+            self.0.resize(Self::WORDS, 0);
+        }
+        for (word, bit) in Self::bits(key) {
+            self.0[word] |= bit;
+        }
+    }
+}
+
 #[derive(Default)]
 struct ClosedTurns {
     by_id: HashMap<Fingerprint, ClosedTurn>,
     order: std::collections::VecDeque<Fingerprint>,
+    older: OlderIds,
 }
 
 impl ClosedTurns {
     fn get(&self, id: &str) -> Option<ClosedTurn> {
-        self.by_id.get(&fingerprint(id)).copied()
+        let key = fingerprint(id);
+        self.by_id
+            .get(&key)
+            .copied()
+            .or_else(|| self.older.contains(&key).then(ClosedTurn::default))
     }
 
     fn insert(&mut self, id: &str, turn: ClosedTurn) -> bool {
         const WINDOW: usize = 32_768;
         let key = fingerprint(id);
+        if self.older.contains(&key) {
+            return false;
+        }
         let std::collections::hash_map::Entry::Vacant(entry) = self.by_id.entry(key) else {
             return false;
         };
@@ -395,6 +443,7 @@ impl ClosedTurns {
         if self.order.len() > WINDOW
             && let Some(oldest) = self.order.pop_front()
         {
+            self.older.remember(&oldest);
             self.by_id.remove(&oldest);
         }
         true

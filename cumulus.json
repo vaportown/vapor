@@ -74,8 +74,8 @@
         {"path": "crates/vapor/src/swap/health.rs", "range": {"start": "impl RecoveryWatch {", "end": "impl Drop for RecoveryWatch {"}},
         {"path": "crates/vapor/src/swap/delivery.rs"},
         {"path": "crates/vapor/src/followup.rs", "range": {"start": "if let Some(PendingPaste {", "end": "// An incomplete repaint has no trustworthy composer. Keep the"}},
-        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "pub(crate) struct Revision {", "end": "/// Keep the current request separate from earlier public history. A"}},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "impl RolloutValidation {", "end": "fn screen_turn_id(screen_tail: &str) -> String {"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "struct ReviewWindow {", "end": "/// Keep the current request separate from earlier public history. A"}},
+        {"path": "crates/vapor/src/swap/limit_input.rs", "range": {"start": "impl LivePty {", "end": "Ok(false)"}},
         {"path": "crates/vapor-providers/src/completed_turn.rs", "range": {"start": "impl TurnTail {", "end": "pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {"}},
         {"path": "crates/vapor-providers/src/codex/turn_status.rs"},
         {"path": "crates/vapor-store/src/local_health/observations.rs", "line": "pub confirmed_late: bool,"},
@@ -1221,7 +1221,7 @@
         {"path": "crates/vapor-providers/src/stage.rs", "range": {"start": "impl HandoffHistory {", "end": "fn answer_index(&self) -> Option<usize> {"}},
         {"path": "crates/vapor-providers/src/claude.rs", "range": {"start": "fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {", "end": "let content = msg.get(\"content\")?;"}},
         {"path": "crates/vapor-providers/src/codex.rs", "line": "const MAX_RECENT_TURNS: usize = 20;"},
-        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "let mut turns = CodexHistory::new(MAX_RECENT_TURNS);", "end": "turns.record(&record);"}},
+        {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "let mut turns = CodexHistory::new(MAX_RECENT_TURNS);", "end": "turns.record_line(&row, text);"}},
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "impl CodexHistory {", "end": "fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {"}},
         {"path": "crates/vapor-providers/src/questions.rs"},
         {"path": "crates/vapor-providers/src/codex/turn_status.rs", "range": {"start": "impl Forms {", "end": "/// Only client records can show a question or background task in progress."}},
@@ -1244,7 +1244,7 @@
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),", "end": ".save(handoff_dir, bundle)"}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "enum AgyStep<'a> {", "end": "Some(AgyStep::Answer) | None => return false,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let mut prompt = action.prompt(cwd, handoff_path, &[]);"},
-        {"path": "crates/vapor-providers/src/codex.rs", "line": "const RECORD_LIMIT: u64 = 2 * 1024 * 1024;"}
+        {"path": "crates/vapor-providers/src/codex.rs", "line": "const RECORD_LIMIT: usize = 2 * 1024 * 1024;"}
       ],
       "targets": [
         {"path": "README.md", "quote": "A handoff can include up to 20 messages", "context": "line"},
@@ -2232,7 +2232,7 @@
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 27.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 21.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 29.5},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 24.25},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 15.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.25},
