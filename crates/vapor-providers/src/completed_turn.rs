@@ -600,6 +600,7 @@ pub fn antigravity_completed_turn(
 pub struct TurnTail {
     records: String,
     start_known: bool,
+    clipped_codex: Option<crate::codex::Revision>,
 }
 
 impl TurnTail {
@@ -611,7 +612,28 @@ impl TurnTail {
     /// A complete turn start is necessary for a retry or follow-up. Readers
     /// still check the last line and the client's completion marker.
     pub fn for_automation(&self) -> Option<&str> {
-        self.start_known.then_some(&self.records)
+        let mut check = crate::codex::RolloutCheck::default();
+        if let Some(revision) = &self.clipped_codex {
+            check.refresh(&revision.path).ok()?;
+        }
+        match self.checked(&check) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// The terminal reader can perform the first scan off its input loop.
+    /// Pending evidence can never authorize a review, retry or receipt.
+    pub fn checked(&self, check: &crate::codex::RolloutCheck) -> std::task::Poll<Option<&str>> {
+        use std::task::Poll;
+        if let Some(revision) = &self.clipped_codex {
+            match check.current(revision, &self.records) {
+                None => return Poll::Pending,
+                Some(false) => return Poll::Ready(None),
+                Some(true) => {}
+            }
+        }
+        Poll::Ready(self.start_known.then_some(&self.records))
     }
 }
 
@@ -621,13 +643,27 @@ impl TurnTail {
 pub fn read_turn_tail(provider: ProviderKind, path: &Path) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
     let read = |size| -> std::io::Result<TurnTail> {
+        let original = if provider == ProviderKind::Codex {
+            Some(crate::codex::Revision::read(path)?)
+        } else {
+            None
+        };
         let (records, from_start) = read_tail_window(path, size)?;
         let start_known = provider == ProviderKind::Antigravity
             || from_start
             || tail_has_boundary(provider, &records);
+        if let Some(revision) = &original
+            && crate::codex::Revision::read(path)? != *revision
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Codex is still writing",
+            ));
+        }
         Ok(TurnTail {
             records,
             start_known,
+            clipped_codex: original.filter(|_| !from_start && start_known),
         })
     };
     let tail = read(DEFAULT_TAIL_BYTES)?;
@@ -1458,6 +1494,18 @@ mod tests {
             json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"Passed."}}),
             json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":"Passed."}}),
         ] {
+            // Some clients repeat the message without a start marker.
+            for extra in [vec![], vec![user("Hold the release.")]] {
+                let delayed = prefix.clone()
+                    + &lines(&extra)
+                    + &lines(&[assistant.clone(), end("a", "Passed.")]);
+                let turns = crate::codex::extract_public_turns(&delayed, 20);
+                assert_eq!(
+                    turns.iter().rfind(|t| t.role == "assistant").unwrap().text,
+                    "Failed."
+                );
+                assert!(codex_completed_turn(&delayed).is_none());
+            }
             for (request, expected) in [
                 ("Test both.", "Test once more."),
                 ("Hold the release.", "Hold the release."),
@@ -1698,6 +1746,28 @@ mod tests {
                 read_completed_turn(ProviderKind::Codex, &path).is_none(),
                 "{size}"
             );
+            // Older IDs can replay their start as well. The previous
+            // completion and matching start are both in the short view.
+            for msg in ["Hold the release.", "Test."] {
+                let repeated = older.clone()
+                    + &lines(&[
+                        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"old"}}),
+                        user(msg),
+                        finish("old"),
+                    ]);
+                fs::write(&path, &repeated).unwrap();
+                assert!(codex_completed_turn(&repeated).is_none());
+                assert!(
+                    read_completed_turn(ProviderKind::Codex, &path).is_none(),
+                    "{size}"
+                );
+                assert!(
+                    read_turn_tail(ProviderKind::Codex, &path)
+                        .unwrap()
+                        .for_automation()
+                        .is_none()
+                );
+            }
             let fresh = older
                 + &lines(&[
                     json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"fresh"}}),

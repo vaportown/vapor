@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked handoff and follow-up readers against local Health and its comparison rules. A delayed 94-second reply confirmed one switch, one late recap, one review and one follow-up. An unrelated reply left the miss. Tested retry, cancellation, oversized choices, unconfirmed delivery and the order of provisional writes. Moved earlier completions outside the 512 KiB and 2 MiB windows. Six hard limits with a delayed replay kept the new request and withheld review. A genuine new start at the same offset permitted the correct answer. Checked both capture settings and the absence of transcript markers in local Health.",
-    "fingerprint": "3f9d89cc0c7952d6bbe9e5ffdb178c34eebbe7a4ca9aaacfe15dde4f02b1a955"
+    "evidence": "Compared the wrapper, local Health and comparison rules. An exact receipt after 94 seconds corrected a single attempt. Unrelated work, a panel, input or a policy change prevented automatic follow-up. Verified one review and one follow-up after the late receipt. Tested an open question with identical request and answer text, an old worker after a file change, a partial row and a rewrite in the middle of a growing log. They withheld review. A fresh turn recovered. Checked both capture settings and the absence of conversation markers in Health.",
+    "fingerprint": "74774ae0e5d84ef9bf28fe12ce7ea1e204781b254274fd39464b3a8a725e8649"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The GNU archive in CI 49992157908 measured 28,056,064 bytes for the runtime and plugin host. The combined limit is now 27 MiB. Checked every row and the 6.25 MiB Trail limit against runtime-sizes.py and both archive test paths. On all four targets, hard-linked commands with a separate plugin host passed at each cap and failed one byte above the image, combined, or Trail limit. Both release_limits tests passed.",
-    "fingerprint": "ef40b27e9b4e38c7715d3b9fda4df1dd85662f946d437b605076e2f13b0564f0"
+    "evidence": "Checked all four releaseTargets against the guide and the separate 6.25 MiB Trail limit. CI run 49997020353 measured 30675328 bytes for the Linux x86-64 musl executables. The prescribed sync set their ceiling to 29.5 MiB. Main includes the GNU and ARM64 Linux adjustments. Ran cargo test -p vapor --test release_limits and traced package-only and full archive tests through runtime-sizes.py. All four exact fits passed and twelve independent one-byte excesses failed.",
+    "fingerprint": "8c6f663cabc2340a7c89f3a460a445578ef180a77096636ba648aed71b4514e8"
   },
   "release.shares": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Read the staging and provider paths against the guide, caption and table. Replayed Codex and Claude Code forms in both log orders, including incomplete, conflicting and marked replies and 24 choices in 20 entries. An echoed first choice on a later turn still let the second choice reach review once. Replayed the start, request, assistant message and completion of an old turn. The public answer did not change. A new instruction inside that replay survived. A status-only completion did not inherit old choices. Confirmed the separate Codex watermark, the switch to Claude Code without a staged copy and the Antigravity limit of 80 rows without its log.",
-    "fingerprint": "6139bfa3086d772d81a7b1f63882bcb5e02795ae36b1ccbcd28d78b3dae805dc"
+    "evidence": "Read the staging and provider paths against the guide, caption and table. Replayed native and asynchronous forms in both log orders, with partial, conflicting and marked replies, and 24 choices in 20 entries. Only a newly answered question could restore the task. Replayed old starts, requests, separate final messages and completions beyond 512 KiB and 2 MiB. The new task and last supported answer survived without an extra review. Confirmed the separate Codex watermark, the switch to Claude Code without a staged copy and the Antigravity limit of 80 rows without its log.",
+    "fingerprint": "7b5cf3b4e19e8b0d57dc0aaf720540242d6b57751bed240d14b84799b9147ea1"
   },
   "rotation.opus": {
     "assessment": "supported",

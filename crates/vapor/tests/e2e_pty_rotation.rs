@@ -6445,6 +6445,11 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_never_reviews_a_replayed_question_with_matching_text() {
+        check_warning_recap(Replacement::IdenticalTurn);
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_codex_warning_keeps_the_first_answer_at_a_hard_limit_after_a_disputed_replay() {
         check_warning_recap(Replacement::Disputed);
     }
@@ -6593,6 +6598,7 @@ exit 0
         NativeForm,
         Disputed,
         OldTurn,
+        IdenticalTurn,
         InstantAnswer,
         FirstResponseRefused,
         LateReceipt,
@@ -6625,7 +6631,13 @@ exit 0
         let logged = deferred || matches!(replacement, Replacement::RepaintAfterReceipt);
         let silent = logged || matches!(replacement, Replacement::SilentClear);
         let title = matches!(replacement, Replacement::Title);
-        let old_turn = matches!(replacement, Replacement::OldTurn);
+        let identical = matches!(replacement, Replacement::IdenticalTurn);
+        let old_turn = identical || matches!(replacement, Replacement::OldTurn);
+        let request = if old_turn && !identical {
+            "Hold the release."
+        } else {
+            "Check both builds."
+        };
         let disputed = old_turn || matches!(replacement, Replacement::Disputed);
         let chain = !matches!(
             replacement,
@@ -6634,6 +6646,7 @@ exit 0
                 | Replacement::NativeForm
                 | Replacement::Disputed
                 | Replacement::OldTurn
+                | Replacement::IdenticalTurn
                 | Replacement::Repainting
                 | Replacement::PartialRecord
         ) && !instant
@@ -6705,6 +6718,9 @@ cat >&3 <<EOF
 {{"type":"session_meta","payload":{{"id":"11111111-2222-4333-8444-000000000001","cwd":"{cwd}","source":"cli"}}}}
 {start}
 EOF
+if {identical}; then
+    echo '{{"type":"event_msg","payload":{{"type":"user_message","message":"Check both builds."}}}}' >&3
+fi
 if {old_turn}; then
     echo '{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed. Second build pending."}}}}' >&3
     perl -e 'print qq({{"type":"response_item","payload":{{"type":"function_call_output","output":") . ("x" x 600000) . qq("}}}}\n)' >&3
@@ -6727,11 +6743,14 @@ fi
 if {native}; then
     echo '{{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"source"}}}}' >&3
 fi
+if {identical}; then
+    echo '{{"type":"response_item","payload":{{"type":"function_call","name":"request_user_input","call_id":"open","arguments":{{"questions":[{{"id":"a","question":"Which target?"}}]}}}}}}' >&3
+fi
 if {old_turn}; then
 cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
 {{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"old"}}}}
-{{"type":"event_msg","payload":{{"type":"user_message","message":"Hold the release."}}}}
+{{"type":"event_msg","payload":{{"type":"user_message","message":"{request}"}}}}
 {{"type":"event_msg","payload":{{"type":"agent_message","phase":"final_answer","message":"First build passed. Second build pending."}}}}
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed. Second build pending."}}}}
 EOF
@@ -7105,14 +7124,11 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             assert!(rx.try_iter().next().is_none());
             return;
         }
-        let request = if old_turn {
-            "Hold the release."
-        } else {
-            "Check both builds."
-        };
         assert_eq!(bundle.active_prompt.as_deref(), Some(request));
         let answer_index = if answered_form {
             19
+        } else if identical {
+            3
         } else if old_turn {
             2
         } else {
@@ -7459,6 +7475,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_keeps_native_answers_across_long_progress,
         real_pty_codex_warning_keeps_the_first_answer_at_a_hard_limit_after_a_disputed_replay,
         real_pty_codex_warning_never_attaches_a_clipped_replay_to_a_newer_request,
+        real_pty_codex_warning_never_reviews_a_replayed_question_with_matching_text,
         real_pty_codex_warning_keeps_the_answer_through_a_refused_handoff,
         real_pty_terminated_wrapper_returns_mouse_and_keys_to_the_shell,
         real_pty_failed_client_returns_mouse_and_keys_to_the_shell,

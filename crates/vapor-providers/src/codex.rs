@@ -154,10 +154,16 @@ pub fn extract_public_turns(jsonl: &str, max_turns: usize) -> Vec<PublicTurn> {
 /// Read one record at a time. A long session can occupy hundreds of MiB,
 /// including single tool outputs larger than the public handoff.
 fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
+    let mut turns = CodexHistory::new(MAX_RECENT_TURNS);
+    read_records(&mut turns, fs::File::open(path)?)?;
+    turns.flush_replies();
+    Ok(turns)
+}
+
+fn read_records(turns: &mut CodexHistory, input: impl std::io::Read) -> std::io::Result<()> {
     use std::io::{BufRead, BufReader, Read};
     const RECORD_LIMIT: u64 = 2 * 1024 * 1024;
-    let mut turns = CodexHistory::new(MAX_RECENT_TURNS);
-    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut reader = BufReader::new(input);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -179,8 +185,135 @@ fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
             turns.record(&record);
         }
     }
-    turns.flush_replies();
-    Ok(turns)
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Revision {
+    watermark: vapor_proto::TranscriptWatermark,
+    pub(crate) path: PathBuf,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Revision {
+    pub(crate) fn read(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let (watermark, meta) = crate::stage::watermark_and_metadata(path)?;
+        Ok(Self {
+            watermark,
+            path: path.to_owned(),
+            modified: meta.modified()?,
+            #[cfg(unix)]
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+/// Session-local validation of a clipped Codex read. A repeated ID or a
+/// pending form can precede the first visible record. Advance the same
+/// reader used for the public handoff only over complete, appended rows.
+/// No public transcript or side file is built for this check.
+#[derive(Default)]
+pub struct RolloutCheck {
+    checked: Option<Box<CheckedRollout>>,
+}
+
+struct CheckedRollout {
+    revision: Revision,
+    history: CodexHistory,
+    digest: [u8; 32],
+}
+
+impl RolloutCheck {
+    pub(crate) fn current(&self, revision: &Revision, tail: &str) -> Option<bool> {
+        let checked = self
+            .checked
+            .as_ref()
+            .filter(|old| old.revision == *revision)?;
+        Some(
+            !checked.history.completions.disputed
+                && (!checked.history.forms.pending() || turn_status(tail).has_pending_question),
+        )
+    }
+
+    /// Reuse parsed history only if the entire previous prefix is
+    /// unchanged. A log can be rewritten and regrow between polls.
+    /// Check the bytes off the input loop, parse only the appended rows.
+    pub fn refresh(&mut self, path: &Path) -> std::io::Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek};
+        let previous = self.checked.take();
+        let revision = Revision::read(path)?;
+        let mark = &revision.watermark;
+        let mut file = fs::File::open(path)?;
+        let mut digest = Sha256::new();
+        let (mut history, start) = match previous {
+            Some(old)
+                if old.revision.watermark.inode == mark.inode
+                    && old.revision.path == revision.path
+                    && old.revision.watermark.byte_len < mark.byte_len
+                    && std::io::copy(
+                        &mut (&mut file).take(old.revision.watermark.byte_len),
+                        &mut digest,
+                    )? == old.revision.watermark.byte_len
+                    && digest.clone().finalize()[..] == old.digest =>
+            {
+                (old.history, old.revision.watermark.byte_len)
+            }
+            _ => {
+                file.rewind()?;
+                digest.reset();
+                (CodexHistory::new(0), 0)
+            }
+        };
+        let mut input = CheckedInput {
+            bytes: file.take(mark.byte_len - start),
+            digest,
+            complete: mark.byte_len == 0,
+        };
+        read_records(&mut history, &mut input)?;
+        if !input.complete || input.bytes.limit() != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "incomplete Codex record",
+            ));
+        }
+        if Revision::read(path)? != revision {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Codex is still writing",
+            ));
+        }
+        self.checked = Some(Box::new(CheckedRollout {
+            revision,
+            history,
+            digest: input.digest.finalize().into(),
+        }));
+        Ok(())
+    }
+}
+
+// Include skipped records and raw line boundaries in the digest without
+// allocating a second copy or reading the log twice on the first check.
+struct CheckedInput {
+    bytes: std::io::Take<fs::File>,
+    digest: sha2::Sha256,
+    complete: bool,
+}
+
+impl std::io::Read for CheckedInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let count = self.bytes.read(buf)?;
+        if count > 0 {
+            self.digest.update(&buf[..count]);
+            self.complete = buf[count - 1] == b'\n';
+        }
+        Ok(count)
+    }
 }
 
 /// Keep the current request separate from earlier public history. A
@@ -193,6 +326,7 @@ struct CodexHistory {
     turn_id: Option<String>,
     interrupted: bool,
     unlabelled: Option<PublicTurn>,
+    provisional: Option<PublicTurn>,
     forms: turn_status::Forms,
     completions: turn_status::Completions,
 }
@@ -207,27 +341,46 @@ impl CodexHistory {
             turn_id: None,
             interrupted: false,
             unlabelled: None,
+            provisional: None,
             forms: turn_status::Forms::default(),
             completions: turn_status::Completions::default(),
         }
     }
 
+    fn finish_message(&mut self) {
+        if let Some(turn) = self.provisional.take() {
+            self.public.push(turn, true);
+        }
+    }
+
     fn flush_replies(&mut self) {
+        self.finish_message();
         self.public.add_replies(self.forms.take_replies());
     }
 
     fn record(&mut self, record: &Value) {
         let item = record.get("payload").unwrap_or(record);
+        let kind = item["type"].as_str();
+        let end = matches!(kind, Some("task_complete" | "turn_complete"));
         if !self.completions.observe(record, self.turn_id.as_deref()) {
+            if end {
+                self.provisional = None;
+                self.unlabelled = None;
+            }
             return;
         }
-        if self.completed && turn_status::new_request(record) {
+        // Some clients replay a final message without its start. Only
+        // the end identifies which request it belonged to. A following
+        // request or EOF can also close a message with no end marker.
+        let request = turn_status::new_request(record);
+        if end || matches!(kind, Some("task_started" | "turn_started")) || request {
+            self.finish_message();
+        }
+        if self.completed && request {
             self.turn_id = None;
         }
         self.public
             .add_replies(self.forms.observe(record, self.turn_id.as_deref()));
-        let kind = item["type"].as_str();
-        let end = matches!(kind, Some("task_complete" | "turn_complete"));
         let repeated_end = end && same_turn(self.turn_id.as_deref(), item);
         if matches!(kind, Some("task_started" | "turn_started"))
             || (end && self.completed && !repeated_end)
@@ -303,7 +456,11 @@ impl CodexHistory {
         } else {
             self.last_user_was_item = None;
         }
-        self.public.push(turn, complete);
+        if complete && !end && turn.role == "assistant" {
+            self.provisional = Some(turn);
+        } else {
+            self.public.push(turn, complete);
+        }
     }
 }
 
@@ -847,6 +1004,90 @@ mod tests {
             parse_rollout_latest_refusal(with_refusals).as_deref(),
             Some("Second refusal")
         );
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn rollout_checks_follow_only_complete_appends_and_restart_on_a_rewrite() {
+        use std::io::Write;
+        let dir = unique_temp_dir("validate");
+        let path = dir.join("history.jsonl");
+        let append = |s: &str| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(s.as_bytes())
+                .unwrap();
+        };
+        let mut check = RolloutCheck::default();
+        let current = |state: &RolloutCheck| state.current(&Revision::read(&path).unwrap(), "");
+        let start = |id: &str| {
+            format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_started\",\"turn_id\":\"{id}\"}}}}\n"
+            )
+        };
+        let end = |id: &str| {
+            format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"{id}\",\"last_agent_message\":\"Done.\"}}}}\n"
+            )
+        };
+        let user = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Test.\"}}\n";
+        let again = |id: &str| start(id) + user + &end(id);
+        let filler = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"output\":\"{}\"}}}}\n",
+            "x".repeat(8192)
+        );
+        let prefix = |id: &str| filler.clone() + &again(id) + &filler + &again("last");
+        fs::write(&path, prefix("one")).unwrap();
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+        let replay = again("one");
+        append(&replay[..30]);
+        assert_eq!(current(&check), None);
+        assert!(check.refresh(&path).is_err());
+        assert_eq!(current(&check), None);
+        append(&replay[30..]);
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+        append(&again("next"));
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+
+        // Truncate and regrow the same inode between reads. Even both
+        // ends of the previous prefix match. Only the middle changed.
+        fs::write(
+            &path,
+            prefix("two") + &again("one") + &again("next") + &again("two"),
+        )
+        .unwrap();
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+        fs::write(&path, again("one")).unwrap();
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+        append(&again("one"));
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+
+        let replacement = dir.join("replacement");
+        fs::write(&replacement, again("one") + &again("two")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000))
+            .unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(current(&check), None);
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(true));
+        // A same-length in-place edit changes the verdict again.
+        fs::write(&path, again("two") + &again("two")).unwrap();
+        assert_eq!(current(&check), None);
+        check.refresh(&path).unwrap();
+        assert_eq!(current(&check), Some(false));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

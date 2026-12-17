@@ -179,7 +179,11 @@ impl PendingHandoff {
                 pace.output_quiet
             };
             check.next = now + delay.max(Duration::from_millis(50));
-            if let CompletedTurnRead::Found(turn) = reader.read_completed_turn(active.last_change)
+            let read = reader.read_completed_turn(active.last_change);
+            if matches!(read, CompletedTurnRead::Pending) {
+                check.next = now + pace.output_quiet;
+            }
+            if let CompletedTurnRead::Found(turn) = read
                 && turn.at_ms >= unix_ms(active.started_at)
                 && !turn.assistant_response.trim().is_empty()
                 && turn.user_prompt.as_deref()

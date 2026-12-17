@@ -20,6 +20,13 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///
 /// Refuses symlinks so callers never track or stage a symlinked transcript.
 pub fn capture_watermark(path: &Path) -> io::Result<TranscriptWatermark> {
+    Ok(watermark_and_metadata(path)?.0)
+}
+
+/// Take the identity, length and timestamps from the same stat.
+pub(crate) fn watermark_and_metadata(
+    path: &Path,
+) -> io::Result<(TranscriptWatermark, fs::Metadata)> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -42,11 +49,14 @@ pub fn capture_watermark(path: &Path) -> io::Result<TranscriptWatermark> {
     #[cfg(not(unix))]
     let inode = 0;
 
-    Ok(TranscriptWatermark {
-        path: path.to_string_lossy().into_owned(),
-        inode,
-        byte_len: meta.len(),
-    })
+    Ok((
+        TranscriptWatermark {
+            path: path.to_string_lossy().into_owned(),
+            inode,
+            byte_len: meta.len(),
+        },
+        meta,
+    ))
 }
 
 /// Returns `Ok(true)` iff the file still exists as a regular file with the same

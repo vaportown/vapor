@@ -273,6 +273,41 @@
       "expect": ["health.recovery"],
       "expectBroken": []
     },
+    "health.recovery-full-history": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "!checked.history.completions.disputed",
+      "after": "true",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-checked-prefix": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "digest.clone().finalize()[..] == old.digest",
+      "after": "true",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-check-in-flight": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,",
+      "after": "Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::NotCompleted,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-late-read": {
+      "path": "crates/vapor/src/followup.rs",
+      "before": "until.is_none() && !matches!(result, TurnRead::Pending)",
+      "after": "until.is_none()",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "rotation.handoff-discarded-final": {
+      "path": "crates/vapor-providers/src/codex.rs",
+      "before": "self.provisional = None;",
+      "after": "self.finish_message();",
+      "expect": ["rotation.handoff"],
+      "expectBroken": []
+    },
     "health.recovery-truncated-turn": {
       "path": "crates/vapor-providers/src/completed_turn.rs",
       "before": "self.start_known.then_some(&self.records)",
@@ -8449,7 +8484,7 @@
     },
     "release.musl-total": {
       "path": "budgets.json",
-      "before": "\"executablesMiB\": 29.25",
+      "before": "\"executablesMiB\": 29.5",
       "after": "\"executablesMiB\": 26.0",
       "expect": ["release.archive"],
       "expectBroken": ["release.archive"]

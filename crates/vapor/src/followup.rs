@@ -564,13 +564,16 @@ impl AutoFollowup {
                         && screen_settled
                         && seen.now >= *check_at
                     {
+                        let result = read_turn();
+                        // A background read wakes the PTY when it is done.
+                        // Do not back off as if that read had found nothing.
                         *check_at = seen.now
-                            + if until.is_none() {
+                            + if until.is_none() && !matches!(result, TurnRead::Pending) {
                                 self.pace.idle_recheck
                             } else {
                                 self.pace.enter_delay
                             };
-                        if let TurnRead::Ready(turn) = read_turn()
+                        if let TurnRead::Ready(turn) = result
                             && !turn.from_screen_tail
                             && turn.at_ms >= *sent_ms
                             && turn.user_prompt.as_ref() == Some(&paste.line)
@@ -1881,6 +1884,36 @@ mod tests {
                 ));
                 f.blocked = false;
             }
+            assert!(!af.typing());
+            assert_eq!(af.consecutive_sent(), 1);
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_late_receipt_waits_for_history_without_another_idle_delay_or_enter() {
+        let (mut af, mut frame, _, line) = first_followup_enter();
+        af.pace.idle_recheck = Duration::from_secs(20);
+        let reply = sample_turn("late", frame.seen.now_ms + 31, Some(&line), "Tests passed.");
+        frame.seen.at_empty_prompt = true;
+        for (ms, read, confirmed) in [
+            (30, TurnRead::Pending, false),
+            (10, TurnRead::Ready(reply), true),
+        ] {
+            frame.seen.now += Duration::from_millis(ms);
+            frame.seen.now_ms += ms;
+            assert_eq!(
+                tick_turn(
+                    &mut af,
+                    frame,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    read,
+                    &mut |_| false,
+                ),
+                FollowupAction::Nothing
+            );
+            assert_eq!(af.turn_seen, confirmed);
             assert!(!af.typing());
             assert_eq!(af.consecutive_sent(), 1);
         }

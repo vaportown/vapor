@@ -8011,6 +8011,63 @@ enum CompletedTurnRead {
     NoTranscript,
 }
 
+/// Only one scan at a time. Keep reads of a long rollout off the PTY
+/// input loop. Recheck the active file and its current revision on wake,
+/// even if the client has not drawn another frame.
+#[derive(Default)]
+struct RolloutValidation {
+    checked: codex::RolloutCheck,
+    pending: Option<mpsc::Receiver<std::io::Result<codex::RolloutCheck>>>,
+}
+
+impl RolloutValidation {
+    fn completed(&mut self, path: &Path, wake: &mpsc::Sender<PtyEvent>) -> CompletedTurnRead {
+        use std::task::Poll;
+        let Ok(window) = read_turn_tail(ProviderKind::Codex, path) else {
+            return CompletedTurnRead::NotCompleted;
+        };
+        if !window.records().ends_with('\n') {
+            return CompletedTurnRead::NotCompleted;
+        }
+        if let Some(scan) = &self.pending {
+            match scan.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return CompletedTurnRead::Pending,
+                Ok(Ok(checked)) => self.checked = checked,
+                _ => {
+                    self.pending = None;
+                    return CompletedTurnRead::NotCompleted;
+                }
+            }
+            self.pending = None;
+        }
+        match window.checked(&self.checked) {
+            Poll::Ready(tail) => match tail.and_then(codex_completed_turn) {
+                Some(turn) => CompletedTurnRead::Found(turn),
+                None => CompletedTurnRead::NotCompleted,
+            },
+            Poll::Pending => {
+                let (tx, rx) = mpsc::sync_channel(1);
+                let path = path.to_owned();
+                let wake = wake.clone();
+                let mut checked = std::mem::take(&mut self.checked);
+                let scan = std::thread::Builder::new()
+                    .name("vapor-turn-history".into())
+                    .spawn(move || {
+                        let result = checked.refresh(&path).map(|()| checked);
+                        if tx.send(result).is_ok() {
+                            let _ = wake.send(PtyEvent::Wake);
+                        }
+                    });
+                if scan.is_err() {
+                    return CompletedTurnRead::NotCompleted;
+                }
+                self.pending = Some(rx);
+                CompletedTurnRead::Pending
+            }
+        }
+    }
+}
+
 fn screen_turn_id(screen_tail: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
@@ -8072,6 +8129,7 @@ struct FailureReader {
     probe_finished: Option<Instant>,
     tree_path: Option<PathBuf>,
     last_verified_codex: Option<PathBuf>,
+    validation: RolloutValidation,
     /// The file last parsed, its size and time, and what it held.
     last: Option<(PathBuf, u64, SystemTime, Option<TurnFailure>)>,
 }
@@ -8096,6 +8154,7 @@ impl FailureReader {
             probe_finished: None,
             tree_path: None,
             last_verified_codex: None,
+            validation: RolloutValidation::default(),
             last: None,
         }
     }
@@ -8109,6 +8168,7 @@ impl FailureReader {
             self.probe = None;
             self.tree_path = None;
             self.last_verified_codex = None;
+            self.validation = RolloutValidation::default();
             self.last = None;
         }
         self.native_id = native_id.map(str::to_owned);
@@ -8410,6 +8470,9 @@ impl FailureReader {
                 CompletedTurnRead::NoTranscript
             };
         };
+        if self.provider == ProviderKind::Codex {
+            return self.validation.completed(&path, &self.wake_tx);
+        }
         match read_completed_turn(self.provider, &path) {
             Some(turn) => CompletedTurnRead::Found(turn),
             None => CompletedTurnRead::NotCompleted,
@@ -17880,6 +17943,7 @@ esac
             probe_finished: None,
             tree_path: None,
             last_verified_codex: None,
+            validation: RolloutValidation::default(),
             last: None,
         };
         // An unnamed Claude log and an Antigravity log cannot start a walk.
@@ -17966,6 +18030,80 @@ esac
         );
     }
 
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_rollout_check_rejects_an_old_worker_after_changing_files_or_appending() {
+        use std::io::Write as _;
+        let dir = unique_temp_dir("rollout-validation");
+        let a = dir.join("first.jsonl");
+        let b = dir.join("second.jsonl");
+        let old = r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"old","last_agent_message":"Earlier."}}"#;
+        let history = |id: &str| {
+            format!(
+                "{old}\n{}\n{}\n{}\n{}\n{}\n",
+                serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(DEFAULT_TAIL_BYTES)}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"latest","last_agent_message":"Earlier."}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":id}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"Check it."}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Earlier."}}),
+            )
+        };
+        std::fs::write(&a, history("new")).unwrap();
+        std::fs::write(&b, history("old")).unwrap();
+        let (wake, receiver) = mpsc::channel();
+        let done = || {
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(5)),
+                Ok(PtyEvent::Wake)
+            ))
+        };
+        let mut validation = RolloutValidation::default();
+        assert!(matches!(
+            validation.completed(&a, &wake),
+            CompletedTurnRead::Pending
+        ));
+        done();
+        // The reader of B must reject an in-flight result from A,
+        // including a reply with the same text and timestamp.
+        assert!(matches!(
+            validation.completed(&b, &wake),
+            CompletedTurnRead::Pending
+        ));
+        done();
+        assert!(matches!(
+            validation.completed(&b, &wake),
+            CompletedTurnRead::NotCompleted
+        ));
+        assert!(matches!(
+            validation.completed(&a, &wake),
+            CompletedTurnRead::Pending
+        ));
+        done();
+        assert!(matches!(
+            validation.completed(&a, &wake),
+            CompletedTurnRead::Found(_)
+        ));
+        // No second scan for an unchanged file. Discard the previous
+        // decision as soon as another write starts, even mid-record.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&a).unwrap();
+        writeln!(file, "{}", serde_json::json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"old"}})).unwrap();
+        file.write_all(old.as_bytes()).unwrap();
+        assert!(matches!(
+            validation.completed(&a, &wake),
+            CompletedTurnRead::NotCompleted
+        ));
+        file.write_all(b"\n").unwrap();
+        assert!(matches!(
+            validation.completed(&a, &wake),
+            CompletedTurnRead::Pending
+        ));
+        done();
+        assert!(matches!(
+            validation.completed(&a, &wake),
+            CompletedTurnRead::NotCompleted
+        ));
+    }
+
     #[test]
     fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         let output = Instant::now();
@@ -17985,6 +18123,7 @@ esac
             probe_finished: Some(output),
             tree_path: None,
             last_verified_codex: Some(PathBuf::from("/Users/dev/stale-rollout.jsonl")),
+            validation: RolloutValidation::default(),
             last: None,
         };
         assert!(matches!(
