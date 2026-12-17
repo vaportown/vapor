@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion did not restore it. Older grants skip new prompts. Six private note addresses required a local choice. Accepted session replies and steers still use the same consent checks. The combined host metadata test passed with both feature names.",
-    "fingerprint": "13300b5eb9220562063f8dfa87a564d8510063780e7b805990b51c4c50718ad9"
+    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion did not restore it. Existing grants skip new prompts. Six private note addresses required a local choice. Reviewed the integrated queue guard from #609. Accepted replies and steers require unchanged consent at enqueue and settlement. Pending, cancelled and duplicate operations do not capture.",
+    "fingerprint": "88585fb67a83c9cabf2b8a558b3905db758c308cb8810f4b07ce2bd7ee61980a"
   },
   "messaging.fallback": {
     "assessment": "supported",
@@ -385,9 +385,9 @@
   },
   "mission.replay": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Vapor 0.7.42 adds the limit replay beside the Mission instructions. The mission-lifecycle command matches docs/mission-delivery.md and vlint.journeys.json. I ran it against the debug CLI, daemon, and pinned Trail 0.6.7. The isolated provider completed the restart, answer, grant, and capacity cases.",
-    "fingerprint": "b0a9733eafb82d914d3d796823b45f06c5128cedbdddf9a74a3fec9b60059f42"
+    "date": "2026-12-17",
+    "evidence": "Ran the complete Mission lifecycle script against an isolated packaged daemon, CLI and pinned Trail 0.6.12. It passed the restart, Forum answer, grant, capacity and digest checks. Running the automatic case separately matched the session list, two chapters, original turn and diagram responses used by the terminal replay.",
+    "fingerprint": "b69beb6ba0542b209d0b0eacf9641e7ad4fd09a9b597a52eaff9b18d9cfe5294"
   },
   "mission.result": {
     "assessment": "supported",

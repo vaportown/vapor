@@ -204,7 +204,9 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session terminal-pointer steer-mission` to check the compact view, grid reflow, pointer selection, and Mission reader. The runner executes a shared command once and checks each requested goal against its own steps.
 
-Use the headless `find-session` replay to check F7 steering, a lost receipt, and a refused correction at 32 columns.
+Use the headless `find-session` replay to check F7 steering, a lost receipt, and a refused correction at 32 columns. After queuing a follow-up, press Down to add another. Use Up and Down on receipts, Enter to check one, Ctrl+X to cancel it, and F6 to return to the saved draft. The arrows move the caret while editing.
+
+Build `vapor` and `vapord` on macOS or Linux and run `python3 scripts/test-session-steering.py target/debug`. A private host, a real wrapper and a scripted Codex client check the selected turn, a lost receipt, replacement and an approval. The fixture uses a temporary home and Unix sockets. No login or model is needed.
 
 The `find-session` and `steer-mission` replays cover opening earlier turns, saving attachments, and switching Mission drafts after a lost reply. Both run headlessly with synthetic data.
 
@@ -220,5 +222,6 @@ The `find-session` and `steer-mission` replays cover opening earlier turns, savi
 - Run the signed ejection regression with `cargo test -p vapord --bin vapor-plugin-host ejected::tests`, which edits a synthetic built-in plugin source, syncs the signed bytes to a second store, approves its scopes there, and verifies the rendered slot. Linked daemons publish edits to `bonsai-namer/plugin.ts` or `forum/plugin.ts` on the next sync while keeping signing keys in private local state.
 - Replay `vlint walk steer-mission` to inspect Mission detail, pause, and disconnected states on a compact terminal. Use `edit-draft-with-lens` and `view-plugin-canvas` for the composer and the plugin preview.
 - Replay `vlint walk mission-lifecycle` after building both debug binaries and staging Trail. The journey runs the packaged CLI and daemon with isolated credentials, a synthetic provider, and a temporary socket.
+- Check the generated summaries in `find-session` with `python3 scripts/test-mission-lifecycle.py --case automatic` after staging the same debug binaries. The isolated provider and Unix socket exercise the host responses for the session list, chapters, the original reply and 32 diagrams. The terminal replay retries at 30 columns and checks the last diagram label at 110 columns.
 - Replay `vlint walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
 - After meeting the two CLI prerequisites above, run the pinned command with `walk --all` to check every mapped goal. Distinct captures and steps without images appear separately in `map --summary`.

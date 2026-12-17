@@ -1783,7 +1783,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             inputs.borrow_mut().chat(question,&client,&handle);
                         }
                         Some(TuiAction::SessionInput(request)) => {
-                            inputs.borrow_mut().start(request, &handle);
+                            inputs.borrow_mut().start(request, state, &handle);
                         }
                         Some(TuiAction::Dispatch(prompt)) => {
                             rex_panel
