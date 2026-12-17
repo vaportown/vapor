@@ -70,27 +70,50 @@ jobs:
         run: >-
           cargo test --locked -p vapor-os -p vapor-store -p vapor-tui --lib --
           app_database:: app_file:: local_apps::
-      - name: Build and start the Windows CLI and daemon version commands
+      - name: Stage and extract the Windows terminal preview
         shell: pwsh
         run: |
           cargo build --locked -p vapor -p vapord --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $preview = Join-Path $env:RUNNER_TEMP "Vapor terminal"
+          $archive = Join-Path $env:RUNNER_TEMP "windows-terminal-preview.zip"
+          $files = @(
+            "./target/debug/vapor.exe", "./target/debug/vapord.exe",
+            "./target/debug/vapor-plugin-host.exe", "./LICENSE"
+          )
+          $env:GITHUB_SHA | Set-Content -Encoding ascii ./SOURCE_COMMIT
+          $files += "./SOURCE_COMMIT"
+          Compress-Archive -LiteralPath $files -DestinationPath $archive -CompressionLevel Fastest
+          Expand-Archive -LiteralPath $archive -DestinationPath $preview
           $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($name in @('vapor', 'vapord')) {
             $package = $metadata.packages | Where-Object name -eq $name
-            $output = & ".\target\debug\$name.exe" --version
+            $output = & (Join-Path $preview "$name.exe") --version
             if ($LASTEXITCODE -ne 0 -or $output -ne "$name $($package.version)") {
               throw "The $name executable did not report its workspace version."
             }
             Write-Host $output
           }
+          "PREVIEW_CLI=$(Join-Path $preview 'vapor.exe')" >> $env:GITHUB_ENV
+          "PREVIEW_ARCHIVE=$archive" >> $env:GITHUB_ENV
       - name: Read local host health with the Windows CLI
         run: |
           cargo test --locked -p vapor-os --features host-health --lib host_health
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test-windows-host-health.py ./target/debug/vapor.exe
+          python scripts/test-windows-host-health.py "$env:PREVIEW_CLI"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/test-host-health-record.py ./target/debug/vapor.exe
-      - name: Read an authenticated session with the Windows CLI and daemon HTTP server
-        run: cargo run --locked -p vapord --example qualify_session_reader -- ./target/debug/vapor.exe
+          python scripts/test-host-health-record.py "$env:PREVIEW_CLI"
+      - name: Read an authenticated session and drive the extracted terminal in ConPTY
+        run: cargo run --locked -p vapord --example qualify_session_reader -- "$env:PREVIEW_CLI"
+      # A short-lived debug build for terminal testing. Only a trusted main
+      # build can upload it. Signed releases also require a pinned Trail binary.
+      - name: Keep the tested Windows terminal preview
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-terminal-preview-${{ github.sha }}
+          path: ${{ env.PREVIEW_ARCHIVE }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
