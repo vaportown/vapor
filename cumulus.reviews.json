@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The GNU archive in CI 49992157908 measured 28,056,064 bytes for the runtime and plugin host. The combined limit is now 27 MiB. Checked every row and the 6.25 MiB Trail limit against runtime-sizes.py and both archive test paths. On all four targets, hard-linked commands with a separate plugin host passed at each cap and failed one byte above the image, combined, or Trail limit. Both release_limits tests passed.",
-    "fingerprint": "ef40b27e9b4e38c7715d3b9fda4df1dd85662f946d437b605076e2f13b0564f0"
+    "evidence": "At 0483dffa in CI 50002577129, Linux x86-64 musl measured 22,729,792 runtime bytes and 30,671,232 bytes with the plugin host. The repository sync tool changed only that combined ceiling to 29.5 MiB. At integrated 60036338, both release_limits tests passed with this update. Both archive modes invoke runtime-sizes.py. For each of four targets, a synthetic hard-linked runtime and separate plugin host passed at all three limits and failed a byte over each.",
+    "fingerprint": "8c6f663cabc2340a7c89f3a460a445578ef180a77096636ba648aed71b4514e8"
   },
   "release.shares": {
     "assessment": "supported",
