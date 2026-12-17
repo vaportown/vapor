@@ -724,6 +724,7 @@ pub struct TurnStatus {
     pub has_pending_question: bool,
     pub has_active_background: bool,
     pub disputed_completion: bool,
+    pub aborted: bool,
 }
 
 impl TurnStatus {
@@ -866,6 +867,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
             has_pending_question: forms.pending(),
             has_active_background: !running.is_empty(),
             disputed_completion: completions.disputed,
+            aborted: completions.aborted,
         },
         forms.take_replies(),
         forms.resumed_request,

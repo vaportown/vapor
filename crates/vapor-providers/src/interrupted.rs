@@ -642,9 +642,8 @@ pub fn codex_exit_matches_notice(tail: &str, started_ms: u64) -> bool {
 /// Check record order as well as time. The next turn can start in the
 /// same millisecond as that completion. This check never infers a limit from text.
 pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>) -> bool {
-    if (!tail.is_empty() && !tail.ends_with('\n'))
-        || crate::codex::turn_status(tail).disputed_completion
-    {
+    let status = crate::codex::turn_status(tail);
+    if (!tail.is_empty() && !tail.ends_with('\n')) || status.aborted {
         return false;
     }
     let mut undated_request = false;
@@ -654,6 +653,9 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
         };
         let item = &row["payload"];
         match (row["type"].as_str(), item["type"].as_str()) {
+            // A disputed answer can still be recapped at a visible limit.
+            // A disputed error cannot authorize moving this request.
+            (Some("event_msg"), Some("error")) if status.disputed_completion => return false,
             // A newer, unrelated error cannot undo a new turn. Only a
             // structured usage error can confirm the block on that turn.
             (Some("event_msg"), Some("error")) if codex_usage_limit(item) => {
@@ -661,6 +663,9 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
             }
             (Some("event_msg"), Some("task_complete" | "turn_complete")) => {
                 if !item["error"].is_null() {
+                    if status.disputed_completion {
+                        return false;
+                    }
                     if codex_usage_limit(&item["error"]) {
                         return !undated_request;
                     }

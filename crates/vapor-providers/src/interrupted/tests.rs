@@ -295,6 +295,24 @@ fn the_native_abort_message_and_conflicting_error_ids_block_refusal_replay() {
     }
 }
 
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_disputed_answer_allows_a_visible_limit_to_recap_without_resuming() {
+    let end = |message| {
+        codex(
+            1,
+            json!({"type":"task_complete","turn_id":"t","last_agent_message":message}),
+        )
+    };
+    let tail = lines(&[end("First result."), end("Contradictory result.")]);
+    assert!(crate::codex::turn_status(&tail).waiting());
+    assert!(codex_limit_still_current(&tail, NOW_MS, None));
+    assert_eq!(codex_turn_failure(&tail), None);
+    assert!(!codex_exit_matches_notice(&tail, NOW_MS - 5));
+    let abort = lines(&[codex(1, json!({"type":"task_aborted"}))]);
+    assert!(!codex_limit_still_current(&abort, NOW_MS, None));
+}
+
 /// The count of a transient failure, and nothing for any other outcome.
 fn transient(failure: Option<TurnFailure>) -> Option<u32> {
     failure
