@@ -881,6 +881,14 @@ fn link_offsets_never_mix_text_and_meaning_order_after_a_model_change() {
             });
         }
         assert!(screen(&s, 62, 22).contains("Guide 26"));
+        let status = super::queued_link(&mut s);
+        super::confirm_link(&mut s, &status);
+        super::reading_reply(&mut s, now, "/v1/links/search", |q| {
+            assert_eq!(q["semantic"], semantic);
+            assert_eq!(q["filter"]["offset"], 25);
+            Some(result(26, semantic))
+        });
+        s.handle_key(Key::Char('v'));
         s.handle_key(Key::Enter);
         super::reading_reply(&mut s, now, "/v1/links/read", |_| {
             Some(
