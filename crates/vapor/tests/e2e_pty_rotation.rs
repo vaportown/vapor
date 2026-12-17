@@ -1031,6 +1031,180 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::Interrupted, b"go\r");
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft() {
+        use vapor_providers::mission_receipts;
+
+        // Isolate both model discovery and the wrapper's checkpoint directory.
+        const TEST: &str = "unix_e2e::real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft";
+        let Some(home) = std::env::var_os("VAPOR_TEST_MISSION_EXIT_HOME").map(PathBuf::from) else {
+            let dir = unique_temp_dir("mission-exit");
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--include-ignored", "--exact", TEST])
+                .env_clear()
+                .env("VAPOR_TEST_MISSION_EXIT_HOME", &*dir)
+                .env("HOME", &*dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success() && dir.join("exit-key").exists(),
+                "{} {}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        };
+
+        const RUN: &str = "mission-0123456789abcdef0123456789abcdef";
+        assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+        assert!(home.read_dir().unwrap().next().is_none());
+        mission_receipts::prepare(&home, RUN).unwrap();
+        let store = LocalPoolStore::in_memory();
+        for (provider, label, folder) in [
+            (ProviderKind::Antigravity, "agy", ".gemini/antigravity-cli"),
+            (ProviderKind::Codex, "codex", "codex-profile"),
+        ] {
+            let profile = home.join(folder);
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(&format!("{label}:a"), label, &profile);
+            account.provider = provider;
+            store.upsert_account(account).unwrap();
+        }
+        let progress = format!(
+            "{}\r\n  Edited parser.rs\r\n",
+            "compile output ".repeat(315)
+        );
+        let limit =
+            samples::ANTIGRAVITY_USAGE_LIMIT.replace("\x1b[H", &format!("\x1b[H{progress}"));
+        frame_file(&home, "quota", &limit);
+        write_executable_script(
+            &home.join("agy"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = models ]; then printf 'gemini-4-neon-xhigh\\tNeon\\n'; exit; fi\n\
+                 {WATCHDOG}\nstty raw -echo\ncat quota.frame\nIFS= read -r input"
+            ),
+        );
+        let catalog = r#"if [ "$1" = app-server ]; then
+  exec perl -MJSON::PP -ne '
+    $|=1; $m=decode_json($_); next unless exists $m->{id};
+    $result = $m->{method} eq "initialize" ? {}
+      : $m->{method} eq "account/read" ? {account=>{type=>"chatgpt",accountId=>"fixture"}}
+      : $m->{method} eq "model/list" ? {data=>[{model=>"gpt-6.2-sol",supportedReasoningEfforts=>[{reasoningEffort=>"ultra"}]}]}
+      : die;
+    print encode_json({id=>$m->{id},result=>$result}),"\n"'
+fi"#;
+        let rule = "─".repeat(80);
+        let idle = format!(
+            "\x1b[2J\x1b[H• Saved the checkpoint.\r\n\r\n{rule}\r\n» Ask Codex to do anything\r\n{rule}\r\n  \
+             GPT-6.2-Sol ultra · ~/src/demo · Resume interrupted request · Main\r\n  [default]\r\n  ← for agents · ? for shortcuts"
+        );
+        frame_file(&home, "idle", samples::CODEX_IDLE);
+        frame_file(&home, "working", samples::CODEX_WORKING);
+        frame_file(
+            &home,
+            "question",
+            &idle.replace(
+                "• Saved the checkpoint.",
+                "  Question 1/1 (1 unanswered)\r\n  Choose one option.\r\n  › 1. Yes, proceed  Do it.\r\n    2. No            Stop.\r\n  tab to add notes | enter to submit answer | esc to interrupt",
+            ),
+        );
+        frame_file(
+            &home,
+            "draft",
+            &idle.replace("Ask Codex to do anything", "my draft"),
+        );
+        frame_file(&home, "done", &idle);
+        // Echo the visible handoff, wait for Enter, and show work until the
+        // wrapper records the switch. A question or draft must keep the
+        // session open for longer than the wrapper's checkpoint interval.
+        write_executable_script(
+            &home.join("codex"),
+            &format!(
+                r#"#!/bin/sh
+{catalog}
+{WATCHDOG}
+stty raw -echo min 0 time 30
+cat idle.frame
+{READ_HANDOFF}
+printf '%s' "$handoff" > received
+printf '\033[2J\033[H» '
+perl -pe 's/(.{{68}})/$1\r\n  /g' received
+printf '\r\n\r\n  GPT-6.2-Sol ultra · ~/src/demo\r\n'
+{READ_ENTER}
+cat working.frame
+while [ ! -f '{}' ]; do sleep 0.01; done
+stty min 0 time 8
+cat question.frame
+dd bs=1 count=1 of=question-key 2>/dev/null
+cat draft.frame
+dd bs=1 count=1 of=draft-key 2>/dev/null
+stty min 0 time 30
+cat done.frame
+dd bs=1 count=1 of=exit-key 2>/dev/null
+"#,
+                mission_receipts::run_dir(&home, RUN)
+                    .unwrap()
+                    .join("checkpoint")
+                    .display()
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Antigravity, home.to_str().unwrap());
+        config.mission_class = Some(vapor_proto::missions::WorkClass::Routine);
+        config.mission_run_id = Some(RUN.into());
+        config.initial_prompt = Some("Verify parser.rs.".into());
+        config.handoff_dir = home.join("handoffs");
+        config.pace = fast_pace();
+        config.pace.enter_delay = ANSWER_STEP;
+        let output = SharedBuf::default();
+        let checkpoint_home = home.clone();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(move |event| {
+                if matches!(event, PoolEvent::HandoffCommitted(_)) {
+                    mission_receipts::mark_checkpoint(&checkpoint_home, RUN).unwrap();
+                }
+            })
+            .run_with_writer(output.clone(), None)
+            .unwrap();
+        let captured = output.as_string();
+        assert_eq!(outcome.exit_code, 0, "{captured}");
+        assert_eq!(outcome.active_provider, ProviderKind::Codex);
+        assert_eq!(outcome.handoff_receipts.len(), 1);
+        assert!(
+            !captured.contains("Resume from the handoff file at"),
+            "{captured}"
+        );
+        let received = fs::read_to_string(home.join("received")).unwrap();
+        assert!(!vapor_providers::stage::is_recap_prompt(&received));
+        assert!(received.len() <= vapor_core::typed_input::MAX_CANONICAL_TEXT_BYTES);
+        let file = fs::read_dir(home.join("handoffs"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bundle: vapor_proto::HandoffBundle =
+            serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert!(bundle.redacted_screen_tail.len() > 4000);
+        assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
+        assert!(!received.contains("Edited parser.rs"));
+        assert_eq!(
+            received,
+            vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
+        );
+        assert_eq!(
+            fs::read(home.join("question-key")).unwrap(),
+            b"",
+            "{captured}"
+        );
+        assert_eq!(fs::read(home.join("draft-key")).unwrap(), b"", "{captured}");
+        assert_eq!(
+            fs::read(home.join("exit-key")).unwrap(),
+            b"\x04",
+            "{captured}"
+        );
+    }
+
     fn real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off() {
         antigravity_quota_to_codex(AgyTurn::RecapOnly, b"");
     }
@@ -1321,7 +1495,8 @@ printf x >> attempts"#,
             vapor_providers::stage::is_recap_prompt(&prompt),
             !matches!(turn, AgyTurn::Interrupted | AgyTurn::LateHistory)
         );
-        assert!(prompt.contains(&bundle.handoff_id) && prompt.contains("Edited parser.rs"));
+        assert!(prompt.contains(&bundle.handoff_id));
+        assert!(!prompt.contains("Edited parser.rs"));
         assert_eq!(
             prompt.strip_suffix('\r').unwrap(),
             vapor_core::typed_input::join_lines(&bundle.continuation_prompt)
@@ -5810,6 +5985,11 @@ printf x >> attempts"#,
         check_cross_provider_rotation(false, CodexStartup::Erased);
     }
 
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_paste_count_matching_the_handoff_gets_no_enter() {
+        check_cross_provider_rotation(false, CodexStartup::PasteCount);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum CodexStartup {
         Ready,
@@ -5817,6 +5997,7 @@ printf x >> attempts"#,
         SlowEditor,
         AfterPaste,
         Erased,
+        PasteCount,
     }
 
     /// Start the welcome redraw after admission, before the prompt settle
@@ -5908,11 +6089,18 @@ printf x >> attempts"#,
                 CodexStartup::AfterPaste => {
                     format!("{READ_HANDOFF}\n{welcome}\nsleep 0.10\n{echo}\n{READ_ENTER}")
                 }
-                CodexStartup::Erased => format!(
-                    "{READ_HANDOFF}\n{welcome}\n\
-                     dd bs=1 count=1 of=unexpected 2>/dev/null\n\
-                     test ! -s unexpected || exit 5"
-                ),
+                CodexStartup::Erased | CodexStartup::PasteCount => {
+                    let draft = if startup == CodexStartup::PasteCount {
+                        format!("handoff=\"[Pasted Content ${{#handoff}} chars]\"\n{echo}")
+                    } else {
+                        welcome
+                    };
+                    format!(
+                        "{READ_HANDOFF}\n{draft}\n\
+                         dd bs=1 count=1 of=unexpected 2>/dev/null\n\
+                         test ! -s unexpected || exit 5"
+                    )
+                }
                 CodexStartup::Ready => unreachable!(),
             }
         } else {
@@ -5976,7 +6164,7 @@ printf x >> attempts"#,
         assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
         assert_eq!(
             captured.contains("Resume from the handoff file at"),
-            startup == CodexStartup::Erased,
+            matches!(startup, CodexStartup::Erased | CodexStartup::PasteCount),
             "{captured}"
         );
         assert!(
@@ -8056,6 +8244,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_welcome_after_paste_waits_for_the_handoff_draft,
         real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
+        real_pty_codex_paste_count_matching_the_handoff_gets_no_enter,
         real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
         real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
         real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log,
@@ -8134,6 +8323,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
+        real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
         real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it,

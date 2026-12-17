@@ -18,7 +18,10 @@ mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
 pub(crate) mod health;
-use delivery::{DeliveryCheck, Notice as HandoffNotice, RolloutValidation, TranscriptWatch};
+use delivery::{
+    DeliveryCheck, Notice as HandoffNotice, RolloutValidation, TranscriptWatch,
+    handoff_verification_pending,
+};
 mod program_status;
 mod recap;
 use program_status::ReportedStatuses;
@@ -3619,6 +3622,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.pace,
         );
         let mut refresh_work = false;
+        let first_start = active.started;
         let mut tracker = StatusTracker::new(
             self.config.session_id.clone(),
             Instant::now(),
@@ -5161,7 +5165,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
-            let verifying_handoff = pending_handoff.as_ref().is_some_and(|p| p.check.is_some());
+            let verifying_handoff = handoff_verification_pending(pending_handoff.as_ref());
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
                 self.health.refresh_activity(&tracker);
@@ -5814,6 +5818,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let checking_limit = screen_limit.is_some()
                 && writer_recheck
                     .is_some_and(|retry| retry.misses <= 6 && now_for_limit < retry.next);
+            if let Some(run) = self.config.mission_run_id.as_deref() {
+                tracker.observe_mission_idle(
+                    seen,
+                    first_start,
+                    fresh_status
+                        && park.is_none()
+                        && !checking_limit
+                        && !answering
+                        && view.approval.is_none()
+                        && !reminder_owns_frame
+                        && !continuation.typing()
+                        && !followup.typing()
+                        && !inbox.holding()
+                        && !router.has_draft()
+                        && router.input_current(input_at_detection)
+                        && active.output_current()
+                        && typed_ago.is_none_or(|ago| ago >= Duration::from_secs(2)),
+                    || crate::trail::mission_checkpointed(run),
+                );
+            }
             if let Some(event) = tracker.poll(
                 now,
                 now_secs(),

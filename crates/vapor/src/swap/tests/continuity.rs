@@ -1198,3 +1198,58 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         CompletedTurnRead::Pending
     ));
 }
+
+// spec[verify notification.needs-you.detected]
+#[test]
+fn idle_mission_after_a_confirmed_switch_needs_no_person_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = SessionId("fixture".into());
+    let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);
+    let target = claude_account("claude:next", dir.path(), AccountReadiness::Ready);
+    let action = stage::HandoffAction::Resume;
+    let bundle = claude::ClaudeAdapter::build_session_handoff(
+        &session,
+        dir.path().to_str().unwrap(),
+        &source,
+        &target,
+        "Earlier edit",
+        dir.path(),
+        stage::HandoffSource {
+            path: None,
+            action,
+            previous: None,
+        },
+    )
+    .unwrap();
+    // Confirmation clears the delivery check. Retain the bundle for a later limit.
+    let history = PendingHandoff {
+        bundle: Box::new(bundle),
+        check: None,
+        action,
+        completed: None,
+        generation: 0,
+        submission: Submission::Submitted,
+    };
+    let start = Instant::now();
+    let mut tracker = StatusTracker::new(session, start, Pace::default());
+    tracker.set_base(Status::idle());
+    let mut poll = |seconds| {
+        let now = start + Duration::from_secs(seconds);
+        let verified = !handoff_verification_pending(Some(&history));
+        let seen = Observed {
+            now,
+            now_ms: seconds * 1000,
+            at_empty_prompt: verified,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: verified,
+        };
+        tracker.observe_mission_idle(seen, start, true, || false);
+        tracker.poll(now, seconds, false)
+    };
+    poll(0);
+    poll(7200);
+    assert!(matches!(poll(7203), Some(PoolEvent::SessionStatus {
+        activity: SessionActivity::NeedsYou, attention: Some(note), ..
+    }) if note.kind == AttentionKind::Error));
+}

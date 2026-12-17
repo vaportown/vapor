@@ -776,6 +776,22 @@
       ],
       "review": "Run the vapor-providers mission_routing tests and the vapor routing setup prompt test. Compare Astra and Sol with persistent and max available, then Astra with only medium and ultra. Trace the preview class and request. Run the routed PTY test and follow the requested effort from route selection to the launch arguments. Check what setup asks the agent to say when no route is available."
     },
+    "mission.idle": {
+      "statement": "An idle Mission pass can alert the host after two hours, or earlier with a saved checkpoint. Reporting the warning leaves the client's idle state and normal checkpoint exit intact.",
+      "review": "Check both idle thresholds with a supplied clock. Confirm a working session, a capacity wait, and a pending approval take precedence. Run the mock Mission across a handoff. Check that a question and a draft both prevent exit before the empty editor.",
+      "sources": [
+        {"path": "crates/vapor/src/autopilot.rs", "range": {"start": "pub(crate) fn observe_mission_idle(", "end": "self.sent = Some(desired.clone());"}},
+        {"path": "crates/vapor/src/swap.rs", "line": "let first_start = active.started;"},
+        {"path": "crates/vapor/src/swap.rs", "line": "let verifying_handoff = handoff_verification_pending(pending_handoff.as_ref());"},
+        {"path": "crates/vapor/src/swap/delivery.rs", "line": "pending.is_some_and(|handoff| handoff.check.is_some())"},
+        {"path": "crates/vapor/src/swap/delivery.rs", "line": "if let Some(mut check) = self.check.take() {"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "tracker.observe_mission_idle(", "end": "if let Some(event) = tracker.poll("}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let at_empty_prompt = view.at_empty_prompt", "end": ".send_turn(b\"\\x04\", &router, input_at_detection)"}},
+        {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {", "end": "struct Editor {"}}
+      ],
+      "targets": [],
+      "maxAgeDays": 180
+    },
     "mission.checkpoint": {
       "statement": "Checkpoint reminders start disabled. For an opted-in Mission pass, the wrapper needs Vapor Approve, automatic continuation, a fresh host response, and an idle prompt to send the reminder. A pass gets at most one reminder. Pass history distinguishes submission from unconfirmed delivery.",
       "review": "Compare vapor guide and the Mission manual with the daemon setting, receipt store, and wrapper. Follow each delivery label to pass history. Exercise an expired request, a changed draft, a revoked approval, and a repeated claim for one pass. Confirm a pending reminder blocks the automatic retry on that frame.",
@@ -1285,7 +1301,7 @@
         {"path": "crates/vapor-providers/src/codex.rs", "line": ".save(handoff_dir, bundle)"},
         {"path": "crates/vapor-providers/src/claude.rs", "line": ".save(handoff_dir, bundle)"},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "pub fn build_session_handoff(", "end": "source.action,"}},
-        {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);"},
+        {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);", "end": "let bundle = HandoffBundle {"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "range": {"start": "active_prompt: previous.and_then(|prior| prior.active_prompt.clone()),", "end": ".save(handoff_dir, bundle)"}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "enum AgyStep<'a> {", "end": "Some(AgyStep::Answer) | None => return false,"}},
         {"path": "crates/vapor-providers/src/antigravity.rs", "line": "let mut prompt = action.prompt(cwd, handoff_path, &[]);"},
@@ -2051,7 +2067,7 @@
         {"path": "crates/vapor-core/src/health.rs", "range": {"start": "pub struct HealthAwareRankKey {", "end": "keyed.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));"}},
         {"path": "crates/vapord/src/slot_switch.rs", "range": {"start": "pub(crate) fn drain_strategy_from_env() -> DrainStrategy {", "end": "drain_strategy_from_env()"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {", "end": "horizon.pressure,"}},
-        {"path": "crates/vapord/src/state.rs", "contains": "PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
+        {"path": "crates/vapord/src/state.rs", "line": "const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);"},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());", "end": "let mut native_resume = false;"}},
         {"path": "crates/vapor/src/swap.rs", "line": "&& !self.config.pin_initial_provider,"},

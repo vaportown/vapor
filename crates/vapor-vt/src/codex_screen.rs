@@ -306,9 +306,10 @@ fn status_footer(text: &str, after_model: bool) -> bool {
         })
 }
 
-/// Codex can wrap the session title onto a second row between the
-/// model and shortcuts. Require the editor rule and both status rows.
-fn wrapped_title(below: &[String], index: usize, model_at: Option<usize>) -> bool {
+/// Codex can wrap the session title or Main's badge onto a second row
+/// between the model and shortcuts. Require the editor rule and both status rows.
+// spec[impl session.rotation.at-limit]
+fn wrapped_model_footer(below: &[String], index: usize, model_at: Option<usize>) -> bool {
     let Some(model) = model_at else { return false };
     if index != model + 1
         || model == 0
@@ -323,6 +324,10 @@ fn wrapped_title(below: &[String], index: usize, model_at: Option<usize>) -> boo
     let Some(title) = below[index].strip_prefix(INDENT) else {
         return false;
     };
+    // A badge with extra text is not a truncated title, even if it ends in an ellipsis.
+    if title.trim_start().starts_with("[default]") {
+        return title.trim_end() == "[default]" && below[model].trim_end().ends_with(" · Main");
+    }
     title.trim_end().ends_with('…')
         && !title.trim_start().starts_with(PROMPTS)
         && menu_option(title.trim()).is_none()
@@ -393,7 +398,7 @@ fn editor(lines: &[String]) -> Option<Editor> {
         {
             footer = true;
             model |= model_footer(text);
-        } else if model && wrapped_title(below, i, model_at) {
+        } else if model && wrapped_model_footer(below, i, model_at) {
             continue;
         } else if footer || !line.starts_with(INDENT) {
             // Text after the status rows, or at the margin: something else is drawn here.
@@ -1839,6 +1844,67 @@ mod tests {
         ] {
             assert_ne!(read(&lines(&changed)), Reading::UsageLimit, "{changed}");
         }
+    }
+
+    #[test]
+    // spec[verify session.rotation.at-limit]
+    fn wrapped_main_badge_requires_the_complete_codex_footer() {
+        use crate::{CodexState, ProviderKind, VtScreen, classify_codex, prompt_echo};
+
+        let rule = "─".repeat(80);
+        let frame = [
+            "• Saved the checkpoint.",
+            "",
+            &rule,
+            "» Ask Codex to do anything",
+            &rule,
+            "  GPT-6.2-Sol ultra · ~/src/demo · Resume interrupted request · Main",
+            "  [default]",
+            "  ← for agents · ? for shortcuts                      ⚠ 3 warnings · f2 to view",
+        ]
+        .join("\r\n");
+        let draw = |text: &str, width| {
+            let mut vt = VtScreen::new(24, width, 16);
+            for chunk in text.as_bytes().chunks(7) {
+                vt.feed(chunk);
+            }
+            vt
+        };
+        let wide = frame.replace("\r\n  [default]", " [default]");
+        for (text, width) in [(&wide, 110), (&frame, 80)] {
+            assert_eq!(
+                classify_codex(&draw(text, width)),
+                CodexState::EmptyInputBox
+            );
+        }
+        for changed in [
+            frame.replace("Ask Codex to do anything", "my draft"),
+            frame.replace("Ask Codex to do anything", "\r\n  wrapped draft"),
+            frame.replace("• Saved the checkpoint.", "› 1. Allow once\r\n  2. Deny"),
+            frame.replace(" · Main", " · Side"),
+            frame.replace(&rule, ""),
+            frame.replace("  [default]", "[default]"),
+            frame.replace("[default]", "[default] run this"),
+            frame.replace("[default]", "[default] run this…"),
+            frame.replace("[default]", "[allow]"),
+            frame.replace("for shortcuts", "to confirm"),
+            frame.split_once("  ←").unwrap().0.to_owned(),
+        ] {
+            assert_eq!(
+                classify_codex(&draw(&changed, 80)),
+                CodexState::Unknown,
+                "{changed}"
+            );
+        }
+        let hidden = draw(
+            &frame.replace("Ask Codex to do anything", "[Pasted Content 4777 chars]"),
+            80,
+        );
+        assert_eq!(classify_codex(&hidden), CodexState::Unknown);
+        assert_eq!(
+            prompt_echo(ProviderKind::Codex, &hidden, &"x".repeat(4777)),
+            None
+        );
     }
 
     #[test]

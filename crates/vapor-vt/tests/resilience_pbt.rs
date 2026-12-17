@@ -160,6 +160,28 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     #[test]
+    // spec[verify session.rotation.at-limit]
+    fn wrapped_main_badge_keeps_the_entire_draft_in_the_echo_check(
+        word in "[a-z]{1,12}", chunk in 1usize..=96, width in 48usize..=100,
+    ) {
+        let rule = "─".repeat(width);
+        let prompt = "Check the build";
+        for (draft, badge, matches) in [
+            (prompt.to_owned(), "[default]".to_owned(), true),
+            (format!("{prompt}\r\n  {word}"), "[default]".to_owned(), false),
+            (prompt.to_owned(), format!("[default] {word}…"), false),
+        ] {
+            let frame = format!("{rule}\r\n» {draft}\r\n{rule}\r\n  GPT-6 high · ~/work · Main\r\n  {badge}\r\n  ← for agents · ? for shortcuts");
+            let mut screen = VtScreen::new(12, width, 0);
+            for bytes in frame.as_bytes().chunks(chunk) {
+                screen.feed(bytes);
+            }
+            prop_assert_eq!(vapor_vt::classify_codex(&screen), CodexState::Unknown);
+            prop_assert_eq!(vapor_vt::prompt_echo(ProviderKind::Codex, &screen, prompt), matches.then_some(vapor_vt::PromptEcho::Complete));
+        }
+    }
+
+    #[test]
     fn wraps_preserve_the_main_echo_but_focus_and_word_changes_withhold_enter(
         lead in "[a-z]{1,9}", end in "[a-z]{2,12}", at in 1usize..13,
         gap in 1usize..5, chunk in 1usize..33,
