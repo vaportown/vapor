@@ -340,9 +340,19 @@ impl Finder {
         }
         let Some(r) = &self.results else {
             if area.height > 1 {
-                button(frame, &mut row, "/ Search ", Key::Char('/'));
+                button(
+                    frame,
+                    &mut row,
+                    state.panel_hint("/ Search ", "Search  "),
+                    Key::Char('/'),
+                );
                 if thread {
-                    button(frame, &mut row, "Esc threads", Key::Esc);
+                    button(
+                        frame,
+                        &mut row,
+                        state.panel_hint("Esc threads", "Threads"),
+                        Key::Esc,
+                    );
                 }
                 area.y += 1;
                 area.height -= 1;
@@ -353,15 +363,25 @@ impl Finder {
         // the selection, even while a failed open offers a retry.
         let compact = area.height <= 2 && r.opened.is_none();
         if !compact && area.height > 1 {
-            button(frame, &mut row, "Esc back ", Key::Esc);
-            button(frame, &mut row, "/ Edit ", Key::Char('/'));
+            button(
+                frame,
+                &mut row,
+                state.panel_hint("Esc back ", "Back  "),
+                Key::Esc,
+            );
+            button(
+                frame,
+                &mut row,
+                state.panel_hint("/ Edit ", "Edit  "),
+                Key::Char('/'),
+            );
             button(
                 frame,
                 &mut row,
                 if r.query.semantic {
-                    "m Text"
+                    state.panel_hint("m Text", "Text")
                 } else {
-                    "m Meaning"
+                    state.panel_hint("m Meaning", "Meaning")
                 },
                 Key::Char('m'),
             );
@@ -370,7 +390,7 @@ impl Finder {
         }
         if let Some(view) = &r.opened {
             let jump = r.jump.replace(false).then_some(r.query.text.as_str());
-            view.draw(frame, area, jump, r.waiting);
+            view.draw(frame, area, jump, r.waiting, state.panel_shortcuts());
             return None;
         }
         let status = if r.waiting {
@@ -381,9 +401,13 @@ impl Finder {
             }
         } else if r.failed {
             if r.matches.is_some() {
-                "Post unavailable · Enter retry".into()
+                state
+                    .panel_hint("Post unavailable · Enter retry", "Post unavailable")
+                    .into()
             } else {
-                "Search unavailable · r retry".into()
+                state
+                    .panel_hint("Search unavailable · r retry", "Search unavailable")
+                    .into()
             }
         } else if let Some(m) = &r.matches {
             let mode = match m.mode {
@@ -392,7 +416,7 @@ impl Finder {
                 ForumMode::Semantic => "Meaning",
             };
             let note = if m.partial && m.hits.is_empty() {
-                " · Partial · r refresh"
+                state.panel_hint(" · Partial · r refresh", " · Partial")
             } else if m.partial {
                 " · Partial"
             } else if m.hits.is_empty() {
@@ -409,7 +433,7 @@ impl Finder {
             let header = Rect { height: 1, ..area };
             if compact && hits > 0 && !r.waiting {
                 let (key, label) = if r.failed {
-                    (Key::Enter, "Enter retry")
+                    (Key::Enter, state.panel_hint("Enter retry", "Retry"))
                 } else {
                     (Key::Char('/'), status.as_str())
                 };

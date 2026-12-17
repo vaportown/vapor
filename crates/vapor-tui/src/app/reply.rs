@@ -4,6 +4,9 @@
 //! A person's next turn stays bound to one session. Never dispatch a new task
 //! as a fallback, even if a host refresh replaces the selected conversation.
 
+#[cfg(test)]
+mod links;
+
 use super::{SessionSource, TuiAction, TuiState};
 use crate::{compose::ComposerEdit, pointer::WidgetId, ui::color};
 use crossterm::event::{KeyCode as Key, KeyModifiers as Mods};

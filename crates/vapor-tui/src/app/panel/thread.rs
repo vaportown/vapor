@@ -122,7 +122,14 @@ impl ThreadPages {
         Some(Step::Moved)
     }
 
-    pub fn draw(&self, frame: &mut Frame, mut area: Rect, jump: Option<&str>, waiting: bool) {
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        mut area: Rect,
+        jump: Option<&str>,
+        waiting: bool,
+        shortcuts: bool,
+    ) {
         if area.is_empty() {
             self.painted.set(None);
             return;
@@ -130,10 +137,11 @@ impl ThreadPages {
         let muted = Style::new().fg(color(surface::MUTED));
         let hint = match (self.path.len() > 1, self.next.is_some()) {
             _ if waiting => Some("Loading replies…"),
+            (false, false) => None,
+            _ if !shortcuts => Some("More replies"),
             (true, true) => Some("PgUp earlier · PgDn more"),
             (true, false) => Some("PgUp earlier"),
             (false, true) => Some("PgDn more"),
-            _ => None,
         };
         if area.height > 1
             && let Some(hint) = hint

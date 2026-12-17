@@ -359,6 +359,7 @@ pub(crate) struct MissionRows {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MissionReading {
     selected: RefCell<Option<Arc<MissionPage>>>,
+    links: RefCell<crate::app::panel::Citations>,
     rows: RefCell<MissionRows>,
     pub(crate) source: Cell<bool>,
     pub(crate) expanded: Cell<bool>,
@@ -434,8 +435,16 @@ impl MissionReading {
         matches
     }
 
+    pub(crate) fn links(&self, mission: &Mission) -> Option<Ref<'_, crate::app::panel::Citations>> {
+        let selected = self.selected.borrow();
+        let page = selected.as_ref()?;
+        (page.id == mission.id && page.host == mission.host && page.result == mission.last_result)
+            .then(|| self.links.borrow())
+    }
+
     pub(crate) fn clear(&self) {
         self.selected.take();
+        self.links.take();
         self.rows.take();
         self.source.set(false);
         self.expanded.set(false);
@@ -486,6 +495,13 @@ impl MissionReading {
     }
 
     fn page(&self, mission: &Mission) -> Arc<MissionPage> {
+        // Read addresses only from the permitted original. A summary or a
+        // fuel update must not add links or reset the selected citation.
+        if self.links(mission).is_none() {
+            self.links.replace(crate::app::panel::Citations::result(
+                mission.last_result.as_deref(),
+            ));
+        }
         let mut selected = self.selected.borrow_mut();
         // A refresh may correct a result or redact text without changing the revision.
         if let Some(page) = selected.as_ref() {

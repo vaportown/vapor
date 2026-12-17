@@ -204,7 +204,9 @@ bunx --package https://github.com/vaportown/vlint/releases/download/v0.10.0/vapo
 
 The session replay uses the shipping key handler and renderer. It saves SVG cell grids under `.vlint/walks/`. For a group, replace `walk find-session` with `walk find-session terminal-pointer steer-mission` to check the compact view, grid reflow, pointer selection, and Mission reader. The runner executes a shared command once and checks each requested goal against its own steps.
 
-Use the headless `read-forum` replay to cycle saved citations with F7, open one with l or a click, and press b to return to the same passage. Check Back after a lost read and page two of a saved PDF at 30 columns.
+Open the `find-session` replay for queued, cancelled, refused and submitted links. Run `cargo test -p vapor-tui --lib a_terminal_paste` for real terminal events and `python3 scripts/test-session-approval.py target/debug` for delivery and saved records. The latter uses a disposable home, Unix socket and synthetic PTY. It never changes the installed host.
+
+Use the headless `read-forum` and `steer-mission` replays to cycle saved citations with F7, open one with l or a click, and press b to return to the same passage. Check Back after a lost read, page two of a saved PDF at 30 columns and a replaced Mission result while the PDF is loading.
 
 Use the headless `find-session` replay to check F7 steering, a lost receipt, and a refused correction at 32 columns. After queuing a follow-up, press Down to add another. Use Up and Down on receipts, Enter to check one, Ctrl+X to cancel it, and F6 to return to the saved draft. The arrows move the caret while editing.
 

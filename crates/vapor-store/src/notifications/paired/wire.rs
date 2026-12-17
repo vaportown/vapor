@@ -5,9 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 use vapor_events::Timestamp;
-use vapor_notify::{Given, record::ACTION_IDS};
+use vapor_notify::{AnswerKind, AnswerPath, Given, Request, record::ACTION_IDS};
 use vapor_proto::session_views::{PAIRED_ISSUER, opaque_id, paired::device_identifier};
 
+pub const DECISIONS_FEATURE: &str = "paired-session-decisions-v1";
 pub const AUDIENCE: &str = "vapor.notifications.answer.paired.v1";
 
 #[derive(Serialize, Deserialize)]
@@ -142,7 +143,56 @@ pub fn valid_notification_id(value: &str) -> bool {
 }
 
 pub fn offered_answer(value: &str) -> bool {
-    ACTION_IDS.contains(&value) && vapor_notify::record::answers(value)
+    ACTION_IDS.contains(&value)
+        && vapor_notify::record::answers(value)
+        && !matches!(
+            value,
+            "allow_always" | "reject_always" | "approve" | "decline"
+        )
+}
+
+pub(super) fn decision(action: &str) -> bool {
+    matches!(action, "allow_once" | "reject_once")
+}
+
+pub(super) fn has_permission(request: &Request) -> bool {
+    request
+        .answer
+        .as_ref()
+        .is_some_and(|a| a.kind == AnswerKind::Approval)
+        || request.actions.iter().any(|a| {
+            matches!(
+                a.id.as_str(),
+                "allow_once"
+                    | "reject_once"
+                    | "allow_always"
+                    | "reject_always"
+                    | "approve"
+                    | "decline"
+            )
+        })
+}
+
+/// Match both the complete declaration and the reviewed phone projection.
+/// A label or a single positive button by itself never constitutes a decision.
+pub(super) fn one_time(request: &Request, session: Option<&str>, mission: Option<&str>) -> bool {
+    session.is_some_and(|s| !s.is_empty())
+        && mission.is_none()
+        && request.answer_path == AnswerPath::Mailbox
+        && request.purpose.is_none()
+        && request
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.kind == AnswerKind::Approval && a.options.is_empty())
+        && request.actions.len() == 2
+        && [("allow_once", "Allow once"), ("reject_once", "Reject once")]
+            .iter()
+            .all(|&(id, label)| {
+                request
+                    .actions
+                    .iter()
+                    .any(|a| a.id == id && a.label == label)
+            })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +239,7 @@ impl Submission {
             && self.seen_updated == locator.seen_updated
             && opaque_id(&self.request_id, "")
             && offered_answer(&self.action)
+            && (!decision(&self.action) || (self.text.is_none() && self.value.is_none()))
     }
     pub fn given(&self) -> Given {
         Given {
@@ -291,6 +342,12 @@ impl PhoneForm {
                     && !a.label.is_empty()
                     && a.surfaces == ["ios"]
             })
+            && (!has_permission(&request)
+                || one_time(
+                    &request,
+                    self.session_id.as_deref(),
+                    self.mission_id.as_deref(),
+                ))
             && vapor_notify::record::check_mailbox_form(
                 &self.title,
                 self.body.as_deref(),

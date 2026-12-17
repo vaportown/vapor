@@ -302,8 +302,8 @@
   "links.saved": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links.",
-    "fingerprint": "1f8038902fd2dc8081a3fda485e1b81ea0e9fe06ecb305800a396c1e81b6087a"
+    "evidence": "The synthetic host saved a duplicated address once from an accepted launch. Replaying its receipt after deletion left the address absent. Private note addresses required a local choice. Reviewed the combined queue and steering paths. Pending phone text stays in memory. Saving a URL requires confirmed submission and continuous opt-in through delivery and settlement. Revoked and refused drafts cannot add links. The terminal shows the a shortcut for Auto-save only while Links has focus. Cancelled and rejected pastes kept the draft during replay. The isolated host saved only accepted personal links while capture was enabled.",
+    "fingerprint": "aca282b666fbc47f51b3e4d724f592feda791e7303973a116954277737cc3cc1"
   },
   "messaging.fallback": {
     "assessment": "supported",

@@ -5442,7 +5442,11 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
     state.finish_panel(&read, display(id.clone()));
     let page = checkpoint(&state, 54, "file-preview.svg");
     assert!(
-        page.contains("Second review.") && page.contains("Open copy"),
+        page.contains("Second review.")
+            && page.contains("Open copy")
+            && page.contains("Save copy")
+            && !page.contains("s Save copy")
+            && !page.contains("o Open copy"),
         "{page}"
     );
     assert!(state.panel_request(now, true).is_none());
@@ -5462,7 +5466,9 @@ fn launch_files_panel_uses_host_ids_and_requires_explicit_open() {
     state.handle_key(KeyCode::Char('v'));
     let expanded = session_frame(&state);
     assert!(
-        expanded.contains("Open copy") && expanded.contains("Esc back"),
+        expanded.contains("o Open copy")
+            && expanded.contains("s Save copy")
+            && expanded.contains("Esc back"),
         "{expanded}"
     );
     for _ in 0..5 {
@@ -5941,6 +5947,16 @@ fn writing_a_personal_note_never_converts_a_transcript_or_a_draft() {
     reading_reply(&mut state, now, "/v1/notes/list", |_| {
         Some(json!({"notes":[]}))
     });
+    state.handle_key(KeyCode::Char('v'));
+    let unfocused = checkpoint(&state, 30, "personal-note-pinned.svg");
+    assert!(
+        unfocused.contains("Meeting")
+            && unfocused.contains("Note")
+            && !unfocused.contains("w Note")
+            && !unfocused.contains("n Meeting"),
+        "{unfocused}"
+    );
+    state.handle_key(KeyCode::Char('v'));
     let empty = checkpoint(&state, 30, "personal-note-list.svg");
     assert!(
         empty.contains("w Note") && empty.contains("n Meeting"),
@@ -6160,7 +6176,74 @@ fn links(titles: &[&str]) -> serde_json::Value {
     json!({"mode":"lexical","hits":hits})
 }
 
-// spec[ref library.capture.prompt-links+2]
+// spec[verify library.capture.prompt-links+2]
+#[test]
+fn cancelling_or_refusing_a_pasted_link_preserves_the_draft_without_refreshing_links() {
+    use crossterm::event::KeyModifiers;
+    use vapor_proto::{
+        panel::App,
+        session_input::{Phase, Receipt},
+    };
+    use vapor_tui::app::reply::{InputRequest, InputResponse};
+    for cancelled in [true, false] {
+        let (mut state, now) = reading_panel(App::Links);
+        reading_reply(&mut state, now, "/v1/links/list", |_| {
+            Some(links(&["Beach"]))
+        });
+        let status = queued_link(&mut state);
+        let InputRequest::Status(key) = &*status else {
+            panic!()
+        };
+        let receipt = |phase| {
+            Some(InputResponse::Receipt(Receipt {
+                request_id: key.request_id.clone(),
+                phase,
+            }))
+        };
+        if cancelled {
+            state.finish_session_input(&status, receipt(Phase::Queued));
+            let queued = checkpoint(&state, 54, "links-cancel-queued.svg");
+            assert!(
+                queued.contains("Ctrl+X") && queued.contains("Beach"),
+                "{queued}"
+            );
+            let Some(TuiAction::SessionInput(cancel)) =
+                state.handle_modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL)
+            else {
+                panic!()
+            };
+            assert!(matches!(&*cancel,InputRequest::Cancel(k) if k==key));
+            state.finish_session_input(&cancel, receipt(Phase::Cancelled));
+        } else {
+            state.finish_session_input(&status, receipt(Phase::Refused));
+        }
+        confirm_link(&mut state, &status);
+        assert!(state.panel_request(now, true).is_none());
+        let (name, notice) = if cancelled {
+            ("links-cancelled.svg", "Cancelled")
+        } else {
+            ("links-refused.svg", "Not sent")
+        };
+        let kept = checkpoint(&state, 54, name);
+        assert!(
+            kept.contains(notice)
+                && kept.contains("https://example.org/cove")
+                && kept.contains("Beach")
+                && kept.contains("Auto-save")
+                && !kept.contains("a Auto-save")
+                && !kept.contains("/ Find")
+                && !kept.contains("v Tabs")
+                && !kept.contains("Cove"),
+            "{kept}"
+        );
+        let Some(TuiAction::SessionInput(check)) = state.handle_key(KeyCode::Enter) else {
+            panic!()
+        };
+        assert!(matches!(&*check,InputRequest::Read(subject) if subject==&key.subject));
+    }
+}
+
+// spec[verify library.capture.prompt-links+2]
 #[test]
 fn submitted_reply_refreshes_only_the_matching_links_list_once() {
     use vapor_proto::panel::App;
@@ -6895,18 +6978,14 @@ fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
     };
     finish(&mut state, Action::Preview, None, true);
     let ready = checkpoint(&state, 54, "music-ready.svg");
-    for line in [
-        "Night Bus",
-        "Model A",
-        "1.0 MiB",
-        "Enter play",
-        "s Project",
-        "w WAV",
-    ] {
+    for line in ["Night Bus", "Model A", "1.0 MiB", "Play", "Project", "WAV"] {
         assert!(ready.contains(line), "{ready}");
     }
+    for hint in ["Enter play", "s Project", "w WAV"] {
+        assert!(!ready.contains(hint), "{ready}");
+    }
     assert!(state.panel_request(now, true).is_none());
-    click_label(&mut state, &ready, "play");
+    click_label(&mut state, &ready, "Play");
     finish(
         &mut state,
         Action::Play,
@@ -6914,7 +6993,14 @@ fn music_reads_a_local_take_and_only_opens_after_an_explicit_action() {
         true,
     );
     let opened = checkpoint(&state, 54, "music-play.svg");
-    assert!(opened.contains("Opened ./vapor-example.wav"), "{opened}");
+    for label in [
+        "Opened ./vapor-example.wav",
+        "Enter play",
+        "s Project",
+        "w WAV",
+    ] {
+        assert!(opened.contains(label), "{opened}");
+    }
     state.handle_key(KeyCode::Char('s'));
     finish(
         &mut state,
@@ -7091,6 +7177,31 @@ fn forum_panel_finds_a_passage_and_returns_to_the_previous_scroll_position() {
         "{before}"
     );
     assert!(state.panel_request(now, true).is_none());
+    state.handle_key(KeyCode::Char('v'));
+    let unfocused = checkpoint(&state, 54, "forum-citation-blur.svg");
+    assert!(
+        unfocused.contains("Links · Trip")
+            && unfocused.contains("Next")
+            && unfocused.contains("Search")
+            && unfocused.contains("Threads")
+            && !unfocused.contains("/ Search")
+            && !unfocused.contains("Esc threads")
+            && !unfocused.contains("l Links")
+            && !unfocused.contains("F7"),
+        "{unfocused}"
+    );
+    state.handle_key(KeyCode::F(7));
+    state.handle_key(KeyCode::Char('l'));
+    assert!(state.panel_request(now, true).is_none());
+    click_label(&mut state, &unfocused, "Next");
+    let changed = checkpoint(&state, 54, "forum-citation-click.svg");
+    assert!(
+        changed.contains("Links · Guide") && !changed.contains("F7"),
+        "{changed}"
+    );
+    state.handle_key(KeyCode::Char('v'));
+    state.handle_key(KeyCode::F(7));
+    assert_eq!(checkpoint(&state, 54, "forum-citation-focus.svg"), before);
     state.handle_key(KeyCode::F(7));
     click_label(&mut state, &before, "l Links");
     assert!(state.panel_request(now, true).is_none());
