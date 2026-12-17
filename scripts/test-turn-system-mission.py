@@ -8,7 +8,7 @@ import subprocess
 import time
 
 
-def replay(binaries, home, env, socket, host, profile, seed, eventually, connection, automatic=False):
+def replay(binaries, home, env, socket, host, profile, seed, eventually, connection, automatic=False, grouped_prompts=None):
     token=(home/"local-token").read_text().strip()
 
     def api(method,path,payload=None,expected_status=None):
@@ -67,7 +67,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     meta=trail(["summary-input"],{"session_id":sid,"exchange_id":eid,"metadata_only":True})
     assert meta["action"]=="ready",meta
     if automatic:
-        return verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in)
+        return verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in, grouped_prompts)
 
     mission=api("POST","/v2/missions",{"request_id":"chapter-journey","start":{"prompt":{"text":"Summarize the sample."}}})["mission"]
     commands=f"/v2/missions/{mission}/commands"
@@ -302,7 +302,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
 
 
 # spec[verify summary.turn.automatic]
-def verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in):
+def verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in, grouped_prompts):
     """Use a real daemon with default kernel settings and a synthetic subscription."""
     from contextlib import closing
     from datetime import datetime, timezone
@@ -521,15 +521,22 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     (receipt / "ambiguous").touch()
     assert api("GET", resumed)["state"] == "unavailable"
 
-    # A completed first turn one byte above the content limit stays local.
-    # Its verified position lets the following turn publish exactly once.
+    # The default replay exceeds the text limit by one byte. A paired
+    # source build can instead exceed the segment limit with short prompts.
     conversation = native[:-2] + "88"
     copy = copy.with_name("rollout-" + conversation + ".jsonl")
+    if grouped_prompts:
+        prompts = [("event_msg", {"type":"user_message", "id":f"follow-{i}", "message":f"xxxxx{i:04}"})
+                   for i in range(grouped_prompts)]
+        answer = "Done."
+    else:
+        prompts = [("event_msg", {"type":"user_message", "message":"Show"})]
+        answer = "x"*(64*1024-3)
     large_events = [
         ("session_meta", {"id":conversation}),
         ("turn_context", {"turn_id":"oversized"}),
-        ("event_msg", {"type":"user_message","message":"Show"}),
-        ("event_msg", {"type":"task_complete","last_agent_message":"x"*(64*1024-3)}),
+        *prompts,
+        ("event_msg", {"type":"task_complete","last_agent_message":answer}),
         *codex_events[4:],
     ]
     transcript = "".join(json.dumps({"timestamp":stamp, "type":kind, "payload":payload})+"\n"
@@ -549,9 +556,13 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert rows[0]["summary"] == "Summary unavailable. Turn exceeds the size limit.", rows
     assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2", "1", "2", "2"]
     assert api("GET", path)["used_microfuel"] == 3_600_000
-    # An in-place edit to the unselected middle invalidates the full prefix.
-    copy.write_text(transcript[:30000] + "y" + transcript[30001:])
+    # Editing the last follow-up or the middle of a long reply invalidates
+    # the entire prefix even when the IDs and total byte count stay fixed.
+    offset = transcript.index(f"xxxxx{grouped_prompts-1:04}") if grouped_prompts else 30000
+    copy.write_text(transcript[:offset] + "y" + transcript[offset+1:])
     assert not after_oversize()
+    if grouped_prompts:
+        print(f"Verified a local status for {grouped_prompts} prompts, one summary for the next turn and withdrawal on edit.")
     api("POST", path, {"action":"off"})
     brief = {"title":"Panel", "instructions":"Test dashboard", "project":"sample", "cwd":str(home / "src" / "sample"),
              "work_class":"taste", "daily_microfuel":0, "estimate_microfuel":1_000_000,
