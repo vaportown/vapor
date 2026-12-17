@@ -203,11 +203,12 @@ enum Page {
     More(Checkpoint),
     Complete(Vec<Intent>),
 }
+pub(crate) const METADATA_BYTES: u64 = 64 * 1024;
 async fn metadata(body: Value) -> Option<Value> {
     let mut cmd = tokio::process::Command::new(crate::trail::executable()?);
     cmd.arg("summary-input");
     let body = serde_json::to_vec(&body).ok()?;
-    serde_json::from_slice(&pipe(cmd, Some(&body), 65536).await?).ok()
+    serde_json::from_slice(&pipe(cmd, Some(&body), METADATA_BYTES).await?).ok()
 }
 fn layout(rows: &[Row]) -> String {
     use sha2::{Digest, Sha256};
