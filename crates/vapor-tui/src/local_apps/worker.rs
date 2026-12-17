@@ -159,6 +159,7 @@ impl TuiState {
     }
 
     fn receive_apps(&mut self, wait: bool) {
+        self.poll_installations(wait);
         let Some(page) = &mut self.apps else { return };
         if self.apps_worker.collect_page(page, wait) {
             self.frame.borrow_mut().clear();

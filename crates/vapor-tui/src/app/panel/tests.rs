@@ -5,6 +5,7 @@ use super::*;
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
+use vapor_app_core::local_apps::{AppsCommand, AppsReply, AppsRequest, execute};
 use vapor_proto::{
     ViewSection,
     search::{ForumMatch, ForumMatches, ForumMode},
@@ -109,6 +110,185 @@ fn short_picker_scrolls_immediately_and_only_confirms_a_painted_choice() {
     s.handle_key(Key::Enter);
     let request = s.panel_request(now, true).unwrap();
     assert!(matches!(&*request, Request::Set(p) if p.tabs.last().unwrap().app == App::Links));
+}
+
+fn library(s: &TuiState, command: AppsCommand) -> AppsReply {
+    let dir = s.apps_directory.as_ref().unwrap();
+    let revision = execute(
+        dir,
+        AppsRequest {
+            revision: None,
+            command: AppsCommand::List,
+        },
+    )
+    .unwrap()
+    .revision;
+    execute(
+        dir,
+        AppsRequest {
+            revision: Some(revision),
+            command,
+        },
+    )
+    .unwrap()
+}
+
+fn choose_installed(s: &mut TuiState) {
+    s.handle_key(Key::Char('+'));
+    s.handle_key(Key::End);
+    assert!(paint(s, 10).contains("Custom apps"));
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+}
+
+// spec[verify app.panel.custom]
+#[test]
+fn an_expired_choice_never_selects_its_replacement_even_with_the_same_name() {
+    let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
+    let (mut s, now) = session(App::Browser);
+    s.apps_directory = Some(dir.path().join("apps"));
+    let create = AppsCommand::Create {
+        name: "Reading".into(),
+    };
+    let previous = library(&s, create.clone()).focus.unwrap();
+    choose_installed(&mut s);
+    assert!(paint(&s, 10).contains("Reading"));
+    library(
+        &s,
+        AppsCommand::DeleteApp {
+            app: previous.clone(),
+        },
+    );
+    let current = library(&s, create).focus.unwrap();
+    assert_ne!(current, previous);
+    mouse(&mut s, MouseEventKind::Down(MouseButton::Left), 1);
+    s.wait_for_apps();
+    assert!(paint(&s, 10).contains("Apps changed"));
+    s.handle_key(Key::Enter);
+    assert!(s.panel_request(now, true).is_none());
+    s.handle_key(Key::Char('r'));
+    s.wait_for_apps();
+    mouse(&mut s, MouseEventKind::Down(MouseButton::Left), 1);
+    assert!(
+        s.panel_request(now, true).is_none(),
+        "stale pointer after reload"
+    );
+    assert!(paint(&s, 10).contains("Reading"));
+    mouse(&mut s, MouseEventKind::Down(MouseButton::Left), 1);
+    s.wait_for_apps();
+    let save = s.panel_request(now, true).unwrap();
+    let Request::Set(mut panel) = (*save).clone() else {
+        panic!()
+    };
+    assert_eq!(panel.tabs[1].target, Some(current));
+    assert!(!format!("{panel:?}").contains("Reading"));
+    panel.revision += 1;
+    panel.tabs[1].title = "Shelf".into();
+    panel.tabs[1].pinned = false;
+    s.finish_panel(&save, Some(Answer::Panel(panel.clone())));
+    choose_installed(&mut s);
+    assert!(paint(&s, 10).contains("Reading"));
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+    panel.tabs[1].pinned = true;
+    assert_eq!(
+        s.panel_request(now, true).as_deref(),
+        Some(&Request::Set(panel))
+    );
+}
+
+// spec[verify app.panel.custom]
+#[test]
+fn a_scrolled_pin_cannot_follow_a_replacement_wrapper_or_old_pointer() {
+    let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
+    let (mut s, now) = session(App::Browser);
+    s.apps_directory = Some(dir.path().join("apps"));
+    for i in 0..8 {
+        library(
+            &s,
+            AppsCommand::Create {
+                name: format!("Entry {i}"),
+            },
+        );
+    }
+    choose_installed(&mut s);
+    assert!(paint(&s, 10).contains("Entry 7"));
+    mouse(&mut s, MouseEventKind::ScrollDown, 2);
+    assert!(!paint(&s, 10).contains("Entry 7"));
+    s.handle_key(Key::PageDown);
+    s.handle_key(Key::End);
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+    assert!(s.panel_request(now, true).is_none());
+    let rows = paint(&s, 10);
+    assert!(rows.lines().nth(3).unwrap().contains("Entry 0"), "{rows}");
+    mouse(&mut s, MouseEventKind::Down(MouseButton::Left), 3);
+    let mut next = s.selected_task().unwrap().clone();
+    next.session_id = Some(vapor_proto::SessionId("another-wrapper".into()));
+    s.update_tasks(vec![next]);
+    s.wait_for_apps();
+    let read = s.panel_request(now, true).unwrap();
+    let Request::Read(subject) = &*read else {
+        panic!("{read:?}")
+    };
+    s.finish_panel(&read, Some(Answer::Panel(Panel::initial(subject.clone()))));
+    mouse(&mut s, MouseEventKind::Down(MouseButton::Left), 3);
+    s.wait_for_apps();
+    assert!(!s.choosing_app() && !s.panel.changing_tabs());
+    assert!(!paint(&s, 10).contains("Entry 0"));
+}
+
+// spec[verify app.panel.custom]
+#[test]
+fn pin_confirmation_stays_with_its_current_visit_and_panel_revision() {
+    let dir = tempfile::tempdir_in(vapor_os::private_file::app_test_parent().unwrap()).unwrap();
+    let (mut s, now) = session(App::Browser);
+    choose_installed(&mut s);
+    assert!(paint(&s, 10).contains("local host"));
+    for key in [Key::Enter, Key::Char('6'), Key::Esc, Key::Esc] {
+        s.handle_key(key);
+    }
+    assert!(s.apps.is_none() && s.panel_request(now, true).is_none());
+    s.apps_directory = Some(dir.path().join("apps"));
+    choose_installed(&mut s);
+    assert!(paint(&s, 10).contains("No apps installed"));
+    s.handle_key(Key::Esc);
+    s.handle_key(Key::Esc);
+    library(
+        &s,
+        AppsCommand::Create {
+            name: "Reading".into(),
+        },
+    );
+    choose_installed(&mut s);
+    assert!(paint(&s, 10).contains("Reading"));
+    s.handle_key(Key::Enter);
+    s.handle_key(Key::Esc);
+    s.wait_for_apps();
+    s.handle_key(Key::Enter);
+    assert!(paint(&s, 10).contains("Custom apps"));
+    assert!(s.panel_request(now, true).is_none());
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+    assert!(paint(&s, 10).contains("Reading"));
+    let later = now + Duration::from_secs(6);
+    let refresh = s.panel_request(later, true).unwrap();
+    let mut panel = s.panel.panel.clone().unwrap();
+    panel.revision += 1;
+    s.finish_panel(&refresh, Some(Answer::Panel(panel)));
+    s.handle_key(Key::Enter);
+    s.wait_for_apps();
+    assert!(paint(&s, 10).contains("Apps changed"));
+    assert!(s.panel_request(later, true).is_none());
+    s.handle_key(Key::Char('r'));
+    s.wait_for_apps();
+    assert!(paint(&s, 10).contains("Reading"));
+    s.handle_key(Key::Enter);
+    assert!(s.panel_request(later, false).is_none());
+    s.wait_for_apps();
+    let next = s.panel_request(later, true).unwrap();
+    assert!(matches!(&*next, Request::Read(_)));
+    assert!(!paint(&s, 10).contains("Reading"));
 }
 
 #[test]

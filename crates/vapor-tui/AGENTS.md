@@ -100,6 +100,7 @@ just vlint-walks
 just vlint-walks keyboard-focus
 just vlint-walks browse-directory
 just vlint-walks terminal-monochrome
+just vlint-walks native-apps inspect-pool
 just vlint-walks find-session inspect-pool read-forum
 just vlint-walks find-session terminal-pointer steer-mission scroll-terminal review-sessions
 ```
@@ -107,6 +108,8 @@ just vlint-walks find-session terminal-pointer steer-mission scroll-terminal rev
 Run `just vlint-walks keyboard-focus` to check the shortcuts that disappear from a short footer. Click `? Keys` or press `?` or `F1` in a workspace. Wheel, page and drag to the last line, resize, then press `Esc`. Check the same selection, reply and saved prompt on return. Press `v` to focus an app tab and `?` to read the panel shortcuts. Try Delete during the guide and immediately after Escape, then type `?` in the tab title. The guide reuses the original turn reader. It owns input until closed and clears pointer targets, Kitty images and OSC 8 links. Editors keep `?` as text.
 
 Use `just vlint-walks terminal-monochrome` to inspect Pool selection, the moving scroll thumb, chart shading and typed block characters at narrow widths. This headless journey uses synthetic data and needs no graphics terminal.
+
+Run `just vlint-walks native-apps inspect-pool` to check local app pins and quota gauges. Open a session, press `+`, then choose Custom apps. Try pinning Books after a second visit has changed the library. Reload the choices with `r`, choose Books, and check that the shared tab has a generic title and opens the local installation. In Pool, check both percentages and their gauges at 30 columns. These headless walks use temporary app libraries and synthetic accounts.
 
 Run `just vlint-walks browse-directory` to open Drafts at 30 columns, read a note, and use Escape twice to return to the selected folder at 128 columns. Check the PNG fallback, focus loss, withdrawn access and paging. A fresh read restores each parent by handle. The terminal labels previews limited to the first 64 KiB. These headless checks use synthetic content and need no installed host.
 
