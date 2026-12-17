@@ -691,6 +691,13 @@ impl Job<'_> {
         if amount > self.grant.max_microfuel {
             return Err("budget");
         }
+        if automatic && let Some(summary) = attempt.turn_only {
+            // Preserve the last verified revision just as for local excerpts.
+            // Manual Missions require the full, unambiguous observation.
+            source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+            let summary = cleaned(self.state, &summary).await?;
+            return self.publish_local(record, generation, prev, summary).await;
+        }
         let digest = attempt.digest.ok_or("unqualified")?;
         // This lookup also withdraws indexed prose if privacy was revoked during the call.
         source(&self.path, &self.history, &self.host, &self.grant, true).await?;

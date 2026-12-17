@@ -44,6 +44,12 @@ pub struct FinalizedChapter {
     pub summary: String,
 }
 
+impl FinalizedChapter {
+    fn valid(&self) -> bool {
+        line(&self.title, 96, 12) && line(&self.summary, 2048, 120)
+    }
+}
+
 fn line(s: &str, chars: usize, words: usize) -> bool {
     !s.trim().is_empty()
         && s.chars().count() <= chars
@@ -63,12 +69,7 @@ impl Digest {
             && line(&self.chapter_summary, 2048, 120)
             && (input.turn != 1 || self.starts_chapter)
             && match &self.finalized_chapter {
-                Some(finalized) => {
-                    input.turn > 1
-                        && self.starts_chapter
-                        && line(&finalized.title, 96, 12)
-                        && line(&finalized.summary, 2048, 120)
-                }
+                Some(finalized) => input.turn > 1 && self.starts_chapter && finalized.valid(),
                 None => input.turn == 1 || !self.starts_chapter,
             }
             && (self.outcome == Outcome::Asked) != self.asks.is_empty()
@@ -102,6 +103,8 @@ pub struct Attempt {
     /// A single matching API request, including server wait and input processing.
     pub api_ms: Option<u64>,
     pub digest: Option<Digest>,
+    /// An independently verified turn with contradictory chapter instructions.
+    pub turn_only: Option<String>,
 }
 
 fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
@@ -140,14 +143,29 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
                 None => u.cache_creation_input_tokens == 0,
             }
     });
-    let digest = if observed && envelope["is_error"] == false && envelope["subtype"] == "success" {
+    let candidate = if observed && envelope["is_error"] == false && envelope["subtype"] == "success"
+    {
         envelope["result"]
             .as_str()
             .and_then(|text| serde_json::from_str::<Digest>(text).ok())
-            .filter(|d| d.valid(input))
     } else {
         None
     };
+    let mut turn_only = None;
+    let digest = candidate.and_then(|mut answer| {
+        // A continuation sometimes also closes a chapter. Never guess which
+        // instruction won. Check every field and expose neither chapter pair.
+        if input.turn > 1
+            && !answer.starts_chapter
+            && let Some(extra) = answer.finalized_chapter.take()
+        {
+            if extra.valid() && answer.valid(input) {
+                turn_only = Some(answer.turn_summary);
+            }
+            return None;
+        }
+        answer.valid(input).then_some(answer)
+    });
     let api_ms = usage
         .as_ref()
         .and_then(|_| envelope["duration_api_ms"].as_u64())
@@ -155,6 +173,7 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
     Attempt {
         usage,
         digest,
+        turn_only,
         api_ms,
     }
 }
@@ -297,6 +316,57 @@ mod tests {
         assert!(valid(&answer));
         answer["starts_chapter"] = json!(true);
         assert!(!valid(&answer));
+    }
+
+    #[test]
+    fn conflicting_chapter_fields_salvage_only_the_checked_turn() {
+        let model = "claude-sonnet-4-6";
+        let source = Input {
+            turn: 2,
+            previous_chapter: "",
+            current_chapter: "The release note needs an audience.",
+            request: "Finish the release note.",
+            response: "Which edition should I use?",
+        };
+        let read = |answer: &Value, turn, observed: &str| {
+            let envelope = json!({"modelUsage":{(observed):{}},"num_turns":1,"is_error":false,
+                "subtype":"success","result":answer.to_string()});
+            parse(
+                &serde_json::to_vec(&envelope).unwrap(),
+                model,
+                &Input { turn, ..source },
+            )
+        };
+        let mut answer = json!({
+            "turn_summary":"Asked which edition to use.",
+            "chapter_title":"Release announcement",
+            "chapter_summary":"The release note awaits an edition.",
+            "starts_chapter":false,"outcome":"asked","asks":[source.response],
+            "finalized_chapter":{"title":"Guide repair","summary":"The guide is finished."}
+        });
+        let partial = read(&answer, 2, model);
+        assert!(partial.digest.is_none());
+        assert_eq!(
+            partial.turn_only.as_deref(),
+            Some("Asked which edition to use.")
+        );
+        assert!(read(&answer, 1, model).turn_only.is_none());
+        assert!(read(&answer, 2, "other").turn_only.is_none());
+        for (field, invalid) in [
+            ("asks", json!(["Did this ship?"])),
+            ("outcome", json!("done")),
+            ("turn_summary", json!("")),
+            ("chapter_title", json!("")),
+            ("finalized_chapter", json!({"title":" ", "summary":"Done."})),
+        ] {
+            let mut broken = answer.clone();
+            broken[field] = invalid;
+            assert!(read(&broken, 2, model).turn_only.is_none(), "{field}");
+        }
+        answer["starts_chapter"] = json!(true);
+        assert!(read(&answer, 2, model).turn_only.is_none());
+        answer["finalized_chapter"] = Value::Null;
+        assert!(read(&answer, 2, model).turn_only.is_none());
     }
 
     // spec[verify summary.final.harness-model]

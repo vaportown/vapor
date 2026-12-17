@@ -462,7 +462,8 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert calls.read_text().splitlines() == ["1", "2", "3"]
 
     # An unusable model result must not orphan every subsequent turn.
-    # The excerpt keeps its original exchange ID and consumes no second call.
+    # The second turn contradicts its own chapter decision. Keep only its
+    # checked summary, with neither proposed chapter and no extra call.
     (home / "missing-title").touch()
     recovery = bind("recovery", fixture("44", 2))
     report("recovery", "malformed")
@@ -470,7 +471,11 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         value = api("GET", recovery)
         return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
     eventually(recovered, "The invalid first turn stranded the second", 45)
-    rows = api("GET", recovery + "&expand=1")["chapters"][0]["turns"]
+    preserved = api("GET", recovery + "&expand=1")["chapters"]
+    assert len(preserved) == 1 and preserved[0]["title"] == "Summary unavailable", preserved
+    assert preserved[0]["summary"] == "The first turn has no generated summary."
+    rows = preserved[0]["turns"]
+    assert [t["turn"] for t in rows] == [1, 2] and rows[1]["summary"] == "The second sample passed.", rows
     assert len(rows) == 2 and rows[0]["summary"].startswith("Excerpt · Checked the sample."), rows
     assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2"]
     (home / "missing-title").unlink()
