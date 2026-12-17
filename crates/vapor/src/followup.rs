@@ -160,7 +160,8 @@ enum PasteStep {
     Enter,
     /// Wait for the client to acknowledge the one Enter sent for this draft.
     Started {
-        until: Instant,
+        /// Once the grace period elapses the observer owns no input.
+        until: Option<Instant>,
         sent_ms: u64,
         check_at: Instant,
     },
@@ -245,7 +246,13 @@ impl AutoFollowup {
     /// must yield while this returns `true`.
     #[must_use]
     pub(crate) fn typing(&self) -> bool {
-        self.pending_paste.is_some()
+        self.pending_paste.is_some() && !self.awaiting_receipt()
+    }
+
+    fn awaiting_receipt(&self) -> bool {
+        self.pending_paste
+            .as_ref()
+            .is_some_and(|paste| matches!(paste.step, PasteStep::Started { until: None, .. }))
     }
 
     /// True while a background follow-up judge is running for the current idle prompt.
@@ -461,8 +468,20 @@ impl AutoFollowup {
             self.next_check = None;
         }
 
+        // A busy or sleeping host can skip the entire grace period.
+        // Expire it before interpreting the first frame after the gap.
+        if let Some(PendingPaste {
+            step: PasteStep::Started { until, .. },
+            ..
+        }) = &mut self.pending_paste
+            && until.is_some_and(|deadline| seen.now >= deadline)
+        {
+            self.watch.overdue(seen.now);
+            *until = None;
+        }
+
         // Track working transitions and confirm submitted follow-ups.
-        if seen.working {
+        if seen.working && !self.awaiting_receipt() {
             self.turn_seen = true;
             self.idle_since = None;
             self.next_check = None;
@@ -488,13 +507,12 @@ impl AutoFollowup {
         // Phase 2. Verify the pasted draft before sending its only Enter.
         if let Some(paste) = &mut self.pending_paste {
             let still_valid = !blocked
-                && seen.clear_to_submit
                 && policy == paste.policy
                 && selection_generation == paste.selection_generation;
 
-            match paste.step {
+            match &mut paste.step {
                 PasteStep::Enter => {
-                    if !still_valid || seen.now >= paste.enter_by {
+                    if !still_valid || !seen.clear_to_submit || seen.now >= paste.enter_by {
                         self.withheld();
                         return FollowupAction::Nothing;
                     }
@@ -520,7 +538,7 @@ impl AutoFollowup {
                     }
                     self.turn_seen = false;
                     paste.step = PasteStep::Started {
-                        until: seen.now + self.pace.answer_grace,
+                        until: Some(seen.now + self.pace.answer_grace),
                         sent_ms: seen.now_ms,
                         check_at: seen.now + self.pace.enter_delay,
                     };
@@ -534,25 +552,33 @@ impl AutoFollowup {
                     // A short answer might finish between frames. The exact
                     // submitted line in a fresh transcript can prove it.
                     // Neither a blank editor nor a changed footer can.
-                    if !still_valid {
+                    if !still_valid || (!seen.clear_to_submit && !seen.working) {
                         self.watch.note(RecoveryOutcome::Withdrawn, seen.now);
                         self.withheld();
-                    } else if seen.now >= until {
-                        self.watch.note(RecoveryOutcome::Unconfirmed, seen.now);
-                        self.withheld();
-                    } else if seen.at_empty_prompt && screen_settled && seen.now >= check_at {
-                        paste.step = PasteStep::Started {
-                            until,
-                            sent_ms,
-                            check_at: seen.now + self.pace.enter_delay,
-                        };
+                        return FollowupAction::Nothing;
+                    }
+                    // Past the grace period, work alone cannot identify the
+                    // request. Wait for an exact match at the next idle prompt.
+                    if !seen.working
+                        && seen.at_empty_prompt
+                        && screen_settled
+                        && seen.now >= *check_at
+                    {
+                        *check_at = seen.now
+                            + if until.is_none() {
+                                self.pace.idle_recheck
+                            } else {
+                                self.pace.enter_delay
+                            };
                         if let TurnRead::Ready(turn) = read_turn()
                             && !turn.from_screen_tail
-                            && turn.at_ms >= sent_ms
+                            && turn.at_ms >= *sent_ms
                             && turn.user_prompt.as_ref() == Some(&paste.line)
                             && !turn.assistant_response.trim().is_empty()
                         {
                             self.turn_seen = true;
+                            self.idle_since = None;
+                            self.next_check = None;
                             self.watch.note(RecoveryOutcome::Started, seen.now);
                             self.pending_paste = None;
                         }
@@ -1762,6 +1788,85 @@ mod tests {
                 "{case}"
             );
             assert_eq!(af.turn_seen, case == "confirmed", "{case}");
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn a_slow_followup_receipt_releases_the_editor_and_can_resume_only_its_own_turn() {
+        for case in [
+            "exact",
+            "other",
+            "stale",
+            "input",
+            "policy",
+            "new client",
+            "late spinner",
+            "late work",
+            "screen",
+            "empty",
+            "panel",
+        ] {
+            let (mut af, mut f, before, line) = first_followup_enter();
+            let sent = f.seen.now;
+            let sent_ms = f.seen.now_ms;
+            f.seen.at_empty_prompt = true;
+            let tick = |af: &mut AutoFollowup, frame, turn| {
+                tick_turn(
+                    af,
+                    frame,
+                    &sample_facts(),
+                    &TermModes::default(),
+                    TurnRead::Ready(turn),
+                    &mut |_| false,
+                )
+            };
+            f.seen.now += fast_pace().answer_grace;
+            f.seen.now_ms += 30;
+            // No tick occurred between Enter and this frame. Reaching
+            // the deadline on a working frame must still expire the grace.
+            f.seen.working = matches!(case, "late spinner" | "late work");
+            f.seen.at_empty_prompt = !f.seen.working;
+            f.seen.clear_to_submit = !f.seen.working;
+            assert_eq!(tick(&mut af, f, before.clone()), FollowupAction::Nothing);
+            assert!(!af.typing() && !af.turn_seen, "{case}");
+            f.seen.working = false;
+            f.seen.at_empty_prompt = true;
+            f.seen.clear_to_submit = true;
+            let mut reply = sample_turn(
+                "late",
+                sent_ms + 60,
+                Some(&line),
+                "Still need to verify the release.",
+            );
+            match case {
+                "other" | "late spinner" => reply.user_prompt = Some("Another request.".into()),
+                "stale" => reply.at_ms = sent_ms - 1,
+                "input" => f.selection_generation += 1,
+                "policy" => af.policy_changed(sent_ms + 35),
+                "new client" => af.client_replaced(sent_ms + 35, f.selection_generation),
+                "screen" => reply.from_screen_tail = true,
+                "empty" => reply.assistant_response.clear(),
+                "panel" => f.blocked = true,
+                _ => {}
+            }
+            for elapsed in [60, 100, 150] {
+                f.seen.now = sent + Duration::from_millis(elapsed);
+                f.seen.now_ms = sent_ms + elapsed;
+                let action = tick(&mut af, f, reply.clone());
+                assert_eq!(
+                    matches!(action, FollowupAction::StartJudge { .. }),
+                    matches!(case, "exact" | "late work") && elapsed == 150,
+                    "{case} {elapsed} ms"
+                );
+                assert!(matches!(
+                    action,
+                    FollowupAction::Nothing | FollowupAction::StartJudge { .. }
+                ));
+                f.blocked = false;
+            }
+            assert!(!af.typing());
+            assert_eq!(af.consecutive_sent(), 1);
         }
     }
 

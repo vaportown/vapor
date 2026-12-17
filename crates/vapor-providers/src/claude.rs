@@ -991,8 +991,18 @@ impl ClaudeForms {
                     self.unknown = true;
                     continue;
                 };
-                let form = if let Some(items) = block["input"].get("questions") {
+                let input = &block["input"];
+                if ![row, &row["message"], block, input]
+                    .into_iter()
+                    .all(crate::questions::available)
+                {
+                    self.calls.remove(&key(id));
+                    self.unknown = true;
+                    continue;
+                }
+                let form = if let Some(items) = input.get("questions") {
                     let Some(form) = crate::questions::Form::read(items, "question") else {
+                        self.calls.remove(&key(id));
                         self.unknown = true;
                         continue;
                     };
@@ -1000,8 +1010,21 @@ impl ClaudeForms {
                 } else {
                     None
                 };
-                if self.calls.insert(key(id), form).is_some() {
-                    self.unknown = true;
+                match self.calls.entry(key(id)) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(form);
+                    }
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let same = match (e.get(), &form) {
+                            (Some(old), Some(new)) => old.same_questions(new),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !same {
+                            e.remove();
+                            self.unknown = true;
+                        }
+                    }
                 }
             }
         } else if row["type"] == "user" && (self.unknown || !self.calls.is_empty()) {
@@ -1020,7 +1043,10 @@ impl ClaudeForms {
                 };
                 let key = key(id);
                 let result = &row["toolUseResult"];
-                if !crate::questions::successful(block) || !crate::questions::successful(result) {
+                if ![row, &row["message"], block, result]
+                    .into_iter()
+                    .all(crate::questions::successful)
+                {
                     continue;
                 }
                 match self.calls.get_mut(&key) {
@@ -1066,7 +1092,9 @@ pub(crate) fn question_context(jsonl: &str) -> (bool, Vec<PublicTurn>) {
         {
             if let Some(reply) = forms.observe(&row) {
                 answers.push(reply);
-            } else if row["type"] == "user" && request_text(&row).is_some() {
+            } else if request_text(&row)
+                .is_some_and(|request| !vapor_core::followup::is_vapor_automated_prompt(&request))
+            {
                 answers.clear();
             }
         }

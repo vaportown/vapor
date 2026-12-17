@@ -274,7 +274,7 @@ impl RecoveryWatch {
 
     /// Publish the miss now. The read-only delivery check can still
     /// replace it with a late receipt under this same key.
-    pub(super) fn overdue(&mut self, now: Instant) {
+    pub(crate) fn overdue(&mut self, now: Instant) {
         self.record(RecoveryOutcome::Unconfirmed, now);
     }
 
@@ -285,6 +285,8 @@ impl RecoveryWatch {
         if outcome == RecoveryOutcome::Retrying {
             attempt.retried.store(true, Ordering::Relaxed);
         }
+        let confirmed_late =
+            attempt.last == RecoveryOutcome::Unconfirmed && outcome == RecoveryOutcome::Started;
         attempt.last = outcome;
         self.health.with(|s| {
             let from = &attempt.origin;
@@ -294,6 +296,7 @@ impl RecoveryWatch {
                     evidence: attempt.evidence,
                     outcome,
                     retried: attempt.retried.load(Ordering::Relaxed),
+                    confirmed_late,
                     elapsed_ms: ms(now.saturating_duration_since(attempt.since)),
                 }),
                 Some(&from.key),
@@ -1106,6 +1109,8 @@ mod tests {
         let row = &window.recovery[&RecoveryKind::Recap];
         assert_eq!(row.attempts, 4);
         assert_eq!(row.count(RecoveryOutcome::Started), 2);
+        assert_eq!((row.confirmed_late, row.retried), (2, 0));
+        assert_eq!((row.problem.numerator, row.problem.denominator), (2, 4));
         assert_eq!(row.count(RecoveryOutcome::Unconfirmed), 2);
         assert_eq!(
             (window.switches.continued, window.switches.unconfirmed),

@@ -625,12 +625,20 @@ fn recovery_keeps_one_outcome_across_retries_and_compares_matching_attempts() {
     let host = fixture.health();
     host.configure(true).unwrap();
     let writer = host.writer().unwrap().unwrap();
+    let old = r#"{"kind":"recap","outcome":"started","retried":false,"elapsed_ms":125}"#;
+    let previous: Recovery = serde_json::from_str(old).unwrap();
+    assert!(!previous.confirmed_late);
+    assert_eq!(
+        serde_json::to_value(previous).unwrap(),
+        serde_json::from_str::<serde_json::Value>(old).unwrap()
+    );
     let recovery = |outcome, retried| {
         Sample::Recovery(Recovery {
             kind: RecoveryKind::RecapReview,
             evidence: None,
             outcome,
             retried,
+            confirmed_late: false,
             elapsed_ms: 125,
         })
     };
@@ -826,6 +834,7 @@ fn switches_and_recovery_share_unused_capacity_and_retain_their_newest_samples()
         evidence: None,
         outcome: RecoveryOutcome::Started,
         retried: false,
+        confirmed_late: false,
         elapsed_ms: 10,
     };
     writer

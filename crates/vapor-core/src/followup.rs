@@ -56,6 +56,8 @@ const MAX_USER_PROMPT_CHARS: usize = 3_000;
 const MAX_TASK_CHARS: usize = 2_000;
 const MAX_TURN_CHARS: usize = 1_500;
 const MAX_CONTEXT_TURNS: usize = 4;
+/// Maximum combined character count for recent turns and current answers.
+pub const MAX_CONTEXT_CHARS: usize = MAX_TURN_CHARS * MAX_CONTEXT_TURNS;
 
 /// A prior public turn shown to the judge for conversation arc context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -205,7 +207,7 @@ pub fn is_question_reply(text: &str) -> bool {
 pub fn followup_prompt(context: &FollowupContext<'_>) -> Option<String> {
     // Matched replies come last. Share the existing character allowance
     // across them instead of clipping a choice or dropping an earlier one.
-    let mut remaining = MAX_TURN_CHARS * MAX_CONTEXT_TURNS;
+    let mut remaining = MAX_CONTEXT_CHARS;
     let mut recent = Vec::new();
     for turn in context.recent_turns.iter().rev() {
         let reply = turn.role == "user" && is_question_reply(turn.text);

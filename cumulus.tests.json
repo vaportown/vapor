@@ -100,8 +100,8 @@
     },
     "rotation.question-reply": {
       "path": "crates/vapor-providers/src/codex.rs",
-      "before": "if question_reply_body(&turn.text).is_none() {",
-      "after": "if true {",
+      "before": "if vapor_core::followup::is_question_reply(&turn.text) {",
+      "after": "if false {",
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },
@@ -114,8 +114,50 @@
     },
     "health.recovery-answer-task": {
       "path": "crates/vapor-providers/src/completed_turn.rs",
-      "before": "&& crate::codex::question_reply_body(text).is_none()",
-      "after": "&& true",
+      "before": "if vapor_core::followup::is_question_reply(text) {",
+      "after": "if false {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-only-matched": {
+      "path": "crates/vapor-providers/src/questions.rs",
+      "before": "let Some(value) = answers.get(id) else {",
+      "after": "let Some(value) = answers.values().next() else {",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "health.recovery-reserve-choices": {
+      "path": "crates/vapor-core/src/followup.rs",
+      "before": "remaining = remaining.checked_sub(text.chars().count())?;",
+      "after": "remaining = remaining.saturating_sub(text.chars().count());",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-switch-receipt": {
+      "path": "crates/vapor/src/swap/health.rs",
+      "before": "self.timing.sample(SwitchOutcome::Continued, now)",
+      "after": "self.timing.sample(SwitchOutcome::Unconfirmed, now)",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-correct-overdue": {
+      "path": "crates/vapor-store/src/local_health/observations.rs",
+      "before": "Self::Unconfirmed => 4,",
+      "after": "Self::Unconfirmed => 5,",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-late-followup": {
+      "path": "crates/vapor/src/followup.rs",
+      "before": "&& turn.user_prompt.as_ref() == Some(&paste.line)",
+      "after": "&& turn.user_prompt.is_some()",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
+    "health.recovery-late-count": {
+      "path": "crates/vapor-store/src/local_health/report.rs",
+      "before": "record.confirmed_late += u64::from(row.confirmed_late);",
+      "after": "record.confirmed_late += 1;",
       "expect": ["health.recovery"],
       "expectBroken": []
     },
@@ -135,8 +177,8 @@
     },
     "health.recovery-native-form": {
       "path": "crates/vapor-providers/src/codex/turn_status.rs",
-      "before": "|| native.unknown",
-      "after": "|| false",
+      "before": "has_pending_question: forms.pending(),",
+      "after": "has_pending_question: false,",
       "expect": ["health.recovery"],
       "expectBroken": []
     },

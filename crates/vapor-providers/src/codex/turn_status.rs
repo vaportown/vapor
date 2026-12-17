@@ -12,16 +12,39 @@ use vapor_proto::PublicTurn;
 
 const ASK: &str = "request_user_input_async";
 
-#[derive(Deserialize)]
 struct AsyncForm {
     questions: Vec<Question>,
 }
 
-#[derive(Deserialize)]
 struct Question {
     title: String,
-    #[serde(skip)]
     answer: Option<String>,
+}
+
+impl AsyncForm {
+    fn read(args: &Value) -> Option<Self> {
+        let questions = args["questions"].as_array()?;
+        if questions.is_empty() {
+            return None;
+        }
+        let questions = questions
+            .iter()
+            .map(|item| {
+                let title = item["title"].as_str()?;
+                (!title.trim().is_empty() && crate::questions::available(item)).then(|| Question {
+                    title: title.to_owned(),
+                    answer: None,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(Self { questions })
+    }
+    fn same_questions(&self, other: &Self) -> bool {
+        self.questions
+            .iter()
+            .map(|q| &q.title)
+            .eq(other.questions.iter().map(|q| &q.title))
+    }
 }
 
 #[derive(Deserialize)]
@@ -30,20 +53,73 @@ struct Reply {
     id: String,
     question: String,
     answer: String,
+    #[serde(flatten)]
+    metadata: Value,
+}
+
+fn decoded(data: &Value) -> Option<std::borrow::Cow<'_, Value>> {
+    match data.as_str() {
+        Some(raw) => serde_json::from_str(raw).ok().map(std::borrow::Cow::Owned),
+        None => Some(std::borrow::Cow::Borrowed(data)),
+    }
+}
+
+enum Call {
+    Async(AsyncForm),
+    Native(crate::questions::Form),
+    Invalid,
+}
+
+impl Call {
+    fn parse(item: &Value, data: &Value, asynchronous: bool) -> Self {
+        let Some(args) = decoded(data)
+            .filter(|v| crate::questions::available(item) && crate::questions::available(v))
+        else {
+            return Self::Invalid;
+        };
+        if asynchronous {
+            AsyncForm::read(&args).map(Self::Async)
+        } else {
+            crate::questions::Form::read(&args["questions"], "id").map(Self::Native)
+        }
+        .unwrap_or(Self::Invalid)
+    }
+
+    fn same_questions(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Async(a), Self::Async(b)) => a.same_questions(b),
+            (Self::Native(a), Self::Native(b)) => a.same_questions(b),
+            _ => false,
+        }
+    }
+
+    fn pending(&self) -> bool {
+        match self {
+            Self::Invalid => true,
+            Self::Native(form) => form.pending(),
+            Self::Async(form) => form
+                .questions
+                .iter()
+                .any(|q| q.answer.as_ref().is_none_or(|a| a.trim().is_empty())),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Forms {
-    asynchronous: HashMap<String, AsyncForm>,
-    calls: HashMap<String, crate::questions::Form>,
+    calls: HashMap<String, Call>,
     unknown: bool,
 }
 
 // Both log representations use a user message for an answer. Retain
 // just matching replies and coalesce duplicates from the two streams.
 impl Forms {
-    fn apply_reply(&mut self, text: &str) -> Option<PublicTurn> {
+    fn apply_reply(&mut self, item: &Value, text: &str) -> Option<PublicTurn> {
         if !vapor_core::followup::is_question_reply(text) {
+            return None;
+        }
+        if !crate::questions::successful(item) {
+            self.unknown = true;
             return None;
         }
         let replies = text
@@ -61,16 +137,21 @@ impl Forms {
             else {
                 continue;
             };
-            let Some(item) = self
-                .asynchronous
-                .get_mut(&id)
-                .and_then(|f| f.questions.get_mut(index))
-            else {
+            let Some(Call::Async(form)) = self.calls.get_mut(&id) else {
+                continue;
+            };
+            let Some(item) = form.questions.get_mut(index) else {
                 continue;
             };
             if name != ASK || item.title != reply.question {
                 continue;
             }
+            if !crate::questions::successful(&reply.metadata) {
+                self.unknown = true;
+                continue;
+            }
+            // A blank submission belongs in the history, but leaves the
+            // question open. A later nonempty answer can still resolve it.
             if let Some(prior) = &item.answer {
                 if prior == &reply.answer {
                     continue;
@@ -86,101 +167,56 @@ impl Forms {
         crate::questions::public_reply(public)
     }
 
-    fn open_async(&mut self, item: &Value) {
-        let Some(id) = item["call_id"].as_str().filter(|s| !s.trim().is_empty()) else {
-            self.unknown = true;
-            return;
-        };
-        let form = match &item["arguments"] {
-            Value::String(args) => serde_json::from_str::<AsyncForm>(args),
-            args => AsyncForm::deserialize(args),
-        };
-        match form {
-            Ok(form)
-                if !form.questions.is_empty()
-                    && !self.asynchronous.contains_key(id)
-                    && !self.calls.contains_key(id)
-                    && form.questions.iter().all(|q| !q.title.trim().is_empty()) =>
-            {
-                self.asynchronous.insert(id.to_owned(), form);
-            }
-            _ => self.unknown = true,
-        }
-    }
-
     fn pending(&self) -> bool {
-        self.unknown
-            || self.calls.values().any(crate::questions::Form::pending)
-            || self.asynchronous.values().any(|f| {
-                f.questions
-                    .iter()
-                    .any(|q| q.answer.as_ref().is_none_or(|a| a.trim().is_empty()))
-            })
+        self.unknown || self.calls.values().any(Call::pending)
     }
 
-    // Synchronous forms use identifiers instead of positions. Closing
-    // the panel alone supplies no answers.
-    fn start(&mut self, id: &Value, data: &Value) {
-        use std::collections::hash_map::Entry;
+    /// Replayed starts must preserve partial answers. A conflicting
+    /// declaration makes this ID unusable for the rest of the turn.
+    fn start(&mut self, id: &Value, call: Call) {
         let Some(id) = id.as_str().filter(|s| !s.trim().is_empty()) else {
             self.unknown = true;
             return;
         };
-        if self.asynchronous.contains_key(id) {
-            self.unknown = true;
-            return;
-        }
-        let parsed;
-        let data = if let Some(raw) = data.as_str() {
-            parsed = serde_json::from_str(raw).unwrap_or(Value::Null);
-            &parsed
-        } else {
-            data
-        };
-        let Some(form) = crate::questions::Form::read(&data["questions"], "id") else {
-            self.calls.remove(id);
-            self.unknown = true;
-            return;
-        };
-        match self.calls.entry(id.to_owned()) {
-            Entry::Vacant(v) => {
-                v.insert(form);
-            }
-            Entry::Occupied(o) if !o.get().same_questions(&form) => {
-                o.remove();
-                self.unknown = true;
-            }
-            Entry::Occupied(_) => {}
-        }
+        self.calls
+            .entry(id.to_owned())
+            .and_modify(|old| {
+                if !old.same_questions(&call) {
+                    *old = Call::Invalid;
+                }
+            })
+            .or_insert(call);
     }
 
     fn answer(&mut self, id: &Value, data: &Value) -> Option<PublicTurn> {
-        let form = self.calls.get_mut(id.as_str()?)?;
-        let parsed;
-        let data = if let Some(raw) = data.as_str() {
-            parsed = serde_json::from_str(raw).ok()?;
-            &parsed
-        } else {
-            data
+        let Call::Native(form) = self.calls.get_mut(id.as_str()?)? else {
+            return None;
         };
-        form.answer(data, crate::questions::Format::Codex)
+        form.answer(decoded(data)?.as_ref(), crate::questions::Format::Codex)
     }
 
     pub(super) fn observe(&mut self, row: &Value) -> Option<PublicTurn> {
         let item = &row["payload"];
         match (row["type"].as_str(), item["type"].as_str()) {
             (Some("event_msg"), Some("turn_started" | "task_started")) => *self = Self::default(),
-            (Some("response_item"), Some("function_call")) if item["name"] == ASK => {
-                self.open_async(item);
+            (Some("response_item"), Some("function_call"))
+                if matches!(item["name"].as_str(), Some(ASK | "request_user_input")) =>
+            {
+                self.start(
+                    &item["call_id"],
+                    Call::parse(item, &item["arguments"], item["name"] == ASK),
+                );
             }
             (Some("event_msg"), Some("user_message")) => {
-                return self.apply_reply(item["message"].as_str()?);
+                return self.apply_reply(item, item["message"].as_str()?);
             }
-            (Some("response_item"), Some("message")) if item["role"] == "user" => {
-                return self.apply_reply(&super::response_request(row)?);
+            (Some("response_item"), Some("message"))
+                if !self.calls.is_empty() && item["role"] == "user" =>
+            {
+                return self.apply_reply(item, &super::response_request(row)?);
             }
             (Some("event_msg"), Some("request_user_input")) => {
-                self.start(&item["call_id"], item);
+                self.start(&item["call_id"], Call::parse(item, item, false));
             }
             (Some("event_msg"), Some("item_started" | "item_completed"))
                 if item["item"]["type"] == "RequestUserInput" =>
@@ -188,15 +224,18 @@ impl Forms {
                 let record = &item["item"];
                 let id = &record["id"];
                 if item["type"] == "item_started" {
-                    self.start(id, record);
+                    self.start(id, Call::parse(item, record, false));
+                } else if !id
+                    .as_str()
+                    .is_some_and(|id| matches!(self.calls.get(id), Some(Call::Native(_))))
+                {
+                    self.unknown = true;
                 } else if crate::questions::successful(item) {
+                    if record.get("questions").is_some() {
+                        self.start(id, Call::parse(item, record, false));
+                    }
                     return self.answer(id, record);
                 }
-            }
-            (Some("response_item"), Some("function_call"))
-                if item["name"] == "request_user_input" =>
-            {
-                self.start(&item["call_id"], &item["arguments"]);
             }
             (Some("response_item"), Some("function_call_output"))
                 if !self.calls.is_empty() && crate::questions::successful(item) =>
@@ -231,6 +270,23 @@ pub fn turn_status(tail: &str) -> TurnStatus {
     turn_context(tail).0
 }
 
+pub(super) fn new_request(row: &Value) -> bool {
+    let item = &row["payload"];
+    if row["type"] == "event_msg" && item["type"] == "user_message" {
+        item["message"].as_str().is_some_and(is_request)
+    } else {
+        super::response_request(row)
+            .as_deref()
+            .is_some_and(is_request)
+    }
+}
+
+fn is_request(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !vapor_core::followup::is_question_reply(text)
+        && !vapor_core::followup::is_vapor_automated_prompt(text)
+}
+
 pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>) {
     if !tail.contains("request_user_input")
         && !tail.contains("RequestUserInput")
@@ -242,17 +298,37 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>) {
     let mut calls = HashSet::new();
     let mut running = HashSet::new();
     let mut forms = Forms::default();
+    let mut open_turn: Option<String> = None;
+    let mut completed = false;
     let mut answers = Vec::new();
     for line in tail.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let item = &row["payload"];
+        if row["type"] == "event_msg" && super::repeated_start(open_turn.as_deref(), item) {
+            continue;
+        }
+        // Older logs omit turn starts. A real request after completion
+        // starts a new exchange even without a marker.
+        if completed && new_request(&row) {
+            forms = Forms::default();
+            answers.clear();
+            calls.clear();
+            running.clear();
+            completed = false;
+        }
         if let Some(reply) = forms.observe(&row) {
             answers.push(reply);
         }
-        let item = &row["payload"];
         match (row["type"].as_str(), item["type"].as_str()) {
+            (Some("event_msg"), Some("turn_complete" | "task_complete")) => {
+                open_turn = None;
+                completed = true;
+            }
             (Some("event_msg"), Some("turn_started" | "task_started")) => {
+                open_turn = item["turn_id"].as_str().map(str::to_owned);
+                completed = false;
                 answers.clear();
                 calls.clear();
                 running.clear();

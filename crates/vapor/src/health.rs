@@ -396,6 +396,9 @@ fn recovery_text(text: &mut String, report: &Report) {
             }
             text.push('\n');
         }
+        if row.confirmed_late > 0 {
+            let _ = writeln!(text, "    Late confirmations  {}", row.confirmed_late);
+        }
         if row.retried > 0 {
             let _ = writeln!(
                 text,
@@ -1192,6 +1195,7 @@ mod tests {
         ]);
         row.retried = 2;
         row.recovered_after_retry = 1;
+        row.confirmed_late = 1;
         row.problem = Fraction {
             numerator: 1,
             denominator: 4,
@@ -1207,6 +1211,7 @@ mod tests {
         assert!(output.contains("First detected by  picker 1, transcript 2"));
         assert!(output.contains("Saved in handoff  request and answer 1, neither 1"));
         assert!(output.contains("Confirmed after retry  1 of 2"));
+        assert!(output.contains("Late confirmations  1"));
         assert!(output.contains("Time to confirmation  250 ms median"));
         assert!(output.contains("Problems including unconfirmed attempts  25.0% (1 of 4)"));
         assert!(output.contains("Client questions  1 cleared"));

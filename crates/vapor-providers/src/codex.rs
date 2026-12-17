@@ -209,10 +209,16 @@ impl CodexHistory {
     }
 
     fn record(&mut self, record: &Value) {
+        let item = record.get("payload").unwrap_or(record);
+        if repeated_start(self.turn_id.as_deref(), item) {
+            return;
+        }
+        if self.completed && turn_status::new_request(record) {
+            self.forms = turn_status::Forms::default();
+        }
         if let Some(answer) = self.forms.observe(record) {
             self.public.push(answer, false);
         }
-        let item = record.get("payload").unwrap_or(record);
         let kind = item["type"].as_str();
         let end = matches!(kind, Some("task_complete" | "turn_complete"));
         if matches!(kind, Some("task_started" | "turn_started")) || (end && self.completed) {
@@ -288,6 +294,13 @@ impl CodexHistory {
         }
         self.public.push(turn, complete);
     }
+}
+
+/// Some clients replay a task start as a turn start. A repeated marker
+/// for the same open turn cannot discard its request or pending form.
+pub(crate) fn repeated_start(open: Option<&str>, item: &Value) -> bool {
+    matches!(item["type"].as_str(), Some("task_started" | "turn_started"))
+        && open.is_some_and(|id| !id.trim().is_empty() && item["turn_id"].as_str() == Some(id))
 }
 
 fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
@@ -902,33 +915,62 @@ mod tests {
                 );
                 assert_eq!(history.active_prompt.as_deref(), Some("Check both builds."));
                 assert_eq!(history.public.last_request(), history.active_prompt);
-                let (turns, index) = history.public.finish();
-                assert_eq!(turns[index.unwrap()].text, "First build complete.");
-                assert_eq!(turns.iter().filter(|t| t.text == answer_row).count(), 1);
-                let mut history = CodexHistory::new(20);
-                for row in &rows {
-                    history.record(row);
-                }
                 for i in 0..23 {
                     history.record(&json!({"type":"event_msg","payload":{"type":"agent_message","message":format!("Progress {i}.")}}));
                 }
-                assert_eq!(
-                    history.public.last_request().as_deref(),
-                    Some("Check both builds.")
-                );
-                if !answer.trim().is_empty() {
-                    let (turns, index) = history.public.finish();
-                    assert_eq!(turns[index.unwrap()].text, "First build complete.");
-                    assert_eq!(turns.iter().filter(|t| t.text == answer_row).count(), 1);
-                    history = CodexHistory::new(20);
-                    for row in &rows {
-                        history.record(row);
-                    }
+                assert_eq!(history.public.last_request(), history.active_prompt);
+                let (turns, index) = history.public.finish();
+                assert_eq!(turns[index.unwrap()].text, "First build complete.");
+                assert_eq!(turns.iter().filter(|t| t.text == answer_row).count(), 1);
+
+                let mut history = CodexHistory::new(20);
+                for row in &rows {
+                    history.record(row);
                 }
                 history.record(&message("Hold the release."));
                 assert_eq!(history.active_prompt.as_deref(), Some("Hold the release."));
             }
         }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn recovery_keeps_a_form_across_repeated_starts_but_not_a_new_request() {
+        use serde_json::json;
+        let mut history = CodexHistory::new(20);
+        let mut log = String::new();
+        let append = |log: &mut String, history: &mut CodexHistory, rows: Vec<Value>| {
+            for row in rows {
+                history.record(&row);
+                log.push_str(&row.to_string());
+                log.push('\n');
+            }
+            crate::completed_turn::codex_completed_turn(log).unwrap()
+        };
+        let user = |request: &str| json!({"type":"event_msg","payload":{"type":"user_message","message":request}});
+        let complete = |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id,"last_agent_message":"Done."}});
+        let first = append(
+            &mut log,
+            &mut history,
+            vec![
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
+                user("Check the builds."),
+                json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":"Which target?"}]}}}),
+                json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"a"}}),
+                complete("a"),
+            ],
+        );
+        assert_eq!(first.user_prompt.as_deref(), Some("Check the builds."));
+        assert_eq!(history.active_prompt, first.user_prompt);
+        assert!(first.has_pending_question);
+        let next = append(
+            &mut log,
+            &mut history,
+            vec![user("Check the logs instead."), complete("b")],
+        );
+        assert_eq!(next.user_prompt.as_deref(), Some("Check the logs instead."));
+        assert_eq!(history.active_prompt, next.user_prompt);
+        assert!(!next.has_pending_question);
     }
 
     // spec[verify session.rotation.at-limit]

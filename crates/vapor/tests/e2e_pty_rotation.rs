@@ -895,15 +895,27 @@ mod unix_e2e {
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_claude_rechecks_a_limit_after_the_notice_disappears() {
-        check_cleared_limit(false);
+        check_cleared_limit(false, ClaudeQuestion::None);
     }
 
     // spec[verify session.rotation.at-limit]
     fn real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session() {
-        check_cleared_limit(true);
+        check_cleared_limit(true, ClaudeQuestion::None);
     }
 
-    fn check_cleared_limit(unnamed: bool) {
+    // spec[verify session.rotation.at-limit]
+    fn real_pty_claude_recaps_a_limit_until_the_person_answers_every_question() {
+        check_cleared_limit(false, ClaudeQuestion::Partial);
+        check_cleared_limit(false, ClaudeQuestion::Answered);
+    }
+
+    enum ClaudeQuestion {
+        None,
+        Partial,
+        Answered,
+    }
+
+    fn check_cleared_limit(unnamed: bool, question: ClaudeQuestion) {
         let dir = unique_temp_dir("claude-cleared");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
@@ -921,6 +933,21 @@ mod unix_e2e {
         } else {
             "[ \"$1\" = \"--session-id\" ]\nid=$2"
         };
+        let mut exchange = String::new();
+        if !matches!(question, ClaudeQuestion::None) {
+            let ask = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{
+                "type":"tool_use","id":"ask","name":"AskUserQuestion","input":{"questions":[{"question":"Format?"},{"question":"Location?"}]}
+            }]}});
+            let mut answers = serde_json::json!({"Format?":"CSV"});
+            if matches!(question, ClaudeQuestion::Answered) {
+                answers["Location?"] = serde_json::json!("Local");
+            }
+            let reply = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ask","content":"tool details"}]},"toolUseResult":{"answers":answers}});
+            exchange = format!(
+                r#"echo '{ask}' >> "$project/$id.jsonl"
+echo '{reply}' >> "$project/$id.jsonl""#
+            );
+        }
         // Two conversations in one project. An idle redraw erases the inline
         // notice. No switch is safe until the client's own id matches again.
         write_executable_script(
@@ -934,6 +961,7 @@ project="$CLAUDE_CONFIG_DIR/projects/{slug}"
 session="$CLAUDE_CONFIG_DIR/sessions/$$.json"
 now=$({STAMP})
 echo '{{"type":"user","message":{{"role":"user","content":"Finish the export."}}}}' > "$project/$id.jsonl"
+{exchange}
 echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$project/$id.jsonl"
 echo '{{"type":"user","message":{{"role":"user","content":"Different session."}}}}' > "$project/other.jsonl"
 echo '{{"pid":'$$',"sessionId":"wrong","cwd":"{cwd}","status":"idle"}}' > "$session"
@@ -968,11 +996,15 @@ exit 8
         let outcome = result.unwrap();
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "{output}");
         assert_eq!(outcome.exit_code, 0, "{output}");
-        assert!(
-            fs::read_to_string(dir.join("received"))
-                .unwrap()
-                .contains("Resume only")
-        );
+        let received = fs::read_to_string(dir.join("received")).unwrap();
+        if matches!(question, ClaudeQuestion::Partial) {
+            assert!(
+                vapor_providers::stage::is_recap_prompt(&received),
+                "{received}"
+            );
+        } else {
+            assert!(received.contains("Resume only"), "{received}");
+        }
         let saved = fs::read_dir(dir.join("handoffs"))
             .unwrap()
             .flatten()
@@ -982,7 +1014,16 @@ exit 8
         let bundle: vapor_proto::HandoffBundle =
             serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
         assert_eq!(bundle.active_prompt.as_deref(), Some("Finish the export."));
-        assert_eq!(bundle.recent_turns.len(), 1);
+        if matches!(question, ClaudeQuestion::None) {
+            assert_eq!(bundle.recent_turns.len(), 1);
+        } else {
+            let context = serde_json::to_string(&bundle.recent_turns).unwrap();
+            assert!(context.contains("CSV") && !context.contains("tool details"));
+            assert_eq!(
+                context.contains("Local"),
+                matches!(question, ClaudeQuestion::Answered)
+            );
+        }
     }
 
     // spec[verify session.rotation.at-limit]
@@ -7432,6 +7473,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_gemini_limit_respects_disabled_model_fallback,
         real_pty_rotates_claude_limit_dialog_with_native_dialog_open,
         real_pty_claude_rechecks_a_limit_after_the_notice_disappears,
+        real_pty_claude_recaps_a_limit_until_the_person_answers_every_question,
         real_pty_claude_rechecks_an_unnamed_resume_using_only_its_own_session,
     ];
 }

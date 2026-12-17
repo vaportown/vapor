@@ -135,7 +135,10 @@ impl RecoveryOutcome {
             Self::Waiting => 1,
             Self::Retrying => 2,
             Self::Submitted => 3,
-            _ => 4,
+            // An exact response can arrive after a provisional miss. Keep
+            // final outcomes above the miss so a replay cannot reverse it.
+            Self::Unconfirmed => 4,
+            _ => 5,
         }
     }
 }
@@ -148,6 +151,10 @@ pub struct Recovery {
     pub evidence: Option<RecoveryEvidence>,
     pub outcome: RecoveryOutcome,
     pub retried: bool,
+    /// The same submission was once unconfirmed. No additional Enter
+    /// or retry is implied. Older samples have no such field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed_late: bool,
     pub elapsed_ms: u64,
 }
 
@@ -410,13 +417,6 @@ impl Sample {
     /// must never overwrite a decision or increase the denominator.
     pub(super) fn stage(&self) -> (&'static str, i64) {
         match self {
-            // A handoff can acquire an exact receipt after its normal
-            // observation window. Replace that miss under the same key.
-            Self::Recovery(Recovery {
-                kind: RecoveryKind::Recap | RecoveryKind::Resume,
-                outcome: RecoveryOutcome::Started,
-                ..
-            }) => ("recovery", 5),
             Self::Recovery(progress) => ("recovery", progress.outcome.stage()),
             Self::AccountChange { .. } => ("account", 1),
             Self::ClientTurn { .. } => ("client_turn", 1),

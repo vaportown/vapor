@@ -8,11 +8,28 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use vapor_proto::PublicTurn;
 
+/// A provider can flag any level of a form, including the enclosing
+/// message. Check each level before looking at its text.
+pub(crate) fn available(value: &Value) -> bool {
+    [
+        "is_secret",
+        "isSecret",
+        "is_error",
+        "isError",
+        "cancelled",
+        "canceled",
+    ]
+    .iter()
+    .all(|key| matches!(value.get(*key), None | Some(Value::Bool(false))))
+        && value["error"].is_null()
+        && !matches!(
+            value["status"].as_str(),
+            Some("failed" | "cancelled" | "canceled" | "error" | "aborted")
+        )
+}
+
 pub(crate) fn successful(result: &Value) -> bool {
-    ["is_error", "isError", "cancelled", "canceled"]
-        .iter()
-        .all(|key| matches!(result.get(*key), None | Some(Value::Bool(false))))
-        && result["error"].is_null()
+    available(result)
         && (result["status"].is_null()
             || matches!(
                 result["status"].as_str(),
@@ -49,11 +66,7 @@ impl Form {
         let mut questions = BTreeMap::new();
         for q in items.as_array()? {
             let id = q[key].as_str()?;
-            if id.trim().is_empty()
-                || ["isSecret", "is_secret"]
-                    .iter()
-                    .any(|field| !matches!(q.get(*field), None | Some(Value::Bool(false))))
-            {
+            if id.trim().is_empty() || !available(q) {
                 return None;
             }
             let title = q.get("question").map_or(Some(id), Value::as_str)?;

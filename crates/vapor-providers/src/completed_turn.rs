@@ -275,7 +275,8 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     let mut user_prompt: Option<String> = None;
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
     let mut in_current_turn = true;
-    for (_, row) in &events[idx + 1..] {
+    let prior = &events[idx + 1..];
+    for (i, (_, row)) in prior.iter().enumerate() {
         let ev = &row["payload"];
         match ev["type"].as_str() {
             Some("agent_message") => {
@@ -333,9 +334,30 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                     && matches!(ev["type"].as_str(), Some("task_started" | "turn_started"))
                     && let (Some(start), Some(end)) =
                         (ev["turn_id"].as_str(), payload["turn_id"].as_str())
-                    && start != end
                 {
-                    return None;
+                    if start != end {
+                        return None;
+                    }
+                    // Walk back to the first of two equivalent start records,
+                    // without ever crossing an earlier completion.
+                    if prior[i + 1..]
+                        .iter()
+                        .map(|(_, r)| &r["payload"])
+                        .find(|p| {
+                            matches!(
+                                p["type"].as_str(),
+                                Some(
+                                    "task_started"
+                                        | "turn_started"
+                                        | "task_complete"
+                                        | "turn_complete"
+                                )
+                            )
+                        })
+                        .is_some_and(|previous| crate::codex::repeated_start(Some(start), previous))
+                    {
+                        continue;
+                    }
                 }
                 in_current_turn = false;
             }
@@ -769,7 +791,7 @@ mod tests {
                 true,
             ),
             (result("wrong", answers.clone()), true),
-            (result("ask", answers), false),
+            (result("ask", answers.clone()), false),
         ] {
             let log = lines(&[start.clone(), ask.clone(), reply, finish.clone()]);
             let turn = claude_completed_turn(&log).unwrap();
@@ -780,6 +802,30 @@ mod tests {
             if !waiting {
                 assert_form_context(&turn.recent_turns);
                 assert_form_context(&history);
+            }
+        }
+        let reply = result("ask", answers);
+        let replay = lines(&[
+            start.clone(),
+            ask.clone(),
+            reply.clone(),
+            ask.clone(),
+            finish.clone(),
+        ]);
+        assert!(!claude_completed_turn(&replay).unwrap().has_pending_question);
+        let mut hidden = ask.clone();
+        hidden["message"]["content"][0]["input"]["isSecret"] = json!(true);
+        let mut cancelled = reply.clone();
+        cancelled["canceled"] = json!(true);
+        for (request, response) in [(hidden, reply), (ask, cancelled)] {
+            let log = lines(&[start.clone(), request, response, finish.clone()]);
+            let turn = claude_completed_turn(&log).unwrap();
+            assert!(turn.has_pending_question);
+            for turns in [
+                turn.recent_turns,
+                crate::claude::extract_public_turns(&log, 20),
+            ] {
+                assert!(!turns.iter().any(|t| t.text.contains("Desktop")));
             }
         }
     }
@@ -812,12 +858,74 @@ mod tests {
 
     // spec[verify session.rotation.at-limit]
     #[test]
+    fn marked_or_unbound_answers_stay_out_of_both_readers() {
+        let done = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Ready."}});
+        let check = |mut events: Vec<Value>| {
+            events.push(done.clone());
+            let log = lines(&events);
+            let turn = codex_completed_turn(&log).unwrap();
+            assert!(turn.has_pending_question);
+            for turns in [
+                turn.recent_turns,
+                crate::codex::extract_public_turns(&log, 20),
+            ] {
+                assert!(!turns.iter().any(|t| t.text.contains("private marker")));
+            }
+        };
+        let title = "Which target?";
+        for mark_form in [true, false] {
+            let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":title,"isSecret":mark_form}]}}});
+            let body = json!([{"question":title,"answer":"private marker","is_secret":!mark_form,"questionItemId":json!(["request_user_input_async","ask",0]).to_string()}]);
+            let message = format!(
+                "<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>"
+            );
+            check(vec![
+                ask,
+                json!({"type":"event_msg","payload":{"type":"user_message","message":message}}),
+            ]);
+        }
+        let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":title}]}}});
+        let item = json!({"question":title,"answer":"private marker","questionItemId":json!(["request_user_input_async","ask",0]).to_string()});
+        let reply = |item: Value| json!({"type":"event_msg","payload":{"type":"user_message","message":format!("<send_user_message_question_reply>[{item}]</send_user_message_question_reply>")}});
+        for flag in ["is_secret", "isSecret", "cancelled", "canceled", "isError"] {
+            let mut form = ask.clone();
+            form["payload"]["arguments"][flag] = json!(true);
+            check(vec![form, reply(item.clone())]);
+            let mut message = reply(item.clone());
+            message["payload"][flag] = json!(true);
+            check(vec![ask.clone(), message]);
+            let mut marked = item.clone();
+            marked[flag] = json!(true);
+            check(vec![ask.clone(), reply(marked)]);
+        }
+        let questions = json!([{"id":"target","question":title}]);
+        let ask = json!({"type":"event_msg","payload":{"type":"request_user_input","call_id":"c","questions":questions}});
+        for flag in ["is_secret", "isSecret", "cancelled", "is_error"] {
+            let output = json!({"answers":{"target":{(flag):true,"answers":["private marker"]}}});
+            check(vec![
+                ask.clone(),
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":output}}),
+            ]);
+        }
+        let mut hidden = ask.clone();
+        hidden["payload"]["is_secret"] = json!(true);
+        check(vec![
+            hidden,
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":{"answers":{"target":{"answers":["private marker"]}}}}}),
+        ]);
+        let completion = json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"RequestUserInput","id":"c","questions":[{"id":"target","question":"A different question?"}],"answers":{"target":{"answers":["private marker"]}}}}});
+        check(vec![completion.clone()]);
+        check(vec![ask, completion]);
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
     fn recovery_keeps_only_matched_choices_across_replayed_messages() {
         let mut rows = vec![
             json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"a"}}),
             json!({"type":"event_msg","payload":{"type":"user_message","message":"Check the builds."}}),
             json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{
-                "questions":(0..7).map(|i|json!({"title":format!("Which target {i}?")})).collect::<Vec<_>>()
+                "questions":(0..24).map(|i|json!({"title":format!("Which target {i}?")})).collect::<Vec<_>>()
             }}}),
         ];
         let message = |index: usize, value: &str| {
@@ -831,7 +939,7 @@ mod tests {
             );
             json!({"type":"event_msg","payload":{"type":"user_message","message":text}})
         };
-        for i in (0..7).rev() {
+        for i in (0..24).rev() {
             rows.push(message(i, &format!("Build {i}.")));
         }
         rows.push(message(6, "Build 6."));
@@ -847,7 +955,7 @@ mod tests {
         ] {
             let text = context.iter().map(|t| t.text.as_str()).collect::<String>();
             assert!(!text.contains("not public"));
-            for i in 0..7 {
+            for i in 0..24 {
                 assert_eq!(text.matches(&format!("Build {i}.")).count(), 1);
             }
         }
@@ -898,6 +1006,11 @@ mod tests {
             assert!(pending(&[first.clone(), other]));
         }
         assert!(!pending(&[second.clone(), first.clone()]));
+        // Reopening the same log can replay the identical tool call.
+        assert!(!pending(&[second.clone(), ask.clone(), first.clone()]));
+        let mut changed = ask.clone();
+        changed["payload"]["arguments"] = json!({"questions":[{"title":"A new question?"}]});
+        assert!(pending(&[first.clone(), changed, second.clone()]));
         assert!(pending(&[
             second,
             first,

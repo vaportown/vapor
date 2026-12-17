@@ -228,7 +228,22 @@ impl HandoffHistory {
                     self.limit >= 2 && request.is_some_and(|r| *i > r) && turn.role == "user"
                 })
                 .map_or(0, |(i, _)| i);
-            self.turns.remove(oldest);
+            // Only the request, final answer and current choices remain.
+            // Group adjacent reply envelopes in order before losing a
+            // choice. Bound the extra space to one review of UTF-8 text.
+            if request.is_some_and(|r| oldest > r)
+                && let Some([(first, _), (next, _)]) = self.turns.get(oldest..oldest + 2)
+                && first.role == "user"
+                && next.role == "user"
+                && first.text.len() + next.text.len() < vapor_core::followup::MAX_CONTEXT_CHARS * 4
+            {
+                let (next, _) = self.turns.remove(oldest + 1);
+                let text = &mut self.turns[oldest].0.text;
+                text.push('\n');
+                text.push_str(&next.text);
+            } else {
+                self.turns.remove(oldest);
+            }
         }
     }
 
