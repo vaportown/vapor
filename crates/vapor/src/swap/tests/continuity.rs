@@ -455,16 +455,16 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
 fn only_a_delayed_first_echo_can_retry_enter() {
     struct LateEcho {
         output: ScriptedReader,
-        frame: Vec<u8>,
+        frames: Vec<Vec<u8>>,
         entered: Arc<std::sync::atomic::AtomicBool>,
     }
     impl Write for LateEcho {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if bytes == b"\r" {
                 self.entered.store(true, Ordering::Release);
-                self.output
-                    .send(PtyEvent::Output(self.frame.clone()))
-                    .unwrap();
+                for frame in &self.frames {
+                    self.output.send(PtyEvent::Output(frame.clone())).unwrap();
+                }
             }
             Ok(bytes.len())
         }
@@ -493,17 +493,38 @@ fn only_a_delayed_first_echo_can_retry_enter() {
             1,
         ),
     ];
-    for (prefix, before_retry, expected) in cases.into_iter().map(|(p, n)| (p, None, n)).chain([
-        (String::new(), Some(working), 1),
-        (String::new(), Some(idle), 1),
-        (String::new(), Some(menu), 1),
-    ]) {
+    let standard = cases
+        .into_iter()
+        .map(|(p, n)| (p, None, n))
+        .chain([
+            (String::new(), Some(working), 1),
+            (String::new(), Some(idle), 1),
+            (String::new(), Some(menu), 1),
+        ])
+        .map(|(prefix, before, n)| (vec![format!("{prefix}{draft}").into_bytes()], before, n));
+    let partial = b"\x1b[4;3HResume ".to_vec();
+    let rest = b"the guide check".to_vec();
+    let split = [
+        (vec![partial.clone(), rest], None, 2),
+        (vec![partial.clone()], None, 1),
+        (
+            vec![partial, idle.as_bytes().to_vec(), draft.as_bytes().to_vec()],
+            None,
+            1,
+        ),
+        (
+            vec![b"\x1b[4;3HOther".to_vec(), draft.as_bytes().to_vec()],
+            None,
+            1,
+        ),
+    ];
+    for (frames, before_retry, expected) in standard.chain(split) {
         let (mut pty, tx, _, pace) = idle_handoff_client();
         assert!(pty.may_retry_first_echo());
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         pty.writer = Arc::new(Mutex::new(Box::new(LateEcho {
             output: tx.clone(),
-            frame: format!("{prefix}{draft}").into_bytes(),
+            frames,
             entered: Arc::clone(&entered),
         })));
         let outcome = pty

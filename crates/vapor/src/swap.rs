@@ -2415,6 +2415,10 @@ impl LivePty {
             |pty| before_key(pty, true),
         )?;
 
+        let complete_echo = |pty: &Self| {
+            vapor_vt::prompt_echo(provider, &pty.screen, &collapsed)
+                == Some(vapor_vt::PromptEcho::Complete)
+        };
         let mut status_at_enter = self.report_epoch;
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {
             if person_typed() {
@@ -2424,9 +2428,7 @@ impl LivePty {
                 // A retry requires the original echo to stay visible through
                 // every completed frame, including output queued after the wait.
                 before_key(pty, true)
-                    && (attempt == 1
-                        || !pty.screen.frame_complete()
-                        || pty.shows_prompt(&collapsed))
+                    && (attempt == 1 || !pty.screen.frame_complete() || complete_echo(pty))
             })?;
             if let Some(refusal) = self.delivery_refusal(true, attempt > 1) {
                 return Ok(refusal);
@@ -2464,12 +2466,21 @@ impl LivePty {
             }
             let before_enter = self.screen.screen_epoch();
             let saw_our_draft = Cell::new(self.shows_prompt(&collapsed));
+            let matched = Cell::new(0);
             let echo_current = |pty: &Self| {
-                let same = pty.shows_prompt(&collapsed);
-                if same {
+                // A short prefix can still grow into the first echo. Once it
+                // shrinks, changes or clears the original retry is gone.
+                let Some(draft) =
+                    vapor_vt::classify::prompt_progress(provider, &pty.screen, &collapsed)
+                else {
+                    return matched.get() == 0
+                        && !saw_our_draft.get()
+                        && !shows_draft(provider, &pty.screen);
+                };
+                if draft.echo.is_some() {
                     saw_our_draft.set(true);
                 }
-                same || (!saw_our_draft.get() && !shows_draft(provider, &pty.screen))
+                draft.visible >= matched.replace(draft.visible)
             };
             let mut accepted = false;
             let response = self.pump_while(
@@ -2515,7 +2526,7 @@ impl LivePty {
             if response == PromptWait::Changed
                 || self.report_epoch != status_at_enter
                 || self.screen.screen_epoch() == before_enter
-                || !self.shows_prompt(&collapsed)
+                || !complete_echo(self)
                 || !self.may_retry_first_echo()
                 || (attempt == 1 && !unchanged_editor)
             {
@@ -4259,6 +4270,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     ProviderKind::Antigravity => match failures.antigravity_conversation() {
                         Ok(path) if path.is_some() || !agy_limit.writer_seen => path,
                         Err(AntigravityWriterError::WaitingForPreview) => {
+                            agy_limit.writer_seen = true;
                             if misses == 3 {
                                 emit_osc_force(
                                     &mut host_out,
@@ -4323,20 +4335,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     suppressed_limit_epoch = Some(screen_epoch);
                     continue;
                 }
-                if active.provider == ProviderKind::Antigravity
-                    && agy_limit.writer_seen
-                    && !active_conversation
-                        .as_deref()
-                        .and_then(|path| read_tail(path, DEFAULT_TAIL_BYTES).ok())
-                        .is_some_and(|tail| {
-                            antigravity_limit_still_current(&tail, agy_limit.seen_ms)
-                        })
-                {
-                    // The first walk had no watermark. A late writer must
-                    // show that its last work predates the original notice.
-                    agy_limit.generation = None;
-                    continue;
-                }
                 if let Some(fid) = &transcript_failure_id
                     && (source_watermark.is_none()
                         || !failures.verifies(active_conversation.as_deref(), fid))
@@ -4379,7 +4377,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // the preview. A silent append needs no terminal redraw.
                 let agy_snapshot = match (active.provider, &source_revision) {
                     (ProviderKind::Antigravity, Some(revision)) => {
-                        let Some(snapshot) = AntigravityLimitSnapshot::read(revision) else {
+                        let Some(snapshot) = AntigravityLimitSnapshot::read(revision)
+                            .filter(|_| !agy_limit.writer_seen || revision.watermark.byte_len > 0)
+                        else {
+                            // When a partial preview catches up, agreement on a
+                            // newer edit is evidence the original resumed work.
+                            agy_limit.writer_seen = true;
                             if misses == 3 {
                                 emit_osc_force(
                                     &mut host_out,
@@ -4400,6 +4403,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                     _ => None,
                 };
+                if active.provider == ProviderKind::Antigravity
+                    && agy_limit.writer_seen
+                    && !active_conversation
+                        .as_deref()
+                        .and_then(|path| read_tail(path, DEFAULT_TAIL_BYTES).ok())
+                        .is_some_and(|tail| {
+                            antigravity_limit_still_current(&tail, agy_limit.seen_ms)
+                        })
+                {
+                    // After a late writer or a missing preview, only a complete
+                    // original step predating the refusal can justify a switch.
+                    agy_limit.generation = None;
+                    continue;
+                }
                 let agy_answer = agy_snapshot
                     .as_ref()
                     .and_then(|s| s.answer_ms)

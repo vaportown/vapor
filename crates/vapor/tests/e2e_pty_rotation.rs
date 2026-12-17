@@ -1233,6 +1233,11 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         antigravity_quota_to_codex(AgyTurn::ClosedFull, b"");
     }
 
+    fn real_pty_antigravity_quota_progress_during_a_preview_wait_keeps_the_original() {
+        antigravity_quota_to_codex(AgyTurn::PreviewProgress, b"");
+        antigravity_quota_to_codex(AgyTurn::PartialProgress, b"");
+    }
+
     fn real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log() {
         antigravity_quota_to_codex(AgyTurn::FullRequestFirst, b"");
     }
@@ -1312,6 +1317,8 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
         FullWriter,
         LatePreview,
         ClosedFull,
+        PreviewProgress,
+        PartialProgress,
         FullRequestFirst,
         PreviewCatchesUp,
         InputAtNotice,
@@ -1354,6 +1361,8 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
             turn,
             AgyTurn::InputAtNotice
                 | AgyTurn::FullRequestFirst
+                | AgyTurn::PreviewProgress
+                | AgyTurn::PartialProgress
                 | AgyTurn::WrongProfile
                 | AgyTurn::Progress
                 | AgyTurn::LateProgress
@@ -1364,8 +1373,12 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
             "IFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
         };
         let late = matches!(turn, AgyTurn::LateProgress | AgyTurn::LateHistory);
-        let late_preview = matches!(turn, AgyTurn::LatePreview | AgyTurn::ClosedFull);
-        let full_writer = late_preview || matches!(turn, AgyTurn::FullWriter);
+        let late_preview = matches!(
+            turn,
+            AgyTurn::LatePreview | AgyTurn::ClosedFull | AgyTurn::PreviewProgress
+        );
+        let full_writer =
+            late_preview || matches!(turn, AgyTurn::FullWriter | AgyTurn::PartialProgress);
         let writer = if late
             || full_writer
             || matches!(
@@ -1419,6 +1432,8 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
             let logs = dir.join(".gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs");
             let preview = if late_preview {
                 ""
+            } else if matches!(turn, AgyTurn::PartialProgress) {
+                r#"printf '%s' "$request" > "${full%/*}/transcript.jsonl""#
             } else if full_writer {
                 r#"printf '%s\n' "$request" > "${full%/*}/transcript.jsonl""#
             } else {
@@ -1449,7 +1464,21 @@ printf '%s\n' "$request" > "$full"
         };
         // The first replacement asks the original to record progress and
         // repaint the same refusal before announcing its empty editor.
-        let (prepare, redraw, interrupt) = if late_preview {
+        let (prepare, redraw, interrupt) = if matches!(
+            turn,
+            AgyTurn::PreviewProgress | AgyTurn::PartialProgress
+        ) {
+            (
+                "",
+                format!(
+                    r#"sleep 0.4
+printf '{{"type":"GENERIC","source":"MODEL","status":"DONE","step_index":3,"content":"new edit","created_at":"%s"}}\n' "$({STAMP})" >&3
+sleep 1.1
+cp "$full" "${{full%/*}}/transcript.jsonl""#
+                ),
+                "",
+            )
+        } else if late_preview {
             let close = if matches!(turn, AgyTurn::ClosedFull) {
                 "exec 3>&-"
             } else {
@@ -1461,7 +1490,9 @@ printf '%s\n' "$request" > "$full"
                     r#"sleep 0.4
 {close}
 sleep 1.1
-printf '%s\n' "$request" > "${{full%/*}}/transcript.jsonl"
+printf '%s' "$request" > "${{full%/*}}/transcript.jsonl"
+sleep 0.3
+printf '\n' >> "${{full%/*}}/transcript.jsonl"
 : > preview-ready"#
                 ),
                 "test -f preview-ready || exit 12",
@@ -8431,6 +8462,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_finds_an_answer_with_only_the_full_writer_open,
         real_pty_antigravity_quota_recovers_a_late_preview_without_redrawing,
         real_pty_antigravity_quota_remembers_the_full_writer_until_the_preview_arrives,
+        real_pty_antigravity_quota_progress_during_a_preview_wait_keeps_the_original,
         real_pty_antigravity_quota_waits_for_a_request_only_in_the_full_log,
         real_pty_antigravity_quota_rechecks_an_updated_preview_without_a_redraw,
         real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,

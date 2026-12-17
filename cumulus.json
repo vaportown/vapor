@@ -1224,7 +1224,7 @@
         {"path": "crates/vapor-providers/src/codex.rs", "range": {"start": "pub(crate) fn rejects_refusal(&self, revision: &Revision) -> bool {", "end": "pub(crate) fn current(&self, revision: &Revision) -> std::task::Poll<Option<&str>> {"}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "fn record_interval(timestamp: &Value) -> Option<std::ops::Range<u64>> {", "end": "Some(start..start.checked_add(width)?)"}},
         {"path": "crates/vapor-providers/src/interrupted.rs", "range": {"start": "pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {", "end": "&& record_interval(&row[\"created_at\"]).is_some_and(|time| time.end <= seen_ms);"}},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "&& agy_limit.writer_seen", "end": "if let Some(fid) = &transcript_failure_id"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "let active_conversation = match active.provider {", "end": "let agy_answer = agy_snapshot"}},
         {"path": "crates/vapor-os/src/private_file.rs", "range": {"start": "pub fn open_regular(path: &Path) -> io::Result<File> {", "end": "/// Opens a regular file below a configured directory, refusing links in every"}},
         {"path": "crates/vapor-providers/src/stage.rs", "range": {"start": "pub struct TranscriptRevision {", "end": "/// Captures an inode + byte-length watermark for a regular file."}},
         {"path": "crates/vapor/src/swap/admission.rs", "range": {"start": "pub(super) fn wait_for_replacement_admission(", "end": "failure.kind == FailureKind::UsageLimit && failure.at_ms > started"}},

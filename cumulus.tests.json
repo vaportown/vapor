@@ -5636,8 +5636,8 @@
     },
     "continue.echo": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "== Some(vapor_vt::PromptEcho::Complete)",
-      "after": "!= Some(vapor_vt::PromptEcho::Missing)",
+      "before": "vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)\n                        == Some(vapor_vt::PromptEcho::Complete)",
+      "after": "vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)\n                        != Some(vapor_vt::PromptEcho::Missing)",
       "expect": ["session.continuation"]
     },
     "continue.tail": {
