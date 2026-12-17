@@ -252,6 +252,7 @@ mod tests {
         };
         for text in [
             queued.to_owned(),
+            queued.replace("\n  ", "\n   "),
             format!("■ You've hit your usage limit.\n{queued}\n{meter}"),
             queued.replace("1 question", "3 questions"),
         ] {
@@ -273,6 +274,8 @@ mod tests {
             queued.replace("1 question", "0 questions"),
             queued.replace("1 question", "3 questions left"),
             queued.replace("⇧← to answer", "← to edit"),
+            queued.replace("\n    ⇧", "\n ⇧"),
+            queued.replace("\n  ?", "\n?"),
             queued.replace("• Queued", "• The queued"),
         ] {
             assert_eq!(

@@ -670,15 +670,23 @@ fn waiting_above(lines: &[String], editor: usize) -> bool {
     let Some(end) = history_bottom(lines, editor) else {
         return false;
     };
-    if end < 2
-        || lines[end].trim_end() != "    ⇧← to answer"
-        || lines[end - 2].trim_end() != "• Queued follow-up inputs"
+    if end < 2 || lines[end - 2].trim_end() != "• Queued follow-up inputs" {
+        return false;
+    }
+    // The bullet gutter can be two or three cells wide. The shortcut
+    // belongs to the count immediately above it, one level deeper.
+    let count_row = lines[end - 1].trim_end();
+    let count_text = count_row.trim_start_matches(' ');
+    let indent = count_row.len() - count_text.len();
+    let shortcut = lines[end].trim_end();
+    if !matches!(indent, 2 | 3)
+        || shortcut.get(indent..) != Some("  ⇧← to answer")
+        || !shortcut.starts_with(&count_row[..indent])
     {
         return false;
     }
-    let Some((count, noun)) = lines[end - 1]
-        .trim_end()
-        .strip_prefix("  ? ")
+    let Some((count, noun)) = count_text
+        .strip_prefix("? ")
         .and_then(|text| text.split_once(' '))
     else {
         return false;
@@ -700,7 +708,7 @@ pub(crate) fn queued_question(lines: &[String]) -> bool {
         .iter()
         .rev()
         .take(EDITOR_REACH + ACTIVITY_REACH)
-        .any(|line| line.trim_end() == "    ⇧← to answer")
+        .any(|line| line.trim_end().ends_with("    ⇧← to answer"))
         && editor(lines).is_some_and(|e| waiting_above(lines, e.row))
 }
 
