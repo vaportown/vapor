@@ -205,9 +205,9 @@
   },
   "history.automatic": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Replayed both digest and automatic cases at 292a3afe with synthetic providers and Trail 0.6.11. Pre-consent work stayed excluded. Two chapters appeared automatically. Revocation blocked late text and preserved measured usage. A delayed Mission receipt identified a Codex interruption followed by one completed turn. Only the latter reached the helper, exactly once. An ambiguous source closed the reader. Live prose quality remains untested.",
-    "fingerprint": "f091b8322a6d03a11961d79ea2b5aabea00b3ab5ef208db27bd9837cfdae3504"
+    "date": "2026-12-17",
+    "evidence": "Exercised both digest and automatic cases on 34efbab1 with the sign-in retry change and Trail 0.6.11. Revocation cleared both waiting sessions before either consumed fuel. After sign-in, three eligible turns produced two chapters with one call per turn and 1.35 fuel total. Pre-consent work stayed excluded. An interrupted turn stayed local. Late usage settled without publishing withdrawn text. The provider was synthetic.",
+    "fingerprint": "a48004712f9047c2c540c74599889963b6ddd4678e3275e4949997482f26f63b"
   },
   "history.import": {
     "assessment": "supported",

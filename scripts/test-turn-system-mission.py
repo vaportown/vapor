@@ -35,14 +35,20 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     now=int(time.time())
     reset=(now+1200)//60*60
     (home/"fixture-reset").write_text(str(reset))
-    api("POST","/v1/accounts",{"id":"claude:fixture","label":"Sample","provider":"claude","host_id":None,
+    account = {"id":"claude:fixture","label":"Sample","provider":"claude","host_id":None,
         "pinned_host":None,"config_dir":str(profile),"readiness":"ready","usage":None,
-        "active_sessions":0,"active_frontier_sessions":0,"supports_images":True})
+        "active_sessions":0,"active_frontier_sessions":0,"supports_images":True}
     alias=hashlib.sha256(b'anthropic:["fixture-org","fixture-seat"]').hexdigest()
     seed(home,trail,alias,now,reset,"fresh")
-    api("POST","/v1/probe")
-    report=trail(["forecast","--account",alias,"--model","claude-sonnet-4-6","--fuel","2"])
-    assert report["has_reference_price"] and report["fit"]=="yes",report
+    def sign_in():
+        api("POST", "/v1/accounts", account)
+        api("POST", "/v1/probe")
+        report = trail(["forecast","--account",alias,"--model","claude-sonnet-4-6","--fuel","2"])
+        assert report["has_reference_price"] and report["fit"]=="yes",report
+    if automatic:
+        api("POST", "/v1/accounts", account | {"readiness":"signed_out"})
+    else:
+        sign_in()
 
     native="00000000-0000-4000-8000-000000000011"
     source=home/".claude"/"projects"/"sample"/(native+".jsonl")
@@ -61,7 +67,7 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     meta=trail(["summary-input"],{"session_id":sid,"exchange_id":eid,"metadata_only":True})
     assert meta["action"]=="ready",meta
     if automatic:
-        return verify_automatic(api, home, host, source, native, events, trail, eventually)
+        return verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in)
 
     mission=api("POST","/v2/missions",{"request_id":"chapter-journey","start":{"prompt":{"text":"Summarize the sample."}}})["mission"]
     commands=f"/v2/missions/{mission}/commands"
@@ -296,10 +302,12 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
 
 
 # spec[verify summary.turn.automatic]
-def verify_automatic(api, home, host, source, native, events, trail, eventually):
+def verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in):
     """Use a real daemon with default kernel settings and a synthetic subscription."""
+    from contextlib import closing
     from datetime import datetime, timezone
-    from urllib.parse import urlencode
+    import sqlite3
+    from urllib.parse import parse_qs, urlencode, urlsplit
     path = "/v1/history/auto-summaries"
     assert not api("GET", path)["enabled"]
     settings = {"action":"on", "source":"claude", "daily_fuel":4, "turn_fuel":1}
@@ -353,8 +361,43 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually)
         trail(["sync", "--claude", copy])
         return conversation
 
-    route = bind("automatic", fixture("22", 3))
-    report("automatic", "ready")
+    # No activity follows the last turn. Signing in after it must restore the
+    # pending chapters, but must never revive work cancelled while offline.
+    def waiting(db, route):
+        task = parse_qs(urlsplit(route).query)["task_id"][0]
+        def deferred():
+            return db.execute(
+                "SELECT task,seq FROM automatic_summary_queue WHERE host=? AND task=? AND attempts=0 AND due>? "
+                "AND seq=(SELECT max(seq) FROM events WHERE host=? AND subject=? AND trust='internal' "
+                "AND type IN ('session.ended','session.updated','session.activity.changed'))",
+                (host, task, int(time.time()) + 2, host, "session/" + task)).fetchone()
+        return eventually(deferred, "The signed-out host dropped an eligible summary", 15)
+
+    with closing(sqlite3.connect(home / "vapor.db", timeout=5)) as db:
+        retired = bind("cancelled", fixture("66", 1))
+        report("cancelled", "cancelled")
+        old, _ = waiting(db, retired)
+        # Waiting for one session must not monopolize the worker.
+        other = bind("neighbour", fixture("77", 1))
+        report("neighbour", "neighbour")
+        second, _ = waiting(db, other)
+        assert not calls.exists() and not api("GET", path)["used_microfuel"]
+        api("POST", path, {"action":"off"})
+        assert not db.execute("SELECT 1 FROM automatic_summary_queue WHERE host=? AND task IN (?,?)",
+                              (host, old, second)).fetchone()
+        later = api("POST", path, settings)["since"] + 1
+        time.sleep(max(0, later - time.time() + 0.05))
+
+        route = bind("automatic", fixture("22", 3))
+        report("automatic", "ready")
+        task, seq = waiting(db, route)
+        assert not calls.exists() and not api("GET", path)["used_microfuel"]
+        sign_in()
+        # Advance only this retry in the disposable host, without a new session event.
+        with db:
+            updated = db.execute("UPDATE automatic_summary_queue SET due=0 WHERE host=? AND task=? AND seq=?",
+                                 (host, task, seq))
+            assert updated.rowcount == 1
 
     def generated():
         ready = api("GET", route)
@@ -448,7 +491,8 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually)
     api("POST", "/v1/missions/commands", {"host":host, "mission_id":"panel", "request_id":"create-panel",
         "expected_revision":0, "action":{"kind":"create", "brief":brief}})
     verify_panel(api, host, "mission", "panel")
-    print("Verified opt-in with the default kernel, pre-consent exclusion, automatic chapter updates, "
+    print("Verified opt-in with the default kernel, pre-consent exclusion, sign-in after the final turn, "
+          "automatic chapter updates, "
           "duplicate delivery, interruption recovery, revocation and settlement of in-flight usage.")
 
 # spec[verify field.agent.tabs+2]

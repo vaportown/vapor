@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use vapor_core::mission_routing::{MissionRoutingPreferences, ModelFamily};
 use vapor_proto::{
-    AccountRecord, AcquireLeaseRequest, Lease, ModelTier, ProviderKind, SessionId,
-    missions::WorkClass,
+    AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ModelTier, ProviderKind,
+    SessionId, missions::WorkClass,
 };
 use vapor_providers::{
     digest::{Attempt, Input},
@@ -225,6 +225,34 @@ async fn cleaned(state: &DaemonState, text: &str) -> Result<String, &'static str
         .checked_name_text(history::scrub(text))
         .await
         .map_err(|_| "withheld")
+}
+
+// spec[impl summary.turn.automatic]
+// A login or quota reset can arrive after the last session event. Only defer
+// before admission. An explicit hold, rejected model or bad receipt is not a
+// reason to try a provider call again.
+fn waiting_for_claude(accounts: &[AccountRecord], host: &vapor_proto::HostId, now: u64) -> bool {
+    let mut local = false;
+    let mut waiting = false;
+    for account in accounts {
+        if account.provider != ProviderKind::Claude
+            || !crate::trail::local_enrollment(account, host)
+        {
+            continue;
+        }
+        local = true;
+        if vapor_core::ranking::operator_hold(&account.readiness) {
+            continue;
+        }
+        if account.readiness == AccountReadiness::Ready
+            && !vapor_core::ranking::account_limit(account, now)
+            && !vapor_providers::claude_usage::model_limit(account, Some("sonnet"), now)
+        {
+            return false;
+        }
+        waiting = true;
+    }
+    !local || waiting
 }
 
 async fn qualified(
@@ -480,6 +508,17 @@ impl Job<'_> {
                 previous_chapter_summary.unwrap_or_default(),
             ),
         };
+        // Wait using metadata only. Re-read the pool at admission after opening
+        // the turn, so a login change during the read cannot authorize a call.
+        if matches!(self.authority, Authority::Automatic(_))
+            && waiting_for_claude(
+                &self.state.accounts().await,
+                self.state.host_id(),
+                DaemonState::now_secs(),
+            )
+        {
+            return Err("capacity");
+        }
         let selected = source(&self.path, &self.history, &self.host, &self.grant, false).await?;
         let (prompt, answer, labels) = self.selection(selected).await?;
         let (model_request, model_answer) =
@@ -952,4 +991,51 @@ fn long_replies_preserve_the_ask_and_captions() {
         model_text("Q", "A", "", 2_000_000),
         ("Q".into(), "A".into())
     );
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn only_a_login_or_quota_gap_defers_admission() {
+    let account = |readiness: AccountReadiness| AccountRecord {
+        facets: Default::default(),
+        id: vapor_proto::AccountId("claude:fixture".into()),
+        provider: ProviderKind::Claude,
+        label: "Fixture".into(),
+        readiness,
+        usage: None,
+        host_id: None,
+        pinned_host: None,
+        config_dir: None,
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: false,
+    };
+    let held = account(vapor_core::ranking::hold_readiness("Paused".into(), None));
+    let timed = account(vapor_core::ranking::hold_readiness(
+        "Paused".into(),
+        Some(20),
+    ));
+    let limited = account(AccountReadiness::Limited {
+        resets_at_secs: Some(20),
+        reason: "Limit".into(),
+    });
+    let signed_out = account(AccountReadiness::SignedOut);
+    let host = vapor_proto::HostId("fixture".into());
+    let waits = |accounts: &[AccountRecord]| waiting_for_claude(accounts, &host, 10);
+    let mut remote = account(AccountReadiness::Ready);
+    remote.host_id = Some(vapor_proto::HostId("remote-fixture".into()));
+    assert!(waits(&[remote, signed_out.clone()]));
+    assert!(waits(&[]));
+    assert!(waits(std::slice::from_ref(&limited)));
+    assert!(waits(std::slice::from_ref(&signed_out)));
+    assert!(!waits(std::slice::from_ref(&held)));
+    assert!(!waits(std::slice::from_ref(&timed)));
+    assert!(!waits(&[held.clone(), timed.clone()]));
+    assert!(waits(&[held, signed_out.clone()]));
+    assert!(waits(&[timed, signed_out.clone()]));
+    assert!(!waits(&[
+        signed_out,
+        limited,
+        account(AccountReadiness::Ready)
+    ]));
 }
