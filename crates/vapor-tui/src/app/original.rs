@@ -317,11 +317,29 @@ impl TuiState {
         Some(TuiAction::ReadOriginal(query))
     }
 
+    pub(crate) fn retry_original(&mut self, shown: &Arc<TurnQuery>) -> Option<TuiAction> {
+        self.recheck_original();
+        let original = self.original.as_mut()?;
+        if original.loading || original.report.is_some() || !Arc::ptr_eq(&original.query, shown) {
+            return None;
+        }
+        // The conversation may have advanced. Re-read this exact exchange with
+        // a fresh request identity so a late answer cannot satisfy the retry.
+        original.query = Arc::new((**shown).clone());
+        original.loading = true;
+        self.frame.borrow_mut().clear();
+        Some(TuiAction::ReadOriginal(Arc::clone(&original.query)))
+    }
+
     pub(crate) fn original_key(&mut self, key: Key) -> Option<TuiAction> {
         self.recheck_original();
         if key == Key::Esc {
             self.original = None;
             return None;
+        }
+        if key == Key::Char('r') {
+            let shown = self.original.as_ref()?.query.clone();
+            return self.retry_original(&shown);
         }
         let original = self.original.as_mut()?;
         if let Some(id) = original.files.get(original.file_index) {
@@ -448,12 +466,21 @@ impl TuiState {
             area.height -= 1;
         }
         let Some((report, body)) = reading.report.as_ref().zip(reading.body.as_ref()) else {
-            let text = if reading.loading {
-                "Opening original…"
+            if reading.loading {
+                frame.render_widget(Line::styled("Opening original…", muted), area);
             } else {
-                "Original unavailable · x close"
-            };
-            frame.render_widget(Line::styled(text, muted), area);
+                let status = match area.width {
+                    30.. => "Original unavailable · ",
+                    21.. => "Unavailable · ",
+                    _ => "",
+                };
+                frame.render_widget(Line::styled(status, muted), area);
+                let rect = Rect::new(area.x + status.chars().count() as u16, area.y, 7, 1);
+                frame.render_widget(Line::styled("r Retry", accent), rect.intersection(area));
+                if rect.right() <= area.right() {
+                    self.record(rect, WidgetId::RetryOriginal(Arc::clone(&reading.query)));
+                }
+            }
             return true;
         };
         if let Some(item) = item

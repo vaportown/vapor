@@ -301,6 +301,34 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
     print("Verified idempotent Mission execution, a 0.45 Fuel measured receipt and locally retained source-bound summaries.")
 
 
+def verify_terminal_summary(api, ready, expanded):
+    """The terminal journey consumes these exact generated replies, including all media labels."""
+    from pathlib import Path
+    from urllib.parse import urlencode
+
+    selection = {key: ready[key] for key in ("task_id", "session_id", "trail_session_id")}
+    host = ready["host_id"]
+    compact = api("POST", "/v1/history/session-summaries",
+                  {"host_id": host, "tasks": [selection | {"reply_excerpt": True}]})
+    exchange = expanded["chapters"][0]["turns"][1]["exchange_id"]
+    turn = selection | {"host_id": host, "turn": 2, "exchange_id": exchange}
+    original = api("GET", "/v1/history/turn?" + urlencode(turn))
+    revision = original["source_revision"]
+    attachment = turn | {"attachment_id": original["attachments"][-1]["id"], "expected_revision": revision}
+    media = api("GET", "/v1/history/attachment?" + urlencode(attachment))
+
+    # The disposable host and the revision of its timestamped transcript vary per run.
+    fixture = Path(__file__).resolve().parents[1] / "crates/vapor-tui/tests/documents/generated-summary.json"
+    expected = json.loads(fixture.read_text())
+    for row in expected.values():
+        row["host_id"] = host
+        if "source_revision" in row:
+            row["source_revision"] = revision
+    actual = dict(compact=compact, ready=ready, expanded=expanded, full=original, media=media)
+    for name, row in actual.items():
+        assert row == expected[name], f"Generated {name} differs from the terminal replay"
+
+
 # spec[verify summary.turn.automatic]
 def verify_automatic(api, home, host, source, native, events, trail, eventually, sign_in, grouped_prompts):
     """Use a real daemon with default kernel settings and a synthetic subscription."""
@@ -423,10 +451,12 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         {"first_turn":1, "last_turn":2, "title":"Sample verified", "summary":"The sample passed twice."},
         {"first_turn":3, "last_turn":3, "title":"Release announcement", "summary":"The announcement is ready for editing."},
     ], ready
-    first = api("GET", route + "&expand=1")["chapters"][0]
+    expanded = api("GET", route + "&expand=1")
+    first = expanded["chapters"][0]
     second = api("GET", route + "&expand=3")["chapters"][1]
     assert [t["summary"] for t in first["turns"]] == ["Checked the sample.", "The second sample passed."]
     assert second["turns"] == [ready["latest_turn"]]
+    verify_terminal_summary(api, ready, expanded)
     assert api("GET", path)["used_microfuel"] == 1_350_000
     report("automatic", "duplicate")
     assert calls.read_text().splitlines() == ["1", "2", "3"]
