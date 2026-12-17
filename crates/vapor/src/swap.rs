@@ -5,6 +5,7 @@
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
 mod agy_opus;
+mod availability;
 mod delivery;
 pub(crate) mod health;
 use delivery::{DeliveryCheck, Notice as HandoffNotice};
@@ -3209,9 +3210,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .collect()
     }
 
-    /// How long a session that found no harness waits before walking the pool again: until
-    /// the earliest reset of another harness Vapor knows of, within the pace's bounds.
-    fn rewalk_wait(&self, current: &AccountId) -> Duration {
+    /// Keep the earliest known reset as a fallback while looking for newly
+    /// available capacity. Use the same snapshot for both decisions.
+    fn park_at_limit(
+        &self,
+        active: &AccountRecord,
+        images: bool,
+        generation: u64,
+    ) -> (Park, Duration) {
+        let current = &active.id;
         let now = now_secs();
         let pace = self.config.pace;
         let mut soonest: Option<u64> = None;
@@ -3225,26 +3232,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 consider(*until);
             }
         }
-        if let Ok(accounts) = self.transport.list_accounts() {
-            for account in accounts.iter().filter(|a| &a.id != current) {
-                if account.provider != self.config.provider && !self.config.allow_cross_provider {
-                    continue;
-                }
-                match &account.readiness {
-                    AccountReadiness::Limited {
-                        resets_at_secs: Some(at),
-                        ..
-                    } => consider(*at),
-                    AccountReadiness::Ready => {
-                        if let Some(at) = limit_lifts_at(account, now) {
-                            consider(at);
-                        }
+        let accounts = self.transport.list_accounts().unwrap_or_default();
+        for account in accounts.iter().filter(|a| &a.id != current) {
+            if account.provider != active.provider && !self.config.allow_cross_provider {
+                continue;
+            }
+            match &account.readiness {
+                AccountReadiness::Limited {
+                    resets_at_secs: Some(at),
+                    ..
+                } => consider(*at),
+                AccountReadiness::Ready => {
+                    if let Some(at) = limit_lifts_at(account, now) {
+                        consider(at);
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
-        rewalk_delay(soonest.map(|at| Duration::from_secs(at - now)), pace)
+        let wait = rewalk_delay(soonest.map(|at| Duration::from_secs(at - now)), pace);
+        let watch = availability::Watch::new(self, active, images, &accounts);
+        (Park::new(Instant::now() + wait, generation, watch), wait)
     }
 
     /// Attaches a source the session polls to follow host terminal resizes.
@@ -4018,12 +4026,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
-            // A session parked at its limit walks the pool again when its wait is over.
-            if park.as_ref().is_some_and(|p| Instant::now() >= p.rewalk_at) {
-                park = None;
-                limit = LimitLatch::default();
-                suppressed_limit_epoch = None;
-                parked_transcript_failure = None;
+            // Only an unchanged, parked refusal can wake early. Leave the
+            // original input boundary, report and earned reset claim intact.
+            if let Some(waiting) = &mut park {
+                let input = router.selection();
+                let now = Instant::now();
+                if waiting.generation != input.generation || !input.current() {
+                    park = None;
+                } else if now >= waiting.rewalk_at
+                    || waiting.watch.changed(now, &self, &active.account)
+                {
+                    park = None;
+                    limit.walked = false;
+                    suppressed_limit_epoch = None;
+                    parked_transcript_failure = None;
+                }
             }
             // Walks the pool when the screen shows a limit, or when the client's own
             // structured rollout/transcript recorded an unresolved usage limit after settling
@@ -4679,14 +4696,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         view.classification,
                         router.enters() + active.enters_written.get(),
                     );
-                    // Nothing to switch to. The session waits for the earliest reset
-                    // Vapor knows of and walks the pool again then; Claude's own menu is
-                    // answered with its choice to wait here.
+                    // With no replacement, keep the original visible and
+                    // choose only the client's option to wait here.
                     if held == LimitHold::Release {
                         suppressed_limit_epoch = None;
                     } else if still_at_limit {
-                        let wait = self.rewalk_wait(&active.account.id);
-                        park = Some(Park::new(Instant::now() + wait));
+                        let images = rotation.queued_prompts().iter().any(|p| p.has_images);
+                        let (waiting, wait) =
+                            self.park_at_limit(&active.account, images, selection.generation);
+                        park = Some(waiting);
                         let notice = rotation_wait_notice(wait, &self.switch_misses.borrow());
                         host_out
                             .write_all(notice.as_bytes())
@@ -8934,9 +8952,10 @@ struct LimitLatch {
 
 /// A session that found no harness to take over at its limit, waiting to walk the pool
 /// again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Park {
-    /// When the pool is walked again.
+    generation: u64,
+    watch: availability::Watch,
+    /// When the pool is walked again even without a new snapshot.
     rewalk_at: Instant,
     /// Claude's limit menu was answered with its choice to wait here, or left alone.
     answered: bool,
@@ -8950,8 +8969,10 @@ struct Park {
 const PARK_KEYS: u32 = 6;
 
 impl Park {
-    fn new(rewalk_at: Instant) -> Self {
+    fn new(rewalk_at: Instant, generation: u64, watch: availability::Watch) -> Self {
         Self {
+            generation,
+            watch,
             rewalk_at,
             answered: false,
             keys: 0,
@@ -9099,7 +9120,7 @@ fn rotation_wait_notice(wait: Duration, misses: &[(String, SwitchMiss)]) -> Stri
     {
         "Another login needs a model change in Codex. Retrying in"
     } else {
-        "No harness has capacity. Waiting for a limit to reset; Vapor tries the other harnesses again in"
+        "No harness has capacity. Vapor will try again when space opens or in"
     };
     format!("\r\n[vapor] {why} {}.\r\n", wait_words(wait))
 }
@@ -14350,7 +14371,7 @@ mod tests {
         }
     }
 
-    fn codex_account(
+    pub(super) fn codex_account(
         id: &str,
         label: &str,
         config_dir: &Path,

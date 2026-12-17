@@ -1169,12 +1169,16 @@
     },
     "rotation.pane": {
       "maxAgeDays": 365,
-      "statement": "When a switch succeeds, Vapor displays the replacement in the same terminal pane and starts it in the session directory. If no replacement qualifies, the original stays visible.",
+      "statement": "When a switch succeeds, Vapor displays the replacement in the same terminal pane and starts it in the session directory. If no replacement qualifies, the original stays visible. Vapor checks for new capacity while waiting for a reset.",
       "sources": [
         {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::NoAccountAvailable { reason, .. } => {", "end": "message: Some(reason.clone()),"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "Ok(Some(new_lease)) if tried.contains(&new_lease.account_id) => {", "end": "Ok(Some(new_lease)) => {"}},
         {"path": "crates/vapor/src/swap.rs", "contains": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {"},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "if held == LimitHold::Release {", "end": "park = Some(Park::new(Instant::now() + wait));"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "if held == LimitHold::Release {", "end": "park = Some(waiting);"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "if let Some(waiting) = &mut park {", "end": "limit.walked = false;"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "fn park_at_limit(", "end": "(Park::new(Instant::now() + wait, generation, watch), wait)"}},
+        {"path": "crates/vapor/src/swap/availability.rs", "range": {"start": "impl Watch {", "end": "fn interval(pace: Pace) -> Duration {"}},
+        {"path": "crates/vapor/src/swap/availability.rs", "range": {"start": "fn eligible<T: PoolTransport + 'static>(", "end": ".collect()"}},
         {"path": "crates/vapor/src/swap.rs", "contains": "let mut spec = adapter.build_spawn_spec(\n            account,\n            &self.config.cwd,"},
         {"path": "crates/vapor-providers/src/claude.rs", "contains": "env,\n            cwd: cwd.to_string(),"},
         {"path": "crates/vapor-providers/src/codex.rs", "contains": "env,\n            cwd: cwd.to_string(),"},
@@ -1184,10 +1188,11 @@
         {"path": "crates/vapor/src/swap.rs", "line": ".paint_screen(host_out)"}
       ],
       "targets": [
-        {"path": "README.md", "quote": "If the switch succeeds,", "context": "line"}
+        {"path": "README.md", "quote": "If the switch succeeds,", "context": "line"},
+        {"path": "crates/vapor/src/guide.md", "quote": "checks for new capacity", "context": "line"}
       ],
       "terms": ["takes over the pane", "original stays visible"],
-      "review": "Run the terminal tests for a successful handoff, a repeated offer, and a pool waiting for a reset. Check the launch directory with each provider’s spawn test and compare the working directories of both mock clients. Confirm the original can write to the pane after the pool runs out."
+      "review": "Run the terminal tests for a successful handoff, a repeated offer, a new harness that joins while waiting, and a pool waiting for a reset. Check the launch directory with each provider’s spawn test and compare the working directories of both mock clients. Confirm the original can write to the pane after the pool runs out."
     },
     "rotation.handoff": {
       "maxAgeDays": 365,

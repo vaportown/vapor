@@ -5387,6 +5387,99 @@ printf x >> attempts"#,
         );
     }
 
+    /// Add a harness only after the terminal announces it is waiting.
+    /// There is no known reset and the fallback delay exceeds the watchdog.
+    fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
+        struct AddAfterNotice {
+            screen: SharedBuf,
+            client: vapor::client::VaporClient,
+            spare: Option<AccountRecord>,
+        }
+        impl Write for AddAfterNotice {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let written = self.screen.write(bytes)?;
+                if self.spare.is_some()
+                    && self.screen.as_string().contains("No harness has capacity")
+                    && let Some(spare) = self.spare.take()
+                {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(self.client.upsert_account(&spare))
+                        .unwrap();
+                }
+                Ok(written)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = unique_temp_dir("park-added");
+        let store = LocalPoolStore::in_memory();
+        let account = |id: &str| {
+            let mut a = make_claude_account(id, id, &dir.join(id));
+            a.provider = ProviderKind::Codex;
+            a
+        };
+        store.upsert_account(account("codex:a")).unwrap();
+        let client = vapor::client::VaporClient::standalone(store);
+        let screen = SharedBuf::default();
+        let output = AddAfterNotice {
+            screen: screen.clone(),
+            client: client.clone(),
+            spare: Some(account("codex:b")),
+        };
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        let first = dir.join("limited");
+        let second = dir.join("ready");
+        write_executable_script(
+            &first,
+            &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\n\
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
+        let (events, emit) = event_log();
+        let outcome = PtySessionRunner::new(config, client)
+            .with_event_callback(emit)
+            .with_spawn_customizer(move |account, mut spec| {
+                let path = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = path.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(output, None)
+            .unwrap();
+        let captured = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{captured}");
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
+        assert_eq!(captured.matches("No harness has capacity").count(), 1);
+        assert_eq!(captured.matches("RECEIVED_HANDOFF").count(), 1);
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, PoolEvent::LimitHit { .. }))
+                .count(),
+            1
+        );
+    }
+
     /// When no Claude harness has room, a Codex harness takes the session: its client gets
     /// the handoff, and none of the Claude client's options or model.
     fn real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room() {
@@ -6961,6 +7054,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
+        real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
         // About 0.7 to 1.1 s each; together about half of the timed run's PTY waiting:

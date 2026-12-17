@@ -3917,10 +3917,31 @@
     },
     "rotation.pane-wait": {
       "path": "crates/vapor/src/swap.rs",
-      "before": "park = Some(Park::new(Instant::now() + wait));",
+      "before": "park = Some(waiting);",
       "after": "return Err(\"no replacement\".into());",
       "expect": ["rotation.pane"],
       "expectBroken": ["rotation.pane"]
+    },
+    "rotation.pane-wake": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "|| waiting.watch.changed(now, &self, &active.account)",
+      "after": "|| false",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-frees-slot": {
+      "path": "crates/vapor/src/swap/availability.rs",
+      "before": "total < prev || frontier < prior_frontier",
+      "after": "total > prev || frontier > prior_frontier",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-eligibility": {
+      "path": "crates/vapor/src/swap/availability.rs",
+      "before": "&& vapor_core::ranking::is_account_eligible(",
+      "after": "|| vapor_core::ranking::is_account_eligible(",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
     },
     "rotation.pane-directory": {
       "path": "crates/vapor/src/swap.rs",
