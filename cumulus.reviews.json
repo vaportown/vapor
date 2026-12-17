@@ -212,20 +212,20 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Replayed automatic and digest on d13c5287 with the sign-in retry changes and Trail 0.6.11. Two waiting sessions were revoked before spending fuel. After sign-in three turns produced two chapters with one synthetic call per turn and 1.35 fuel total. Pre-consent work stayed excluded. An interruption stayed local. Late usage settled without publishing withdrawn text. The admission test changed login and quota after the first check and preserved manual behavior and explicit holds.",
-    "fingerprint": "e53d200d91594317d290e2d33213ca28b5fd8549a5bc90bcdb92b6cdbe14fd7a"
+    "evidence": "The synthetic automatic and digest replays passed with Trail 0.6.12. Two signed-out jobs survived a duplicate settings save. One oversized Codex turn used no helper call. Only turn two was charged, and a same-length edit invalidated the pair. Also checked interrupted turns, sign-in recovery, chapter transitions, pre-consent exclusion and withdrawal after dispatch.",
+    "fingerprint": "f36fe3d8fb7bd5d8258654d1a5e606f08108056db0be7e7468da3c9595e9caa1"
   },
   "history.import": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Trail 0.6.11 and the packaged history CLI accepted only the human prompt in an isolated conversation and refused a session import. The importer tests covered plan and apply, order, duplicates, 65 prompts and JSON escaping beyond 5 MiB. The client resolves one local profile before import. The release checksum, version checks, changed-source selection and interrupted retry code are unchanged.",
-    "fingerprint": "fdf2e24bfb592c61e4246156efdedd3c05133e5acd2fad03d418f0ca26843a81"
+    "date": "2026-12-17",
+    "evidence": "With Trail 0.6.12, the test package selected the human prompt only and refused a session caller. The importer rejected a mismatched binary, digest and caller in an isolated home. Request tests covered planning, applying, interruption, retry, duplicate IDs, 65 prompts and JSON escaping over 5 MiB.",
+    "fingerprint": "bcba570b797dfdf0d902d21599157fa522dd695d36d084ad59916f2e9a862551"
   },
   "history.original": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "At 292a3afe the local reader returned the synthetic long reply without its prompt or image bytes. A separate request returned the matching PNG. Tested each of the six selection fields, a changed revision, a wrong image ID, a missing or appended file, a session caller and withdrawal. Every mismatch or refusal withheld the content.",
-    "fingerprint": "5d1dfa6f542ac71c90899def07e72db9c2e2f19529aa4752062c758baf47309f"
+    "date": "2026-12-17",
+    "evidence": "With Trail 0.6.12, the chapter reader replay checked the six selection fields, person-only access, ordered turns, media and revision checks, scope changes, withdrawal and stale completions. No real session content was used.",
+    "fingerprint": "ca17bdfdba8987fb08fc4d9ee9beb58eb9e560f343cc1b0cb3ed74f926392ced"
   },
   "install.directory": {
     "assessment": "supported",
@@ -637,21 +637,21 @@
   },
   "trail.approvals": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Confirmed the daemon probes support before its five-second write, defers transient failures and keeps unsupported records in memory. Separate synthetic approvals on Trail 0.6.11 kept summary, client_reason, cwd and rationale only with --include-text. Missing escalations and open waits gave unknown durations. An immediate answer gave zero.",
-    "fingerprint": "b56277dc78684ac8d452fc17056ef2e73d19e8dfd643dd806cb520aa6dd9431b"
+    "date": "2026-12-17",
+    "evidence": "Verified the daemon probes for record-approvals, writes with --include-text and reports failed writes. Synthetic Trail 0.6.12 rows with distinct IDs retained summary, reason, cwd and rationale only with opt-in. One immediate answer contributed zero wait. An open request and an answer without escalation left two unknown waits.",
+    "fingerprint": "ba153f3dbce6b559cec990dadbb0e7e4c0d8aad4198c75c7ad4a65264942a9e5"
   },
   "trail.bundle": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Verified the immutable Trail 0.6.11 release from 61910bc. All four native binaries and four wheels matched GitHub digests and SHA256SUMS. The stage script fetched identical Mac bytes, the CLI beside them reported 0.6.11 and history import refused a mismatched sibling. The archive test, installer and provider use the same version.",
-    "fingerprint": "687598a5682995a13515377a51c64f0cd80bd464a7fa98a56be61fda5b5dee6c"
+    "date": "2026-12-17",
+    "evidence": "Trail v0.6.12. Matched all four downloaded executables against SHA256SUMS and GitHub release digests. Rechecked the archive test, installer and provider version. The staged Mac reader reported 0.6.12. A 0.6.11 sibling and mismatched checksum were rejected in an isolated home.",
+    "fingerprint": "6144b9c1a5d3bf9d785dba7b1e676047fb310272b255893dfe52f796fa27cf75"
   },
   "trail.record": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "A fresh Trail 0.6.11 index stored no text after default sync or on-demand show. A default rebuild preserved previously requested text. The UTC window contained three synthetic calls. Two at 0.4 fuel totaled 0.8 and a missing rate stayed unpriced. One meter observation gave unknown fit. The Mission guide defines one fuel as one US cent at reference rates.",
-    "fingerprint": "c9150abf51ad5dedd19e053f0dbce58b8f7f0ae015548bf82433c570ad508227"
+    "date": "2026-12-17",
+    "evidence": "Synthetic Trail 0.6.12 default sync and on-demand display kept text out of the database. Opted-in text survived a default rebuild. Two 200-output calls totaled 0.4 fuel, a missing rate remained unpriced and the following UTC day counted zero calls. A sparse weekly meter had no fitted spans. The Mission guide equates a fuel to one cent at reference rates.",
+    "fingerprint": "c2013942e1461e9e3686fbe8b46bb3c3e1fb364949baffa785c12b299907796c"
   },
   "trigger.output": {
     "assessment": "supported",

@@ -51,7 +51,7 @@ The generation identifies the model revision, tokenizer, inference library, inpu
 ## Import native prompts
 
 <!-- claim[trail.bundle] -->
-Vapor ships with Trail 0.6.11. Run `vapor trail --version` to check the bundled reader.
+Vapor ships with Trail 0.6.12. Run `vapor trail --version` to check the bundled reader.
 
 <!-- claim[history.import] -->
 Run the command on the host that owns the sessions. The importer verifies the reader's release checksum and checks that the local daemon accepts your request. It uses Python 3.9 or later with SQLite support for reading a write-ahead log (WAL) in read-only mode. On a new host, run `vapor trail sync` to index native session metadata, or run it again to discover new sessions before importing. Set the start and end of the time window in Unix seconds.
@@ -141,11 +141,11 @@ vapor history auto-summaries status
 vapor history auto-summaries on --source claude --daily-fuel 20 --turn-fuel 2
 ```
 
-**Claude Sonnet receives the selected text.** The example covers local Claude conversations that start after you enable it. Choose `--source all` to also send selected text from Codex and Antigravity to Claude. The host checks the beginning of the conversation, even if the first turn appears in the index much later. Changing the settings starts a new eligibility period.
+**Claude Sonnet receives the selected text.** The example covers local Claude conversations that start after you enable it. Choose `--source all` to also send selected text from Codex and Antigravity to Claude. The host checks the beginning of the conversation, even if the first turn appears in the index much later. Saving the same settings again keeps pending summaries. Changing the settings or turning summaries off and back on starts a new eligibility period.
 
 After a completed turn, the host sends the scrubbed request and reply, attachment labels, turn number and up to two chapter summaries. It keeps media bytes local. Long turns include the beginning and end with a gap marker. A qualified helper with enough subscription capacity can update the turn and chapter summaries in one call. When a helper is unavailable, the reader can still show the previous chapter and a permitted reply excerpt. If a reserved automatic call loses its reply or returns unusable text, the host can retain a short, labeled excerpt after verifying the source again. Later turns can continue without paying to repeat the failed call.
 
-When a turn fails or you interrupt it, the host can show a local status in its place. This step uses no fuel. Trail verifies the turn’s position and source revision without returning the partial reply or its attachments. The next completed turn can then receive a summary. A missing, changed or withdrawn source still blocks publication.
+When a turn fails or you interrupt it, the host can show a local status in its place. It can also show a size warning when the prompt and reply exceed 64 KiB together or the turn contains more than 32 attachments. Both cases require a verified turn of at most 32 segments. This step uses no fuel. Trail verifies the turn’s position and source revision without returning the partial reply or its attachments. The next completed turn can then receive a summary. A missing, changed or withdrawn source still blocks publication.
 
 The example reserves two fuel per call and allows 20 fuel per UTC day. Status reports millionths of a fuel, including reservations with no receipt yet. The host releases any unused part of a reservation when it receives measured usage. Enabling summaries again preserves today's spending. A lost response leaves its reservation in place and blocks another call for that input.
 

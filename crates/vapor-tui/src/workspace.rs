@@ -816,7 +816,14 @@ impl<'a> SessionLine<'a> {
                 line
             }
             Self::Turn(_, text, pending) => {
-                let mut line = summary_line(state, text, pending);
+                // Put the reason first in narrow lists. The detail keeps the
+                // full status and a pending reply always keeps its own words.
+                let compact = if !pending && !vapor_proto::chapters::has_original(text) {
+                    text.strip_prefix("Summary unavailable. ").unwrap_or(text)
+                } else {
+                    text
+                };
+                let mut line = summary_line(state, compact, pending);
                 line.spans.insert(
                     0,
                     Span::styled(

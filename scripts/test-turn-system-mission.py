@@ -381,6 +381,9 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         other = bind("neighbour", fixture("77", 1))
         report("neighbour", "neighbour")
         second, _ = waiting(db, other)
+        # A duplicate settings save while signed out must keep both pending jobs.
+        assert api("POST", path, settings)["since"] == policy["since"]
+        assert waiting(db, retired)[0] == old and waiting(db, other)[0] == second
         assert not calls.exists() and not api("GET", path)["used_microfuel"]
         api("POST", path, {"action":"off"})
         assert not db.execute("SELECT 1 FROM automatic_summary_queue WHERE host=? AND task IN (?,?)",
@@ -484,6 +487,38 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
     assert api("GET", path)["used_microfuel"] == 3_150_000
     (receipt / "ambiguous").touch()
     assert api("GET", resumed)["state"] == "unavailable"
+
+    # A completed first turn one byte above the content limit stays local.
+    # Its verified position lets the following turn publish exactly once.
+    conversation = native[:-2] + "88"
+    copy = copy.with_name("rollout-" + conversation + ".jsonl")
+    large_events = [
+        ("session_meta", {"id":conversation}),
+        ("turn_context", {"turn_id":"oversized"}),
+        ("event_msg", {"type":"user_message","message":"Show"}),
+        ("event_msg", {"type":"task_complete","last_agent_message":"x"*(64*1024-3)}),
+        *codex_events[4:],
+    ]
+    transcript = "".join(json.dumps({"timestamp":stamp, "type":kind, "payload":payload})+"\n"
+                         for kind, payload in large_events)
+    copy.write_text(transcript)
+    trail(["sync","--codex",copy])
+    oversized = bind("oversized", conversation, "codex")
+    report("oversized", "after-oversize")
+    def after_oversize():
+        value = api("GET", oversized)
+        return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
+    eventually(after_oversize, "An oversized turn stranded the next completed turn", 45)
+    view = api("GET", oversized + "&expand=1")
+    rows = view["chapters"][0]["turns"]
+    assert view["source"] == "supplied_digests" and "xxxxx" not in json.dumps(view), view
+    assert [t["turn"] for t in rows] == [1, 2], rows
+    assert rows[0]["summary"] == "Summary unavailable. Turn exceeds the size limit.", rows
+    assert calls.read_text().splitlines() == ["1", "2", "3", "1", "2", "1", "2", "2"]
+    assert api("GET", path)["used_microfuel"] == 3_600_000
+    # An in-place edit to the unselected middle invalidates the full prefix.
+    copy.write_text(transcript[:30000] + "y" + transcript[30001:])
+    assert not after_oversize()
     api("POST", path, {"action":"off"})
     brief = {"title":"Panel", "instructions":"Test dashboard", "project":"sample", "cwd":str(home / "src" / "sample"),
              "work_class":"taste", "daily_microfuel":0, "estimate_microfuel":1_000_000,
@@ -492,8 +527,8 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         "expected_revision":0, "action":{"kind":"create", "brief":brief}})
     verify_panel(api, host, "mission", "panel")
     print("Verified opt-in with the default kernel, pre-consent exclusion, sign-in after the final turn, "
-          "automatic chapter updates, "
-          "duplicate delivery, interruption recovery, revocation and settlement of in-flight usage.")
+          "automatic chapter updates, repeated settings, duplicate delivery, interruption and oversized turn "
+          "recovery, withdrawal and settlement of in-flight usage.")
 
 # spec[verify field.agent.tabs+2]
 def verify_panel(api, host, kind, identifier):
