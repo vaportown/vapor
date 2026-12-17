@@ -441,7 +441,7 @@
       "title": "Keep a session going across usage limits",
       "start": "A temporary pool launches synthetic clients in local terminal processes. Each client has its own profile.",
       "steps": [
-        {"action":"Submit a request in Codex. Show a refusal above the weekly meter and an empty editor.","expect":"The next client receives the handoff once. The meter alone cannot start a switch."},
+        {"action":"Submit a request in Codex. Show a refusal above the weekly meter at 8% and again at 5% with an empty editor.","expect":"The next client receives the handoff once. The meter alone cannot start a switch."},
         {"action":"Show the Codex picker after the first of two builds.","expect":"The new client recaps the result. Vapor reviews the request and asks once for the second build."},
         {"action":"Put a question about buying another runner in the middle of a long answer. Repeat with an answer too large for review.","expect":"The reviewer sees the whole question or skips the review. The saved answer stays intact and the editor stays empty."},
         {"action":"Answer the first question. Scroll the form out of view with a large tool result. On the next turn, replay that reply and answer the second question. Scroll both replies off screen.","expect":"The handoff and review keep each choice once with the original request. The second build runs once."},
@@ -478,6 +478,7 @@
         {"action":"Redraw a refusal in pieces after reset. Hit a limit on another turn.","expect":"Vapor redeems one reset per refused turn."},
         {"action":"Clear Claude after refusal with two logs in one folder. Retry with --continue.","expect":"Only a current refusal in the idle client's own log starts a switch."},
         {"action":"Answer one of Claude's two questions before a limit. Repeat with both answers.","expect":"Vapor keeps your choices. The new client recaps the partial form and resumes work after both answers."},
+        {"action":"Write an Antigravity answer to the full log first. Try a new request there and let the preview catch up without a redraw.","expect":"A finished answer prevents replay. A new request waits for the preview, then resumes once. Private log text stays on the Mac."},
         {"action":"Wrap Antigravity's quota notice at an empty prompt. Try a finished answer, a shortened answer followed by a quota error in the log and continuation off.","expect":"Codex resumes or recaps the last edit. The native log stays behind."},
         {"action":"Type, paste or submit before Antigravity echoes input at a limit.","expect":"Antigravity keeps the session and your input."},
         {"action":"Exit the original with an error during the switch after the log and screen agree on a hard limit. Repeat with a message-only error and a clean exit.","expect":"Only the failed client passes its verified request and previous answer to the replacement. The clean exit closes the session."},

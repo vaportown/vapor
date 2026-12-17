@@ -296,6 +296,20 @@
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },
+    "rotation.resume-form-instructions": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.request_records += 1;",
+      "after": "self.request_records = 1;",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "health.recovery-full-answer-first": {
+      "path": "crates/vapor-providers/src/completed_turn/antigravity.rs",
+      "before": "if finished(full) {",
+      "after": "if true {",
+      "expect": ["health.recovery"],
+      "expectBroken": []
+    },
     "health.recovery-whole-current-request": {
       "path": "crates/vapor-core/src/followup.rs",
       "before": "left.checked_sub(text.chars().count())",
