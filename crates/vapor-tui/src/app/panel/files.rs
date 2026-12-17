@@ -6,10 +6,10 @@
 
 use super::{Control, Shared, TuiState};
 use crate::{
-    GraphicsMode,
     app::original::{Preview, Reading},
     document::Document,
     forum_panel::clean,
+    graphics::Overlay,
     ui::color,
 };
 use crossterm::event::KeyCode as Key;
@@ -55,6 +55,7 @@ pub enum Answer {
 pub(super) struct Files {
     rows: Vec<(String, String)>,
     next: Option<String>,
+    cursors: Vec<String>,
     selected: usize,
     current: Option<String>,
     title: String,
@@ -89,10 +90,16 @@ impl Shared {
         {
             self.files = Files {
                 current: Some(id.clone()),
+                cursors: std::mem::take(&mut self.files.cursors),
+                selected: self.files.selected,
                 ..Default::default()
             };
         } else if matches!(req, Request::List { .. }) {
-            self.files = Files::default();
+            self.files = Files {
+                cursors: std::mem::take(&mut self.files.cursors),
+                selected: self.files.selected,
+                ..Default::default()
+            };
         } else {
             self.files.notice = Some("Preparing copy…".into());
         }
@@ -107,7 +114,10 @@ impl Shared {
         let files = &mut self.files;
         if let Some(id) = files.current.clone() {
             match key {
-                Key::Esc => self.request_file(Request::List { after: None }),
+                Key::Esc => {
+                    let after = files.cursors.last().cloned();
+                    self.request_file(Request::List { after });
+                }
                 Key::Char('s' | 'o')
                     if files.loaded && (key == Key::Char('s') || files.can_open) =>
                 {
@@ -127,10 +137,20 @@ impl Shared {
                 _ => return files.reading.borrow_mut().key(key),
             }
         } else {
+            if !files.loaded {
+                return matches!(
+                    key,
+                    Key::Enter
+                        | Key::Up
+                        | Key::Down
+                        | Key::PageUp
+                        | Key::PageDown
+                        | Key::Home
+                        | Key::End
+                );
+            }
+            let last = files.rows.len().saturating_sub(1);
             match key {
-                Key::Up | Key::Down | Key::End => {
-                    crate::app::navigate(&mut files.selected, files.rows.len(), key);
-                }
                 Key::Enter => {
                     if let Some((id, _)) = files.rows.get(files.selected) {
                         let id = id.clone();
@@ -140,12 +160,39 @@ impl Shared {
                         });
                     }
                 }
-                Key::PageDown if files.next.is_some() => {
-                    let next = files.next.clone();
-                    self.request_file(Request::List { after: next });
+                Key::PageDown | Key::Down
+                    if files.next.is_some() && (key == Key::PageDown || files.selected == last) =>
+                {
+                    let Some(next) = files.next.take() else {
+                        return true;
+                    };
+                    if !files.cursors.contains(&next) {
+                        files.cursors.push(next.clone());
+                        files.selected = 0;
+                        self.request_file(Request::List { after: Some(next) });
+                    }
                 }
-                Key::Home => self.request_file(Request::List { after: None }),
-                _ => return false,
+                Key::PageUp | Key::Up
+                    if !files.cursors.is_empty() && (key == Key::PageUp || files.selected == 0) =>
+                {
+                    files.cursors.pop();
+                    files.selected = usize::MAX;
+                    let after = files.cursors.last().cloned();
+                    self.request_file(Request::List { after });
+                }
+                Key::Home if !files.cursors.is_empty() => {
+                    files.cursors.clear();
+                    files.selected = 0;
+                    self.request_file(Request::List { after: None });
+                }
+                _ => {
+                    let Some(to) =
+                        crate::scroll::position(key, files.selected, last, self.visible.get())
+                    else {
+                        return false;
+                    };
+                    files.selected = to;
+                }
             }
         }
         true
@@ -153,9 +200,14 @@ impl Shared {
 }
 
 impl Files {
+    pub(super) fn showing(&self, id: &str) -> bool {
+        self.loaded && self.current.is_none() && self.rows.iter().any(|(row, _)| row == id)
+    }
+
     pub(super) fn receive(&mut self, req: &Request, answer: Answer) -> bool {
         match (req, answer) {
             (Request::List { .. }, Answer::List { rows, next }) => {
+                self.selected = self.selected.min(rows.len().saturating_sub(1));
                 self.rows = rows;
                 self.next = next;
             }
@@ -222,10 +274,17 @@ impl Files {
                 frame.render_widget(Line::styled("No saved files", muted), body);
                 return;
             }
-            if self.next.is_some() && body.height > 1 {
+            if (self.next.is_some() || !self.cursors.is_empty()) && body.height > 1 {
                 body.height -= 1;
                 frame.render_widget(
-                    Line::styled("PgDn more · Home first", muted),
+                    Line::styled(
+                        match (self.next.is_some(), self.cursors.is_empty()) {
+                            (true, false) => "PgUp previous · PgDn more",
+                            (true, true) => "PgDn more · Home first",
+                            _ => "PgUp previous · Home first",
+                        },
+                        muted,
+                    ),
                     Rect::new(body.x, body.bottom(), body.width, 1),
                 );
             }
@@ -278,14 +337,10 @@ impl Files {
         }
         if let Some(text) = self.text.as_deref() {
             self.reading.borrow_mut().draw(frame, body, text);
-        } else if let Some(Preview::Image { width, height, .. }) = self.image.as_deref()
-            && state.graphics_mode == GraphicsMode::KittyGraphics
-        {
-            let cols = (u32::from(body.height) * 2 * width / height).clamp(1, u32::from(body.width))
-                as u16;
-            let rows =
-                (u32::from(cols) * height / (width * 2)).clamp(1, u32::from(body.height)) as u16;
-            state.frame.borrow_mut().file = Some(Rect::new(body.x, body.y, cols, rows));
+        } else if let Some(Preview::Image { pixels, .. }) = self.image.as_deref() {
+            let target = crate::canvas::fit(body, pixels.width(), pixels.height());
+            crate::canvas::draw_pixels(frame, target, pixels);
+            state.frame.borrow_mut().file = Some(target);
         } else {
             frame.render_widget(Line::styled("No inline preview", muted), body);
         }
@@ -293,11 +348,12 @@ impl Files {
 }
 
 impl TuiState {
-    pub(crate) fn file_overlay(&self) -> Option<String> {
-        let rect = self.frame.borrow().file?;
-        if !self.owns_panel() {
-            return None;
+    pub(crate) fn file_overlay(&self, out: &mut Overlay) {
+        if let Some(rect) = self.frame.borrow().file
+            && self.owns_panel()
+            && let Some(Preview::Image { image, .. }) = self.panel.files.image.as_deref()
+        {
+            out.place(image, rect);
         }
-        self.panel.files.image.as_deref()?.overlay(rect)
     }
 }

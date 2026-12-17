@@ -6,8 +6,10 @@
 pub(crate) mod chapters;
 pub(crate) mod mission;
 pub mod mission_chat;
+mod navigation;
 pub mod original;
 pub mod panel;
+pub mod passes;
 pub mod reply;
 
 use crossterm::event::{KeyCode, KeyModifiers};
@@ -26,20 +28,8 @@ use vapor_proto::{
 };
 use vapor_proto::{ForumPageCursor, PluginInfo, TaskRecord, ViewNode, ViewportClass};
 
-use crate::graphics::GraphicsMode;
-
-/// Bounded movement for lists and pop-up choices. Editors and readers
-/// claim keys first. Moving the highlight never activates a row.
-pub(crate) fn navigate(index: &mut usize, count: usize, key: KeyCode) {
-    let last = count.saturating_sub(1);
-    *index = match key {
-        KeyCode::Home => 0,
-        KeyCode::End => last,
-        KeyCode::Up | KeyCode::Char('k') => index.saturating_sub(1).min(last),
-        KeyCode::Down | KeyCode::Char('j') => index.saturating_add(1).min(last),
-        _ => return,
-    };
-}
+use crate::graphics::{GraphicsMode, KittyImage};
+use crate::scroll::{self, Pane};
 
 /// Currently focused pane in the Vapor TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +131,7 @@ pub struct TuiState {
     pub(crate) workflows: Option<crate::workflow_view::LinkedWorkflows>,
     pub forum_thread: Option<String>,
     forum_cursors: Vec<ForumPageCursor>,
+    forum_return_end: bool,
     pub forum_selection: usize,
     pub(crate) forum_index: crate::workspace::ForumIndexScroll,
     pub(crate) manual_missions: bool,
@@ -150,7 +141,7 @@ pub struct TuiState {
     pub mission_selection: usize,
     pub mission_detail: bool,
     pub(crate) mission_reading: crate::document::MissionReading,
-    pub mission_history: Vec<String>,
+    pub mission_history: passes::History,
     pub mission_notice: Option<String>,
     pub mission_cursors: Vec<String>,
     pub mission_has_next: bool,
@@ -162,6 +153,9 @@ pub struct TuiState {
     pub terminal_links: bool,
     pub(crate) frame: std::cell::RefCell<crate::pointer::FrameCtx>,
     pub(crate) hover: Option<crate::pointer::WidgetId>,
+    pub(crate) drag: Option<scroll::Drag>,
+    pub(crate) lifecycle_focused: bool,
+    pub(crate) lifecycle_selection: usize,
     pub page_selection: usize,
     pub page_scroll: std::cell::Cell<usize>,
     pub(crate) tasks: Vec<TaskRecord>,
@@ -177,7 +171,8 @@ pub struct TuiState {
     slots: BTreeMap<String, (SessionSource, SlotValues)>,
     draft_slots: SlotValues,
     pub(crate) menu_selection: usize,
-    pub(crate) icons: std::collections::HashMap<String, String>,
+    pub(crate) icons: std::collections::HashMap<String, KittyImage>,
+    pub(crate) gauge: std::cell::RefCell<Option<(u16, KittyImage)>>,
     pub active_pane: ActivePane,
     pub selected_account: usize,
     pub selected_session: usize,
@@ -400,6 +395,7 @@ impl TuiState {
             workflows: None,
             forum_thread: None,
             forum_cursors: Vec::new(),
+            forum_return_end: false,
             forum_selection: 0,
             forum_index: Default::default(),
             manual_missions: false,
@@ -409,7 +405,7 @@ impl TuiState {
             mission_selection: 0,
             mission_detail: false,
             mission_reading: Default::default(),
-            mission_history: Vec::new(),
+            mission_history: Default::default(),
             mission_notice: Some("Loading Missions…".into()),
             mission_cursors: Vec::new(),
             mission_has_next: false,
@@ -420,6 +416,9 @@ impl TuiState {
             page_link: None,
             terminal_links: false,
             frame: Default::default(),
+            drag: None,
+            lifecycle_focused: false,
+            lifecycle_selection: 0,
             hover: None,
             page_selection: 0,
             page_scroll: std::cell::Cell::new(0),
@@ -433,6 +432,7 @@ impl TuiState {
             browser: SessionBrowser::new(),
             sessions: SessionBrowser::new().present(&[], ViewportClass::Regular),
             icons: Default::default(),
+            gauge: Default::default(),
             slots: Default::default(),
             draft_slots: Default::default(),
             menu_selection: 0,
@@ -630,7 +630,7 @@ impl TuiState {
 
     /// Arrows move by screen position. j and k keep their linear order.
     // spec[impl ui.focus.navigation]
-    fn move_grid(&mut self, key: KeyCode) -> bool {
+    pub(crate) fn move_grid(&mut self, key: KeyCode) -> bool {
         let columns = self.frame.borrow().grid_columns;
         if self.sessions.viewport != ViewportClass::Regular
             || columns < 2
@@ -1073,7 +1073,8 @@ impl TuiState {
     /// Check the content address and dimensions before forwarding an icon to the terminal.
     pub fn cache_icon(&mut self, sha: String, png: &[u8]) {
         use sha2::{Digest, Sha256};
-        if png.len() > 128 * 1024
+        if self.icons.contains_key(&sha)
+            || png.len() > 128 * 1024
             || png.len() < 24
             || !png.starts_with(b"\x89PNG\r\n\x1a\n")
             || png[12..16] != *b"IHDR"
@@ -1085,11 +1086,10 @@ impl TuiState {
         let Ok(image) = tiny_skia::Pixmap::decode_png(png) else {
             return;
         };
-        let id = u32::from_str_radix(&sha[..8], 16).unwrap_or(3).max(3);
-        if let Ok(encoded) = crate::graphics::encode_kitty_png(id, &image, 2, 1) {
-            if self.icons.len() >= 128 {
-                self.icons.clear();
-            }
+        if self.icons.len() >= 128 {
+            self.icons.clear();
+        }
+        if let Some(encoded) = KittyImage::new(11 + self.icons.len() as u8, &image) {
             self.icons.insert(sha, encoded);
         }
     }
@@ -1098,6 +1098,7 @@ impl TuiState {
         if !self.showing_sessions() || self.graphics_mode != GraphicsMode::KittyGraphics {
             return vec![];
         }
+        let mut seen = std::collections::HashSet::new();
         crate::workspace::visible_icons(self, area)
             .into_iter()
             .map(|(_, _, sha)| sha)
@@ -1105,6 +1106,7 @@ impl TuiState {
                 sha.len() == 64
                     && sha.bytes().all(|c| c.is_ascii_hexdigit())
                     && !self.icons.contains_key(*sha)
+                    && seen.insert(*sha)
             })
             .take(8)
             .map(str::to_owned)
@@ -1351,6 +1353,11 @@ impl TuiState {
             }
         }
         let same = position(self.forum.as_ref()) == position(page.as_ref());
+        let return_end = std::mem::take(&mut self.forum_return_end)
+            && position(page.as_ref()).is_some_and(|(id, start)| {
+                Some(id) == self.forum_thread.as_deref() && start == self.forum_cursor()
+            });
+        self.frame.borrow_mut().clear();
         if let Some(ViewNode::SectionList { sections }) = &page {
             let selected = match self.forum.as_ref() {
                 Some(ViewNode::ThreadView { thread_id, .. }) => Some(thread_id),
@@ -1392,6 +1399,8 @@ impl TuiState {
                 if let Some(old) = previous.filter(|_| same) {
                     view.offset.set(old.offset.get());
                     view.source = old.source && view.has_reading();
+                } else if return_end {
+                    view.offset.set(usize::MAX);
                 }
                 Some(view)
             }
@@ -1568,14 +1577,6 @@ impl TuiState {
                 None
             };
         }
-        if self.editor == InputMode::ContextMenu
-            && matches!(key, KeyCode::Home | KeyCode::End)
-            && modifiers.is_empty()
-        {
-            let count = crate::workspace::menu_items(self).len();
-            navigate(&mut self.menu_selection, count, key);
-            return None;
-        }
         if self.panel_focused() && modifiers.is_empty() && matches!(key, KeyCode::Char('i' | 'x')) {
             self.panel_key(KeyCode::Char('v'));
         }
@@ -1607,6 +1608,8 @@ impl TuiState {
             && self.editor == InputMode::Normal
             && modifiers.is_empty()
         {
+            let compact_reader =
+                self.detail_open && self.sessions.viewport == ViewportClass::Compact;
             if key == KeyCode::Char('i')
                 || (key == KeyCode::Tab && self.sessions.viewport == ViewportClass::Regular)
             {
@@ -1615,10 +1618,19 @@ impl TuiState {
             if key == KeyCode::Char('x') {
                 return self.toggle_original();
             }
+            // With the grid visible its arrows stay spatial, including
+            // after leaving a reply above an expanded turn. Page keys
+            // and a wheel over the original still scroll the document.
+            let grid_arrow = self.sessions.viewport == ViewportClass::Regular
+                && self.sessions.total_matching > 1
+                && matches!(key, KeyCode::Up | KeyCode::Down);
             if self.original.is_some()
+                && !grid_arrow
                 && matches!(
                     key,
                     KeyCode::Esc
+                        | KeyCode::Up
+                        | KeyCode::Down
                         | KeyCode::Home
                         | KeyCode::End
                         | KeyCode::PageUp
@@ -1632,38 +1644,18 @@ impl TuiState {
             if key == KeyCode::Char('o') {
                 return self.open_in_rex();
             }
-            if self.sessions.viewport == ViewportClass::Compact
-                && !self.detail_open
-                && self.selected_task().is_some()
-                && matches!(key, KeyCode::Home | KeyCode::End)
+            if compact_reader && matches!(key, KeyCode::Up | KeyCode::Down) {
+                self.detail_reader
+                    .wheel(if key == KeyCode::Up { -1 } else { 1 });
+                return None;
+            }
+            // A short detail owns page keys too. Only an explicit session
+            // command such as j/k should change the reply target.
+            if self.detail_reader.key(key)
+                || (compact_reader && scroll::page_key(key))
+                || self.move_grid(key)
             {
-                let edge = if key == KeyCode::Home {
-                    isize::MIN
-                } else {
-                    isize::MAX
-                };
-                self.browser.move_in_view(&self.sessions, edge);
-                self.present();
                 return None;
-            }
-            if self.detail_reader.key(key) || self.move_grid(key) {
-                return None;
-            }
-        }
-        if self.editor == InputMode::Normal
-            && modifiers.is_empty()
-            && matches!(key, KeyCode::Home | KeyCode::End)
-        {
-            match self.workspace {
-                WorkspaceTab::Missions if !self.mission_detail => {
-                    navigate(&mut self.mission_selection, self.missions.len(), key);
-                    return None;
-                }
-                WorkspaceTab::Plugins if self.workspace_page.is_none() => {
-                    navigate(&mut self.page_selection, self.workspace_pages.len(), key);
-                    return None;
-                }
-                _ => {}
             }
         }
         if self.editor == InputMode::Normal
@@ -1715,11 +1707,7 @@ impl TuiState {
             && modifiers.is_empty()
         {
             match key {
-                KeyCode::Char(']') => {
-                    let next = self.next_forum_cursor()?.clone();
-                    self.forum_cursors.push(next);
-                    return Some(TuiAction::LoadForum);
-                }
+                KeyCode::Char(']') => return self.forum_forward(),
                 KeyCode::Char('[') => {
                     self.forum_cursors.pop()?;
                     return Some(TuiAction::LoadForum);
@@ -1748,20 +1736,10 @@ impl TuiState {
                     }
                     return None;
                 }
-                KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown
-                    if self.mission_detail =>
-                {
-                    let step = self.mission_reading.step.get().max(1);
-                    let offset = self.page_scroll.get();
-                    self.page_scroll.set(match key {
-                        KeyCode::End => usize::MAX,
-                        KeyCode::PageUp => offset.saturating_sub(step),
-                        KeyCode::PageDown => offset.saturating_add(step),
-                        _ => 0,
-                    });
-                    return None;
-                }
                 KeyCode::Char('n') => return Some(TuiAction::SetupMission),
+                KeyCode::Char(']' | '[') if self.mission_detail => {
+                    return self.pass_key(key);
+                }
                 KeyCode::Char(']') if !self.mission_detail && self.mission_has_next => {
                     return Some(TuiAction::NextMissions);
                 }
@@ -1805,6 +1783,19 @@ impl TuiState {
                 return None;
             }
         }
+        if modifiers.is_empty() && scroll::page_key(key) {
+            match self.editor {
+                InputMode::Normal => return self.scroll_workspace(key),
+                InputMode::ContextMenu => {
+                    let last = crate::workspace::menu_items(self).len().saturating_sub(1);
+                    self.menu_selection =
+                        scroll::position(key, self.menu_selection, last, self.visible(Pane::Menu))?;
+                }
+                InputMode::Search => self.session_page(key),
+                InputMode::Composer => {}
+            }
+            return None;
+        }
         let name = match key {
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Backspace => "Backspace".into(),
@@ -1815,8 +1806,6 @@ impl TuiState {
             KeyCode::Up => "Up".into(),
             KeyCode::Left => "Left".into(),
             KeyCode::Right => "Right".into(),
-            KeyCode::Home => "Home".into(),
-            KeyCode::End => "End".into(),
             _ => return None,
         };
         let intent = resolve_key_intent(&KeyStroke {
@@ -1931,6 +1920,8 @@ impl TuiState {
                     self.forum_index.reading.set(false);
                 }
                 self.workspace = tab;
+                self.lifecycle_focused = false;
+                self.frame.borrow_mut().clear();
                 self.workspace_page = None;
                 self.page_scroll.set(0);
                 return match tab {
@@ -1975,60 +1966,30 @@ impl TuiState {
         }
         if self.workspace != WorkspaceTab::Pool {
             match intent {
-                KeyIntent::SelectNext | KeyIntent::SelectPrev => {
-                    let delta = if intent == KeyIntent::SelectNext {
-                        1
-                    } else {
-                        -1
-                    };
-                    if self.workspace == WorkspaceTab::Sessions {
-                        self.status_message = None;
-                        self.browser.move_in_view(&self.sessions, delta);
-                        if self.sessions.viewport == ViewportClass::Regular {
-                            self.detail_open = false;
-                        }
-                        self.present();
-                    } else if self.workspace == WorkspaceTab::Missions {
-                        if self.mission_detail {
-                            self.page_scroll
-                                .set(self.page_scroll.get().saturating_add_signed(delta));
-                        } else {
-                            self.mission_selection = self
-                                .mission_selection
-                                .saturating_add_signed(delta)
-                                .min(self.missions.len().saturating_sub(1));
-                        }
-                    } else if self.workspace == WorkspaceTab::Plugins {
-                        if self.workspace_page.is_some() {
-                            self.page_scroll
-                                .set(self.page_scroll.get().saturating_add_signed(delta));
-                        } else {
-                            self.page_selection = self
-                                .page_selection
-                                .saturating_add_signed(delta)
-                                .min(self.workspace_pages.len().saturating_sub(1));
-                        }
-                    } else if self.workspace == WorkspaceTab::Forum {
-                        if let Some(view) = &self.forum_view {
-                            view.offset
-                                .set(view.offset.get().saturating_add_signed(delta));
-                            return None;
-                        }
-                        self.forum_selection = self
-                            .forum_selection
-                            .saturating_add_signed(delta)
-                            .min(self.forum_threads().len().saturating_sub(1));
-                    }
+                KeyIntent::SelectNext => return self.scroll_workspace(KeyCode::Down),
+                KeyIntent::SelectPrev => return self.scroll_workspace(KeyCode::Up),
+                KeyIntent::CyclePane
+                    if self.workspace == WorkspaceTab::Plugins
+                        && self.workspace_page.is_none()
+                        && !self.plugins.is_empty() =>
+                {
+                    self.lifecycle_focused = !self.lifecycle_focused;
+                }
+                KeyIntent::Confirm
+                    if self.workspace == WorkspaceTab::Plugins
+                        && self.lifecycle_focused
+                        && !self.plugins.is_empty() =>
+                {
+                    return None;
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Missions => {
-                    let m = self.missions.get(self.mission_selection)?;
+                    if self.mission_detail {
+                        return self.pass_key(KeyCode::Enter);
+                    }
+                    self.missions.get(self.mission_selection)?;
                     self.mission_detail = true;
-                    self.mission_history.clear();
                     self.page_scroll.set(0);
-                    return Some(TuiAction::MissionHistory {
-                        id: m.id.clone(),
-                        host: m.host.clone(),
-                    });
+                    return self.refresh_passes();
                 }
                 KeyIntent::Dismiss if self.workspace == WorkspaceTab::Missions => {
                     self.mission_detail = false;
@@ -2122,25 +2083,8 @@ impl TuiState {
             return None;
         }
         match key {
-            KeyCode::Char('j' | 'k')
-            | KeyCode::Down
-            | KeyCode::Up
-            | KeyCode::Home
-            | KeyCode::End
-                if modifiers.is_empty() =>
-            {
-                self.status_message = None;
-                match self.active_pane {
-                    ActivePane::Pool => navigate(
-                        &mut self.selected_account,
-                        self.snapshot.accounts.len(),
-                        key,
-                    ),
-                    ActivePane::Sessions => {
-                        navigate(&mut self.selected_session, self.snapshot.leases.len(), key)
-                    }
-                }
-                None
+            KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up if modifiers.is_empty() => {
+                self.scroll_workspace(key)
             }
             KeyCode::Left | KeyCode::Right
                 if modifiers.is_empty() && self.frame.borrow().side_by_side =>

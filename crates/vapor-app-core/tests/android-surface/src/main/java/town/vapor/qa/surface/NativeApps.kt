@@ -10,6 +10,8 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ListView
+import android.widget.ScrollView
 import android.widget.TextView
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -36,7 +38,7 @@ internal fun Instrumentation.verifyApps() {
     val context = targetContext
     verifyCredential(context.noBackupFilesDir)
     val intent = Intent(context, NativeAppsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    val activity = startActivitySync(intent)
+    val activity = startActivitySync(intent) as NativeAppsActivity
     try {
         activity.await("New app")
         runOnMainSync {
@@ -60,6 +62,7 @@ internal fun Instrumentation.verifyApps() {
             activity.press("Back")
         }
         verifySpaces(activity)
+        verifyScrolling(activity)
     } finally {
         runOnMainSync { activity.finish() }
     }
@@ -134,6 +137,114 @@ private fun Activity.press(label: String) {
 
 private fun Activity.enter(hint: String, value: String) {
     allText().filterIsInstance<EditText>().single { it.hint.toString() == hint }.setText(value)
+}
+
+// Render real rows in the offline activity. A changed snapshot can insert a new
+// item before the reader's position while the detail screen is open.
+internal fun Instrumentation.verifyScrolling(activity: NativeAppsActivity) {
+    val displayed = mutableSetOf<Int>()
+    var opened = -1
+    var count = 0
+    fun show(insert: Boolean) {
+        activity.screen("Routes", activity::home)
+        activity.collection("routes") { rows ->
+            if (insert) rows.entry("new", "New route") {}
+            repeat(1000) { index ->
+                rows.entry("route-$index", {
+                    displayed.add(index)
+                    "Route $index" + if (index % 3 == 0) "\nVia the coast" else ""
+                }) {
+                    opened = index
+                    count++
+                    activity.screen("Route details") { show(true) }
+                }
+            }
+        }
+    }
+    fun list() = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ListView
+    fun main(action: () -> Unit) {
+        var result: Result<Unit>? = null
+        runOnMainSync { result = runCatching(action) }
+        checkNotNull(result).getOrThrow()
+    }
+    fun frame(action: () -> Unit) {
+        val drawn = CountDownLatch(1)
+        main {
+            action()
+            val view = activity.window.decorView
+            view.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    view.viewTreeObserver.removeOnPreDrawListener(this)
+                    drawn.countDown()
+                    return true
+                }
+            })
+            view.requestLayout()
+        }
+        check(drawn.await(10, TimeUnit.SECONDS)) { "The Android list did not draw" }
+    }
+
+    frame { show(false) }
+    frame {
+        check(displayed.size in 1..100 && 999 !in displayed)
+        list().scrollListBy(list().height)
+    }
+    frame {
+        check(list().firstVisiblePosition > 0)
+        list().setSelectionFromTop(502, -8)
+    }
+    var top = 0
+    frame {
+        val list = list()
+        check(count == 0 && list.firstVisiblePosition == 502) { "First row at ${list.firstVisiblePosition}" }
+        top = list.getChildAt(0).top - list.paddingTop
+        activity.press("Route 502")
+        check(count == 1 && opened == 502)
+    }
+    frame { activity.press("Back") }
+    frame {
+        val list = list()
+        val offset = list.getChildAt(0).top - list.paddingTop
+        check(list.firstVisiblePosition == 503 && offset == top) {
+            "Restored row ${list.firstVisiblePosition} with offset $offset, expected 503 and $top"
+        }
+        list.setSelection(list.count - 1)
+    }
+    frame {
+        check(999 in displayed && displayed.size < 300 && count == 1)
+        list().setSelectionFromTop(0, 0)
+    }
+    // A refresh can also cross between a small form and a recycled list.
+    fun refresh(extra: Boolean) {
+        activity.screen("Stops", activity::home)
+        activity.collection("stops") { rows ->
+            if (extra) rows.entry("new", "New stop") { error("Refresh opened the first row") }
+            repeat(8) { index ->
+                rows.entry("stop-$index", "Stop $index" + "\nTransfer".repeat(12)) {
+                    error("Refresh opened a stop")
+                }
+            }
+        }
+    }
+    frame {
+        check(list().firstVisiblePosition == 0)
+        refresh(true)
+    }
+    frame { list().setSelectionFromTop(3, -8) }
+    frame { refresh(false) }
+    frame {
+        val scroller = activity.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ScrollView
+        val row = activity.allText().single { it.text.startsWith("Stop 1\n") }
+        val margin = (row.layoutParams as ViewGroup.MarginLayoutParams).topMargin
+        check(row.top - margin - scroller.scrollY == -8)
+        refresh(true)
+    }
+    frame {
+        val list = list()
+        check(list.firstVisiblePosition == 3 && list.getChildAt(0).top - list.paddingTop == -8)
+        list.setSelectionFromTop(0, 0)
+    }
+    main { activity.press("Back") }
 }
 
 private fun Activity.await(label: String) {

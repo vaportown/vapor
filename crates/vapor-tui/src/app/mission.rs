@@ -65,6 +65,7 @@ pub(crate) struct Review {
     source: Document,
     rows: RefCell<(u16, Vec<usize>)>,
     scroll: Cell<usize>,
+    visible: Cell<usize>,
     // The confirmation must have appeared for the current choices.
     confirm: Cell<bool>,
 }
@@ -268,10 +269,14 @@ impl TuiState {
         } else if mods.is_empty() || mods == Mods::SHIFT {
             let offset = r.scroll.get();
             match key {
-                Key::Up => r.scroll.set(offset.saturating_sub(1)),
-                Key::Down => r.scroll.set(offset.saturating_add(1)),
-                Key::Home => r.scroll.set(0),
-                Key::End => r.scroll.set(usize::MAX),
+                Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown => {
+                    r.scroll.set(crate::scroll::position(
+                        key,
+                        offset,
+                        usize::MAX,
+                        r.visible.get(),
+                    )?);
+                }
                 Key::Tab if matches!(r.step, Step::ProjectsUnavailable(_)) => {
                     return Some(r.load_projects());
                 }
@@ -409,6 +414,7 @@ impl Review {
             review.indexed(&self.source, &rows.1);
         }
         let end = review.rows.saturating_sub(usize::from(body.height));
+        self.visible.set(usize::from(body.height));
         self.scroll.set(self.scroll.get().min(end));
         review.draw(frame, body, self.scroll.get());
         if end > 0 {

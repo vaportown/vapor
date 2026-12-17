@@ -18,6 +18,7 @@ pub mod onboarding;
 pub use local_apps::spaces::{SpaceRequest, SpaceTransport};
 mod pointer;
 mod provider_marks;
+mod scroll;
 mod session_detail;
 pub mod sessions_view;
 pub mod surface_feed;
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -81,6 +82,7 @@ impl Default for TuiConfig {
 /// terminal state (including Kitty Graphics cleanup) on drop.
 struct TerminalGuard {
     key_releases: bool,
+    overlay: graphics::Overlay,
 }
 
 impl TerminalGuard {
@@ -92,11 +94,13 @@ impl TerminalGuard {
             EnterAlternateScreen,
             Hide,
             event::EnableMouseCapture,
+            event::EnableFocusChange,
             event::EnableBracketedPaste
         ) {
             let _ = execute!(
                 stdout,
                 event::DisableBracketedPaste,
+                event::DisableFocusChange,
                 event::DisableMouseCapture,
                 Show,
                 LeaveAlternateScreen
@@ -113,7 +117,10 @@ impl TerminalGuard {
                 )
             )
             .is_ok();
-        Ok(Self { key_releases })
+        Ok(Self {
+            key_releases,
+            overlay: Default::default(),
+        })
     }
 }
 
@@ -123,11 +130,16 @@ impl Drop for TerminalGuard {
         if self.key_releases {
             let _ = execute!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
         }
-        let _ = stdout.write_all(graphics::encode_kitty_delete_all().as_bytes());
+        let _ = stdout.write_all(
+            graphics::Overlay::default()
+                .changes(&self.overlay)
+                .as_bytes(),
+        );
         let _ = stdout.write_all(graphics::SYNC_END.as_bytes());
         let _ = execute!(
             stdout,
             event::DisableBracketedPaste,
+            event::DisableFocusChange,
             event::DisableMouseCapture,
             Show,
             LeaveAlternateScreen
@@ -296,7 +308,6 @@ where
     let animate = (std::env::var_os("NO_COLOR").is_none()
         && std::env::var_os("VAPOR_REDUCE_MOTION").is_none())
     .then(Instant::now);
-    let mut kitty_overlay = None;
     let mut previous_link = None;
 
     while !state.should_quit && signals.received().is_none() {
@@ -315,7 +326,6 @@ where
             drop(guard);
             let edited = external_editor::edit(&state.draft);
             guard = TerminalGuard::enter()?;
-            kitty_overlay = None;
             previous_link = None;
             terminal.clear()?;
             match edited {
@@ -327,7 +337,7 @@ where
         let area = render_synchronized_frame(
             &mut terminal,
             &mut state,
-            &mut kitty_overlay,
+            &mut guard.overlay,
             &mut previous_link,
         )?;
         if let Some(action) = state.visual_update(area, false) {
@@ -347,14 +357,29 @@ where
             wait
         };
         let mut ready = event::poll(wait)?;
+        let started = Instant::now();
         while ready && !state.should_quit {
             let event = event::read()?;
+            let reflow = matches!(
+                event,
+                Event::Resize(..) | Event::FocusLost | Event::FocusGained
+            );
+            if reflow {
+                state.frame.borrow_mut().clear();
+                state.hover = None;
+                state.drag = None;
+            }
             let busy = Instant::now();
             for action in handle_event(&mut state, &mut recorder, event, guard.key_releases) {
                 on_tick_or_action(Some(action), &mut state);
             }
             state.voice_stall(busy.elapsed());
-            if state.external_editor_requested {
+            // A continuous wheel stream must not starve painting. Finish
+            // draining voice input before evaluating a held-key deadline.
+            if state.external_editor_requested
+                || (!state.voice.recording()
+                    && (reflow || started.elapsed() >= Duration::from_millis(8)))
+            {
                 break;
             }
             ready = event::poll(Duration::ZERO)?;
@@ -402,10 +427,14 @@ fn handle_event(
     releases: bool,
 ) -> Vec<TuiAction> {
     if state.workflows.is_some() {
-        if let Event::Key(key) = event
-            && key.kind == KeyEventKind::Press
-        {
-            state.handle_modified_key(key.code, key.modifiers);
+        match event {
+            Event::Key(key) if scroll::navigable_event(key) => {
+                state.handle_modified_key(key.code, key.modifiers);
+            }
+            Event::Mouse(mouse) => {
+                state.handle_mouse(mouse);
+            }
+            _ => {}
         }
         return Vec::new();
     }
@@ -450,8 +479,7 @@ fn handle_event(
             if let voice::VoiceStep::Took(outs) = step {
                 return recorder.run(state, outs);
             }
-            if key.kind != KeyEventKind::Press {
-                // Only voice reads key repeats and releases.
+            if !scroll::navigable_event(key) {
                 return vec![];
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -471,7 +499,7 @@ fn handle_event(
 fn render_synchronized_frame(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
-    previous: &mut Option<String>,
+    previous: &mut graphics::Overlay,
     previous_link: &mut Option<(u16, u16)>,
 ) -> io::Result<ratatui::layout::Rect> {
     terminal
@@ -516,18 +544,10 @@ fn render_synchronized_frame(
         )?;
     }
 
-    let overlay = ui::render_kitty_overlay(state, frame_area);
-    if overlay != *previous {
-        if previous.is_some() {
-            terminal
-                .backend_mut()
-                .write_all(graphics::encode_kitty_delete_all().as_bytes())?;
-        }
-        if let Some(commands) = &overlay {
-            terminal.backend_mut().write_all(commands.as_bytes())?;
-        }
-        *previous = overlay;
-    }
+    let overlay = ui::kitty_overlay(state, frame_area);
+    let commands = overlay.changes(previous);
+    *previous = overlay;
+    terminal.backend_mut().write_all(commands.as_bytes())?;
 
     terminal
         .backend_mut()

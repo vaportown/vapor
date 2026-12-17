@@ -3,11 +3,15 @@
 
 //! Run host requests outside the terminal paint loop. One pending operation keeps
 //! repeated keypresses from submitting overlapping commands for a stale revision.
-use crate::VaporClient;
+use crate::{VaporClient, client::MissionFailure};
+use serde_json::Value;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use tokio::runtime::Handle;
 use vapor_proto::missions::{Mission, MissionCommand, MissionList};
-use vapor_tui::{TuiAction, TuiState};
+use vapor_tui::{
+    TuiAction, TuiState,
+    app::passes::{Failure, Page, Request},
+};
 
 const ROWS: usize = 24;
 
@@ -25,11 +29,6 @@ enum Update {
         notice: Option<String>,
     },
     Interview(String),
-    History {
-        id: String,
-        host: String,
-        rows: Vec<String>,
-    },
 }
 
 fn project_directory(path: &str) -> Option<String> {
@@ -61,14 +60,76 @@ fn review_projects(
 
 pub(crate) struct MissionPanel {
     pending: Option<Receiver<Result<Update, String>>>,
-    queued_history: Option<TuiAction>,
+    history: Option<HistoryRead>,
+}
+
+// A pass read never blocks a Mission command. Closing its reader cancels
+// only that GET, including when a new visit names the same Mission.
+struct HistoryRead {
+    request: Request,
+    receiver: Receiver<Result<Page, Failure>>,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for HistoryRead {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn pass_page(data: &Value, after: Option<&str>) -> Option<Page> {
+    let passes = data["passes"].as_array()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    let mut last = None;
+    for pass in passes {
+        let id = pass["id"].as_str()?;
+        if id.trim().is_empty()
+            || id.len() > 256
+            || id.chars().any(char::is_control)
+            || Some(id) == after
+            || !seen.insert(id)
+        {
+            return None;
+        }
+        last = Some(id);
+        let status = pass["state"].as_str()?.replace('_', " ");
+        let charge = if let Some(actual) = pass["actual_microfuel"].as_u64() {
+            format!("{:.2} used", actual as f64 / 1e6)
+        } else {
+            format!(
+                "{:.2} reserved",
+                pass["reserved_microfuel"].as_u64()? as f64 / 1e6
+            )
+        };
+        rows.push(format!("{status} · {charge}"));
+        // Older daemons omit route evidence. The host bounds each pass at
+        // 128 segments, with no separate cursor for these nested rows.
+        if let Some(routes) = pass.get("routes") {
+            let routes = routes.as_array()?;
+            if routes.len() > 128 {
+                return None;
+            }
+            for route in routes {
+                let requested = route["requested_model"].as_str()?;
+                let observed = route["observed_model"].as_str().unwrap_or("unconfirmed");
+                rows.push(format!("  Requested {requested} · observed {observed}"));
+            }
+        }
+    }
+    let next = match &data["next_cursor"] {
+        Value::Null => None,
+        Value::String(id) if Some(id.as_str()) == last => Some(id.clone()),
+        _ => return None,
+    };
+    Some(Page { rows, next })
 }
 
 impl MissionPanel {
     pub(crate) fn new() -> Self {
         Self {
             pending: None,
-            queued_history: None,
+            history: None,
         }
     }
 
@@ -79,6 +140,42 @@ impl MissionPanel {
         client: &VaporClient,
         runtime: &Handle,
     ) {
+        if let TuiAction::MissionHistory { id, host } = &action {
+            let Some(request) = state
+                .pass_request()
+                .filter(|r| &r.id == id && &r.host == host)
+            else {
+                return;
+            };
+            if self
+                .history
+                .as_ref()
+                .is_some_and(|read| &read.request == request)
+            {
+                return;
+            }
+            let (sender, receiver) = channel();
+            let query = request.clone();
+            let client = client.clone();
+            let task = runtime.spawn(async move {
+                let after = query.after.as_deref();
+                let result = match client
+                    .mission_pass_page(&query.host, &query.id, after)
+                    .await
+                {
+                    Ok(data) => pass_page(&data, after).ok_or(Failure::Unavailable),
+                    Err(MissionFailure::Interrupted(_)) => Err(Failure::Interrupted),
+                    Err(_) => Err(Failure::Unavailable),
+                };
+                let _ = sender.send(result);
+            });
+            self.history = Some(HistoryRead {
+                request: request.clone(),
+                receiver,
+                task: task.abort_handle(),
+            });
+            return;
+        }
         if matches!(action, TuiAction::PrepareMission | TuiAction::CreateMission)
             && (self.pending.is_some()
                 || !can_create(
@@ -93,11 +190,10 @@ impl MissionPanel {
             return;
         }
         if self.pending.is_some() {
-            if matches!(action, TuiAction::MissionHistory { .. }) {
-                self.queued_history = Some(action);
-                return;
-            }
-            if !matches!(action, TuiAction::LoadMissions) {
+            if !matches!(
+                action,
+                TuiAction::LoadMissions | TuiAction::NextMissions | TuiAction::PreviousMissions
+            ) {
                 state.status_message = Some("A Mission request is still in progress.".into());
             }
             return;
@@ -125,36 +221,6 @@ impl MissionPanel {
             let result = async {
                 let mut notice = None;
                 match action {
-                    TuiAction::MissionHistory { id, host } => {
-                        let history = client.mission_passes(&host, &id, None).await?;
-                        let mut rows = Vec::new();
-                        for pass in history["passes"].as_array().into_iter().flatten().take(8) {
-                            let status = pass["state"]
-                                .as_str()
-                                .unwrap_or("reserved")
-                                .replace('_', " ");
-                            let charge = if let Some(actual) = pass["actual_microfuel"].as_i64() {
-                                format!("{:.2} used", actual as f64 / 1e6)
-                            } else {
-                                format!(
-                                    "{:.2} reserved",
-                                    pass["reserved_microfuel"].as_i64().unwrap_or(0) as f64 / 1e6
-                                )
-                            };
-                            rows.push(format!("{status} · {charge}"));
-                            for route in pass["routes"].as_array().into_iter().flatten().take(8) {
-                                let requested =
-                                    route["requested_model"].as_str().unwrap_or("unavailable");
-                                let observed =
-                                    route["observed_model"].as_str().unwrap_or("unconfirmed");
-                                rows.push(format!("  Requested {requested} · observed {observed}"));
-                            }
-                        }
-                        if rows.is_empty() {
-                            rows.push("No passes yet.".into());
-                        }
-                        return Ok(Update::History { id, host, rows });
-                    }
                     TuiAction::PrepareMission => {
                         let owner = client.mission_page(None, None, 1).await?.host;
                         let projects = client
@@ -193,6 +259,7 @@ impl MissionPanel {
                                 Ok(Update::ProjectChanged)
                             }
                             Err(crate::client::MissionFailure::Other(message)) => Err(message),
+                            Err(MissionFailure::Interrupted(message)) => Err(message),
                         };
                     }
                     TuiAction::SetupMission => {
@@ -244,6 +311,19 @@ impl MissionPanel {
     }
 
     pub(crate) fn collect(&mut self, state: &mut TuiState, client: &VaporClient, runtime: &Handle) {
+        if let Some(read) = &self.history {
+            if state.pass_request() != Some(&read.request) {
+                state.cancel_passes(&read.request);
+                self.history = None;
+            } else if let Some(result) = match read.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err(Failure::Interrupted)),
+                Err(TryRecvError::Empty) => None,
+            } {
+                state.receive_passes(&read.request, result);
+                self.history = None;
+            }
+        }
         let Some(rx) = &self.pending else {
             return;
         };
@@ -261,7 +341,6 @@ impl MissionPanel {
             Ok(Update::ProjectChanged) => {
                 if let Some(action) = state.mission_project_changed() {
                     self.start(action, state, client, runtime);
-                    return;
                 }
             }
             Ok(Update::Page {
@@ -269,36 +348,12 @@ impl MissionPanel {
                 cursors,
                 notice,
             }) => {
-                let same_page = cursors == state.mission_cursors;
-                // A reconnect can return another host at the same page cursor.
-                // spec[impl mission.reference.host-qualified+2]
-                let selected = state.missions.get(state.mission_selection);
-                state.mission_has_next = page.next_cursor.is_some() || page.missions.len() > ROWS;
+                let has_next = page.next_cursor.is_some() || page.missions.len() > ROWS;
                 page.missions.truncate(ROWS);
-                let position = selected.and_then(|old| {
-                    page.missions
-                        .iter()
-                        .position(|m| m.host == old.host && m.id == old.id)
-                });
-                state.mission_selection = if same_page { position.unwrap_or(0) } else { 0 };
-                state.mission_detail &= same_page && position.is_some();
-                if !state.mission_detail {
-                    state.mission_history.clear();
-                }
-                state.missions = page.missions;
-                state.recheck_mission_workflows();
-                state.mission_cursors = cursors;
-                state.mission_notice = None;
+                state.replace_mission_page(page.missions, cursors, has_next);
                 state.status_message = notice;
-            }
-            Ok(Update::History { id, host, rows }) => {
-                if state.mission_detail
-                    && state
-                        .missions
-                        .get(state.mission_selection)
-                        .is_some_and(|m| m.id == id && m.host == host)
-                {
-                    state.mission_history = rows;
+                if let Some(action) = state.refresh_passes() {
+                    self.start(action, state, client, runtime);
                 }
             }
             Ok(Update::Interview(message)) => state.status_message = Some(message),
@@ -307,16 +362,6 @@ impl MissionPanel {
                 state.mission_notice = Some(error.clone());
                 state.status_message = Some(error);
             }
-        }
-        if let Some(action) = self.queued_history.take()
-            && state.mission_detail
-            && let TuiAction::MissionHistory { id, host } = &action
-            && state
-                .missions
-                .get(state.mission_selection)
-                .is_some_and(|m| &m.id == id && &m.host == host)
-        {
-            self.start(action, state, client, runtime);
         }
     }
 }
@@ -372,6 +417,106 @@ mod tests {
                 "capacity_microfuel":60000000, "estimate_microfuel":10000000, "wake":{"kind":"manual"}},
             "balance_microfuel":20000000, "goals":[], "pending_wake":false
         })).unwrap()
+    }
+
+    // spec[verify mission.reference.host-qualified+2]
+    #[test]
+    fn pass_pages_include_every_route_and_reject_stalled_or_forged_boundaries() {
+        let routes = (1..=128)
+            .map(|n| {
+                serde_json::json!({
+                    "requested_model":format!("review-{n}"), "observed_model":null
+                })
+            })
+            .collect::<Vec<_>>();
+        let passes = (1..=32).map(|n| serde_json::json!({
+            "id": format!("p{n}"), "mission_id":"report", "state":"awaiting_launch_confirmation",
+            "reserved_microfuel":1000000, "started_at_secs":123
+        })).collect::<Vec<_>>();
+        let mut data = serde_json::json!({"passes":passes,"next_cursor":"p32"});
+        data["passes"][31]["routes"] = Value::Array(routes);
+        let page = pass_page(&data, None).unwrap();
+        assert_eq!(page.next.as_deref(), Some("p32"));
+        assert_eq!(page.rows.len(), 32 + 128);
+        assert_eq!(
+            page.rows[31],
+            "awaiting launch confirmation · 1.00 reserved"
+        );
+        assert_eq!(
+            page.rows.last().unwrap(),
+            "  Requested review-128 · observed unconfirmed"
+        );
+        assert!(pass_page(&data, Some("p32")).is_none());
+        data["next_cursor"] = Value::from("different");
+        assert!(pass_page(&data, None).is_none());
+        data["next_cursor"] = Value::Null;
+        data["passes"][0]["id"] = Value::from("p2");
+        assert!(pass_page(&data, None).is_none());
+        data["passes"][0]["id"] = Value::from("p1");
+        data["passes"][31]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::Null);
+        assert!(pass_page(&data, None).is_none());
+    }
+
+    // spec[verify mission.reference.host-qualified+2]
+    #[tokio::test]
+    async fn pass_continuations_stay_on_one_mission_and_retry_only_interruptions() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&url, None).unwrap();
+        for (code, host, id) in [
+            (503, "studio", "report"),
+            (200, "studio", "report"),
+            (200, "other", "report"),
+            (200, "studio", "other"),
+            (403, "studio", "report"),
+            (404, "studio", "report"),
+        ] {
+            let serve = async {
+                let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 8192);
+                    header.push(stream.read_u8().await.unwrap());
+                }
+                assert!(header.starts_with(b"GET /v1/missions/report/passes?limit=32&after=p%2B8&host_id=studio HTTP/1.1\r\n"));
+                let body = serde_json::json!({"host":host,"passes":[{"id":"a","mission_id":id,
+                    "state":"measured","actual_microfuel":250000,"started_at_secs":123}]})
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 {code} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            };
+            let ((), result) = timeout(Duration::from_secs(8), async {
+                tokio::join!(
+                    serve,
+                    client.mission_pass_page("studio", "report", Some("p+8"))
+                )
+            })
+            .await
+            .unwrap();
+            if code == 503 {
+                assert!(matches!(result, Err(MissionFailure::Interrupted(_))));
+            } else if (code, host, id) == (200, "studio", "report") {
+                let page = pass_page(&result.unwrap(), Some("p+8")).unwrap();
+                assert_eq!(page.rows, ["measured · 0.25 used"]);
+                assert_eq!(page.next, None);
+            } else {
+                assert!(matches!(result, Err(MissionFailure::Other(_))));
+            }
+        }
     }
 
     // spec[verify mission.reference.host-qualified+2]

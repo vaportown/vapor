@@ -342,7 +342,6 @@ pub(crate) struct MissionReading {
     rows: RefCell<MissionRows>,
     pub(crate) source: Cell<bool>,
     pub(crate) expanded: Cell<bool>,
-    pub(crate) step: Cell<usize>,
 }
 
 #[derive(Debug)]
@@ -418,7 +417,6 @@ impl MissionReading {
         self.rows.take();
         self.source.set(false);
         self.expanded.set(false);
-        self.step.set(0);
     }
 
     // Show the hint for the displayed brief. Pressing W reads the current

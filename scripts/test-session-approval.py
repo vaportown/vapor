@@ -243,13 +243,26 @@ def check_delivery(vapor, home, env, account, frame, request, running, *, enforc
             return [int(stamp) for stamp, _ in lines]
         return False
 
-    def settled(count, last):
-        code, reply = request(f"/v1/tasks/{task['id']}/approvals")
-        assert code == 200
-        rows = reply["approvals"]
-        if len(rows) == count and rows[-1]["state"] == last:
-            return rows
-        return None
+    def decisions(states):
+        # A reply can include a request before its final update. Require the
+        # whole prefix, in order. Report just the sequence and outcome, never
+        # the command, review text, profile or session identifier.
+        observed_states = []
+
+        def settled():
+            code, reply = request(f"/v1/tasks/{task['id']}/approvals")
+            assert code == 200
+            rows = reply["approvals"]
+            observed_states[:] = [(r["approval_id"].rsplit("/", 1)[-1], r["state"],
+                                   r.get("withdrawn_on")) for r in rows]
+            if [r["state"] for r in rows] == states:
+                return rows
+            return None
+
+        try:
+            return wait_for(settled, "missing approval update", 10)
+        except RuntimeError as error:
+            raise AssertionError(f"expected {states}, observed {observed_states}") from error
 
     # Only the disposable home's private Health database is in scope.
     def health(*args):
@@ -295,33 +308,34 @@ def check_delivery(vapor, home, env, account, frame, request, running, *, enforc
             expected.extend([menu, "pending"] if pending else [menu, "verdict", "enter"])
             return wait_for(observed, f"missing response to {menu}", 10)[-3:]
 
-        def close(screen, state):
+        def close(screen, states):
             expected.append(screen)
             show(screen)
-            rows = wait_for(lambda: settled(len(markers), state), f"missing {state}", 10)
+            assert len(states) == len(markers)
+            rows = decisions(states)
             assert observed()
             return rows
 
         # A different command confirms the previous Enter. The last one
         # needs a complete return screen before we repeat it verbatim.
         timings = [ask(number) for number in range(1, 21)]
-        close("idle", "approved")
+        accepted = ["approved"] * 20
+        close("idle", accepted)
         ask(20)
-        close("unknown", "withdrawn")
+        close("unknown", accepted + ["withdrawn"])
 
         # Leave the question on screen. Vapor must ask the person to finish
         # the choice, without pressing Enter again. Then check recovery.
         ask(21)
-        wait_for(lambda: settled(len(markers), "escalated"), "missing handoff", 10)
-        close("idle", "withdrawn")
+        decisions(accepted + ["withdrawn", "escalated"])
+        close("idle", accepted + ["withdrawn"] * 2)
         # A stalled judge must not block the next review or answer for it.
         ask(22, pending=True)
         try:
             ask(23)
         finally:
             (root / "release").touch()
-        rows = close("idle", "approved")
-        assert [r["state"] for r in rows] == ["approved"] * 20 + ["withdrawn"] * 3 + ["approved"]
+        rows = close("idle", accepted + ["withdrawn"] * 3 + ["approved"])
         causes = ["menu_disappeared", "client_moved_on", "different_request"]
         assert [r["withdrawn_on"] for r in rows[20:23]] == causes
         assert len({r["approval_id"] for r in rows}) == len(markers)

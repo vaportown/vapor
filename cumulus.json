@@ -406,10 +406,12 @@
         {"path": "crates/vapor-store/src/panel.rs"},
         {"path": "crates/vapor-proto/src/panel.rs"},
         {"path": "crates/vapord/src/panel.rs"},
+        {"path": "crates/vapord/src/panel/context.rs"},
         {"path": "crates/vapor/src/panel.rs"}
       ],
       "targets": [
-        {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor panel read` in a session"}
+        {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor panel read` in a session"},
+        {"path": "crates/vapor/src/guide.md", "quote": "Run `vapor panel context` inside a session"}
       ],
       "review": "Check panel tests for restart, stale revision, session isolation and duplicate delivery. Verify the local client sends its session identity and changes cannot supply URLs as content targets."
     },
@@ -1083,11 +1085,11 @@
         {"path": "vlint.journeys.json", "pointer": "/journeys/find-session/steps/3/image", "equals": "recovered.svg"},
         {"path": "crates/vapor-tui/tests/session_journey.rs", "range": {"start": "fn find_session_then_recover_from_empty_search() {", "end": "assert!(recovered.contains(\"Search receipts\"));"}},
         {"path": "crates/vapor-app-core/src/presenter.rs", "range": {"start": "pub fn classify(task: &TaskRecord) -> Self {", "end": "Self::NeedsYou"}},
-        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "use support::checkpoint;"},
-        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 110, \"regular.svg\")"},
-        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 54, \"compact.svg\")"},
-        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 54, \"empty.svg\")"},
-        {"path": "crates/vapor-tui/tests/session_journey.rs", "contains": "checkpoint(&state, 54, \"recovered.svg\")"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "line": "use support::checkpoint;"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "line": "let regular = checkpoint(&state, 110, \"regular.svg\");"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "line": "let compact = checkpoint(&state, 54, \"compact.svg\");"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "line": "assert!(checkpoint(&state, 54, \"empty.svg\").contains(\"No matching sessions\"));"},
+        {"path": "crates/vapor-tui/tests/session_journey.rs", "line": "let recovered = checkpoint(&state, 54, \"recovered.svg\");"},
         {"path": "crates/vapor-tui/tests/support/mod.rs", "range": {"start": "let Some(dir) = [\"VLINT_WALK_DIR\", \"RA_WALK_DIR\"]", "end": ".find(|path| !path.is_empty())"}},
         {"path": "crates/vapor-tui/tests/support/mod.rs", "line": "std::fs::write(std::path::Path::new(&dir).join(name), svg).unwrap();"}
       ],
@@ -1315,11 +1317,12 @@
         {"path": "crates/vapor-app-core/src/workspace_keys.rs", "line": "\"Esc\" | \"Escape\" => KeyIntent::Dismiss,"},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "fn enter_forum(&mut self) {", "end": "pub(crate) fn forum_has_items(&self) -> bool {"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyIntent::SwitchTab(tab) => {", "end": "WorkspaceTab::Missions => Some(TuiAction::LoadMissions),"}},
-        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyCode::Char(']') => {", "end": "KeyCode::Char('r') => return Some(TuiAction::LoadForum),"}},
+        {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "KeyCode::Char(']') => return self.forum_forward(),", "end": "KeyCode::Char('r') => return Some(TuiAction::LoadForum),"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "let source = &self.mission_reading.source;", "end": "view.offset.set(0);"}},
         {"path": "crates/vapor-tui/src/app.rs", "range": {"start": "if self.workspace == WorkspaceTab::Forum && self.forum_index.can_open.get() =>", "end": "KeyIntent::Confirm | KeyIntent::CyclePane"}},
         {"path": "crates/vapor/src/command.rs", "range": {"start": "Some(TuiAction::LoadForum) => {", "end": "state.set_forum_page(Some(page));"}},
-        {"path": "crates/vapor-tui/src/app.rs", "line": ".set(view.offset.get().saturating_add_signed(delta));"},
+        {"path": "crates/vapor-tui/src/app/navigation.rs", "range": {"start": "Tab::Forum => {", "end": "view.offset.set(next);"}},
+        {"path": "crates/vapor-tui/src/app/navigation.rs", "range": {"start": "pub(super) fn forum_forward(&mut self) -> Option<TuiAction> {", "end": "Some(TuiAction::LoadForum)"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "if self.workspace == WorkspaceTab::Missions && self.mission_detail =>"}
       ],
       "targets": [
@@ -1857,7 +1860,7 @@
       "sources": [
         {"path": "crates/vapor/src/command.rs", "range": {"start": "let personal = crate::client::require_person_context(\"Apps\").is_ok()", "end": "local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),"}},
         {"path": "crates/vapor-tui/src/app.rs", "line": "&& key == KeyCode::Char('6')"},
-        {"path": "crates/vapor-tui/src/local_apps.rs"},
+        {"path": "crates/vapor-tui/src/local_apps.rs", "range": {"start": "fn review(", "end": "fn navigate(index: &mut usize, count: usize, key: Key, visible: usize) {"}},
         {"path": "crates/vapor-tui/src/local_apps/form.rs", "range": {"start": "for field in item_fields(&app.view) {", "end": "Ok(Command::SaveItem {"}},
         {"path": "crates/vapor-tui/src/local_apps/worker.rs", "range": {"start": "fn perform(self, page: &mut AppsPage) -> Result<(), String> {", "end": "pub(crate) fn poll_apps(&mut self) {"}},
         {"path": "crates/vapor-tui/src/local_apps/view.rs", "range": {"start": "fn header(&self) -> (&str, Vec<Action>) {", "end": "\"Tab Source\""}},
@@ -2156,10 +2159,10 @@
       "statement": "Release archives count one shared runtime and add the separate plugin host for the combined size. Each target has two limits. Vapor Trail has its own limit.",
       "sources": [
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/imageMiB", "equals": 20.25},
-        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 26.5},
+        {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-gnu/executablesMiB", "equals": 26.75},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/imageMiB", "equals": 21.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/x86_64-unknown-linux-musl/executablesMiB", "equals": 29.0},
-        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.25},
+        {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/imageMiB", "equals": 17.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-unknown-linux-musl/executablesMiB", "equals": 24.0},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/imageMiB", "equals": 15.5},
         {"path": "budgets.json", "pointer": "/releaseTargets/aarch64-apple-darwin/executablesMiB", "equals": 21.0},
@@ -2604,6 +2607,7 @@
         {"path": "crates/vapor/src/mission.rs", "line": "let result = client.mission_page(host.as_deref(), after, 64).await?;"},
         {"path": "crates/vapord/src/missions.rs", "line": "crate::routing_preview::project_directory(state, &brief.project, &brief.cwd).await"},
         {"path": "crates/vapord/src/routing_preview.rs", "line": "state.mission_project_directory(project, cwd).await"},
+        {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) fn matches_source_project(src: &Path, project: &str, path: &Path) -> bool {", "end": "&& path.join(\".git\").exists()"}},
         {"path": "crates/vapord/src/state.rs", "range": {"start": "pub(crate) async fn mission_project_directory(", "end": "Err(\"Select a project and its matching directory on this host.\".into())"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "pub(crate) async fn mission_provider(", "end": "Err(\"waiting for an eligible model and available fuel\".into())"}},
         {"path": "crates/vapord/src/missions.rs", "range": {"start": "pub(crate) async fn launch_mission(", "end": "Some((&record.run, record.admission.pass_work_class(), scoped)),"}},

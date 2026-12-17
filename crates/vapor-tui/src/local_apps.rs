@@ -22,7 +22,6 @@ use vapor_app_core::local_apps::{
 };
 use vapor_proto::portable_app::{AppDefinition, AppField, AppLayout};
 
-use crate::app::navigate;
 use form::{Form, Purpose};
 pub(crate) use worker::Worker;
 use worker::{Operation, Pending};
@@ -62,6 +61,7 @@ pub(crate) struct AppsPage {
     library: Vec<LocalApp>,
     app: usize,
     item: usize,
+    visible: Cell<usize>,
     screen: Screen,
     preview: Option<Preview>,
     transport: Option<spaces::SpaceTransport>,
@@ -113,6 +113,7 @@ impl AppsPage {
             library: vec![],
             app: 0,
             item: 0,
+            visible: Cell::default(),
             screen: Screen::Library,
             preview: None,
             transport: None,
@@ -156,7 +157,7 @@ impl AppsPage {
         Ok(())
     }
 
-    pub(crate) fn tab_lines(&self, rows: usize) -> Vec<String> {
+    pub(crate) fn tab_lines(&self, rows: usize, offset: &Cell<usize>) -> Vec<String> {
         if self.waiting() {
             return vec!["Loading app…".into()];
         }
@@ -164,6 +165,8 @@ impl AppsPage {
             return vec!["App unavailable · Enter for library".into()];
         }
         let app = self.current();
+        let count = rows.saturating_sub(1);
+        offset.set(offset.get().min(app.items.len().saturating_sub(count)));
         let mut lines = vec![format!(
             "{} · Enter open",
             crate::forum_panel::clean(&app.view.name, false)
@@ -171,7 +174,8 @@ impl AppsPage {
         lines.extend(
             app.items
                 .iter()
-                .take(rows.saturating_sub(1))
+                .skip(offset.get())
+                .take(count)
                 .map(|item| crate::forum_panel::clean(&item.values.title, false)),
         );
         lines
@@ -381,15 +385,14 @@ impl AppsPage {
                     return Ok(Some(Operation::ReviewShare(Some(selection))));
                 }
             }
-            Key::Down | Key::Char('j') | Key::PageDown => {
-                let step = if key == Key::PageDown { 5 } else { 1 };
-                preview.scroll = preview.scroll.saturating_add(step).min(preview.last.get());
+            _ => {
+                let last = preview.last.get();
+                if let Some(to) =
+                    crate::scroll::position(key, preview.scroll.min(last), last, self.visible.get())
+                {
+                    preview.scroll = to;
+                }
             }
-            Key::Up | Key::Char('k') | Key::PageUp => {
-                let step = if key == Key::PageUp { 5 } else { 1 };
-                preview.scroll = preview.scroll.min(preview.last.get()).saturating_sub(step);
-            }
-            _ => {}
         }
         Ok(None)
     }
@@ -430,6 +433,10 @@ impl AppsPage {
             _ => return None,
         }
         Some(Key::Enter)
+    }
+
+    pub(crate) fn wheel_info(&mut self, event: crossterm::event::MouseEvent, key: Key) -> bool {
+        matches!(self.screen, Screen::Spaces) && self.spaces.wheel_info(event, key)
     }
 
     pub(crate) fn key(&mut self, key: Key, mods: Mods, worker: &mut Worker) -> bool {
@@ -475,7 +482,7 @@ impl AppsPage {
                     self.screen = Screen::Items;
                 }
                 Key::Char('d') if count != 0 => self.screen = Screen::RemoveApp,
-                _ => navigate(&mut self.app, count, key),
+                _ => navigate(&mut self.app, count, key, self.visible.get()),
             },
             Screen::Form(form) if key == Key::Enter && mods.is_empty() => {
                 return Ok(Some(match form.purpose {
@@ -507,7 +514,7 @@ impl AppsPage {
                         return Ok(Some(Operation::ReviewShare(Some(changed(app)))));
                     }
                     Key::Char('h') if !app.history.is_empty() => self.screen = Screen::History(0),
-                    _ => navigate(&mut self.item, app.items.len(), key),
+                    _ => navigate(&mut self.item, app.items.len(), key, self.visible.get()),
                 }
             }
             Screen::History(index) => {
@@ -519,7 +526,7 @@ impl AppsPage {
                     };
                     return Ok(Some(Operation::Run(command)));
                 } else {
-                    navigate(index, app.history.len(), key);
+                    navigate(index, app.history.len(), key, self.visible.get());
                 }
             }
             Screen::RemoveApp if key == Key::Char('y') => {
@@ -537,5 +544,11 @@ impl AppsPage {
             _ => {}
         }
         Ok(None)
+    }
+}
+
+fn navigate(index: &mut usize, count: usize, key: Key, visible: usize) {
+    if let Some(to) = crate::scroll::position(key, *index, count.saturating_sub(1), visible) {
+        *index = to;
     }
 }

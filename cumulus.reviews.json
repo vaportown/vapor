@@ -1,9 +1,9 @@
 {
   "apps.terminal": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On Vapor 0.7.45, the native-apps terminal replay opened Apps with 6, made a Books design, saved a signed file without the private item and opened an empty copy on a second device. Inspected the review, share and receiving frames. The local_apps round-trip test kept the personal item through an update and included only the chosen layout in the suggestion.",
-    "fingerprint": "5d050c8c5cb5c626a0eaa74f2c3b3a0656dbf165afa0d8a2f030a7b513e66cf4"
+    "date": "2026-12-16",
+    "evidence": "Against Vapor 402da9db, vlint 0.10.0 native-apps passed from an empty library through a signed design review and an empty second installation. Inspected command.rs, local_apps, the preview and release signing in vapor-store and the no-clobber file writer. The round-trip tests kept the private item and local name across an update. The suggestion contained only the selected layout change.",
+    "fingerprint": "a0932fd0bb3dceda1170d3dd995c117f85fd64a83af3c664ce800baaaad4cdfa"
   },
   "cli.doctor": {
     "assessment": "supported",
@@ -13,9 +13,9 @@
   },
   "development.checks": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Cumulus traced field.evidence to the eight-observation limit in docs/field-memory.md. The pinned statement for one trail per session matches the accepted index. In a disposable copy a c843d8b lock alone passed local checks, while --verify-pin and the historical gate refused the moved index. Both guides and the recipe pin vlint 0.10.0. The recipe selects the same 19 terminal goals as the map. A named subset passed and a missing goal exited 2.",
-    "fingerprint": "a62220409616343aff58c487d0169a65407814e2b1ac6290420f027ba2c628f1"
+    "date": "2026-12-17",
+    "evidence": "Cumulus 0.16.0 traced field.evidence to the guide and its one-to-eight validator. The accepted one-trail rule matched the index. A disposable copy with dc685c7 in the lock alone passed the local check, while --verify-pin and the historical CI gate both rejected it. Both guides match the vlint 0.10.0 package in justfile. Ran the recipe body directly with Bash. It passed all 21 terminal goals by default, two named goals, and rejected an unknown goal. Inspected the four find-session checkpoints.",
+    "fingerprint": "c756261c63480b6ec55f75d6e25b167088b3d4ef6e12a054d51cd7dea949ecc5"
   },
   "development.diagram": {
     "assessment": "supported",
@@ -146,8 +146,8 @@
   "forum.navigation": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The pinned read-forum journey exercised opening, paging, source view and back navigation. Compared the keys with the terminal handler. In Vapor for Mac and iOS v0.14.56 the full Forum connects Your answer and Answer in MainWindowView.swift and IOSForumPage.swift. The inline preview has separate controls.",
-    "fingerprint": "21048134d4e41e571f32b1072ce44ad5b7484733aab48959e1e5578cf557c5ab"
+    "evidence": "Against Vapor 402da9db, vlint 0.10.0 read-forum and scroll-terminal passed. Checked 3, Enter, brackets, Esc and Tab against workspace_keys.rs, app.rs and app/navigation.rs. LoadForum in command.rs passes the selected project, thread and cursor. Wheel paging returns to the preceding page at its last line. Verified the answer handlers in the full Forum in MainWindowView.swift and IOSForumPage.swift at vapor-mac v0.14.58.",
+    "fingerprint": "aa7456ed6a0ed978f080994e488dce62d2c97576b1cce06afe2ffe2c16f3ef32"
   },
   "forum.overlap": {
     "assessment": "supported",
@@ -229,9 +229,9 @@
   },
   "install.first-run": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "At f30d309, test-install-target.py and test-install-release-choice.py passed for scripts/install.sh and the script from vapor.town. With --open, only a successful install in a terminal ran the installed CLI, even with a different vapor on PATH. An isolated 0.7.37 install without --open printed its version on request. The first-run journey and onboarding tests covered consent, a failed import, retry, and a configured host.",
-    "fingerprint": "cad95e33b9cd044b20236380a36c8aef8e98bfa3881db592fb25ef92f03291b9"
+    "date": "2026-12-16",
+    "evidence": "Against Vapor 402da9db, the installer fetched from https://vapor.town/install.sh was byte-identical to scripts/install.sh (SHA-256 8848bfe529ba7a9450a759076d58e08c7f32c38826630962c48d20fd3d0df533). test-install-target.py and test-install-release-choice.py passed. With --open, only a successful installation in a terminal opened the installed CLI, including with another vapor on PATH. The first-run journey and onboarding tests cover explicit choices, failed import and an existing configured host.",
+    "fingerprint": "4ae2f37515cfaaf3fceb9984c77c57d2943c2ff4daa9875fd0e44e026a16b441"
   },
   "install.glibc": {
     "assessment": "supported",
@@ -361,9 +361,9 @@
   },
   "mission.history": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. Compared show with show --json on a waiting, paused, and reserved Mission. Each JSON reply included brief.wake. The paused and reserved summaries showed status instead. The host returned the latest pass first. Passing its ID after --after returned the older entry. The store orders equal start times by descending row ID. The client checks the host and Mission ID. Renaming brief or wake and reversing the returned passes reopened the guide.",
-    "fingerprint": "f2ee9b3f1761117ec6661cdfadaf47d613076a71eda5bc32e0a921dccde9fd54"
+    "date": "2026-12-16",
+    "evidence": "On 1600e733 with the pass reader change, the show command and JSON still use brief.wake and the latest pass for waiting, paused, and reserved Missions as verified at d453545. The CLI and panel share the same request, identity checks, and returned order. All five mission_panel tests and 14 Mission journey tests passed. The fixture verified a host-bound request with an encoded --after cursor, equal start times, all 32 passes and 128 routes, a retry on 503, and rejection of the wrong host, Mission, or cursor.",
+    "fingerprint": "fb3a7f1202a5f0c865f8d6714ac9f9f406b9285fe46831b876d380db977db2aa"
   },
   "mission.private": {
     "assessment": "supported",
@@ -416,8 +416,8 @@
   "mission.start": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "Vapor 0.7.0 (b66e00d3), mission.rs, state.rs, and the Rex installation guide (macOS 15). The interview asks for the brief, daily fuel, cap, estimate, and first wake. The CLI on f0b06fde with this change explained five invalid directory and project choices against both 0.7.39 and the local host. The matching checkout appeared once in the list. The lifecycle replay reserved one pass before an eligible harness existed, restarted the host, added the harness, and ran the same pass once. The two README paragraphs now carry inline markers. All 1,753 cases, including edits to those lines, pass in the pinned and installed versions of Cumulus.",
-    "fingerprint": "2a8b308e8537c8dc6b0a97996e0c499ae4a6d9ffa17e02720d6c069984628b12"
+    "evidence": "The source project check still requires a matching canonical Git directory. The local CLI and host fixture refused an unknown directory. Redirected and missing-directory tests preserved committed replies. The lifecycle replay reserved a pass with no eligible harness, restarted the host and ran that pass once after harness recovery. The setup interview covers the brief, daily fuel, cap, estimate and first wake. The guide retains Vapor 0.7.0 and macOS 15 for local Rex dispatch. Editing the Git check now breaks the range selector.",
+    "fingerprint": "00f04fcc012566a98bb1be5ed5ca4895a9455d2e8b5c5d9545763712e9cd51b4"
   },
   "mission.table": {
     "assessment": "supported",
@@ -434,14 +434,14 @@
   "notes.private": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Vapor 0.7.45 at 402da9db and scripts/test-panel-readers.py saved and retried a 7,300-second synthetic meeting. Its index excluded transcript text, the shared tab used a generic title and ID, and other subjects could not read it. The host recovered and forgot a note after session removal. An agent CLI request failed. The find-session replay and reader tests kept the original subject across pages and refused mismatched responses.",
-    "fingerprint": "89c6f3ab63eb6b2d8a65f8c3a9b26a4586f9ad11fe9bbd145959e85aad81320b"
+    "evidence": "Reviewed the reader on ffc0889c with the latest compact panel changes. Only a painted Links choice can confirm a link. Notes still requires the original host, subject and opaque note ID, with a metadata-only list. All 127 session journeys passed, including the compact editor, same-note retry, 1 MiB escaped transcript, recovery after session removal and scroll without changing the insertion point. The host suite on ffc0889c checked wrong-subject and agent refusal, per-host metadata, removal and the privacy of the shared tab.",
+    "fingerprint": "94389bd621f37d7dd92895e8de091bdfc76acdea7cd61773f7b4a8ef7639ed1f"
   },
   "panel.tabs": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "The 0.7.45 host pinned a saved note by ID without exposing the transcript, refused a pin for a removed session and kept library recovery separate. Terminal journeys covered a refused file preview and refresh above the same reply, pinned proposal acceptance and rejection, changed host and stale edits. The extra Notes JSON allowance left panel and Links write limits unchanged.",
-    "fingerprint": "b3c451bdd8b4514a890f3e23e479d3867128f1ae8dbfa9282670aff854508071"
+    "evidence": "The 0.7.45 host pinned a saved note by ID without exposing the transcript, refused a pin for a removed session and kept library recovery separate. Terminal journeys covered a refused file preview, refresh above the same reply, proposal handling, changed hosts and stale edits. The Notes JSON allowance left panel and Links limits intact. In a disposable host the new CLI returned the caller’s own panel and verified project. Missing credentials, another session, wrapper and person requests and a named subject were refused. The panel replay checked focus, duplicate delivery, revisions and URL rejection. Confirmed the sensitive-label path test uses the approved sample home.",
+    "fingerprint": "023fd93079fa6fd8609cecbde8f257eb439a9584015d3c214500a18ce68922d5"
   },
   "plugin.output": {
     "assessment": "supported",
@@ -488,8 +488,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-16",
-    "evidence": "CI 49904247531 measured all four release archives. I replayed each target with vapor and vapord hard-linked, a separate plugin host and Trail 0.6.11. Exact image, executable and Trail limits passed. One byte over each individual limit failed. The release_limits integration tests passed.",
-    "fingerprint": "b2364e7d496df5fc3a5a61132a76976afe78d810c4622fc62bee81bf2d58b2fa"
+    "evidence": "Vapor 0.7.46 with measured limits from run 49930751291. Both release_limits tests passed. The release table agrees with all four target pairs and the 6.25 MiB Trail limit. Both release modes use the same archive check. An isolated archive with hard-linked command names and a separate plugin host passed. Copies, a linked helper, an oversized image, an oversized combined install, and a Trail over its own limit were rejected. The second sync dry run found all measured targets covered.",
+    "fingerprint": "1a387e809ae8d45eaa13067139d59a256445c7f88fec301d48cfeec773e9f539"
   },
   "release.shares": {
     "assessment": "supported",
@@ -577,9 +577,9 @@
   },
   "spaces.terminal": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Against 29b4f7de, traced the terminal reader and confirmed request paths. The workspace tests covered invitations, private copies, offers, addresses, audience changes, and retries. The final_departure_warns regression failed on 9d2d9cbc and passed with the last-member warning. The deletion matches the departure trigger in vaportown/vaportown at acbc749f, migration 0008. bash scripts/test-cumulus-field.sh verified the isolated Field evidence claims.",
-    "fingerprint": "d9a6b8778a5d1d53351497fa4ce8779c0a01366de7afb0ed5bbe493d80a7a0bf"
+    "date": "2026-12-16",
+    "evidence": "Against Vapor 402da9db, inspected the local Apps and Spaces shortcuts, address checks, actions, wire transport and reader. The local_apps::tests::spaces cases passed for explicit joining and owner decisions, reading an address without installing an app, the signed design without items and a post with only the reviewed fields. A lost reply reuses the reviewed bytes. A changed audience requires another review.",
+    "fingerprint": "c213e32c6cc8de486594cf2dbf24f578dbd72f2af71f6b7e8c8e5f7a193a612c"
   },
   "sync.live-relay": {
     "assessment": "supported",
@@ -625,9 +625,9 @@
   },
   "terminal.replay": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "The pinned find-session replay showed the approval above the working session at 110 columns. At 54 columns the selected session showed its prompt and headline. Empty search and Esc restored both titles. Replayed the compiled journey using VLINT_WALK_DIR and RA_WALK_DIR and byte-compared all four SVGs.",
-    "fingerprint": "9150d4c4fc3d6e40592cb3f2261945a34fd4a88d2e78efab7c92ba2e5ebb1ca5"
+    "date": "2026-12-17",
+    "evidence": "The pinned vlint 0.10.0 find-session walk placed Search receipts under Needs you, above Working and Review sidebar at 110 columns. At 54 columns its detail showed the prompt and headline. The empty search hid both rows until Escape restored both titles. Replayed the compiled test with both output variables, then with the legacy fallback. The primary directory won and all four images matched byte for byte.",
+    "fingerprint": "2b7f20c9ac9fe0409424990a06243f040afe0f71f2e183d4dbd2bc52530c894f"
   },
   "trail.approvals": {
     "assessment": "supported",
@@ -697,8 +697,8 @@
   },
   "workflow.keys": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor 64a66dc, app.rs, workflow_view.rs, and vlint 0.9.4. The inspect-workflow and steer-mission replays passed 22 steps with distinct captures, including a withdrawn link and the viewer at 64 and 30 columns. The key handlers distinguish W from the Mission wake key w and provide step navigation, examples, scrolling, return, and close.",
-    "fingerprint": "069a3046608418da6a27c16a0b4886eda16bb274480d55902d8b1547d45cc7ca"
+    "date": "2026-12-16",
+    "evidence": "Against Vapor 402da9db, vlint 0.10.0 inspect-workflow, steer-mission and scroll-terminal passed. Checked W and the distinct Mission wake key w in app.rs, then inspected the link list, step, example, return and withdrawn-link captures. The viewer keeps q, Esc, Tab, arrows and page keys available at 30 columns. The resize and wheel tests also preserve the originating thread.",
+    "fingerprint": "71a16efe12fa63937538dc340a708cfa33926d86b79f5abe3c7ecf97269da8f2"
   }
 }

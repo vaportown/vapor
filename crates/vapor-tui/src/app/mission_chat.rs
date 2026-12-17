@@ -87,6 +87,12 @@ impl TuiState {
         self.chat.focused
     }
 
+    pub(super) fn scroll_chat(&self, key: Key) {
+        if let Some(question) = &self.chat.question {
+            self.chat.editor.wheel(&question.prompt, key);
+        }
+    }
+
     pub(crate) fn begin_chat(&mut self) {
         let Some(m) = self.chat_target() else { return };
         let question = Question {
