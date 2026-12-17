@@ -862,7 +862,9 @@ fn wrap_composer_controls(state: &TuiState, width: u16) -> bool {
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState, can_reset: bool) {
     if state.replying() {
-        let actions: &[&str] = if state.has_reply_tab() {
+        let actions: &[&str] = if let Some(delivery) = state.delivery_actions() {
+            delivery
+        } else if state.has_reply_tab() {
             &["Esc keep draft", "Tab grid", "Ctrl+Z undo", "Ctrl+Y redo"]
         } else {
             &["Esc keep draft", "Ctrl+Z undo", "Ctrl+Y redo"]

@@ -33,18 +33,29 @@ pub enum InputResponse {
     Receipt(Receipt),
 }
 
+// The host holds up to eight turns. Retain the editor and receipt for each
+// one only on this device, in the session where the person wrote it.
+const MAX_FOLLOW_UPS: usize = 8;
+
+#[derive(Clone, Default)]
+struct FollowUp {
+    editor: ComposerEdit,
+    draft: String,
+    submitted: Option<(InputKey, Phase)>,
+    steering: bool,
+    notice: Option<&'static str>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Reply {
+    before: Vec<FollowUp>,
+    after: Vec<FollowUp>,
     source: Option<SessionSource>,
     offer: Option<Availability>,
     pending: Option<Arc<InputRequest>>,
-    submitted: Option<(InputKey, Phase)>,
-    steering: bool,
+    active: FollowUp,
     focused: bool,
-    editor: ComposerEdit,
     width: Cell<u16>,
-    draft: String,
-    notice: Option<&'static str>,
 }
 
 impl std::fmt::Debug for Reply {
@@ -57,15 +68,65 @@ impl Reply {
     fn start(&mut self, operation: InputRequest) -> Option<TuiAction> {
         let operation = Arc::new(operation);
         self.pending = Some(Arc::clone(&operation));
-        self.notice = None;
+        self.active.notice = None;
         Some(TuiAction::SessionInput(operation))
+    }
+
+    fn has_others(&self) -> bool {
+        !self.before.is_empty() || !self.after.is_empty()
+    }
+
+    fn select(&mut self, other: FollowUp) -> FollowUp {
+        // Each composition requires a fresh read. Moving between receipts
+        // never reuses an earlier reply or correction opportunity.
+        self.offer = None;
+        std::mem::replace(&mut self.active, other)
+    }
+
+    fn can_add(&self) -> bool {
+        self.after.is_empty()
+            && self.before.len() + 1 < MAX_FOLLOW_UPS
+            && matches!(self.active.submitted, Some((_, Phase::Queued)))
+    }
+
+    // spec[impl session.live.queue]
+    fn navigate(&mut self, key: Key, subject: Subject) -> Option<TuiAction> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let back = key == Key::Up || key == Key::F(6) && !self.before.is_empty();
+        let next = if back {
+            self.before.pop()?
+        } else if key == Key::F(6) && !self.after.is_empty() {
+            // At the first receipt, F6 wraps to the most recent draft.
+            self.after.remove(0)
+        } else if let Some(later) = self.after.pop() {
+            later
+        } else if key == Key::Down && self.can_add() {
+            FollowUp::default()
+        } else {
+            return None;
+        };
+        let previous = self.select(next);
+        if back {
+            self.after.push(previous);
+        } else {
+            self.before.push(previous);
+            if key == Key::F(6) {
+                self.before.extend(self.after.drain(..).rev());
+            }
+        }
+        if self.active.submitted.is_none() {
+            return self.start(InputRequest::Read(subject));
+        }
+        None
     }
 
     fn hint(&self) -> &'static str {
         if !self.focused {
-            return if self.submitted.is_some() {
+            return if self.active.submitted.is_some() || self.has_others() {
                 "i Check delivery"
-            } else if self.draft.is_empty() {
+            } else if self.active.draft.is_empty() {
                 "i Reply to session"
             } else {
                 "i Edit reply"
@@ -74,14 +135,14 @@ impl Reply {
         if self.pending.is_some() {
             return "Waiting for host…";
         }
-        if let Some((_, phase)) = &self.submitted {
+        if let Some((_, phase)) = &self.active.submitted {
             return if *phase == Phase::Queued {
-                "Queued · Ctrl+X cancel"
+                "Queued · ↓ add · Ctrl+X cancel"
             } else {
                 "Unknown · Enter check status"
             };
         }
-        if let Some(note) = self.notice {
+        if let Some(note) = self.active.notice {
             return note;
         }
         match self.offer.as_ref() {
@@ -93,13 +154,13 @@ impl Reply {
     }
 
     fn writable(&self) -> bool {
-        self.focused && self.submitted.is_none()
+        self.focused && self.active.submitted.is_none()
     }
 
     fn leave(&mut self) {
         self.focused = false;
         self.offer = None;
-        self.notice = None;
+        self.active.notice = None;
         if matches!(self.pending.as_deref(), Some(InputRequest::Read(_))) {
             self.pending = None;
         }
@@ -194,7 +255,10 @@ impl TuiState {
             if let Some(i) = index {
                 self.reply = self.other_replies.swap_remove(i);
             }
-            if !previous.draft.is_empty() || previous.submitted.is_some() {
+            if !previous.active.draft.is_empty()
+                || previous.active.submitted.is_some()
+                || previous.has_others()
+            {
                 self.other_replies.push(previous);
             }
         } else if self.reply_target().is_none() {
@@ -210,6 +274,23 @@ impl TuiState {
         self.reply_target().is_some()
     }
 
+    pub(crate) fn delivery_actions(&self) -> Option<&'static [&'static str]> {
+        let reply = &self.reply;
+        if !reply.focused || reply.pending.is_some() {
+            return None;
+        }
+        if reply.active.submitted.is_some() {
+            return Some(if reply.has_others() {
+                &["Enter check", "↑↓ move", "Esc back"]
+            } else {
+                &["Enter check", "Esc back"]
+            });
+        }
+        reply
+            .has_others()
+            .then_some(&["F6 switch", "Esc keep draft", "Tab grid", "Ctrl+Z undo"])
+    }
+
     pub(crate) fn has_reply_tab(&self) -> bool {
         self.sessions.viewport == vapor_proto::ViewportClass::Regular && self.can_reply()
     }
@@ -218,7 +299,10 @@ impl TuiState {
         if self.chat_focused() {
             self.scroll_chat(key);
         } else {
-            self.reply.editor.wheel(&self.reply.draft, key);
+            self.reply
+                .active
+                .editor
+                .wheel(&self.reply.active.draft, key);
         }
     }
 
@@ -237,7 +321,7 @@ impl TuiState {
         }
         reply.focused = true;
         self.open_session_detail();
-        if self.reply.pending.is_none() && self.reply.submitted.is_none() {
+        if self.reply.pending.is_none() && self.reply.active.submitted.is_none() {
             return self.reply.start(InputRequest::Read(subject));
         }
         None
@@ -248,8 +332,11 @@ impl TuiState {
             return self.paste_chat(text);
         }
         if self.reply.writable() && self.reply_target().is_some() {
-            self.reply.notice = None;
-            self.reply.editor.paste(&mut self.reply.draft, text);
+            self.reply.active.notice = None;
+            self.reply
+                .active
+                .editor
+                .paste(&mut self.reply.active.draft, text);
         }
     }
 
@@ -269,7 +356,13 @@ impl TuiState {
             reply.leave();
             return None;
         }
-        if let Some((receipt, phase)) = &reply.submitted {
+        if mods.is_empty()
+            && (key == Key::F(6)
+                || reply.active.submitted.is_some() && matches!(key, Key::Up | Key::Down))
+        {
+            return reply.navigate(key, subject);
+        }
+        if let Some((receipt, phase)) = &reply.active.submitted {
             if reply.pending.is_some() {
                 return None;
             }
@@ -282,10 +375,11 @@ impl TuiState {
             };
         }
         if reply
+            .active
             .editor
-            .key(&mut reply.draft, key, mods, reply.width.get().max(1))
+            .key(&mut reply.active.draft, key, mods, reply.width.get().max(1))
         {
-            reply.notice = None;
+            reply.active.notice = None;
             return None;
         }
         // spec[impl session.live.steer]
@@ -305,21 +399,21 @@ impl TuiState {
         if offer.target.subject != subject {
             return None;
         }
-        if !valid_text(&reply.draft) {
-            reply.notice = Some("One line · 1–500 plain bytes");
+        if !valid_text(&reply.active.draft) {
+            reply.active.notice = Some("One line · 1–500 plain bytes");
             return None;
         }
         let mut random = [0u8; 16];
         if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random).is_err() {
-            reply.notice = Some("Cannot prepare request");
+            reply.active.notice = Some("Cannot prepare request");
             return None;
         }
         let key = InputKey {
             request_id: format!("{:032x}", u128::from_be_bytes(random)),
             subject,
         };
-        reply.submitted = Some((key.clone(), Phase::OutcomeUnknown));
-        reply.steering = steering;
+        reply.active.submitted = Some((key.clone(), Phase::OutcomeUnknown));
+        reply.active.steering = steering;
         reply.start(InputRequest::Send(SendInput {
             request_id: key.request_id,
             prompt_revision: offer.prompt_revision,
@@ -336,7 +430,7 @@ impl TuiState {
                 Timing::Queue
             },
             target: offer.target.clone(),
-            text: reply.draft.clone(),
+            text: reply.active.draft.clone(),
         }))
     }
 
@@ -363,6 +457,15 @@ impl TuiState {
             return;
         };
         reply.pending = None;
+        // A lost cancel or status response cannot establish that an entry
+        // still waits. Check the original ID before allowing a new action.
+        if matches!(
+            &**request,
+            InputRequest::Cancel(_) | InputRequest::Status(_)
+        ) && let Some((_, phase)) = &mut reply.active.submitted
+        {
+            *phase = Phase::OutcomeUnknown;
+        }
         match (&**request, result) {
             (InputRequest::Read(asked), Some(InputResponse::Offer(offer)))
                 if *asked == offer.target.subject
@@ -378,17 +481,24 @@ impl TuiState {
             }
             (_, Some(InputResponse::Receipt(receipt)))
                 if reply
+                    .active
                     .submitted
                     .as_ref()
                     .is_some_and(|(k, _)| k.request_id == receipt.request_id) =>
             {
-                if reply.steering && !matches!(receipt.phase, Phase::Submitted | Phase::Refused) {
+                if reply.active.steering
+                    && !matches!(receipt.phase, Phase::Submitted | Phase::Refused)
+                {
                     return;
                 }
                 match receipt.phase {
                     Phase::Submitted => {
-                        let source = reply.source.take();
-                        *reply = Reply::default();
+                        let source = reply.source.clone();
+                        if let Some(next) = reply.after.pop().or_else(|| reply.before.pop()) {
+                            reply.select(next);
+                        } else {
+                            *reply = Reply::default();
+                        }
                         if current {
                             self.status_message = Some("Reply submitted.".into());
                             if let Some(source) = source {
@@ -397,14 +507,14 @@ impl TuiState {
                         }
                     }
                     Phase::Queued | Phase::OutcomeUnknown => {
-                        if let Some((_, phase)) = &mut reply.submitted {
+                        if let Some((_, phase)) = &mut reply.active.submitted {
                             *phase = receipt.phase;
                         }
                     }
                     Phase::Refused | Phase::Cancelled | Phase::Expired => {
-                        reply.submitted = None;
+                        reply.active.submitted = None;
                         reply.offer = None;
-                        reply.notice = Some("Not sent · Enter reconnect");
+                        reply.active.notice = Some("Not sent · Enter reconnect");
                     }
                 }
             }
@@ -418,12 +528,26 @@ impl TuiState {
         }
         let reply = &self.reply;
         let input = reply.focused.then_some((
-            &reply.editor,
-            reply.draft.as_str(),
+            &reply.active.editor,
+            reply.active.draft.as_str(),
             &reply.width,
             reply.writable(),
         ));
-        self.prompt_area(frame, area, WidgetId::Reply, reply.hint(), input)
+        let position;
+        let label = if reply.focused
+            && reply.pending.is_none()
+            && reply.has_others()
+            && matches!(reply.active.submitted, Some((_, Phase::Queued)))
+        {
+            let current = reply.before.len() + 1;
+            let count = current + reply.after.len();
+            let next = if reply.can_add() { " · ↓ add" } else { "" };
+            position = format!("Queued {current}/{count}{next} · ^X cancel");
+            &position
+        } else {
+            reply.hint()
+        };
+        self.prompt_area(frame, area, WidgetId::Reply, label, input)
     }
 
     pub(super) fn prompt_area(

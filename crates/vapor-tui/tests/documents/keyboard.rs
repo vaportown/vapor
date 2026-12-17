@@ -514,3 +514,121 @@ fn steer_only_the_advertised_turn_and_keep_the_correction_on_refusal() {
         matches!(&*send,InputRequest::Send(msg) if msg.timing==Timing::Queue && msg.steer_turn.is_none())
     );
 }
+
+// spec[verify session.live.queue]
+#[test]
+fn follow_ups_keep_their_own_receipts_and_one_editable_draft() {
+    use crossterm::event::KeyModifiers;
+    use std::sync::Arc;
+    use vapor_proto::session_input::{Availability, Phase, Receipt, Target, Timing};
+    use vapor_tui::app::reply::{InputRequest, InputResponse};
+    let input = |action| {
+        let Some(TuiAction::SessionInput(op)) = action else {
+            panic!("session input")
+        };
+        op
+    };
+    let mut state = compact_sessions(vec![host_session("north")]);
+    state.enable_session_input(true);
+    state.handle_key(KeyCode::Enter);
+    state.set_terminal_width(32);
+    let read = input(state.handle_key(KeyCode::Char('i')));
+    let InputRequest::Read(subject) = &*read else {
+        panic!("read")
+    };
+    let offer = || {
+        Some(InputResponse::Offer(Availability {
+            target: Target {
+                subject: subject.clone(),
+                instance: "1".repeat(32),
+                generation: "2".repeat(32),
+            },
+            prompt_revision: 8,
+            idle: false,
+            steer_turn: None,
+        }))
+    };
+    let receipt = |id: &str, phase| {
+        Some(InputResponse::Receipt(Receipt {
+            request_id: id.to_owned(),
+            phase,
+        }))
+    };
+    let queue = |state: &mut TuiState, read: &Arc<InputRequest>, text: &str| {
+        assert!(matches!(&**read,InputRequest::Read(s) if s==subject));
+        state.finish_session_input(read, offer());
+        state.paste_reply(text);
+        let send = input(state.handle_key(KeyCode::Enter));
+        let InputRequest::Send(sent) = &*send else {
+            panic!("send")
+        };
+        assert_eq!(sent.timing, Timing::Queue);
+        assert_eq!(sent.text, text);
+        assert_eq!(state.handle_key(KeyCode::Down), None);
+        state.finish_session_input(&send, receipt(&sent.request_id, Phase::Queued));
+        sent.request_id.clone()
+    };
+    let first = queue(&mut state, &read, "Check the first source.");
+    let waiting = checkpoint(&state, 32, "follow-up-first.svg");
+    assert!(
+        waiting.contains("↓ add") && waiting.contains("cancel"),
+        "{waiting}"
+    );
+    let next = input(state.handle_key(KeyCode::Down));
+    let second = queue(&mut state, &next, "Then check the second.");
+    assert_ne!(first, second);
+    assert_eq!(state.handle_key(KeyCode::Up), None);
+    let back = checkpoint(&state, 32, "follow-up-check.svg");
+    assert!(
+        back.contains("1/2")
+            && back.contains("Check the first source.")
+            && !back.contains("Then check"),
+        "{back}"
+    );
+    let status = input(state.handle_key(KeyCode::Enter));
+    assert!(matches!(&*status,InputRequest::Status(k) if k.request_id==first));
+    assert_eq!(state.handle_key(KeyCode::Down), None);
+    state.finish_session_input(&status, receipt(&first, Phase::Submitted));
+    let remaining = checkpoint(&state, 32, "follow-up-second.svg");
+    assert!(
+        remaining.contains("Queued")
+            && remaining.contains("Then check")
+            && !remaining.contains("first source"),
+        "{remaining}"
+    );
+    let next = input(state.handle_key(KeyCode::Down));
+    state.finish_session_input(&next, offer());
+    state.paste_reply("Keep this draf.");
+    state.handle_key(KeyCode::Left);
+    state.handle_key(KeyCode::F(6));
+    let cancel = input(state.handle_modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    assert!(matches!(&*cancel,InputRequest::Cancel(k) if k.request_id==second));
+    state.finish_session_input(&cancel, None);
+    assert!(session_frame(&state).contains("Unknown"));
+    assert_eq!(
+        state.handle_modified_key(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        None
+    );
+    let check = input(state.handle_key(KeyCode::Enter));
+    assert!(matches!(&*check,InputRequest::Status(k) if k.request_id==second));
+    state.finish_session_input(&check, receipt(&second, Phase::Cancelled));
+    let stopped = checkpoint(&state, 32, "follow-up-cancel.svg");
+    assert!(
+        stopped.contains("Then check") && stopped.contains("F6") && !stopped.contains("Keep this"),
+        "{stopped}"
+    );
+    let read = input(state.handle_key(KeyCode::F(6)));
+    assert!(matches!(&*read, InputRequest::Read(_)));
+    state.finish_session_input(&read, offer());
+    state.handle_key(KeyCode::Char('t'));
+    let restored = session_frame(&state);
+    assert!(
+        restored.contains("Keep this draft.") && !restored.contains("Then check"),
+        "{restored}"
+    );
+    state.enable_session_input(false);
+    state.enable_session_input(true);
+    state.handle_key(KeyCode::Char('i'));
+    let private = session_frame(&state);
+    assert!(!private.contains("Keep this") && !private.contains("Then check"));
+}
