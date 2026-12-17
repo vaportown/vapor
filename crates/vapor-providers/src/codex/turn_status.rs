@@ -361,25 +361,41 @@ impl Forms {
 /// A stale completion can arrive after an unrelated turn has finished.
 /// Keep enough IDs for every completion in a 2 MiB read. Bound both the
 /// number and size of keys when streaming a much larger session history.
+type Fingerprint = [u8; 32];
+
+fn fingerprint(text: &str) -> Fingerprint {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text).into()
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClosedTurn {
+    request: Option<Fingerprint>,
+}
+
 #[derive(Default)]
 struct ClosedTurns {
-    ids: HashSet<[u8; 32]>,
-    order: std::collections::VecDeque<[u8; 32]>,
+    by_id: HashMap<Fingerprint, ClosedTurn>,
+    order: std::collections::VecDeque<Fingerprint>,
 }
 
 impl ClosedTurns {
-    fn insert(&mut self, id: &str) -> bool {
-        use sha2::{Digest, Sha256};
+    fn get(&self, id: &str) -> Option<ClosedTurn> {
+        self.by_id.get(&fingerprint(id)).copied()
+    }
+
+    fn insert(&mut self, id: &str, turn: ClosedTurn) -> bool {
         const WINDOW: usize = 32_768;
-        let key: [u8; 32] = Sha256::digest(id).into();
-        if !self.ids.insert(key) {
+        let key = fingerprint(id);
+        let std::collections::hash_map::Entry::Vacant(entry) = self.by_id.entry(key) else {
             return false;
-        }
+        };
+        entry.insert(turn);
         self.order.push_back(key);
         if self.order.len() > WINDOW
             && let Some(oldest) = self.order.pop_front()
         {
-            self.ids.remove(&oldest);
+            self.by_id.remove(&oldest);
         }
         true
     }
@@ -391,6 +407,8 @@ impl ClosedTurns {
 #[derive(Default)]
 pub(super) struct Completions {
     closed: ClosedTurns,
+    current: ClosedTurn,
+    replay: Option<ClosedTurn>,
     id: Option<String>,
     answer: Option<String>,
     pending_answer: Option<String>,
@@ -400,63 +418,95 @@ pub(super) struct Completions {
 }
 
 impl Completions {
-    /// Return false for a disputed completion. It must not replace either
-    /// the public answer or the form state of the active exchange.
-    pub(super) fn observe(&mut self, row: &Value) -> bool {
+    /// Skip an old turn from its first replayed marker. Waiting for its
+    /// end would already put an obsolete final in the public handoff.
+    /// A different request inside the replay still belongs to the person.
+    pub(super) fn observe(&mut self, row: &Value, open: Option<&str>) -> bool {
         let item = &row["payload"];
         let kind = item["type"].as_str();
         let event = row["type"] == "event_msg";
         if event && matches!(kind, Some("task_complete" | "turn_complete")) {
-            let failed = !item["error"].is_null();
-            let text = item["last_agent_message"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if super::same_turn(self.id.as_deref(), item) {
-                self.disputed |= self.intervening
-                    || failed != self.failed
-                    || self
-                        .answer
-                        .as_deref()
-                        .zip(text)
-                        .is_some_and(|(old, new)| old != new);
-                if self.answer.is_none() && !self.disputed {
-                    self.answer = text.map(str::to_owned);
-                }
-            } else {
-                let id = item["turn_id"].as_str().filter(|s| !s.trim().is_empty());
-                if id.is_some_and(|id| !self.closed.insert(id)) {
-                    self.disputed = true;
-                    self.intervening = true;
-                    return false;
-                }
-                self.id = id.map(str::to_owned);
-                self.answer = text.map(str::to_owned).or(self.pending_answer.take());
-                self.failed = failed;
-                self.intervening = false;
-                self.disputed = false;
-            }
-            return !self.disputed;
+            self.replay = None;
+            return self.complete(item);
         }
         let start = event && matches!(kind, Some("task_started" | "turn_started"));
-        let request = new_request(row);
+        if start {
+            self.replay = item["turn_id"].as_str().and_then(|id| self.closed.get(id));
+            if self.replay.is_some() {
+                // An immediate end-start-end with no other activity is
+                // harmless. A return to an older turn is not.
+                self.disputed |= !super::same_turn(self.id.as_deref(), item);
+                self.intervening |= self.disputed;
+                return false;
+            }
+            if super::repeated_start(open, item) {
+                return false;
+            }
+            self.current = ClosedTurn::default();
+        }
+        let request = request_text(row).map(|text| fingerprint(&text));
+        let activity =
+            crate::interrupted::codex_turn_activity(row) || (event && kind == Some("error"));
+        if (self.id.is_some() || self.replay.is_some()) && activity {
+            self.intervening = true;
+            if let Some(old) = self.replay {
+                self.disputed = true;
+                if (event && kind == Some("agent_message"))
+                    || (row["type"] == "response_item" && item["role"] == "assistant")
+                    || (request.is_some() && request == old.request)
+                {
+                    return false;
+                }
+            } else if start || request.is_some() {
+                self.disputed = false;
+            }
+        }
+        if request.is_some() {
+            self.current.request = request;
+        }
         if start
-            || request
+            || request.is_some()
             || (event && matches!(kind, Some("error" | "task_aborted" | "turn_aborted")))
         {
             self.pending_answer = None;
         } else if let Some(answer) = super::final_message(row) {
             self.pending_answer = Some(answer);
         }
-        if self.id.is_some()
-            && (crate::interrupted::codex_turn_activity(row) || (event && kind == Some("error")))
-        {
-            self.intervening = true;
-            if start || request {
-                self.disputed = false;
-            }
-        }
         true
+    }
+
+    fn complete(&mut self, item: &Value) -> bool {
+        let failed = !item["error"].is_null();
+        let text = item["last_agent_message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if super::same_turn(self.id.as_deref(), item) {
+            self.disputed |= self.intervening
+                || failed != self.failed
+                || self
+                    .answer
+                    .as_deref()
+                    .zip(text)
+                    .is_some_and(|(old, new)| old != new);
+            if self.answer.is_none() && !self.disputed {
+                self.answer = text.map(str::to_owned);
+            }
+        } else {
+            let id = item["turn_id"].as_str().filter(|s| !s.trim().is_empty());
+            if id.is_some_and(|id| !self.closed.insert(id, self.current)) {
+                self.disputed = true;
+                self.intervening = true;
+                return false;
+            }
+            self.current = ClosedTurn::default();
+            self.id = id.map(str::to_owned);
+            self.answer = text.map(str::to_owned).or(self.pending_answer.take());
+            self.failed = failed;
+            self.intervening = false;
+            self.disputed = false;
+        }
+        !self.disputed
     }
 }
 
@@ -495,10 +545,16 @@ fn user_message(row: &Value) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
+fn request_text(row: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    if super::withheld_input(row) {
+        return None;
+    }
+    user_message(row)
+        .filter(|text| !text.is_empty() && !vapor_core::followup::is_question_reply(text))
+}
+
 pub(super) fn new_request(row: &Value) -> bool {
-    !super::withheld_input(row)
-        && user_message(row)
-            .is_some_and(|text| !text.is_empty() && !vapor_core::followup::is_question_reply(&text))
+    request_text(row).is_some()
 }
 
 pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<String>) {
@@ -524,9 +580,7 @@ pub(crate) fn turn_context(tail: &str) -> (TurnStatus, Vec<PublicTurn>, Option<S
             continue;
         };
         let item = &row["payload"];
-        if (row["type"] == "event_msg" && super::repeated_start(open_turn.as_deref(), item))
-            || !completions.observe(&row)
-        {
+        if !completions.observe(&row, open_turn.as_deref()) {
             continue;
         }
         // Older logs omit turn starts. A real request after completion

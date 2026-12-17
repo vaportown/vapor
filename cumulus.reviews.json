@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Checked handoff and follow-up readers against local Health and the comparison rules. In isolated terminals a delayed 94-second reply confirmed one switch, one late recap, one review and one follow-up. An unrelated reply left the miss. Replayed starts and ends around 512 KiB and 2 MiB results, a missing answer, reviewer retries, unanswered forms, and oversize choices. Confirmed that a replay kept its original time and identity. Checked attribution, denominators, retry counts, provisional write order and matched build comparisons. Hard limits after a conflicting completion or intervening work produced one recap, a withheld review and no new input. Replayed delayed completions outside 512 KiB and 2 MiB windows, including a repeated start and the same answer on two turns. All six preserved the new request and withheld review. A fresh start after the same output allowed a completed request.",
-    "fingerprint": "2ea0d3dbf54e2053a0d3649a09f885aba25c82b9eabf0d3a54fef1ea74c24d23"
+    "evidence": "Checked handoff and follow-up readers against local Health and its comparison rules. A delayed 94-second reply confirmed one switch, one late recap, one review and one follow-up. An unrelated reply left the miss. Tested retry, cancellation, oversized choices, unconfirmed delivery and the order of provisional writes. Moved earlier completions outside the 512 KiB and 2 MiB windows. Six hard limits with a delayed replay kept the new request and withheld review. A genuine new start at the same offset permitted the correct answer. Checked both capture settings and the absence of transcript markers in local Health.",
+    "fingerprint": "3f9d89cc0c7952d6bbe9e5ffdb178c34eebbe7a4ca9aaacfe15dde4f02b1a955"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "rotation.handoff": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "Read the staging, Codex and Claude Code paths against the guide, caption and table. Replayed public replies, repeated starts and completions, unlabelled answers, conflicting choices and 24 distinct answers in a 20-entry history. Checked both log orders when only one copy was private. Native and asynchronous forms kept only matching public choices. The source watermark stays separate from a staged Codex copy. A switch to Claude Code skips that copy. Antigravity supplies up to 80 terminal rows and leaves its log behind. Checked the real terminal journey with a first choice echoed on another turn before the second arrived. Both choices reached review exactly once. Conflicting completions preserved the first proven final. Confirmed that a replay after another turn or a separately recorded answer kept the correct answer in the staged history. An unrelated completion did not inherit a restored request.",
-    "fingerprint": "5f829076bdfc4d562e34676cbfc90b88786d8c1d4f961cddfaac5fcfcf99cf5c"
+    "evidence": "Read the staging and provider paths against the guide, caption and table. Replayed Codex and Claude Code forms in both log orders, including incomplete, conflicting and marked replies and 24 choices in 20 entries. An echoed first choice on a later turn still let the second choice reach review once. Replayed the start, request, assistant message and completion of an old turn. The public answer did not change. A new instruction inside that replay survived. A status-only completion did not inherit old choices. Confirmed the separate Codex watermark, the switch to Claude Code without a staged copy and the Antigravity limit of 80 rows without its log.",
+    "fingerprint": "6139bfa3086d772d81a7b1f63882bcb5e02795ae36b1ccbcd28d78b3dae805dc"
   },
   "rotation.opus": {
     "assessment": "supported",

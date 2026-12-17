@@ -189,9 +189,23 @@
       "expect": ["health.recovery"],
       "expectBroken": []
     },
+    "rotation.replay-request": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "request.is_some() && request == old.request",
+      "after": "request.is_some()",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
+    "rotation.replay-reported-early": {
+      "path": "crates/vapor-providers/src/codex/turn_status.rs",
+      "before": "self.disputed |= !super::same_turn(self.id.as_deref(), item);",
+      "after": "self.disputed = false;",
+      "expect": ["health.recovery", "rotation.handoff"],
+      "expectBroken": []
+    },
     "rotation.replay-after-another-turn": {
       "path": "crates/vapor-providers/src/codex/turn_status.rs",
-      "before": "if id.is_some_and(|id| !self.closed.insert(id)) {",
+      "before": "if id.is_some_and(|id| !self.closed.insert(id, self.current)) {",
       "after": "if false {",
       "expect": ["health.recovery", "rotation.handoff"],
       "expectBroken": []
@@ -212,8 +226,8 @@
     },
     "rotation.disputed-completion": {
       "path": "crates/vapor-providers/src/codex.rs",
-      "before": " || !self.completions.observe(record) {",
-      "after": " {",
+      "before": "if !self.completions.observe(record, self.turn_id.as_deref()) {",
+      "after": "if false {",
       "expect": ["rotation.handoff"],
       "expectBroken": []
     },

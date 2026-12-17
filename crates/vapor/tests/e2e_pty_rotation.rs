@@ -6732,6 +6732,7 @@ cat >&3 <<EOF
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"source","last_agent_message":"First build passed. Second build pending."}}}}
 {{"type":"event_msg","payload":{{"type":"turn_started","turn_id":"old"}}}}
 {{"type":"event_msg","payload":{{"type":"user_message","message":"Hold the release."}}}}
+{{"type":"event_msg","payload":{{"type":"agent_message","phase":"final_answer","message":"First build passed. Second build pending."}}}}
 {{"type":"event_msg","timestamp":"$now","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed. Second build pending."}}}}
 EOF
 elif {disputed}; then

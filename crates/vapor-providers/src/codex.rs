@@ -218,7 +218,7 @@ impl CodexHistory {
 
     fn record(&mut self, record: &Value) {
         let item = record.get("payload").unwrap_or(record);
-        if repeated_start(self.turn_id.as_deref(), item) || !self.completions.observe(record) {
+        if !self.completions.observe(record, self.turn_id.as_deref()) {
             return;
         }
         if self.completed && turn_status::new_request(record) {

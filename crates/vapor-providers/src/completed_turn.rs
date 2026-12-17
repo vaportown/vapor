@@ -1453,6 +1453,36 @@ mod tests {
             user("Test once more."),
             end("b", "Failed."),
         ]);
+        let start = json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":"a"}});
+        for assistant in [
+            json!({"type":"event_msg","payload":{"type":"agent_message","phase":"final_answer","message":"Passed."}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer","content":"Passed."}}),
+        ] {
+            for (request, expected) in [
+                ("Test both.", "Test once more."),
+                ("Hold the release.", "Hold the release."),
+            ] {
+                let mut log =
+                    prefix.clone() + &lines(&[start.clone(), user(request), assistant.clone()]);
+                for end_rows in [vec![], vec![end("a", "Passed.")]] {
+                    log.push_str(&lines(&end_rows));
+                    assert!(codex_completed_turn(&log).is_none());
+                    assert!(crate::codex::turn_status(&log).waiting());
+                    let turns = crate::codex::extract_public_turns(&log, 20);
+                    assert_eq!(
+                        turns.iter().rfind(|t| t.role == "assistant").unwrap().text,
+                        "Failed."
+                    );
+                    assert_eq!(
+                        turns.iter().rfind(|t| t.role == "user").unwrap().text,
+                        expected
+                    );
+                }
+                log.push_str(&lines(&[user("Run again."), end("c", "Verified.")]));
+                let fresh = codex_completed_turn(&log).unwrap();
+                assert_eq!(fresh.user_prompt.as_deref(), Some("Run again."));
+            }
+        }
         for activity in [vec![], vec![user("Hold the release.")]] {
             let mut log = prefix.clone() + &lines(&activity);
             log.push_str(&lines(&[end("a", "Passed.")]));
