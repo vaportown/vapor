@@ -648,13 +648,13 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
 /// Reads the latest completed turn from a verified conversation file `path` on disk.
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
+    let parse = match provider {
+        ProviderKind::Claude => claude_completed_turn,
+        ProviderKind::Codex => codex_completed_turn,
+        ProviderKind::Antigravity => return antigravity::read(path),
+    };
     let window = read_turn_tail(provider, path).ok()?;
-    let tail = window.for_automation()?;
-    match provider {
-        ProviderKind::Claude => claude_completed_turn(tail),
-        ProviderKind::Codex => codex_completed_turn(tail),
-        ProviderKind::Antigravity => antigravity::read(path, tail),
-    }
+    parse(window.for_automation()?)
 }
 
 #[cfg(test)]
@@ -2122,184 +2122,7 @@ mod tests {
         assert_eq!(recovered.assistant_response, "Part 1 done. Continue?");
     }
 
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn an_antigravity_answer_in_the_launch_second_can_prevent_replay_only() {
-        let path = std::env::temp_dir().join(format!("vapor-time-{}.jsonl", rand::random::<u64>()));
-        fs::File::create_new(&path).unwrap();
-        let base = record_ms(&json!("2026-12-13T01:00:03Z")).unwrap();
-        for (stamp, first, last) in [
-            ("03Z", 0, 999),
-            ("03.2Z", 200, 299),
-            ("03.23Z", 230, 239),
-            ("03.234Z", 234, 234),
-        ] {
-            let reply = json!({"step_index":1,"created_at":format!("2026-12-13T01:00:{stamp}"),
-                "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Finished."});
-            fs::write(&path, lines(&[reply])).unwrap();
-            assert_eq!(
-                antigravity_last_possible_answer_ms(&path),
-                Some(base + last)
-            );
-            let turn = read_completed_turn(ProviderKind::Antigravity, &path).unwrap();
-            assert_eq!(turn.at_ms, base + first);
-        }
-        fs::remove_file(path).unwrap();
-    }
-
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn a_wide_antigravity_result_cannot_hide_the_request_or_replay_the_answer() {
-        let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("transcript.jsonl");
-        let sibling = dir.join("transcript_full.jsonl");
-        let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
-            "step_index":1,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Do not publish."});
-        let mut preview = user.clone();
-        preview["content"] = json!("Build it.");
-        preview["truncated_fields"] = json!(["content"]);
-        let reply = json!({"step_index":3,"created_at":"2026-12-13T01:00:03Z",
-            "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"May I publish?"});
-        let tool = |size| json!({"type":"GENERIC","step_index":2,"content":"x".repeat(size)});
-        for size in [DEFAULT_TAIL_BYTES + 32, EXPANDED_TAIL_BYTES + 32] {
-            let work = tool(size);
-            fs::write(
-                &sibling,
-                lines(&[user.clone(), work.clone(), reply.clone()]),
-            )
-            .unwrap();
-            for input in [&user, &preview] {
-                fs::write(&path, lines(&[input.clone(), work.clone(), reply.clone()])).unwrap();
-                assert!(antigravity_last_possible_answer_ms(&path).is_some());
-                let found = read_completed_turn(ProviderKind::Antigravity, &path);
-                if size < EXPANDED_TAIL_BYTES {
-                    assert_eq!(
-                        found.unwrap().user_prompt.as_deref(),
-                        user["content"].as_str()
-                    );
-                } else {
-                    assert!(found.is_none(), "The request did not fit.");
-                }
-            }
-        }
-        // Even when the short file fits, a tool result in the full
-        // transcript can put a request outside the safe read.
-        fs::write(&path, lines(&[preview, reply.clone()])).unwrap();
-        assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
-        fs::write(
-            &sibling,
-            lines(&[user, tool(DEFAULT_TAIL_BYTES + 32), reply]),
-        )
-        .unwrap();
-        let turn = read_completed_turn(ProviderKind::Antigravity, &path).unwrap();
-        assert_eq!(
-            turn.user_prompt.as_deref(),
-            Some("Build it. Do not publish.")
-        );
-        fs::remove_file(path).unwrap();
-        fs::remove_file(sibling).unwrap();
-        fs::remove_dir(dir).unwrap();
-    }
-
-    // spec[verify session.rotation.at-limit]
-    #[test]
-    fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
-        let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
-            "step_index":3,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Wait for me before publishing."});
-        let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
-            "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Build passed. May I publish?"});
-        let short = |row: &Value, preview: &str| {
-            let mut row = row.clone();
-            row["truncated_fields"] = json!(["content"]);
-            row["content"] = json!(preview);
-            row
-        };
-        let prompt = short(&user, "Build it.");
-        let result = short(&answer, "Build passed.");
-        for compact in [
-            lines(&[prompt.clone(), answer.clone()]),
-            lines(&[user.clone(), result.clone()]),
-            lines(&[prompt.clone(), result.clone()]),
-        ] {
-            assert!(antigravity_completed_turn(&compact, None).is_none());
-            let full = lines(&[user.clone(), answer.clone()]);
-            let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
-            assert_eq!(turn.user_prompt.as_deref(), user["content"].as_str());
-            assert_eq!(turn.assistant_response, answer["content"]);
-        }
-        let compact = lines(&[user.clone(), result]);
-        for (key, value) in [
-            ("step_index", json!(1)),
-            ("source", json!("USER")),
-            ("type", json!("OTHER")),
-            ("created_at", json!("2026-12-13T00:59:59Z")),
-            ("status", json!("RUNNING")),
-            ("error", json!("stopped")),
-            ("tool_calls", json!([{"name":"pending"}])),
-            ("function_calls", json!({"name":"tool"})),
-            ("truncated_fields", json!(["content"])),
-            ("content", json!(" ")),
-            ("content", json!("A different answer.")),
-        ] {
-            let mut altered = answer.clone();
-            altered[key] = value;
-            assert!(
-                antigravity_completed_turn(&compact, Some(&lines(&[altered]))).is_none(),
-                "{key}"
-            );
-        }
-        let partial = format!("{answer}\n{{");
-        assert!(antigravity_completed_turn(&compact, Some(&partial)).is_none());
-        let mut conflict = answer.clone();
-        conflict["content"] = json!("Build passed. Other result.");
-        for rows in [
-            [answer.clone(), conflict.clone()],
-            [conflict, answer.clone()],
-        ] {
-            assert!(antigravity_completed_turn(&compact, Some(&lines(&rows))).is_none());
-        }
-        let mut blank = user.clone();
-        blank["source"] = json!("UNKNOWN");
-        assert!(
-            antigravity_completed_turn(
-                &lines(&[user.clone(), blank.clone(), answer.clone()]),
-                None
-            )
-            .is_none()
-        );
-        blank = user.clone();
-        blank["content"] = json!("");
-        let mixed = lines(&[user, blank, answer]);
-        assert!(antigravity_completed_turn(&mixed, None).is_none());
-    }
-
-    #[test]
-    fn antigravity_completed_turn_recovers_truncated_content_and_skips_checkpoints() {
-        let compact = lines(&[
-            json!({"step_index":1,"created_at":"2026-12-15T10:00:00Z","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Finish steps 1 through 3."}),
-            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done...[truncated]","truncated_fields":["content"]}),
-            json!({"step_index":3,"created_at":"2026-12-15T10:00:11Z","type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}),
-        ]);
-        let full = lines(&[
-            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"}),
-        ]);
-        let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
-        assert_eq!(
-            turn.user_prompt.as_deref(),
-            Some("Finish steps 1 through 3.")
-        );
-        assert_eq!(
-            turn.assistant_response,
-            "Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"
-        );
-
-        // Final step with tool_calls is still running a tool -> None.
-        let with_tools = lines(&[
-            json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Running cargo test","tool_calls":[{"name":"run_command"}]}),
-        ]);
-        assert_eq!(antigravity_completed_turn(&with_tools, None), None);
-    }
+    mod antigravity;
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]

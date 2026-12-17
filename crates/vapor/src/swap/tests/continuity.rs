@@ -657,6 +657,70 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
 
 // spec[verify session.rotation.at-limit]
 #[test]
+fn the_session_goal_survives_title_changes_and_respects_private_mailboxes() {
+    let mut config = RunnerConfig::new(ProviderKind::Claude, ".");
+    let title = Some("Build complete");
+    assert_eq!(config.followup_goal(title), title);
+    config.initial_prompt = Some("  ".into());
+    assert_eq!(config.followup_goal(title), title);
+    config.initial_prompt = Some(format!("{} Ask first.", "line ".repeat(500)));
+    assert_eq!(
+        config.followup_goal(title),
+        config.initial_prompt.as_deref()
+    );
+    config.private_mailbox = true;
+    assert!(config.followup_goal(title).is_none());
+    config.initial_prompt = None;
+    assert!(config.followup_goal(title).is_none());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn the_first_writer_can_close_while_the_terminal_is_still_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("rollout.jsonl");
+    fs::write(&log, "{}\n").unwrap();
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    let now = Instant::now();
+    let output = pty.last_change;
+    reader.child_pid = Some(42);
+    reader.probe_finished = Some(now);
+    reader.probed_output = Some(output);
+    let (tx, result) = mpsc::sync_channel(1);
+    reader.probe = Some(ConversationProbe { output, result });
+    tx.send(Some(log.clone())).unwrap();
+    reader.watch_first_writer(false, output, now);
+    assert!(reader.last_verified_codex.is_none());
+    // Redrawing cannot bypass the retry throttle or consume an older
+    // generation. A result for the current frame is immediately usable.
+    let repaint = output + Duration::from_millis(2);
+    reader.watch_first_writer(true, repaint, now + Duration::from_millis(2));
+    assert!(reader.last_verified_codex.is_none());
+    assert!(reader.probe.is_some());
+    let (tx, result) = mpsc::sync_channel(1);
+    reader.probe = Some(ConversationProbe {
+        output: repaint,
+        result,
+    });
+    tx.send(Some(log.clone())).unwrap();
+    reader.watch_first_writer(true, repaint, now + Duration::from_millis(4));
+    assert!(reader.probe.is_none());
+    assert_eq!(reader.last_verified_codex.as_ref(), Some(&log));
+    // Another repaint after discovery cannot launch a background scan.
+    reader.watch_first_writer(
+        true,
+        repaint + Duration::from_secs(1),
+        now + Duration::from_secs(1),
+    );
+    assert!(reader.probe.is_none());
+    assert!(reader.waiting_for_writer.is_none());
+    assert!(written.text().is_empty());
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
 fn only_a_submission_can_shorten_a_missing_writer_retry() {
     let (mut pty, _tx, written, _) = idle_handoff_client();
     pty.provider = ProviderKind::Codex;
@@ -666,20 +730,20 @@ fn only_a_submission_can_shorten_a_missing_writer_retry() {
     assert_eq!(reader.writer_retry_after(now), idle);
     for (elapsed, delay_ms) in [(0, 200), (6, 200), (12, 1_000), (94, 1_000), (120, 5_000)] {
         let at = now + Duration::from_secs(elapsed);
-        reader.watch_first_writer(true, at);
+        reader.watch_first_writer(true, now, at);
         assert_eq!(
             reader.writer_retry_after(at),
             Duration::from_millis(delay_ms)
         );
     }
     let at = now + Duration::from_secs(121);
-    reader.watch_first_writer(false, at);
-    reader.watch_first_writer(true, at);
+    reader.watch_first_writer(false, now, at);
+    reader.watch_first_writer(true, now, at);
     assert_eq!(reader.writer_retry_after(at), Duration::from_millis(200));
-    reader.watch_first_writer(false, at);
+    reader.watch_first_writer(false, now, at);
     assert_eq!(reader.writer_retry_after(at), idle);
     reader.last_verified_codex = Some(PathBuf::from("known.jsonl"));
-    reader.watch_first_writer(true, at);
+    reader.watch_first_writer(true, now, at);
     assert_eq!(reader.writer_retry_after(at), idle);
     assert!(written.text().is_empty());
 }
@@ -767,6 +831,7 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     reader.probed_output = Some(output);
     reader.probe = Some(ConversationProbe { output, result });
     reader.probe_finished = Some(output);
+    reader.waiting_for_writer = Some(output);
     let dir = unique_temp_dir("previous-conversation");
     let previous = dir.join("previous.jsonl");
     fs::write(&previous, "{}\n").unwrap();
@@ -776,6 +841,7 @@ fn a_new_conversation_cannot_inherit_a_verified_writer_or_its_pending_probe() {
     reader.set_native_id(Some("second"));
     assert!(reader.tree_path.is_none() && reader.last_verified_codex.is_none());
     assert!(reader.probe.is_none() && reader.probe_finished.is_none());
+    assert!(reader.waiting_for_writer.is_none());
     assert!(reader.probed_output.is_none() && reader.last.is_none());
 }
 
@@ -923,5 +989,212 @@ fn a_rollout_check_rejects_an_old_worker_after_changing_files_or_appending() {
     assert!(matches!(
         validation.completed(&a, &wake),
         CompletedTurnRead::NotCompleted
+    ));
+}
+
+#[test]
+fn two_writable_codex_roots_are_ambiguous_even_when_one_is_newer() {
+    let dir = unique_temp_dir("active-roots");
+    let sessions = dir.join("sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let make = |name: &str, source: &str, time| {
+        let path = sessions.join(format!("rollout-{name}.jsonl"));
+        fs::write(&path, format!(r#"{{"type":"session_meta","payload":{{"source":"cli","thread_source":"{source}","cwd":"/app"}}}}"#)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(time))
+            .unwrap();
+        path.canonicalize().unwrap()
+    };
+    let primary = make("one", "user", 1);
+    let second = make("two", "user", 2);
+    let side = make("side", "tui_side_chat", 3);
+    let choose = |files| owned_conversation(files, ProviderKind::Codex, "/app");
+    assert_eq!(
+        choose(vec![primary.clone(), primary.clone(), side.clone()]),
+        Some(primary.clone())
+    );
+    assert_eq!(choose(vec![second, side, primary]), None);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
+    let dir = unique_temp_dir("router-drafts-and-stale-limit");
+    let mut retired = codex_account(
+        &format!("codex:managed:{}", "a".repeat(64)),
+        "Retired",
+        &dir,
+        true,
+    );
+    retired.config_dir = None;
+    assert_eq!(provider_config_dir(&retired, ProviderKind::Codex), None);
+    let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
+    let router = InputRouter::new(sink);
+    assert!(!router.has_draft());
+    router.forward(b"\x1b[A");
+    assert!(!router.has_draft(), "navigation keys draft nothing");
+    router.forward(b"draft text");
+    assert!(router.has_draft(), "printable input sets draft guard");
+    router.forward(b"\x03");
+    assert!(!router.has_draft(), "Ctrl+C clears draft guard");
+    router.forward(b"draft again");
+    assert!(router.has_draft());
+    router.forward(b"\x15");
+    assert!(!router.has_draft(), "Ctrl+U clears draft guard");
+    router.forward(b"final draft");
+    assert!(router.has_draft());
+    router.forward(b"\r");
+    assert!(!router.has_draft(), "submitting clears draft guard");
+
+    // Pre-existing UsageLimit at the tail of a resumed conversation is ignored at launch,
+    // while a newer UsageLimit written after launch is reported.
+    let sessions = dir.join("sessions/2026/12/12");
+    fs::create_dir_all(&sessions).unwrap();
+    let rollout =
+        sessions.join("rollout-2026-12-12T00-00-00-11111111-2222-4333-8444-000000000001.jsonl");
+    let cwd_str = dir.to_string_lossy().into_owned();
+    fs::write(
+        &rollout,
+        format!(
+            "{{\"timestamp\":\"2026-12-12T01:00:00.000Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"11111111-2222-4333-8444-000000000001\",\"cwd\":\"{cwd_str}\",\"source\":\"cli\"}}}}\n\
+             {{\"timestamp\":\"2026-12-12T01:00:05.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"limit\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}\n"
+        ),
+    )
+    .unwrap();
+    let initial_tail = read_tail(&rollout, DEFAULT_TAIL_BYTES).unwrap();
+    let initial_failure = parse_provider_failure(ProviderKind::Codex, &initial_tail).unwrap();
+    let started_after = UNIX_EPOCH + Duration::from_millis(initial_failure.at_ms + 1_000);
+    let (wake_tx, _wake_rx) = mpsc::channel();
+    let mut reader = FailureReader {
+        provider: ProviderKind::Codex,
+        child_pid: None,
+        config_dir: Some(dir.to_path_buf()),
+        agy_brain: None,
+        native_id: None,
+        wake_tx,
+        cwd: cwd_str.clone(),
+        started_at: started_after,
+        probed_output: None,
+        probe: None,
+        probe_finished: None,
+        waiting_for_writer: None,
+        tree_path: None,
+        last_verified_codex: None,
+        validation: RolloutValidation::default(),
+        last: None,
+    };
+    // An unnamed Claude log and an Antigravity log cannot start a walk.
+    reader.started_at = UNIX_EPOCH;
+    for other in [ProviderKind::Claude, ProviderKind::Antigravity] {
+        reader.provider = other;
+        assert!(reader.fresh_limit(initial_failure.clone(), 1024).is_none());
+    }
+    reader.provider = ProviderKind::Codex;
+    reader.started_at = started_after;
+    assert!(reader.fresh_limit(initial_failure.clone(), 1024).is_none());
+    let file = fs::File::options().write(true).open(&rollout).unwrap();
+    file.set_modified(started_after).unwrap();
+    drop(file);
+    assert_eq!(
+        reader.read_fresh_usage_limit(Instant::now()),
+        None,
+        "pre-existing UsageLimit from before launch must not trigger rotation"
+    );
+
+    // Append a new turn and a new UsageLimit stamped after `started_after`.
+    let mut append = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+    writeln!(
+        append,
+        "{{\"timestamp\":\"2026-12-12T01:00:10.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\"}}}}\n\
+         {{\"timestamp\":\"2026-12-12T01:00:12.000Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"last_agent_message\":null,\"error\":{{\"message\":\"limit\",\"codex_error_info\":\"usage_limit_exceeded\"}}}}}}"
+    )
+    .unwrap();
+    append
+        .set_modified(started_after + Duration::from_secs(5))
+        .unwrap();
+    drop(append);
+    let output = Instant::now();
+    // A completed process query is the only source of a Codex path.
+    reader.child_pid = Some(42);
+    let (tx, result) = mpsc::sync_channel(1);
+    tx.send(Some(rollout.clone())).unwrap();
+    reader.probe = Some(ConversationProbe { output, result });
+    let fresh = reader
+        .read_fresh_usage_limit(output)
+        .expect("fresh UsageLimit after launch must be reported");
+    let mut undated = fresh.clone();
+    undated.at_ms = 0;
+    assert!(reader.fresh_limit(undated, 1024).is_none());
+    assert_eq!(reader.active_path().as_deref(), Some(rollout.as_path()));
+    let (tx, result) = mpsc::sync_channel(1);
+    tx.send(None).unwrap();
+    reader.probe = Some(ConversationProbe { output, result });
+    assert!(reader.read_fresh_usage_limit(output).is_none());
+    assert!(
+        reader.active_path().is_none(),
+        "lost ownership invalidates the cached file"
+    );
+    reader.child_pid = None;
+    assert_ne!(fresh.id, initial_failure.id);
+    assert_eq!(fresh.kind, FailureKind::UsageLimit);
+    assert_eq!(
+        reader.resolve_path(Instant::now()),
+        None,
+        "a profile directory does not prove that this client owns the recording"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn agy_brain_dir_never_falls_through_from_custom_config_dir() {
+    let mut custom = claude_account(
+        "agy:isolated",
+        Path::new("/tmp/vapor-isolated-agy"),
+        AccountReadiness::Ready,
+    );
+    custom.provider = ProviderKind::Antigravity;
+    assert_eq!(agy_brain_dir(&custom), None);
+
+    let mut standard = claude_account(
+        "agy:standard",
+        Path::new("/Users/dev/.gemini/antigravity-cli"),
+        AccountReadiness::Ready,
+    );
+    standard.provider = ProviderKind::Antigravity;
+    assert_eq!(
+        agy_brain_dir(&standard),
+        Some(PathBuf::from("/Users/dev/.gemini/antigravity-cli/brain"))
+    );
+}
+
+#[test]
+fn codex_in_flight_probe_returns_pending_not_no_transcript() {
+    let output = Instant::now();
+    let (_tx, result) = mpsc::sync_channel::<Option<PathBuf>>(1);
+    let (wake_tx, _wake_rx) = mpsc::channel();
+    let mut reader = FailureReader {
+        provider: ProviderKind::Codex,
+        child_pid: Some(42),
+        config_dir: None,
+        agy_brain: None,
+        native_id: None,
+        wake_tx,
+        cwd: "/Users/dev/src/vapor".into(),
+        started_at: UNIX_EPOCH,
+        probed_output: Some(output),
+        probe: Some(ConversationProbe { output, result }),
+        probe_finished: Some(output),
+        waiting_for_writer: None,
+        tree_path: None,
+        last_verified_codex: Some(PathBuf::from("/Users/dev/stale-rollout.jsonl")),
+        validation: RolloutValidation::default(),
+        last: None,
+    };
+    assert!(matches!(
+        reader.read_completed_turn(output),
+        CompletedTurnRead::Pending
     ));
 }

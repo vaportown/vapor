@@ -373,7 +373,7 @@
     },
     "health.recovery-match-shortened-answer": {
       "path": "crates/vapor-providers/src/completed_turn/antigravity.rs",
-      "before": "!text.starts_with(prefix)",
+      "before": "!candidate.starts_with(prefix)",
       "after": "false",
       "expect": ["health.recovery"],
       "expectBroken": []

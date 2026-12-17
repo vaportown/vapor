@@ -38,13 +38,31 @@ impl FailureReader {
     // can open its first log, finish and close it within that interval.
     // Only accelerate discovery for an outstanding submission, and only
     // until the first verified writer. Never reset the clock on a redraw.
-    pub(super) fn watch_first_writer(&mut self, submitted: bool, now: Instant) {
-        if submitted && self.provider == ProviderKind::Codex && self.last_verified_codex.is_none() {
-            self.waiting_for_writer.get_or_insert(now);
-        } else {
+    pub(super) fn watch_first_writer(&mut self, submitted: bool, output: Instant, now: Instant) {
+        if !submitted || self.provider != ProviderKind::Codex || self.last_verified_codex.is_some()
+        {
             self.waiting_for_writer = None;
+            return;
+        }
+        let started = *self.waiting_for_writer.get_or_insert(now);
+        // A spinner can confirm delivery before the log opens. Look for
+        // the writer even while the screen is busy. Reuse the same single
+        // in-flight probe and discard results from superseded frames.
+        let current_probe = self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.output == output);
+        if current_probe
+            || (now.saturating_duration_since(started) < Self::WRITER_WINDOW
+                && self.probe_finished.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= self.writer_retry_after(now)
+                }))
+        {
+            let _ = self.conversation_for_completed_turn(output);
         }
     }
+
+    const WRITER_WINDOW: Duration = Duration::from_secs(120);
 
     pub(super) fn writer_retry_after(&self, now: Instant) -> Duration {
         if self.last_verified_codex.is_none()
@@ -54,7 +72,7 @@ impl FailureReader {
             if elapsed < Duration::from_secs(12) {
                 return Duration::from_millis(200);
             }
-            if elapsed < Duration::from_secs(120) {
+            if elapsed < Self::WRITER_WINDOW {
                 return Duration::from_secs(1);
             }
         }

@@ -1039,6 +1039,10 @@ exit 8
         antigravity_quota_to_codex(AgyTurn::Completed, b"");
     }
 
+    fn real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final() {
+        antigravity_quota_to_codex(AgyTurn::QuotaAfterShortAnswer, b"");
+    }
+
     fn real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it() {
         antigravity_quota_to_codex(AgyTurn::ShortAnswer, b"");
     }
@@ -1105,6 +1109,7 @@ exit 8
         RecapOnly,
         Completed,
         ShortAnswer,
+        QuotaAfterShortAnswer,
         InputAtNotice,
         WrongProfile,
         Progress,
@@ -1159,6 +1164,7 @@ exit 8
                 turn,
                 AgyTurn::Completed
                     | AgyTurn::ShortAnswer
+                    | AgyTurn::QuotaAfterShortAnswer
                     | AgyTurn::WrongProfile
                     | AgyTurn::Progress
             ) {
@@ -1174,17 +1180,24 @@ exit 8
         } else {
             String::new()
         };
-        let clipped = if matches!(turn, AgyTurn::ShortAnswer) {
+        let clipped = if matches!(turn, AgyTurn::ShortAnswer | AgyTurn::QuotaAfterShortAnswer) {
             r#","truncated_fields":["content"]"#
         } else {
             ""
+        };
+        let quota = if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
+            format!(
+                "\nprintf '{{\"step_index\":2,\"created_at\":\"%s\",\"type\":\"ERROR_MESSAGE\",\"source\":\"SYSTEM\",\"status\":\"DONE\",\"error\":\"quota exceeded\"}}\\n' \"$({STAMP})\" >&3"
+            )
+        } else {
+            String::new()
         };
         let log = if late || writer.is_empty() {
             String::new()
         } else {
             format!(
                 "{writer}\n\
-                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"{clipped}}}\\n' \"$({STAMP})\" >&3"
+                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"{clipped}}}\\n' \"$({STAMP})\" >&3{quota}"
             )
         };
         // The first replacement asks the original to record progress and
@@ -6781,6 +6794,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_codex_warning_keeps_the_session_goal_after_a_shorter_request() {
+        check_warning_recap(Replacement::LongGoal);
+    }
+
+    fn real_pty_codex_warning_skips_review_if_the_goal_would_be_clipped() {
+        check_warning_recap(Replacement::HugeGoal);
+    }
+
     fn real_pty_codex_warning_keeps_a_question_in_the_middle_of_the_answer() {
         check_warning_recap(Replacement::LongAnswer);
     }
@@ -6970,6 +6991,8 @@ exit 0
         Ready,
         LongAnswer,
         OverBudget,
+        LongGoal,
+        HugeGoal,
         AnsweredForm,
         NativeForm,
         WideForm,
@@ -7026,6 +7049,8 @@ exit 0
             Replacement::Ready
                 | Replacement::LongAnswer
                 | Replacement::OverBudget
+                | Replacement::LongGoal
+                | Replacement::HugeGoal
                 | Replacement::LateAfterSpinner
                 | Replacement::AnsweredForm
                 | Replacement::NativeForm
@@ -7053,10 +7078,24 @@ exit 0
         let echo = question || matches!(replacement, Replacement::EchoAfterTool);
         let tool = large_last || echo || matches!(replacement, Replacement::CommentaryAfterTool);
         let partial = dated || tool || matches!(replacement, Replacement::PartialReply);
-        let over_budget = matches!(replacement, Replacement::OverBudget);
-        let long_answer = over_budget || matches!(replacement, Replacement::LongAnswer);
-        let recap_only =
-            answered || unverified || (partial && !dated) || early_refusal || long_answer;
+        let over_budget = matches!(replacement, Replacement::OverBudget | Replacement::HugeGoal);
+        let long_answer = matches!(
+            replacement,
+            Replacement::OverBudget | Replacement::LongAnswer
+        );
+        let goal =
+            matches!(replacement, Replacement::LongGoal | Replacement::HugeGoal).then(|| {
+                format!(
+                    "Check our builds. {} May I buy another runner? Wait for approval.",
+                    "keep ".repeat(if over_budget { 3820 } else { 410 })
+                )
+            });
+        let recap_only = answered
+            || unverified
+            || (partial && !dated)
+            || early_refusal
+            || long_answer
+            || goal.is_some();
         let original = if long_answer {
             format!(
                 "First build passed. {} May I buy another runner? {} Second build pending.",
@@ -7451,6 +7490,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
         config.pace = fast_pace();
+        config.initial_prompt.clone_from(&goal);
         if after_idle {
             // Exercise the ordinary idle delay with a shorter client lifetime.
             config.pace.idle_recheck = Duration::from_secs(20);
@@ -7666,6 +7706,13 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
             return;
         }
         assert_eq!(prompts.len(), 1);
+        if let Some(goal) = goal {
+            let (_, data) = prompts[0].split_once("\nDATA:\n").unwrap();
+            let input: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(input["user_prompt"], "Check both builds.");
+            assert_eq!(input["task"], goal);
+            return;
+        }
         if long_answer {
             assert!(prompts[0].contains(&original));
             assert!(received.contains("Stop after the recap."));
@@ -7930,6 +7977,8 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
+        real_pty_codex_warning_keeps_the_session_goal_after_a_shorter_request,
+        real_pty_codex_warning_skips_review_if_the_goal_would_be_clipped,
         real_pty_codex_warning_keeps_a_question_in_the_middle_of_the_answer,
         real_pty_codex_warning_saves_the_answer_when_it_cannot_be_reviewed,
         real_pty_codex_warning_recaps_a_request_with_two_answered_questions,
@@ -8027,6 +8076,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
         real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it,
+        real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
         real_pty_antigravity_quota_preserves_a_draft_before_the_editor_echoes_it,
         real_pty_antigravity_quota_preserves_an_open_paste_before_the_first_character,
         real_pty_antigravity_quota_leaves_a_submitted_command_with_the_original,

@@ -249,7 +249,14 @@ impl AutoFollowup {
         self.pending_paste.is_some() && !self.awaiting_receipt()
     }
 
-    pub(crate) fn awaiting_receipt(&self) -> bool {
+    /// Includes the grace period while this draft still owns the editor.
+    pub(crate) fn submitted(&self) -> bool {
+        self.pending_paste
+            .as_ref()
+            .is_some_and(|paste| matches!(paste.step, PasteStep::Started { .. }))
+    }
+
+    fn awaiting_receipt(&self) -> bool {
         self.pending_paste
             .as_ref()
             .is_some_and(|paste| matches!(paste.step, PasteStep::Started { until: None, .. }))
@@ -1705,6 +1712,7 @@ mod tests {
         );
         assert_eq!(bytes, line.as_bytes());
         assert!(af.typing());
+        assert!(!af.submitted());
 
         // Same screen epoch cannot send Enter even after enter_delay.
         f.seen.now = t0 + Duration::from_millis(40);
@@ -1736,6 +1744,8 @@ mod tests {
             FollowupAction::Enter
         );
 
+        assert!(af.submitted());
+        assert!(af.typing());
         (af, f, turn, line)
     }
 
@@ -1752,7 +1762,9 @@ mod tests {
     ) {
         let modes = TermModes::default();
         let facts = sample_facts();
-        // Client starts working -> clears typing state and keeps streak = 1.
+        // A spinner can confirm only during the grace period. After that,
+        // confirmation still needs a matching entry in the transcript.
+        let overdue = af.awaiting_receipt();
         f.seen.working = true;
         assert_eq!(
             tick_turn(
@@ -1767,6 +1779,7 @@ mod tests {
         );
         assert!(!af.typing());
         assert_eq!(af.consecutive_sent(), 1);
+        assert_eq!(af.submitted(), overdue);
 
         // Returning to idle on the same turn-1 NEVER evaluates or pastes it again.
         f.seen.working = false;
@@ -2390,6 +2403,8 @@ mod tests {
                 FollowupAction::Nothing
             );
             assert!(af.awaiting_receipt());
+            assert!(af.submitted());
+            assert!(!af.typing());
             f.seen.now += Duration::from_secs(1);
             f.seen.now_ms += 1_000;
             let mut reply =
@@ -2415,6 +2430,9 @@ mod tests {
                 FollowupAction::Nothing
             );
             assert_eq!(af.turn_seen, matches!(case, "exact" | "question"), "{case}");
+            if case == "exact" {
+                assert!(!af.submitted());
+            }
             assert_eq!(af.consecutive_sent(), 1);
             assert!(!af.typing());
             if case == "question" {

@@ -1,0 +1,306 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Public previews, private full logs and evidence of a finished reply.
+
+use super::*;
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn an_antigravity_answer_in_the_launch_second_can_prevent_replay_only() {
+    let path = std::env::temp_dir().join(format!("vapor-time-{}.jsonl", rand::random::<u64>()));
+    fs::File::create_new(&path).unwrap();
+    let base = record_ms(&json!("2026-12-13T01:00:03Z")).unwrap();
+    for (stamp, first, last) in [
+        ("03Z", 0, 999),
+        ("03.2Z", 200, 299),
+        ("03.23Z", 230, 239),
+        ("03.234Z", 234, 234),
+    ] {
+        let reply = json!({"step_index":1,"created_at":format!("2026-12-13T01:00:{stamp}"),
+            "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Finished."});
+        fs::write(&path, lines(&[reply])).unwrap();
+        assert_eq!(
+            antigravity_last_possible_answer_ms(&path),
+            Some(base + last)
+        );
+        let turn = read_completed_turn(ProviderKind::Antigravity, &path).unwrap();
+        assert_eq!(turn.at_ms, base + first);
+    }
+    fs::remove_file(path).unwrap();
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_native_antigravity_limit_can_follow_an_answer_but_cannot_complete_it() {
+    let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("transcript.jsonl");
+    let mut answer = json!({"step_index":1,"created_at":"2026-12-13T01:00:03.001Z",
+        "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Finished."});
+    let quota =
+        json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"quota exceeded"});
+    let checkpoint = json!({"type":"CHECKPOINT","source":"SYSTEM","status":"DONE"});
+    for shortened in [false, true] {
+        if shortened {
+            answer["truncated_fields"] = json!(["content"]);
+        }
+        for after in [
+            vec![quota.clone()],
+            vec![quota.clone(), checkpoint.clone(), quota.clone()],
+        ] {
+            let mut rows = vec![answer.clone()];
+            rows.extend(after);
+            fs::write(&path, lines(&rows)).unwrap();
+            assert_eq!(
+                antigravity_last_possible_answer_ms(&path),
+                record_ms(&answer["created_at"])
+            );
+            assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        }
+        for unfinished in [
+            json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Also test."}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","tool_calls":[{"name":"build"}]}),
+            json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"RUNNING","content":"Working."}),
+            json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"ask for permission"}),
+            json!({"type":"ERROR_MESSAGE","source":"MODEL","status":"DONE","error":"quota exceeded"}),
+            json!({"type":"GENERIC","source":"MODEL"}),
+            json!({"type":"UNKNOWN"}),
+        ] {
+            fs::write(
+                &path,
+                lines(&[answer.clone(), unfinished.clone(), quota.clone()]),
+            )
+            .unwrap();
+            assert!(
+                antigravity_last_possible_answer_ms(&path).is_none(),
+                "{unfinished}"
+            );
+        }
+        fs::write(&path, format!("{answer}\n{{\n{quota}\n")).unwrap();
+        assert!(antigravity_last_possible_answer_ms(&path).is_none());
+    }
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn the_full_antigravity_log_can_invalidate_a_stale_compact_answer() {
+    let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("transcript.jsonl");
+    let sibling = dir.join("transcript_full.jsonl");
+    let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":3,"created_at":"2026-12-13T01:00:01Z","content":"Run tests."});
+    let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Passed. More work remains."});
+    let mut preview = answer.clone();
+    preview["content"] = json!("Passed.");
+    preview["truncated_fields"] = json!(["content"]);
+    for reply in [&preview, &answer] {
+        let compact = lines(&[user.clone(), reply.clone()]);
+        fs::write(&path, &compact).unwrap();
+        let checkpoint =
+            json!({"step_index":5,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE"});
+        fs::write(
+            &sibling,
+            lines(&[user.clone(), answer.clone(), checkpoint.clone()]),
+        )
+        .unwrap();
+        assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_some());
+        fs::write(&path, compact.trim_end()).unwrap();
+        assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        fs::write(&path, lines(std::slice::from_ref(reply))).unwrap();
+        assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        fs::write(&path, &compact).unwrap();
+        for next in [
+            json!({"step_index":5,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","error":"failure"}),
+            json!({"step_index":5,"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","tool_calls":[{"name":"build"}]}),
+            json!({"step_index":5,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Wait for me."}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","source":"MODEL","tool_calls":[{"name":"build"}]}),
+            json!({"step_index":5,"type":"ERROR_MESSAGE","source":"SYSTEM","error":"quota exceeded","status":"DONE"}),
+            json!({"step_index":5,"type":"UNKNOWN"}),
+            json!({"type":"USER_INPUT","content":"Stop."}),
+            json!({"step_index":1,"type":"USER_INPUT","created_at":"2026-12-13T01:00:03Z","content":"Stop."}),
+        ] {
+            let full = lines(&[
+                user.clone(),
+                answer.clone(),
+                next.clone(),
+                checkpoint.clone(),
+            ]);
+            fs::write(&sibling, &full).unwrap();
+            assert!(
+                antigravity_completed_turn(&compact, Some(&full)).is_none(),
+                "{next}"
+            );
+            assert!(
+                read_completed_turn(ProviderKind::Antigravity, &path).is_none(),
+                "{next}"
+            );
+        }
+        for partial in [
+            String::new(),
+            format!("{user}\n{answer}"),
+            format!("{answer}\n{{"),
+        ] {
+            fs::write(&sibling, &partial).unwrap();
+            assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+        }
+    }
+    fs::remove_file(sibling).unwrap();
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_wide_antigravity_result_cannot_hide_the_request_or_replay_the_answer() {
+    let dir = std::env::temp_dir().join(format!("vapor-agy-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("transcript.jsonl");
+    let sibling = dir.join("transcript_full.jsonl");
+    let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":1,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Do not publish."});
+    let mut preview = user.clone();
+    preview["content"] = json!("Build it.");
+    preview["truncated_fields"] = json!(["content"]);
+    let reply = json!({"step_index":3,"created_at":"2026-12-13T01:00:03Z",
+        "type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"May I publish?"});
+    let tool = |size| json!({"type":"GENERIC","step_index":2,"content":"x".repeat(size)});
+    for size in [DEFAULT_TAIL_BYTES + 32, EXPANDED_TAIL_BYTES + 32] {
+        let work = tool(size);
+        fs::write(
+            &sibling,
+            lines(&[user.clone(), work.clone(), reply.clone()]),
+        )
+        .unwrap();
+        for input in [&user, &preview] {
+            fs::write(&path, lines(&[input.clone(), work.clone(), reply.clone()])).unwrap();
+            assert!(antigravity_last_possible_answer_ms(&path).is_some());
+            let found = read_completed_turn(ProviderKind::Antigravity, &path);
+            if size < EXPANDED_TAIL_BYTES {
+                assert_eq!(
+                    found.unwrap().user_prompt.as_deref(),
+                    user["content"].as_str()
+                );
+            } else {
+                assert!(found.is_none(), "The request did not fit.");
+            }
+        }
+    }
+    // Even when the short file fits, a tool result in the full
+    // transcript can put a request outside the safe read.
+    fs::write(&path, lines(&[preview, reply.clone()])).unwrap();
+    assert!(read_completed_turn(ProviderKind::Antigravity, &path).is_none());
+    fs::write(
+        &sibling,
+        lines(&[user, tool(DEFAULT_TAIL_BYTES + 32), reply]),
+    )
+    .unwrap();
+    let turn = read_completed_turn(ProviderKind::Antigravity, &path).unwrap();
+    assert_eq!(
+        turn.user_prompt.as_deref(),
+        Some("Build it. Do not publish.")
+    );
+    fs::remove_file(path).unwrap();
+    fs::remove_file(sibling).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+// spec[verify session.rotation.at-limit]
+#[test]
+fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
+    let user = json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "step_index":3,"created_at":"2026-12-13T01:00:01Z","content":"Build it. Wait for me before publishing."});
+    let answer = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+        "step_index":4,"created_at":"2026-12-13T01:00:02Z","content":"Build passed. May I publish?"});
+    let short = |row: &Value, preview: &str| {
+        let mut row = row.clone();
+        row["truncated_fields"] = json!(["content"]);
+        row["content"] = json!(preview);
+        row
+    };
+    let prompt = short(&user, "Build it.");
+    let result = short(&answer, "Build passed.");
+    for compact in [
+        lines(&[prompt.clone(), answer.clone()]),
+        lines(&[user.clone(), result.clone()]),
+        lines(&[prompt.clone(), result.clone()]),
+    ] {
+        assert!(antigravity_completed_turn(&compact, None).is_none());
+        let full = lines(&[user.clone(), answer.clone()]);
+        let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
+        assert_eq!(turn.user_prompt.as_deref(), user["content"].as_str());
+        assert_eq!(turn.assistant_response, answer["content"]);
+    }
+    let compact = lines(&[user.clone(), result]);
+    for (key, value) in [
+        ("step_index", json!(1)),
+        ("source", json!("USER")),
+        ("type", json!("OTHER")),
+        ("created_at", json!("2026-12-13T00:59:59Z")),
+        ("status", json!("RUNNING")),
+        ("error", json!("stopped")),
+        ("tool_calls", json!([{"name":"pending"}])),
+        ("function_calls", json!({"name":"tool"})),
+        ("truncated_fields", json!(["content"])),
+        ("content", json!(" ")),
+        ("content", json!("A different answer.")),
+    ] {
+        let mut altered = answer.clone();
+        altered[key] = value;
+        assert!(
+            antigravity_completed_turn(&compact, Some(&lines(&[altered]))).is_none(),
+            "{key}"
+        );
+    }
+    let partial = format!("{answer}\n{{");
+    assert!(antigravity_completed_turn(&compact, Some(&partial)).is_none());
+    let mut conflict = answer.clone();
+    conflict["content"] = json!("Build passed. Other result.");
+    for rows in [
+        [answer.clone(), conflict.clone()],
+        [conflict, answer.clone()],
+    ] {
+        assert!(antigravity_completed_turn(&compact, Some(&lines(&rows))).is_none());
+    }
+    let mut blank = user.clone();
+    blank["source"] = json!("UNKNOWN");
+    assert!(
+        antigravity_completed_turn(&lines(&[user.clone(), blank.clone(), answer.clone()]), None)
+            .is_none()
+    );
+    blank = user.clone();
+    blank["content"] = json!("");
+    let mixed = lines(&[user, blank, answer]);
+    assert!(antigravity_completed_turn(&mixed, None).is_none());
+}
+
+#[test]
+fn antigravity_completed_turn_recovers_truncated_content_and_skips_checkpoints() {
+    let compact = lines(&[
+        json!({"step_index":1,"created_at":"2026-12-15T10:00:00Z","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Finish steps 1 through 3."}),
+        json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done...[truncated]","truncated_fields":["content"]}),
+        json!({"step_index":3,"created_at":"2026-12-15T10:00:11Z","type":"CHECKPOINT","source":"SYSTEM","status":"DONE"}),
+    ]);
+    let full = lines(&[
+        json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"}),
+    ]);
+    let turn = antigravity_completed_turn(&compact, Some(&full)).unwrap();
+    assert_eq!(
+        turn.user_prompt.as_deref(),
+        Some("Finish steps 1 through 3.")
+    );
+    assert_eq!(
+        turn.assistant_response,
+        "Step 1 done. Remaining: steps 2 and 3. Would you like me to continue?"
+    );
+
+    // Final step with tool_calls is still running a tool -> None.
+    let with_tools = lines(&[
+        json!({"step_index":2,"created_at":"2026-12-15T10:00:10Z","type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Running cargo test","tool_calls":[{"name":"run_command"}]}),
+    ]);
+    assert_eq!(antigravity_completed_turn(&with_tools, None), None);
+}
