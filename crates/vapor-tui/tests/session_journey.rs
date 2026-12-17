@@ -2684,6 +2684,38 @@ fn native_apps_share_a_design_between_devices() {
         pinned.contains("Books") && pinned.contains("Private title"),
         "{pinned}"
     );
+
+    // spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
+    conversation.handle_key(Char('n'));
+    type_line(
+        &mut conversation,
+        "Field notes on shorebirds and nesting sites along the north shore during the autumn migration, survey 19",
+    );
+    conversation.handle_key(Char('d'));
+    let removal = support::sized_surface(30, 5, "apps-remove.svg", |frame| {
+        ui::draw_frame(frame, &conversation)
+    });
+    assert!(
+        removal.contains("Field notes") && !removal.contains("19") && removal.contains("Scroll"),
+        "{removal}"
+    );
+    conversation.handle_key(Enter);
+    conversation.wait_for_apps();
+    conversation.handle_key(KeyCode::End);
+    let last = support::sized_surface(30, 5, "apps-remove-end.svg", |frame| {
+        ui::draw_frame(frame, &conversation)
+    });
+    assert!(
+        last.contains("19") && last.contains("y Remove item") && last.contains("Esc Back"),
+        "{last}"
+    );
+    conversation.handle_key(KeyCode::Esc);
+    conversation.handle_key(Enter);
+    let reopened = session_frame(&conversation);
+    assert!(
+        reopened.contains("Edit item") && reopened.contains("survey 19"),
+        "{reopened}"
+    );
 }
 
 // spec[verify session.timeline.chapter-reader]

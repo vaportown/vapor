@@ -1178,8 +1178,12 @@ fn workspace_actions(state: &TuiState, can_reset: bool, width: u16) -> Vec<&'sta
         WorkspaceTab::Plugins if state.workspace_page.is_some() => {
             keys.extend(["Esc pages", "j/k scroll"]);
         }
-        WorkspaceTab::Plugins if state.lifecycle_focused && !state.plugins.is_empty() => {
-            keys.extend(["Tab pages", "j/k scroll"]);
+        WorkspaceTab::Plugins if state.lifecycle_active() => {
+            if state.workspace_pages.is_empty() {
+                keys.extend([scroll_hint(width), "4 refresh"]);
+            } else {
+                keys.extend(["Tab pages", scroll_hint(width)]);
+            }
         }
         WorkspaceTab::Plugins if !state.workspace_pages.is_empty() => {
             if !state.plugins.is_empty() {

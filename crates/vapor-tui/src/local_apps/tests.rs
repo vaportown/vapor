@@ -196,6 +196,10 @@ fn layout_groups_and_edits_its_key_even_when_the_design_has_no_fields() {
 
 fn click(state: &mut TuiState, label: &str) {
     let screen = frame(state, 30, 22);
+    click_label(state, &screen, label);
+}
+
+fn click_label(state: &mut TuiState, screen: &str, label: &str) {
     let (row, column) = screen
         .lines()
         .enumerate()
@@ -347,6 +351,58 @@ fn only_a_local_person_can_open_apps_and_typing_does_not_send_session_keys() {
     click(&mut state, "Esc Back");
     click(&mut state, "Esc Back");
     assert!(state.showing_sessions());
+}
+
+// spec[verify ui.terminal.reflow] spec[verify ui.action.gesture]
+#[test]
+fn removal_prompts_scroll_without_changing_or_confirming_the_target() {
+    let folder = folder();
+    let mut t = open(folder.path(), "local");
+    keys(&mut t, &[Char('n')]);
+    enter(&mut t, &format!("Field {} Z", "界".repeat(72)));
+    keys(&mut t, &[Char('n')]);
+    enter(&mut t, &format!("Tides {} Z", "潮".repeat(112)));
+
+    for (prefix, suffix, action) in [
+        ("Tides", "app?", "y Remove item"),
+        ("Field", "device?", "y Remove app"),
+    ] {
+        let list = frame(&t, 30, 7);
+        keys(&mut t, &[Char('d')]);
+        let top = frame(&t, 30, 7);
+        assert!(top.contains(prefix) && !top.contains('Z'), "{top}");
+        assert!(top.contains(action) && top.contains("Esc Back"), "{top}");
+        wheel(&mut t, MouseEventKind::ScrollDown);
+        let second = frame(&t, 30, 7);
+        assert!(!second.contains(prefix), "{second}");
+        keys(&mut t, &[Key::Up]);
+        assert_eq!(frame(&t, 30, 7), top);
+        click_label(&mut t, &top, "Scroll");
+        assert_eq!(frame(&t, 30, 7), second);
+        keys(&mut t, &[Key::PageDown, Enter]);
+        let end = frame(&t, 30, 7);
+        assert!(end.contains('Z') && end.contains(suffix), "{end}");
+        keys(&mut t, &[Key::Home]);
+        assert_eq!(frame(&t, 30, 7), top);
+        keys(&mut t, &[Key::End]);
+        assert_eq!(frame(&t, 30, 7), end);
+        let wide = frame(&t, 80, 18);
+        assert!(wide.contains(prefix) && wide.contains(suffix), "{wide}");
+        assert!(!wide.contains("Scroll"), "{wide}");
+        assert_eq!(frame(&t, 30, 7), top);
+        keys(&mut t, &[Key::End, Esc]);
+        assert_eq!(frame(&t, 30, 7), list);
+        keys(&mut t, &[Char('d')]);
+        assert_eq!(frame(&t, 30, 7), top);
+        keys(&mut t, &[Key::End]);
+        let end = frame(&t, 30, 7);
+        click_label(&mut t, &end, action);
+        if prefix == "Tides" {
+            assert!(app(&t).items.is_empty());
+            keys(&mut t, &[Esc]);
+        }
+    }
+    assert!(t.apps.as_ref().unwrap().library.is_empty());
 }
 
 #[test]

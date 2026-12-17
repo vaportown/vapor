@@ -15,6 +15,8 @@ pub struct DigestSource {
     pub turn: u64,
     pub previous_exchange_id: Option<String>,
     pub member_exchange_ids: Vec<String>,
+    /// Only an automatic status receipt can exceed the text selection limit.
+    pub local_status: Option<&'static str>,
     pub started_at_secs: u64,
     pub project: Option<String>,
 }
@@ -92,6 +94,20 @@ fn next_revision(conn: &SqliteConn) -> Result<u64, String> {
 }
 
 fn validate_source(s: &DigestSource) -> Result<(), SearchError> {
+    // Codex can group follow-up prompts under one native turn. A local
+    // receipt needs every ID for withdrawal but never grants a text read.
+    let status = s.local_status.is_some();
+    let limit = if status && s.session_id.starts_with("codex:") {
+        2048
+    } else {
+        32
+    };
+    if s.member_exchange_ids.len() > limit
+        || s.local_status
+            .is_some_and(vapor_proto::chapters::has_original)
+    {
+        return Err(invalid("Invalid digest source"));
+    }
     let unique: std::collections::HashSet<_> = s.member_exchange_ids.iter().collect();
     if !valid_session(&s.session_id)
         || !valid_exchange(&s.exchange_id)
@@ -109,7 +125,6 @@ fn validate_source(s: &DigestSource) -> Result<(), SearchError> {
             .as_deref()
             .is_some_and(|id| !valid_exchange(id))
         || s.member_exchange_ids.is_empty()
-        || s.member_exchange_ids.len() > 32
         || unique.len() != s.member_exchange_ids.len()
         || s.member_exchange_ids.first() != Some(&s.exchange_id)
         || s.member_exchange_ids.iter().any(|id| !valid_exchange(id))
@@ -394,7 +409,9 @@ impl SearchIndex {
                 && title.trim().to_lowercase() != turn.trim().to_lowercase()
         };
         // The published Trail chapter reader accepts these scalar limits.
-        if (s.turn == 1 && digest.finalized.is_some())
+        if ((s.turn == 1 || s.local_status.is_some()) && digest.finalized.is_some())
+            || s.local_status
+                .is_some_and(|label| digest.short_turn != label)
             || !admissible(&digest.short_turn, 512)
             || !valid_pair(&digest.chapter)
             || !distinct(
@@ -628,6 +645,7 @@ mod tests {
             turn,
             previous_exchange_id: turn.checked_sub(1).filter(|n| *n > 0).map(id),
             member_exchange_ids: vec![id(turn)],
+            local_status: None,
             started_at_secs: turn,
             project: Some("example".to_string()),
         }
@@ -952,6 +970,66 @@ mod tests {
         let lane = db.digest_lane(HOST, SESSION).unwrap().unwrap();
         assert_eq!(lane[0].short_turn, turn);
         assert_eq!(lane[0].chapter_so_far, chapter);
+    }
+
+    #[test]
+    fn local_status_members_allow_no_content_and_keep_every_withdrawal() {
+        use vapor_proto::chapters::{FAILED_TURN, OVERSIZED_TURN};
+        let db = SearchIndex::open_in_memory().unwrap();
+        let mut first = source(1);
+        // Keep exchange 2 free for the next turn.
+        first.member_exchange_ids.extend((3..=33).map(id));
+        assert!(validate_source(&first).is_ok());
+        first.member_exchange_ids.push(id(34));
+        assert!(validate_source(&first).is_err());
+        first.local_status = Some("An unverified status");
+        assert!(validate_source(&first).is_err());
+        first.local_status = Some(OVERSIZED_TURN);
+        assert!(validate_source(&first).is_ok());
+        first.member_exchange_ids.extend((35..=2049).map(id));
+        assert_eq!(first.member_exchange_ids.len(), 2048);
+        first.member_exchange_ids.push(id(2050));
+        assert!(db.prepare_digest(HOST, &first).is_err());
+        first.member_exchange_ids.pop();
+        let mut duplicate = first.clone();
+        duplicate.member_exchange_ids[2047] = id(1);
+        assert!(validate_source(&duplicate).is_err());
+        let mut foreign = first.clone();
+        foreign.session_id = format!("claude:{:024x}", 11);
+        assert!(validate_source(&foreign).is_err());
+        let (generation, prev, _, _) = ready(&db, &first);
+        for wrong in ["Do not publish", FAILED_TURN] {
+            assert!(
+                db.commit_digest(
+                    HOST,
+                    &first,
+                    generation,
+                    prev,
+                    text(wrong, "Summary pending")
+                )
+                .is_err()
+            );
+        }
+        publish(&db, &first, true, OVERSIZED_TURN, "Summary pending");
+        publish(&db, &source(2), false, "Finished", "Result available");
+        assert_eq!(db.digest_lane(HOST, SESSION).unwrap().unwrap().len(), 2);
+        assert!(
+            apply(
+                &db,
+                Change::Suppress {
+                    exchange_id: id(2049)
+                }
+            ) > 0
+        );
+        assert!(matches!(
+            db.prepare_digest(HOST, &first).unwrap(),
+            DigestState::Withheld
+        ));
+        assert!(
+            db.digest_lane(HOST, SESSION)
+                .unwrap()
+                .is_none_or(|rows| rows.is_empty())
+        );
     }
 
     #[test]

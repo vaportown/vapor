@@ -1001,6 +1001,7 @@ mod tests {
             turn: 1,
             previous_exchange_id: None,
             member_exchange_ids: vec![],
+            local_status: None,
             started_at_secs: 0,
             project: None,
         };
@@ -1229,6 +1230,7 @@ mod tests {
             turn: 1,
             previous_exchange_id: None,
             member_exchange_ids: vec![],
+            local_status: None,
             started_at_secs: 0,
             project: None,
         };

@@ -646,10 +646,9 @@ fn a_mission_wheel_stays_on_the_painted_list_and_opens_only_the_clicked_revision
     );
 }
 
-#[test]
-fn plugin_readers_and_lifecycle_rows_scroll_independently() {
+fn plugins(count: usize) -> TuiState {
     let mut s = state('4');
-    for i in 1..=32 {
+    for i in 1..=count {
         s.workspace_pages.push(vapor_proto::WorkspacePage {
             id: format!("page-{i}"),
             title: format!("Page {i:02}"),
@@ -657,6 +656,76 @@ fn plugin_readers_and_lifecycle_rows_scroll_independently() {
         });
         s.plugins.push(serde_json::from_value(json!({"name":format!("Tool {i:02}"),"mode":"native","events":[],"capabilities":[],"command":[],"manifest_path":"","enabled":true})).unwrap());
     }
+    s
+}
+
+// spec[verify ui.focus.navigation]
+#[test]
+fn plugin_refresh_focuses_the_available_list_before_the_first_key() {
+    let mut s = plugins(100);
+    s.workspace_pages.clear();
+    let first = screen(&s, 54, 22);
+    assert!(
+        first.contains("› Tool 01") && first.contains("Tool 08"),
+        "{first}"
+    );
+    let y = first
+        .lines()
+        .position(|line| line.contains("Tool 01"))
+        .unwrap() as u16;
+    s.handle_mouse(mouse(Mouse::ScrollDown, 5, y));
+    let next = screen(&s, 54, 22);
+    assert!(
+        !next.contains("Tool 01") && next.contains("› Tool 02"),
+        "{next}"
+    );
+    s.handle_key(Key::End);
+    let end = screen(&s, 54, 22);
+    assert!(end.contains("› Tool 100"), "{end}");
+    s.plugins.truncate(3);
+    assert_eq!(s.handle_key(Key::Char('4')), Some(TuiAction::LoadPlugins));
+    let refreshed = screen(&s, 54, 22);
+    s.handle_key(Key::Up);
+    let hooks = checkpoint(&s, 54, "scroll-plugins-only.svg");
+    assert!(hooks.contains("› Tool 02"), "{hooks}");
+    assert!(refreshed.contains("› Tool 03"), "{refreshed}");
+    assert!(
+        hooks.contains("j/k scroll") && hooks.contains("4 refresh"),
+        "{hooks}"
+    );
+    assert!(!hooks.contains("Tab pages"));
+    s.handle_key(Key::Tab);
+    assert_eq!(s.handle_key(Key::Enter), None);
+    let compact = screen(&s, 30, 13);
+    assert!(
+        compact.contains("› Tool 02") && compact.contains("4 refresh"),
+        "{compact}"
+    );
+    s.handle_key(Key::PageDown);
+    assert!(screen(&s, 30, 13).contains("› Tool 03"));
+
+    let mut s = plugins(100);
+    screen(&s, 54, 22);
+    s.handle_key(Key::End);
+    s.handle_key(Key::Tab);
+    s.plugins.clear();
+    s.workspace_pages.truncate(3);
+    let pages = screen(&s, 54, 22);
+    assert!(
+        pages.contains("› Page 03") && pages.contains("Enter open"),
+        "{pages}"
+    );
+    assert!(!pages.contains("Tab plugins"));
+    s.handle_key(Key::Up);
+    assert_eq!(
+        s.handle_key(Key::Enter),
+        Some(TuiAction::OpenWorkspacePage(s.workspace_pages[1].clone()))
+    );
+}
+
+#[test]
+fn plugin_readers_and_lifecycle_rows_scroll_independently() {
+    let mut s = plugins(32);
     let screen1 = screen(&s, 54, 22);
     assert!(screen1.contains("Page 01") && screen1.contains("Tool 01"));
     s.handle_key(Key::End);
