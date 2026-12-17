@@ -123,6 +123,9 @@ In Auto, when Vapor chooses the permission mode for Claude Code or Antigravity, 
 Claude Code and Antigravity can ask Vapor for a decision through a [native hook](../crates/vapord/src/approvals.rs). When Vapor approves through a hook, `review_ms` runs from the time the host receives the request until it decides. `judge_ms` covers the judge call if Vapor made one. The hook replies directly to the client. An approval can therefore raise `approved` without adding a sample for `request_to_write_ms` or `acceptance_ms`.
 
 <!-- claim[health.native-approval] -->
+The service records native approvals in the background. At shutdown it gives pending measurements a shared 750 ms to finish. A crash or a longer delay can leave an approval out of the report.
+
+<!-- claim[health.native-approval] -->
 The judges share the time left after lookup and local review. Setting a longer timeout for a judge cannot extend the host's deadline. If the host has no decision after 55 seconds, it leaves the choice to you. Vapor counts the handoff when it sees the terminal menu. That menu can omit the reason for the handoff, so `causes` can have fewer entries than `reached_person`.
 
 | Field | Interval |

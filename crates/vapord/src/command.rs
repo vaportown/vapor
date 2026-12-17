@@ -742,6 +742,10 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         eprintln!("vapord: failed to persist state on shutdown: {err}");
     }
 
+    if !state.health_writes().drain().await {
+        eprintln!("vapord: some local health writes were still pending at shutdown");
+    }
+
     #[cfg(unix)]
     if let Some(path) = socket_cleanup_path {
         let _ = std::fs::remove_file(path);

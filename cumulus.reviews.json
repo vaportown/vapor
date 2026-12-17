@@ -193,9 +193,9 @@
   },
   "health.native-approval": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "vapord approvals.rs 9f57c26e on 062de4a2. Both synthetic clients approved by local rule and judge without a PTY write. With 80 seconds configured, each 62-second reply handed off at 55 seconds. Cancellation stopped the judge and each follow-up succeeded. The shared-deadline test bounded the third judge after two silent attempts.",
-    "fingerprint": "0072413aaf74c1ed7d9569bba7b33debc4fe51f43da33f674d9df0e8c886dcba"
+    "date": "2026-12-17",
+    "evidence": "The prior 9f57c26e hook exercise on 062de4a2 covered both clients, local rules, judge decisions, 62-second replies with an 80-second timeout, cancellation and a fresh request. I rechecked the unchanged deadline and shared-judge paths with the native hook, late result, cancellation and silent-judge tests. The endpoint credited one approval and no terminal timings. I repeated the consent case 512 times. With the sole worker busy, the queued write finished before drain returned. Two stalled writes consumed one 750 ms deadline in paused time.",
+    "fingerprint": "afee7456f702858303d1cff23506db121faa69f8753434e8b20dbac1d55c2a61"
   },
   "health.recovery": {
     "assessment": "supported",
@@ -494,8 +494,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-17",
-    "evidence": "I compared the four releaseTargets entries and Trail cap with the guide and runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed at each limit. One extra byte in the image, total or Trail failed on every target. The release_limits tests passed. CI 49937595510 measured 30,409,088 bytes on Linux x86-64 musl. The repository script raised that total to 29.25 MiB. CI 49941110144 then passed.",
-    "fingerprint": "be07ce5ce960b07b3d76e51771b60202c5e56322c28aa8914f3b8553ad9b584b"
+    "evidence": "I compared all four releaseTargets and Trail with the guide and runtime-sizes.py. Hard-linked vapor and vapord plus a separate plugin host passed at each cap and failed at one byte over for each image, total and Trail. Both release_limits tests passed. CI 49937595510 measured 30,409,088 bytes for the x86-64 musl total. After #570, CI 49944228448 measured GNU, Apple and musl images of 21,249,192, 16,262,960 and 22,557,760 bytes. The repository script updated only exceeded caps.",
+    "fingerprint": "61482167889700b69fd8830f25fb0ffa23447e422b1dd44633032e504f48a819"
   },
   "release.shares": {
     "assessment": "supported",

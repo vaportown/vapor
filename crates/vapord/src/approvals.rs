@@ -557,7 +557,12 @@ struct HookMeasurement {
 }
 
 impl HookMeasurement {
-    fn record(self, approval: &ApprovalRecord, elapsed: Duration) {
+    fn record(
+        self,
+        writes: &crate::blocking::HealthWrites,
+        approval: &ApprovalRecord,
+        elapsed: Duration,
+    ) {
         use vapor_store::local_health::{
             ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming, Sample, Scope,
         };
@@ -583,7 +588,7 @@ impl HookMeasurement {
         let session = approval.session_id.0.clone();
         // Only typed measurements and scope keys go to the worker. The
         // interactive wrapper owns the outcome when the hook returns ask.
-        drop(crate::blocking::run(move || {
+        writes.submit(move || {
             self.permit.record(
                 Scope {
                     session: Some(&session),
@@ -594,7 +599,7 @@ impl HookMeasurement {
                 sample,
                 Some(&id),
             );
-        }));
+        });
     }
 }
 
@@ -668,7 +673,7 @@ pub(crate) async fn evaluate_hook(
         HookDecision::Ask(reply) => reply,
         HookDecision::Approve(record, measurement) => {
             if let Some(measurement) = measurement {
-                measurement.record(&record, arrival.elapsed());
+                measurement.record(state.health_writes(), &record, arrival.elapsed());
             }
             let reply = ApproveHookResponse {
                 decision: "allow".into(),
@@ -1361,12 +1366,16 @@ mod tests {
         local.configure(true).unwrap();
         let current = measure();
         let approved = |id| record("hook", id, ApprovalState::Approved);
+        let writes = crate::blocking::HealthWrites::default();
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
             .build()
             .unwrap()
             .block_on(async {
-                old.record(&approved(1), Duration::from_secs(30));
-                current.record(&approved(2), Duration::from_millis(21));
+                old.record(&writes, &approved(1), Duration::from_secs(30));
+                current.record(&writes, &approved(2), Duration::from_millis(21));
+                assert!(writes.drain().await);
             });
 
         let a = local.report(Scope::default()).unwrap().current.approvals;
@@ -1388,7 +1397,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = Development::in_state(dir.path());
         local.configure(true).unwrap();
-        // Dropping the runtime joins the background measurement writer.
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1751,5 +1759,6 @@ mod tests {
         let history = state.session_approvals(&task.id).unwrap();
         assert_eq!(history.len(), 1, "{history:?}");
         assert_eq!(history[0].state, ApprovalState::Approved);
+        assert!(state.health_writes().drain().await);
     }
 }

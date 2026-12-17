@@ -63,6 +63,7 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 struct AccountChange<'a> {
+    writes: &'a crate::blocking::HealthWrites,
     target: &'a str,
     permit: Option<vapor_store::local_health::Permit>,
     outcome: vapor_store::local_health::AccountOutcome,
@@ -102,7 +103,7 @@ impl Drop for AccountChange<'_> {
         let end = std::time::Instant::now();
         let sample = self.sample(end);
         let target = self.target.to_owned();
-        crate::blocking::on_drop(move || {
+        self.writes.submit(move || {
             permit.record(
                 Scope {
                     harness: Some(&target),
@@ -467,6 +468,7 @@ impl DaemonState {
     {
         use vapor_store::local_health::AccountOutcome;
         let mut change = AccountChange {
+            writes: self.health_writes(),
             target: &target_id.0,
             permit: self.begin_observation().await,
             outcome: AccountOutcome::Refused,
@@ -913,6 +915,7 @@ mod tests {
         let start = std::time::Instant::now();
         let at = |n| start + std::time::Duration::from_millis(n);
         let mut attempt = AccountChange {
+            writes: &crate::blocking::HealthWrites::default(),
             target: "fixture",
             permit: None,
             start,
