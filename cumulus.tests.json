@@ -4582,6 +4582,20 @@
       "before": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {",
       "after": "Ok(None) => {\n                            return Err(\"no replacement\".into());\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {",
       "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-empty-queue": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {\n                                now_secs: now_secs(),\n                                reason: \"all eligible harnesses exhausted\".to_string(),\n                            });\n                            queue.extend(next);",
+      "after": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {\n                                now_secs: now_secs(),\n                                reason: \"all eligible harnesses exhausted\".to_string(),\n                            });\n                            drop(next);",
+      "expect": ["rotation.pane"],
+      "expectBroken": []
+    },
+    "rotation.pane-empty-arm": {
+      "path": "crates/vapor/src/swap.rs",
+      "before": "Ok(None) => {",
+      "after": "Ok(None) if false => {",
+      "expect": ["rotation.pane"],
       "expectBroken": ["rotation.pane"]
     },
     "rotation.pane-running": {

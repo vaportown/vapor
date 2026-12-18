@@ -595,9 +595,9 @@
   },
   "rotation.pane": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced build_spawn_spec and the terminal switch in 50e28a1f. Each adapter receives the session directory. Provider and terminal tests cover the launch directory, a handoff, a repeated offer, capacity arriving while waiting, and an exhausted pool. The pool tests check output from the original while waiting. The blank redraw test kept the original pane and its question through admission.",
-    "fingerprint": "ce1721afd2d7b3399d54f0eae33a3fde3433c655ecaf8031d3ca3080b6de5d1f"
+    "date": "2026-12-18",
+    "evidence": "On 0.7.75 with main 41d6dc6b, the three provider spawn tests passed. The PTY handoff checked the directory in both children. A repeated offer ended the walk, a new harness joined before reset, and the original kept writing while waiting for capacity. All 181 extended PTY cases passed. The range covers dispatch of the no-capacity event and its queue. Dropping the queue or exiting early reopens the claim, and deleting the arm breaks the selector.",
+    "fingerprint": "8135fd012aad4f513a743cca1f65761fe13fcbcb77a28c2b8c1874d6021de404"
   },
   "rotation.reset": {
     "assessment": "supported",

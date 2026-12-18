@@ -1356,7 +1356,7 @@
       "sources": [
         {"path": "crates/vapor-core/src/rotation.rs", "range": {"start": "RotationInput::NoAccountAvailable { reason, .. } => {", "end": "message: Some(reason.clone()),"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "Ok(Some(new_lease)) if tried.contains(&new_lease.account_id) => {", "end": "Ok(Some(new_lease)) => {"}},
-        {"path": "crates/vapor/src/swap.rs", "contains": "Ok(None) => {\n                            let (next, _) = rotation.step(RotationInput::NoAccountAvailable {"},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "Ok(None) => {", "end": "RotationEffect::StageAndSpawnReplacement { lease, handoff } => {"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "if held == LimitHold::Release {", "end": "park = Some(waiting);"}},
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "if let Some(waiting) = &mut park {", "end": "limit.walked = false;"}},
         {"path": "crates/vapor/src/swap.rs", "line": "self.sample_for_lease(&req, initial, before)?;"},
