@@ -584,40 +584,40 @@ fn a_query_vector_adds_ranks_and_names_its_model() {
 // spec[verify search.rank.fused]
 #[test]
 fn malformed_embeddings_do_not_take_a_place_in_the_vector_pool() {
-    let db = store_with_posts("malformed");
-    let int8 = &[-128; 256];
-    let bits = &[0; 32];
-    for (hash, _) in db.pending_embeddings(None, 8).unwrap() {
-        db.store_local_embedding(&hash, int8, bits).unwrap();
-    }
-    let index = synced(&db);
-    let vector = QueryVector {
-        model: SERVICE_MODEL,
-        int8,
-        bits,
-    };
+    let index = SearchIndex::open_in_memory().unwrap();
     let mut query = SearchQuery::new("tiles");
+    query.limit = 1;
     query.retrievers = vec![vapor_proto::search::Retriever::Vector];
-    let read = || {
-        index
-            .query(&query, Some(vector), 0, "malformed")
-            .unwrap()
-            .hits
-    };
-    assert_eq!(read().len(), 2);
+    // Enough short vectors to fill the pool, all closer than the sole
+    // valid one. Include a vector with a malformed bit mask as well.
+    let n = ranking::RANKING_V1.vector_pool(query.limit as usize) * 2 + 2;
     index
         .conn
         .execute(
-            "UPDATE vecs SET i8 = zeroblob(255) WHERE doc = (SELECT min(doc) FROM vecs)",
-            &[],
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i < ?1)
+             INSERT INTO docs(id, doc, kind, host, class, project, at_ms, title, text, ident, basis)
+             SELECT i, 'post/' || i || '@host', 'post', 'host', 'derived', '', 0, '', '', '', '' FROM ids",
+            &[(n as i64).into()],
         )
         .unwrap();
-    assert_eq!(read().len(), 1);
     index
         .conn
-        .execute("UPDATE vecs SET bits = zeroblob(33)", &[])
+        .execute(
+            "INSERT INTO vecs(doc, model, bits, i8)
+             SELECT id, ?1, CASE WHEN id = ?2 THEN ?3 WHEN id = ?2-1 THEN zeroblob(33) ELSE zeroblob(32) END,
+                    CASE WHEN id >= ?2-1 THEN ?4 ELSE zeroblob(255) END FROM docs",
+            &[SERVICE_MODEL.into(), (n as i64).into(), SqlVal::Blob(vec![255; 32]), SqlVal::Blob(vec![128; 256])],
+        )
         .unwrap();
-    assert!(read().is_empty());
+    let vector = QueryVector {
+        model: SERVICE_MODEL,
+        int8: &[-128; 256],
+        bits: &[0; 32],
+    };
+    let page = index.query(&query, Some(vector), 0, "host").unwrap();
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].doc, format!("post/{n}@host"));
+    assert_eq!(page.next, None);
 }
 
 /// A document rewritten while it is the newest row gets its rowid back in
