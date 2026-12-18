@@ -168,6 +168,24 @@ impl TuiState {
 }
 
 impl Worker {
+    /// Canceling a view drops its reply channel but does not cancel a read
+    /// that has already started. A final ordered read must complete before
+    /// the fixture can remove the library and its SQLite side files.
+    #[cfg(test)]
+    pub(crate) fn finish_library(&mut self, directory: std::path::PathBuf) {
+        let page = AppsPage::open(directory, self);
+        let Screen::Pending(pending) = page.screen else {
+            panic!("could not queue the final library read")
+        };
+        let finished = pending
+            .reply
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the app worker did not settle before fixture cleanup");
+        assert!(finished.revision.is_some());
+    }
+
     pub(crate) fn collect_page(&mut self, page: &mut AppsPage, wait: bool) -> bool {
         let Screen::Pending(pending) = &page.screen else {
             return false;

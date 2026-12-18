@@ -141,6 +141,13 @@ fn choose_installed(s: &mut TuiState) {
     s.wait_for_apps();
 }
 
+fn close_library(mut s: TuiState, dir: tempfile::TempDir) {
+    s.apps_worker
+        .finish_library(s.apps_directory.take().unwrap());
+    drop(s);
+    dir.close().expect("remove the complete app fixture");
+}
+
 // spec[verify app.panel.custom]
 #[test]
 fn an_expired_choice_never_selects_its_replacement_even_with_the_same_name() {
@@ -195,6 +202,7 @@ fn an_expired_choice_never_selects_its_replacement_even_with_the_same_name() {
         s.panel_request(now, true).as_deref(),
         Some(&Request::Set(panel))
     );
+    close_library(s, dir);
 }
 
 // spec[verify app.panel.custom]
@@ -236,6 +244,7 @@ fn a_scrolled_pin_cannot_follow_a_replacement_wrapper_or_old_pointer() {
     s.wait_for_apps();
     assert!(!s.choosing_app() && !s.panel.changing_tabs());
     assert!(!paint(&s, 10).contains("Entry 0"));
+    close_library(s, dir);
 }
 
 // spec[verify app.panel.custom]
@@ -289,6 +298,7 @@ fn pin_confirmation_stays_with_its_current_visit_and_panel_revision() {
     let next = s.panel_request(later, true).unwrap();
     assert!(matches!(&*next, Request::Read(_)));
     assert!(!paint(&s, 10).contains("Reading"));
+    close_library(s, dir);
 }
 
 #[test]
