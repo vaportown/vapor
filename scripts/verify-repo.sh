@@ -136,6 +136,10 @@ if ! tree="$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor -p vapor
 elif grep -Eq '^(vapor-vocab|vapor-client|vapor-mcp) ' <<<"$tree"; then
   echo "FAIL: a shipped program depends on a client crate" >&2
   FAIL=1
+elif grep -Eq '^oxc_sourcemap ' <<<"$tree"; then
+  # Plugin registration consumes only JavaScript. Oxc enables maps by default.
+  echo "FAIL: the plugin compiler builds unused source map support" >&2
+  FAIL=1
 fi
 
 # 5. Every workspace crate's tests run in a timed step. The timed workspace run in
