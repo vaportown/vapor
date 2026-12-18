@@ -29,7 +29,7 @@ EARLY = (
 )
 
 
-def run(command, *, cwd=None, label=None, env=None):
+def run(command, *, cwd=None, label=None, env=None, timing=None):
     binaries = []
     current = label
     mark = time.monotonic()
@@ -54,7 +54,14 @@ def run(command, *, cwd=None, label=None, env=None):
                 current, mark = plain.strip()[len("Running "):], now
             sys.stdout.buffer.write(raw)
             sys.stdout.buffer.flush()
-        code = process.wait()
+        if timing is not None and hasattr(os, "wait4"):
+            # Wait for this PID only. Process-wide child usage folds in any
+            # other suite a worker happens to finish while this one runs.
+            _, status, usage = os.wait4(process.pid, 0)
+            code = process.returncode = os.waitstatus_to_exitcode(status)
+            timing["cpu_ms"] = round((usage.ru_utime + usage.ru_stime) * 1000)
+        else:
+            code = process.wait()
     if current is not None:
         binaries.append((time.monotonic() - mark, current))
     return code, binaries
@@ -249,7 +256,7 @@ def temp_env(temp_dir):
     return env
 
 
-def run_suites(groups, pty, *, env=None):
+def run_suites(groups, pty, *, env=None, timeline=None):
     def invoke(job):
         command, cwd, label = job
         # libtest defaults to one worker per CPU *per binary*. In the
@@ -260,13 +267,18 @@ def run_suites(groups, pty, *, env=None):
             "vapor-store unit tests", "vapord unit tests", "vapord test daemon_api",
         ):
             child_env = dict(env, RUST_TEST_THREADS=str(max(1, (os.cpu_count() or 2) // 2)))
+        timing = dict(suite=label or "Cargo tests", started=time.monotonic(), cpu_ms=None)
         try:
-            return run(command, cwd=cwd, label=label, env=child_env)
+            result = run(command, cwd=cwd, label=label, env=child_env, timing=timing)
         except OSError as exc:
             # Cargo arguments can contain private inline configuration.
             reason = os.strerror(exc.errno) if exc.errno else "launch failed"
             print(f"Could not start {label or 'Cargo tests'} ({reason})", file=sys.stderr)
-            return 1, []
+            result = 1, []
+        if timeline is not None:
+            timing.update(exit=result[0], elapsed_ms=round((time.monotonic() - timing["started"]) * 1000))
+            timeline.append(timing)
+        return result
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(invoke, groups))
@@ -283,6 +295,7 @@ def main():
         targets = read_targets(reports)
     expected = workspace_targets(cargo)
     tmp = test_temp_dir()
+    timeline = []
     leaks = []
     cleanup_error = None
     try:
@@ -290,7 +303,7 @@ def main():
         before = os.times()
         start = time.monotonic()
         groups, pty = plan_suites(cargo, targets, expected)
-        results = run_suites(groups, pty, env=env)
+        results = run_suites(groups, pty, env=env, timeline=timeline)
         elapsed = time.monotonic() - start
         after = os.times()
         print(f"Test processes: {after.children_user - before.children_user:.2f}s user CPU, "
@@ -301,6 +314,10 @@ def main():
             tmp.cleanup()
         except OSError as exc:
             cleanup_error = exc
+    # Emit observations after the timed region, including failed attempts.
+    for row in sorted(timeline, key=lambda t: t["started"]):
+        row["start_ms"] = round((row.pop("started") - start) * 1000)
+        print("workspace-suite", json.dumps(row, sort_keys=True))
     binaries = [entry for _, group in results for entry in group]
     print("Slowest test binaries in this run:")
     for seconds, name in sorted(binaries, reverse=True)[:10]:

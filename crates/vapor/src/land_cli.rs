@@ -1662,8 +1662,12 @@ mod tests {
         let remote = dir.path().join("remote.git");
         let local = dir.path().join("local");
         let other = dir.path().join("other");
+        // All six commits have the same tree. Only the commit IDs and
+        // ancestry distinguish them. Keep real pushes to the bare remote
+        // and skip automatic maintenance of these temporary repositories.
         let git = |cwd: &std::path::Path, args: &[&str]| {
             let out = std::process::Command::new("git")
+                .args(["-c", "maintenance.auto=false", "-c", "receive.autogc=false"])
                 .args(args)
                 .current_dir(cwd)
                 .env("GIT_AUTHOR_NAME", "Test")
@@ -1676,24 +1680,27 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_owned()
         };
 
-        git(dir.path(), &["init", "--bare", remote.to_str().unwrap()]);
+        git(
+            dir.path(),
+            &[
+                "init",
+                "--bare",
+                "--initial-branch=main",
+                remote.to_str().unwrap(),
+            ],
+        );
         git(
             dir.path(),
             &["clone", remote.to_str().unwrap(), local.to_str().unwrap()],
         );
-        std::fs::write(local.join("a.txt"), "main\n").unwrap();
-        git(&local, &["add", "a.txt"]);
-        git(&local, &["commit", "-m", "main"]);
+        git(&local, &["commit", "--allow-empty", "-m", "main"]);
         let sha_main = git(&local, &["rev-parse", "HEAD"]);
         git(&local, &["push", "-u", "origin", "HEAD:main"]);
-        git(&local, &["fetch", "origin"]);
 
         // 1. `git checkout -b feat/topic origin/main` sets `@{u}` to `origin/main` (`sha_main`).
         // Before `feat/topic` is pushed, `pushed_branch_head_sha_in` must NOT return `sha_main` or unpushed `sha_b1`.
         git(&local, &["checkout", "-b", "feat/topic", "origin/main"]);
-        std::fs::write(local.join("a.txt"), "b1\n").unwrap();
-        git(&local, &["add", "a.txt"]);
-        git(&local, &["commit", "-m", "b1"]);
+        git(&local, &["commit", "--allow-empty", "-m", "b1"]);
         let sha_b1 = git(&local, &["rev-parse", "HEAD"]);
         assert_eq!(git(&local, &["rev-parse", "@{u}"]), sha_main);
         assert_eq!(
@@ -1712,9 +1719,7 @@ mod tests {
         );
 
         // Fast-forward push `sha_b2` via `git push origin HEAD` (still without `-u`) while forge lags on `sha_b1`.
-        std::fs::write(local.join("a.txt"), "b2\n").unwrap();
-        git(&local, &["add", "a.txt"]);
-        git(&local, &["commit", "-m", "b2"]);
+        git(&local, &["commit", "--allow-empty", "-m", "b2"]);
         let sha_b2 = git(&local, &["rev-parse", "HEAD"]);
         git(&local, &["push", "origin", "HEAD"]);
         assert_eq!(
@@ -1725,9 +1730,7 @@ mod tests {
         );
 
         // 3. Unpushed local commit `sha_unpushed` -> None.
-        std::fs::write(local.join("a.txt"), "unpushed\n").unwrap();
-        git(&local, &["add", "a.txt"]);
-        git(&local, &["commit", "-m", "unpushed"]);
+        git(&local, &["commit", "--allow-empty", "-m", "unpushed"]);
         assert_eq!(
             pushed_branch_head_sha_in(Some(&local), Some(&sha_b2)).await,
             None
@@ -1735,9 +1738,10 @@ mod tests {
 
         // 4. Amend / force-push (`sha_b2 -> sha_b2_amended`) while forge still lags on `sha_b2` -> Some(sha_b2_amended).
         git(&local, &["reset", "--hard", &sha_b2]);
-        std::fs::write(local.join("a.txt"), "b2-amended\n").unwrap();
-        git(&local, &["add", "a.txt"]);
-        git(&local, &["commit", "--amend", "-m", "b2-amended"]);
+        git(
+            &local,
+            &["commit", "--allow-empty", "--amend", "-m", "b2-amended"],
+        );
         let sha_b2_amended = git(&local, &["rev-parse", "HEAD"]);
         assert_ne!(sha_b2, sha_b2_amended);
         git(&local, &["push", "--force", "origin", "HEAD"]);
@@ -1752,15 +1756,15 @@ mod tests {
         // must return None both when `sha_remote_c` is unfetched and when its commit object exists locally.
         git(
             dir.path(),
-            &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
+            &[
+                "clone",
+                "-b",
+                "feat/topic",
+                remote.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
         );
-        git(
-            &other,
-            &["checkout", "-b", "feat/topic", "origin/feat/topic"],
-        );
-        std::fs::write(other.join("a.txt"), "remote-c\n").unwrap();
-        git(&other, &["add", "a.txt"]);
-        git(&other, &["commit", "-m", "remote-c"]);
+        git(&other, &["commit", "--allow-empty", "-m", "remote-c"]);
         let sha_remote_c = git(&other, &["rev-parse", "HEAD"]);
         git(&other, &["push", "origin", "HEAD"]);
 
