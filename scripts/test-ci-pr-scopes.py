@@ -6,6 +6,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -127,6 +128,26 @@ class IntegrationScopes(unittest.TestCase):
         self.git("rm", "-q", "proofs/fixture.lean")
         self.add("crates/vapor-providers/src/fixture.rs", "PR code")
         self.assertEqual(self.scopes(*self.integrate()), {"code", "tla", "tlaheavy", "lean", "release", "windows"})
+
+    def test_wrapper_change_runs_the_rotation_replay(self):
+        self.add("crates/vapor/src/swap.rs", "timeout after admission")
+        self.assertIn("tla", self.scopes(*self.integrate()))
+
+    def test_kernel_change_runs_the_mission_models(self):
+        self.add("crates/vapor-kernel/src/tables.rs", "decision table")
+        self.assertIn("tla", self.scopes(*self.integrate()))
+
+    def test_receiver_change_runs_the_mission_models(self):
+        self.add("crates/vapor-store/src/mission_effects/tests/recovery.rs", "receiver")
+        self.assertIn("tla", self.scopes(*self.integrate()))
+
+    def test_replay_change_runs_the_models_without_heavy_sync(self):
+        self.add("specs/rotation-replay.py", "trace comparison")
+        self.assertEqual(self.scopes(*self.integrate()), {"code", "tla"})
+
+    def test_proof_runner_change_qualifies_its_own_verification(self):
+        self.add("scripts/check-kani.py", "result contract")
+        self.assertIn("kani", self.scopes(*self.integrate()))
 
     def test_checker_pin_selects_every_model_set(self):
         self.add("specs/tla2tools.py", "checker pin")
@@ -287,42 +308,74 @@ class IntegrationScopes(unittest.TestCase):
         self.assertEqual(self.scopes(base, head), ALL)
         self.assertEqual(self.scopes(base, head, event="push"), ALL - {"release", "tlaheavy", "apple_sdk", "windows", "paired_preview"})
 
-class RequiredWindows(unittest.TestCase):
-    def test_only_the_two_explicit_selection_results_pass(self):
-        step = WORKFLOW.read_text().split("      - name: Check every result\n", 1)[1]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        for scope, result, passes in [
-            ("true", "success", True), ("false", "skipped", True), ("", "skipped", False),
-            ("true", "skipped", False), ("false", "success", False), ("true", "failure", False),
-        ]:
-            with self.subTest(scope=scope, result=result):
-                env = {**os.environ, "CHANGES": "success", "CODE": "true", "FAST": "success",
-                       "FAST_RELEASE": "success", "WIDE_DST": "success", "SCOPED": "success skipped",
-                       "WINDOWS_SCOPE": scope, "WINDOWS": result}
-                code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
-                self.assertEqual(code == 0, passes)
+class RequiredResults(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        workflow, required = WORKFLOW.read_text().split("\n  required:\n")
+        # Read the actual job conditions independently of the aggregate mapping.
+        jobs = re.findall(r"^    needs: \[([^]]+)\]", required, re.M)[0].split(", ")
+        cls.scopes = {}
+        for job in jobs:
+            if job == "changes":
+                continue
+            body = re.split(r"\n  [a-z-]+:\n", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+            match = re.search(r"^    if: needs\.changes\.outputs\.(\w+) == 'true'$", body, re.M)
+            if not match:
+                raise AssertionError(f"{job} needs a tested condition")
+            cls.scopes[job] = match[1]
+        cls.script = textwrap.dedent(required.split("        run: |\n", 1)[1])
 
-    def test_both_fast_legs_track_code_scope(self):
-        step = WORKFLOW.read_text().split("      - name: Check every result\n", 1)[1]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        for code_scope, fast, fast_release, wide_dst, passes in [
-            ("true", "success", "success", "success", True),
-            ("false", "skipped", "skipped", "skipped", True),
-            ("true", "success", "skipped", "success", False),
-            ("true", "skipped", "success", "success", False),
-            ("true", "success", "failure", "success", False),
-            ("true", "success", "success", "failure", False),
-            ("true", "success", "success", "skipped", False),
-            ("false", "success", "skipped", "skipped", False),
-            ("false", "skipped", "success", "skipped", False),
-            ("false", "skipped", "skipped", "success", False),
-        ]:
-            with self.subTest(code=code_scope, fast=fast, fast_release=fast_release, wide_dst=wide_dst):
-                env = {**os.environ, "CHANGES": "success", "CODE": code_scope, "FAST": fast,
-                       "FAST_RELEASE": fast_release, "WIDE_DST": wide_dst, "SCOPED": "success skipped",
-                       "WINDOWS_SCOPE": "false", "WINDOWS": "skipped"}
-                code = subprocess.run(["bash", "-c", script], env=env, capture_output=True).returncode
-                self.assertEqual(code == 0, passes)
+    def sample(self, selected):
+        jobs = {"changes": {"result": "success", "outputs": {}}}
+        for job, scope in self.scopes.items():
+            jobs["changes"]["outputs"][scope] = "true" if selected else "false"
+            jobs[job] = {"result": "success" if selected else "skipped"}
+        return jobs
+
+    def check(self, jobs, passes):
+        result = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", self.script],
+            env={**os.environ, "NEEDS_JSON": json.dumps(jobs)},
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+
+    def test_selected_jobs_must_succeed_and_excluded_jobs_must_skip(self):
+        for selected in (True, False):
+            self.check(self.sample(selected), True)
+            for job in self.scopes:
+                with self.subTest(job=job, selected=selected):
+                    jobs = self.sample(selected)
+                    jobs[job]["result"] = "skipped" if selected else "success"
+                    self.check(jobs, False)
+
+    def test_each_condition_selects_exactly_its_jobs(self):
+        for scope in set(self.scopes.values()):
+            jobs = self.sample(False)
+            jobs["changes"]["outputs"][scope] = "true"
+            for name, condition in self.scopes.items():
+                if condition == scope:
+                    jobs[name]["result"] = "success"
+            with self.subTest(scope=scope):
+                self.check(jobs, True)
+
+    def test_missing_selection_results_and_failures_are_not_skips(self):
+        for job, status in [("changes", "failure"), ("formal-lean", "cancelled"),
+                            ("windows", "failure"), ("fast-release", "cancelled"),
+                            ("wide-dst", "failure"), ("formal-kani", "")]:
+            jobs = self.sample(True)
+            jobs[job]["result"] = status
+            self.check(jobs, False)
+        for value in ("", "unknown"):
+            jobs = self.sample(False)
+            jobs["changes"]["outputs"]["tla"] = value
+            self.check(jobs, False)
+        jobs = self.sample(True)
+        del jobs["formal-tla"]
+        self.check(jobs, False)
+        jobs = self.sample(True)
+        jobs["extra"] = {"result": "skipped"}
+        self.check(jobs, False)
 
 
 if __name__ == "__main__":

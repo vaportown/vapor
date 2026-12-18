@@ -2437,7 +2437,9 @@ mod kani_proofs {
         let s_len: usize = kani::any();
         kani::assume(f_len <= full.len());
         kani::assume(s_len <= sub.len());
-        let _ = contains_single_active_subcommand_bytes(&full[..f_len], &sub[..s_len]);
+        let found = contains_single_active_subcommand_bytes(&full[..f_len], &sub[..s_len]);
+        kani::cover!(found, "accepted active subcommand");
+        kani::cover!(!found && s_len > 0, "rejected nonempty subcommand");
     }
 }
 

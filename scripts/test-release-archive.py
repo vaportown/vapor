@@ -60,6 +60,12 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
         package.extractall(root, filter="data")
     assert (extracted / "vapor").samefile(extracted / "vapord")
     assert not (extracted / "vapor").samefile(extracted / "vapor-plugin-host")
+    assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
+    if os.environ.get("VAPOR_SIZE_MODE"):
+        assert os.environ["VAPOR_BUILD_COMMIT"] == source
+    # Surface size deltas before subprocess smoke tests. Keep the original
+    # ABI and help checks even when the size check fails.
+    sizes = subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], timeout=30)
     if target == "aarch64-apple-darwin":
         subprocess.run([
             sys.executable, "scripts/check-apple-sqlite-abi.py", target,
@@ -96,7 +102,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
                 print(f"check-static-binary.sh past a static `file` answer: {rejected.stderr.strip()}")
     elif target.endswith("-linux-musl"):
         subprocess.run(["sh", "scripts/check-static-binary.sh", *executables], check=True)
-    subprocess.run(["python3", "scripts/runtime-sizes.py", "--archive", target, str(extracted)], check=True)
+    sizes.check_returncode()
     assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
     for name in ("vapor", "vapord"):
         version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()

@@ -7,9 +7,14 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 from pathlib import Path
 
@@ -24,6 +29,135 @@ SPEC.loader.exec_module(MOD)
 
 
 class TestSyncBudgetsFromRun(unittest.TestCase):
+    def test_reports_exact_bytes_from_the_staged_archive_before_size_failure(self):
+        target = "x86_64-unknown-linux-gnu"
+        root = SCRIPT.parents[1]
+        limits = json.loads((root / "budgets.json").read_text())
+        limit = int(limits["trailExecutableMiB"] * 1024**2)
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            (stage / "vapor").write_bytes(b"cli")
+            os.link(stage / "vapor", stage / "vapord")
+            (stage / "vapor-plugin-host").write_bytes(b"host")
+            for extra, mode in [(0, "standard"), (1, "official")]:
+                with (stage / "vapor-trail-1.0.0").open("wb") as trail:
+                    trail.truncate(limit + extra)
+                env = dict(os.environ, VAPOR_BUILD_COMMIT="a" * 40, GITHUB_SHA="f" * 40,
+                           VAPOR_SIZE_MODE=mode)
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", SCRIPT.with_name("runtime-sizes.py"),
+                     "--archive", target, stage], env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, extra, proc.stderr)
+                if extra:
+                    self.assertIn("Trail executable limit", proc.stderr)
+                report, = MOD.parse_size_reports(proc.stdout)
+                self.assertEqual(report["sha"], "a" * 40)  # Checkout, not the caller's synthetic merge.
+                self.assertEqual((report["mode"], report["target"]), (mode, target))
+                self.assertEqual(report["metrics"]["imageMiB"]["bytes"], 3)
+                self.assertEqual(report["metrics"]["executablesMiB"]["bytes"], 7)
+                self.assertEqual(report["metrics"]["trailExecutableMiB"], {
+                    "bytes": limit + extra, "limit_bytes": limit, "delta_bytes": extra,
+                })
+                self.assertEqual(report["size_failure_at"], report["observed_at"] if extra else None)
+
+    def test_workspace_report_uses_exact_shares_including_odd_link_savings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            stage = build / "staged"
+            stage.mkdir()
+            (build / "vapor").write_bytes(b"12345")
+            (build / "vapord").write_bytes(b"123456")
+            (build / "vapor-runtime").write_bytes(b"12345678")
+            (build / "vapor-plugin-host").write_bytes(b"host")
+            os.link(build / "vapor-runtime", stage / "vapor")
+            os.link(stage / "vapor", stage / "vapord")
+            os.link(build / "vapor-plugin-host", stage / "vapor-plugin-host")
+            target = "x86_64-unknown-linux-gnu"
+            env = dict(os.environ, VAPOR_SIZE_TARGET=target, GITHUB_SHA="f" * 40)
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", SCRIPT.with_name("runtime-sizes.py"), build, stage],
+                env=env, capture_output=True, text=True, check=True, timeout=10)
+            report, = MOD.parse_size_reports(proc.stdout)
+            self.assertEqual(report["sha"], "f" * 40)
+            self.assertEqual(report["build"], "workspace")
+            self.assertEqual([report["metrics"][k]["bytes"] for k in MOD.FAST_METRICS], [4, 5, 8, 12])
+            self.assertEqual(set(MOD.parse_fast_log(proc.stdout)), set(MOD.FAST_METRICS))
+
+    def test_archive_measurements_keep_the_larger_size_for_each_mode(self):
+        target = "aarch64-apple-darwin"
+        log = f"""{target}: runtime 110 bytes, Vapor native executables 210 bytes
+{target}: runtime 109 bytes, Vapor native executables 215 bytes"""
+        self.assertEqual(MOD.parse_archive_log(log), {target: (110, 215)})
+
+    def test_uses_only_completed_build_logs_when_the_linux_jobs_are_split(self):
+        jobs = [
+            {"name": "Fast (Linux release wide DST)", "id": 1, "status": "completed"},
+            {"name": MOD.FAST_RELEASE_JOB, "id": 2, "status": "completed"},
+            {"name": "Release / Build (aarch64-apple-darwin)", "id": 3, "status": "in_progress"},
+            {"name": "Release / Build (x86_64-unknown-linux-musl)", "id": 4,
+             "status": "completed", "conclusion": "skipped"},
+        ]
+        pages = json.dumps({"jobs": jobs[:1]}) + "\n" + json.dumps({"jobs": jobs[1:]})
+        with patch.object(MOD, "run_gh", side_effect=[pages, "PERF_METRIC runtime_image_mb=5.25"]):
+            data = MOD.fetch_run_measurements("test/repo", 123)
+            self.assertEqual(data, ({"runtime_image_mb": 5.25}, {}, {}))
+
+    def test_green_comparison_is_read_only_and_never_mixes_modes(self):
+        target = "x86_64-unknown-linux-gnu"
+        def line(sha, mode, size, second):
+            observed = f"2026-01-01T00:00:{second:02}.000Z"
+            metrics = {
+                k: {"bytes": v, "limit_bytes": limit, "delta_bytes": v - limit}
+                for k, v, limit in (("imageMiB", size, 10), ("executablesMiB", size + 3, 20),
+                                    ("trailExecutableMiB", 4, 5))
+            }
+            row = {"build": "archive", "target": target, "mode": mode, "sha": sha * 40,
+                   "observed_at": observed, "size_failure_at": observed if size > 10 else None,
+                   "metrics": metrics}
+            return observed + " VAPOR_SIZE_V1 " + json.dumps(row)
+
+        name = f"Release / Build ({target})"
+        jobs = {
+            # A size report can open the whole log or a later Actions segment.
+            10: [({"name": name, "conclusion": "success"}, "\ufeff" + line("a", "standard", 8, 1))],
+            11: [({"name": name, "conclusion": "failure"},
+                  line("b", "standard", 11, 3) + "\n\ufeff" + line("b", "official", 12, 2))],
+        }
+        baseline = {"id": 10, "path": ".github/workflows/ci.yml", "status": "completed", "conclusion": "success"}
+        with patch.object(MOD, "run_gh", side_effect=lambda _: json.dumps(baseline)), \
+                patch.object(MOD, "completed_size_logs", side_effect=lambda _, run: jobs[run]), \
+                tempfile.TemporaryDirectory() as directory:
+            out = io.StringIO()
+            budget = Path(directory) / "untouched.json"
+            with redirect_stdout(out):
+                self.assertEqual(MOD.main(["--run", "11", "--compare-green", "10", "--budgets", str(budget)]), 0)
+            self.assertFalse(budget.exists())
+            comparison = json.loads(out.getvalue())
+            standard, official = comparison["reports"]
+            self.assertEqual(standard["green_sha"], "a" * 40)
+            self.assertEqual(standard["metrics"]["imageMiB"]["delta_from_green_bytes"], 3)
+            self.assertIsNone(official["metrics"]["imageMiB"]["delta_from_green_bytes"])
+            self.assertEqual(comparison["first_size_failure_at"], official["observed_at"])
+            jobs[11].append(jobs[11][0])
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                MOD.compare_green("test/repo", 11, 10)
+            jobs[11].pop()
+            jobs[10][0][0]["name"] = "Release / Build (aarch64-apple-darwin)"
+            with self.assertRaisesRegex(ValueError, "misattributed"):
+                MOD.compare_green("test/repo", 11, 10)
+            baseline["conclusion"] = "failure"
+            with self.assertRaisesRegex(ValueError, "successful CI"):
+                MOD.compare_green("test/repo", 11, 10)
+
+        valid = line("a", "standard", 8, 1)
+        self.assertEqual(MOD.parse_size_reports("echo \ufeff" + valid), [])
+        with self.assertRaises(ValueError):
+            MOD.parse_size_reports("\ufeff" + valid[:-1])
+        for bad in [valid[:-1], valid.replace('"delta_bytes": -2', '"delta_bytes": 1'),
+                    valid.replace("standard", "other"), valid.replace('"size_failure_at": null', '"size_failure_at": 1')]:
+            with self.assertRaises(ValueError):
+                MOD.parse_size_reports(bad)
+
     def test_preflight_catches_stale_archive_and_share_limits_after_sync(self) -> None:
         # Run before compiling all release targets. The packaged release test
         # also checks that the complete table contains exactly these rows.

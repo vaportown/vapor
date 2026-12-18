@@ -144,9 +144,10 @@ fn dst_traces_pass_tla_validator() {
     let mut validated_events = 0usize;
 
     let mut trace_files = Vec::new();
+    let mut counts = Vec::new();
     for (label, seed, ticks, config) in scenarios {
-        let report = run_seed(seed, ticks, config);
-        for (sess_id, trace) in &report.session_traces {
+        for (sess_id, (count, trace)) in vapor_sim::world::record_seed(seed, ticks, config) {
+            counts.extend(["--expected-steps".to_owned(), count.to_string()]);
             assert!(
                 !trace.is_empty(),
                 "expected non-empty trace for {label}/{}",
@@ -157,7 +158,7 @@ fn dst_traces_pass_tla_validator() {
                 sess_id.0,
                 std::process::id()
             ));
-            write_trace_jsonl(&trace_file, trace).expect("write JSONL trace");
+            write_trace_jsonl(&trace_file, &trace).expect("write JSONL trace");
             validated_files += 1;
             validated_events += trace.len();
             trace_files.push(trace_file);
@@ -172,6 +173,8 @@ fn dst_traces_pass_tla_validator() {
     // the validation itself on a four-CPU runner.
     let output = Command::new("python3")
         .arg(&validator_path)
+        .args(counts)
+        .args(["--expected-steps", "1"])
         .args(&trace_files)
         .arg(&broken)
         .output()

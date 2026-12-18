@@ -2,67 +2,27 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""
-Zero-dependency trace validator for Vapor's `InPlaceRotation.tla` specification.
+"""Check complete synthetic rotation observations or mission-actor traces.
 
-Reads a JSONL file of `TraceEvent` records emitted by `vapor-core` / `vapor-sim`
-and verifies every step against the `InPlaceRotation.tla` transition relation and
-safety invariants:
-  - TypeOK
-  - NoStaleOriginalStop
-  - KeepTypedReplacement
-  - NoLostQueuedPrompts
-  - MonotonicSwapEpoch
-
-A trace whose first line is `{"trace": "mission-actor", ...}` is the mission actor
-kernel's, from `vapor-sim`'s kernel simulation, and is checked against the five
-mission models by `mission_trace.py` in this folder instead.
-
-Usage:
-  python3 specs/validate_trace.py path/to/trace.jsonl [more.jsonl ...]
-  python3 specs/validate_trace.py --self-test
+For rotation, supply one --expected-steps N per file from the producer, never
+from wc -l. A valid prefix cannot prove completeness. The Python check covers
+ordered effects and payloads. rotation-replay.py also intersects a fixed set of
+observations with the TLA+ next-state relation using TLC.
 """
 
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
+from dataclasses import dataclass, field
 import json
-import sys
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+import sys
+from typing import Any
 
-# The mission actor's checks live beside this file; importing them leaves no
-# bytecode in the source tree.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mission_trace  # noqa: E402
-
-PHASES = frozenset(
-    {
-        "running",
-        "looking_for_account",
-        "staging_replacement",
-        "awaiting_admission",
-        "confirming_original",
-        "swapping_in_place",
-        "withdrawing",
-    }
-)
-
-VALID_ACTIONS = frozenset(
-    {
-        "limit_detected",
-        "replacement_leased",
-        "no_account_available",
-        "replacement_admitted",
-        "replacement_limited",
-        "replacement_timed_out",
-        "replacement_user_typed",
-        "original_check_result",
-        "user_queued_prompt",
-    }
-)
 
 
 class TraceViolation(Exception):
@@ -75,576 +35,264 @@ class TraceViolation(Exception):
         super().__init__(f"step {step}: invariant {invariant} violated: {detail}")
 
 
+def u64(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def token(lease):
+    return None if lease is None else lease["token"]
+
+
+PROVIDERS = ("claude", "codex", "antigravity")
+
+
+def valid_lease(lease):
+    return (isinstance(lease, dict) and u64(lease.get("token")) and lease["token"] > 0
+            and all(isinstance(lease.get(k), str) and lease[k]
+                    for k in ("session_id", "host_id", "account_id"))
+            and lease.get("provider") in PROVIDERS
+            and lease.get("tier") in ("frontier", "standard", "hydrogen")
+            and u64(lease.get("acquired_at_secs")) and u64(lease.get("expires_at_secs"))
+            and lease["acquired_at_secs"] < lease["expires_at_secs"])
+
+
+def valid_watermark(mark):
+    return mark is None or (isinstance(mark, dict) and isinstance(mark.get("path"), str)
+                            and u64(mark.get("inode")) and u64(mark.get("byte_len")))
+
+
+def valid_handoff_payload(bundle):
+    """Check the portable fields before comparing the grant and the staged copy."""
+    turns = bundle.get("recent_turns")
+    return (isinstance(bundle.get("cwd"), str) and isinstance(bundle.get("redacted_screen_tail"), str)
+            and isinstance(bundle.get("continuation_prompt"), str)
+            and all(k in bundle and (bundle[k] is None or isinstance(bundle[k], str))
+                    for k in ("active_prompt", "staged_transcript_path"))
+            and "watermark" in bundle and valid_watermark(bundle["watermark"])
+            and isinstance(turns, list)
+            and all(isinstance(turn, dict) and isinstance(turn.get("role"), str)
+                    and isinstance(turn.get("text"), str) for turn in turns)
+            and ("last_final_answer_index" not in bundle
+                 or (u64(bundle["last_final_answer_index"]) and bundle["last_final_answer_index"] < len(turns)))
+            and ("background_note" not in bundle or isinstance(bundle["background_note"], str)))
+
+
+def same(left, right):
+    # In Python True == 1. JSON equality here also checks nested value types.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
 @dataclass
-class ValidatorState:
-    initialized: bool = False
-    last_step: int = -1
+class Rotation:
+    """Reconstruct the protocol without trusting the claimed post-state."""
+
+    step: int = 0
     phase: str = "running"
-    swap_epoch: int = 0
-    active_lease: Optional[int] = None
-    pending_lease: Optional[int] = None
-    queued_count: int = 0
-    replacement_typed: bool = False
+    epoch: int = 0
+    active: dict | None = None
+    pending: dict | None = None
+    handoff: dict | None = None
+    typed: bool = False
+    tried: list[str] = field(default_factory=list)
+    queued: dict[str, dict] = field(default_factory=dict)
+    last_token: int = 0
 
+    def require(self, condition, detail, rule="TypeOK"):
+        if not condition:
+            raise TraceViolation(self.step, rule, detail)
 
-def _is_nonneg_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+    def check(self, row):
+        self.step += 1
+        required = {"step", "phase_before", "phase_after", "swap_epoch", "active_before",
+                    "active_lease", "pending_lease", "replacement_typed", "queued_count",
+                    "queued", "input", "effects"}
+        self.require(isinstance(row, dict) and row.keys() == required,
+                     "expected a complete RotationObservation with effects")
+        self.require(u64(row["step"]) and row["step"] == self.step,
+                     "steps must start at 1 with no gaps or repeats", "TraceComplete")
+        self.require(row["phase_before"] == self.phase, f"expected start in {self.phase}", "Next")
+        self.require(u64(row["swap_epoch"]) and u64(row["queued_count"])
+                     and type(row["replacement_typed"]) is bool
+                     and all(row[key] is None or u64(row[key])
+                             for key in ("active_lease", "pending_lease")), "invalid state values")
+        if self.step == 1:
+            self.active = row["active_before"]
+            self.require(self.active is None or valid_lease(self.active), "bad initial lease")
+            self.last_token = token(self.active) or 0
+        self.require(same(row["active_before"], self.active), "wrong serving lease", "ActiveLease")
+        effects = row["effects"]
+        self.require(isinstance(effects, list) and all(isinstance(e, dict) for e in effects),
+                     "effects must be an array of records")
+        event = row["input"]
+        self.require(isinstance(event, dict) and isinstance(event.get("action"), str), "bad input")
+        action = event["action"]
+        if action != "user_queued_prompt":
+            self.require(u64(event.get("now_secs")), "bad time")
+        if action in ("limit_detected", "no_account_available", "replacement_limited"):
+            self.require(isinstance(event.get("reason"), str), "missing reason")
+        if action == "limit_detected":
+            self.require("watermark" in event and valid_watermark(event["watermark"]), "bad transcript watermark")
 
+        if action == "original_check_result" and (
+            event.get("transcript_advanced") or event.get("quota_renewed") or not event.get("still_limited")
+        ):
+            self.require(not any(e.get("effect") in ("release_lease", "commit_in_place_swap")
+                                 for e in effects), "original must keep serving", "NoStaleOriginalStop")
+        expected = self.advance(action, event)
+        self.require(len(effects) == len(expected), "wrong effect count", "Effects")
+        for (rule, wanted), actual in zip(expected, effects):
+            # Message wording is a UI choice. The type, order, status and all
+            # lease, handoff and prompt payloads are part of the protocol.
+            actual = dict(actual)
+            text_field = {"emit_osc7501": "message", "show_inline_notice": "text",
+                          "commit_in_place_swap": "banner"}.get(wanted["effect"])
+            if text_field:
+                self.require(isinstance(actual.pop(text_field, None), str),
+                             f"missing {text_field}", rule)
+            self.require(same(actual, wanted), f"expected {wanted['effect']} and its payload", rule)
 
-def _is_opt_lease(val: Any) -> bool:
-    return val is None or (isinstance(val, int) and not isinstance(val, bool) and val >= 0)
+        self.require(row["phase_after"] == self.phase, f"expected end in {self.phase}", "Next")
+        self.require(row["swap_epoch"] == self.epoch, "wrong epoch", "MonotonicSwapEpoch")
+        self.require(row["active_lease"] == token(self.active)
+                     and row["pending_lease"] == token(self.pending), "wrong lease", "ActiveLease")
+        self.require(row["replacement_typed"] == self.typed, "lost typing", "KeepTypedReplacement")
+        self.require(row["queued_count"] == len(self.queued)
+                     and same(row["queued"], list(self.queued.values())),
+                     "wrong queue contents or order", "NoLostQueuedPrompts")
 
+    def advance(self, action, event):
+        working = ("Effects", {"effect": "emit_osc7501", "status": "working"})
+        notice = ("Effects", {"effect": "show_inline_notice"})
+        if action == "user_queued_prompt":
+            prompt = event.get("prompt")
+            self.require(isinstance(prompt, dict) and isinstance(prompt.get("id"), str)
+                         and prompt["id"] and isinstance(prompt.get("text"), str)
+                         and type(prompt.get("has_images")) is bool and u64(prompt.get("queued_at_secs")),
+                         "invalid queued prompt")
+            self.queued.setdefault(prompt["id"], prompt)
+            return []
+        if action == "limit_detected" and self.phase == "running":
+            self.phase = "looking_for_account"
+            self.tried = [self.active["account_id"]] if self.active else []
+            return [working, self.request()]
+        if self.phase == "looking_for_account":
+            if action == "no_account_available":
+                self.phase = "running"
+                self.tried.clear()
+                return [("Effects", {"effect": "emit_osc7501", "status": "blocked"}), notice]
+            if action == "replacement_leased":
+                lease, handoff = event.get("lease"), event.get("handoff")
+                self.require(valid_lease(lease) and isinstance(handoff, dict), "bad grant")
+                self.require(lease["token"] > self.last_token and lease["account_id"] not in self.tried,
+                             "stale token or excluded account", "FreshReplacement")
+                self.require(isinstance(handoff.get("handoff_id"), str) and handoff["handoff_id"]
+                             and valid_handoff_payload(handoff)
+                             and handoff.get("session_id") == lease["session_id"]
+                             and handoff.get("target_account") == lease["account_id"]
+                             and handoff.get("target_provider") == lease["provider"]
+                             and handoff.get("source_provider") in PROVIDERS
+                             and isinstance(handoff.get("source_account"), str) and handoff["source_account"]
+                             and (not self.active or
+                                  (self.active["session_id"] == lease["session_id"]
+                                   and self.active["host_id"] == lease["host_id"]
+                                   and handoff["source_provider"] == self.active["provider"]
+                                   and handoff["source_account"] == self.active["account_id"])),
+                             "wrong handoff", "StageReplacement")
+                self.last_token = lease["token"]
+                self.tried.append(lease["account_id"])
+                self.phase = "awaiting_admission"
+                self.pending, self.handoff = lease, handoff
+                return [("StageReplacement", {"effect": "stage_and_spawn_replacement",
+                                              "lease": lease, "handoff": handoff})]
+        if self.pending is not None:
+            if action == "replacement_user_typed":
+                self.typed = True
+                return []
+            if action in ("replacement_limited", "replacement_timed_out"):
+                self.phase = "looking_for_account"
+                return [self.cleanup(), self.request()]
+            if action == "replacement_admitted" and self.phase == "awaiting_admission":
+                self.phase = "confirming_original"
+                return [("NoStaleOriginalStop", {"effect": "check_original_before_stop"})]
+            if action == "original_check_result" and self.phase == "confirming_original":
+                self.require(all(type(event.get(k)) is bool for k in
+                                 ("still_limited", "transcript_advanced", "quota_renewed")),
+                             "missing original check flags")
+                self.phase = "running"
+                self.tried.clear()
+                if not event["still_limited"] or event["transcript_advanced"] or event["quota_renewed"]:
+                    return [self.cleanup(), working, notice]
+                return self.commit(event["now_secs"]) + [working]
+        raise TraceViolation(self.step, "Next", f"unexpected {action} in {self.phase}")
 
-def _check_type_ok(event: dict[str, Any]) -> None:
-    step = event.get("step", "<missing>")
-    if not isinstance(event, dict):
-        raise TraceViolation(step, "TypeOK", "event must be a JSON object")
+    def request(self):
+        return "ExcludeTried", {"effect": "request_replacement_lease", "exclude": self.tried}
 
-    required = (
-        "step",
-        "phase_before",
-        "phase_after",
-        "swap_epoch",
-        "active_lease",
-        "pending_lease",
-        "queued_count",
-        "input",
-    )
-    for field in required:
-        if field not in event:
-            raise TraceViolation(step, "TypeOK", f"missing required field '{field}'")
-
-    if not _is_nonneg_int(event["step"]):
-        raise TraceViolation(step, "TypeOK", f"step must be non-negative int, got {event['step']!r}")
-    if event["phase_before"] not in PHASES:
-        raise TraceViolation(step, "TypeOK", f"invalid phase_before: {event['phase_before']!r}")
-    if event["phase_after"] not in PHASES:
-        raise TraceViolation(step, "TypeOK", f"invalid phase_after: {event['phase_after']!r}")
-    if not _is_nonneg_int(event["swap_epoch"]):
-        raise TraceViolation(
-            step, "TypeOK", f"swap_epoch must be non-negative int, got {event['swap_epoch']!r}"
-        )
-    if not _is_opt_lease(event["active_lease"]):
-        raise TraceViolation(
-            step, "TypeOK", f"active_lease must be null or u64, got {event['active_lease']!r}"
-        )
-    if not _is_opt_lease(event["pending_lease"]):
-        raise TraceViolation(
-            step, "TypeOK", f"pending_lease must be null or u64, got {event['pending_lease']!r}"
-        )
-    if not _is_nonneg_int(event["queued_count"]):
-        raise TraceViolation(
-            step, "TypeOK", f"queued_count must be non-negative int, got {event['queued_count']!r}"
-        )
-
-    inp = event["input"]
-    if not isinstance(inp, dict) or inp.get("action") not in VALID_ACTIONS:
-        raise TraceViolation(
-            step, "TypeOK", f"input.action must be one of {sorted(VALID_ACTIONS)}, got {inp!r}"
-        )
-
-
-def _check_typed_replacement_effects(
-    step: int, state: ValidatorState, event: dict[str, Any]
-) -> None:
-    """If optional effects or disposition are logged, verify KeepTypedReplacement."""
-    if not state.replacement_typed:
-        return
-    disposition = event.get("replacement_disposition")
-    if disposition == "retired":
-        raise TraceViolation(
-            step,
-            "KeepTypedReplacement",
-            "typed replacement was retired instead of released as independent",
-        )
-    effects = event.get("effects")
-    if isinstance(effects, list):
-        for eff in effects:
-            if isinstance(eff, dict) and eff.get("effect") == "retire_untyped_replacement":
-                raise TraceViolation(
-                    step,
-                    "KeepTypedReplacement",
-                    "emitted retire_untyped_replacement after user typed in replacement",
-                )
-
-
-def validate_step(state: ValidatorState, event: dict[str, Any]) -> None:
-    _check_type_ok(event)
-
-    step: int = event["step"]
-    phase_before: str = event["phase_before"]
-    phase_after: str = event["phase_after"]
-    swap_epoch: int = event["swap_epoch"]
-    active_lease: Optional[int] = event["active_lease"]
-    pending_lease: Optional[int] = event["pending_lease"]
-    queued_count: int = event["queued_count"]
-    inp: dict[str, Any] = event["input"]
-    action: str = inp["action"]
-
-    if not state.initialized:
-        state.initialized = True
-        state.last_step = step - 1
-        state.phase = phase_before
-        state.swap_epoch = swap_epoch
-        state.active_lease = active_lease
-        state.pending_lease = None if action == "replacement_leased" else pending_lease
-        state.queued_count = queued_count - 1 if action == "user_queued_prompt" and queued_count > 0 else queued_count
-        state.replacement_typed = False
-    else:
-        if step <= state.last_step:
-            raise TraceViolation(
-                step,
-                "TypeOK",
-                f"non-monotonic step number: {step} <= previous {state.last_step}",
-            )
-        if phase_before != state.phase:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"discontinuous trace: phase_before={phase_before!r} != previous phase_after={state.phase!r}",
-            )
-
-    prev_epoch = state.swap_epoch
-    prev_active = state.active_lease
-    prev_pending = state.pending_lease
-    prev_queued = state.queued_count
-
-    # MonotonicSwapEpoch: epoch can NEVER decrease.
-    if swap_epoch < prev_epoch:
-        raise TraceViolation(
-            step,
-            "MonotonicSwapEpoch",
-            f"swap_epoch decreased from {prev_epoch} to {swap_epoch}",
-        )
-
-    # Check KeepTypedReplacement against optional logged effects/disposition.
-    _check_typed_replacement_effects(step, state, event)
-
-    # Validate exact transition relation per action.
-    if action == "user_queued_prompt":
-        if phase_after != phase_before:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"user_queued_prompt must not change phase ({phase_before!r} -> {phase_after!r})",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"user_queued_prompt must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if queued_count != prev_queued + 1:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"user_queued_prompt must increment queued_count ({prev_queued} -> {queued_count})",
-            )
-        if active_lease != prev_active or pending_lease != prev_pending:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                "user_queued_prompt must not mutate active_lease or pending_lease",
-            )
-
-    elif action == "limit_detected":
-        if phase_before != "running" or phase_after != "looking_for_account":
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"limit_detected requires running -> looking_for_account, got {phase_before!r} -> {phase_after!r}",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"limit_detected must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if pending_lease is not None:
-            raise TraceViolation(
-                step, "TransitionRelation", "limit_detected must have pending_lease == null"
-            )
-        if queued_count != prev_queued:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"limit_detected altered queued_count ({prev_queued} -> {queued_count})",
-            )
-        state.replacement_typed = False
-
-    elif action == "replacement_leased":
-        if phase_before != "looking_for_account" or phase_after not in {
-            "staging_replacement",
-            "awaiting_admission",
-        }:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_leased requires looking_for_account -> staging_replacement|awaiting_admission, "
-                f"got {phase_before!r} -> {phase_after!r}",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"replacement_leased must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if pending_lease is None:
-            raise TraceViolation(
-                step, "TransitionRelation", "replacement_leased must set pending_lease"
-            )
-        lease_obj = inp.get("lease")
-        if isinstance(lease_obj, dict) and "token" in lease_obj:
-            if pending_lease != lease_obj["token"]:
-                raise TraceViolation(
-                    step,
-                    "TransitionRelation",
-                    f"pending_lease ({pending_lease}) != input.lease.token ({lease_obj['token']})",
-                )
-        if active_lease != prev_active:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_leased must not change active_lease ({prev_active} -> {active_lease})",
-            )
-        if queued_count != prev_queued:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"replacement_leased altered queued_count ({prev_queued} -> {queued_count})",
-            )
-        state.replacement_typed = False
-
-    elif action == "no_account_available":
-        if phase_before != "looking_for_account" or phase_after not in {"withdrawing", "running"}:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"no_account_available requires looking_for_account -> withdrawing|running, "
-                f"got {phase_before!r} -> {phase_after!r}",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"no_account_available must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if pending_lease is not None:
-            raise TraceViolation(
-                step, "TransitionRelation", "no_account_available must leave pending_lease == null"
-            )
-        if active_lease != prev_active:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"no_account_available must not change active_lease ({prev_active} -> {active_lease})",
-            )
-        if queued_count != prev_queued:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"no_account_available dropped queued prompts ({prev_queued} -> {queued_count})",
-            )
-        if phase_after == "running":
-            state.replacement_typed = False
-
-    elif action == "replacement_admitted":
-        if phase_before not in {"staging_replacement", "awaiting_admission"} or phase_after != "confirming_original":
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_admitted requires staging_replacement|awaiting_admission -> confirming_original, "
-                f"got {phase_before!r} -> {phase_after!r}",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"replacement_admitted must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if pending_lease is None or (prev_pending is not None and pending_lease != prev_pending):
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_admitted must preserve pending_lease ({prev_pending} -> {pending_lease})",
-            )
-        if active_lease != prev_active:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_admitted must not change active_lease ({prev_active} -> {active_lease})",
-            )
-        if queued_count != prev_queued:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"replacement_admitted altered queued_count ({prev_queued} -> {queued_count})",
-            )
-
-    elif action == "replacement_limited":
-        if phase_before not in {"staging_replacement", "awaiting_admission"} or phase_after not in {
-            "withdrawing",
-            "running",
-            "looking_for_account",
-        }:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_limited requires staging_replacement|awaiting_admission -> "
-                f"withdrawing|running|looking_for_account, got {phase_before!r} -> {phase_after!r}",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"replacement_limited must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if phase_after in {"running", "looking_for_account"} and pending_lease is not None:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_limited -> {phase_after} must clear pending_lease",
-            )
-        if active_lease != prev_active:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_limited must not change active_lease ({prev_active} -> {active_lease})",
-            )
-        if queued_count != prev_queued:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"replacement_limited dropped queued prompts ({prev_queued} -> {queued_count})",
-            )
-        if phase_after in {"running", "looking_for_account"}:
-            state.replacement_typed = False
-
-    elif action == "replacement_timed_out":
-        # Like replacement_limited: the replacement is withdrawn and the next harness tried.
-        if phase_before not in {"staging_replacement", "awaiting_admission"} or phase_after not in {
-            "withdrawing",
-            "running",
-            "looking_for_account",
-        }:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_timed_out requires staging_replacement|awaiting_admission -> "
-                f"withdrawing|running|looking_for_account, got {phase_before!r} -> {phase_after!r}",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"replacement_timed_out must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if phase_after in {"running", "looking_for_account"} and pending_lease is not None:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_timed_out -> {phase_after} must clear pending_lease",
-            )
-        if active_lease != prev_active:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_timed_out must not change active_lease ({prev_active} -> {active_lease})",
-            )
-        if queued_count != prev_queued:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"replacement_timed_out dropped queued prompts ({prev_queued} -> {queued_count})",
-            )
-        if phase_after in {"running", "looking_for_account"}:
-            state.replacement_typed = False
-
-    elif action == "replacement_user_typed":
-        if phase_before not in {"staging_replacement", "awaiting_admission", "confirming_original"}:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_user_typed invalid in phase {phase_before!r}",
-            )
-        if phase_after not in {phase_before, "withdrawing", "running"}:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_user_typed invalid target phase {phase_after!r}",
-            )
-        if swap_epoch != prev_epoch:
-            raise TraceViolation(
-                step,
-                "MonotonicSwapEpoch",
-                f"replacement_user_typed must not change swap_epoch ({prev_epoch} -> {swap_epoch})",
-            )
-        if active_lease != prev_active:
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"replacement_user_typed must not change active_lease ({prev_active} -> {active_lease})",
-            )
-        if queued_count != prev_queued:
-            raise TraceViolation(
-                step,
-                "NoLostQueuedPrompts",
-                f"replacement_user_typed dropped queued prompts ({prev_queued} -> {queued_count})",
-            )
-        state.replacement_typed = True
-        _check_typed_replacement_effects(step, state, event)
-        if phase_after == "running":
-            if pending_lease is not None:
-                raise TraceViolation(
-                    step,
-                    "TransitionRelation",
-                    "replacement_user_typed -> running must clear pending_lease",
-                )
-            state.replacement_typed = False
-
-    elif action == "original_check_result":
-        if phase_before != "confirming_original":
-            raise TraceViolation(
-                step,
-                "TransitionRelation",
-                f"original_check_result requires phase_before='confirming_original', got {phase_before!r}",
-            )
-        for flag in ("still_limited", "transcript_advanced", "quota_renewed"):
-            if not isinstance(inp.get(flag), bool):
-                raise TraceViolation(
-                    step, "TypeOK", f"original_check_result.{flag} must be a boolean"
-                )
-        still_limited: bool = inp["still_limited"]
-        transcript_advanced: bool = inp["transcript_advanced"]
-        quota_renewed: bool = inp["quota_renewed"]
-        safe_to_stop = still_limited and (not transcript_advanced) and (not quota_renewed)
-
-        if not safe_to_stop:
-            # NoStaleOriginalStop: original MUST NOT be stopped.
-            if phase_after == "swapping_in_place":
-                raise TraceViolation(
-                    step,
-                    "NoStaleOriginalStop",
-                    f"entered swapping_in_place despite still_limited={still_limited}, "
-                    f"transcript_advanced={transcript_advanced}, quota_renewed={quota_renewed}",
-                )
-            if swap_epoch != prev_epoch:
-                raise TraceViolation(
-                    step,
-                    "NoStaleOriginalStop",
-                    f"committed swap (epoch {prev_epoch} -> {swap_epoch}) despite "
-                    f"still_limited={still_limited}, transcript_advanced={transcript_advanced}, "
-                    f"quota_renewed={quota_renewed}",
-                )
-            if active_lease != prev_active:
-                raise TraceViolation(
-                    step,
-                    "NoStaleOriginalStop",
-                    f"replaced active_lease ({prev_active} -> {active_lease}) despite stale original check",
-                )
-            if phase_after not in {"withdrawing", "running"}:
-                raise TraceViolation(
-                    step,
-                    "TransitionRelation",
-                    f"unsafe original_check_result must go to withdrawing|running, got {phase_after!r}",
-                )
-            if phase_after == "running" and pending_lease is not None:
-                raise TraceViolation(
-                    step,
-                    "TransitionRelation",
-                    "withdrawn original_check_result -> running must clear pending_lease",
-                )
-            if queued_count != prev_queued:
-                raise TraceViolation(
-                    step,
-                    "NoLostQueuedPrompts",
-                    f"withdraw on original_check_result dropped queued prompts ({prev_queued} -> {queued_count})",
-                )
-            if phase_after == "running":
-                state.replacement_typed = False
+    def cleanup(self):
+        if self.typed:
+            effect = {"effect": "release_typed_replacement", "lease_token": token(self.pending)}
         else:
-            # Safe to commit swap (either via swapping_in_place or composed directly to running).
-            if phase_after == "swapping_in_place":
-                if swap_epoch != prev_epoch:
-                    raise TraceViolation(
-                        step,
-                        "MonotonicSwapEpoch",
-                        f"swapping_in_place should not increment epoch before commit ({prev_epoch} -> {swap_epoch})",
-                    )
-                if queued_count != prev_queued:
-                    raise TraceViolation(
-                        step,
-                        "NoLostQueuedPrompts",
-                        f"swapping_in_place altered queued_count ({prev_queued} -> {queued_count})",
-                    )
-            elif phase_after == "running":
-                if swap_epoch != prev_epoch + 1:
-                    raise TraceViolation(
-                        step,
-                        "MonotonicSwapEpoch",
-                        f"commit must increment swap_epoch by 1 ({prev_epoch} -> {swap_epoch})",
-                    )
-                if prev_pending is not None and active_lease != prev_pending:
-                    raise TraceViolation(
-                        step,
-                        "TransitionRelation",
-                        f"commit must promote pending_lease ({prev_pending}) to active_lease (got {active_lease})",
-                    )
-                if pending_lease is not None:
-                    raise TraceViolation(
-                        step, "TransitionRelation", "commit -> running must clear pending_lease"
-                    )
-                if queued_count not in (0, prev_queued):
-                    raise TraceViolation(
-                        step,
-                        "NoLostQueuedPrompts",
-                        f"commit lost queued prompts ({prev_queued} -> {queued_count})",
-                    )
-                state.replacement_typed = False
-            else:
-                raise TraceViolation(
-                    step,
-                    "TransitionRelation",
-                    f"safe original_check_result must go to swapping_in_place|running, got {phase_after!r}",
-                )
+            effect = {"effect": "retire_untyped_replacement", "lease_token": token(self.pending),
+                      "discard_handoff_id": self.handoff["handoff_id"]}
+        self.typed = False
+        self.handoff = self.pending = None
+        return "KeepTypedReplacement", effect
 
-    state.last_step = step
-    state.phase = phase_after
-    state.swap_epoch = swap_epoch
-    state.active_lease = active_lease
-    state.pending_lease = pending_lease
-    state.queued_count = queued_count
+    def commit(self, now):
+        effects = []
+        if self.active:
+            effects.append(("NoStaleOriginalStop", {"effect": "release_lease",
+                                                    "lease_token": token(self.active)}))
+        self.active, self.pending = self.pending, None
+        self.epoch += 1
+        self.typed = False
+        prompts = list(self.queued.values())
+        if self.handoff["continuation_prompt"]:
+            prompts.insert(0, {"id": "continuation:" + self.handoff["handoff_id"],
+                               "text": self.handoff["continuation_prompt"],
+                               "has_images": False, "queued_at_secs": now})
+        self.handoff = None
+        self.queued.clear()
+        effects.append(("CommitInPlaceSwap", {"effect": "commit_in_place_swap",
+                                             "new_epoch": self.epoch, "new_lease": self.active,
+                                             "deliver_prompts": prompts}))
+        return effects
 
 
-def validate_events(events: Iterable[dict[str, Any]]) -> int:
-    state = ValidatorState()
-    count = 0
-    for event in events:
-        validate_step(state, event)
-        count += 1
-    return count
+def validate_events(events, expected_steps):
+    state = Rotation()
+    for row in events:
+        state.check(row)
+    if not state.step or not u64(expected_steps) or state.step != expected_steps:
+        raise TraceViolation(state.step + 1, "TraceComplete",
+                             f"read {state.step} steps, expected {expected_steps}. "
+                             "Supply --expected-steps from the producer.")
+    return state.step
 
 
-def validate_file(path: Path) -> int:
-    events: list[dict[str, Any]] = []
+def unique_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return record
+
+
+def validate_file(path, expected_steps):
+    events = []
     with path.open("r", encoding="utf-8") as fh:
         for line_no, raw in enumerate(fh, start=1):
-            line = raw.strip()
-            if not line:
-                continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise TraceViolation(
-                    f"line {line_no}", "TypeOK", f"invalid JSON: {exc}"
-                ) from exc
-            events.append(obj)
-    if events and events[0].get("trace") == "mission-actor":
+                events.append(json.loads(raw.strip(), object_pairs_hook=unique_fields))
+            except ValueError as exc:
+                raise TraceViolation(f"line {line_no}", "TypeOK", f"invalid JSON: {exc}") from exc
+    if events and isinstance(events[0], dict) and events[0].get("trace") == "mission-actor":
+        if expected_steps is not None:
+            raise TraceViolation(1, "TypeOK", "expected rotation observations")
         try:
             return mission_trace.validate_events(events)
         except mission_trace.Violation as exc:
             raise TraceViolation(exc.step, exc.invariant, exc.detail) from exc
-    return validate_events(events)
+    return validate_events(events, expected_steps)
 
 
 def _dummy_lease(token: int) -> dict[str, Any]:
@@ -682,231 +330,114 @@ def _dummy_prompt(pid: str) -> dict[str, Any]:
     return {"id": pid, "text": "hello", "has_images": False, "queued_at_secs": 105}
 
 
-def _run_self_test() -> None:
-    # 1. Valid happy-path rotation with queued prompt delivered on commit.
-    valid_commit_trace = [
-        {
-            "step": 1,
-            "phase_before": "running",
-            "phase_after": "looking_for_account",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": None,
-            "queued_count": 0,
-            "input": {"action": "limit_detected", "now_secs": 100, "watermark": None, "reason": "5h limit"},
-        },
-        {
-            "step": 2,
-            "phase_before": "looking_for_account",
-            "phase_after": "looking_for_account",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": None,
-            "queued_count": 1,
-            "input": {"action": "user_queued_prompt", "prompt": _dummy_prompt("p1")},
-        },
-        {
-            "step": 3,
-            "phase_before": "looking_for_account",
-            "phase_after": "awaiting_admission",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": 2,
-            "queued_count": 1,
-            "input": {
-                "action": "replacement_leased",
-                "now_secs": 101,
-                "lease": _dummy_lease(2),
-                "handoff": _dummy_handoff(),
-            },
-        },
-        {
-            "step": 4,
-            "phase_before": "awaiting_admission",
-            "phase_after": "confirming_original",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": 2,
-            "queued_count": 1,
-            "input": {"action": "replacement_admitted", "now_secs": 102},
-        },
-        {
-            "step": 5,
-            "phase_before": "confirming_original",
-            "phase_after": "running",
-            "swap_epoch": 1,
-            "active_lease": 2,
-            "pending_lease": None,
-            "queued_count": 0,
-            "input": {
-                "action": "original_check_result",
-                "now_secs": 103,
-                "still_limited": True,
-                "transcript_advanced": False,
-                "quota_renewed": False,
-            },
-        },
+def _run_self_test():
+    initial, new = _dummy_lease(1), _dummy_lease(2)
+    handoff, prompt = _dummy_handoff(), _dummy_prompt("p1")
+    working = {"effect": "emit_osc7501", "status": "working", "message": "working"}
+
+    def row(step, before, after, action, effects, *, pending=None, typed=False,
+            active=1, epoch=0, queued=None, **data):
+        queued = [prompt] if queued is None else queued
+        if action != "user_queued_prompt":
+            data["now_secs"] = 110
+        return dict(step=step, phase_before=before, phase_after=after, swap_epoch=epoch,
+                    active_before=initial, active_lease=active, pending_lease=pending,
+                    queued_count=len(queued), queued=queued, replacement_typed=typed,
+                    effects=effects, input=dict(action=action, **data))
+
+    running, looking = "running", "looking_for_account"
+    waiting, confirming = "awaiting_admission", "confirming_original"
+    prefix = [
+        row(1, running, looking, "limit_detected", [
+            working, {"effect": "request_replacement_lease", "exclude": ["acct-1"]}],
+            reason="limit", watermark=None, queued=[]),
+        row(2, looking, looking, "user_queued_prompt", [], prompt=prompt),
+        row(3, looking, waiting, "replacement_leased", [
+            {"effect": "stage_and_spawn_replacement", "lease": new, "handoff": handoff}],
+            pending=2, lease=new, handoff=handoff),
+        row(4, waiting, confirming, "replacement_admitted", [
+            {"effect": "check_original_before_stop"}], pending=2),
     ]
-    assert validate_events(valid_commit_trace) == 5
-
-    # 2. Valid withdraw when original transcript advanced (NoStaleOriginalStop preserved,
-    #    queued prompts preserved, typed replacement released as independent).
-    valid_withdraw_typed = [
-        valid_commit_trace[0],
-        valid_commit_trace[1],
-        valid_commit_trace[2],
-        {
-            "step": 4,
-            "phase_before": "awaiting_admission",
-            "phase_after": "awaiting_admission",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": 2,
-            "queued_count": 1,
-            "input": {"action": "replacement_user_typed", "now_secs": 102},
-        },
-        {
-            "step": 5,
-            "phase_before": "awaiting_admission",
-            "phase_after": "confirming_original",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": 2,
-            "queued_count": 1,
-            "input": {"action": "replacement_admitted", "now_secs": 103},
-        },
-        {
-            "step": 6,
-            "phase_before": "confirming_original",
-            "phase_after": "running",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": None,
-            "queued_count": 1,
-            "effects": [{"effect": "release_typed_replacement", "lease_token": 2}],
-            "input": {
-                "action": "original_check_result",
-                "now_secs": 104,
-                "still_limited": True,
-                "transcript_advanced": True,
-                "quota_renewed": False,
-            },
-        },
+    continuation = {"id": "continuation:ho-1", "text": "continue",
+                    "has_images": False, "queued_at_secs": 110}
+    commit = prefix + [
+        row(5, confirming, running, "original_check_result", [
+            {"effect": "release_lease", "lease_token": 1},
+            {"effect": "commit_in_place_swap", "new_epoch": 1, "new_lease": new,
+             "banner": "swapped", "deliver_prompts": [continuation, prompt]}, working],
+            active=2, epoch=1, queued=[], still_limited=True, transcript_advanced=False, quota_renewed=False)
     ]
-    assert validate_events(valid_withdraw_typed) == 6
-
-    # 3. Negative test: NoStaleOriginalStop violation (commit when transcript_advanced=True).
-    bad_stale_stop = list(valid_commit_trace[:4]) + [
-        {
-            "step": 5,
-            "phase_before": "confirming_original",
-            "phase_after": "running",
-            "swap_epoch": 1,
-            "active_lease": 2,
-            "pending_lease": None,
-            "queued_count": 0,
-            "input": {
-                "action": "original_check_result",
-                "now_secs": 103,
-                "still_limited": True,
-                "transcript_advanced": True,
-                "quota_renewed": False,
-            },
-        }
+    withdraw = prefix + [
+        row(5, confirming, confirming, "replacement_user_typed", [], pending=2, typed=True),
+        row(6, confirming, running, "original_check_result", [
+            {"effect": "release_typed_replacement", "lease_token": 2},
+            working, {"effect": "show_inline_notice", "text": "withdrawn"}],
+            still_limited=True, transcript_advanced=True, quota_renewed=False)
     ]
-    _expect_violation(bad_stale_stop, 5, "NoStaleOriginalStop")
+    validate_events(commit, 5)
+    validate_events(withdraw, 6)
 
-    # 4. Negative test: KeepTypedReplacement violation (retire typed replacement).
-    bad_retire_typed = list(valid_withdraw_typed[:5]) + [
-        {
-            "step": 6,
-            "phase_before": "confirming_original",
-            "phase_after": "running",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": None,
-            "queued_count": 1,
-            "effects": [
-                {
-                    "effect": "retire_untyped_replacement",
-                    "lease_token": 2,
-                    "discard_handoff_id": "ho-1",
-                }
-            ],
-            "input": {
-                "action": "original_check_result",
-                "now_secs": 104,
-                "still_limited": False,
-                "transcript_advanced": False,
-                "quota_renewed": True,
-            },
-        }
+    def reject(rows, count, step, invariant):
+        try:
+            validate_events(rows, count)
+        except TraceViolation as exc:
+            if (exc.step, exc.invariant) == (step, invariant):
+                return
+            raise
+        raise AssertionError(f"accepted bad {invariant} at {step}")
+
+    reject([], 0, 1, "TraceComplete")
+    reject(commit[:-1], 5, 5, "TraceComplete")
+    reject(commit[1:], 5, 1, "TraceComplete")
+    reject(commit, None, 6, "TraceComplete")
+    controls = [
+        (commit, 1, "phase_before", "unknown", "Next"),
+        (commit, 1, "input", dict(commit[0]["input"], watermark=True), "TypeOK"),
+        (commit, 1, "input", dict(commit[0]["input"], watermark={"path": "log", "inode": 1}), "TypeOK"),
+        (commit, 2, "step", 1, "TraceComplete"),
+        (commit, 3, "effects", [], "Effects"),
+        (commit, 4, "queued_count", 0, "NoLostQueuedPrompts"),
+        (commit, 5, "swap_epoch", 0, "MonotonicSwapEpoch"),
+        (commit, 5, "active_lease", 1, "ActiveLease"),
+        (commit, 5, "input", dict(commit[-1]["input"], transcript_advanced=True),
+         "NoStaleOriginalStop"),
+        (withdraw, 5, "replacement_typed", False, "KeepTypedReplacement"),
+        (withdraw, 6, "effects", [{"effect": "retire_untyped_replacement", "lease_token": 2,
+                                   "discard_handoff_id": "ho-1"}, *withdraw[-1]["effects"][1:]],
+         "KeepTypedReplacement"),
     ]
-    _expect_violation(bad_retire_typed, 6, "KeepTypedReplacement")
+    for rows, step, key, value, rule in controls:
+        bad = deepcopy(rows)
+        bad[step - 1][key] = value
+        reject(bad, len(rows), step, rule)
 
-    # 5. Negative test: NoLostQueuedPrompts violation (drop queued prompt on withdraw).
-    bad_lost_queue = list(valid_commit_trace[:3]) + [
-        {
-            "step": 4,
-            "phase_before": "awaiting_admission",
-            "phase_after": "running",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": None,
-            "queued_count": 0,
-            "input": {"action": "replacement_timed_out", "now_secs": 120},
-        }
+    # An invalid bundle can appear intact on both sides of the transition.
+    mark = {"path": "log", "inode": 7, "byte_len": 42}
+    full = deepcopy(commit)
+    full[0]["input"]["watermark"] = mark
+    bundle = dict(handoff, watermark=mark, active_prompt="resume", staged_transcript_path="log",
+                  recent_turns=[{"role": "assistant", "text": "done"}], last_final_answer_index=0,
+                  background_note="check the result")
+    full[2]["input"]["handoff"] = full[2]["effects"][0]["handoff"] = bundle
+    validate_events(full, len(full))
+    malformed = [
+        {k: v for k, v in bundle.items() if k != "cwd"},
+        dict(bundle, recent_turns=True),
+        dict(bundle, recent_turns=[{"role": "assistant", "text": 0}]),
+        dict(bundle, last_final_answer_index=True),
+        dict(bundle, last_final_answer_index=1),
+        dict(bundle, watermark=dict(mark, inode=False)),
+        dict(bundle, watermark=dict(mark, byte_len=-1)),
+        dict(bundle, active_prompt=[]),
+        dict(bundle, redacted_screen_tail=None),
+        dict(bundle, background_note=0),
     ]
-    _expect_violation(bad_lost_queue, 4, "NoLostQueuedPrompts")
-
-    # 6. Negative test: MonotonicSwapEpoch violation (epoch decreases).
-    bad_epoch = list(valid_commit_trace) + [
-        {
-            "step": 6,
-            "phase_before": "running",
-            "phase_after": "looking_for_account",
-            "swap_epoch": 0,
-            "active_lease": 2,
-            "pending_lease": None,
-            "queued_count": 0,
-            "input": {"action": "limit_detected", "now_secs": 200, "watermark": None, "reason": "limit"},
-        }
-    ]
-    _expect_violation(bad_epoch, 6, "MonotonicSwapEpoch")
-
-    # 7. Negative test: TypeOK violation (unknown phase).
-    bad_type = [
-        {
-            "step": 1,
-            "phase_before": "running",
-            "phase_after": "bogus_phase",
-            "swap_epoch": 0,
-            "active_lease": 1,
-            "pending_lease": None,
-            "queued_count": 0,
-            "input": {"action": "limit_detected", "now_secs": 100, "watermark": None, "reason": "limit"},
-        }
-    ]
-    _expect_violation(bad_type, 1, "TypeOK")
-
-    print("validate_trace.py: all 7 self-tests passed (2 valid traces, 5 invariant/type fault detections)")
-    n = mission_trace.self_test()
-    print(f"mission_trace.py: all {n} self-tests passed (1 valid trace, {n - 1} invariant fault detections)")
-
-
-def _expect_violation(events: list[dict[str, Any]], expected_step: int, expected_invariant: str) -> None:
-    try:
-        validate_events(events)
-    except TraceViolation as exc:
-        if exc.step != expected_step or exc.invariant != expected_invariant:
-            raise AssertionError(
-                f"expected violation (step={expected_step}, invariant={expected_invariant}), "
-                f"got (step={exc.step}, invariant={exc.invariant}): {exc.detail}"
-            ) from exc
-        return
-    raise AssertionError(
-        f"expected TraceViolation(step={expected_step}, invariant={expected_invariant}), but trace passed"
-    )
+    for invalid in malformed:
+        bad = deepcopy(full)
+        bad[2]["input"]["handoff"] = bad[2]["effects"][0]["handoff"] = invalid
+        reject(bad, len(bad), 3, "StageReplacement")
+    print(f"Rotation observations passed 3 histories and {len(controls) + len(malformed) + 4} fault checks")
+    print(f"Mission traces passed {mission_trace.self_test()} checks")
 
 
 def _is_mission_trace(path: Path) -> bool:
@@ -920,19 +451,21 @@ def _is_mission_trace(path: Path) -> bool:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Validate Vapor RotationPhase TraceEvent JSONL files against InPlaceRotation.tla."
+        description="Validate complete rotation observations or mission histories."
     )
     parser.add_argument(
         "trace_files",
         nargs="*",
         type=Path,
-        help="Paths to JSONL files of TraceEvent records, each validated on its own",
+        help="Paths to JSONL files, each validated on its own",
     )
     parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in positive and negative invariant tests",
     )
+    parser.add_argument("--expected-steps", type=int, action="append",
+                        help="one independent event count per file when checking rotations")
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -948,10 +481,13 @@ def main(argv: list[str]) -> int:
 
     # One interpreter checks every file, so a caller with many traces pays for one
     # start. Each file starts from a fresh state and fails on its own.
+    counts = args.expected_steps or [None] * len(args.trace_files)
+    if len(counts) != len(args.trace_files):
+        parser.error("supply one expected count per rotation file")
     status = 0
-    for trace_file in args.trace_files:
+    for trace_file, expected in zip(args.trace_files, counts):
         try:
-            n = validate_file(trace_file)
+            n = validate_file(trace_file, expected)
         except TraceViolation as exc:
             print(f"TRACE VALIDATION FAILED: {trace_file}: {exc}", file=sys.stderr)
             status = max(status, 1)
@@ -960,7 +496,7 @@ def main(argv: list[str]) -> int:
             print(f"ERROR reading {trace_file}: {exc}", file=sys.stderr)
             status = 2
             continue
-        model = "the mission actor models" if _is_mission_trace(trace_file) else "InPlaceRotation.tla"
+        model = "the mission actor models" if _is_mission_trace(trace_file) else "the rotation observation contract"
         print(f"OK: {trace_file} ({n} steps validated against {model})")
     return status
 

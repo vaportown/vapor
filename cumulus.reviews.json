@@ -25,9 +25,9 @@
   },
   "development.loop": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor 062de4a2. Ran the pull request filter on three fixture merges. The formal jobs were empty for vapor-tui, Kani for vapor-vt, and TLC and Lean for vapor-core. Confirmed the local goal in AGENTS.md. Exported agent-loop.json with Vapor Diagrams and compared the 3200 px render with the source drawing.",
-    "fingerprint": "01d4325e1252f9967a748c6bf0c1259f9354ec0ff6703b91b4716e0471718571"
+    "date": "2026-12-17",
+    "evidence": "Ran the workflow filter over three integration commits built on the verification branch over 6cf28453. A vapor-tui edit selected no formal checks, vapor-vt selected Kani, and vapor-core selected TLC and Lean. The five-second local goal agrees with AGENTS.md. Vapor Diagrams dae95125 exported agent-loop.json to the exact SVG in the README.",
+    "fingerprint": "991807822fd9a0ef381e48469480a6daef23198b5038c3338879de99aba1f342"
   },
   "dispatch.panel": {
     "assessment": "supported",
@@ -200,8 +200,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison.",
-    "fingerprint": "810e0451a9457581f958656acae57144535fa9698c34f2823a00a456dca6c743"
+    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison. At 790ac6d2 all 197 terminal cases passed, including editor clearing and redraws. Rechecked the review retry, matching late receipt, and recovery rate tests. The new Kani witnesses only exercise the parser with a complete reply and with Return, line feed or cancel after it. The parser and Health accounting are unchanged. Reviewed the six-byte reply proof with an arbitrary consumed index and the inbox mock that paints the turn before formatting Enter. Neither changes the shipped code.",
+    "fingerprint": "b618222573d291fc2794b5dba354eb183e05af95b034b93c6a6775ee44513c2c"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -530,14 +530,14 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "PR 645 CI run 50234540588 measured 32,256,384 bytes for the x86-64 musl native installation. The all-target sync raised only that combined limit to 31 MiB. The sync and release_limits tests passed. Traced both archive modes and checked 16 exact and one-byte-over cases across four platforms with a separate Trail limit.",
-    "fingerprint": "57f25c77b19cf70d69f8b5c69a94bf6ad76546e7749c027a2dfe7bc74ff06197"
+    "evidence": "PR 645 CI run 50234540588 measured 32,256,384 bytes for the x86-64 musl native installation. The all-target sync raised only that combined limit to 31 MiB. The sync and release_limits tests passed. Traced both archive modes and checked 16 exact and one-byte-over cases across four platforms with a separate Trail limit. On integration with 832436b7, the extracted runtime, runtime plus plugin host, and independent Trail limits matched the guide. The structured size report passed at all four targets in standard and official modes. Each of 24 one-byte overruns failed.",
+    "fingerprint": "e4faaebe7624ed55e61337043dca07d6141c13c719c8a44fc444ebc727524a16"
   },
   "release.shares": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI run 50208455237 on 7b6f8656 reported 9.501930 MiB for the CLI, 12.253075 MiB for the daemon, and 21.755005 MiB for the runtime. I traced the Fast job through check-budgets.sh and runtime-sizes.py. Standalone sizes of 200 and 310 bytes with 90 or 91 bytes saved gave shares of 155 and 265 bytes. The guide matches budgets.json at 366fc78b.",
-    "fingerprint": "14cb18d78456b6b1afa23bae4c727eb4fa4e5c859bc8dcaaab7967ebfb595d28"
+    "evidence": "On the merge of 3866611b into 82bf004c, the Linux release job builds both roles separately. The CLI and daemon limits match budgets.json at 9.75 and 12.5 MiB. Eight odd and even savings fixtures confirmed that each share subtracts the integer half of the savings. Both reports agree on each byte count.",
+    "fingerprint": "4cd9f69ac892f5858f07e3dbe5cd499826ad495971b1477b35e572a22170b52b"
   },
   "reset.background": {
     "assessment": "supported",
@@ -559,9 +559,9 @@
   },
   "review.passages": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "Cumulus 0.16.0 against 90295b9. The comparison found a removed heading after its search term disappeared. The full search found an unchanged heading and a line covered by a different claim. The Field replay caught a split passage. A move out of Markdown failed with identical text and appeared in unregistered after a rewrite. The rollback edit reopened only update.rollback. Both missing and expired price reviews blocked the check. The paired preview job leaves all passage checks, the checkout and the base revision intact. On 0d5cf949 with the job staged, the pinned CLI passed 1,745 cases and the Field replay. The README probe still selected only update.rollback.",
-    "fingerprint": "b3f090c91f4c85dd9f7afe13a7cac891b9df2445bb110b0e23cd871c03719865"
+    "date": "2026-12-17",
+    "evidence": "Checked Cumulus 0.16.0 on 6cf28453 and the verification branch. Editing the withdrawal warning alone reopened update.rollback and left the source filter empty. An unmarked heading produced a candidate and preserved the strict export. Field replay and five staged move controls distinguished lost markers, exact exclusions and edited moves. Missing and expired unrelated reviews each blocked the required check. Source edits to scope detection and the required result check reopened this claim.",
+    "fingerprint": "5f69debf6a45c7d29390a9acfcad632456fd7f166e2f6a3f1f8860fee139c089"
   },
   "rex.recovery": {
     "assessment": "supported",

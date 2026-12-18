@@ -91,6 +91,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build vapor and vapord
+        id: runtime
         shell: bash
         # Only tag builds of vaportown/vapor are official: they alone send telemetry.
         # Pull request (ci.yml), branch, and fork builds compile with it off. The flag
@@ -99,6 +100,10 @@ jobs:
           VAPOR_OFFICIAL_BUILD: ${{ (github.event_name != 'pull_request' && github.repository == 'vaportown/vapor' && startsWith(github.ref, 'refs/tags/v')) && '1' || '' }}
         run: |
           cargo build --release --locked --target "${{ matrix.target }}" --bin vapor-runtime --bin vapor-plugin-host
+          # Keep the measurement label tied to the actual compiler setting.
+          mode=standard
+          if [[ "$VAPOR_OFFICIAL_BUILD" == 1 ]]; then mode=official; fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
       - name: Package release archive
         id: archive
@@ -131,6 +136,7 @@ jobs:
       - name: Smoke-test the packaged native binaries
         env:
           TARGET: ${{ matrix.target }}
+          VAPOR_SIZE_MODE: ${{ steps.runtime.outputs.mode }}
         shell: bash
         run: |
           if [[ "$TARGET" == "aarch64-apple-darwin" || "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
@@ -172,6 +178,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           TAG: ${{ steps.tag.outputs.value }}
           VAPOR_OFFICIAL_BUILD: "1"
+          VAPOR_SIZE_MODE: official
         shell: bash
         run: |
           cargo build --release --locked --target "$TARGET" --bin vapor-runtime --bin vapor-plugin-host

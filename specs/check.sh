@@ -232,7 +232,9 @@ source "$SCRIPT_DIR/sealed-cases.sh"
 # Models that must pass: module and configuration.
 PASS=(
     "InPlaceRotation.tla InPlaceRotation.cfg"
+    "InPlaceRotation.tla InPlaceRotationProgress.cfg"
     "PoolLease.tla PoolLease.cfg"
+    "PoolLease.tla PoolLeaseHandoff.cfg"
     "MissionPass.tla MissionPass.cfg"
     "NotificationRecord.tla NotificationRecord.cfg"
     "SyncMerge.tla SyncMerge.cfg"
@@ -263,6 +265,13 @@ PASS=(
 # output, whitespace folded), so that a different, shorter failure cannot
 # stand in for the one the entry is about.
 FAIL=(
+    # Rotation must reject retirement after typing and retries that lose exclusions.
+    "InPlaceRotation.tla|InPlaceRotationMutantRetire.cfg|KeepTypedReplacement|<ReplacementUserTyped.*last_replacement_disposition = \"retired\""
+    "InPlaceRotation.tla|InPlaceRotationMutantRepeat.cfg|BackToRunning|<ReplacementLeased.*Back to state"
+    "PoolLease.tla|PoolLeaseMutantKeep.cfg|NoDoubleLease|<AcquireLease.*<AcquireLease.*<Promote"
+    "PoolLease.tla|PoolLeaseMutantExpiry.cfg|NoExpiredHoldings|<AcquireLease.*<TickAndExpire.*<TickAndExpire"
+    "PoolLease.tla|PoolLeaseWitnessExtend.cfg|NeverExtended|<AcquireLease.*<TickAndExpire.*<RenewLease"
+    "PoolLease.tla|PoolLeaseWitnessPromote.cfg|NeverPromoted|<AcquireLease.*<AcquireLease.*<Promote"
     # Counterexamples.
     "SyncMerge.tla|SyncMergeLegacyFence.cfg|Converge|col \\|-> \"a\", f \\|-> 2.*col \\|-> \"b\", f \\|-> 1"
     "ClockSkew.tla|ClockSkewAlways.cfg|LaterEditWins|<Write\\(1\\).*<Deliver\\([23],1\\).*<Write\\([23]\\)"
@@ -360,7 +369,7 @@ FAIL_GUARDS=(
 )
 
 expect_fail() {
-    local module="$1" config="$2" property="$3" pattern="$4" out
+    local module="$1" config="$2" property="$3" pattern="$4" out status result
     echo "==> Expecting $config to violate $property..."
     out="$(mktemp "$TMP_META/out.XXXXXX")" || return 1
     if tlc "$module" "$config" >"$out" 2>&1; then
@@ -368,8 +377,17 @@ expect_fail() {
         rm -f "$out"
         echo "$config passed, but it must violate $property." >&2
         return 1
+    else
+        status=$?
     fi
-    if ! grep -Eq "(Invariant|property) $property is violated" "$out"; then
+    # Match both TLC's exit code and its complete named diagnostic. A partial
+    # counterexample followed by an unrelated crash must not satisfy a control.
+    case "$status" in
+        12) result="^Error: Invariant $property is violated([.]| by the initial state:)$" ;;
+        13) result="^Error: (Action property $property is violated|Temporal property $property was violated)[.]$" ;;
+        *) result='' ;;
+    esac
+    if [[ -z "$result" ]] || ! grep -Eq "$result" "$out"; then
         cat "$out"
         rm -f "$out"
         echo "$config failed, but not by violating $property." >&2
@@ -578,7 +596,7 @@ expect_violation() {
 }
 
 run_violation_entry() {
-    local entry="$1" module cfg invariant meta out
+    local entry="$1" module cfg invariant meta out status
     IFS='|' read -r module cfg invariant <<<"$entry"
     meta="$(mktemp -d "$TMP_META/meta.XXXXXX")" || return 1
     out="$(mktemp "$TMP_META/out.XXXXXX")" || { rm -rf "$meta"; return 1; }
@@ -593,8 +611,10 @@ run_violation_entry() {
         rm -rf "$meta" "$out"
         echo "The liar configuration $cfg passed: $invariant cannot fail." >&2
         return 1
+    else
+        status=$?
     fi
-    if ! grep -q "Invariant $invariant is violated" "$out"; then
+    if [[ "$status" != 12 ]] || ! grep -Fxq "Error: Invariant $invariant is violated." "$out"; then
         cat "$out" >&2
         rm -rf "$meta" "$out"
         echo "The liar configuration $cfg failed for another reason." >&2

@@ -4289,16 +4289,19 @@ fn report_title(state: &DaemonState, session: &str, title: &str) {
 
 /// Waits until the task's title is `want`, or fails with what it was.
 async fn wait_for_title(state: &DaemonState, id: &str, want: &str) {
-    for _ in 0..400 {
-        if state.get_task(id).is_some_and(|task| task.title == want) {
-            return;
+    let mut updates = state.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.get_task(id).is_none_or(|task| task.title != want) {
+            updates.recv().await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    panic!(
-        "title never became {want:?}; it is {:?}",
-        state.get_task(id).map(|task| task.title)
-    );
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "title never became {want:?}; it is {:?}",
+            state.get_task(id).map(|task| task.title)
+        )
+    });
 }
 
 #[tokio::test]
@@ -5896,6 +5899,9 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
             .expect("task exists");
     }
 
+    // Naming changes updated_at_secs, which seeds the resume ID. Let it finish
+    // before each failure so the two reads agree even across a second boundary.
+    wait_for_title(&state, &lost.id, &lost.prompt).await;
     // The machine went down: both wrappers are gone.
     assert_eq!(state.reap_dead_tasks().await.unwrap(), 2);
     let failed = state.get_task(&lost.id).unwrap();
@@ -5979,6 +5985,7 @@ async fn a_session_lost_to_a_reboot_resumes_its_conversation_in_a_new_pane() {
         "one resumed session"
     );
 
+    wait_for_title(&state, &resumed.id, &resumed.prompt).await;
     // The resumed session's wrapper could not start: it can be resumed in turn.
     let (status, _) = http_request(
         addr,

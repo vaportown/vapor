@@ -47,6 +47,8 @@ fetch() { # url sha256 dest
     fi
 }
 
+python3 -B "$SCRIPT_DIR/test_report.py"
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -96,60 +98,28 @@ open(p, "w").write(text)
 PY
 }
 
-status=0
+checked=()
 
-# prove label theory lemma...: each named lemma must be verified; with no
-# lemma named, every lemma of the theory must be.
-prove() {
-    local label="$1" theory="$2"
+# Tamarin prints a row for every lemma, even when --prove selects a
+# subset. Require the complete result for the specific theory variant.
+run_theory() {
+    local label="$1" theory="$2" filename="${2##*/}" code=0
     shift 2
     local args=(--prove)
     if [[ $# -gt 0 ]]; then
         args=()
         for l in "$@"; do args+=("--prove=$l"); done
     fi
-    echo "==> Proving $label..."
+    echo "==> $label ($filename)..."
     local out="$WORK/out"
-    # The derivation check of the join's short-code equations takes longer
-    # than Tamarin's default of 5 seconds.
-    "$TAMARIN" --derivcheck-timeout=300 "${args[@]}" "$theory" >"$out" 2>&1 || true
-    sed -n '/summary of summaries/,$p' "$out"
-    local ok=1
-    if ! grep -q "summary of summaries" "$out" \
-        || grep -q "wellformedness check failed" "$out"; then
-        ok=0
-    elif [[ $# -eq 0 ]]; then
-        grep -Eq "falsified|analysis incomplete" "$out" && ok=0
-    else
-        for l in "$@"; do
-            grep -Eq "^ *$l \((all-traces|exists-trace)\): verified" "$out" || ok=0
-        done
-    fi
-    if [[ $ok -eq 0 ]]; then
-        echo "==> $label: not every lemma was proved." >&2
+    # The join's short-code equations exceed the default derivation timeout.
+    "$TAMARIN" --derivcheck-timeout=300 "${args[@]}" "$theory" >"$out" 2>&1 || code=$?
+    if ! python3 "$SCRIPT_DIR/report.py" "$theory" "$out" "$code"; then
         tail -40 "$out" >&2
-        status=1
+        exit 1
     fi
-}
-
-# falsify label theory lemma...: each named lemma must be falsified (for an
-# exists-trace lemma: no run is found).
-falsify() {
-    local label="$1" theory="$2"
-    shift 2
-    local args=()
-    for l in "$@"; do args+=("--prove=$l"); done
-    echo "==> Expecting $label to falsify $*..."
-    local out="$WORK/out"
-    "$TAMARIN" "${args[@]}" "$theory" >"$out" 2>&1 || true
-    for l in "$@"; do
-        grep -E "^ *$l \(" "$out" || true
-        if ! grep -Eq "^ *$l \((all-traces|exists-trace)\): falsified" "$out"; then
-            echo "==> $label: $l was not falsified." >&2
-            tail -40 "$out" >&2
-            status=1
-        fi
-    done
+    sed -n '/summary of summaries/,$p' "$out"
+    checked+=("${filename%.spthy}")
 }
 
 J="$SCRIPT_DIR/join.spthy"
@@ -177,81 +147,81 @@ mutate "$J" "$WORK/join-noeq.spthy" \
 
 if [[ "$TAMARIN_SET" == join || "$TAMARIN_SET" == all ]]; then
     # The join's security lemmas, with the short-code equations.
-    prove "join.spthy" "$J" relay_key_never_added add_needs_both_confirmations \
+    run_theory "Proving join security with short-code equations" "$J" relay_key_never_added add_needs_both_confirmations \
         joined_agrees_with_approver epoch_key_secret
 
     # The join's runs complete. Proved on the copy without the short-code
     # equations: with them, Tamarin does not end the search for a run.
-    prove "join.spthy runs" "$WORK/join-noeq.spthy" join_possible join_possible_qr
+    run_theory "Proving join reachability without short-code equations" "$WORK/join-noeq.spthy" join_possible join_possible_qr
 fi
 
 if [[ "$TAMARIN_SET" == group || "$TAMARIN_SET" == all ]]; then
-    prove "group.spthy" "$G"
+    run_theory "Proving group" "$G"
 fi
 
 if [[ "$TAMARIN_SET" == recovery || "$TAMARIN_SET" == all ]]; then
     # Replacing the recovery key, and the recovery proof session.
-    prove "recovery.spthy" "$RC"
+    run_theory "Proving recovery" "$RC"
 
     # Each mutant must falsify the lemma it is kept for (see sync-models.md).
     mutate "$RC" "$WORK/rec-no-member.spthy" \
         "!MemberBefore(D, p, spk), !WaitOver(D, p, nk) ]" "In(spk), !WaitOver(D, p, nk) ]"
-    falsify "recovery confirmed without the proposal-time member check" \
+    run_theory "Expecting falsification for recovery confirmed without the proposal-time member check" \
         "$WORK/rec-no-member.spthy" confirm_by_member_before
     mutate "$RC" "$WORK/rec-late-member.spthy" "AddedN(D, k) @ a & AcceptPropose(D, p, nk) @ b & a < b" \
         "AddedN(D, k) @ a & AcceptPropose(D, p, nk) @ b"
-    falsify "recovery counting a device added after the proposal as a member" \
+    run_theory "Expecting falsification for recovery counting a device added after the proposal as a member" \
         "$WORK/rec-late-member.spthy" post_proposal_device_never_confirms
     mutate "$RC" "$WORK/rec-no-wait.spthy" \
         "!MemberBefore(D, p, spk), !WaitOver(D, p, nk) ]" "!MemberBefore(D, p, spk) ]"
-    falsify "recovery confirmed without the device's own wait" \
+    run_theory "Expecting falsification for recovery confirmed without the device's own wait" \
         "$WORK/rec-no-wait.spthy" confirm_after_own_wait
     mutate "$RC" "$WORK/rec-refound-keeps.spthy" \
         "Ended(D, p), RefoundAccepted(D, r) ]->
     [ ]" \
         "Ended(D, p), RefoundAccepted(D, r) ]->
     [ Pending(D, p, nk, pr) ]"
-    falsify "a refound that leaves the pending change" \
+    run_theory "Expecting falsification for a refound that leaves the pending change" \
         "$WORK/rec-refound-keeps.spthy" ended_never_confirmed
     mutate "$RC" "$WORK/rec-read-consumes.spthy" \
         "[ !SessionOpen(s, rpk) ] --[ SessionRead(s) ]->" \
         "[ !SessionOpen(s, rpk), SessionWrite(s, rpk) ] --[ SessionRead(s) ]->"
-    falsify "proof session consumed by a sync read" \
+    run_theory "Expecting falsification for proof session consumed by a sync read" \
         "$WORK/rec-read-consumes.spthy" proof_read_then_refound
     mutate "$RC" "$WORK/rec-nonce-1.spthy" "[ Nonce(n), !RelayRk(rpk)" "[ !Nonce(n), !RelayRk(rpk)"
     mutate "$WORK/rec-nonce-1.spthy" "$WORK/rec-nonce.spthy" "[ Nonce(~n), Out(~n) ]" "[ !Nonce(~n), Out(~n) ]"
-    falsify "proof nonce not consumed" "$WORK/rec-nonce.spthy" proof_not_replayed
+    run_theory "Expecting falsification for proof nonce not consumed" "$WORK/rec-nonce.spthy" proof_not_replayed
     mutate "$RC" "$WORK/rec-no-proof-check.spthy" \
         "  --[ Eq(verify(sig, <'vapor-recovery-proof-v1', 'owner', 'origin', n>, rpk), true),
       SessionStart" "  --[ SessionStart"
-    falsify "relay that does not verify the recovery proof" \
+    run_theory "Expecting falsification for relay that does not verify the recovery proof" \
         "$WORK/rec-no-proof-check.spthy" proof_needs_recovery_key
     mutate "$RC" "$WORK/rec-write-1.spthy" "[ !SessionOpen(~s, rpk), SessionWrite(~s, rpk) ]" \
         "[ !SessionOpen(~s, rpk), !SessionWrite(~s, rpk) ]"
     mutate "$WORK/rec-write-1.spthy" "$WORK/rec-write.spthy" "[ SessionWrite(s, rpk), In(<v, sig>) ]" \
         "[ !SessionWrite(s, rpk), In(<v, sig>) ]"
-    falsify "proof session whose write is not consumed" \
+    run_theory "Expecting falsification for proof session whose write is not consumed" \
         "$WORK/rec-write.spthy" proof_only_refound
     mutate "$RC" "$WORK/rec-proof-1.spthy" "Out(sign(<'vapor-recovery-proof-v1', 'owner', 'origin', n>, rk))" \
         "Out(sign(n, rk))"
     mutate "$WORK/rec-proof-1.spthy" "$WORK/rec-proof-untagged.spthy" \
         "Eq(verify(sig, <'vapor-recovery-proof-v1', 'owner', 'origin', n>, rpk), true)" \
         "Eq(verify(sig, n, rpk), true)"
-    falsify "recovery proof signed over the bare nonce" \
+    run_theory "Expecting falsification for recovery proof signed over the bare nonce" \
         "$WORK/rec-proof-untagged.spthy" no_confusion_refound
     mutate "$RC" "$WORK/rec-read-1.spthy" "Out(sign(<'vapor-removed-read-v1', c>, ka))" "Out(sign(c, ka))"
     mutate "$WORK/rec-read-1.spthy" "$WORK/rec-read-untagged.spthy" \
         "Eq(verify(sig, <'vapor-removed-read-v1', c>, pkA), true)" "Eq(verify(sig, c, pkA), true)"
-    falsify "removed device's read signed over the bare challenge" \
+    run_theory "Expecting falsification for removed device's read signed over the bare challenge" \
         "$WORK/rec-read-untagged.spthy" no_confusion_confirm
     mutate "$RC" "$WORK/rec-item-1.spthy" "Out(<m, sign(<'vapor-item-v1', m>, ka)>)" "Out(<m, sign(m, ka)>)"
     mutate "$WORK/rec-item-1.spthy" "$WORK/rec-item-untagged.spthy" \
         "Eq(verify(sig, <'vapor-item-v1', m>, pkA), true)" "Eq(verify(sig, m, pkA), true)"
-    falsify "item signed over the bare content" \
+    run_theory "Expecting falsification for item signed over the bare content" \
         "$WORK/rec-item-untagged.spthy" no_confusion_confirm
     mutate "$RC" "$WORK/rec-item-group.spthy" \
         "Eq(verify(sig, <'vapor-item-v1', m>, pkA), true)" "Eq(verify(sig, <'vapor-group-v1', m>, pkA), true)"
-    falsify "member accepting an item that verifies under the version tag" \
+    run_theory "Expecting falsification for member accepting an item that verifies under the version tag" \
         "$WORK/rec-item-group.spthy" no_confusion_item
 fi
 
@@ -263,22 +233,22 @@ if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == mutants-join || "$TAMARIN_S
     # them, where Tamarin finds the attack faster.
     mutate "$J" "$WORK/join-no-commit.spthy" "Eq(C, h(<'commit', pkN, rN>)), " ""
     unreuse "$WORK/join-no-commit.spthy"
-    falsify "join without the commitment check" "$WORK/join-no-commit.spthy" \
+    run_theory "Expecting falsification for join without the commitment check" "$WORK/join-no-commit.spthy" \
         relay_key_never_added add_needs_both_confirmations
     mutate "$WORK/join-noeq.spthy" "$WORK/join-no-mac.spthy" "Eq(m, mac(~rA, <'qr', pkN, pkA, head>)), " ""
     unreuse "$WORK/join-no-mac.spthy"
-    falsify "join without the QR MAC check" "$WORK/join-no-mac.spthy" relay_key_never_added
+    run_theory "Expecting falsification for join without the QR MAC check" "$WORK/join-no-mac.spthy" relay_key_never_added
     mutate "$WORK/join-noeq.spthy" "$WORK/join-no-verify.spthy" "Eq(verify(sig, v, pkA), true), Joined" "Joined"
     unreuse "$WORK/join-no-verify.spthy"
-    falsify "join accepting an unsigned addition" "$WORK/join-no-verify.spthy" joined_agrees_with_approver
+    run_theory "Expecting falsification for join accepting an unsigned addition" "$WORK/join-no-verify.spthy" joined_agrees_with_approver
     mutate "$WORK/join-noeq.spthy" "$WORK/join-clear-epoch.spthy" "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>) ]" \
         "Out(<v, sign(v, ltkA), aenc(~ek, pkN)>), Out(~ek) ]"
     unreuse "$WORK/join-clear-epoch.spthy"
-    falsify "join sending the epoch key unsealed" "$WORK/join-clear-epoch.spthy" epoch_key_secret
+    run_theory "Expecting falsification for join sending the epoch key unsealed" "$WORK/join-clear-epoch.spthy" epoch_key_secret
     mutate "$G" "$WORK/group-no-verify.spthy" \
         "NIn(D, x, 'AB'), Eq(verify(sig, v, spk), true)," "NIn(D, x, 'AB'),"
     unreuse "$WORK/group-no-verify.spthy"
-    falsify "group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
+    run_theory "Expecting falsification for group accepting an unsigned addition" "$WORK/group-no-verify.spthy" no_member_without_a_person
 fi
 
 if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == mutants-seal || "$TAMARIN_SET" == all ]]; then
@@ -290,7 +260,7 @@ restriction Only_A_or_B_remove" \
 
 restriction Only_A_or_B_remove"
     unreuse "$WORK/group-seal-puppet.spthy"
-    falsify "group sealing to a device R added" "$WORK/group-seal-puppet.spthy" removed_cannot_read_new_epoch
+    run_theory "Expecting falsification for group sealing to a device R added" "$WORK/group-seal-puppet.spthy" removed_cannot_read_new_epoch
 fi
 
 if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == mutants-rotate || "$TAMARIN_SET" == all ]]; then
@@ -300,7 +270,7 @@ if [[ "$TAMARIN_SET" == mutants || "$TAMARIN_SET" == mutants-rotate || "$TAMARIN
         "[ View(D, hd, sR, x, by, rpk), In(<v, sig>), !Pk(S, spk) ]
   --[ NIn(D, x, by), Eq(verify(sig, v, spk), true), AcceptRotate"
     unreuse "$WORK/group-rotate-member.spthy"
-    falsify "group rotating on a member's signature" "$WORK/group-rotate-member.spthy" recovery_key_not_swapped
+    run_theory "Expecting falsification for group rotating on a member's signature" "$WORK/group-rotate-member.spthy" recovery_key_not_swapped
 fi
 
-exit "$status"
+python3 "$SCRIPT_DIR/report.py" --check-set "$TAMARIN_SET" "${checked[@]}"

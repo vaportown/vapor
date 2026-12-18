@@ -2,8 +2,9 @@
 (*
  * Formal TLA+ specification of Vapor's in-place PTY swap protocol.
  *
- * Matches `RotationPhase`, `RotationInput`, `RotationEffect`, and `TraceEvent`
- * in `crates/vapor-core/src/contracts.rs`.
+ * One walk over distinct replacement accounts. The wrapper ends the walk on a
+ * repeated grant. The reducer emits the exclusion list. Staging and finalizing
+ * split one reducer input into two model steps. Prompt order is checked in Rust.
  *)
 
 EXTENDS Integers, FiniteSets
@@ -11,10 +12,16 @@ EXTENDS Integers, FiniteSets
 CONSTANTS
     PromptIds,      \* Finite set of prompt identifiers (e.g., {"p1", "p2"})
     MaxEpoch,       \* Upper bound on swap_epoch for finite TLC model checking
-    MaxLeaseToken   \* Upper bound on LeaseToken for finite TLC model checking
+    RecycleFailedToken,  \* Progress check abstracts a released token back to a free slot.
+    Flaw,                \* "none", "retire_typed" or "repeat_candidate"
+    MaxLeaseToken    \* Upper bound on LeaseToken for finite TLC model checking
 
 NoLease == 0
 LeaseTokens == 1..MaxLeaseToken
+
+ \* Account identities are interchangeable. Number them in grant order within
+ \* a walk. The initially serving account is never a candidate.
+Candidates == 1..(MaxLeaseToken - 1)
 
 Phases == {
     "running",
@@ -39,7 +46,8 @@ VARIABLES
     prev_swap_epoch,                \* Previous SwapEpoch (for invariant check)
     active_lease,                   \* Active child LeaseToken (or NoLease)
     pending_lease,                  \* Replacement child LeaseToken (or NoLease)
-    next_lease_token,               \* Monotonic lease token allocator
+    tried,                          \* Distinct candidates in this walk
+    next_lease_token,               \* Fresh handle outside the progress check
     queued_prompts,                 \* Prompts queued and awaiting delivery
     delivered_prompts,              \* Prompts delivered to an active child
     all_queued_ever,                \* Ghost set of every prompt ever queued
@@ -48,8 +56,7 @@ VARIABLES
     last_check_still_limited,       \* Result of OriginalCheckResult
     last_check_transcript_advanced, \* Result of OriginalCheckResult
     last_check_quota_renewed,       \* Result of OriginalCheckResult
-    last_replacement_disposition,   \* Disposition of the most recent replacement
-    retired_typed_replacement       \* Ghost flag: TRUE iff a typed replacement was ever retired
+    last_replacement_disposition    \* Disposition of the most recent replacement
 
 vars == <<
     phase,
@@ -58,6 +65,7 @@ vars == <<
     active_lease,
     pending_lease,
     next_lease_token,
+    tried,
     queued_prompts,
     delivered_prompts,
     all_queued_ever,
@@ -66,8 +74,7 @@ vars == <<
     last_check_still_limited,
     last_check_transcript_advanced,
     last_check_quota_renewed,
-    last_replacement_disposition,
-    retired_typed_replacement
+    last_replacement_disposition
 >>
 
 -----------------------------------------------------------------------------
@@ -80,6 +87,7 @@ Init ==
     /\ active_lease = 1
     /\ pending_lease = NoLease
     /\ next_lease_token = 2
+    /\ tried = {}
     /\ queued_prompts = {}
     /\ delivered_prompts = {}
     /\ all_queued_ever = {}
@@ -89,7 +97,6 @@ Init ==
     /\ last_check_transcript_advanced = FALSE
     /\ last_check_quota_renewed = FALSE
     /\ last_replacement_disposition = "none"
-    /\ retired_typed_replacement = FALSE
 
 -----------------------------------------------------------------------------
 (* Actions matching `RotationInput` in `crates/vapor-core/src/contracts.rs` *)
@@ -104,10 +111,11 @@ LimitDetected ==
     /\ replacement_typed' = FALSE
     /\ last_replacement_disposition' = "none"
     /\ UNCHANGED <<
+        tried,
         swap_epoch, active_lease, pending_lease, next_lease_token,
         queued_prompts, delivered_prompts, all_queued_ever,
         last_check_still_limited, last_check_transcript_advanced,
-        last_check_quota_renewed, retired_typed_replacement
+        last_check_quota_renewed
        >>
 
 \* Action: replacement_leased
@@ -116,6 +124,8 @@ ReplacementLeased ==
     /\ phase = "looking_for_account"
     /\ pending_lease = NoLease
     /\ next_lease_token <= MaxLeaseToken
+    /\ tried # Candidates
+    /\ tried' = tried \cup {Cardinality(tried) + 1}
     /\ phase' = "staging_replacement"
     /\ pending_lease' = next_lease_token
     /\ next_lease_token' = next_lease_token + 1
@@ -125,7 +135,7 @@ ReplacementLeased ==
         swap_epoch, active_lease, queued_prompts, delivered_prompts,
         all_queued_ever, original_stopped, last_check_still_limited,
         last_check_transcript_advanced, last_check_quota_renewed,
-        last_replacement_disposition, retired_typed_replacement
+        last_replacement_disposition
        >>
 
 \* Internal step: replacement staged and spawned, now awaiting admission.
@@ -135,11 +145,12 @@ StageCompleted ==
     /\ phase' = "awaiting_admission"
     /\ prev_swap_epoch' = swap_epoch
     /\ UNCHANGED <<
+        tried,
         swap_epoch, active_lease, pending_lease, next_lease_token,
         queued_prompts, delivered_prompts, all_queued_ever,
         replacement_typed, original_stopped, last_check_still_limited,
         last_check_transcript_advanced, last_check_quota_renewed,
-        last_replacement_disposition, retired_typed_replacement
+        last_replacement_disposition
        >>
 
 \* Action: no_account_available
@@ -150,11 +161,12 @@ NoAccountAvailable ==
     /\ phase' = "withdrawing"
     /\ prev_swap_epoch' = swap_epoch
     /\ UNCHANGED <<
+        tried,
         swap_epoch, active_lease, pending_lease, next_lease_token,
         queued_prompts, delivered_prompts, all_queued_ever,
         replacement_typed, original_stopped, last_check_still_limited,
         last_check_transcript_advanced, last_check_quota_renewed,
-        last_replacement_disposition, retired_typed_replacement
+        last_replacement_disposition
        >>
 
 \* Action: replacement_admitted
@@ -165,58 +177,61 @@ ReplacementAdmitted ==
     /\ phase' = "confirming_original"
     /\ prev_swap_epoch' = swap_epoch
     /\ UNCHANGED <<
+        tried,
         swap_epoch, active_lease, pending_lease, next_lease_token,
         queued_prompts, delivered_prompts, all_queued_ever,
         replacement_typed, original_stopped, last_check_still_limited,
         last_check_transcript_advanced, last_check_quota_renewed,
-        last_replacement_disposition, retired_typed_replacement
+        last_replacement_disposition
        >>
 
-\* Action: replacement_limited
-\* Replacement child itself hit a limit before admission; withdraw replacement.
+\* A late timeout or limit can race the final check of the original.
+Cleanup(destination) ==
+    /\ phase' = destination
+    /\ prev_swap_epoch' = swap_epoch
+    /\ pending_lease' = NoLease
+    /\ original_stopped' = FALSE
+    /\ last_replacement_disposition' =
+        IF pending_lease = NoLease THEN "none"
+        ELSE IF replacement_typed /\ Flaw # "retire_typed" THEN "released_independent"
+        ELSE "retired"
+    /\ replacement_typed' = FALSE
+    /\ tried' = IF destination = "running" \/ Flaw = "repeat_candidate" THEN {} ELSE tried
+    /\ next_lease_token' =
+        IF RecycleFailedToken /\ pending_lease # NoLease THEN pending_lease ELSE next_lease_token
+    /\ UNCHANGED <<
+        swap_epoch, active_lease,
+        queued_prompts, delivered_prompts, all_queued_ever,
+        last_check_still_limited, last_check_transcript_advanced,
+        last_check_quota_renewed
+       >>
+
 ReplacementLimited ==
-    /\ phase \in {"staging_replacement", "awaiting_admission"}
+    /\ phase \in {"staging_replacement", "awaiting_admission", "confirming_original"}
     /\ pending_lease # NoLease
-    /\ phase' = "withdrawing"
-    /\ prev_swap_epoch' = swap_epoch
-    /\ UNCHANGED <<
-        swap_epoch, active_lease, pending_lease, next_lease_token,
-        queued_prompts, delivered_prompts, all_queued_ever,
-        replacement_typed, original_stopped, last_check_still_limited,
-        last_check_transcript_advanced, last_check_quota_renewed,
-        last_replacement_disposition, retired_typed_replacement
-       >>
+    /\ Cleanup("looking_for_account")
 
-\* Action: replacement_timed_out
-\* Replacement child did not admit within the deadline; withdraw replacement.
 ReplacementTimedOut ==
-    /\ phase \in {"staging_replacement", "awaiting_admission"}
+    /\ phase \in {"staging_replacement", "awaiting_admission", "confirming_original"}
     /\ pending_lease # NoLease
-    /\ phase' = "withdrawing"
-    /\ prev_swap_epoch' = swap_epoch
-    /\ UNCHANGED <<
-        swap_epoch, active_lease, pending_lease, next_lease_token,
-        queued_prompts, delivered_prompts, all_queued_ever,
-        replacement_typed, original_stopped, last_check_still_limited,
-        last_check_transcript_advanced, last_check_quota_renewed,
-        last_replacement_disposition, retired_typed_replacement
-       >>
+    /\ Cleanup("looking_for_account")
 
 \* Action: replacement_user_typed
 \* User typed directly into the replacement before commit (`KeepTypedReplacement`).
-\* Marks replacement_typed = TRUE so it will be released as independent, never retired.
+\* Once typed, the replacement can only be promoted or released independently.
 ReplacementUserTyped ==
     /\ phase \in {"staging_replacement", "awaiting_admission", "confirming_original"}
     /\ pending_lease # NoLease
     /\ replacement_typed' = TRUE
-    /\ phase' \in {phase, "withdrawing"}
+    /\ phase' = phase
     /\ prev_swap_epoch' = swap_epoch
     /\ UNCHANGED <<
+        tried,
         swap_epoch, active_lease, pending_lease, next_lease_token,
         queued_prompts, delivered_prompts, all_queued_ever,
         original_stopped, last_check_still_limited,
         last_check_transcript_advanced, last_check_quota_renewed,
-        last_replacement_disposition, retired_typed_replacement
+        last_replacement_disposition
        >>
 
 \* Action: original_check_result
@@ -233,10 +248,11 @@ OriginalCheckResult(still_limited, transcript_advanced, quota_renewed) ==
        THEN phase' = "swapping_in_place"
        ELSE phase' = "withdrawing"
     /\ UNCHANGED <<
+        tried,
         swap_epoch, active_lease, pending_lease, next_lease_token,
         queued_prompts, delivered_prompts, all_queued_ever,
         replacement_typed, original_stopped,
-        last_replacement_disposition, retired_typed_replacement
+        last_replacement_disposition
        >>
 
 \* Internal step: commit the in-place PTY swap.
@@ -255,49 +271,33 @@ CommitSwap ==
     /\ original_stopped' = TRUE
     /\ last_replacement_disposition' = "committed"
     /\ replacement_typed' = FALSE
+    /\ tried' = {}
     /\ UNCHANGED <<
         next_lease_token, all_queued_ever,
         last_check_still_limited, last_check_transcript_advanced,
-        last_check_quota_renewed, retired_typed_replacement
-       >>
-
-\* Internal step: complete withdrawal back to running with the original child intact.
-\* Never stops original, never increments swap_epoch, never drops queued prompts.
-\* If user typed in replacement, releases it as independent rather than retiring it.
-CompleteWithdraw ==
-    /\ phase = "withdrawing"
-    /\ phase' = "running"
-    /\ prev_swap_epoch' = swap_epoch
-    /\ pending_lease' = NoLease
-    /\ original_stopped' = FALSE
-    /\ last_replacement_disposition' =
-        IF pending_lease = NoLease THEN "none"
-        ELSE IF replacement_typed THEN "released_independent"
-        ELSE "retired"
-    /\ retired_typed_replacement' =
-        retired_typed_replacement \/ (pending_lease # NoLease /\ replacement_typed /\ FALSE)
-    /\ replacement_typed' = FALSE
-    /\ UNCHANGED <<
-        swap_epoch, active_lease, next_lease_token,
-        queued_prompts, delivered_prompts, all_queued_ever,
-        last_check_still_limited, last_check_transcript_advanced,
         last_check_quota_renewed
        >>
+
+CompleteWithdraw ==
+    /\ phase = "withdrawing"
+    /\ Cleanup("running")
 
 \* Action: user_queued_prompt
 \* User queues a prompt at any phase; it must never be lost across commit or withdraw.
 UserQueuedPrompt(p) ==
     /\ p \in PromptIds
-    /\ p \notin all_queued_ever
+    \* Duplicate IDs already in the queue leave it intact. The validator checks
+    \* the first payload wins and verifies delivery order on commit.
+    /\ (p \notin all_queued_ever \/ p \in queued_prompts)
     /\ queued_prompts' = queued_prompts \cup {p}
     /\ all_queued_ever' = all_queued_ever \cup {p}
     /\ prev_swap_epoch' = swap_epoch
     /\ UNCHANGED <<
+        tried,
         phase, swap_epoch, active_lease, pending_lease, next_lease_token,
         delivered_prompts, replacement_typed, original_stopped,
         last_check_still_limited, last_check_transcript_advanced,
-        last_check_quota_renewed, last_replacement_disposition,
-        retired_typed_replacement
+        last_check_quota_renewed, last_replacement_disposition
        >>
 
 \* Normal delivery of queued prompts when running and idle.
@@ -308,11 +308,11 @@ DeliverQueuedWhileRunning ==
     /\ queued_prompts' = {}
     /\ prev_swap_epoch' = swap_epoch
     /\ UNCHANGED <<
+        tried,
         phase, swap_epoch, active_lease, pending_lease, next_lease_token,
         all_queued_ever, replacement_typed, original_stopped,
         last_check_still_limited, last_check_transcript_advanced,
-        last_check_quota_renewed, last_replacement_disposition,
-        retired_typed_replacement
+        last_check_quota_renewed, last_replacement_disposition
        >>
 
 -----------------------------------------------------------------------------
@@ -335,6 +335,16 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* Each continuously enabled group eventually answers. A withdrawal counts as
+\* completion. No assumption of a healthy provider, a successful swap or a clock.
+AnswerRequest == ReplacementLeased \/ NoAccountAvailable
+AnswerAdmission == ReplacementAdmitted \/ ReplacementLimited \/ ReplacementTimedOut
+AnswerOriginal == \E a, b, c \in BOOLEAN : OriginalCheckResult(a, b, c)
+FinishStep == CommitSwap \/ CompleteWithdraw
+Responsive == Spec /\ WF_vars(AnswerRequest) /\ WF_vars(AnswerAdmission)
+                   /\ WF_vars(AnswerOriginal) /\ WF_vars(FinishStep)
+BackToRunning == (phase # "running") ~> (phase = "running")
+
 -----------------------------------------------------------------------------
 (* Safety Invariants *)
 
@@ -345,6 +355,8 @@ TypeOK ==
     /\ active_lease \in LeaseTokens
     /\ pending_lease \in LeaseTokens \cup {NoLease}
     /\ next_lease_token \in 1..(MaxLeaseToken + 1)
+    /\ tried \subseteq Candidates
+    /\ (phase = "running" => tried = {})
     /\ queued_prompts \subseteq PromptIds
     /\ delivered_prompts \subseteq PromptIds
     /\ all_queued_ever \subseteq PromptIds
@@ -354,18 +366,22 @@ TypeOK ==
     /\ last_check_transcript_advanced \in BOOLEAN
     /\ last_check_quota_renewed \in BOOLEAN
     /\ last_replacement_disposition \in Dispositions
-    /\ retired_typed_replacement \in BOOLEAN
 
 \* Original is NEVER stopped if transcript_advanced \/ quota_renewed \/ ~still_limited.
 NoStaleOriginalStop ==
     original_stopped =>
         (last_check_still_limited /\ ~last_check_transcript_advanced /\ ~last_check_quota_renewed)
 
-\* If user typed in replacement before commit/withdraw, replacement is released
-\* as independent and never retired/killed.
+\* A typed lease stays typed until promoted or released independently.
 KeepTypedReplacement ==
-    /\ ~retired_typed_replacement
-    /\ (replacement_typed => last_replacement_disposition # "retired")
+    [][ (pending_lease # NoLease /\ replacement_typed) =>
+        ( \/ (pending_lease' = pending_lease /\ replacement_typed')
+          \/ (pending_lease' = NoLease /\
+              IF phase = "swapping_in_place"
+              THEN active_lease' = pending_lease /\ last_replacement_disposition' = "committed"
+              ELSE last_replacement_disposition' = "released_independent")
+        )
+      ]_vars
 
 \* Queued prompt set is never dropped on commit or withdraw.
 NoLostQueuedPrompts ==

@@ -928,8 +928,15 @@
     },
     "loop.path": {
       "path": ".github/workflows/ci.yml",
-      "before": "grep -Eq '^(crates/vapor-vt/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\"",
-      "after": "grep -Eq '^(crates/vapor-tui/|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\"",
+      "before": "grep -Eq '^(crates/vapor-vt/|scripts/(check|test)-kani\\.py$|Cargo\\.(toml|lock)$|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\"",
+      "after": "grep -Eq '^(crates/vapor-tui/|scripts/(check|test)-kani\\.py$|Cargo\\.(toml|lock)$|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"kani=true\" >> \"$GITHUB_OUTPUT\" || echo \"kani=false\" >> \"$GITHUB_OUTPUT\"",
+      "expect": ["development.loop"],
+      "expectBroken": ["development.loop"]
+    },
+    "loop.rotation": {
+      "path": ".github/workflows/ci.yml",
+      "before": "grep -Eq '^(specs/|Cargo\\.(toml|lock)$|crates/vapor-(core|kernel|sim|proto)/|crates/vapor/src/swap(\\.rs$|/)|crates/vapor/tests/e2e_pty_rotation\\.rs$|crates/vapor-store/src/(missions|mission_effects|sealed/)|crates/vapord/src/(missions|mission_executor|trigger_runs)|crates/vapor-triggers/src/definition\\.rs$|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tla=true\" >> \"$GITHUB_OUTPUT\" || echo \"tla=false\" >> \"$GITHUB_OUTPUT\"",
+      "after": "grep -Eq '^(specs/|Cargo\\.(toml|lock)$|crates/vapor-(kernel|sim|proto)/|crates/vapor/src/swap(\\.rs$|/)|crates/vapor/tests/e2e_pty_rotation\\.rs$|crates/vapor-store/src/(missions|mission_effects|sealed/)|crates/vapord/src/(missions|mission_executor|trigger_runs)|crates/vapor-triggers/src/definition\\.rs$|\\.github/workflows/ci\\.yml)' <<< \"$DIFF\" && echo \"tla=true\" >> \"$GITHUB_OUTPUT\" || echo \"tla=false\" >> \"$GITHUB_OUTPUT\"",
       "expect": ["development.loop"],
       "expectBroken": ["development.loop"]
     },
@@ -2463,6 +2470,19 @@
       "before": "Automatic Codex attempts and on-demand Claude resets",
       "after": "Manual claims only",
       "expect": ["reset.claude", "reset.background"]
+    },
+    "release.verify-size-result": {
+      "path": "scripts/test-release-archive.py",
+      "before": "sizes.check_returncode()",
+      "after": "print(sizes.returncode)",
+      "expect": ["release.archive"],
+      "expectBroken": ["release.archive"]
+    },
+    "release.size-comment": {
+      "path": "scripts/test-release-archive.py",
+      "before": "# Surface size deltas before subprocess smoke tests.",
+      "after": "# Report byte deltas before smoke tests.",
+      "expect": []
     },
     "release.verify-table": {
       "path": "crates/vapor/tests/release_limits.rs",
@@ -6391,15 +6411,15 @@
     },
     "field.ci-ignore-changes": {
       "path": ".github/workflows/ci.yml",
-      "before": "[[ \"$CHANGES\" == success ]] || exit 1",
-      "after": "true",
+      "before": "if changes[\"result\"] != \"success\":",
+      "after": "if False:",
       "expect": ["review.passages"],
       "expectBroken": []
     },
     "field.ci-ignore-fast": {
       "path": ".github/workflows/ci.yml",
-      "before": "true/success/success/success|false/skipped/skipped/skipped",
-      "after": "true/failure/success/success|false/skipped/skipped/skipped",
+      "before": "if (selected, result) not in {(\"true\", \"success\"), (\"false\", \"skipped\")}:",
+      "after": "if name != \"fast\" and (selected, result) not in {(\"true\", \"success\"), (\"false\", \"skipped\")}:",
       "expect": ["review.passages"],
       "expectBroken": []
     },
