@@ -79,12 +79,16 @@
         {"action":"Save the design and press s.","expect":"The preview shows the layout and reuse terms. The item stays private.","image":"apps-share.svg"},
         {"action":"Save a new file and open it on the second device.","expect":"The recipient reviews the app before adding it.","image":"apps-review.svg"},
         {"action":"Add the app on the second device.","expect":"The app opens empty with the same name and an option to add an item.","image":"apps-received.svg"},
-        {"action":"On the first device, focus the pinned reading tab and press Enter.","expect":"The correct local installation opens with its own private item.","image":"apps-pinned.svg"},
+        {"action":"On the first device, open a session and press + then End.","expect":"Custom apps appears alongside the built-in apps and guide.","image":"apps-choose.svg"},
+        {"action":"Press Enter to see installed apps.","expect":"Books appears by name without exposing any items.","image":"apps-installed.svg"},
+        {"action":"Add Sketches to this library from another visit, then press Enter on Books.","expect":"The panel asks to reload. No app is pinned from the expired list.","image":"apps-changed.svg"},
+        {"action":"Press r and move down to Books.","expect":"Both apps are shown. An early Enter before the new row is visible has no effect.","image":"apps-reloaded.svg"},
+        {"action":"Press Enter to pin Books, then Enter to open the saved tab.","expect":"Only the installation reference and a generic title reach shared tabs. The local app opens with its own private item.","image":"apps-pinned.svg"},
         {"action":"Add the field notes for survey 19. At 30 columns and five rows, press d.","expect":"The removal question starts with the item title and offers a way to scroll.","image":"apps-remove.svg"},
         {"action":"Press Enter, then End. Read the question, press Esc, and reopen the item.","expect":"Enter leaves the question open. End reveals the survey number and the rest of the question. The item is still available after Esc.","image":"apps-remove-end.svg"}
       ],
       "run":["cargo","test","--no-fail-fast","-p","vapor-tui","--test","session_journey","--test","tui_render"],
-      "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
+      "sources":["crates/vapor-tui/src/app/panel.rs","crates/vapor-tui/src/app/panel/picker.rs","crates/vapor-tui/src/local_apps.rs","crates/vapor-tui/src/local_apps/view.rs","crates/vapor-tui/src/local_apps/form.rs","crates/vapor-tui/src/local_apps/files.rs","crates/vapor-tui/src/local_apps/worker.rs","crates/vapor-tui/tests/session_journey.rs"]
     },
     "keep-session": {
       "title": "Keep a running session and start more work in its Mission",
@@ -694,7 +698,7 @@
         {"action":"Load a ready harness and a limited harness.","expect":"The summary, meters, and active session share the same snapshot.","image":"pool-wide.svg"},
         {"action":"Compare three clients in a 54 by 30 pane.","expect":"Each harness shows a distinct provider symbol, name, readiness, and remaining quota.","image":"side-pool.svg"},
         {"action":"Select the limited harness at 54 columns.","expect":"The earned reset, 5% left, and reset shortcut fit.","image":"pool-reset.svg"},
-        {"action":"Press Tab and switch to a 30-column terminal.","expect":"The session ID and time on this harness fit. The inactive harness has no reset action.","image":"pool-active.svg"},
+        {"action":"Press Tab and switch to a 30-column terminal.","expect":"The two small gauges compare 5% and 40% left. The session ID and time fit. The inactive harness has no reset action.","image":"pool-active.svg"},
         {"action":"Try r from the active session pane, then return to the harness and try again.","expect":"Only the focused harness returns an open-link request."},
         {"action":"Change quota and lease order through a full refresh and through live events.","expect":"The same harness and session stay selected. A reset targets the selected harness."},
         {"action":"Sign out the selected harness at 58 columns and press r.","expect":"Both readings show n/a. The reset shortcut disappears and opens no link. A new reading restores the shortcut.","image":"pool-signed-out.svg"},

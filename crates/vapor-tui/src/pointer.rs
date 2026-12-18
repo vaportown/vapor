@@ -72,7 +72,7 @@ pub(crate) struct FrameCtx {
     pub shortcuts: Vec<&'static str>,
     pub grid_columns: usize,
     pub side_by_side: bool,
-    pub app_choice: Option<usize>,
+    pub app_choice: Option<crate::app::panel::Control>,
     pub panel: Option<Rect>,
     pub views: Vec<crate::scroll::Viewport>,
     pub attachment: Option<Rect>,

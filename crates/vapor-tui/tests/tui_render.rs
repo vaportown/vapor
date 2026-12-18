@@ -438,6 +438,7 @@ fn pool_matches_visible_controls_to_the_focused_pane() {
     state.handle_key(KeyCode::Tab);
     let leases = checkpoint(&state, 30, "pool-active.svg");
     for label in [
+        "5h 5%▁ 7d 40%▃",
         "claude-alpha",
         "codex-beta",
         "LIMITED",
@@ -984,6 +985,65 @@ fn trail_runway_tracks_selected_account_meter_evidence() {
 
 #[path = "documents/new_mission.rs"]
 mod new_mission;
+
+// spec[verify ui.stats.compact]
+#[test]
+fn compact_pool_gauges_compare_each_observed_window_without_color() {
+    for (short, week, expected, weekly) in [
+        (Some(0), Some(0), "100%█", "100%█"),
+        (Some(10_000), Some(9_999), "0%·", "<1%▁"),
+        (Some(2_500), Some(7_500), "75%▆", "25%▂"),
+        (Some(9_999), None, "<1%▁", "n/a"),
+        (None, None, "n/a", "n/a"),
+    ] {
+        let mut pool = sample_snapshot();
+        pool.accounts.remove(0);
+        pool.accounts[0].provider = ProviderKind::Antigravity;
+        let usage = pool.accounts[0].usage.as_mut().unwrap();
+        for (meter, reading) in [(&mut usage.five_hour, short), (&mut usage.weekly, week)] {
+            let window = meter.as_mut().unwrap();
+            if let Some(used) = reading {
+                window.used = BasisPoints(used);
+            } else {
+                window.resets_at_secs = Some(NOW);
+            }
+        }
+        let mut state = TuiState::new(pool, GraphicsMode::UnicodeTruecolor, "Rex", "Local");
+        state.no_color = true;
+        for width in [27, 28, 29, 30, 31, 40, 41, 51, 52, 54, 58, 66, 87] {
+            state.set_terminal_width(width);
+            let mut view = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            view.draw(|frame| draw_frame(frame, &state)).unwrap();
+            let screen = buffer_to_string(&view);
+            let row = screen
+                .lines()
+                .find(|r| {
+                    if width < 52 {
+                        r.contains("5h") && r.contains("7d")
+                    } else {
+                        r.contains("claude-alpha")
+                    }
+                })
+                .unwrap_or_else(|| panic!("{width}\n{screen}"));
+            if width < 41 {
+                assert!(row.contains("Antigravity"), "{row}");
+            }
+            let mut readings = row;
+            for gauge in [expected, weekly] {
+                let value = if width >= 52 && gauge == "100%█" {
+                    "100%"
+                } else {
+                    gauge
+                };
+                readings = readings
+                    .split_once(value)
+                    .unwrap_or_else(|| panic!("{width} {value}\n{screen}"))
+                    .1;
+            }
+            assert!(!row.contains("n/a·") && !row.contains("n/a▁"));
+        }
+    }
+}
 
 #[test]
 fn the_pool_shows_what_is_left_without_counting_expired_or_missing_windows() {
