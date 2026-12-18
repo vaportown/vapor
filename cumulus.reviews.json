@@ -332,8 +332,8 @@
   "mission.answers": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Traced the matching project and question through the Forum cursor and wake. An unrelated project could neither read nor answer. The paused Mission stayed idle after an answer. Resuming put the exact text in one new pass. Store checks cover replay, competing answers and restart.",
-    "fingerprint": "539766323acc61a2c9a1ef292e1e856ac2e1512db2e48508d827c6b6a8654bcb"
+    "evidence": "Traced the Forum cursor and both answer paths through the current Mission supervisor. The private lifecycle kept another project from the answer. Context, read and edit all stopped after checkpoint. The paused Mission waited for resume, then delivered the exact answer to one new pass. Competing answers, restart and replayed cursors produced no duplicate wake in the store checks.",
+    "fingerprint": "8fa56248665917d6c1aa901e209b3e7b3dbb5cdbb2b1505b5dd5529e5d1201ec"
   },
   "mission.checkpoint": {
     "assessment": "supported",
