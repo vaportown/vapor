@@ -247,13 +247,19 @@ pub(crate) fn start(state: &DaemonState) {
     }
     let devices: Arc<StdMutex<Option<(Instant, DeviceFacts)>>> = Arc::default();
     let slot = Arc::clone(&devices);
+    // Without a desktop session the reading is unknown whatever the devices say,
+    // so the device reader rests until a session appears.
+    let in_session = Arc::new(AtomicBool::new(false));
+    let session = Arc::clone(&in_session);
     let closing = state.clone();
     let spawned = std::thread::Builder::new()
         .name("presence-devices".into())
         .spawn(move || {
             while !closing.event_log().is_closing() {
-                let facts = vapor_os::presence::devices(own);
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), facts));
+                if session.load(Ordering::Relaxed) {
+                    let facts = vapor_os::presence::devices(own);
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), facts));
+                }
                 std::thread::sleep(DEVICES_EVERY);
             }
         });
@@ -267,9 +273,16 @@ pub(crate) fn start(state: &DaemonState) {
             let mut tracker = Tracker::default();
             while !state.event_log().is_closing() {
                 let fast = vapor_os::presence::fast();
-                let device = devices
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let gui = fast.gui == Some(true);
+                in_session.store(gui, Ordering::Relaxed);
+                let last = *devices.lock().unwrap_or_else(|e| e.into_inner());
+                if gui && last.is_none() {
+                    // The first device read is under way. Keep the reading
+                    // unknown rather than count every device as busy.
+                    std::thread::sleep(FAST_EVERY);
+                    continue;
+                }
+                let device = last
                     .filter(|(at, _)| at.elapsed() <= DEVICES_STALE)
                     .map(|(_, facts)| facts)
                     .unwrap_or_default();
@@ -305,7 +318,7 @@ fn bad(message: impl Into<String>) -> Response {
 // spec[impl person.presence.wait]
 async fn read(AxumState(state): AxumState<DaemonState>, RawQuery(raw): RawQuery) -> Response {
     let mut until: Option<Vec<State>> = None;
-    let mut wait = 0;
+    let mut wait: Option<u64> = None;
     let raw = raw.unwrap_or_default();
     let pairs: Vec<_> = raw.split('&').filter(|p| !p.is_empty()).collect();
     if pairs.len() > 2 {
@@ -319,8 +332,8 @@ async fn read(AxumState(state): AxumState<DaemonState>, RawQuery(raw): RawQuery)
                     Err(err) => return bad(err),
                 }
             }
-            ("wait", value) => match value.parse::<u64>() {
-                Ok(secs) if secs <= MAX_WAIT_SECS => wait = secs,
+            ("wait", value) if wait.is_none() => match value.parse::<u64>() {
+                Ok(secs) if secs <= MAX_WAIT_SECS => wait = Some(secs),
                 _ => {
                     return bad(format!(
                         "wait is a whole number of seconds from 0 to {MAX_WAIT_SECS}"
@@ -330,6 +343,7 @@ async fn read(AxumState(state): AxumState<DaemonState>, RawQuery(raw): RawQuery)
             (key, _) => return bad(format!("bad query {key:?}")),
         }
     }
+    let wait = wait.unwrap_or(0);
     if wait > 0 && until.is_none() {
         return bad("wait needs until");
     }

@@ -313,6 +313,7 @@ async fn the_route_serves_only_the_coarse_reading() {
         "/v2/presence?until=available&wait=x",
         "/v2/presence?pid=1",
         "/v2/presence?until=idle&until=away",
+        "/v2/presence?wait=1&wait=2",
     ] {
         assert_eq!(get(&app, bad).await.0, 400, "{bad}");
     }
@@ -370,6 +371,47 @@ async fn presence_never_reaches_the_relay() {
             .unwrap()
             .status();
         assert_ne!(direct.as_u16(), 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn change_events_stay_off_other_listeners() {
+    use crate::events_v2::HostRule;
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let mut tracker = Tracker::default();
+    tracker.observe(State::Watching, vec![], at(5_000));
+    let change = tracker
+        .observe(
+            State::Watching,
+            vec![],
+            at(5_000 + SETTLE.as_millis() as u64),
+        )
+        .1
+        .unwrap();
+    record(&state, &change);
+    let presence = format!("\"{}\"", vapor_events::presence::CHANGED);
+    for (rule, host, seen) in [
+        (HostRule::Socket, None, true),
+        (HostRule::Loopback(7845), Some("127.0.0.1:7845"), true),
+        (HostRule::Remote, Some("10.0.0.2:7845"), false),
+    ] {
+        let router = crate::events_v2::routes(state.clone(), rule, None).with_state(state.clone());
+        let mut request = Request::get("/events?after=0");
+        if let Some(host) = host {
+            request = request.header("host", host);
+        }
+        let response = router
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{rule:?}");
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let text = page["events"].to_string();
+        assert_eq!(text.contains(&presence), seen, "{rule:?}: {text}");
+        assert!(page["next"].as_u64().unwrap() > 0, "{rule:?}");
     }
 }
 

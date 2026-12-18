@@ -21,7 +21,8 @@ and is readable only on its own host.
 
 `wait` returns when the state is one of --until (default: available), and exits 2
 with the state at that moment once --timeout passes (default: 600 seconds; 0 checks
-once).";
+once). When the state stays unknown, because the host has no desktop session or
+no probe for this system, `wait` exits 3 at once: ask the person in the usual way.";
 
 /// The longest one request waits; the daemon refuses more.
 const REQUEST_WAIT_SECS: u64 = 60;
@@ -29,6 +30,22 @@ const REQUEST_WAIT_SECS: u64 = 60;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 /// The exit code when the wait ends before the state arrives.
 const TIMED_OUT: i32 = 2;
+/// The exit code when the host cannot tell, so waiting would not help.
+const UNKNOWN: i32 = 3;
+/// An unknown reading that holds this long is the host's answer, not a daemon
+/// still taking its first readings.
+const UNKNOWN_SETTLED_MS: u64 = 5_000;
+/// The pause before asking again after an early answer.
+const RETRY: Duration = Duration::from_millis(500);
+
+fn unknown_settled(reading: &Reading) -> bool {
+    reading.state == State::Unknown
+        && reading
+            .sampled_at
+            .millis()
+            .saturating_sub(reading.since.millis())
+            >= UNKNOWN_SETTLED_MS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PresenceCommand {
@@ -128,8 +145,7 @@ async fn read(client: &VaporClient, query: &str, wait: u64) -> Result<Reading, S
     match status {
         200..=299 => serde_json::from_slice(&body)
             .map_err(|e| format!("The daemon returned an unreadable presence reading: {e}.")),
-        404 => Err("The running daemon predates presence. Install this version of Vapor and run `vapor daemon restart`.".into()),
-        403 => Err("Presence is readable only on its own host, not through Cloud Relay.".into()),
+        404 => Err("The daemon has no presence reading for this caller. Presence is read on its own host only, and an older daemon needs `vapor daemon restart` after you install this version.".into()),
         status => {
             let message = serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
@@ -174,15 +190,30 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     };
     let client = VaporClient::from_env()?;
     let states: Vec<_> = until.iter().map(|s| s.as_str()).collect();
+    // Ask to be woken by unknown too, so a host that cannot tell answers at once.
+    let mut wake = states.clone();
+    if !until.contains(&State::Unknown) {
+        wake.push(State::Unknown.as_str());
+    }
     let started = Instant::now();
     loop {
         let left = timeout.saturating_sub(started.elapsed()).as_secs();
         let wait = left.min(REQUEST_WAIT_SECS);
-        let query = format!("until={}&wait={wait}", states.join(","));
+        let query = format!("until={}&wait={wait}", wake.join(","));
+        let asked = Instant::now();
         let reading = read(&client, &query, wait).await?;
         if until.contains(&reading.state) {
             print(&reading, json)?;
             return Ok(0);
+        }
+        if unknown_settled(&reading) {
+            print(&reading, json)?;
+            if !json {
+                eprintln!(
+                    "This host cannot tell whether the person is free. Ask them in the usual way."
+                );
+            }
+            return Ok(UNKNOWN);
         }
         if started.elapsed() >= timeout || left == 0 {
             print(&reading, json)?;
@@ -195,6 +226,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             return Ok(TIMED_OUT);
         }
+        // An early answer that is not the state: a daemon that is closing, or
+        // one still taking its first readings. Pause before asking again.
+        if asked.elapsed() < Duration::from_secs(wait) {
+            tokio::time::sleep(RETRY).await;
+        }
     }
 }
 
@@ -206,6 +242,19 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_an_unknown_that_holds_ends_the_wait() {
+        let reading = |state, since: u64, sampled: u64| Reading {
+            state,
+            since: Timestamp::from_millis(since),
+            sampled_at: Timestamp::from_millis(sampled),
+            unread: vec![Signal::Session],
+        };
+        assert!(!unknown_settled(&reading(State::Unknown, 1_000, 2_000)));
+        assert!(unknown_settled(&reading(State::Unknown, 1_000, 6_000)));
+        assert!(!unknown_settled(&reading(State::Away, 1_000, 60_000)));
     }
 
     #[test]

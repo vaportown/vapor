@@ -136,7 +136,7 @@ long vapor_presence_display_assertions(struct vapor_presence_assertion *out, siz
                 if ((size_t)count < cap) {
                     struct vapor_presence_assertion *slot = &out[count];
                     id owner = entry[@"AssertPID"];
-                    slot->pid = [owner isKindOfClass:NSNumber.class] ? [owner intValue] : [pid intValue];
+                    slot->pid = [owner isKindOfClass:NSNumber.class] ? [owner intValue] : ([pid isKindOfClass:NSNumber.class] ? [pid intValue] : -1);
                     id behalf = entry[@"AssertionOnBehalfOfPID"];
                     slot->on_behalf_of = [behalf isKindOfClass:NSNumber.class] ? [behalf intValue] : -1;
                     id name = entry[@"Process Name"];
@@ -171,11 +171,17 @@ static int process_recording_input(pid_t own) {
         return -1;
     }
     int found = 0;
+    int unreadable = 0;
     for (UInt32 i = 0; i < size / sizeof(AudioObjectID); i++) {
         AudioObjectPropertyAddress input = global(kAudioProcessPropertyIsRunningInput);
         UInt32 running = 0;
         UInt32 runningSize = sizeof(running);
-        if (AudioObjectGetPropertyData(processes[i], &input, 0, NULL, &runningSize, &running) != noErr || !running) continue;
+        if (AudioObjectGetPropertyData(processes[i], &input, 0, NULL, &runningSize, &running) != noErr) {
+            // A process that will not answer may be recording. Let the device check decide.
+            unreadable = 1;
+            continue;
+        }
+        if (!running) continue;
         AudioObjectPropertyAddress pidAddress = global(kAudioProcessPropertyPID);
         pid_t pid = 0;
         UInt32 pidSize = sizeof(pid);
@@ -185,7 +191,7 @@ static int process_recording_input(pid_t own) {
         break;
     }
     free(processes);
-    return found;
+    return found || !unreadable ? found : -1;
 }
 
 // Whether any audio input device is open in any process. Says a device is open, not
