@@ -994,6 +994,9 @@ fn session_title(state: &TuiState, task: &vapor_proto::TaskRecord, slot: &str) -
         .unwrap_or_else(|| projected(state, Some(task), slot, &task.title))
 }
 
+// spec[impl session.activity.thinking-first]
+// Only the current public label is eligible. The current response summary
+// stays beside it in the grid and detail even with just a working signal.
 fn live_activity(task: &vapor_proto::TaskRecord) -> &'static str {
     use vapor_proto::LiveActivity;
     LiveActivity::from_label(&task.headline)
