@@ -9,11 +9,8 @@ use serde_json::{from_str, from_value, json};
 use std::sync::Arc;
 use vapor_proto::{HostId, NATIVE_SESSION_FACET, ProviderKind, SessionId};
 
-// spec[verify summary.reader.disclosure] spec[verify summary.media.render] spec[verify summary.media.context]
-#[test]
-fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
-    let mut replies: serde_json::Value = from_str(include_str!("generated-summary.json")).unwrap();
-    let mut item = task("session-automatic", "Sample", "working");
+fn automatic_task(state: &str) -> vapor_proto::TaskRecord {
+    let mut item = task("session-automatic", "Sample", state);
     item.provider = ProviderKind::Claude;
     item.host_id = Some(HostId("workstation".into()));
     item.session_id = Some(SessionId("automatic".into()));
@@ -21,7 +18,102 @@ fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
         NATIVE_SESSION_FACET.into(),
         json!({"provider":"claude","id":"00000000-0000-4000-8000-000000000022"}),
     );
+    item
+}
+
+#[test]
+fn a_single_result_still_opens_both_the_chapter_and_the_original() {
+    let result = "Drafted the café announcement.";
+    let mut replies: serde_json::Value = from_str(include_str!("generated-summary.json")).unwrap();
+    let summary = &mut replies["compact"]["sessions"][0];
+    summary["chapter"]["summary"] = json!(result);
+    summary["latest_turn"]["summary"] = json!(result);
+    let mut item = automatic_task("idle");
+    item.headline = result.into();
     let mut state = compact_sessions(vec![item]);
+    state.enable_session_input(true);
+    let request = state
+        .summary_query("workstation", &["session-automatic".into()])
+        .unwrap();
+    assert!(state.apply_session_summaries(
+        &request,
+        Some(from_value(replies["compact"].clone()).unwrap())
+    ));
+    state.handle_key(Key::Enter);
+    let screen = checkpoint(&state, 54, "generated-single.svg");
+    assert_eq!(screen.matches(result).count(), 1, "{screen}");
+    assert!(
+        screen
+            .split_once(result)
+            .unwrap()
+            .1
+            .contains("i Reply to session"),
+        "{screen}"
+    );
+    assert!(matches!(
+        activate_label(&mut state.clone(), &screen, "i Reply"),
+        Some(TuiAction::SessionInput(_))
+    ));
+    assert!(
+        screen.contains("Ready") && screen.contains("Latest turn"),
+        "{screen}"
+    );
+    let mut narrow = state.clone();
+    narrow.set_terminal_width(24);
+    let wrapped = super::scrolling::screen(&narrow, 24, 28);
+    for (view, frame) in [(&state, &screen), (&narrow, &wrapped)] {
+        assert_eq!(
+            activate_label(&mut view.clone(), frame, "Chapter"),
+            Some(TuiAction::ReadChapters),
+            "{frame}"
+        );
+        assert!(
+            matches!(
+                activate_label(&mut view.clone(), frame, "Latest turn"),
+                Some(TuiAction::ReadOriginal(turn)) if turn.turn == 3
+            ),
+            "{frame}"
+        );
+    }
+    assert!(matches!(
+        activate_label(&mut state.clone(), &screen, result),
+        Some(TuiAction::ReadOriginal(turn)) if turn.turn == 3
+    ));
+
+    // The earlier combined heading must never open a newer exchange.
+    let summary = &mut replies["compact"]["sessions"][0];
+    let next = "e_0042ee928acc8a4efeef0004";
+    summary["pending_from"] = json!(4);
+    summary["pending_turn"] = json!({
+        "turn":4, "exchange_id":next, "request":"Say hello.", "response":"Say hello."
+    });
+    let request = state
+        .summary_query("workstation", &["session-automatic".into()])
+        .unwrap();
+    assert!(state.apply_session_summaries(
+        &request,
+        Some(from_value(replies["compact"].take()).unwrap())
+    ));
+    let pending = super::scrolling::screen(&state, 54, 28);
+    assert_eq!(pending.matches("Say hello.").count(), 2, "{pending}");
+    assert!(!matches!(
+        activate_label(&mut state.clone(), &pending, "Latest turn"),
+        Some(TuiAction::ReadOriginal(_))
+    ));
+    assert!(
+        matches!(
+            activate_label(&mut state, &pending, "Response"),
+            Some(TuiAction::ReadOriginal(turn)) if turn.turn == 4 && turn.exchange_id == next
+        ),
+        "{pending}"
+    );
+}
+
+// spec[verify summary.reader.disclosure] spec[verify summary.media.render] spec[verify summary.media.context]
+#[test]
+fn reopen_a_generated_turn_and_its_diagrams_after_a_lost_read() {
+    let mut replies: serde_json::Value = from_str(include_str!("generated-summary.json")).unwrap();
+    let mut state = compact_sessions(vec![automatic_task("working")]);
     let request = state
         .summary_query("workstation", &["session-automatic".into()])
         .unwrap();

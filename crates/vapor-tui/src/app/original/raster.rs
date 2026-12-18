@@ -39,14 +39,14 @@ fn convert(w: u32, h: u32, data: &[u8], channels: usize) -> Option<Pixmap> {
     Some(result)
 }
 
-fn jpeg(data: &[u8]) -> Option<Pixmap> {
+pub(super) fn jpeg(data: &[u8], max: u32) -> Option<Pixmap> {
     use zune_jpeg::{
         JpegDecoder,
         zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
     };
     let options = DecoderOptions::default()
-        .set_max_width(DIM as usize)
-        .set_max_height(DIM as usize)
+        .set_max_width(max as usize)
+        .set_max_height(max as usize)
         .set_strict_mode(true)
         .jpeg_set_max_scans(64)
         .jpeg_set_out_colorspace(ColorSpace::RGB);
@@ -112,7 +112,7 @@ pub(super) fn decode(data: &[u8], expected: Option<&str>) -> Option<Pixmap> {
         canvas(field(16)?, field(20)?)?;
         Pixmap::decode_png(data).ok()
     } else if data.starts_with(b"\xff\xd8\xff") && matches_type("image/jpeg") {
-        jpeg(data)
+        jpeg(data, DIM)
     } else if data.starts_with(b"RIFF") && data.get(8..12)? == b"WEBP" && matches_type("image/webp")
     {
         webp(data)

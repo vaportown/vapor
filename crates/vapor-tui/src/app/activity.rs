@@ -169,6 +169,13 @@ impl TuiState {
     pub(crate) fn activity_focus(&mut self, focused: bool) {
         self.clear_activity();
         self.activity.unfocused = !focused;
+        if !focused {
+            self.panel.close_browser();
+        }
+    }
+
+    pub(super) fn terminal_focused(&self) -> bool {
+        !self.activity.unfocused
     }
 
     pub(super) fn check_activity(&mut self) {

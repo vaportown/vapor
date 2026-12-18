@@ -298,16 +298,17 @@ impl TuiState {
             .iter()
             .flat_map(|p| p.missions.iter().map(|m| Row::Kept(&p.host_id, m)))
             .chain(scheduled_in_display_order(&self.missions).map(Row::Scheduled))
-            .filter(|r| r.matches_query(&self.sessions.query))
+            .filter(|r| !self.showing_archive() && r.matches_query(&self.sessions.query))
     }
 
     pub(crate) fn has_work_missions(&self) -> bool {
-        !self.missions.is_empty()
-            || self
-                .work
-                .kept
-                .as_ref()
-                .is_some_and(|p| !p.missions.is_empty())
+        !self.showing_archive()
+            && (!self.missions.is_empty()
+                || self
+                    .work
+                    .kept
+                    .as_ref()
+                    .is_some_and(|p| !p.missions.is_empty()))
     }
 
     pub(crate) fn work_count(&self) -> usize {

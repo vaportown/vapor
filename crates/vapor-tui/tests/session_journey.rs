@@ -38,6 +38,8 @@ mod reading_chips;
 mod scrolling;
 #[path = "documents/session_list.rs"]
 mod session_list;
+#[path = "documents/session_windows.rs"]
+mod session_windows;
 mod support;
 #[path = "documents/tab_titles.rs"]
 mod tab_titles;

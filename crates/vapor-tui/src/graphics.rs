@@ -444,7 +444,7 @@ impl KittyImage {
     }
 
     /// Reserve disjoint slots for the gauge, canvas, six provider marks,
-    /// attachment, file, and the bounded session icon cache.
+    /// attachment, file, the bounded session icon cache and Browser (255).
     pub(crate) fn new(slot: u8, pixmap: &Pixmap) -> Option<Self> {
         Self::encode(Self::slot_id(slot), pixmap).ok()
     }
@@ -461,7 +461,7 @@ impl KittyImage {
         })
     }
 
-    fn transmit(&self, out: &mut String, cols: u16, rows: u16) {
+    fn transmit(&self, out: &mut String, cols: u16, rows: u16, crop: Option<tiny_skia::IntRect>) {
         use std::fmt::Write;
         let mut parts = self.data.as_bytes().chunks(KITTY_CHUNK_SIZE);
         let _ = write!(
@@ -469,6 +469,7 @@ impl KittyImage {
             "\x1b_Ga=T,f=100,i={},c={cols},r={rows},C=1,q=2,",
             self.id
         );
+        image_region(out, crop);
         while let Some(part) = parts.next() {
             let _ = write!(
                 out,
@@ -493,8 +494,28 @@ pub fn encode_kitty_png(
 ) -> Result<String, String> {
     let image = KittyImage::encode(image_id, pixmap)?;
     let mut out = String::new();
-    image.transmit(&mut out, cols, rows);
+    image.transmit(&mut out, cols, rows, None);
     Ok(out)
+}
+
+fn image_region(out: &mut String, crop: Option<tiny_skia::IntRect>) {
+    use std::fmt::Write;
+    if let Some(r) = crop {
+        let _ = write!(
+            out,
+            "x={},y={},w={},h={},",
+            r.x(),
+            r.y(),
+            r.width(),
+            r.height()
+        );
+    }
+}
+
+#[derive(PartialEq)]
+struct Placement {
+    rect: ratatui::layout::Rect,
+    crop: Option<tiny_skia::IntRect>,
 }
 
 /// Keep only the placements Vapor owns on the current alternate screen.
@@ -503,7 +524,7 @@ pub fn encode_kitty_png(
 #[derive(Default)]
 pub(crate) struct Overlay {
     viewport: ratatui::layout::Rect,
-    images: std::collections::BTreeMap<u32, (KittyImage, Vec<ratatui::layout::Rect>)>,
+    images: std::collections::BTreeMap<u32, (KittyImage, Vec<Placement>)>,
 }
 
 impl Overlay {
@@ -515,12 +536,21 @@ impl Overlay {
     }
 
     pub(crate) fn place(&mut self, image: &KittyImage, rect: ratatui::layout::Rect) {
+        self.place_region(image, rect, None)
+    }
+
+    pub(crate) fn place_region(
+        &mut self,
+        image: &KittyImage,
+        rect: ratatui::layout::Rect,
+        crop: Option<tiny_skia::IntRect>,
+    ) {
         if !rect.is_empty() {
             self.images
                 .entry(image.id)
                 .or_insert_with(|| (image.clone(), vec![]))
                 .1
-                .push(rect);
+                .push(Placement { rect, crop });
         }
     }
 
@@ -550,16 +580,18 @@ impl Overlay {
             }
             let (image, rects) = current;
             let mut sent = old.is_some_and(|(prev, _)| prev == image);
-            for rect in rects {
+            for &Placement { rect, crop } in rects {
                 let _ = write!(out, "\x1b[s\x1b[{};{}H", rect.y + 1, rect.x + 1);
                 if sent {
                     let _ = write!(
                         out,
-                        "\x1b_Ga=p,i={id},c={},r={},C=1,q=2;\x1b\\",
+                        "\x1b_Ga=p,i={id},c={},r={},C=1,",
                         rect.width, rect.height
                     );
+                    image_region(&mut out, crop);
+                    out.push_str("q=2;\x1b\\");
                 } else {
-                    image.transmit(&mut out, rect.width, rect.height);
+                    image.transmit(&mut out, rect.width, rect.height, crop);
                     sent = true;
                 }
                 out.push_str("\x1b[u");
@@ -662,6 +694,30 @@ mod tests {
         assert_eq!(plain.changes(&previous).matches("d=I,").count(), 1);
         let resized = kitty_overlay(&state, Rect::new(0, 0, 108, 21));
         assert!(resized.changes(&plain).is_empty());
+    }
+
+    #[test]
+    fn panning_reuses_uploaded_pixels_and_exit_releases_the_image() {
+        use ratatui::layout::Rect;
+        let image = KittyImage::new(255, &Pixmap::new(24, 12).unwrap()).unwrap();
+        let pan = |x| {
+            let mut next = Overlay::default();
+            next.place_region(
+                &image,
+                Rect::new(3, 2, 6, 3),
+                tiny_skia::IntRect::from_xywh(x, 3, 12, 6),
+            );
+            next
+        };
+        let a = pan(0);
+        let b = pan(12);
+        let first = a.changes(&Overlay::default());
+        assert!(first.contains("a=T,") && first.contains("x=0,y=3,w=12,h=6,"));
+        let moved = b.changes(&a);
+        assert!(moved.contains("a=p,") && moved.contains("x=12,y=3,w=12,h=6,"));
+        assert!(!moved.contains("a=T,"));
+        assert!(b.changes(&b).is_empty());
+        assert!(Overlay::default().changes(&b).contains("a=d,d=I,"));
     }
 
     #[test]

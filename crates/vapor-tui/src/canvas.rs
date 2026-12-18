@@ -138,13 +138,32 @@ fn shade(upper: [u8; 3], lower: [u8; 3]) -> &'static str {
 /// Keep a cell preview even on Kitty. Multiplexers and remote sessions can
 /// silently ignore a graphics command.
 pub(crate) fn draw_pixels(frame: &mut Frame, area: Rect, pixels: &Pixmap, no_color: bool) {
+    draw_region(frame, area, pixels, None, no_color);
+}
+
+/// Sample a source rectangle in place. A pan must not allocate another raster.
+pub(crate) fn draw_region(
+    frame: &mut Frame,
+    area: Rect,
+    pixels: &Pixmap,
+    crop: Option<tiny_skia::IntRect>,
+    no_color: bool,
+) {
     if area.is_empty() {
         return;
     }
+    let Some(whole) = tiny_skia::IntRect::from_xywh(0, 0, pixels.width(), pixels.height()) else {
+        return;
+    };
+    let Some(region) = crop.unwrap_or(whole).intersect(&whole) else {
+        return;
+    };
     let bg = vapor_proto::surface::PANEL.rgb;
     let rgb = |x: u16, y: u16| {
-        let px = (u32::from(x) * 2 + 1) * pixels.width() / (2 * u32::from(area.width));
-        let py = (u32::from(y) * 2 + 1) * pixels.height() / (4 * u32::from(area.height));
+        let px = region.x() as u32
+            + (u32::from(x) * 2 + 1) * region.width() / (2 * u32::from(area.width));
+        let py = region.y() as u32
+            + (u32::from(y) * 2 + 1) * region.height() / (4 * u32::from(area.height));
         let p = pixels.pixel(px, py).expect("point inside raster");
         let a = 255 - u16::from(p.alpha());
         let blend = |v: u8, b: u8| v.saturating_add(((u16::from(b) * a + 127) / 255) as u8);

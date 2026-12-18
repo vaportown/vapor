@@ -7,6 +7,7 @@ pub mod activity;
 pub(crate) mod chapters;
 pub(crate) mod guide;
 pub mod kept;
+pub mod marks;
 pub(crate) mod mission;
 pub mod mission_chat;
 pub(crate) mod mission_jump;
@@ -75,6 +76,7 @@ pub enum TuiAction {
     /// Update summaries immediately. Let visuals follow the settled viewport.
     LoadSummaries(VisibleSessions),
     OpenInRex(Box<TaskRecord>),
+    SessionMark(std::sync::Arc<marks::Request>),
     LoadPlugins,
     OpenWorkspacePage(vapor_proto::WorkspacePage),
     Dispatch(String),
@@ -193,6 +195,7 @@ pub struct TuiState {
     slots: BTreeMap<String, (SessionSource, SlotValues)>,
     draft_slots: SlotValues,
     pub(crate) menu_selection: usize,
+    grid: marks::Grid,
     pub(crate) icons: std::collections::HashMap<String, KittyImage>,
     pub(crate) gauge: std::cell::RefCell<Option<(u16, KittyImage)>>,
     pub active_pane: ActivePane,
@@ -510,6 +513,7 @@ impl TuiState {
             slots: Default::default(),
             draft_slots: Default::default(),
             menu_selection: 0,
+            grid: Default::default(),
             active_pane: ActivePane::Pool,
             selected_account: 0,
             selected_session: 0,
@@ -648,6 +652,7 @@ impl TuiState {
     }
 
     pub(crate) fn tasks_changed(&mut self) {
+        self.check_browser_owner();
         self.prune_replies();
         self.prune_chats();
         self.frame.borrow_mut().invalidate_rex();
@@ -667,19 +672,37 @@ impl TuiState {
             .iter()
             .find(|task| self.browser.is_selected(task));
         let batch = self.summaries.as_ref();
-        let next = self
-            .browser
-            .present_with_titles(&self.tasks, self.sessions.viewport, |task| {
-                let active = batch?;
-                active
-                    .sessions
-                    .iter()
-                    .find(|row| belongs_to(&active.host_id, row, task))?
-                    .chapter
-                    .title
-                    .as_deref()
-                    .filter(|title| *title != "Summary unavailable")
-            });
+        let mut next =
+            self.browser
+                .present_with_titles(&self.tasks, self.sessions.viewport, |task| {
+                    let active = batch?;
+                    active
+                        .sessions
+                        .iter()
+                        .find(|row| belongs_to(&active.host_id, row, task))?
+                        .chapter
+                        .title
+                        .as_deref()
+                        .filter(|title| *title != "Summary unavailable")
+                });
+        // Keep the complete host inventory for bindings, drafts and receipts.
+        // Selection and navigation use only rows in the visible grid.
+        Self::apply_marks(&mut self.grid, &self.tasks, &mut next);
+        if self.can_manage_sessions()
+            && !next
+                .sections
+                .iter()
+                .flat_map(|s| &s.rows)
+                .any(|r| r.selected)
+        {
+            if let Some(row) = next.sections.first_mut().and_then(|s| s.rows.first_mut()) {
+                self.browser.select_record(&row.task);
+                row.selected = true;
+            } else {
+                self.browser.select_task_id(None);
+            }
+            next.selected_task_id = self.browser.selected_task_id().map(str::to_owned);
+        }
         let changed = self.selected_task().is_none_or(|old| {
             !self.browser.is_selected(old)
                 || (self.editor == InputMode::ContextMenu
@@ -700,6 +723,7 @@ impl TuiState {
             self.detail_open &= requested.is_some_and(|task| self.browser.is_selected(task));
         }
         self.sessions = next;
+        self.expire_mark_menu();
         if self.editor == InputMode::Search && self.work_selection().is_none() {
             self.focus_session();
         }
@@ -960,8 +984,10 @@ impl TuiState {
 
     fn close_replaced_menu(&mut self, before: Option<Vec<(String, String)>>) {
         if before.is_some_and(|previous| previous != crate::workspace::menu_items(self)) {
+            self.frame.borrow_mut().clear();
             self.editor = InputMode::Normal;
             self.menu_selection = 0;
+            self.expire_mark_menu();
         }
     }
 
@@ -1454,6 +1480,12 @@ impl TuiState {
     }
 
     fn activate_task(&mut self, task: TaskRecord, replace: bool) {
+        // Only a successful dispatch that still owns the composer gets
+        // here. A rejection keeps both the draft and the filtered archive.
+        if self.showing_archive() {
+            self.toggle_archive();
+        }
+        self.browser.set_query("");
         self.focus_session();
         self.browser.select_record(&task);
         match self
@@ -1773,6 +1805,9 @@ impl TuiState {
                 None
             };
         }
+        if self.browser_expanded() && modifiers.is_empty() {
+            return self.panel_key(key);
+        }
         if self.panel_focused() && modifiers.is_empty() && matches!(key, KeyCode::Char('i' | 'x')) {
             if self.returns_to_panel() {
                 return None;
@@ -1811,6 +1846,17 @@ impl TuiState {
         {
             let compact_reader =
                 self.detail_open && self.sessions.viewport == ViewportClass::Compact;
+            if self.can_manage_sessions()
+                && (key == KeyCode::Char('a')
+                    || (self.showing_archive()
+                        && key == KeyCode::Esc
+                        && !self.detail_open
+                        && self.sessions.query.is_empty()
+                        && self.original.is_none()))
+            {
+                self.toggle_archive();
+                return None;
+            }
             if self.mission_focused() {
                 match key {
                     KeyCode::Enter | KeyCode::Tab => return self.open_work_mission(),
@@ -2068,6 +2114,10 @@ impl TuiState {
         if self.editor != InputMode::Normal {
             match intent {
                 KeyIntent::Dismiss => {
+                    if self.editor == InputMode::ContextMenu {
+                        self.frame.borrow_mut().clear();
+                        self.menu_selection = 0;
+                    }
                     if self.editor == InputMode::Search {
                         self.browser.set_query("");
                         self.present();
@@ -2080,6 +2130,7 @@ impl TuiState {
                         }
                     }
                     self.editor = InputMode::Normal;
+                    self.expire_mark_menu();
                     self.draft.clear();
                 }
                 KeyIntent::Confirm => match self.editor {
@@ -2101,6 +2152,7 @@ impl TuiState {
                         {
                             Some("session.chapters") => return self.open_chapters(),
                             Some("session.rex") => return self.open_in_rex(),
+                            Some(id) if id.starts_with("mark.") => return self.select_mark(id),
                             Some("session.open") => {
                                 self.editor = InputMode::Normal;
                                 self.open_session_detail();
@@ -2319,6 +2371,7 @@ impl TuiState {
                 {
                     // The previous menu's pointer rows expire before another
                     // session can receive a queued click.
+                    self.expire_mark_menu();
                     self.frame.borrow_mut().clear();
                     self.menu_selection = 0;
                     self.editor = InputMode::ContextMenu

@@ -43,6 +43,55 @@ fn session(app: App) -> (TuiState, Instant) {
     (s, now)
 }
 
+#[test]
+fn focus_loss_closes_the_browser_and_cancels_the_pending_preview() {
+    let (mut s, now) = session(App::Browser);
+    let mut live = s.tasks[0].clone();
+    live.pid = Some(99);
+    s.update_tasks(vec![live]);
+    let tab = &mut s.panel.panel.as_mut().unwrap().tabs[0];
+    tab.target = Some("tab_17".into());
+    s.graphics_mode = crate::GraphicsMode::KittyGraphics;
+    assert!(s.can_expand_browser());
+    s.handle_key(Key::Char('e'));
+    let read = s.panel_request(now, true).unwrap();
+    assert!(s.pending_browser(&read));
+    s.activity_focus(false);
+    assert!(!s.pending_browser(&read) && !s.can_expand_browser());
+    s.handle_key(Key::Char('e'));
+    assert!(!s.browser_expanded());
+    s.activity_focus(true);
+    assert!(s.can_expand_browser() && !s.browser_expanded());
+    s.handle_key(Key::Char('e'));
+    let current = s.panel_request(now, true).unwrap();
+    s.finish_panel(&read, None);
+    assert!(s.pending_browser(&current));
+    use base64::Engine;
+    let Request::Browser(query) = &*current else {
+        panic!()
+    };
+    let tab = json!({"tabId":"tab_17","link":{"sessionId":"wrapper","taskId":"shared"},
+        "origin":"https://example.invalid","profile":"default",
+        "documentId":"C844F457-27A9-4858-B6D7-8A39E4DD1C6E","canPick":true,"canPreview":true});
+    let tabs = serde_json::to_vec(&json!({"ok":true,"data":[tab]})).unwrap();
+    let page = query.resolve(&s.tasks, &tabs).unwrap();
+    let image = include_bytes!("../../../tests/documents/browser-report.jpg");
+    let data = serde_json::to_vec(&json!({"ok":true,"data":{"tab":tab,"preview":
+        base64::engine::general_purpose::STANDARD.encode(image)}}))
+    .unwrap();
+    let answer = query.finish(page, Some(&data)).unwrap();
+    s.finish_panel(&current, Some(Answer::Browser(Box::new(answer))));
+    let mut terminal = Terminal::new(TestBackend::new(54, 22)).unwrap();
+    terminal.draw(|f| crate::ui::draw_frame(f, &s)).unwrap();
+    let area = Rect::new(0, 0, 54, 22);
+    let previous = crate::ui::kitty_overlay(&s, area);
+    assert!(previous.changes(&Default::default()).contains("a=T,"));
+    s.activity_focus(false);
+    terminal.draw(|f| crate::ui::draw_frame(f, &s)).unwrap();
+    let change = crate::ui::kitty_overlay(&s, area).changes(&previous);
+    assert!(change.contains("a=d,d=I,") && !change.contains("a=T,"));
+}
+
 fn paint(s: &TuiState, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(54, height)).unwrap();
     s.frame.borrow_mut().clear();

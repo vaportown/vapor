@@ -4030,6 +4030,9 @@ where
             64 * 1024 * 1024
         } else if raw_req.starts_with(b"GET /v1/history/attachment?") {
             17 * 1024 * 1024
+        } else if raw_req.starts_with(b"POST /rpc ") {
+            // Local Browser metadata or a small preview, plus HTTP framing.
+            1024 * 1024
         } else if bounded {
             4 * 1024 * 1024
         } else {

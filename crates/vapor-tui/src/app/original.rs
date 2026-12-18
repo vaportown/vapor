@@ -172,6 +172,14 @@ pub enum Preview {
 mod diagram;
 mod raster;
 
+pub(super) fn browser_picture(bytes: &[u8]) -> Option<tiny_skia::Pixmap> {
+    // The companion captures a 420-point wide preview. Even at 3x this is
+    // smaller than a full-size original. Check dimensions before decoding.
+    bytes
+        .starts_with(b"\xff\xd8\xff")
+        .then(|| raster::jpeg(bytes, 1260))?
+}
+
 /// The host verifies the bytes against their source. Recheck the exact turn,
 /// source revision, and attachment ID before decoding them in the worker.
 // spec[impl summary.media.render] spec[impl summary.media.context]
