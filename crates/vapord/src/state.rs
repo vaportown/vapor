@@ -4555,11 +4555,17 @@ impl DaemonState {
         if let Some(meta) = slot_meta {
             meta.apply_to_record(&mut account);
         }
-        let (mut stored, revision) = {
+        let (mut stored, revision, promoted) = {
             let mut ledger = self.inner.ledger.write().await;
-            if allocate {
-                vapor_providers::onboarding::prepare_add(&ledger, &mut account);
-            }
+            let promoted = if allocate {
+                vapor_providers::onboarding::prepare_add(
+                    &mut ledger,
+                    &mut account,
+                    Some(self.host_id()),
+                )
+            } else {
+                None
+            };
             let account_id = account.id.clone();
             // Preserve previously stored exclusive-slot metadata if the edit omitted it.
             if vapor_proto::ExclusiveSlotMeta::from_record(&account).is_none()
@@ -4581,10 +4587,14 @@ impl DaemonState {
             let revision = ledger
                 .account_revision(&account_id)
                 .expect("enrolled harness");
-            (stored, revision)
+            (stored, revision, promoted)
         };
 
         self.persist().await?;
+        if let Some(mut owner) = promoted {
+            self.populate_account_facets(&mut owner).await;
+            self.emit_event(PoolEvent::AccountUpdated(owner));
+        }
         self.populate_account_facets(&mut stored).await;
         self.publish_meter(&stored, revision, MeterUpdate::Enrollment, |event| {
             self.emit_event(event)

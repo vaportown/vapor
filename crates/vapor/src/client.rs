@@ -488,7 +488,14 @@ impl LocalPoolStore {
             .lock()
             .map_err(|_| "pool mutex poisoned".to_string())?;
         if allocate {
-            vapor_providers::onboarding::prepare_add(&guard.ledger, &mut account);
+            let _ = vapor_providers::onboarding::prepare_add(
+                &mut guard.ledger,
+                &mut account,
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
+                    .as_ref(),
+            );
         }
         let id = account.id.clone();
         guard.ledger.upsert_account(account);

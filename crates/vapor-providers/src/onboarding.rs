@@ -17,19 +17,30 @@ use vapor_proto::{
 /// Pick the first available ID while the caller holds the ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
 // spec[impl harness.identity.not-fungible]
-pub fn prepare_add(ledger: &PoolLedger, record: &mut AccountRecord) {
+pub fn prepare_add(
+    ledger: &mut PoolLedger,
+    record: &mut AccountRecord,
+    installation: Option<&HostId>,
+) -> Option<AccountRecord> {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState, ProviderConcurrency};
     let used = ledger.accounts().map(|a| a.id.clone()).collect();
     record.id = crate::import::next_unique_account_id(record.id.clone(), &used);
     if record.provider.concurrency_mode() == ProviderConcurrency::ExclusiveHostSlot
         && let Some(mut slot) = ExclusiveSlotMeta::from_record(record)
     {
-        let host = record.pinned_host.as_ref();
+        let hostname = crate::host_identity::local_hostname();
+        let local = |row: &AccountRecord| {
+            crate::host_identity::local_enrollment(row, installation, &hostname)
+        };
+        let on_this_host = local(record);
         if ledger.accounts().any(|other| {
             other.provider == record.provider
-                && (host.is_none()
-                    || other.pinned_host.as_ref() == host
-                    || other.host_id.as_ref() == host)
+                && (if on_this_host {
+                    local(other)
+                } else {
+                    let target = record.pinned_host.as_ref().or(record.host_id.as_ref());
+                    other.pinned_host.as_ref() == target || other.host_id.as_ref() == target
+                })
                 && ExclusiveSlotMeta::from_record(other)
                     .is_none_or(|m| m.state != ExclusiveSlotState::Parked)
         }) {
@@ -38,7 +49,32 @@ pub fn prepare_add(ledger: &PoolLedger, record: &mut AccountRecord) {
         slot.browser_profile
             .get_or_insert_with(|| record.id.0.clone());
         slot.apply_to_record(record);
+        // A lone legacy profile owns the slot implicitly. Make that ownership
+        // explicit before a second row makes the local login ambiguous.
+        // spec[impl harness.slot.exclusive-switching]
+        if on_this_host
+            && slot.state == ExclusiveSlotState::Parked
+            && let Some(mut owner) =
+                crate::antigravity::native_owner(ledger.accounts().filter(|a| local(a)))
+                    .filter(|a| {
+                        crate::import::is_local_antigravity_id(&a.id.0)
+                            && !a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
+                    })
+                    .cloned()
+        {
+            ExclusiveSlotMeta {
+                state: ExclusiveSlotState::Active,
+                email: None,
+                browser_profile: None,
+                last_active_at_secs: None,
+                last_switch_error: None,
+            }
+            .apply_to_record(&mut owner);
+            ledger.upsert_account(owner.clone());
+            return Some(owner);
+        }
     }
+    None
 }
 
 #[derive(Default)]
@@ -343,6 +379,19 @@ fn discover_local_inventory_for_host(
         .chain(accounts.iter().map(|row| row.id.clone()))
         .collect();
     for (idx, mut record) in accounts.into_iter().enumerate() {
+        // Claude can supply an email label even when the status command is
+        // unavailable. Its provisional slug can name a different directory.
+        if record.provider == ProviderKind::Claude
+            && let Some(base) = crate::import::default_harness_id(record.provider, &record.label)
+            && existing.iter().any(|row| row.id == record.id)
+        {
+            record.id = existing
+                .iter()
+                .find(|row| row.provider == record.provider && same_directory(row, &record))
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| crate::import::next_unique_account_id(base, &used_ids));
+            used_ids.insert(record.id.clone());
+        }
         let path = record.config_dir.as_deref().map(Path::new);
         let managed_by_vapor = path.is_some_and(|p| p.starts_with(&root));
         let mut use_address = |record: &mut AccountRecord, email: &str| {

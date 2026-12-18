@@ -369,6 +369,42 @@ esac
             .apply(ledger, 0)
             .response
     };
+    // An enrolled directory owns its ID even if another login produces the same slug.
+    fs::write(home.join(".claude.json"), r#"{"email":"dev@example.com"}"#).unwrap();
+    fs::write(&mode, "in").unwrap();
+    let base = AccountId("claude:dev-example".into());
+    let peer = AccountRecord {
+        id: base.clone(),
+        label: "dev@example.net".into(),
+        provider: ProviderKind::Claude,
+        config_dir: Some(home.join("other").to_string_lossy().into_owned()),
+        ..local()
+    };
+    let mut collisions = PoolLedger::new();
+    collisions.upsert_account(peer.clone());
+    let receipt = sync(&mut collisions);
+    assert_eq!(receipt.imported.len(), 1);
+    let added = receipt.imported[0].clone();
+    assert_eq!(added.id.0, "claude:dev-example-2");
+    assert!(sync(&mut collisions).imported.is_empty());
+    assert_eq!(collisions.get_account(&base), Some(&peer));
+    collisions.remove_account(&added.id, false).unwrap();
+    let old = AccountRecord {
+        id: AccountId("claude:legacy".into()),
+        ..added
+    };
+    collisions.upsert_account(old.clone());
+    let repeated = sync(&mut collisions);
+    assert!(repeated.imported.is_empty());
+    assert!(
+        repeated
+            .inventory
+            .iter()
+            .any(|row| row.account_id.as_ref() == Some(&old.id))
+    );
+    assert_eq!(collisions.get_account(&old.id), Some(&old));
+    assert_eq!(collisions.get_account(&base), Some(&peer));
+    fs::remove_file(home.join(".claude.json")).unwrap();
     fs::write(&mode, "out").unwrap();
     let id = AccountId("claude:default".into());
     let receipt = sync(&mut ledger);
@@ -1324,12 +1360,57 @@ fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
     }
     .apply_to_record(&mut account);
     let mut second = account.clone();
-    vapor_providers::onboarding::prepare_add(&ledger, &mut account);
+    let installation = vapor_proto::HostId("this-installation".into());
+    second.pinned_host = Some(installation.clone());
+    let _ = vapor_providers::onboarding::prepare_add(&mut ledger, &mut account, None);
     ledger.upsert_account(account.clone());
-    vapor_providers::onboarding::prepare_add(&ledger, &mut second);
+    let _ = vapor_providers::onboarding::prepare_add(&mut ledger, &mut second, Some(&installation));
     assert_eq!(second.id.0, "agy:dev-example-2");
     let slot = ExclusiveSlotMeta::from_record(&second).unwrap();
     assert_eq!(slot.state, ExclusiveSlotState::Parked);
     assert_eq!(slot.browser_profile, Some(second.id.0));
     assert_eq!(ledger.get_account(&account.id), Some(&account));
+}
+
+// spec[verify harness.slot.exclusive-switching]
+#[test]
+fn adding_a_parked_slot_preserves_the_single_local_legacy_owner() {
+    use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
+    let installation = vapor_proto::HostId("this-installation".into());
+    for id in ["antigravity:local", "agy:local"] {
+        let mut ledger = PoolLedger::new();
+        let legacy = AccountRecord {
+            id: AccountId(id.into()),
+            label: "Antigravity (local)".into(),
+            provider: ProviderKind::Antigravity,
+            config_dir: None,
+            ..local()
+        };
+        ledger.upsert_account(legacy.clone());
+        let mut named = AccountRecord {
+            id: AccountId("agy:dev-example".into()),
+            label: "Second".into(),
+            pinned_host: Some(installation.clone()),
+            ..legacy.clone()
+        };
+        ExclusiveSlotMeta {
+            state: ExclusiveSlotState::Active,
+            browser_profile: None,
+            email: Some("dev@example.org".into()),
+            last_active_at_secs: None,
+            last_switch_error: None,
+        }
+        .apply_to_record(&mut named);
+        let _ =
+            vapor_providers::onboarding::prepare_add(&mut ledger, &mut named, Some(&installation));
+        assert_eq!(
+            ExclusiveSlotMeta::from_record(&named).unwrap().state,
+            ExclusiveSlotState::Parked
+        );
+        ledger.upsert_account(named);
+        let owner = vapor_providers::antigravity::native_owner(ledger.accounts()).unwrap();
+        assert_eq!(owner.id, legacy.id);
+        assert_eq!(owner.label, legacy.label);
+        assert_eq!(owner.readiness, legacy.readiness);
+    }
 }
