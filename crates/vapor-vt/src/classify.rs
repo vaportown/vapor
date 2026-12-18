@@ -198,6 +198,9 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
+    if antigravity_screen::pro_menu(&rows) {
+        return true;
+    }
     let pointed_number = rows.iter().any(|row| marked(row).is_some_and(&numbered));
     if !pointed_number && !rows.iter().any(|row| hint(row)) {
         return false;
@@ -1134,6 +1137,19 @@ mod tests {
                 None,
                 "{other:?}"
             );
+        }
+    }
+
+    // spec[verify session.rotation.at-limit]
+    #[test]
+    fn moving_the_pro_selection_blocks_both_a_retry_and_a_switch() {
+        let menu = crate::samples::antigravity_pro_picker().replace("> Upgrade", "  Upgrade");
+        for choice in ["Add AI credits", "Switch model", "Not now"] {
+            let moved = menu.replace(&format!("  {choice}"), &format!("> {choice}"));
+            let screen = feed_screen(32, 54, &moved);
+            assert_eq!(antigravity_limit_id(&screen), None);
+            assert!(offers_paid_usage(&screen), "{choice}");
+            assert!(antigravity_retry_interrupted(&screen, "prior"), "{choice}");
         }
     }
 

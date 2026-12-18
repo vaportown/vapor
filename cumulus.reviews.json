@@ -590,8 +590,8 @@
   "rotation.signals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Reviewed antigravity_screen.rs, classify.rs, and the swap limit path against 062cdd4d plus the Google AI Pro reader. All 262 vapor-vt tests, 32 Antigravity provider tests, and 15 Antigravity PTY cases passed. An isolated CLI replay at 62 and 147 columns switched once for the complete notice and matching quota menu, sent no menu input, and withheld the switch for a draft, moved selection, or active agent. A log entry alone cannot start a switch.",
-    "fingerprint": "8ba5d0bff333239b1215a632c1992a41a57a8bc3af7bb7869cb16a5ca0590ebd"
+    "evidence": "Inspected the refusal, menu, and swap readers at 4dad61ba with the moved selection guard. All 263 vapor-vt tests, 32 Antigravity provider tests, and 16 Antigravity PTY cases passed. A matching notice and unedited menu allow one switch with zero menu bytes. A draft, navigation, a live agent, or a transcript entry alone cannot initiate the switch.",
+    "fingerprint": "c020be46114f7a9d9898925aa05825876060479e7217beab9d54dc7da8faa63b"
   },
   "routing.threshold": {
     "assessment": "supported",

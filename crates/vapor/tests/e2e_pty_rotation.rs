@@ -1050,6 +1050,15 @@ exit 8
     }
 
     // spec[verify session.rotation.at-limit]
+    fn real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original() {
+        agy_notice_to_codex(
+            AgyTurn::InputAtNotice,
+            b"\x1b[B",
+            &samples::antigravity_pro_picker(),
+        );
+    }
+
+    // spec[verify session.rotation.at-limit]
     fn real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice() {
         agy_notice_to_codex(
             AgyTurn::InputAtNotice,
@@ -1350,9 +1359,9 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
                 | AgyTurn::LateProgress
         );
         let wait = if pending {
-            "stty min 0 time 10\nIFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
+            "stty min 0 time 10\ndd bs=1 count=1 >> unexpected 2>/dev/null"
         } else {
-            "IFS= read -r input || :\nprintf '%s' \"$input\" >> unexpected"
+            "dd bs=1 count=1 >> unexpected 2>/dev/null"
         };
         let late = matches!(turn, AgyTurn::LateProgress | AgyTurn::LateHistory);
         let writer = if late
@@ -8182,6 +8191,7 @@ printf '\033[2J\033[HFOLLOWED: %s\r\n' "$line"
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
         real_pty_antigravity_pro_quota_continues_once_on_codex,
         real_pty_antigravity_rotates_without_answering_the_pro_quota_picker,
+        real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original,
         real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice,
         real_pty_antigravity_mission_exits_after_codex_confirms_and_clears_its_draft,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,

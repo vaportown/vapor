@@ -408,6 +408,18 @@ fn pro_quota(rows: &[String], picker_reset: Option<&str>) -> bool {
             )
 }
 
+const PRO_HEADING: &str = "Quota limit reached (Google AI Pro)";
+const PRO_KEYS: &str = "Keyboard: ↑/↓ Navigate enter Select esc Close";
+
+/// The cursor can move below both paid options. Keep the menu off limits
+/// even when its selection or the refusal above it has changed.
+pub(crate) fn pro_menu(rows: &[&str]) -> bool {
+    let [body @ .., keys, "", _] = rows else {
+        return false;
+    };
+    eq_norm_words(keys, PRO_KEYS) && body.iter().any(|row| eq_norm_words(row, PRO_HEADING))
+}
+
 /// The Pro picker replaces the shortcuts below an empty editor. It can
 /// confirm a refusal but cannot accept a retry, even with a Gemini footer.
 // spec[impl session.rotation.at-limit]
@@ -417,7 +429,7 @@ fn pro_picker(lines: &[String]) -> bool {
     };
     const OPTIONS: [&str; 10] = [
         "Antigravity CLI quota limit reached",
-        "Quota limit reached (Google AI Pro)",
+        PRO_HEADING,
         "",
         "> Upgrade to AI Ultra",
         "Higher rate limits and faster quota refreshes",
@@ -436,7 +448,7 @@ fn pro_picker(lines: &[String]) -> bool {
     };
     if !gap.trim().is_empty()
         || !space.trim().is_empty()
-        || !eq_norm_words(keys, "Keyboard: ↑/↓ Navigate enter Select esc Close")
+        || !eq_norm_words(keys, PRO_KEYS)
         || !options
             .iter()
             .zip(OPTIONS)
