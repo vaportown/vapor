@@ -628,6 +628,18 @@ mod tests {
 
     #[cfg(feature = "plugins")]
     #[test]
+    fn plugin_enums_reverse_map_numbers_and_leave_string_aliases_one_way() {
+        let result = TsPluginEngine::eval_ts_to_json(
+            r#"enum Mode { Read = "read", Copy = Read, Start = 4, Next }
+               [Mode.Copy, "read" in Mode, Mode.Next, Mode[5]];"#,
+            TsSandboxLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(result, serde_json::json!(["read", false, 5, "Next"]));
+    }
+
+    #[cfg(feature = "plugins")]
+    #[test]
     fn ts_sandbox_enforces_fuel_cap_memory_cap_zero_io_and_wasi_free_wasm() {
         // 1. Infinite loop killed by instruction fuel cap.
         let inf = TsPluginEngine::eval_ts_to_json(

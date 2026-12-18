@@ -20,7 +20,9 @@ pub fn strip_typescript(src: &str) -> Result<String, String> {
         return Err(err.to_string());
     }
     let mut program = parsed.program;
-    let checked = SemanticBuilder::new().build(&program);
+    // Oxc needs the member values to distinguish string aliases from numeric
+    // enum members, which also have a reverse mapping.
+    let checked = SemanticBuilder::new().with_enum_eval(true).build(&program);
     if let Some(err) = checked.diagnostics.first() {
         return Err(err.to_string());
     }
