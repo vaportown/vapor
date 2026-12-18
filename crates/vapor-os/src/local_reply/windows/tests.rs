@@ -52,6 +52,18 @@ async fn one_child_and_one_parent_own_opposite_loopback_endpoints() {
     let pid = child.id().unwrap();
     let (mut client, peer) = timeout(LIMIT, listener.accept()).await.unwrap().unwrap();
     let birth = process_birth(pid).unwrap();
+    // A client that opens then closes before the first accept must not
+    // terminate the listener for the legitimate child waiting below. Only a
+    // new instance is open to clients before the server accepts.
+    drop(
+        ClientOptions::new()
+            .open(pipe_name(&path).unwrap().0)
+            .unwrap(),
+    );
+    server
+        .reply(pid, &birth, || panic!("unrelated client"))
+        .await
+        .unwrap();
     assert_eq!(loopback_client_pid(service, peer), Some(pid));
     assert!(owns_loopback_connection(pid, peer, service));
     assert!(owns_loopback_connection(id(), service, peer));
@@ -66,17 +78,6 @@ async fn one_child_and_one_parent_own_opposite_loopback_endpoints() {
     );
     sent.unwrap();
     assert!(denied.unwrap().is_empty());
-    // A client that opens then closes before the next accept must not
-    // terminate the listener for the legitimate child waiting below.
-    drop(
-        ClientOptions::new()
-            .open(pipe_name(&path).unwrap().0)
-            .unwrap(),
-    );
-    server
-        .reply(pid, &birth, || panic!("unrelated client"))
-        .await
-        .unwrap();
     timeout(LIMIT, client.write_u8(1)).await.unwrap().unwrap();
     server
         .reply(pid, &birth, || Some(b"test".to_vec()))
