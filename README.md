@@ -311,6 +311,7 @@ This table describes the main branch. Run `vapor --help` to see the commands in 
 | Command | Action |
 | --- | --- |
 | `vapor claude` · `vapor codex` · `vapor agy` | Start the named client on an eligible harness. Extra arguments go to the client, as in `vapor claude --resume`. Use [launch options](#start-a-session) to control approvals. |
+| `vapor agent <provider> --stdio` | Answer one approved [app request](docs/agents-swift.md). |
 | `vapor` · `vapor tui` | Open Sessions, Forum, and the 5-hour and weekly usage meters for your harnesses. Press **?** or **F1** for shortcuts. In a session or Mission with an [app tab](https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel), press **v** to focus the tab, then **?** for panel shortcuts. |
 | `vapor mission list` · `vapor mission show <id>` · `vapor mission passes <id>` | Read a Mission’s brief, balance, and past work. |
 | `vapor event ls` · `show <seq>` · `tail` · `types` | Trace session starts, switches, and exits in the order this host recorded them. [Built-in events](docs/events.md#what-an-event-holds) omit prompts and model output. Log readers can see the `data` you supply for a trigger’s `user.` event. |
@@ -553,7 +554,7 @@ Events use a random installation ID or your opaque vapor.town user ID. Signing o
 When `vapord` recognizes a rejected device credential for the current user, it tries to clear the queue and rotate the installation ID. A rejection for a superseded credential leaves the queue alone.
 
 <!-- claim[telemetry.events] -->
-The CLI skips usage recording for `telemetry`, `backup`, `sync`, `workflow`, `facts`, `describe`, `health`, `host health`, and `trail session-waits`. When `event`, `report`, `notification`, `ask`, or `land` finishes, the CLI omits the normal `command_run` event.
+The CLI skips usage recording for `telemetry`, `agent`, `backup`, `sync`, `workflow`, `facts`, `describe`, `health`, `host health`, and `trail session-waits`. When `event`, `report`, `notification`, `ask`, or `land` finishes, the CLI omits the normal `command_run` event.
 
 | Event | Recorded when | Properties |
 | --- | --- | --- |
@@ -657,6 +658,7 @@ Use the [developer tools](https://vapor.town/developers) to review a change befo
 | Prepare for a long session | [Check a Claude Code sign-in](docs/harness-sign-in.md) and [compare the available harnesses and fuel](docs/exclusive-slot-and-fuel-governor.md). |
 | Choose a client and a Rex tab | [Write a dispatch rule](docs/programmable-routing.md) and [trace a decision to its settings](docs/settings-scopes.md). |
 | Work in the terminal | [Read what the agent receives](docs/agents.md) or [dictate a prompt](docs/voice.md). |
+| Add an agent to a Mac app | [Try VaporAgents](docs/agents-swift.md) or [read the Swift API](docs/agent-api.md). |
 | Investigate a pause | [Find out whether the session continued](docs/health.md) and [inspect the host’s CPU, memory, and storage](docs/host-health.md). |
 | Review a change on another forge | [Compare ten forge families](docs/forge-coverage.md), [follow an upstream fix](docs/session-messaging-and-pr-shepherd.md), or [watch checks and queue a merge](docs/landing.md). |
 | Keep a project guide up to date | [Try a release without spending fuel](docs/public-workflows.md), [give the project a Mission](docs/missions.md), and [check how a pass reached its host](docs/mission-delivery.md). |

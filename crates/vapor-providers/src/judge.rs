@@ -37,6 +37,7 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ApprovalJudge, Pro
 use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 
+pub mod agent;
 mod reply;
 mod startup;
 pub use startup::ReviewClock;
@@ -3304,6 +3305,10 @@ pub fn agy_judge_argv(model: &str) -> Vec<String> {
 /// web search, MCP, browser, computer-use, apps, and plugin tools disabled.
 #[must_use]
 pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> {
+    isolated_codex_argv(model, Some(schema_path))
+}
+
+fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<String> {
     let mut argv = vec![
         "exec".into(),
         "--sandbox".into(),
@@ -3326,14 +3331,32 @@ pub fn codex_judge_argv(model: Option<&str>, schema_path: &Path) -> Vec<String> 
         "apps".into(),
         "--disable".into(),
         "plugins".into(),
-        "--output-schema".into(),
-        schema_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(path) = schema_path {
+        argv.extend([
+            "--output-schema".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+    } else {
+        argv.extend([
+            "--no-subagents".into(),
+            "--disable".into(),
+            "view_image".into(),
+            "--disable".into(),
+            "image_generation".into(),
+            "--disable".into(),
+            "memories".into(),
+            "-c".into(),
+            r#"web_search="disabled""#.into(),
+        ]);
+    }
+    argv.extend([
         "--json".into(),
         "-c".into(),
         "mcp_servers={}".into(),
         "-c".into(),
         r#"model_reasoning_effort="low""#.into(),
-    ];
+    ]);
     if let Some(model) = model {
         argv.push("-m".into());
         argv.push(model.into());

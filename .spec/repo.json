@@ -94,6 +94,8 @@
     ]
   },
   "exceptions": [
+    {"name": "account", "path": "swift/VaporAgents/Remote.swift", "reason": "The client recognizes the inherited VAPOR_ACCOUNT_ID environment variable to refuse session requests. Update the name with the session protocol."},
+    {"name": "task", "path": "swift/VaporAgents/Remote.swift", "reason": "The client recognizes the inherited VAPOR_TASK_ID environment variable to refuse session requests. Update the name with the session protocol."},
     {"name": "account", "path": "cumulus.json", "reason": "Selectors match Rust identifiers, the Codex rate-limit method, and telemetry wire events byte for byte. Move these anchors with their producers. CI checks the claim prose separately."},
     {"name": "task", "path": "cumulus.json", "reason": "The Field grant selector matches VAPOR_TASK_ID and the diagram check matches the name_task plugin action. Update them with the protocol names. CI checks the claim prose separately."},
     {"name": "account", "path": "cumulus.tests.json", "reason": "The edit fixtures quote Rust identifiers and the Trail --account flag. Change the fixtures with the implementation."},

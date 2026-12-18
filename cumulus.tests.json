@@ -1,6 +1,19 @@
 {
   "version": 1,
   "cases": {
+    "agents.approval": {
+      "path": "swift/VaporAgents/Client.swift",
+      "before": "guard !preview.requiresConsent || consentID == preview.id else { throw AgentError.consentRequired }",
+      "after": "guard !preview.requiresConsent || consentID != nil else { throw AgentError.consentRequired }",
+      "expect": ["agents.sdk"],
+      "expectBroken": ["agents.sdk"]
+    },
+    "agents.approval-control": {
+      "path": "swift/VaporAgents/Client.swift",
+      "before": "Text deltas arrive off the main actor.",
+      "after": "Update interface controls on the main actor.",
+      "expect": []
+    },
     "messaging.ready-again": {
       "path": "crates/vapor/src/swap/inbox_recipient.rs",
       "before": "pub(crate) fn host_hint(&self) {",

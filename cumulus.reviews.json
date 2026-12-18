@@ -1,4 +1,10 @@
 {
+  "agents.sdk": {
+    "assessment": "supported",
+    "date": "2026-12-18",
+    "evidence": "Swift 6 package and protocol 1 in the Vapor 0.7.71 source. Ran agent-example demo twice and declined a hosted prompt. The use-agent-sdk replay completed two approved turns per provider on a private daemon with scripted clients and verified malformed replies, cancellation, and slot release. Swift tests rejected changed approvals, an unsafe executable, untrusted sockets, path traversal, links, stale edits, and malformed tool calls. Verified independent file approvals, bounded format correction, and undo. All four Swift guide examples typechecked. Live provider access and signed model setup require separate qualification.",
+    "fingerprint": "3b31353ec4856c45843422a537fe369b4375176ac7643201924884d877d5c035"
+  },
   "apps.terminal": {
     "assessment": "supported",
     "date": "2026-12-18",
@@ -655,9 +661,9 @@
   },
   "telemetry.events": {
     "assessment": "supported",
-    "date": "2026-12-14",
-    "evidence": "Checked the event table and notice against the CLI classifier, envelope, and panic filters. The passive command test includes sync and backup. A synthetic isolated worker panic and two main thread panics produced three filtered exceptions and one command_run on the first main panic. The relative file and line remained. A synthetic absolute path, address, and credential were removed. The message cap and enumeration tests passed.",
-    "fingerprint": "f1c95d9e1569b61c0b253606c3ebb098c4fb5a6f6bc122f76bec13b8eaba081d"
+    "date": "2026-12-18",
+    "evidence": "Vapor 0.7.71 source, crates/vapor/src/telemetry.rs. The passive command match skips setup and completion for agent. The name map returns only agent. Checked the README event list against the command match, completion filter, telemetry fields, and consent notice. The scripted provider replay passed in a private home.",
+    "fingerprint": "362b187167b4ab16092538bf9b0b8ad9d6b197d08eef7151f717eeabe241e314"
   },
   "telemetry.identity": {
     "assessment": "supported",

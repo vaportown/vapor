@@ -1,0 +1,130 @@
+# VaporAgents Swift API
+
+Use `AgentClient` for a single turn or a short tool loop. The host controls the destination and the actions available to the model. Start with the [two-turn example](agents-swift.md) if the project has no agent yet.
+
+<!-- watch[agents.sdk] -->
+```swift
+import VaporAgents
+
+func answer(_ question: String) async throws -> String {
+    let client = AgentClient()
+    let request = try client.preview(text: question)
+    return try await client.complete(request).text
+}
+```
+
+The default provider is `.local`. A missing runtime throws. The client keeps no conversation history. Retain only the turns the person wants to carry forward and remove private data before preparing a hosted request.
+
+## Readiness and recovery
+
+| Operation | What it does |
+| --- | --- |
+| `client.isInstalled(provider)` | Looks for an app bundle or executables. Does not establish compatibility. |
+| `await client.status(provider)` | Checks the running local service or asks the local CLI whether a hosted harness is available. Returns `isReady`, `issue`, `guidance`, and optional `local` model details. Sends no prompt. |
+| `try await client.startLocal()` | Connects to the signed service. If needed, starts its background helper and checks the protocol. |
+| `try await client.verifyLocal()` | Asks the local model for a one-word answer. A nonempty response confirms generation. Try a representative request separately. |
+| `try await client.prepare(progress:)` | Requests setup from an app-owned backend after user confirmation. The shared socket does not accept downloads. Use `AgentClient.localSetupURL` to open setup in Vapor. |
+
+Display `LocalAgentStatus.displayName` and `bytes` before a download. For `.available` and `.damaged`, offer setup or repair. For `.installing`, show progress in the app managing the download. Wait for `.busy` to clear. Ask the person to free storage or memory for `.insufficientSpace` or `.insufficientMemory`. `.unsupported` means the Mac cannot run this backend. Confirm `.ready` with a sample before leaving connectivity.
+
+When `AgentError.vaporUnavailable` occurs, check the installation and update the app and CLI. For `.providerUnavailable`, check the selected client’s sign-in and usage. For `.invalidRequest`, reduce the context or correct the schema. For `.invalidResponse`, discard the batch. A timeout, cancellation, or failed validation must leave any local changes unapproved. Use the SDK’s display messages instead of logging prompts or client diagnostics.
+
+## Where the data goes
+
+<!-- claim[agents.sdk] -->
+An on-device request uses the local backend. The default backend connects through a same-user Unix socket and checks the peer’s Apple signing identity and protocol before sending prompt text. It does not use the hosted CLI. An app that supplies its own `LocalAgentBackend` is responsible for enforcing offline inference.
+
+The shared model accepts text from local processes running as the same user. A same-user process can request inference. Do not put private conversation history, project access, or write authority in the model server. The app owns the files and tools. Keep model setup separate from a turn.
+
+For a hosted request the client checks `consentID == preview.id` before launching the CLI. This ID hashes the protocol, provider, and normalized JSON. It detects changes. It cannot establish that a person reviewed the request. Display `provider.displayName` and the complete `preview.text`, ask the person, and use the ID once in the approval handler. Rebuild the preview for every follow-up. The app controls what it includes in this JSON. Vapor adds fixed response instructions and formats the messages for the selected client.
+
+The CLI locates an eligible harness on the local host. It requests one slot for the selected provider, runs one client in a temporary working directory, and releases the slot on completion or cancellation. A slot expires after 120 seconds if cleanup is interrupted. No conversation history passes to another provider after a failure. The Swift client refuses a mismatched protocol or provider before writing the prompt to the child.
+
+| Provider | How the request runs |
+| --- | --- |
+| `.claude` | [Claude Code](https://code.claude.com/docs/en/cli-reference) in print mode, one turn, with the tool list empty and session persistence disabled. |
+| `.codex` | [Codex](https://developers.openai.com/codex/noninteractive/) in ephemeral read-only mode, with shell, web search, plugins, and subagents disabled. |
+| `.agy` | [Antigravity](https://antigravity.google/docs/cli/headless/) with streaming JSON, sandbox mode, and explicit restrictions on command, file, and network tools. |
+
+Use trusted client installations. The SDK limits the command arguments and checks the returned events. It cannot control a client’s internals, profile configuration, or provider retention. A client that rejects an option or emits unsupported events fails the request. Treat hosted use as a transfer of the submitted data to the selected provider. A cancellation cannot recall data it has received.
+
+## Requests and tools
+
+Call `preview(text:using:)` for a question. Call `preview(_:using:)` with UTF-8 JSON for history and tool definitions. The [request decoder](../swift/VaporAgents/Request.swift) accepts this subset of the Chat Completions format.
+
+<!-- watch[agents.sdk] -->
+```json
+{
+  "messages": [
+    {"role": "system", "content": "Ask for a duration before answering."},
+    {"role": "user", "content": "How long is the clip?"}
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "duration",
+        "description": "Read the clip length in seconds.",
+        "parameters": {"type": "object", "properties": {}}
+      }
+    }
+  ],
+  "max_tokens": 256,
+  "temperature": 0.2
+}
+```
+
+- Send 1 to 256 messages. An optional system message precedes the first user message. Content is text. Attachments, endpoint overrides, and unknown fields are rejected.
+- Assistant `tool_calls` use an ID, a `function` name, and an arguments object encoded as a JSON string. Return one `tool` message per call with matching `tool_call_id` and text `content`. An optional `name` must match.
+- The request and the response each have a 128 KiB ceiling. Local generation accepts 65,536 UTF-8 bytes across the final system and user strings, including formatting and tool definitions. Keep room for the next tool result.
+- The input accepts `max_tokens` from 1 to 8,192. Local output is capped at 2,048 new tokens and defaults to 1,024. Temperature ranges from 0 through 2. An integer `seed` is accepted for compatibility. The backend controls reproducibility. Hosted clients choose their own generation settings.
+- Offer up to 128 functions and accept up to 64 proposals in a single reply. Names and IDs contain 1 to 64 ASCII letters, digits, hyphens, underscores, or dots. Supply unique names.
+- Use the [supported schema subset](../swift/VaporAgents/JSON.swift). An object supports `properties`, `required`, and `additionalProperties: false`. The SDK rejects extra properties even when that keyword is omitted. Arrays require `items` and can specify `minItems` and `maxItems`. Strings support `minLength`, `maxLength`, and string `enum` values. Numbers and integers accept inclusive `minimum` and `maximum`. Boolean and null are supported. Type arrays allow alternatives when every constraint applies to each listed type. Descriptions are optional. Unsupported constraints fail registration.
+
+`complete(_:consentID:onText:)` returns an `AgentReply` with `text` and `toolCalls`. A local text-only request streams deltas. Hosted and tool-enabled requests deliver text after validation. Treat deltas as provisional. Update UI on the main actor and ignore events from cancelled requests. Call `cancel()` on the Swift concurrency handle to interrupt generation.
+
+Use `AgentToolCall.decode(_:)` for typed arguments. Validate domain rules such as selection identity, clip bounds, and whether a write is authorized separately. `run` performs up to five turns by default, configurable from 1 through 12. The handler receives the complete validated batch. Return one text observation per call in order. The final turn must produce an answer. A hosted `review` callback must return the current preview ID to continue.
+
+For an app-owned stream, call `AgentClient.validateJSONObject(_:)` on the original event bytes before decoding. It rejects repeated keys, invalid UTF-8, excessive nesting, and objects over 128 KiB. Call `AgentTool.validateArguments(_:)` on each complete argument object. For a model using the SDK’s envelope, call `preview.validateResponse(_:)` with a complete response like the following.
+
+<!-- watch[agents.sdk] -->
+```json
+{"text":"","tool_calls":[{"name":"duration","arguments":{}}]}
+```
+
+## Review code in a selected folder
+
+<!-- watch[agents.sdk] -->
+```swift
+import Foundation
+import VaporAgents
+
+func propose(
+    in workspace: LocalCodingWorkspace, question: String
+) async throws -> [LocalCodingProposal] {
+    let reply = try await workspace.run(
+        question, client: AgentClient(), mode: .propose, maxFiles: 2
+    )
+    return reply.proposals
+}
+```
+
+Create `LocalCodingWorkspace(root:)` once for a project folder selected by the person. Keep the actor alive while proposals or undo are available. Start with `.readOnly`. Use `.chatOnly` for a retry without file access. Choose `.propose` after the person asks for edits. No mode exposes a shell, build command, or network tool.
+
+The workspace can read an explicitly named relative source file or look up a symbol before asking the model. When a one-file proposal has malformed syntax, the workspace asks for one correction on the same local model using the original file and question. It discards the malformed output. A stale file or a failed content check requires a new request. For other questions it offers `list_files`, `read_file`, and `find_text`. The edit mode adds `propose_edit`. Observe reads and searches with `onActivity`. Requests use the local backend and the latest four supplied `LocalCodingExchange` values. Each run has at most five generations of 1,024 tokens, ten tool calls, and 24 KiB of source observations. A search examines at most 128 entries through four levels of subfolders and returns up to 16 matching lines.
+
+Select a narrow folder. Avoid projects with sensitive data. The [file policy](../swift/VaporAgents/WorkspaceFiles.swift) filters hidden entries, known sensitive names, links, special files, and unsupported extensions. It cannot identify every secret in source code. Source files must be resident UTF-8 text on a local volume, at most 16 KiB each. A selection is tied to the original folder identity.
+
+Each proposal replaces one exact, unique span in a file read during this run. The default limit is one file. Set `maxFiles` up to four for related edits. The workspace rejects duplicate targets, empty files, conflict markers, and malformed JSON edits. To run a local parser, supply a side-effect-free `validate` closure when constructing the workspace. Throw to reject an edit or return short notes. These checks do not compile or run the project.
+
+Show each proposal’s `path`, `diff`, and `validation`. Make the full `before` and `after` available. Only after approval, call `try await workspace.apply(proposal.id)` for that file. Decline one with `await workspace.discard(proposal.id)` or all with `await workspace.discard()`. Starting a new run invalidates pending proposals. Cancel an in-flight request when changing projects.
+
+Each apply rechecks the file’s identity and bytes, stages the replacement in the same directory, and swaps it atomically. Each file has its own approval and outcome. A failed apply consumes that proposal. Other proposals stay pending. A stale file requires a fresh review. `undoPaths.last` identifies the latest of up to 16 session changes. Call `try await workspace.undo()` to restore it if unchanged. If another writer has edited that file, undo refuses to overwrite it. `discardUndo()` forgets the last record without writing. In a recovery error, inspect the file and the hidden `.vapor-edit-` copy before continuing.
+
+## Host an offline model
+
+Implement [LocalAgentBackend](../swift/VaporAgents/Agent.swift) in the process managing weights. Return a model status without network access. Download only during explicit `prepare(progress:)` and report progress from zero through one. Check cancellation in both setup and generation. Validate each `LocalAgentPrompt` before loading the model. Stream text with `onText` and return the concatenated result.
+
+For a backend supporting native function calls, `prompt.nativeSystem` supplies system instructions without JSON formatting directions when the request includes tools. Decode `messages` and `tools` from `prompt.user`, disable automatic tool execution, and translate the model’s proposals into the envelope above. Reject malformed or incomplete native calls. A backend using text output can use `prompt.system` and `prompt.user` directly.
+
+Initialize `AgentClient(local: backend)` to use an in-process model. The default socket is reserved for the signed Vapor for Mac service. Keep an app-owned backend private to its own app. Check the [client](../swift/VaporAgents/Client.swift), [server](../swift/VaporAgents/LocalAgentServer.swift), and [hosted command](../crates/vapor/src/command/agent.rs) for protocol 1 behavior.

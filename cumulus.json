@@ -13,6 +13,35 @@
     "vlint.journeys.json"
   ],
   "claims": {
+    "agents.sdk": {
+      "maxAgeDays": 90,
+      "statement": "VaporAgents keeps each request on the selected provider, requires a matching approval for hosted requests, and confines local code proposals to files in a selected folder.",
+      "sources": [
+        {"path": "Package.swift"},
+        {"path": "swift/VaporAgents/Agent.swift"},
+        {"path": "swift/VaporAgents/Client.swift", "line": "guard !preview.requiresConsent || consentID == preview.id else { throw AgentError.consentRequired }"},
+        {"path": "swift/VaporAgents/Client.swift", "range": {"start": "switch preview.provider {", "end": "let reply = try preview.validateResponse(raw)"}},
+        {"path": "swift/VaporAgents/JSON.swift"},
+        {"path": "swift/VaporAgents/Request.swift"},
+        {"path": "swift/VaporAgents/Tools.swift"},
+        {"path": "swift/VaporAgents/Remote.swift"},
+        {"path": "swift/VaporAgents/LocalHost.swift"},
+        {"path": "swift/VaporAgents/LocalAgentServer.swift"},
+        {"path": "swift/VaporAgents/Socket.swift"},
+        {"path": "swift/VaporAgents/LocalCoding.swift"},
+        {"path": "swift/VaporAgents/CodingContext.swift"},
+        {"path": "swift/VaporAgents/LocalCodingWorkspace.swift"},
+        {"path": "swift/VaporAgents/WorkspaceEdits.swift"},
+        {"path": "swift/VaporAgents/WorkspaceFiles.swift"},
+        {"path": "swift/AgentExample/AgentExample.swift"},
+        {"path": "crates/vapor/src/command/agent.rs"},
+        {"path": "crates/vapor-providers/src/judge/agent.rs"}
+      ],
+      "targets": [
+        {"path": "crates/vapor/src/guide.md", "quote": "Use VaporAgents in a Mac app", "context": "line"}
+      ],
+      "review": "Run the Swift duration example and the use-agent-sdk replay. Verify no prompt crosses the socket on a protocol mismatch, a changed preview needs approval, each hosted turn stays with the chosen provider, and a local edit needs a reviewed file identity. Separate these scripted checks from tests with a signed app and installed weights."
+    },
     "rex.recovery": {
       "maxAgeDays": 120,
       "statement": "With local opt-in, Rex can reopen a saved conversation. Vapor uses a background tab after a wrapper crash and prompts only interrupted work when the person enables continuation.",
