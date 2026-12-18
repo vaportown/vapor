@@ -11,6 +11,18 @@ use vapor_view::peer::Role;
 
 pub struct VaporWatch(Option<Watch>);
 
+/// The caller owns the authenticated carrier, its rate and byte bounds,
+/// and immediate withdrawal on either endpoint. This opens no sockets.
+#[cfg(feature = "paired-watch")]
+#[unsafe(no_mangle)]
+pub extern "C" fn vapor_watch_paired_new(host: bool) -> *mut VaporWatch {
+    let role = if host { Role::Host } else { Role::Viewer };
+    match catch_unwind(|| Watch::paired(role)) {
+        Ok(Some(peer)) => Box::into_raw(Box::new(VaporWatch(Some(peer)))),
+        _ => ptr::null_mut(),
+    }
+}
+
 /// # Safety
 /// `fd` must be an exclusively transferred connected UDP descriptor. It is
 /// consumed even on failure. No other descriptor may mutate its connection.
@@ -72,7 +84,7 @@ pub unsafe extern "C" fn vapor_watch_step(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vapor_watch_free(handle: *mut VaporWatch) {
     if !handle.is_null() {
-        // SAFETY: this is the unique allocation returned by vapor_watch_new.
+        // SAFETY: the caller transferred the unique allocation from a Watch constructor.
         drop(unsafe { Box::from_raw(handle) });
     }
 }
@@ -81,6 +93,38 @@ pub unsafe extern "C" fn vapor_watch_free(handle: *mut VaporWatch) {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, UdpSocket};
+
+    #[cfg(feature = "paired-watch")]
+    #[test]
+    fn paired_ffi_retires_the_first_unsolicited_packet_without_writing() {
+        let handle = vapor_watch_paired_new(false);
+        if !vapor_os::watch::SUPPORTED {
+            assert!(handle.is_null());
+            return;
+        }
+        assert!(!handle.is_null());
+        let mut result = [0x91; 12 * 1024];
+        let packet = [1];
+        for operation in [7, 1] {
+            let count = usize::from(operation == 7);
+            // SAFETY: the handle is exclusive and both buffers are valid,
+            // disjoint and live until the synchronous step returns.
+            let written = unsafe {
+                vapor_watch_step(
+                    handle,
+                    operation,
+                    packet.as_ptr(),
+                    count,
+                    result.as_mut_ptr(),
+                    result.len(),
+                )
+            };
+            assert_eq!(written, -1);
+            assert!(result.iter().all(|&b| b == 0x91));
+        }
+        // SAFETY: this is the sole owner, with no outstanding accesses.
+        unsafe { vapor_watch_free(handle) };
+    }
 
     #[test]
     fn short_c_buffer_retires_the_connection_and_preserves_the_output() {

@@ -1,7 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! One read-only WebRTC connection over an already connected local UDP socket.
+//! One read-only WebRTC connection over an already connected local UDP socket
+//! or an independently authenticated, explicitly selected paired carrier.
 //! The caller chooses the peer before signaling. Neither SDP nor a data-channel
 //! message can select another address. Opening, consent and revocation remain
 //! with the Apple endpoints. Dropping this value closes its socket.
@@ -25,10 +26,18 @@ enum Stage {
     Ready,
 }
 
+enum Path {
+    Loopback(UdpSocket),
+    #[cfg(feature = "paired-watch")]
+    Paired {
+        awaiting_input: bool,
+    },
+}
+
 pub(crate) struct Watch {
     peer: Peer,
     role: Role,
-    socket: UdpSocket,
+    path: Path,
     local: SocketAddr,
     remote: SocketAddr,
     stage: Stage,
@@ -47,13 +56,37 @@ impl Watch {
             return None;
         }
         socket.set_nonblocking(true).ok()?;
+        Self::with_path(Path::Loopback(socket), local, remote, role)
+    }
+
+    /// Synthetic endpoints exist only inside the ICE state machine. There
+    /// is no OS socket, DNS lookup or peer-specified route on this path.
+    #[cfg(feature = "paired-watch")]
+    pub(crate) fn paired(role: Role) -> Option<Self> {
+        let host = (Ipv4Addr::LOCALHOST, 41001).into();
+        let viewer = (Ipv4Addr::LOCALHOST, 41002).into();
+        let (local, remote) = match role {
+            Role::Host => (host, viewer),
+            Role::Viewer => (viewer, host),
+        };
+        Self::with_path(
+            Path::Paired {
+                awaiting_input: false,
+            },
+            local,
+            remote,
+            role,
+        )
+    }
+
+    fn with_path(path: Path, local: SocketAddr, remote: SocketAddr, role: Role) -> Option<Self> {
         let now = Instant::now();
         let mut peer = vapor_os::watch::peer(role, now)?;
         peer.add_host_candidate(local).ok()?;
         Some(Self {
             peer,
             role,
-            socket,
+            path,
             local,
             remote,
             stage: Stage::New,
@@ -86,6 +119,21 @@ impl Watch {
     pub(crate) fn step(&mut self, operation: u8, input: &[u8]) -> Option<Vec<u8>> {
         if Instant::now() >= self.deadline {
             return None;
+        }
+        // One idle poll permits at most one incoming packet. Any intervening
+        // operation consumes that permission. Never queue datagrams in Rust.
+        #[cfg(feature = "paired-watch")]
+        if let Path::Paired { awaiting_input } = &mut self.path {
+            let permitted = std::mem::take(awaiting_input);
+            if operation == 7 {
+                if !permitted || !(1..2048).contains(&input.len()) {
+                    return None;
+                }
+                self.peer
+                    .receive(Instant::now(), self.remote, self.local, input)
+                    .ok()?;
+                return Some(Vec::new());
+            }
         }
         match operation {
             1 if self.role == Role::Viewer && self.stage == Stage::New && input.is_empty() => {
@@ -156,28 +204,52 @@ impl Watch {
             let (output, picture) = self.peer.poll_with_picture_id().ok()?;
             match output {
                 PeerOutput::Transmit { from, to, bytes } => {
-                    if from != self.local
-                        || to != self.remote
-                        || self.socket.send(&bytes).ok()? != bytes.len()
-                    {
+                    if from != self.local || to != self.remote {
                         return None;
                     }
-                }
-                PeerOutput::Timeout(at) => match self.socket.recv(&mut packet) {
-                    Ok(n) if n > 0 && n < packet.len() => {
-                        self.peer
-                            .receive(Instant::now(), self.remote, self.local, &packet[..n])
-                            .ok()?;
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        let now = Instant::now();
-                        if now < at {
-                            return Some(vec![0]);
+                    match &self.path {
+                        Path::Loopback(socket) => {
+                            if socket.send(&bytes).ok()? != bytes.len() {
+                                return None;
+                            }
                         }
-                        self.peer.timeout(now).ok()?;
+                        #[cfg(feature = "paired-watch")]
+                        Path::Paired { .. } => {
+                            if !(1..2048).contains(&bytes.len()) {
+                                return None;
+                            }
+                            let mut result = vec![4];
+                            result.extend_from_slice(&bytes);
+                            return Some(result);
+                        }
                     }
-                    _ => return None,
-                },
+                }
+                PeerOutput::Timeout(at) => {
+                    match &self.path {
+                        Path::Loopback(socket) => match socket.recv(&mut packet) {
+                            Ok(n) if n > 0 && n < packet.len() => {
+                                self.peer
+                                    .receive(Instant::now(), self.remote, self.local, &packet[..n])
+                                    .ok()?;
+                                continue;
+                            }
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                            _ => return None,
+                        },
+                        #[cfg(feature = "paired-watch")]
+                        Path::Paired { .. } => {}
+                    }
+                    let now = Instant::now();
+                    if now < at {
+                        #[cfg(feature = "paired-watch")]
+                        if let Path::Paired { awaiting_input } = &mut self.path {
+                            *awaiting_input = true;
+                            return Some(vec![5]);
+                        }
+                        return Some(vec![0]);
+                    }
+                    self.peer.timeout(now).ok()?;
+                }
                 PeerOutput::Event(event) => match event {
                     PeerEvent::Connected | PeerEvent::Stats { .. } => {}
                     PeerEvent::ChannelOpen
@@ -219,6 +291,9 @@ impl Watch {
     }
 }
 
+#[cfg(all(test, feature = "paired-watch"))]
+mod paired_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +314,7 @@ mod tests {
         )
     }
 
-    fn negotiate(viewer: &mut Watch, host: &mut Watch) -> Vec<u8> {
+    pub(super) fn negotiate(viewer: &mut Watch, host: &mut Watch) -> Vec<u8> {
         let offer = viewer.step(1, &[]).unwrap();
         let answer = host.step(2, &offer[32..]).unwrap();
         assert_eq!(offer[..32], answer[..32]);

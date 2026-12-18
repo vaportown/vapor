@@ -19,6 +19,8 @@ plugins = ["surface", "dep:rquickjs", "dep:wasmi", "dep:oxc_allocator", "dep:oxc
 # The remote view transport for viewers. Off by default and in every shipped build
 # until the viewer slices use it.
 view = ["dep:vapor-view", "vapor-os/vapor-view"]
+# The private paired Watch carrier has no sockets or address selection.
+paired-watch = ["view"]
 # No platform connector or release build opts into this capability.
 sealed-files = ["dep:vapor-files", "vapor-files/sealed-files", "dep:vapor-os", "dep:zeroize", "vapor-store/sealed-sync"]
 sealed-http = ["sealed-files", "dep:http-body-util", "dep:hyper", "dep:hyper-util",
