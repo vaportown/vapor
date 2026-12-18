@@ -1622,6 +1622,7 @@ mod tests {
             "/v1/history/forget",
             "/v1/history/summary-grants",
             "/v1/history/auto-summaries",
+            "/v1/history/auto-summaries/selection",
             "/v1/routing/review",
             "/v1/missions/commands",
             "/v1/missions/runs/a/checkpoint",

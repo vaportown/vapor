@@ -880,10 +880,8 @@ pub async fn routing(args: &[String]) -> Result<i32, String> {
         let edit = if args == ["review"] {
             None
         } else {
-            Some(
-                serde_json::to_vec(&read_json::<serde_json::Value>()?)
-                    .map_err(|e| e.to_string())?,
-            )
+            // Keep duplicate fields intact for the host's typed decoder.
+            Some(read_input_bytes()?)
         };
         let result = client
             .actor_request(

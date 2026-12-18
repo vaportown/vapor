@@ -45,7 +45,7 @@ def installed_import(extracted, root, env, parent_namespace, prompt):
         # These commands only use the default endpoint inside this private network.
         def settings(*args, body=None, reject=False):
             result = subprocess.run([extracted / "vapor", *args], cwd=root, env=env, capture_output=True,
-                                    input=json.dumps(body) if body else "", text=True, timeout=12)
+                                    input=body if isinstance(body, str) else json.dumps(body) if body else "", text=True, timeout=12)
             if reject:
                 assert result.returncode and not result.stdout
                 return
@@ -61,6 +61,9 @@ def installed_import(extracted, root, env, parent_namespace, prompt):
         prefs = review["preferences"]
         updated = prefs | {"routine":list(reversed(prefs["routine"]))}
         edit = {"host":host, "expected":prefs, "preferences":updated}
+        duplicate = '{"host":"earlier",' + json.dumps(edit)[1:]
+        settings("routing", "set", "--if-unchanged-stdin", body=duplicate, reject=True)
+        assert settings("routing", "review")["preferences"] == prefs
         assert settings("routing", "set", "--if-unchanged-stdin", body=edit) == {"saved":True}
         settings("routing", "set", "--if-unchanged-stdin", body=edit, reject=True)
         assert settings("routing", "review")["preferences"] == updated

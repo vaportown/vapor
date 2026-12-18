@@ -118,7 +118,8 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
         ("GET", "/v1/history/attachment") => Duration::from_secs(55),
         ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
         // The catalog's four workers share one 20-second discovery deadline.
-        ("GET", "/v1/history/auto-summaries/models") | ("POST", "/v1/history/auto-summaries") => {
+        ("GET", "/v1/history/auto-summaries/models")
+        | ("POST", "/v1/history/auto-summaries" | "/v1/history/auto-summaries/selection") => {
             Duration::from_secs(25)
         }
         // A cold local model can use the host's whole 60-second inference budget.
@@ -136,7 +137,9 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
 fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<String> {
     let feature = match path {
         "/v1/history/auto-summaries" => "automatic summaries",
-        "/v1/history/auto-summaries/models" => "summary model selection",
+        "/v1/history/auto-summaries/models" | "/v1/history/auto-summaries/selection" => {
+            "summary model selection"
+        }
         "/v1/routing/review" => "routing review",
         _ => return None,
     };
@@ -4458,6 +4461,12 @@ exit 1
     fn summary_picker_and_save_allow_discovery_and_old_hosts_show_recovery() {
         let status = "/v1/history/auto-summaries";
         let models = "/v1/history/auto-summaries/models";
+        let selected = "/v1/history/auto-summaries/selection";
+        assert_eq!(actor_io_timeout("POST", selected), Duration::from_secs(25));
+        assert_eq!(
+            settings_error(selected, 404, None),
+            settings_error(models, 404, None)
+        );
         assert!(actor_io_timeout("GET", models) > Duration::from_secs(20));
         assert!(actor_io_timeout("POST", status) > Duration::from_secs(20));
         assert_eq!(actor_io_timeout("GET", status), IO_TIMEOUT);

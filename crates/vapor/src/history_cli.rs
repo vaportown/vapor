@@ -168,9 +168,11 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
     use serde_json::json;
     let (action, flags) = args.split_first()?;
     let mut fields = json!({"action":action});
-    let mut options = flags.chunks_exact(2);
-    for pair in options.by_ref() {
-        let [key, value] = pair else { return None };
+    let (pairs, leftover) = flags.as_chunks::<2>();
+    if !leftover.is_empty() {
+        return None;
+    }
+    for [key, value] in pairs {
         let (field, parsed) = match (*action, *key) {
             ("on" | "off", "--if-host") if !value.is_empty() && value.len() <= 256 => {
                 ("host_id", json!(value))
@@ -198,9 +200,7 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
         }
         fields[field] = parsed;
     }
-    if !options.remainder().is_empty()
-        || fields["host_id"].is_null() != fields["revision"].is_null()
-    {
+    if fields["host_id"].is_null() != fields["revision"].is_null() {
         return None;
     }
     if *action == "on" {
@@ -218,21 +218,33 @@ fn summary_change(args: &[&str]) -> Option<serde_json::Value> {
     Some(fields)
 }
 
+const SUMMARIES: &str = "/v1/history/auto-summaries";
+
+fn summary_update(settings: &serde_json::Value) -> &'static str {
+    if ["host_id", "revision", "model", "effort"]
+        .iter()
+        .any(|key| settings.get(key).is_some())
+    {
+        "/v1/history/auto-summaries/selection"
+    } else {
+        SUMMARIES
+    }
+}
+
 pub(crate) async fn automatic(
     client: &VaporClient,
     home: &std::path::Path,
     options: &[&str],
 ) -> Result<serde_json::Value, String> {
-    const PATH: &str = "/v1/history/auto-summaries";
     let person = || crate::trigger_cli::write_token(true, None, None, Some(home));
     let (path, body) = match options {
-        ["status"] => (PATH, None),
+        ["status"] => (SUMMARIES, None),
         ["models"] => ("/v1/history/auto-summaries/models", None),
         _ => {
             let settings = summary_change(options)
                 .ok_or("Check the summary model, sources, and fuel limits.")?;
             (
-                PATH,
+                summary_update(&settings),
                 Some(serde_json::to_vec(&settings).map_err(|e| e.to_string())?),
             )
         }
@@ -334,6 +346,24 @@ mod tests {
     use super::*;
     // spec[verify summary.turn.automatic]
     #[test]
+    fn a_guarded_decline_never_reaches_the_legacy_unit_variant() {
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+        enum Legacy {
+            Off,
+        }
+
+        let off = summary_change(&["off"]).unwrap();
+        let guarded = summary_change(&["off", "--if-host", "other", "--if-revision", "4"]).unwrap();
+        // Serde accepts the extra fields on this unit variant. Only the
+        // endpoint separates the guarded edit from an unconditional one.
+        assert!(serde_json::from_value::<Legacy>(guarded.clone()).is_ok());
+        assert_eq!(summary_update(&off), SUMMARIES);
+        assert_ne!(summary_update(&guarded), SUMMARIES);
+    }
+
+    // spec[verify summary.turn.automatic]
+    #[test]
     fn summary_choices_preserve_limits_and_the_host_revision_pair() {
         let on = [
             "on",
@@ -365,6 +395,11 @@ mod tests {
         assert_eq!(chosen["model"], "claude-sonnet-4-6");
         assert_eq!(chosen["effort"], "medium");
         assert_eq!(chosen["revision"], 0);
+        assert_eq!(
+            summary_update(&chosen),
+            "/v1/history/auto-summaries/selection"
+        );
+        assert_eq!(summary_update(&summary_change(&on).unwrap()), SUMMARIES);
         for invalid in [
             ["--if-host", "test"],
             ["--if-revision", "2"],

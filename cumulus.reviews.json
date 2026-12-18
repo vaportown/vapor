@@ -218,8 +218,8 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Tested a disposable host, packaged reader, and synthetic Sonnet with the summary controls. Automatic and digest cases excluded prior conversations, kept sign-in waits on an unchanged save, made chapters without per-turn grants, and settled usage after withdrawal. Interrupted and oversized turns stayed local. The next completed turn made one call with the selected release and effort. On 3a0ecd37 the policy, stale revision, and original reply tests passed. The guide names the local choices and recipients.",
-    "fingerprint": "31dd2cbe22067b1e14427cb8bc21026c99e41bf8d6f691e123ed56bf9bf61f3f"
+    "evidence": "On 3a0ecd37 with the summary controls, a packaged reader, disposable host, and scripted Sonnet, verified consent for future conversations, sign-in waits on unchanged saves, duplicate delivery, usage after withdrawal, and generation without per-turn grants. Interrupted and oversized turns stayed local. Reviewed guarded writes on a separate endpoint, stale and malformed edits, local login pins, and clearing a failure after a successful turn without a chapter. Confirmed one call with the selected release and effort and the original reply when a summary was unavailable.",
+    "fingerprint": "d8ef77a41d5d4794b8c78bddf44b7c1acc97f7e1eb5573ceb8a73e2800993bc9"
   },
   "history.import": {
     "assessment": "supported",
@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI run 50364860212 measured 23,347,496 GNU and 24,671,296 musl runtime bytes on x86-64. The sync helper raised only those runtime caps to 22.5 and 23.75 MiB. Both release_limits tests passed. Both archive modes call runtime-sizes.py. Hard-linked command fixtures with a separate plugin host passed at all four targets’ caps and failed one byte over each runtime, combined, and Trail limit.",
-    "fingerprint": "6e89f34cee555109d54ecd62fb550a2c9bff976d3a47f648809840b15293deeb"
+    "evidence": "Measured the Apple silicon and Linux ARM64 musl runtime images in run 50390326223 at 89793ae4. Compared budgets.json, the guide, the archive script, and both release test modes. Ran cargo test -p vapor --test release_limits. On all four targets, hard-linked command names, a separate plugin host, and Trail passed exactly at all three limits. Adding one byte to any one of the runtime, combined native executables, or Trail failed independently. Retained the historical release measurements.",
+    "fingerprint": "4fa1b69c88b01da4b4c251e963c75c3065a01e26c3daccb03e74689e3b756ba9"
   },
   "release.shares": {
     "assessment": "supported",

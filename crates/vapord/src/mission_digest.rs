@@ -341,14 +341,16 @@ pub(crate) async fn qualified_helper(
     }
     let candidates: Vec<_> = accounts
         .iter()
-        .filter(|a| a.provider == ProviderKind::Claude)
+        .filter(|a| {
+            a.provider == ProviderKind::Claude && crate::trail::local_enrollment(a, state.host_id())
+        })
         .cloned()
         .collect();
     let waiting = if automatic.is_some()
-        && candidates.iter().any(|a| {
-            a.readiness == AccountReadiness::Ready
-                && crate::trail::local_enrollment(a, state.host_id())
-        }) {
+        && candidates
+            .iter()
+            .any(|a| a.readiness == AccountReadiness::Ready)
+    {
         "model"
     } else {
         "unqualified"
@@ -394,6 +396,11 @@ pub(crate) async fn qualified_helper(
         else {
             continue;
         };
+        // The catalog accepts a hostname or "local" as well as the
+        // installation ID. Only use a pin we verified on this same row.
+        if !crate::trail::local_enrollment(account, state.host_id()) {
+            continue;
+        }
         if headroom(state, db, account, &route.model, max_microfuel, None)
             .await
             .is_none()
@@ -402,7 +409,11 @@ pub(crate) async fn qualified_helper(
         }
         let req = AcquireLeaseRequest {
             session_id: session_id.clone(),
-            host_id: state.host_id().clone(),
+            host_id: account
+                .pinned_host
+                .as_ref()
+                .unwrap_or(state.host_id())
+                .clone(),
             provider: ProviderKind::Claude,
             tier: family.tier(),
             exclude_accounts: accounts
@@ -503,6 +514,14 @@ enum Authority {
     Manual(MissionEffect),
     Automatic(Approval),
 }
+// Publication and the complete Mission receipt are different outcomes.
+// A useful turn can keep the previous chapter when no boundary is known.
+enum Publication {
+    Cached,
+    Turn,
+    Chapter(Published),
+}
+
 struct Job<'a> {
     state: &'a DaemonState,
     db: &'a VaporStore,
@@ -592,7 +611,7 @@ impl Job<'_> {
         Ok((prompt, answer, labels))
     }
 
-    async fn produce(&self, receipt: &mut Option<Published>) -> Result<(), &'static str> {
+    async fn produce(&self) -> Result<Publication, &'static str> {
         if let Authority::Automatic(approval) = &self.authority
             && !automatic::current(self.state, approval).await
         {
@@ -610,7 +629,7 @@ impl Job<'_> {
         let key = record.clone();
         let prep = history_op(&self.history, move |db| db.prepare_digest(&host, &key)).await?;
         let (generation, prev, current, old) = match prep {
-            DigestState::Cached => return Ok(()),
+            DigestState::Cached => return Ok(Publication::Cached),
             DigestState::Withheld => return Err("withheld"),
             DigestState::PendingPredecessor => return Err("predecessor"),
             DigestState::Ready {
@@ -785,17 +804,14 @@ impl Job<'_> {
             },
         };
         match self.publish(record, generation, prev, text).await? {
-            DigestCommit::Applied { revision } => {
-                *receipt = Some(Published {
-                    revision,
-                    starts_chapter: digest.starts_chapter,
-                    outcome: digest.outcome,
-                    outstanding_questions: u8::try_from(digest.asks.len())
-                        .map_err(|_| "unqualified")?,
-                });
-                Ok(())
-            }
-            DigestCommit::Cached => Ok(()),
+            DigestCommit::Applied { revision } => Ok(Publication::Chapter(Published {
+                revision,
+                starts_chapter: digest.starts_chapter,
+                outcome: digest.outcome,
+                outstanding_questions: u8::try_from(digest.asks.len())
+                    .map_err(|_| "unqualified")?,
+            })),
+            DigestCommit::Cached => Ok(Publication::Cached),
             DigestCommit::Stale => Err("source"),
             DigestCommit::Withheld => Err("withheld"),
         }
@@ -893,6 +909,7 @@ impl Job<'_> {
         };
         self.publish_local(record, generation, prev, short_turn)
             .await
+            .map(drop)
     }
 
     /// Status-only receipts never enter model selection or expense recovery.
@@ -919,10 +936,10 @@ impl Job<'_> {
                 generation,
                 expected_previous_revision,
                 ..
-            } => {
-                self.publish_local(record, generation, expected_previous_revision, label.into())
-                    .await
-            }
+            } => self
+                .publish_local(record, generation, expected_previous_revision, label.into())
+                .await
+                .map(drop),
             DigestState::Cached => Ok(()),
             DigestState::Withheld => Err("withheld"),
             DigestState::PendingPredecessor => Err("predecessor"),
@@ -935,7 +952,7 @@ impl Job<'_> {
         generation: u64,
         prev: u64,
         short_turn: String,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Publication, &'static str> {
         let host = self.host.clone();
         let sid = self.grant.session_id.clone();
         let mut lane = history_op(&self.history, move |db| db.digest_lane(&host, &sid))
@@ -966,7 +983,8 @@ impl Job<'_> {
             )
             .await?
         {
-            DigestCommit::Cached | DigestCommit::Applied { .. } => Ok(()),
+            DigestCommit::Cached => Ok(Publication::Cached),
+            DigestCommit::Applied { .. } => Ok(Publication::Turn),
             _ => Err("withheld"),
         }
     }
@@ -1047,7 +1065,6 @@ pub(super) async fn run(
     db: VaporStore,
     effect: MissionEffect,
 ) -> Result<bool, String> {
-    let mut receipt = None;
     let result = if let (Some(grant), Some(path), Some(history_path)) = (
         digest::request(&effect.args),
         crate::trail::executable(),
@@ -1062,12 +1079,18 @@ pub(super) async fn run(
             history: history::path(&history_path),
             host: state.host_id().0.clone(),
         };
-        job.produce(&mut receipt).await
+        job.produce().await
     } else {
         Err("unqualified")
     };
     crate::blocking::run(move || {
-        db.finish_digest(&effect, receipt, result.err(), DaemonState::now_secs())
+        let (receipt, error) = match result {
+            Ok(Publication::Chapter(value)) => (Some(value), None),
+            Ok(Publication::Cached) => (None, None),
+            Ok(Publication::Turn) => (None, Some("unqualified")),
+            Err(reason) => (None, Some(reason)),
+        };
+        db.finish_digest(&effect, receipt, error, DaemonState::now_secs())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1093,10 +1116,9 @@ pub(crate) async fn generate(
         automatic::Outcome::Local(label) => return job.terminal(metadata, label).await,
         automatic::Outcome::Completed => (),
     }
-    let mut receipt = None;
-    let result = job.produce(&mut receipt).await;
+    let result = job.produce().await;
     let observation = match result {
-        Ok(()) if receipt.is_some() => Some(SummaryResult::Published),
+        Ok(Publication::Turn | Publication::Chapter(_)) => Some(SummaryResult::Published),
         Err("model") => Some(SummaryResult::Model),
         Err("capacity") => Some(SummaryResult::Capacity),
         Err("usage" | "unqualified") => Some(SummaryResult::Unavailable),
@@ -1116,7 +1138,7 @@ pub(crate) async fn generate(
         Err(reason @ ("unqualified" | "usage" | "duplicate" | "budget")) => {
             job.recover().await.map_err(|_| reason)
         }
-        other => other,
+        other => other.map(drop),
     }
 }
 #[test]

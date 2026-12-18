@@ -75,12 +75,15 @@ async fn review(
         value
     };
     let host = state.host_id();
-    let accounts: Vec<_> = state
-        .accounts()
-        .await
-        .into_iter()
-        .filter(|a| crate::trail::local_enrollment(a, host))
-        .collect();
+    // Resolve the native owner before testing readiness. Only local
+    // enrollments can reach this point. Compare their pins in one spelling
+    // for both the initial ranking and the simulated switch.
+    let mut accounts = state.catalog_accounts().await;
+    for account in &mut accounts {
+        if account.pinned_host.is_some() {
+            account.pinned_host = Some(host.clone());
+        }
+    }
     let now = DaemonState::now_secs();
     let ready: Vec<_> = rank_accounts(&accounts, now)
         .into_iter()
@@ -248,4 +251,65 @@ async fn preview(State(state): State<DaemonState>, Json(request): Json<Preview>)
             json!({"host":host, "routes":[], "waiting":preview.waiting, "reason":"Waiting for an eligible account and model."}),
         ))
     }
+}
+
+// spec[verify harness.slot.exclusive-switching]
+#[tokio::test]
+async fn review_shows_only_the_local_native_owner_and_respects_a_hostname_pin() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+    use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(
+        Default::default(),
+        Some(home.path().join("pool.json")),
+        None,
+    )
+    .with_home_dir(home.path().to_owned());
+    state.set_local_token("owner-fixture".into());
+    let legacy = AccountRecord {
+        id: AccountId("antigravity:local".into()),
+        provider: ProviderKind::Antigravity,
+        label: "Legacy".into(),
+        readiness: AccountReadiness::Ready,
+        usage: None,
+        host_id: None,
+        pinned_host: None,
+        config_dir: None,
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: true,
+        facets: Default::default(),
+    };
+    let mut active = legacy.clone();
+    active.id = AccountId("antigravity:named".into());
+    active.facets.insert(
+        vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+        json!({"state":"active"}),
+    );
+    active.readiness = AccountReadiness::Held {
+        reason: "manual".into(),
+    };
+    let mut local = legacy.clone();
+    local.id = AccountId("claude:personal".into());
+    local.provider = ProviderKind::Claude;
+    local.pinned_host = Some(HostId(crate::state::local_hostname()));
+    let mut away = local.clone();
+    away.id = AccountId("claude:remote".into());
+    away.pinned_host = Some(HostId("elsewhere.invalid".into()));
+    for account in [legacy, active, local, away] {
+        state.ledger().write().await.upsert_account(account);
+    }
+    let req = axum::http::Request::get("/v1/routing/review")
+        .header("authorization", "Bearer owner-fixture")
+        .body(Body::empty())
+        .unwrap();
+    let reply = crate::http::router(state).oneshot(req).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(reply.into_body(), 16384)
+        .await
+        .unwrap();
+    let review: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(review["ready"], json!(["claude"]));
+    assert_eq!(review["example"], json!({"from":"claude","to":null}));
 }

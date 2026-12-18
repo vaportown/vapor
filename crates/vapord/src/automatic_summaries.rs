@@ -28,6 +28,10 @@ pub(super) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/history/auto-summaries", get(status).post(update))
         .route("/v1/history/auto-summaries/models", get(models))
+        .route(
+            "/v1/history/auto-summaries/selection",
+            axum::routing::post(update),
+        )
 }
 
 #[derive(serde::Deserialize)]
@@ -37,15 +41,42 @@ enum Change {
         source: String,
         daily_fuel: u64,
         turn_fuel: u64,
+        #[serde(default, deserialize_with = "supplied")]
         model: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
         effort: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
         host_id: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
         revision: Option<u64>,
     },
     Off {
+        #[serde(default, deserialize_with = "supplied")]
         host_id: Option<String>,
+        #[serde(default, deserialize_with = "supplied")]
         revision: Option<u64>,
     },
+}
+
+// An omitted value selects the legacy default. An explicit null must
+// never turn a conditional update into an unconditional one.
+fn supplied<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+// spec[verify summary.turn.automatic]
+#[test]
+fn explicit_null_cannot_remove_a_guard_or_replace_a_model_with_the_default() {
+    for change in [
+        json!({"action":"off","host_id":null,"revision":null}),
+        json!({"action":"off","revision":null}),
+        json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2,"model":null}),
+        json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2,"effort":null}),
+    ] {
+        assert!(serde_json::from_value::<Change>(change).is_err());
+    }
 }
 
 struct Request {

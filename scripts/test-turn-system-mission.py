@@ -107,6 +107,8 @@ def replay(binaries, home, env, socket, host, profile, seed, eventually, connect
         report = trail(["forecast","--account",alias,"--model","claude-sonnet-4-6","--fuel","2"])
         assert report["has_reference_price"] and report["fit"]=="yes",report
     if automatic:
+        # The enrollment may use the local alias instead of the installation ID.
+        account["pinned_host"] = "local"
         api("POST", "/v1/accounts", account | {"readiness":"signed_out"})
     else:
         sign_in()
@@ -564,6 +566,7 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         task, seq = waiting(db, route)
         read_without_model(route, "Drafted the news.")
         sign_in()
+        assert api("GET", routing)["ready"] == ["claude"], "Review dropped the locally pinned helper"
         # Advance only this retry in the disposable host, without a new session event.
         with db:
             updated = db.execute("UPDATE automatic_summary_queue SET due=0 WHERE host=? AND task=? AND seq=?",
@@ -609,6 +612,9 @@ def verify_automatic(api, home, host, source, native, events, trail, eventually,
         value = api("GET", recovery)
         return (value.get("latest_turn") or {}).get("summary") == "The second sample passed."
     eventually(recovered, "The invalid first turn stranded the second", 45)
+    eventually(lambda: api("GET", path)["last_issue"] == "",
+               "A generated turn without a new chapter left the earlier error visible", 5)
+    assert api("GET", path)["last_generated_at_secs"] >= policy["since"]
     preserved = api("GET", recovery + "&expand=1")["chapters"]
     assert len(preserved) == 1 and preserved[0]["title"] == "Summary unavailable", preserved
     assert preserved[0]["summary"] == "The first turn has no generated summary."

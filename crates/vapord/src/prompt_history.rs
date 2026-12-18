@@ -542,6 +542,22 @@ mod tests {
                 .unwrap(),
             chosen
         );
+        let select = "/v1/history/auto-summaries/selection";
+        let disable = json!({"action":"off", "host_id":"other", "revision":0});
+        assert_eq!(
+            send(select, &token, disable.clone())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(select, "owner-fixture", disable)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
         let change = json!({"action":"on","source":"claude","daily_fuel":20,"turn_fuel":2});
         assert_eq!(
             send("/v1/history/auto-summaries", &token, change.clone())
