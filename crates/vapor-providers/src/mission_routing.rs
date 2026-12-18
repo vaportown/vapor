@@ -589,6 +589,62 @@ enum Discovery {
     Launch,
 }
 
+/// A catalog entry that cannot be used to start a session.
+#[derive(Debug, Serialize)]
+pub struct WaitingRoute {
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub family: ModelFamily,
+    pub model: String,
+    pub effort: String,
+    pub retry_at_secs: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct RoutePreview {
+    pub routes: Vec<ModelRoute>,
+    pub waiting: Vec<WaitingRoute>,
+}
+
+/// Read one catalog per local login for both lists. Only the interactive preview
+/// collects unavailable offers. Admission and launch never query these logins.
+// spec[impl routing.explain.output]
+pub fn preview(
+    home: &Path,
+    cwd: &Path,
+    class: WorkClass,
+    accounts: &[AccountRecord],
+    prefs: Option<&MissionRoutingPreferences>,
+) -> Result<RoutePreview, String> {
+    preview_using(home, cwd, class, accounts, prefs, executable)
+}
+
+enum Query<'a> {
+    Routes(Discovery),
+    Explain(&'a mut Vec<WaitingRoute>),
+}
+
+fn preview_using(
+    home: &Path,
+    cwd: &Path,
+    class: WorkClass,
+    accounts: &[AccountRecord],
+    prefs: Option<&MissionRoutingPreferences>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<RoutePreview, String> {
+    let mut waiting = Vec::new();
+    let routes = collect_routes(
+        home,
+        cwd,
+        class,
+        accounts,
+        Query::Explain(&mut waiting),
+        prefs,
+        find,
+    )?;
+    Ok(RoutePreview { routes, waiting })
+}
+
 /// Check current offers before reserving capacity or opening a pane.
 /// Only a launch can run the native installer.
 pub fn resolve_for_admission(
@@ -618,6 +674,114 @@ fn resolve_using(
     prefs: Option<&MissionRoutingPreferences>,
     find: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<Vec<ModelRoute>, String> {
+    collect_routes(
+        home,
+        cwd,
+        class,
+        accounts,
+        Query::Routes(discovery),
+        prefs,
+        find,
+    )
+}
+
+/// Choose the owner of a shared login before filtering by readiness. A held
+/// or switching slot must not reappear through a second name for that login.
+// spec[impl harness.slot.exclusive-switching]
+pub fn local_catalogs<'a>(
+    accounts: &'a [AccountRecord],
+    install: Option<&vapor_proto::HostId>,
+    hostname: &str,
+) -> Vec<&'a AccountRecord> {
+    let mut local: Vec<_> = accounts
+        .iter()
+        .filter(|a| crate::host_identity::local_enrollment(a, install, hostname))
+        .collect();
+    let owner = antigravity::native_owner(local.iter().copied()).map(|row| &row.id);
+    local.retain(|a| a.provider != ProviderKind::Antigravity || Some(&a.id) == owner);
+    local
+}
+
+/// An operator hold, a login check, or a stale refusal is not a quota window.
+fn can_explain_limit(account: &AccountRecord, now: u64) -> bool {
+    use vapor_core::ranking::{LIMIT_SEEN, METER_LIMIT};
+    match &account.readiness {
+        AccountReadiness::Ready => true,
+        AccountReadiness::Limited {
+            reason,
+            resets_at_secs,
+        } => {
+            matches!(reason.as_str(), LIMIT_SEEN | METER_LIMIT)
+                && resets_at_secs.is_none_or(|at| at > now)
+                && *vapor_core::lease::provider_readiness(account) == AccountReadiness::Ready
+        }
+        _ => false,
+    }
+}
+
+/// All current Antigravity Mission families use Gemini quota. A third-party
+/// reset can free the harness without freeing any of those models.
+fn family_limit(
+    account: &AccountRecord,
+    family: ModelFamily,
+    now: u64,
+) -> Option<&vapor_proto::QuotaWindow> {
+    let name = match family {
+        ModelFamily::Fable => "fable",
+        ModelFamily::Opus => "opus",
+        ModelFamily::Sonnet => "sonnet",
+        ModelFamily::Carbon | ModelFamily::Neon | ModelFamily::Hydrogen => {
+            let usage = account.usage.as_ref()?;
+            return usage
+                .groups
+                .iter()
+                .filter(|g| antigravity::is_gemini_group(g))
+                .flat_map(|g| g.five_hour.iter().chain(&g.weekly))
+                .filter(|w| vapor_core::ranking::window_limited(w, usage.observed_at_secs, now))
+                .max_by_key(|w| (w.resets_at_secs.is_none(), w.resets_at_secs));
+        }
+        ModelFamily::Astra | ModelFamily::Sol | ModelFamily::Terra => return None,
+    };
+    claude_usage::model_limit_window(account, Some(name), now)
+}
+
+fn retry_at(
+    account: &AccountRecord,
+    family_window: Option<&vapor_proto::QuotaWindow>,
+    now: u64,
+) -> Option<u64> {
+    use vapor_core::ranking::{account_limit_until, lifts_at, window_limited};
+    // An undated meter has a freshness deadline, not a provider reset time.
+    if let Some(usage) = &account.usage
+        && (account.provider != ProviderKind::Antigravity || usage.groups.is_empty())
+        && usage
+            .five_hour
+            .iter()
+            .chain(&usage.weekly)
+            .any(|w| w.resets_at_secs.is_none() && window_limited(w, usage.observed_at_secs, now))
+    {
+        return None;
+    }
+    let deadline = lifts_at(&account.readiness).max(account_limit_until(account, now));
+    match family_window {
+        Some(window) => deadline.max(Some(window.resets_at_secs?)),
+        None => deadline,
+    }
+}
+
+fn collect_routes(
+    home: &Path,
+    cwd: &Path,
+    class: WorkClass,
+    accounts: &[AccountRecord],
+    query: Query<'_>,
+    prefs: Option<&MissionRoutingPreferences>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<Vec<ModelRoute>, String> {
+    let (discovery, mut waiting) = match query {
+        Query::Routes(discovery) => (discovery, None),
+        Query::Explain(rows) => (Discovery::Preview, Some(rows)),
+    };
     let prefs = match prefs {
         Some(prefs) => prefs.clone(),
         None => load_preferences(home)?,
@@ -633,12 +797,34 @@ fn resolve_using(
     let mut jobs = Vec::new();
     let install = crate::host_identity::load_host_id(home);
     let hostname = crate::host_identity::local_hostname();
-    for a in vapor_core::rank_accounts(accounts, now) {
-        if !crate::host_identity::local_enrollment(a, install.as_ref(), &hostname)
-            || a.readiness != AccountReadiness::Ready
+    let waiting_only = |a: &AccountRecord| {
+        a.readiness != AccountReadiness::Ready
             || vapor_core::ranking::account_limit(a, now)
+            || !order.iter().any(|&family| {
+                family.provider() == a.provider && family_limit(a, family, now).is_none()
+            })
+    };
+    let mut ranked = vapor_core::rank_accounts(accounts, now);
+    if waiting.is_some() {
+        // Queue launch candidates first. Preserve pool order within each class.
+        ranked.sort_by_cached_key(|a| waiting_only(a));
+    }
+    for a in ranked {
+        if !crate::host_identity::local_enrollment(a, install.as_ref(), &hostname)
             || !order.iter().any(|f| f.provider() == a.provider)
         {
+            continue;
+        }
+        if waiting.is_some() {
+            if !can_explain_limit(a, now)
+                || (jobs.len() >= catalog::MAX_JOBS && waiting_only(a))
+                || (a.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET)
+                    && vapor_proto::ExclusiveSlotMeta::from_record(a)
+                        .is_none_or(|slot| slot.state != vapor_proto::ExclusiveSlotState::Active))
+            {
+                continue;
+            }
+        } else if waiting_only(a) {
             continue;
         }
         let Ok(spec) = adapter_for(a.provider).build_spawn_spec(a, ".", None, &[]) else {
@@ -686,15 +872,15 @@ fn resolve_using(
                 })
                 .then_with(|| a.model.cmp(&b.model))
         });
+        let account_limited =
+            a.readiness != AccountReadiness::Ready || vapor_core::ranking::account_limit(a, now);
         let mut seen = BTreeSet::new();
         for o in offers {
-            let limited = match o.family {
-                ModelFamily::Fable => claude_usage::model_limit(a, Some("fable"), now),
-                ModelFamily::Opus => claude_usage::model_limit(a, Some("opus"), now),
-                ModelFamily::Sonnet => claude_usage::model_limit(a, Some("sonnet"), now),
-                _ => false,
-            };
-            if order.contains(&o.family) && !limited && seen.insert(o.family) {
+            if !order.contains(&o.family) || !seen.insert(o.family) {
+                continue;
+            }
+            let window = family_limit(a, o.family, now);
+            if !account_limited && window.is_none() {
                 routes.push((
                     o.version,
                     ModelRoute {
@@ -708,6 +894,22 @@ fn resolve_using(
                         profile_key: profile_key.clone(),
                     },
                 ));
+            } else if let Some(rows) = &mut waiting {
+                let retry_at_secs = retry_at(a, window, now);
+                let Offer {
+                    family,
+                    model,
+                    effort,
+                    ..
+                } = o;
+                rows.push(WaitingRoute {
+                    account_id: a.id.clone(),
+                    provider: a.provider,
+                    family,
+                    model,
+                    effort: effort.into(),
+                    retry_at_secs,
+                });
             }
         }
     }
@@ -724,7 +926,14 @@ fn resolve_using(
                     .cmp(&EFFORTS.iter().position(|e| e == &a.effort))
             })
     });
-    if routes.is_empty() && !problems.is_empty() {
+    if let Some(rows) = waiting {
+        rows.sort_by_key(|r| {
+            (
+                order.iter().position(|f| f == &r.family),
+                r.retry_at_secs.unwrap_or(u64::MAX),
+            )
+        });
+    } else if routes.is_empty() && !problems.is_empty() {
         return Err(problems.into_iter().collect::<Vec<_>>().join(". "));
     }
     Ok(routes.into_iter().map(|(_, route)| route).collect())

@@ -206,6 +206,7 @@ async fn a_version_another_writer_wrote_is_what_placement_and_the_model_route_re
     let preview = json!({"project":"sample", "cwd":project, "work_class":"taste"});
     let previewed = post(app.clone(), "/v1/routing/preview", preview).await;
     assert_eq!(previewed["routes"][0]["family"], "neon", "{previewed}");
+    assert_eq!(previewed["waiting"], json!([]), "{previewed}");
 
     // A mission's launch: its route reads the person's version, and its record names
     // that version even though another version lands while the route resolves.

@@ -25,7 +25,7 @@ use vapor_core::mission_routing::MissionRoutingPreferences;
 use vapor_core::settings::{self, Layer, TodayApprovals, TodayConfig};
 use vapor_proto::AccountRecord;
 use vapor_proto::missions::WorkClass;
-use vapor_providers::mission_routing::ModelRoute;
+use vapor_providers::mission_routing::{ModelRoute, RoutePreview};
 use vapor_store::VaporStore;
 use vapor_store::definitions::{GLOBAL_OWNER, NewDefinitionVersion};
 
@@ -390,34 +390,63 @@ impl DaemonState {
             .flatten()
     }
 
-    /// The model route for `class` in `cwd` over `accounts`, and the version of the
-    /// global definition whose family orders it read (`None`: it read the preferences
-    /// file). With `retry_refreshed`, an empty route is resolved again after the
-    /// harnesses refresh, as a mission launch does. `Err` when the blocking pool fails.
-    pub(crate) async fn model_routes(
+    pub(crate) async fn catalog_accounts(&self) -> Vec<AccountRecord> {
+        // The public snapshot omits the sign-in state below a temporary limit.
+        vapor_providers::mission_routing::local_catalogs(
+            &self.accounts().await,
+            Some(self.host_id()),
+            &crate::state::local_hostname(),
+        )
+        .into_iter()
+        .cloned()
+        .collect()
+    }
+
+    pub(crate) async fn ready_catalog_accounts(&self) -> Vec<AccountRecord> {
+        let mut accounts = self.catalog_accounts().await;
+        let now = Self::now_secs();
+        accounts.retain(|a| crate::trail::local_ready(a, self.host_id(), now));
+        accounts
+    }
+
+    /// Read both parts of the preview under the same version of the family orders.
+    pub(crate) async fn model_preview(
         &self,
         cwd: PathBuf,
         class: WorkClass,
-        accounts: Vec<AccountRecord>,
-        retry_refreshed: bool,
-    ) -> Result<(Result<Vec<ModelRoute>, String>, Option<Arc<Snapshot>>), String> {
-        self.model_routes_under_pressure(
-            cwd,
-            class,
-            accounts,
-            retry_refreshed,
-            vapor_proto::FuelPressureBand::Abundant,
-        )
+    ) -> Result<RoutePreview, String> {
+        let accounts = self.catalog_accounts().await;
+        let scoped = self.scoped_snapshot().await;
+        let orders = scoped.as_ref().map(|s| s.preferences.clone());
+        #[cfg(test)]
+        if let Some(fake) = self.scoped_notes().fake_routes.lock().unwrap().clone() {
+            return Ok(RoutePreview {
+                routes: fake(class, orders.as_ref()).unwrap_or_default(),
+                waiting: Vec::new(),
+            });
+        }
+        let home = self.effective_home_dir();
+        crate::blocking::run(move || {
+            vapor_providers::mission_routing::preview(
+                &home,
+                &cwd,
+                class,
+                &accounts,
+                orders.as_ref(),
+            )
+            .unwrap_or_default()
+        })
         .await
+        .map_err(|e| e.to_string())
     }
 
-    /// Like [`Self::model_routes`], modulating family preferences under pool fuel pressure.
+    /// Recheck eligible models for admission, modulating family preferences
+    /// under pool fuel pressure. Return the settings version used for selection.
     pub(crate) async fn model_routes_under_pressure(
         &self,
         cwd: PathBuf,
         class: WorkClass,
         accounts: Vec<AccountRecord>,
-        retry_refreshed: bool,
         pressure: vapor_proto::FuelPressureBand,
     ) -> Result<(Result<Vec<ModelRoute>, String>, Option<Arc<Snapshot>>), String> {
         let scoped = self.scoped_snapshot().await;
@@ -454,19 +483,6 @@ impl DaemonState {
                 );
                 Some(vapor_core::mission_routing::MissionRoutingPreferences::fixed_order(modulated))
             };
-            let resolve = |refresh| {
-                vapor_providers::mission_routing::resolve_ordered(
-                    &home,
-                    &cwd,
-                    class,
-                    &accounts,
-                    refresh,
-                    orders.as_ref(),
-                )
-            };
-            if !retry_refreshed {
-                return resolve(false);
-            }
             // A preview can predate a newly available family or a withdrawn release.
             // Recheck before picking a provider, then retain the native update retry.
             let prefs = match &orders {
@@ -479,7 +495,14 @@ impl DaemonState {
             if routes.as_ref().is_ok_and(|r| !r.is_empty()) {
                 return routes;
             }
-            resolve(true)
+            vapor_providers::mission_routing::resolve_ordered(
+                &home,
+                &cwd,
+                class,
+                &accounts,
+                true,
+                orders.as_ref(),
+            )
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -559,7 +582,7 @@ fi
                 &root.join("none"),
             ));
         let account = AccountRecord {
-            id: AccountId("fixture".into()),
+            id: AccountId("antigravity:local".into()),
             label: "fixture".into(),
             provider: ProviderKind::Antigravity,
             host_id: None,
@@ -572,24 +595,60 @@ fi
             supports_images: true,
             facets: BTreeMap::new(),
         };
-        let chosen = async |launch| {
-            state
-                .model_routes(
-                    root.clone(),
-                    WorkClass::Taste,
-                    vec![account.clone()],
-                    launch,
-                )
-                .await
-                .unwrap()
-                .0
-                .unwrap()
-                .remove(0)
-                .model
+        let admit_neon = || {
+            crate::model_dispatch::admit(
+                &state,
+                root.clone(),
+                WorkClass::Taste,
+                vapor_proto::dispatch::ModelChoice::Neon,
+                None,
+                None,
+            )
         };
-        assert_eq!(chosen(false).await, "gemini-9-neon-high");
+        state.ledger().write().await.upsert_account(account.clone());
+        assert!(admit_neon().await.is_ok());
+        let preview = state
+            .model_preview(root.clone(), WorkClass::Taste)
+            .await
+            .unwrap();
+        assert_eq!(preview.routes[0].model, "gemini-9-neon-high");
+        let mut active = account.clone();
+        active.id = AccountId("antigravity:named".into());
+        active.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"active"}),
+        );
+        active.readiness = AccountReadiness::Held {
+            reason: "manual".into(),
+        };
+        state.ledger().write().await.upsert_account(active.clone());
+        let preview = state
+            .model_preview(root.clone(), WorkClass::Taste)
+            .await
+            .unwrap();
+        assert!(preview.routes.is_empty() && preview.waiting.is_empty());
+        assert!(
+            admit_neon().await.is_err(),
+            "a legacy alias bypassed the held login"
+        );
+        assert!(state.ready_catalog_accounts().await.is_empty());
+        active.readiness = AccountReadiness::Ready;
+        state.ledger().write().await.upsert_account(active.clone());
+        let ready = state.ready_catalog_accounts().await;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, active.id);
+        assert!(admit_neon().await.is_ok());
         std::fs::write(root.join("new"), "").unwrap();
-        assert_eq!(chosen(true).await, "gemini-11-carbon-high");
+        let (routes, _) = state
+            .model_routes_under_pressure(
+                root,
+                WorkClass::Taste,
+                ready,
+                vapor_proto::FuelPressureBand::Abundant,
+            )
+            .await
+            .unwrap();
+        assert_eq!(routes.unwrap()[0].model, "gemini-11-carbon-high");
     }
 
     #[test]

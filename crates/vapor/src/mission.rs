@@ -708,7 +708,7 @@ const ROUTING_HELP: &str = "Choose model families and preview their order.
 
 Settings apply on this host. Preview checks the models offered by its harnesses.";
 
-const ROUTING_INTERVIEW: &str = "Help me set up my Vapor routing preferences. First run vapor routing show. Ask what matters to me in writing or design, complex work, and routine work. Keep defaults where I have no preference. Show the proposed order of model families. To illustrate the current settings, run vapor routing preview taste or replace taste with complex or routine. Show the model and requested effort for each route in the preview. If the preview lists no routes, say so. Once I approve the preferences, save the complete versioned JSON using vapor routing set --json-stdin. Do not change provider permissions, credentials, or other files.";
+const ROUTING_INTERVIEW: &str = "Help me set up my Vapor routing preferences. First run vapor routing show. Ask what matters to me in writing or design, complex work, and routine work. Keep defaults where I have no preference. Show the proposed order of model families. To illustrate the current settings, run vapor routing preview taste or replace taste with complex or routine. Show the model and requested effort for each route in the preview. If the preview lists no routes, say so. List waiting models separately with any retry times. Once I approve the preferences, save the complete versioned JSON using vapor routing set --json-stdin. Do not change provider permissions, credentials, or other files.";
 
 use vapor_tui::app::mission_chat::{Delivery, MAX_BYTES, Question};
 
@@ -976,6 +976,7 @@ mod tests {
         assert!(!ROUTING_INTERVIEW.contains("highest supported effort"));
         assert!(ROUTING_INTERVIEW.contains("vapor routing preview taste"));
         assert!(ROUTING_INTERVIEW.contains("requested effort"));
+        assert!(ROUTING_INTERVIEW.contains("List waiting models separately"));
     }
 
     #[test]

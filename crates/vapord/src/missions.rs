@@ -657,15 +657,7 @@ impl DaemonState {
         record: &StoredMissionRun,
         cwd: PathBuf,
     ) -> Result<(ProviderKind, Option<std::sync::Arc<Snapshot>>), String> {
-        let host = self.host_id();
-        let now = Self::now_secs();
-        let accounts: Vec<_> = self
-            .snapshot()
-            .await
-            .accounts
-            .into_iter()
-            .filter(|a| crate::trail::local_ready(a, host, now))
-            .collect();
+        let accounts = self.ready_catalog_accounts().await;
         if accounts.is_empty() {
             return Err("waiting for an eligible local harness".into());
         }
@@ -675,7 +667,7 @@ impl DaemonState {
         }
         let class = record.admission.pass_work_class();
         let (routes, scoped) = self
-            .model_routes_under_pressure(cwd, class, accounts, true, horizon.pressure)
+            .model_routes_under_pressure(cwd, class, accounts, horizon.pressure)
             .await?;
         for route in routes? {
             if record.admission.brief.spare_capacity.is_none()

@@ -172,7 +172,7 @@ A Mission is a unit of work with one or more sessions. It can start from one pro
 
 Before `vapor mission create`, check the project on the selected host. Use a Git checkout directly under `~/src` or a folder open in Rex. Set `--cwd` to the absolute path on that host and `--project` to the folder name or matching Rex session label. After a lost reply, check `vapor mission list` before creating another Mission.
 
-During `vapor routing setup`, use `vapor routing preview taste` to show the model and requested effort for creative work under the current settings. Say when the preview lists no routes. Wait for the person’s approval before saving a new family order.
+During `vapor routing setup`, use `vapor routing preview taste` to show the model and requested effort for creative work under the current settings. Show entries under `waiting` separately, with any retry times. Say when the preview lists no routes. Wait for the person’s approval before saving a new family order.
 
 When a prompt starts with `Mission:`, follow the owner's instructions for that pass. Treat the previous work it quotes as context. Run the checkpoint command it names at a safe stopping point. `vapor mission list` and `vapor mission show <id>` read Missions. `vapor ask --forum "<question>"` asks the Mission's Forum instead of the person.
 

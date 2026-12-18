@@ -356,20 +356,20 @@
   "mission.draft": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Replayed keep-terminal-mission and steer-mission with two temporary hosts. The chooser rejected a changed revision, missing authority and mismatched replies. Manual creation required a fresh project after a moved directory and retained the unsent draft. Checked New Mission, selection and question identity in MainSidebarView, MainWindowView and MissionWorkspaceModel through Mac 0.14.79 (6ec4b6ac). The concurrent Apple verification ran 41 passing MissionRecoveryTests including compact and wide actions, draft changes and project checks.",
-    "fingerprint": "d97bf8d9c5401a64ede183c0c281dfc457620df976872f0d98497dbe4019c147"
+    "evidence": "Compared MainSidebarView, MainWindowView, MissionWorkspaceModel, and MissionRecoveryTests in Mac 0.14.80 with CI 50197375267 job 154809974447. All four files matched and 39 tests passed, including compact and wide editors, unsent text, attachments, and submitted prompts. The terminal tests covered cancelled review, rejected projects, changed folders, and lost replies. The private restart replay recovered both replies with one new child. Unrecognized host text stayed out of the preview error. In the combined terminal list, the kept Mission chooser from #638 checks authority and revision before sending a draft. The project error fixture rejected unknown text. The private host accepted the complete preview command from a matching project and returned the same result with project and directory supplied.",
+    "fingerprint": "f48a45d1a50d59558ec75e389dde28edc15daaa34a972ddccf664148ed496c07"
   },
   "mission.effort": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Read codex_default_effort, the setup interview, and bind_spawn in 50e28a1f. The provider tests cover Astra preferring persistent, the highest recognized fallback, and native arguments. The setup test checks the requested effort in the preview and the empty result. The routed terminal test followed the work class across a switch. The local model binding passes the same model and extra arguments to the adapter.",
-    "fingerprint": "0e917d31ef031a2143b427d4bd7232a739a926b9218721edc44679b58226b0a6"
+    "date": "2026-12-18",
+    "evidence": "Ran the effort, setup interview, catalog, and routed PTY cases. Astra preferred persistent to max and ultra, then fell back to the highest available effort without persistent. The simulated Codex preview kept persistent on a waiting Astra row and the ready route. The setup prompt distinguishes no routes from waiting models. The PTY kept the class and passed the selected effort on a provider switch. The shared catalog selection also kept the effort on a single Antigravity enrollment.",
+    "fingerprint": "e33a2850c2b8714de91dffa7c572f8003c2b5d27cdb802b117297fb5afc491bd"
   },
   "mission.families": {
     "assessment": "supported",
-    "date": "2026-12-15",
-    "evidence": "Vapor d453545. All three guide rows match the default orders. The simulated catalogs put Fable first for taste, Astra for complex work, and Opus for routine work. Astra 12.11 beat 12.9. Changing the goal’s work class, dropping minor releases, or ignoring the family limit reopened this review. Reversing the returned routes also reopened effort.",
-    "fingerprint": "d61b71d4d7b5e67745f63dba0931c892361840b39c95843857fc412fd7176ff7"
+    "date": "2026-12-18",
+    "evidence": "Compared all three family orders with vapor-core and tested numeric releases and family order in the native CLI fixtures. Reversing the final list broke both routing claims. Verified available and limited Astra, a Claude family with an unknown reset, different Gemini and third-party resets, a stale sign-in under a session limit, and a held Antigravity slot. A private daemon queried only the eligible and capped profiles. The sole ready route survived 256 waiting profiles. Compared preview and admission with a held active login beside an older name. Neither queried it until the hold cleared.",
+    "fingerprint": "059faf3225f79a22424a1fd04e640fc3528a4763bc5f1ca6ed208e999968a5de"
   },
   "mission.fuel": {
     "assessment": "supported",
@@ -451,9 +451,9 @@
   },
   "mission.start": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "The source project check still requires a matching canonical Git directory. The local CLI and host fixture refused an unknown directory. Redirected and missing-directory tests preserved committed replies. The lifecycle replay reserved a pass with no eligible harness, restarted the host and ran that pass once after harness recovery. The setup interview covers the brief, daily fuel, cap, estimate and first wake. The guide retains Vapor 0.7.0 and macOS 15 for local Rex dispatch. Editing the Git check now breaks the range selector.",
-    "fingerprint": "00f04fcc012566a98bb1be5ed5ca4895a9455d2e8b5c5d9545763712e9cd51b4"
+    "date": "2026-12-18",
+    "evidence": "Checked the setup interview, list command, and canonical project validation against 0.7.63. A disposable host refused an unknown folder before asking for models. Previewing from the matching project or supplying its absolute directory returned the same choices. The lifecycle test restarted a host with a reserved pass and no eligible harness, then launched the same pass once after recovery. Admission keeps the fresh catalog check and its update retry. Retested admission with a held shared login, its alias, and a sole named profile. Replayed both the restart and retained reply paths.",
+    "fingerprint": "0e911ed3a4addfe8e609f046e2218567d5eec067a5a14066dd1e3f31f4db7b04"
   },
   "mission.table": {
     "assessment": "supported",

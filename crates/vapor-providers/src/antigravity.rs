@@ -24,6 +24,33 @@ use vapor_proto::{
     SessionId, UsageSnapshot,
 };
 
+/// The meter and the catalog refer to the same host-wide login. Pass all
+/// local enrollments, including holds, before checking readiness.
+// spec[impl harness.slot.exclusive-switching]
+pub fn native_owner<'a>(
+    local: impl Iterator<Item = &'a AccountRecord>,
+) -> Option<&'a AccountRecord> {
+    use vapor_proto::{EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState};
+    let mut legacy = None;
+    let mut count = 0;
+    let mut owner = None;
+    for row in local.filter(|a| a.provider == ProviderKind::Antigravity) {
+        count += 1;
+        // Import can add a legacy row alongside a named active slot.
+        // Only a missing facet is legacy. A malformed facet vetoes the reading.
+        if !row.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
+            legacy = Some(row);
+            continue;
+        }
+        match ExclusiveSlotMeta::from_record(row)?.state {
+            ExclusiveSlotState::Parked => {}
+            ExclusiveSlotState::Active if owner.is_none() => owner = Some(row),
+            ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
+        }
+    }
+    owner.or(if count == 1 { legacy } else { None })
+}
+
 /// Maximum number of models returned by [`parse_agy_models`].
 pub const MAX_ANTIGRAVITY_MODELS: usize = 256;
 
@@ -104,6 +131,14 @@ pub fn parse_agy_models(output: &str) -> Vec<AntigravityModel> {
     models
 }
 
+pub(crate) fn is_gemini_group(g: &QuotaGroup) -> bool {
+    let lower = g.name.trim().to_ascii_lowercase();
+    lower == "gemini"
+        || lower.starts_with("gemini ")
+        || lower.starts_with("gemini-")
+        || lower.starts_with("gemini_")
+}
+
 /// Parses `agy usage --json` output into a canonical [`UsageSnapshot`].
 ///
 /// Unwraps `{"command": {"data": ...}}` and `{"data": ...}` envelopes when
@@ -178,13 +213,6 @@ pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, 
     }
 
     let groups: Vec<QuotaGroup> = groups_by_name.into_values().collect();
-    let is_gemini_group = |g: &QuotaGroup| {
-        let lower = g.name.trim().to_ascii_lowercase();
-        lower == "gemini"
-            || lower.starts_with("gemini ")
-            || lower.starts_with("gemini-")
-            || lower.starts_with("gemini_")
-    };
     let source_groups: Vec<&QuotaGroup> = if groups.iter().any(is_gemini_group) {
         groups.iter().filter(|g| is_gemini_group(g)).collect()
     } else {
