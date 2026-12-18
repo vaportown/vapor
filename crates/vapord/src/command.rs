@@ -585,6 +585,8 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         crate::prompt_history::summary_policy::automatic::worker(state.clone()),
     );
     let retention = crate::events_v2::spawn_retention(state.clone());
+    // One presence sampler per host; it stops when the event log starts closing.
+    crate::presence::start(&state);
     // With the `connections` switch on, the secret store opens and the display copy
     // is checked against it. Off, nothing happens.
     crate::connections::start(&state);

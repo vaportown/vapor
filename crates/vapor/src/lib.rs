@@ -44,6 +44,7 @@ pub mod notification_cli;
 mod onboarding;
 mod panel;
 pub mod plugin_scaffold;
+pub mod presence_cli;
 pub mod prs_cli;
 pub mod rex;
 pub mod session_approval;

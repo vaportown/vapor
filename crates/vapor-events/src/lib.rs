@@ -8,6 +8,7 @@
 
 pub mod envelope;
 pub mod map;
+pub mod presence;
 pub mod query;
 pub mod registry;
 

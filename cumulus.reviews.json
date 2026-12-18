@@ -410,8 +410,8 @@
   "mission.private": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "With missions.rs 8e100f5c the decoder retains the capability and run checks. In a private fixture, ask --no-wait accepted text and rejected one choice. The checkpoint kept its wake and blocked an early launch. We paused the Mission, restarted the host, and answered while paused. One pass received the reply after resume. Store and approval tests covered expiry, removal, changes to the brief, private delivery, and redaction. The selector on 5acf496f covers the same private override through FixedRule and Off in approvals.rs.",
-    "fingerprint": "db1d04c9ee7ad4a925ff629a1b765718484aeea3fcf3717047aa75bb6bc81a8b"
+    "evidence": "feat/presence: guide.md gains one vapor presence bullet in Reach the person; the vapor ask lines and the private Mission reply paragraph are unchanged; docs/missions.md and docs/notifications.md unchanged.",
+    "fingerprint": "bed41f52c26ed9d9ef817e6737872389fd76d35fdf29ff676c179e4b5da11070"
   },
   "mission.refresh": {
     "assessment": "supported",
@@ -662,8 +662,8 @@
   "telemetry.events": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Vapor 0.7.72 source, crates/vapor/src/telemetry.rs. The passive command match skips setup and completion for agent. The name map returns only agent. Checked the README event list against the command match, completion filter, telemetry fields, and consent notice. The scripted provider replay passed in a private home.",
-    "fingerprint": "362b187167b4ab16092538bf9b0b8ad9d6b197d08eef7151f717eeabe241e314"
+    "evidence": "feat/presence: crates/vapor/src/telemetry.rs AGENT_COMMANDS adds presence and command_name maps presence; README telemetry paragraph lists presence among the agent commands that omit command_run; passive list unchanged; telemetry tests assert name(presence wait ...) == presence.",
+    "fingerprint": "7a5081987619bfdff8e4eb2b17e1e210797e37a04f5e6d937cd28ce1e25535a5"
   },
   "telemetry.identity": {
     "assessment": "supported",

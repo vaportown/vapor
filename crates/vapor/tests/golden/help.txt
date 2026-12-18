@@ -72,6 +72,7 @@ USAGE:
   vapor sync --help                       Inspect the local queue and recover edits
   vapor trigger --help                    Run actions when events happen on this host
   vapor notification --help               Read and answer what needs you on this host
+  vapor presence [wait --until available] Check whether the person is free before you interrupt
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor report <title...> [--problem]     From a session: leave the person a report
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
