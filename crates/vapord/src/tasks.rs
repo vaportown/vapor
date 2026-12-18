@@ -625,6 +625,14 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&lease.session_id))?;
+                // spec[impl session.switch.same-session]
+                // A replacement reserves capacity before it can accept the
+                // handoff. If admission fails the original client keeps running.
+                if task.account_id.as_ref().is_some_and(|active| {
+                    active != &lease.account_id || task.provider != lease.provider
+                }) {
+                    return None;
+                }
                 task.account_id = Some(lease.account_id.clone());
                 task.provider = lease.provider;
                 task.tier = Some(lease.tier);
@@ -739,6 +747,11 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
+                // The receipt names the new harness. Registration supplies
+                // its tier, which can differ from the original client's.
+                if task.account_id.as_ref() != Some(&receipt.to_account) {
+                    task.tier = None;
+                }
                 task.account_id = Some(receipt.to_account.clone());
                 task.provider = receipt.to_provider;
                 task.state = TaskState::Working;
@@ -1070,6 +1083,7 @@ mod tests {
         assert_eq!(swapped.state, TaskState::Working);
         assert_eq!(swapped.provider, ProviderKind::Codex);
         assert_eq!(swapped.account_id, Some(AccountId("codex:b".into())));
+        assert_eq!(swapped.tier, None);
 
         let ended = store
             .apply_pool_event(
