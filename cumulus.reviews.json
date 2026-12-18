@@ -530,8 +530,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "PR 645 CI run 50234540588 measured 32,256,384 bytes for the x86-64 musl native installation. The all-target sync raised only that combined limit to 31 MiB. The sync and release_limits tests passed. Traced both archive modes and checked 16 exact and one-byte-over cases across four platforms with a separate Trail limit. On integration with 832436b7, the extracted runtime, runtime plus plugin host, and independent Trail limits matched the guide. The structured size report passed at all four targets in standard and official modes. Each of 24 one-byte overruns failed.",
-    "fingerprint": "e4faaebe7624ed55e61337043dca07d6141c13c719c8a44fc444ebc727524a16"
+    "evidence": "Run 50239450557 on PR 646 measured 23,093,792 bytes for the installed runtime. Recalculated the five exceeded target limits and the installed runtime limit in quarter-MiB steps. After the reporting change, all 12 sync tests passed. In both build modes the producer reported exact sizes for four targets and flagged each one-byte overflow. The independent Trail check held. Workspace reports matched measured shares with odd and even savings.",
+    "fingerprint": "5cfb9d6ff4321da3218a9704036e7d586a692a2fbefea3e24a577d59adb5304d"
   },
   "release.shares": {
     "assessment": "supported",
