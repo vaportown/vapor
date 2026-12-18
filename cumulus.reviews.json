@@ -518,8 +518,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "CI 50196727235 measured the Fast runtime at 21.656258 MiB and the installation at 28.016670 MiB. Runtime and installed bytes were 22,701,416 and 29,364,336 on GNU, 24,007,744 and 31,949,184 on x86-64 musl, 19,366,232 and 26,278,832 on ARM64 musl, and 17,342,784 and 23,090,240 on Apple silicon. The two release_limits tests passed with all four guide rows and the separate Trail ceiling. Both archive modes invoke runtime-sizes.py. Hard links for the command names and a distinct plugin host passed each exact limit. One extra byte on the runtime, installation or Trail failed on every target.",
-    "fingerprint": "e7f0d2eac653b856604da2a18f3191a73f7768847e6b70124c737eaf5205af5d"
+    "evidence": "At 13986b21, CI 50207789046 job 154844736402 measured 24,069,184 runtime bytes and 32,006,528 installed bytes on x86-64 musl. The 30.75 MiB installation ceiling matches the table and the budget sync tool. Both release_limits tests passed. Verified all four target pairs with jq, the separate 6.25 MiB Trail limit, bundled musl SQLite, and both archive workflow paths through runtime-sizes.py. Disposable hard links for vapor and vapord with a distinct plugin host passed at each limit. The runtime, combined, and Trail checks each rejected a one-byte excess on all four targets.",
+    "fingerprint": "4c54a47e155370cc2be61a723280da2b0af01d79c639179ece0949f868c3abd1"
   },
   "release.shares": {
     "assessment": "supported",
