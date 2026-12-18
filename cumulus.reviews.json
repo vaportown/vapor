@@ -589,9 +589,9 @@
   },
   "rotation.signals": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "Traced the refusal and warning state through redraws, user input, resumed work, and a move from the advisory to a hard limit. Screen and log replays covered a fresh native failure after a delayed user message and a cancellation behind a large tool result. Replacing a cached file with the same length and mtime exposed the new error. The verified path, inode, change time and modification time now fence the cache.",
-    "fingerprint": "8f35e943295e942e50e41732b56cd0802386f5a615fcffb55b16312f12ab2b14"
+    "date": "2026-12-18",
+    "evidence": "Inspected the refusal, menu, and swap readers at 4dad61ba with the moved selection guard. All 263 vapor-vt tests, 32 Antigravity provider tests, and 16 Antigravity PTY cases passed. A matching notice and unedited menu allow one switch with zero menu bytes. A draft, navigation, a live agent, or a transcript entry alone cannot initiate the switch.",
+    "fingerprint": "c020be46114f7a9d9898925aa05825876060479e7217beab9d54dc7da8faa63b"
   },
   "routing.threshold": {
     "assessment": "supported",
