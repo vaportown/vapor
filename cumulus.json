@@ -1695,7 +1695,7 @@
         {"path": "crates/vapor/src/swap.rs", "range": {"start": "let first_choice = match active.provider {", "end": "first == selection.generation && selection.current() && !router.has_draft()"}},
         {"path": "crates/vapor/src/swap.rs", "line": ".first(before_selection, approver.menu_input_start()),"},
         {"path": "crates/vapor/src/swap.rs", "line": "let first = limit_turns.first(before_selection, approver.menu_input_start());"},
-        {"path": "crates/vapor/src/swap.rs", "range": {"start": "if limit_turns.observe_screen(", "end": "approver.written_answer().is_some(),"}},
+        {"path": "crates/vapor/src/swap.rs", "range": {"start": "if limit_turns.observe_screen(", "end": "client_reported = limit_turns.absorb_output("}},
         {"path": "crates/vapor/src/swap.rs", "line": "limit_turns.finish_approval(frame, &view, &router, &active, now);"},
         {"path": "crates/vapor-vt/src/codex_screen.rs", "range": {"start": "pub fn codex_editor(lines: &[String]) -> Option<CodexEditor> {", "end": "/// Whether Main's focused editor is empty while a turn is in progress and no dialog is open."}},
         {"path": "crates/vapor/src/swap.rs", "line": "router.menu_dismissed(before_display);"},

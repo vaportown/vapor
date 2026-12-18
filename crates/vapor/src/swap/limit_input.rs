@@ -19,6 +19,7 @@ pub(super) struct LimitTurns {
 
 struct ApprovalShortcut {
     generation: u64,
+    menu: Box<ApprovalRequest>,
     /// Screen epoch and first sight of the empty editor under a refusal.
     refusal: Option<(u64, Instant)>,
 }
@@ -55,11 +56,45 @@ impl LimitTurns {
             {
                 self.shortcut = Some(ApprovalShortcut {
                     generation: before.generation,
+                    menu: Box::new(menu.clone()),
                     refusal: None,
                 });
             }
         }
         self.observe(before, || view.accepts_request(active))
+    }
+
+    // spec[impl session.rotation.at-limit]
+    /// A completed draft or picker can be erased in the same read, or a
+    /// second read can already be queued. Either can veto a shortcut. Only
+    /// finish_approval can confirm one after output catches up.
+    pub(super) fn absorb_output(
+        &mut self,
+        active: &mut LivePty,
+        chunk: &[u8],
+        answer_query: bool,
+    ) -> bool {
+        if self.shortcut.is_none() {
+            return active.absorb(chunk, answer_query);
+        }
+        let mut frames = 128;
+        let mut observe = |pty: &LivePty| {
+            let Some(shortcut) = &self.shortcut else {
+                return;
+            };
+            let screen = &pty.screen;
+            if !screen.frame_complete() || !screen.drawn_since_resize() {
+                return;
+            }
+            if frames == 0 || shortcut.displaced(screen) {
+                self.shortcut = None;
+            } else {
+                frames -= 1;
+            }
+        };
+        let reported = active.absorb_observing(chunk, answer_query, &mut observe);
+        observe(active);
+        reported
     }
 
     // spec[impl approval-request.reread] spec[impl session.rotation.at-limit]
@@ -75,9 +110,7 @@ impl LimitTurns {
         let Some(shortcut) = &mut self.shortcut else {
             return;
         };
-        // The client can draw a draft and erase it inside one synchronized
-        // update. Read only the grid the terminal can show.
-        if !active.screen.frame_complete() || !active.screen.drawn_since_resize() {
+        if matches!(frame, ApprovalFrame::Incomplete) {
             return;
         }
         let refusal = view.dialog.is_none()
@@ -134,6 +167,26 @@ impl LimitTurns {
         menu_start
             .unwrap_or(before.generation)
             .max(self.submitted.min(before.generation))
+    }
+}
+
+impl ApprovalShortcut {
+    fn displaced(&self, screen: &VtScreen) -> bool {
+        use vapor_vt::{CodexEditor, ProviderKind::Codex};
+        let lines = screen.visible_lines();
+        match vapor_vt::codex_editor(&lines) {
+            Some(CodexEditor::Draft) => true,
+            Some(_) => false,
+            None => {
+                matches!(
+                    vapor_vt::classify_codex_lines(&lines),
+                    CodexState::UsageLimitRefusal | CodexState::RateLimitWarning
+                ) || vapor_vt::shows_draft_lines(Codex, &lines)
+                    || (vapor_vt::client_dialog_lines(Codex, &lines).is_some()
+                        && read_approval_request_lines(Codex, &lines, screen.cols()).as_ref()
+                            != Some(self.menu.as_ref()))
+            }
+        }
     }
 }
 

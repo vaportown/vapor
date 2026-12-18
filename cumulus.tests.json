@@ -4548,6 +4548,19 @@
       "expect": ["rotation.pane"],
       "expectBroken": []
     },
+    "rotation.signals-approval-redraws": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "if frames == 0 || shortcut.displaced(screen) {",
+      "after": "if frames == 0 {",
+      "expect": ["rotation.signals"],
+      "expectBroken": []
+    },
+    "rotation.signals-approval-redraws-control": {
+      "path": "crates/vapor/src/swap/limit_input.rs",
+      "before": "Screen epoch and first sight of the empty editor under a refusal.",
+      "after": "First observation and screen epoch of an empty editor at a refusal.",
+      "expect": []
+    },
     "rotation.signals-approval-shortcut": {
       "path": "crates/vapor/src/swap.rs",
       "before": "limit_turns.finish_approval(frame, &view, &router, &active, now);",

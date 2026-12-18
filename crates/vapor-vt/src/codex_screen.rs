@@ -377,6 +377,12 @@ struct Editor {
     model_footer: bool,
 }
 
+const PLACEHOLDERS: [&str; 3] = [
+    "ask codex to do anything",
+    "type a message or /command",
+    "ask a follow-up question",
+];
+
 /// One of the client's placeholders for an empty editor.
 ///
 /// A placeholder in other words reads as a draft: nothing but its dim ink, which the grid
@@ -386,10 +392,7 @@ fn empty_prompt(prompt: &str) -> bool {
         return false;
     };
     let text = rest.trim();
-    text.is_empty()
-        || eq_norm_words(text, "ask codex to do anything")
-        || eq_norm_words(text, "type a message or /command")
-        || eq_norm_words(text, "ask a follow-up question")
+    text.is_empty() || PLACEHOLDERS.iter().any(|hint| eq_norm_words(text, hint))
 }
 
 /// Whether the first row of a proposed reply would read as a choice or an
@@ -594,7 +597,14 @@ pub fn codex_editor(lines: &[String]) -> Option<CodexEditor> {
         return None;
     }
     Some(if !input.model_footer {
-        CodexEditor::Drawing
+        // A clipped footer cannot confirm an empty editor. It need not
+        // hide a visible key that cannot be part of a placeholder.
+        let text = lines[input.row].strip_prefix(PROMPTS)?.trim();
+        if input.empty || PLACEHOLDERS.iter().any(|hint| starts_with_ci(hint, text)) {
+            CodexEditor::Drawing
+        } else {
+            CodexEditor::Draft
+        }
     } else if !input.empty {
         CodexEditor::Draft
     } else if limit_notice_above(lines, input.row) {
@@ -1751,6 +1761,8 @@ mod tests {
             codex_editor(&lines(&format!("{NOTICE}\n› Ask Codex to do anything"))),
             Some(CodexEditor::Drawing)
         );
+        assert_eq!(codex_editor(&lines("› Ask Co")), Some(CodexEditor::Drawing));
+        assert_eq!(codex_editor(&lines("› y")), Some(CodexEditor::Draft));
     }
 
     #[test]

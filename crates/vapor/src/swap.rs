@@ -3621,7 +3621,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     let progress = active.native_progress;
-                    client_reported = active.absorb(&chunk, self.config.answer_status_query);
+                    client_reported = limit_turns.absorb_output(
+                        &mut active,
+                        &chunk,
+                        self.config.answer_status_query,
+                    );
                     context.titles.feed(&chunk);
 
                     view = ScreenView::read(&active);
