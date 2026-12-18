@@ -80,7 +80,7 @@ USAGE:
   vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
-  vapor sessions
+  vapor sessions                                 List sessions and local Missions
   vapor fuel view --help                         Review and read a host Fuel chart
   vapor workflow list                     List bundled workflows and their pinned links
   vapor sessions approve --help                  Read or change Vapor Approve for one session

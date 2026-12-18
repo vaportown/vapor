@@ -31,8 +31,16 @@ use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+fn personal_workspace() -> bool {
+    crate::client::require_person_context("Workspace").is_ok()
+        && env::var_os("VAPOR_HOST_ID").is_none()
+        && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
+        && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none()
+}
+
 use crate::mission_panel;
 mod conversation;
+mod work_list;
 
 pub(crate) async fn active_offer(
     subject: &vapor_proto::session_approval::Subject,
@@ -1386,7 +1394,7 @@ USAGE:
   vapor forum start post/<id> --json-stdin  Start a session in the confirmed Forum project
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
-  vapor sessions
+  vapor sessions                                 List sessions and local Missions
   vapor fuel view --help                         Review and read a host Fuel chart
   vapor workflow list                     List bundled workflows and their pinned links
   vapor sessions approve --help                  Read or change Vapor Approve for one session
@@ -1676,10 +1684,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             };
 
             // Do not open this person's app library from a paired host or a session.
-            let personal = crate::client::require_person_context("Apps").is_ok()
-                && env::var_os("VAPOR_HOST_ID").is_none()
-                && env::var_os(crate::client::AUTH_TOKEN_ENV).is_none()
-                && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none();
+            let personal = personal_workspace();
             // spec[impl onboarding.commands.never-delayed]
             let first_run = first_run
                 && std::io::stdin().is_terminal()
@@ -1720,6 +1725,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     inputs.borrow_mut().discover_kept(&handle);
                 }
                 let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
+                let work = std::cell::RefCell::new(work_list::Reader::default());
                 let rex_panel = std::cell::RefCell::new(crate::rex_panel::RexPanel::default());
                 let summary_panel =
                     std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
@@ -1728,6 +1734,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     config,
                     |action, state| match action {
                         _ if status.get() == FeedStatus::Denied => {}
+                        Some(action @ (TuiAction::NextMissions | TuiAction::PreviousMissions))
+                            if state.showing_sessions() => {
+                                if manual_missions {
+                                    let next = action == TuiAction::NextMissions;
+                                    work.borrow_mut().start(state, &client, &handle, Some(next));
+                                }
+                            }
                         Some(
                             action @ (TuiAction::LoadMissions
                             | TuiAction::MissionHistory { .. }
@@ -1738,6 +1751,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             | TuiAction::CreateMission
                             | TuiAction::MissionControl { .. }),
                         ) => {
+                            work.borrow_mut().cancel();
                             mission_panel
                                 .borrow_mut()
                                 .start(action, state, &client, &handle);
@@ -1814,16 +1828,20 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 .borrow_mut()
                                 .dispatch(state, prompt, &client, &handle);
                         }
-                        None if status.get() == FeedStatus::Active => {
-                            // The helper may have read the pool before setup added harnesses.
-                            if std::mem::take(&mut refresh_after_setup)
-                                && let Some(session) = &mut *feed.borrow_mut()
-                            {
-                                session.after_mutation();
-                            }
-                        }
                         None => {
-                            reads.borrow_mut().refresh(state, &client, &handle, std::mem::take(&mut have_snapshot));
+                            if manual_missions {
+                                work.borrow_mut().start(state, &client, &handle, None);
+                            }
+                            if status.get() == FeedStatus::Active {
+                                // The helper may have read the pool before setup added harnesses.
+                                if std::mem::take(&mut refresh_after_setup)
+                                    && let Some(session) = &mut *feed.borrow_mut()
+                                {
+                                    session.after_mutation();
+                                }
+                            } else {
+                                reads.borrow_mut().refresh(state, &client, &handle, std::mem::take(&mut have_snapshot));
+                            }
                         }
                     },
                     |state| {
@@ -1847,6 +1865,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             manual_missions && status.get() != FeedStatus::Denied,
                         );
                         inputs.borrow_mut().collect(state);
+                        work.borrow_mut().collect(state, status.get() == FeedStatus::Denied);
                         inputs.borrow_mut().refresh_tabs(state,manual_missions && status.get()!=FeedStatus::Denied,&client,&handle);
                         if status.get() == FeedStatus::Denied {
                             state.set_session_slots(None, &[], Default::default());
@@ -2509,27 +2528,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             Ok(i32::from(failed > 0))
         }
-        Command::Tasks => {
-            let client = VaporClient::from_env()?;
-            let tasks = client.list_tasks().await?;
-            if tasks.is_empty() {
-                println!("No sessions yet. Run `vapor dispatch <prompt...>` to start one.");
-                return Ok(0);
-            }
-            println!("{}", session_table_header());
-            for t in &tasks {
-                println!(
-                    "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
-                    t.id,
-                    format_task_state(t.state),
-                    t.project,
-                    t.provider.as_str(),
-                    t.title,
-                    t.headline
-                );
-            }
-            Ok(0)
-        }
+        Command::Tasks => work_list::print(&VaporClient::from_env()?).await,
         Command::DescribeFact | Command::LocalFacts => {
             let value = if cmd == Command::DescribeFact {
                 crate::host_facts::catalog()

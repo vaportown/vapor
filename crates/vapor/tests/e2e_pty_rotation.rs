@@ -1427,12 +1427,15 @@ dd bs=1 count=1 of=exit-key 2>/dev/null
                 | AgyTurn::Progress
                 | AgyTurn::LateProgress
         );
-        let wait = if pending {
+        let late = matches!(turn, AgyTurn::LateProgress | AgyTurn::LateHistory);
+        let repaint = late || matches!(turn, AgyTurn::Progress);
+        let wait = if repaint {
+            ""
+        } else if pending {
             "stty min 0 time 10\ndd bs=1 count=1 >> unexpected 2>/dev/null"
         } else {
             "dd bs=1 count=1 >> unexpected 2>/dev/null"
         };
-        let late = matches!(turn, AgyTurn::LateProgress | AgyTurn::LateHistory);
         let late_preview = matches!(
             turn,
             AgyTurn::LatePreview | AgyTurn::ClosedFull | AgyTurn::PreviewProgress
@@ -1561,7 +1564,11 @@ printf '\n' >> "${full%/*}/transcript.jsonl"
                 "sleep 0.35\n: > preview-ready\nprintf '%s\\n' \"$next\" >&3".to_string(),
                 "test -f preview-ready || exit 12",
             )
-        } else if late || matches!(turn, AgyTurn::Progress) {
+        } else if repaint {
+            // Signal only after the final reader is running. Spawning dd after
+            // ack changes the original process tree during the writer scan.
+            // An incomplete scan must withhold a switch even with old history.
+            let timeout = if pending { "stty min 0 time 10" } else { "" };
             let open = if late { writer.as_str() } else { "" };
             let stamp = if matches!(turn, AgyTurn::LateHistory) {
                 "2000-01-01T00:00:00Z".to_string()
@@ -1574,9 +1581,16 @@ printf '\n' >> "${full%/*}/transcript.jsonl"
                     r#"IFS= read -r _ < repaint
 {open}
 printf '{{"created_at":"%s","type":"GENERIC","source":"MODEL","status":"DONE","content":"private edit"}}\n' "{stamp}" >&3
-printf '%s' "$notice"
-printf '%s' "$editor"
-printf 'done\n' > ack"#
+printf '%s%s' "$notice" "$editor"
+{timeout}
+perl -e '
+  open my $ack, ">", "ack" or die;
+  print $ack "done\n";
+  close $ack or die;
+  my $n = sysread(STDIN, my $key, 1);
+  defined $n or die;
+  print $key if $n;
+' >> unexpected || exit 15"#
                 ),
                 r#"if [ ! -f attempts ]; then
   printf 'repaint\n' > repaint
