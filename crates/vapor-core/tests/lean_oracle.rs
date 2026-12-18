@@ -268,6 +268,7 @@ fn check_lease_state(
 struct LedgerComparison<'a> {
     ledger: PoolLedger,
     oracle: &'a mut OracleClient,
+    meter_checks: usize,
 }
 
 impl<'a> LedgerComparison<'a> {
@@ -276,6 +277,7 @@ impl<'a> LedgerComparison<'a> {
         let mut pair = Self {
             ledger: PoolLedger::new(),
             oracle,
+            meter_checks: 0,
         };
         pair.check_state()?;
         Ok(pair)
@@ -300,7 +302,7 @@ impl<'a> LedgerComparison<'a> {
                 stored.active_sessions, stored.active_frontier_sessions
             )
         );
-        meter::compare(self.oracle, stored)?;
+        meter::compare(self.oracle, stored, &mut self.meter_checks)?;
         self.check_state()
     }
 

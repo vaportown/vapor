@@ -20,6 +20,7 @@ pub(super) fn group(five_hour: Option<QuotaWindow>, weekly: Option<QuotaWindow>)
 pub(super) fn compare(
     oracle: &mut OracleClient,
     account: &AccountRecord,
+    completed: &mut usize,
 ) -> Result<(), TestCaseError> {
     let reply = oracle.request(&format!("METER\t{}", account.id.0));
     let (header, end) = reply
@@ -32,7 +33,9 @@ pub(super) fn compare(
     let end: u128 = end.parse().map_err(|_| TestCaseError::fail(reply))?;
     // Only a missing reset can carry the mathematical end past the clock.
     prop_assert!(end <= u128::from(u64::MAX) || end == u128::from(observed) + 901);
-    probe(account, end, [])
+    probe(account, end, [])?;
+    *completed += 1;
+    Ok(())
 }
 
 fn probe(
@@ -96,7 +99,6 @@ fn window(used: u16, reset: Option<u64>) -> Option<QuotaWindow> {
 
 #[test]
 fn every_two_group_pattern_and_summary() {
-    let mut comparisons = 0;
     let mut client = shared_oracle().map(|mutex| mutex.lock().unwrap());
     let mut pair = client
         .as_deref_mut()
@@ -129,12 +131,12 @@ fn every_two_group_pattern_and_summary() {
                     .unwrap_or_else(|e| panic!("{e}"));
                 if let Some(pair) = &mut pair {
                     pair.upsert(account.clone()).unwrap();
-                    comparisons += 1;
                 }
             }
         }
     }
-    if pair.is_some() {
+    if let Some(pair) = pair {
+        let comparisons = pair.meter_checks;
         assert_eq!(comparisons, 3 * 16 * 2);
         println!("{comparisons} grouped readings compared against Lean");
     }
@@ -149,6 +151,7 @@ fn grouped_meter_and_lease_boundaries() {
         groups: vec![
             group(full(Some(1_700)), full(Some(4_200))),
             group(full(None), full(Some(1_800))),
+            group(None, full(Some(3_000))),
         ],
         ..Default::default()
     });
@@ -197,5 +200,5 @@ fn grouped_meter_and_lease_boundaries() {
             .request(&format!("{missing}\t10000,1,18446744073709551616")),
         "ERR\tBAD_WINDOW_RESET"
     );
-    compare(pair.oracle, &blocked).unwrap();
+    compare(pair.oracle, &blocked, &mut pair.meter_checks).unwrap();
 }
