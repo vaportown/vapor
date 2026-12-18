@@ -76,7 +76,7 @@ pub(crate) fn local_token_path(home: &Path) -> PathBuf {
 
 /// Reads a token file, trimmed; `None` when it is missing, unreadable, or empty.
 pub(crate) fn read_token(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
+    vapor_os::private_file::profile::read_token(path)
         .ok()
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
@@ -295,7 +295,7 @@ impl Reports {
     /// Reports for this process: the local token under `HOME`, and no local token at
     /// all when a session credential variable is set.
     pub(crate) fn from_env() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = vapor_os::paths::local_client_home();
         let auth = std::env::var(super::AUTH_TOKEN_ENV)
             .ok()
             .map(|t| t.trim().to_owned())

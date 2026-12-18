@@ -22,15 +22,15 @@ pub fn generate() -> io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Writes a new token to `dir/local-token` with mode 0600, replacing the file in one
+/// Writes an owner-only token to `dir/local-token`, replacing the file in one
 /// rename so a reader never sees half a token, and returns the token.
 ///
 /// The staged file is made new and never opened through a link, so a file or link
 /// another program left at its name cannot receive the token.
 pub fn issue(dir: &Path) -> io::Result<String> {
     let token = generate()?;
-    std::fs::create_dir_all(dir)?;
     let path = dir.join(TOKEN_FILE);
+    let _profile = vapor_os::private_file::profile::hold_parent_for_write(&path)?;
     let staged: PathBuf = dir.join(format!(".{TOKEN_FILE}.{}", std::process::id()));
     // A staged file from an earlier daemon with this process id: remove the entry
     // itself (a link is removed, not followed).
@@ -38,14 +38,7 @@ pub fn issue(dir: &Path) -> io::Result<String> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(&staged)?;
+    let mut file = vapor_os::private_file::open(&staged, vapor_os::private_file::Create::New)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

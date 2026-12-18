@@ -106,7 +106,11 @@ pub fn is_alive(pid: u32) -> Option<bool> {
             _ => None,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::peer::windows::is_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         None
@@ -129,7 +133,11 @@ pub fn age_secs(pid: u32) -> Option<u64> {
         }
         parse_elapsed(std::str::from_utf8(&out.stdout).ok()?)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::peer::windows::age_secs(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         None
@@ -825,7 +833,10 @@ mod tests {
 
     #[test]
     fn this_process_is_alive_and_impossible_pids_are_not() {
-        assert_eq!(is_alive(std::process::id()), cfg!(unix).then_some(true));
+        assert_eq!(
+            is_alive(std::process::id()),
+            cfg!(any(unix, windows)).then_some(true)
+        );
         if cfg!(unix) {
             assert_eq!(is_alive(0), Some(false));
             assert_eq!(is_alive(u32::MAX), Some(false));

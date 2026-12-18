@@ -106,11 +106,7 @@ impl Link {
     }
 
     fn path(&self) -> Option<PathBuf> {
-        Some(
-            vapor_os::paths::runtime_dir()?
-                .join("session-links")
-                .join(&self.address),
-        )
+        vapor_os::local_reply::endpoint(&self.address)
     }
 
     fn from_env_value(value: &str, session: &str, ep: &DaemonEndpoint) -> Option<Self> {

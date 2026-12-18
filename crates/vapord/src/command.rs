@@ -350,6 +350,8 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is required for stable host identity".to_string())?;
+    let profile = vapor_os::private_file::profile::acquire(&home, cfg.state.as_deref())
+        .map_err(|err| format!("cannot open a private, unlocked Vapor profile: {err}"))?;
     let install_host_id = load_or_create_host_id(&home)
         .map_err(|err| format!("failed to initialize host identity: {err}"))?;
     let listen_addr = match (cfg.listen, &cfg.socket) {
@@ -572,8 +574,15 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     }
 
     // The local token for /v2 writes is replaced at each start.
-    if let Err(err) = state.issue_local_token() {
-        eprintln!("vapord: failed to write the local token: {err}");
+    match state.issue_local_token() {
+        Ok(None) if profile.requires_local_token() => {
+            return Err("the private daemon profile must have a local token".into());
+        }
+        Err(err) if profile.requires_local_token() => {
+            return Err(format!("failed to issue a private local token: {err}"));
+        }
+        Err(err) => eprintln!("vapord: failed to write the local token: {err}"),
+        Ok(_) => {}
     }
     // Pool and session state live outside the store's transactions, so a crash can
     // leave the event log and the loaded state apart. Record what differs.

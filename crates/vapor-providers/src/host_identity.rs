@@ -21,7 +21,7 @@ fn cloud_config_path(home: &Path) -> PathBuf {
 /// cannot claim a valid prefix followed by a different configuration.
 fn saved_identity<T: serde::de::DeserializeOwned>(home: &Path) -> Option<T> {
     use std::io::{BufReader, Read};
-    let file = std::fs::File::open(cloud_config_path(home)).ok()?;
+    let file = vapor_os::private_file::profile::open_entry(&cloud_config_path(home)).ok()?;
     let mut input = BufReader::new(file).take(16 * 1024 + 1);
     let identity = serde_json::from_reader(&mut input).ok()?;
     (input.limit() > 0).then_some(identity)
@@ -111,7 +111,7 @@ impl RelayGrant {
 fn read_id(path: &Path) -> std::io::Result<HostId> {
     use std::io::Read;
     let mut raw = String::new();
-    std::fs::File::open(path)?
+    vapor_os::private_file::profile::open_entry(path)?
         .take(512)
         .read_to_string(&mut raw)?;
     let id = raw.trim();
@@ -142,7 +142,7 @@ pub fn load_or_create_host_id(home: &Path) -> std::io::Result<HostId> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::fs::create_dir_all(&parent)?;
+    let _profile = vapor_os::private_file::profile::hold_parent_for_write(&path)?;
     let id = load_legacy_host_id(home)
         .filter(|id| valid_id(id))
         .unwrap_or_else(|| format!("host_{:032x}", rand::random::<u128>()));
@@ -153,17 +153,12 @@ pub fn load_or_create_host_id(home: &Path) -> std::io::Result<HostId> {
     ));
     let mut owned_temporary = false;
     let result = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
+        let mut file =
+            vapor_os::private_file::open(&temporary, vapor_os::private_file::Create::New)?;
         owned_temporary = true;
         writeln!(file, "{id}")?;
         file.sync_all()?;
+        drop(file);
         // Linking a complete file publishes it atomically without replacing another
         // process's identity if two daemon launches race at first install.
         std::fs::hard_link(&temporary, &path)

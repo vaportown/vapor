@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -87,8 +88,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-history-package-") as scratch:
     assert denied.returncode != 0 and "person's local client" in denied.stderr
     print("Verified the packaged history command, session refusal and human-only native reader.")
     if len(sys.argv) == 3:
+        if not __debug__:
+            raise RuntimeError("Run package qualification with assertions enabled.")
         digest = hashlib.sha256(ledger.read_bytes()).digest()
         installed_import(extracted, root, env, int(sys.argv[2]), fixture_prompt)
         assert hashlib.sha256(ledger.read_bytes()).digest() == digest
         reply = Path(__file__).resolve().parents[1] / "crates/vapord/tests/fixtures/mixed_reply.py"
         subprocess.run([sys.executable, "-IB", reply, extracted, sys.argv[2]], timeout=75, check=True)
+        # The same loopback-only namespace now has no listener. Keep a
+        # session caller alive across the restart in a separate empty home.
+        profile = root / "terminal-profile"
+        profile.mkdir(mode=0o700)
+        renewal = runpy.run_path(str(Path(__file__).with_name("test-terminal-profile.py")))
+        renewal["exercise"](extracted / "vapor", profile, qualifier=None)

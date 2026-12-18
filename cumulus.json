@@ -2204,9 +2204,9 @@
       "maxAgeDays": 365,
       "statement": "When vapord is unreachable, the CLI can use the local pool. It ranks eligible harnesses using saved usage and sessions in this process.",
       "sources": [
-        {"path": "crates/vapor/src/client.rs", "range": {"start": "pub fn open(path: PathBuf) -> Result<Self, String> {", "end": "home.join(\".config\").join(\"vapor\").join(\"pool.json\")"}},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "pub fn open(path: PathBuf) -> Result<Self, String> {", "end": ".map(|home| home.join(\".config/vapor/pool.json\"))"}},
         {"path": "crates/vapor/src/client.rs", "range": {"start": "impl PoolTransport for LocalPoolStore {", "end": "Ok(guard.ledger.acquire(&req, now, &policy))"}},
-        {"path": "crates/vapor/src/client.rs", "line": "let fallback = LocalPoolStore::open(LocalPoolStore::default_path())?;"},
+        {"path": "crates/vapor/src/client.rs", "range": {"start": "let path = LocalPoolStore::default_path();", "end": ".then(|| LocalPoolStore::open(path))"}},
         {"path": "crates/vapor/src/client.rs", "range": {"start": "match self.req_sync(ep, \"POST\", \"/v1/leases/acquire\", Some(&body)) {", "end": "return fb.acquire_lease(req);"}},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "pub fn acquire(", "end": "vapor_proto::FuelPressureBand::Abundant,"}},
         {"path": "crates/vapor-core/src/lease.rs", "range": {"start": "let effective_policy = RoutingPolicy {", "end": "let token = LeaseToken(self.next_token);"}},

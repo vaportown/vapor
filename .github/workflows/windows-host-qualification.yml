@@ -58,6 +58,24 @@ jobs:
         run: cargo test --locked -p vapor-core -p vapor-proto --lib
       - name: Test provider enrollment and private login requirements
         run: cargo test --locked -p vapor-providers --test onboarding --test private_login
+      - name: Verify local owner-only files, directory references and lifetime locks
+        shell: pwsh
+        run: |
+          $report = @(cargo test --locked --color never -p vapor-os --features local-reply --lib -- private_file::windows::tests:: 2>&1)
+          $rc = $LASTEXITCODE
+          $report
+          if ($rc -ne 0 -or !($report -match '^test result: ok[.] 8 passed; 0 failed; 0 ignored;')) {
+            throw "Windows private file tests did not all run."
+          }
+      - name: Attribute both ends of TCP and the private child reply to the correct process
+        shell: pwsh
+        run: |
+          $report = @(cargo test --locked --color never -p vapor-os --features local-reply --lib -- peer::windows::tests:: local_reply::windows::tests:: console::windows::tests:: console::text::tests:: 2>&1)
+          $rc = $LASTEXITCODE
+          $report
+          if ($rc -ne 0 -or !($report -match '^test result: ok[.] 9 passed; 0 failed; 0 ignored;')) {
+            throw "Windows process ownership and child reply checks did not all run."
+          }
       - name: Observe and release a real Windows system power request
         run: |
           cargo build --locked -p vapor-os --example qualify_keep_awake
@@ -110,6 +128,11 @@ jobs:
           $files += "./SOURCE_COMMIT"
           Compress-Archive -LiteralPath $files -DestinationPath $archive -CompressionLevel Fastest
           Expand-Archive -LiteralPath $archive -DestinationPath $preview
+          $expected = @('vapor.exe', 'vapord.exe', 'vapor-plugin-host.exe', $reader[0].Name, 'LICENSE', 'SOURCE_COMMIT')
+          $actual = @(Get-ChildItem -LiteralPath $preview -Force | ForEach-Object { $_.Name })
+          if ($actual.Count -ne $expected.Count -or (Compare-Object -CaseSensitive $expected $actual)) {
+            throw "Unexpected entry in the Windows terminal preview."
+          }
           $pin = @(Get-Content -LiteralPath scripts/trail-release.sha256 | Where-Object { $_ -cmatch '^[0-9a-f]{64}  trail-x86_64-pc-windows-msvc\.exe$' })
           $installed = Join-Path $preview $reader[0].Name
           if ($pin.Count -ne 1 -or (Get-FileHash -Algorithm SHA256 -LiteralPath $installed).Hash -ne $pin[0].Substring(0, 64)) {
@@ -144,6 +167,11 @@ jobs:
           Copy-Item -LiteralPath ./target/debug/examples/qualify_session_reader.exe -Destination $qualifier
           & $qualifier "$env:PREVIEW_CLI" --native-mixed
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Launch a wrapped client in ConPTY under a private USERPROFILE
+        shell: pwsh
+        run: |
+          $qualifier = Join-Path (Split-Path -Parent $env:PREVIEW_CLI) "qualify_session_reader.exe"
+          python -I scripts/test-terminal-profile.py "$env:PREVIEW_CLI" --wrapper "$qualifier"
       # Only trusted main builds can upload the short-lived debug preview.
       - name: Keep the tested Windows terminal preview
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

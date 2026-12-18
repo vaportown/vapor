@@ -139,9 +139,9 @@
   },
   "files.session": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "On f56d80b3 the private packaged-command fixture imported an exact Markdown copy, compared bytes and metadata, recovered after restart, and denied blank credentials, a mismatched request, another session, and a missing grant. Filtering launch markers in the enrolled shell preserved only its own link. The local folder visit required the person, host and opened directory identity. CLI and OS tests covered replaced roots, same-length file changes, links, depth and scan limits. The paired API list includes the local folder feature once on supported hosts. An isolated Swift pipe exercise also read two blocks and refused stale rows.",
-    "fingerprint": "f73920ebd649220b84bfa56889f5a479062e6a88f9d7145e6be609c7a168a1ad"
+    "date": "2026-12-18",
+    "evidence": "On signed 0.7.73, test-session-approval.py passed Files, exact wrapper acknowledgement and private restart. The import fixture compared the original Markdown copy with its metadata and bytes, rejected a missing grant, blank credential and another session, and filtered launch credentials. The four-step renew-terminal-session replay with this signed Mac package and the 0.7.75 fixture renewed one link, denied the wrong session, removed a withdrawn original and rejected old credentials after restart. Windows checks run separately in native CI.",
+    "fingerprint": "8cf4ae07acbd95ca18484e1d0fe3168b3f0f58145f160b555ebeb9ef4202780f"
   },
   "forum.claim": {
     "assessment": "supported",
@@ -206,8 +206,8 @@
   "health.recovery": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Compared swap/prompt.rs, swap/health.rs, limit_input.rs, terminal_replies.rs, and the Codex screen on 3866611b with the changes. The 196 PTY cases included a cleared editor without work and handoff redraws. Health, review, and recovery tests covered unanswered panels, retried decisions, and delayed receipts, kept unconfirmed work out of the rate, and required both clocks for the comparison. At 790ac6d2 all 197 terminal cases passed, including editor clearing and redraws. Rechecked the review retry, matching late receipt, and recovery rate tests. The new Kani witnesses only exercise the parser with a complete reply and with Return, line feed or cancel after it. The parser and Health accounting are unchanged. Reviewed the six-byte reply proof with an arbitrary consumed index and the inbox mock that paints the turn before formatting Enter. Neither changes the shipped code.",
-    "fingerprint": "b618222573d291fc2794b5dba354eb183e05af95b034b93c6a6775ee44513c2c"
+    "evidence": "Reviewed private_file.rs cef0ce18 and swap.rs 378ed019. The Unix reader still opens relative to the checked directory. Windows now checks each ancestor and the opened file. The Mac replay covered a cleared editor, handoff without an answer, a retried decision and a late receipt. The 59 local health tests kept the original attempt across retries, excluded unconfirmed changes from the rate and compared only compatible samples with both clocks.",
+    "fingerprint": "8b1625725687a7ce8cab66a3736ba5ca7c2283bd9b3703c891b0a5042be2c2db"
   },
   "health.screen-labels": {
     "assessment": "supported",
@@ -218,26 +218,26 @@
   "history.automatic": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran the synthetic digest, automatic and 33-prompt Mission cases against 0.7.72 and verified Trail 0.6.14. Checked future-only consent, both sessions waiting for sign-in, repeated settings, two chapters, interruption, oversized prompts, single recovery and withdrawal during measured work. The late usage settled without publishing a revoked summary.",
-    "fingerprint": "68186c8ad46e2d41a55070fd17386c180602c7178b2a1de59ebd00b52bcb8823"
+    "evidence": "The 0.7.72 synthetic digest, automatic and 33-prompt Mission probes used the same verified Trail 0.6.14 reader. Checked future-only consent, both sessions waiting for sign-in, repeated settings, two chapters, interruption, oversized prompts, single recovery and withdrawal during measured work. The late usage settled without publishing a revoked summary. The new Windows archive inventory check preserves the reader and these boundaries.",
+    "fingerprint": "008545b5541033476482d3fa539d0c74285f729f3645036cb4dee0571a42ede1"
   },
   "history.import": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "The native 0.6.14 reader returned human prompts only. A bad hash, old 0.6.13 executable and session caller failed before import. A temporary index reloaded exactly the two unavailable IDs after rewriting a source. Its ledger hash stayed unchanged. A separate 65-prompt fixture produced pages of 64 and one. test-prompt-history-limits.py checked plans, apply, interruption, retry, duplicates and escaped payloads over 5 MiB.",
-    "fingerprint": "cab35cf5f3a4d8e2203f0c22c68fbe9c36fbf6f16afcbb1afd8c26ec5a602c09"
+    "evidence": "Verified the archive still packages the pinned Trail 0.6.14 reader. Its import fixture returned human prompts only. A bad hash, old 0.6.13 executable and session caller failed before import. A temporary index reloaded exactly the two unavailable IDs after rewriting a source. Its ledger hash stayed unchanged. A separate 65-prompt fixture produced pages of 64 and one. test-prompt-history-limits.py covered interruption, retry, duplicates and escaped payloads over 5 MiB.",
+    "fingerprint": "397a9f7b142cd8fef0676860018b65fda4db78ead4f0fd24f95e1f07da19ee48"
   },
   "history.original": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Trail 0.6.14 passed test-chapter-reader.py on private Claude, Codex and Antigravity data, including caller and selection refusals, separate attachment access and removal. The packaged reader kept the exact PDF, image, video and diagram after an audio source vanished. On the signed 0.7.71 host, the updated terminal retained an unchanged approved image. Removal and a same-turn correction each cleared the visible reply and Kitty image without displaying the replacement.",
-    "fingerprint": "a2f2a47d0e2b8ae15965051d6b3c79cc03662ef954d6addf921e93c9ddb38927"
+    "evidence": "Signed 0.7.73 and Trail 0.6.14 passed the packaged chapter checks for the original, three attachments, caller and selection scope, and withdrawal. The terminal kept a confirmed unchanged image. Source removal and a same-turn correction cleared both the visible text and the Kitty image in 19.794 and 15.601 seconds respectively. The replacement stayed hidden. The earlier native mixed reply check retained PDF, image, video and diagram when audio disappeared.",
+    "fingerprint": "8227fcbfeeeb0611ec0ab0cf9f60be89c994d2bbd55f8f1a90340c28c8156531"
   },
   "history.timeline": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Ran test-chapter-reader.py against the 0.7.72 candidate and Trail 0.6.14 with separate synthetic wrapper and person processes. Switched providers and returned, rejected stale identities and removed an earlier source. The packaged PTY kept the selected earlier chapter through resize, opened and collapsed the exact current reply at 120 and 40 columns, and fetched its PNG separately.",
-    "fingerprint": "e5ed2e63baf22548a687d4e019ac50b75933609f86d61283011605439d560e58"
+    "evidence": "Replayed test-chapter-reader.py on the signed 0.7.73 package with Trail 0.6.14. The isolated terminal switched providers, omitted hidden content, opened and collapsed the exact current reply at 120 and 40 columns, kept the expanded earlier chapter through resize and obtained the PNG only after a separate request. A stale attachment approval returned no bytes.",
+    "fingerprint": "0ad3fa51be0807461bfd803deff99434018b3f54acab8c24b63afbeb8e039d9a"
   },
   "install.directory": {
     "assessment": "supported",
@@ -500,8 +500,8 @@
   "pool.local": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified client.rs against a disposable pool of two equally eligible Claude harnesses saved in reverse ID order. An HTTP 204 from a loopback daemon yielded no lease. Once disconnected, the first local lease used ID a and the next chose b with a active. Both leases were present in the same process. The standalone store, failed transport, and stale login tests passed. A saved display facet supplied no verified address.",
-    "fingerprint": "222f3d63b8d77d771546981768117e70665394bc571138d5d2d0ba701b020b27"
+    "evidence": "The client.rs a4aecd4c fixtures saved two equally eligible Claude logins in reverse order. The first lease chose a and the next chose b with a active. A loopback HTTP 204 yielded no lease. A disconnected host allowed a local lease and renewal. A legacy Unix pool at 0644 under a 0755 folder remained readable. Saving again wrote a private 0600 file without changing the folder.",
+    "fingerprint": "61c4395160a295cac4067392d8ceaf8dece53214491dda0820bc4a1110021e6a"
   },
   "pool.ranking": {
     "assessment": "supported",
@@ -590,8 +590,8 @@
   "rotation.order": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Traced replacement admission and the final check in swap.rs blob dd6e99a002ea and rotation.rs. The progress test caught an exit before reader EOF. With the child status rechecked before retargeting, 36 runs each of the clean exit and both confirmed error PTY cases kept the original on a clean exit and transferred only the refused request.",
-    "fingerprint": "f1f1af8d3076ee58f0e627de7107a76911e5ac8340e49d68dfac8b913a09c175"
+    "evidence": "Rechecked admission, original progress and final switch in swap.rs 378ed019. The Unix reader in private_file.rs cef0ce18 is unchanged. Windows now uses the non-following reader. Eight rotation tests passed. The real PTY kept the original on progress while admitting a replacement. Confirmed refusal alone allowed the pending request to transfer.",
+    "fingerprint": "e57a374d7683ec4c75bed5c6106ff7d6c7f661cbe6cf5628031686818e70ba7b"
   },
   "rotation.pane": {
     "assessment": "supported",
@@ -631,9 +631,9 @@
   },
   "sync.live-relay": {
     "assessment": "supported",
-    "date": "2026-12-16",
-    "evidence": "journal.rs blob d0f982d6f983 requires the signed history to cover both pins and keeps the legacy cutoff in both databases. The 44 relay tests passed, including status-only discovery, events and RPCs, denial during handoff, reconnect, and removal of live content at cutoff. The service fixtures exercised reinstall, a changed sign-in, and withdrawal with the same relay.rs blob 3474432b4d55.",
-    "fingerprint": "bdd581866abb5ccc78810444a4c0ea45192d724525317a40769433a19ddbf926"
+    "date": "2026-12-18",
+    "evidence": "Reviewed host_identity.rs 2638d4e0 and the saved sign-in reader. Windows checks ownership and the open entry before loading the choice. Unix still opens the same source. Five identity and 45 relay tests passed, including private discovery, events and RPCs, repair and status-only delivery. The service checks retained approval on reinstall only for the same sign-in. The signed cutoff and withdrawal logic is unchanged.",
+    "fingerprint": "d5a3fcc3f4ec4cd501d7b2f93f671a9777473eb2fba45b03e8bde80eaa7a2921"
   },
   "sync.reviewed-uploads": {
     "assessment": "supported",
@@ -680,20 +680,20 @@
   "trail.approvals": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Reviewed the daemon capability probe and five-second bounded record-approvals worker. Verified on the 0.6.14 release with separate approval IDs that summary, client reason, folder and rationale were retained only on explicit opt-in. Waits distinguished missing escalation, two unknown waits, same-second answer and seven seconds observed. The 0.7.72 session approval replay verified private restart and wrapper acknowledgement.",
-    "fingerprint": "f62dd480caf46ebf3f0fcc6f30ebc9c17b08646a20e58a37be30a244916aa984"
+    "evidence": "Verified the same 0.6.14 executable pin and the daemon’s bounded record-approvals worker. With separate approval IDs, summary, client reason, folder and rationale remained opt-in. Waits distinguished missing escalation, two unknown waits, a same-second answer and seven seconds observed. Signed 0.7.73 passed 20 synthetic approvals, private restart and exact wrapper acknowledgement.",
+    "fingerprint": "9fb4293634906e514e7e2347fd216b2a0b91ab965aa61b8ecdf775b48f734d32"
   },
   "trail.bundle": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified the immutable Trail 0.6.14 release on e8c989bf, all five target digests and all four wheels. The host staged the exact Mac and x64 Windows downloads. The Windows PE survived ZIP extraction byte for byte. A missing or incorrect digest preserved the previous file. The Mac candidate called its adjacent reader. Native Windows terminal execution is checked by the Windows preview job.",
-    "fingerprint": "5466a1af79e07b3bacea8669655d75fb1d907b1263160f085222d222f8482e44"
+    "evidence": "Matched Trail 0.6.14 to the immutable release on e8c989bf, five executable digests and four wheels. A missing or mismatched digest preserved the previous file. The signed 0.7.73 Mac CLI ran its adjacent reader. Verified Windows preview run 50344274101 on 48e23454, artifact 17247633333 and all six entries, including the x64 Trail executable with SHA256 d8fdb6cfa38c43e33fcebb02f7e04b517ad879d46a07d7cd6add488682eb6b8b. The workflow checks the six names and reader pin before copying the test driver.",
+    "fingerprint": "9bf2366942d69a005e69d4009b8f15406c46e9d0142db5bf370e0ee1a0549b2f"
   },
   "trail.record": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Verified the staged 0.6.14 digest. The disposable ledger retained no prompts or replies on default sync or on-demand read. Opted-in text survived a default rebuild. Two priced calls at 0.2 Fuel matched the 0.4 total, one call had no price and the UTC date filter changed three calls to zero. The agent guide defines one Fuel as $0.01 at standard API rates. test-trail.py checked sparse quota evidence.",
-    "fingerprint": "9345e1dd7d7f453f1e3e09933c9541d28c96004ece2bc4b866620a18407df6e9"
+    "evidence": "Verified the same 0.6.14 release digest in the signed Mac package and the Windows reader pin in the extracted preview. The disposable ledger retained no prompts or replies on default sync or an on-demand read. Opted-in text survived a default rebuild. Two priced calls at 0.2 Fuel matched the 0.4 total, one call had no price and the UTC date filter changed three calls to zero. The agent guide defines one Fuel as $0.01 at standard API rates. test-trail.py checked sparse quota evidence.",
+    "fingerprint": "cfece9c1f28f8787c8a4d969062bdc136bda10d2590acd63512a73f8d7f6a626"
   },
   "trigger.output": {
     "assessment": "supported",

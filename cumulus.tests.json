@@ -7713,8 +7713,15 @@
     },
     "pool.path": {
       "path": "crates/vapor/src/client.rs",
-      "before": "home.join(\".config\").join(\"vapor\").join(\"pool.json\")",
-      "after": "home.join(\".config\").join(\"vapor\").join(\"other.json\")",
+      "before": ".map(|home| home.join(\".config/vapor/pool.json\"))",
+      "after": ".map(|home| home.join(\".config/vapor/other.json\"))",
+      "expect": ["pool.local"],
+      "expectBroken": ["pool.local"]
+    },
+    "pool.profile-open": {
+      "path": "crates/vapor/src/client.rs",
+      "before": ".then(|| LocalPoolStore::open(path))",
+      "after": ".then(|| Ok(LocalPoolStore::in_memory()))",
       "expect": ["pool.local"],
       "expectBroken": ["pool.local"]
     },
