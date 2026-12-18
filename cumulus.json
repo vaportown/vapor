@@ -474,9 +474,26 @@
         },
         {
           "path": "crates/vapor-tui/src/app/panel/reader.rs"
+        },
+        {
+          "path": "crates/vapor-tui/src/app/panel/reader/microphone.rs"
+        },
+        {
+          "path": "crates/vapor-tui/src/dictation.rs"
+        },
+        {
+          "path": "crates/vapor-tui/src/dictation/meeting.rs"
         }
       ],
       "targets": [
+        {
+          "path": "docs/voice.md",
+          "quote": "Only confirmed words enter the transcript."
+        },
+        {
+          "path": "crates/vapor/src/guide.md",
+          "quote": "Press **F3** and confirm to transcribe for up to four hours."
+        },
         {
           "path": "crates/vapor/src/guide.md",
           "quote": "A Notes tab points to a private transcript or personal note."
@@ -486,7 +503,7 @@
           "quote": "On the local personal client, `vapor notes list"
         }
       ],
-      "review": "Replay a long synthetic meeting, retry the save, try the wrong subject and an agent caller. Inspect the tab and metadata-only list, then remove the note."
+      "review": "Replay a long synthetic meeting. Check consent, preview loss, retry and a late line. Retry the save, try the wrong subject and an agent caller. Inspect the tab and metadata-only list, then remove the note."
     },
     "panel.tabs": {
       "maxAgeDays": 120,

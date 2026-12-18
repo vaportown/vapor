@@ -469,9 +469,9 @@
   },
   "notes.private": {
     "assessment": "supported",
-    "date": "2026-12-17",
-    "evidence": "The isolated 0.7.57 CLI and daemon with checksum-pinned Trail 0.6.12 passed the full Mission lifecycle and test-panel-readers. The 7,300-second synthetic meeting survived the exact retry. The library omitted transcript text. The meeting tab kept the note ID. Wrong host and subject failed, deletion returned 404 on read, and the wrapped caller was refused all five Notes commands. The terminal reader still anchors the selected note to the current host and session.",
-    "fingerprint": "28b918630665f0c795c693727ffb58867d88c19fbd98683f518ce854af1e7185"
+    "date": "2026-12-18",
+    "evidence": "The 0.7.66 host replayed a 7,300-second synthetic transcript and an exact 1 MiB save. The private reader rejected a different host and session, recovered the note after removing only its synthetic session, and confirmed removal. A PTY using the terminal library, a test transport and a synthetic helper required visible confirmation, refused an older helper, dropped a preview on disconnect, required fresh consent to resume, and saved exactly the confirmed lines. The shared tab omitted the title and transcript. Replaying the same save returned one note. The session caller test denied every Notes route.",
+    "fingerprint": "426e49fe66a7151107ccc1ca46dffd9ce2da893d94958bed2d2cf50205355ac7"
   },
   "notification.permission": {
     "assessment": "supported",
