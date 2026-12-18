@@ -178,6 +178,15 @@ from pathlib import Path
 args=sys.argv[1:]
 if args[:2]==["session","ls"]:
     print("[]")
+elif args[:2] == ["do", "-e"] and "session.set_block_label" in args[2]:
+    assert args[args.index("--args") + 1] == "-"
+    for row in json.load(sys.stdin)["panes"]:
+        if row["block"] == "block:automatic":
+            out = Path.home() / "presented.json"
+            tmp = out.with_suffix(".tmp")
+            tmp.write_text(json.dumps(row))
+            tmp.replace(out)
+    print("{}")
 elif args[:2]==["session","new"]:
     cwd=args[args.index("--cwd")+1]
     command=args[args.index("--")+1:]

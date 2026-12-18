@@ -4,7 +4,12 @@
 //! Local commands for mission actors. Each request takes its issuer from the
 //! authenticated transport, including reads of a previously admitted request.
 
-use crate::{DaemonState, events_v2::Guard, http::Peer, tokens::Writer};
+use crate::{
+    DaemonState,
+    events_v2::Guard,
+    http::{Peer, PrivateJson},
+    tokens::Writer,
+};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
@@ -184,7 +189,7 @@ async fn respond(
 async fn create(
     caller: Caller,
     Query(target): Query<Target>,
-    Json(body): Json<MissionStartRequest>,
+    PrivateJson(body): PrivateJson<MissionStartRequest>,
 ) -> Response {
     respond(caller, target, Operation::Create(body)).await
 }
@@ -193,7 +198,7 @@ async fn command(
     caller: Caller,
     Path(mission): Path<String>,
     Query(target): Query<Target>,
-    Json(body): Json<CommandRequest>,
+    PrivateJson(body): PrivateJson<CommandRequest>,
 ) -> Response {
     respond(caller, target, Operation::Command { mission, body }).await
 }

@@ -4,13 +4,14 @@ local status = rex.call("server.status")
 if not status or (status.api_revision or 0) < 26 then return {} end
 local server = { host_id = status.host_id, instance_id = status.instance_id }
 
-local function find(id)
-  local results = rex.call("target.resolve", { kinds = { "block" }, queries = { id } })
+local function find(id, kind)
+  kind = kind or "block"
+  local results = rex.call("target.resolve", { kinds = { kind }, queries = { id } })
   local result = results and results.results and results.results[1]
   if not result then return nil end
   if result.status == "not_found" then return false end
   local target = result.target
-  if result.status == "resolved" and target and target.block_id == id then
+  if result.status == "resolved" and target and target[kind .. "_id"] == id then
     return target
   end
   return nil
@@ -43,9 +44,16 @@ local view = { server = server, started = status.started_at, missing = false, pa
 -- Only a replacement that has opened the original conversation may leave
 -- a signpost. Preserve custom labels and never rename a reused terminal.
 local old = args.moved
+local function destination()
+  -- The verified wrapper can receive its session title before its first
+  -- checkpoint. The recovery tab keeps the name shown on the old pane.
+  if target.label == old.title then return true end
+  local tab = target.window_id and find(target.window_id, "window")
+  return tab and tab.session_id == session and tab.label == old.title
+end
 if old and foreground == args.pid and session == old.session
   and old.server.host_id == server.host_id and old.server.instance_id == server.instance_id
-  and args.block ~= old.block and target.label == old.title then
+  and args.block ~= old.block and destination() then
   local t = find(old.block)
   if t and t.session_id == session and t.label == old.previous then
     if idle(process(old.block)) then

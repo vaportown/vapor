@@ -13,6 +13,7 @@ mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
 mod reset_checks;
+pub(crate) mod rex_panes;
 mod rex_recovery;
 mod rotation_probe;
 
@@ -42,9 +43,7 @@ use vapor_proto::{
 };
 
 use crate::plugins::{PluginRegistry, default_plugins_dir, name_answer_text, task_env, wire_word};
-use crate::rex_client::{
-    BlockProcess, CliRexClient, RexClient, block_missing_error, locate_focus_target,
-};
+use crate::rex_client::{BlockProcess, CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
 use vapor_store::landings::{LandingReaders, LandingRow};
@@ -482,8 +481,7 @@ struct RuntimeNotes {
     auto_rename_interval_ms: AtomicU64,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
-    /// Serializes Rex pane relabelling so rapid renames always apply in order.
-    relabel_lock: Mutex<()>,
+    panes: rex_panes::Presentation,
     auto_claim_reset: std::sync::atomic::AtomicBool,
     /// `forum.wake_by_event`, read from `VAPOR_FORUM_WAKE_BY_EVENT` at start.
     forum_wake_by_event: std::sync::atomic::AtomicBool,
@@ -568,7 +566,7 @@ impl Default for RuntimeNotes {
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
             #[cfg(test)]
             skip_auto_name: false.into(),
-            relabel_lock: Mutex::new(()),
+            panes: Default::default(),
             auto_claim_reset: crate::auto_claim::enabled(
                 std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
             )
@@ -2090,9 +2088,7 @@ impl DaemonState {
             eprintln!("vapord: failed to persist vapor.db after a rename: {err}");
         }
         if title_changed {
-            let state = self.clone();
-            let renamed = task.clone();
-            spawn_background(async move { state.relabel_rex_block(&renamed).await });
+            self.inner.runtime.panes.wake.notify_one();
         }
         if let Some(generation) = generation {
             let state = self.clone();
@@ -2146,71 +2142,6 @@ impl DaemonState {
         drop(tasks);
         self.publish_if_present(current);
         Some(())
-    }
-
-    /// Gives a dispatched task's Rex pane a label that follows its title. Best effort, and
-    /// only for panes the daemon made: a pane a person opened keeps the label they see.
-    /// Window labels are left alone, since routing finds a task's group by them.
-    pub(crate) async fn relabel_rex_block(&self, task: &TaskRecord) {
-        let owned = |record: &TaskRecord| {
-            record.origin == TaskOrigin::Dispatch
-                && record
-                    .host_id
-                    .as_ref()
-                    .is_none_or(|id| id == self.host_id())
-        };
-        if !owned(task) || task.rex_block.is_none() {
-            return;
-        }
-        let _guard = self.inner.runtime.relabel_lock.lock().await;
-        let Some(latest) = self.get_task(&task.id).filter(&owned) else {
-            return;
-        };
-        let Some(block_id) = latest.rex_block.clone() else {
-            return;
-        };
-        let Ok(slug) = self.checked_name_text(make_pane_slug(&latest.title)).await else {
-            return;
-        };
-        let state = self.clone();
-        let rex = Arc::clone(&self.inner.rex_client);
-        let _ = crate::blocking::run(move || {
-            // The registry read, blocking worker, or Rex lookup may have yielded to
-            // a newer title, ownership change, removal or replacement of this pane.
-            let current = || {
-                state.get_task(&latest.id).is_some_and(|now| {
-                    now.origin == latest.origin
-                        && now.host_id == latest.host_id
-                        && now.title == latest.title
-                        && now.rex_session == latest.rex_session
-                        && now.rex_window == latest.rex_window
-                        && now.rex_block == latest.rex_block
-                })
-            };
-            if !current() {
-                return;
-            }
-            if !latest.rex_session.is_empty()
-                && rex
-                    .rename_block(&latest.rex_session, &block_id, &slug)
-                    .is_ok()
-            {
-                return;
-            }
-            let sessions = rex.list_sessions().unwrap_or_default();
-            let target = locate_focus_target(
-                &sessions,
-                &latest.rex_session,
-                latest.rex_window.as_deref(),
-                Some(block_id.as_str()),
-            );
-            if let (Some(session), Some(block)) = (target.session_id, target.block_id)
-                && current()
-            {
-                let _ = rex.rename_block(&session, &block, &slug);
-            }
-        })
-        .await;
     }
 
     /// A regular launch may draw from its bucket family. A panel may draw
@@ -3216,8 +3147,7 @@ impl DaemonState {
                     rec
                 };
                 match self.persist_tasks().await {
-                    Ok(()) if native_resume => self.restore_native_resume_label(&updated),
-                    Ok(()) => {}
+                    Ok(()) => self.inner.runtime.panes.wake.notify_one(),
                     Err(err) => {
                         eprintln!("vapord: failed to persist vapor.db after dispatch: {err}")
                     }
@@ -3519,6 +3449,7 @@ impl DaemonState {
         if let Some(ref task) = updated {
             self.persist_tasks().await?;
             self.publish_if_present(task.clone());
+            self.inner.runtime.panes.wake.notify_one();
         }
 
         Ok(updated)
@@ -3577,6 +3508,7 @@ impl DaemonState {
         }
         self.persist_tasks().await?;
         self.publish_if_present(task.clone());
+        self.inner.runtime.panes.wake.notify_one();
         Ok(task)
     }
 
@@ -3911,20 +3843,8 @@ impl DaemonState {
             .await
             .map_err(|error| DispatchError::Failed(error.to_string()))?;
         self.publish_if_present(saved.clone());
-        self.restore_native_resume_label(&saved);
+        self.inner.runtime.panes.wake.notify_one();
         Ok(Some(saved))
-    }
-
-    // Once the pane is recorded, replace its lookup label with the task title.
-    fn restore_native_resume_label(&self, task: &TaskRecord) {
-        if let Some(block) = task.rex_block.clone() {
-            let (session, title) = (task.rex_session.clone(), task.title.clone());
-            let rex = Arc::clone(&self.inner.rex_client);
-            crate::spawn_background(async move {
-                let _ =
-                    crate::blocking::run(move || rex.rename_block(&session, &block, &title)).await;
-            });
-        }
     }
 
     /// Opens a new session, in its own Rex pane, that resumes Claude conversation `id`

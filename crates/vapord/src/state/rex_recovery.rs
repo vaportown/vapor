@@ -212,7 +212,7 @@ fn interrupted(task: &TaskRecord, db: &vapor_store::VaporStore) -> bool {
             .is_ok_and(|(_, enabled)| enabled)
 }
 
-fn pending(task: &TaskRecord) -> bool {
+pub(super) fn pending(task: &TaskRecord) -> bool {
     task.state == TaskState::Failed
         && task
             .facets
@@ -251,6 +251,7 @@ fn action(old: Option<&vapor_providers::rex_recovery::Server>, view: &View, now:
 }
 
 fn replacement(
+    state: &DaemonState,
     task: &TaskRecord,
     item: &Checkpoint,
     view: View,
@@ -266,8 +267,8 @@ fn replacement(
     let previous = view
         .pane
         .as_ref()
-        .filter(|p| p.label == "shell" || p.label == task.title || p.label == "Vapor")
-        .map(|p| p.label.clone());
+        .filter(|p| p.idle_shell)
+        .and_then(|p| state.previous_label(task, &p.label));
     let reservation = Replacement {
         server: view.server,
         block: item.block.clone(),
@@ -412,7 +413,7 @@ impl DaemonState {
                         task
                     };
                     if let Action::Open(placement) = action {
-                        let (next, plan) = replacement(&task, &item, view, placement);
+                        let (next, plan) = replacement(&state, &task, &item, view, placement);
                         let rex = &state.inner.rex_client;
                         if rex.check_launch_available().is_err()
                             || files.reserve_tab(&item, next.clone()).is_err()

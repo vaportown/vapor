@@ -5,7 +5,7 @@
 #[path = "automatic_summaries.rs"]
 pub(crate) mod automatic;
 use super::{Origin, chapters, refusal};
-use crate::{events_v2::Guard, state::DaemonState, trail::revisions::pipe};
+use crate::{events_v2::Guard, http::PrivateJson, state::DaemonState, trail::revisions::pipe};
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -101,7 +101,7 @@ async fn create(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Origin,
     headers: HeaderMap,
-    Json(grant): Json<Grant>,
+    PrivateJson(grant): PrivateJson<Grant>,
 ) -> Response {
     if let Some(r) = refusal(&state, &guard, &headers, peer) {
         return r;
