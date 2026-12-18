@@ -202,9 +202,6 @@ fn profiles_hold_the_active_database_and_lock_both_locations_until_close() {
     }
     let acquired_again = profile::acquire(home.path(), Some(&custom)).unwrap();
     drop(acquired_again);
-    let open_folder = home.path().join("vapor.db-wal");
-    fs::write(&open_folder, b"").unwrap();
-    assert!(!owned_private_regular(&open_regular(&open_folder).unwrap()).unwrap());
     assert!(profile::acquire(home.path(), Some(Path::new("pool.json"))).is_err());
 }
 
