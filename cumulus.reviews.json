@@ -536,8 +536,8 @@
   "release.archive": {
     "assessment": "supported",
     "date": "2026-12-18",
-    "evidence": "Measured the Apple silicon and Linux ARM64 musl runtime images in run 50390326223 at 89793ae4. Compared budgets.json, the guide, the archive script, and both release test modes. Ran cargo test -p vapor --test release_limits. On all four targets, hard-linked command names, a separate plugin host, and Trail passed exactly at all three limits. Adding one byte to any one of the runtime, combined native executables, or Trail failed independently. Retained the historical release measurements.",
-    "fingerprint": "4fa1b69c88b01da4b4c251e963c75c3065a01e26c3daccb03e74689e3b756ba9"
+    "evidence": "budgets.json raises x86_64-unknown-linux-musl executablesMiB 31.0 -> 31.25 for #682 (CI run 50409236280 measured 32,510,336 installed bytes, 8,192 over #671). docs/mission-delivery.md table row updated to 31.25; jq over releaseTargets matches the table; scripts/runtime-sizes.py archive logic unchanged; cargo test -p vapor --test release_limits passed (2 tests).",
+    "fingerprint": "7b0b960b836c66e1234ace27e79752be57c476b4acbc9a9dd137610c55bab81d"
   },
   "release.shares": {
     "assessment": "supported",
