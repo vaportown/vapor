@@ -145,13 +145,15 @@ VAPOR_LEAN_ORACLE="$ORACLE_BIN" cargo test --locked \
   --manifest-path "$ROOT_DIR/Cargo.toml" \
   -p vapor-core \
   --test lean_oracle \
-  -- --format=pretty --color=never --test-threads=1 | tee "$TMP_AUDIT/oracle.log"
+  -- --format=pretty --color=never --test-threads=1 --show-output | tee "$TMP_AUDIT/oracle.log"
 
 # A successful empty or filtered Rust test run is insufficient evidence.
 for test in \
   differential_pool_ledger_state_machine_matches_lean_oracle \
   differential_rank_key_and_pool_order_match_lean_oracle \
   differential_issued_lease_handoffs_match_lean_oracle \
+  meter::every_two_group_pattern_and_summary \
+  meter::grouped_meter_and_lease_boundaries \
   ledger_comparison_rejects_corrupt_fields \
   oracle_lease_handoff_and_deadline_boundaries \
   oracle_catches_planted_rust_disagreements \
@@ -162,3 +164,9 @@ do
     exit 1
   fi
 done
+
+# The workspace permits a missing oracle. Here a skipped comparison must fail.
+if ! grep -Fxq "96 grouped readings compared against Lean" "$TMP_AUDIT/oracle.log"; then
+  echo "FAIL: no grouped meter comparisons ran" >&2
+  exit 1
+fi
